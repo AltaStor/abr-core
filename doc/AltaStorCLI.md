@@ -465,7 +465,7 @@ abr repo remove --name <name> [--id <id>]
 
 abr repo rescan 
 
-Description: Refresh repository metadata and catalog state. A restore point whose stored data is gone is marked `missing`, and every restore point that builds on it is marked `chain_broken`; restore start refuses both. Once the data is back, the next rescan marks them `available` again. 
+Description: Refresh repository metadata and catalog state. A restore point whose stored data is gone is marked `missing`, and every restore point that builds on it is marked `chain_broken`; restore start refuses both. Once the data is back, the next rescan marks them `available` again. Rescan registers no backups by itself: for a local or SMB repository it counts the session folders (folders holding a manifest.json) in its folder that the catalog does not know, such as backups another server wrote, and when there are any it says how many and prints the command that registers them ("Note: ... abr backup import --path <repository folder> --repo <name>"); --output json gives them as sessions_not_in_catalog and import_hint. 
 
 abr repo rescan --name <name> [--id <id>] 
 
@@ -929,11 +929,18 @@ Notes:
 
 abr backup import 
 
-Description: Import a backup chain from an external path. 
+Description: Import backups from a folder this server did not write, such as a repository folder kept after the server was lost. 
 
 abr backup import --path <path> --repo <name> 
 
---path is one session folder (or its manifest.json). The import is catalog-only: the restore point refers to the files where they are, and they are read from that folder even when the session was written at another path, as after a repository folder was moved or copied to a new server. The point keeps the backup type and time its manifest records. An incremental joins the chain of the session it builds on, so a chain is imported full first, then each incremental in order; an incremental whose parent session is not imported yet is refused (409 import_parent_missing, naming the folder to import first). A session already in the repository is refused too (409 import_already_done, naming its restore point), so one folder never becomes two points. backup verify and abr repo verify check an imported chain in the folder it was imported from, at the path it was written to or at another one. 
+Examples: 
+abr backup import --path /mnt/old-repo --repo "Recovered" 
+abr backup import --path /mnt/old-repo/<job id>/<vm id> --repo "Recovered" 
+abr backup import --path /mnt/old-repo/<job id>/<vm id>/<session> --repo "Recovered" 
+
+--path is one session folder (or its manifest.json), or any folder above sessions: the repository's root, a job's folder or a VM's folder. For a folder above sessions, every session found under it (a folder holding a manifest.json, looked for up to 5 folder levels down, without following links) is imported as below, oldest first by the time its manifest records, so each incremental follows the session it builds on. A session already in the repository is left as it is (already_imported), and a session that cannot be imported is named with the reason (failed) while the others are still imported; run the command again after fixing it, and only what is missing is added. The table lists each session with its result and chain, followed by a count line; the command exits 4 when a session failed. --output json gives sessions_found, imported, already_imported, failed, backup_ids and sessions. A folder with no session under it is refused (422 invalid_import). API: POST /api/v1/backups/import with {"path", "repo"}; a session folder answers with the chain as before, a folder above sessions with the counts and the sessions. 
+
+For one session: The import is catalog-only: the restore point refers to the files where they are, and they are read from that folder even when the session was written at another path, as after a repository folder was moved or copied to a new server. The point keeps the backup type and time its manifest records. An incremental joins the chain of the session it builds on, so a chain is imported full first, then each incremental in order; an incremental whose parent session is not imported yet is refused (409 import_parent_missing, naming the folder to import first). A session already in the repository is refused too (409 import_already_done, naming its restore point), so one folder never becomes two points. backup verify and abr repo verify check an imported chain in the folder it was imported from, at the path it was written to or at another one. 
 
 RESTORE COMMANDS 
 

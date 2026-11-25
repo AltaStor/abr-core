@@ -1275,9 +1275,33 @@ class StopSessionRequest(_LenientModel):
 
 
 class ImportBackupRequest(_LenientModel):
-    path: LaxStr | None = None
+    path: LaxStr | None = Field(
+        default=None,
+        description="A session folder (or its manifest.json) imports that session; any other folder, such as a "
+        "repository root or a job's or VM's folder, imports every session found under it, oldest first",
+    )
     repo: LaxStr | None = Field(default=None, description=REPOSITORY_NAME)
     repo_id: LaxStr | None = Field(default=None, description=REPOSITORY_ID)
+
+
+class BackupImportSessionDTO(_LenientModel):
+    path: DocStr = Field(default=None, description="The session folder")
+    result: DocStr = Field(default=None, description="imported, already_imported or failed")
+    restore_point_id: DocStr = None
+    backup_id: DocStr = None
+    message: DocStr = Field(default=None, description="Why the session was not imported")
+
+
+class BackupFolderImportResult(_LenientModel):
+    path: DocStr = None
+    repository_id: DocStr = None
+    repository_name: DocStr = None
+    sessions_found: DocInt = None
+    imported: DocInt = None
+    already_imported: DocInt = None
+    failed: DocInt = None
+    backup_ids: list[DocStr] | DocArray = Field(default=None, description="The chains the sessions are in")
+    sessions: list[BackupImportSessionDTO] | DocArray = None
 
 
 class CreateUserRequest(_LenientModel):
@@ -1744,6 +1768,11 @@ class RepositoryScanResult(_LenientModel):
     last_scan_at: DocStr = None
     catalog: RepositoryCatalogSummaryDTO | DocObject = None
     restore_points: RestorePointReconcileDTO | DocObject = None
+    sessions_not_in_catalog: DocInt = Field(
+        default=None,
+        description="Backup session folders in the repository's folder that the catalog does not know (local and SMB repositories); absent when there are none",
+    )
+    import_hint: DocStr = Field(default=None, description="The abr backup import command that registers them")
 
 
 class S3TestResult(_LenientModel):

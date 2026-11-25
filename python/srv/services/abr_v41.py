@@ -4488,7 +4488,7 @@ def rescan_repository(record_id: str) -> dict[str, Any]:
     updated["updated_at"] = metadata["last_scan_at"]
     persist_repository(updated)
     payload = normalize_repository_record(updated)
-    return {
+    result = {
         "id": payload["id"],
         "name": payload["name"],
         "status": payload["status"],
@@ -4496,6 +4496,14 @@ def rescan_repository(record_id: str) -> dict[str, Any]:
         "catalog": payload["catalog"],
         "restore_points": reconciled,
     }
+    unknown = sessions_not_in_catalog(repository)
+    if unknown:
+        result["sessions_not_in_catalog"] = len(unknown)
+        result["import_hint"] = (
+            f"{len(unknown)} backup session folder(s) under {repository.get('path')} are not in the catalog; "
+            f'register them with: abr backup import --path {repository.get("path")} --repo "{payload["name"]}"'
+        )
+    return result
 
 
 def remove_repository_record(record_id: str) -> dict[str, Any]:
@@ -9670,6 +9678,118 @@ def import_backup_chain(*, path_value: str, repo_name: str | None = None, repo_i
     )
     persist_backup(point)
     return get_backup_chain(point["chain_id"])
+
+
+IMPORT_SEARCH_DEPTH = 5
+
+
+def backup_session_folders(root: Path) -> list[Path]:
+    found: list[Path] = []
+    base_depth = len(root.parts)
+    for top, dirs, files in os.walk(root, followlinks=False):
+        here = Path(top)
+        if "manifest.json" in files:
+            found.append(here)
+            dirs[:] = []
+        elif len(here.parts) - base_depth >= IMPORT_SEARCH_DEPTH:
+            dirs[:] = []
+    return found
+
+
+def _session_time(folder: Path) -> str:
+    try:
+        payload = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return str(payload.get("created_at") or "") if isinstance(payload, dict) else ""
+
+
+def _point_manifest_paths(point: dict[str, Any]) -> set[str]:
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    paths = {str(artifact.get("manifest_path") or "")}
+    paths.update(str(placement.get("manifest_path") or "") for placement in _restore_point_placements(point))
+    return {str(Path(path).resolve()) for path in paths if path}
+
+
+def _points_by_manifest(repository_id: str) -> dict[str, dict[str, Any]]:
+    found: dict[str, dict[str, Any]] = {}
+    for point in normalized_backup_points():
+        if str(point.get("repository_id") or "") != repository_id:
+            continue
+        for path in _point_manifest_paths(point):
+            found[path] = point
+    return found
+
+
+def import_backup_request(*, path_value: str, repo_name: str | None = None, repo_id: str | None = None) -> dict[str, Any]:
+    path = Path(path_value).expanduser()
+    if not path.is_dir() or (path / "manifest.json").exists():
+        return import_backup_chain(path_value=path_value, repo_name=repo_name, repo_id=repo_id)
+
+    repository = resolve_repository(name=repo_name, record_id=repo_id)
+    folders = sorted(backup_session_folders(path), key=lambda folder: (_session_time(folder), str(folder)))
+    _ensure(
+        bool(folders),
+        422,
+        "invalid_import",
+        f"No backup session is found under {path}: a session is a folder that holds a manifest.json, looked for "
+        f"up to {IMPORT_SEARCH_DEPTH} folder levels down",
+        path=str(path),
+    )
+
+    sessions: list[dict[str, Any]] = []
+    for folder in folders:
+        entry: dict[str, Any] = {"path": str(folder)}
+        try:
+            import_backup_chain(path_value=str(folder), repo_id=str(repository["id"]))
+            entry["result"] = "imported"
+        except ApiError as exc:
+            entry["result"] = "already_imported" if exc.code == "import_already_done" else "failed"
+            entry["message"] = exc.message
+        except (OSError, ValueError) as exc:
+            entry["result"] = "failed"
+            entry["message"] = f"{folder / 'manifest.json'} cannot be read: {exc}"
+        sessions.append(entry)
+
+    known = _points_by_manifest(str(repository["id"]))
+    for entry in sessions:
+        point = known.get(str((Path(entry["path"]) / "manifest.json").resolve()))
+        if point is not None and entry["result"] != "failed":
+            entry["restore_point_id"] = point.get("id")
+            entry["backup_id"] = point.get("chain_id")
+
+    counts = {result: sum(1 for entry in sessions if entry["result"] == result) for result in ("imported", "already_imported", "failed")}
+    LOGGER.info(
+        "Imported %d backup session(s) from %s into repository %s (%d already there, %d failed)",
+        counts["imported"],
+        path,
+        repository.get("name"),
+        counts["already_imported"],
+        counts["failed"],
+    )
+    return {
+        "path": str(path),
+        "repository_id": repository["id"],
+        "repository_name": repository["name"],
+        "sessions_found": len(sessions),
+        **counts,
+        "backup_ids": sorted({str(entry["backup_id"]) for entry in sessions if entry.get("backup_id")}),
+        "sessions": sessions,
+    }
+
+
+def sessions_not_in_catalog(repository: dict[str, Any]) -> list[str]:
+    if str(repository.get("type") or "").lower() not in {"local", "smb"}:
+        return []
+    root = Path(str(repository.get("path") or ""))
+    if not str(repository.get("path") or "") or not root.is_dir():
+        return []
+    known = _points_by_manifest(str(repository.get("id") or ""))
+    return [
+        str(folder)
+        for folder in sorted(backup_session_folders(root))
+        if str((folder / "manifest.json").resolve()) not in known
+    ]
 
 
 def _inventory_host_records(inventory_id: str) -> list[dict[str, Any]]:

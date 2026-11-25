@@ -146,16 +146,23 @@ class BackupCommands:
 
         import_parser = commands.add_parser(
             "import",
-            help="Import a backup chain.",
+            help="Import backups from a folder this server did not write.",
             description=(
-                "Import a backup chain from an external path into a repository.\n\n"
+                "Import backups from a folder this server did not write, for example a repository folder kept "
+                "after the server was lost, into a repository. A session folder (the folder with a manifest.json) "
+                "imports that session. Any other folder, such as the repository's root or a job's or VM's folder, "
+                "imports every session found under it, oldest first, so each incremental joins its full's chain: "
+                "sessions already imported are left as they are, and a session that cannot be imported is named "
+                "with the reason while the others still are (exit code 4 then).\n\n"
                 "Examples:\n"
-                '  abr backup import --path /mnt/external/backup-manifest --repo "Local-Repo-1"\n'
-                "  abr backup import --path /mnt/external/backup-manifest --repo-id <repo-id>"
+                '  abr backup import --path /mnt/old-repo --repo "Recovered"\n'
+                '  abr backup import --path /mnt/old-repo/<job id>/<vm id> --repo "Recovered"\n'
+                '  abr backup import --path /mnt/old-repo/<job id>/<vm id>/<session> --repo "Recovered"\n'
+                "  abr backup import --path /mnt/old-repo --repo-id <repo-id>"
             ),
             formatter_class=CompactHelpFormatter,
         )
-        import_parser.add_argument("--path", required=True, help="External manifest path or directory")
+        import_parser.add_argument("--path", required=True, help="A session folder or its manifest.json, or a folder above sessions (a repository root, a job's or VM's folder)")
         repo = import_parser.add_mutually_exclusive_group(required=True)
         repo.add_argument("--repo", help="Target repository name")
         repo.add_argument("--repo-id", help="Target repository ID")
@@ -314,5 +321,19 @@ class BackupCommands:
     def import_backup(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
         result = deps.context.api_client.post("api/v1/backups/import", json={"path": args.path, "repo": args.repo, "repo_id": args.repo_id})
-        deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("status", "STATUS"), ("restore_point_count", "POINTS")])
-        return 0
+        if not isinstance(result, dict) or "sessions" not in result:
+            deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("status", "STATUS"), ("restore_point_count", "POINTS")])
+            return 0
+        if deps.context.output == "table":
+            deps.context.print_output(
+                result.get("sessions") or [],
+                [("path", "SESSION"), ("result", "RESULT"), ("backup_id", "BACKUP"), ("message", "MESSAGE")],
+            )
+            print(
+                f"{result.get('sessions_found')} session(s) under {result.get('path')}: {result.get('imported')} imported, "
+                f"{result.get('already_imported')} already in {result.get('repository_name')}, {result.get('failed')} failed",
+                file=sys.stderr,
+            )
+        else:
+            deps.context.print_output(result)
+        return INVALID_STATE if result.get("failed") else 0

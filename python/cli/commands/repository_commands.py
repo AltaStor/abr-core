@@ -392,7 +392,7 @@ class RepositoryCommands:
         for name, help_text, handler in (
             ("info", "Show repository details.", self.info),
             ("remove", "Remove/unlink a repository from ABR management.", self.remove),
-            ("rescan", "Refresh repository metadata/catalog state.", self.rescan),
+            ("rescan", "Refresh repository metadata/catalog state, and say how many session folders in the repository the catalog does not know, with the abr backup import command that registers them.", self.rescan),
             ("verify", "Verify repository availability and integrity.", self.verify),
         ):
             description = (
@@ -717,7 +717,10 @@ class RepositoryCommands:
 
     def rescan(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
-        deps.context.print_output(deps.context.api_client.post(f"api/v1/repositories/{self._resolve_id(deps, args)}/rescan"), [("id", "ID"), ("name", "NAME"), ("status", "STATUS"), ("last_scan_at", "LAST SCAN")])
+        result = deps.context.api_client.post(f"api/v1/repositories/{self._resolve_id(deps, args)}/rescan")
+        deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("status", "STATUS"), ("last_scan_at", "LAST SCAN")])
+        if isinstance(result, dict) and result.get("import_hint"):
+            print(f"Note: {result['import_hint']}", file=sys.stderr)
         return 0
 
     def verify(self, args: argparse.Namespace) -> int:
