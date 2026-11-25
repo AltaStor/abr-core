@@ -239,18 +239,56 @@ class UnicodeTextFieldValidationTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "invalid_inventory")
         self.assertEqual(ctx.exception.status_code, 400)
 
-    def test_non_latin_repository_description_is_rejected(self) -> None:
-        with self.assertRaises(ApiError) as ctx:
-            abr_v41.create_repository_record(
-                {
-                    "name": "repo-one",
-                    "type": "local",
-                    "path": "/tmp/repo-1",
-                    "description": "Хранилище",
-                }
-            )
+    def _repository(self, folder: str, **fields: str) -> dict:
+        return abr_v41.create_repository_record({"name": "repo-one", "type": "local", "path": folder, **fields})
+
+    def test_a_repository_description_in_any_script_is_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = self._repository(tmpdir, description="Хранилище")
+            self.assertEqual(repo["description"], "Хранилище")
+
+            for label, text in {**UNICODE_NAMES, "accented": "dépôt", "emoji": "backups 💾"}.items():
+                with self.subTest(label=label):
+                    edited = abr_v41.edit_repository_record(repo["id"], {"description": text})
+                    self.assertEqual(edited["description"], text)
+
+    def test_a_repository_description_with_a_line_break_or_control_character_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = self._repository(tmpdir, description="kept")
+            for text in ("line one\nline two", "tab\there", "bell\x07", "separator\u2028here"):
+                with self.subTest(text=text):
+                    with self.assertRaises(ApiError) as ctx:
+                        abr_v41.edit_repository_record(repo["id"], {"description": text})
+                    self.assertEqual((ctx.exception.code, ctx.exception.status_code), ("invalid_repository", 400))
+                    self.assertIn("Repository description must be one line without control characters", ctx.exception.message)
+            self.assertEqual(abr_v41.resolve_repository(record_id=repo["id"])["description"], "kept")
+
+            with self.assertRaises(ApiError) as ctx:
+                abr_v41.edit_repository_record(repo["id"], {"description": "ж" * (abr_v41.MAX_LONG_TEXT_LENGTH + 1)})
+            self.assertIn("must be at most", ctx.exception.message)
+
+    def test_a_repository_name_stays_latin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, self.assertRaises(ApiError) as ctx:
+            abr_v41.create_repository_record({"name": "Хранилище", "type": "local", "path": tmpdir})
         self.assertEqual(ctx.exception.code, "invalid_repository")
-        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_an_inventory_description_in_any_script_is_kept_and_stays_one_line(self) -> None:
+        record = abr_v41.create_inventory_record(
+            {
+                "name": "hv-main",
+                "type": "hyper-v",
+                "address": "192.168.10.10",
+                "username": "administrator",
+                "password": "secret",
+                "description": "Кластер Hyper-V",
+            }
+        )
+        self.assertEqual(record["description"], "Кластер Hyper-V")
+
+        with self.assertRaises(ApiError) as ctx:
+            abr_v41.edit_inventory_record(record["id"], {"description": "two\nlines"})
+        self.assertEqual(ctx.exception.code, "invalid_inventory")
+        self.assertIn("Inventory description must be one line without control characters", ctx.exception.message)
 
     def test_latin_repository_with_pathlike_fields_accepted(self) -> None:
         """No regression: paths/hosts with dots and slashes still pass."""

@@ -687,6 +687,11 @@ def _ensure_description_text(value: str | None, *, field: str, code: str) -> Non
     )
 
 
+def _description_value(payload: dict[str, Any]) -> str | None:
+    value = payload.get("description")
+    return None if value is None else str(value)
+
+
 def _validate_text_fields(
     payload: dict[str, Any],
     specs: tuple[tuple[str, str, int, bool], ...] | tuple[tuple[str, str, int, bool, bool], ...],
@@ -715,7 +720,6 @@ INVENTORY_TEXT_FIELDS = (
     ("username", "Inventory username", MAX_TEXT_LENGTH, False, True),
     ("password", "Inventory password", MAX_TEXT_LENGTH, True, True),
     ("token", "Inventory token", MAX_LONG_TEXT_LENGTH, True),
-    ("description", "Inventory description", MAX_LONG_TEXT_LENGTH, False),
 )
 
 REPOSITORY_TEXT_FIELDS = (
@@ -725,7 +729,6 @@ REPOSITORY_TEXT_FIELDS = (
     ("share", "Repository share", MAX_TEXT_LENGTH, False),
     ("username", "Repository username", MAX_TEXT_LENGTH, False),
     ("password", "Repository password", MAX_TEXT_LENGTH, True),
-    ("description", "Repository description", MAX_LONG_TEXT_LENGTH, False),
 )
 
 
@@ -1852,6 +1855,7 @@ def create_inventory_record(payload: dict[str, Any]) -> dict[str, Any]:
     _ensure(bool(name.strip()), 422, "invalid_inventory", "Inventory name is required")
     _ensure_ascii_name(name, field="Inventory name", code="invalid_inventory")
     _validate_text_fields(payload, INVENTORY_TEXT_FIELDS, code="invalid_inventory")
+    _ensure_description_text(_description_value(payload), field="Inventory description", code="invalid_inventory")
     _ensure(bool(address), 422, "invalid_inventory", "Inventory address is required")
     if inventory_type == "vsphere":
         _ensure(bool(username), 422, "invalid_inventory", "vSphere inventory requires username")
@@ -2053,6 +2057,7 @@ def _recheck_inventory_connection(record: dict[str, Any], *, refuse_untrusted_ce
 def edit_inventory_record(record_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     record = _inventory_record_for_update(record_id)
     _validate_text_fields(payload, INVENTORY_TEXT_FIELDS, code="invalid_inventory")
+    _ensure_description_text(_description_value(payload), field="Inventory description", code="invalid_inventory")
     normalized = dict(record)
     updates: dict[str, Any] = {}
     for field_name in ("name", "address", "port", "protocol", "username", "password", "description"):
@@ -2995,6 +3000,7 @@ def create_repository_record(
     _ensure(bool(name.strip()), 422, "invalid_repository", "Repository name is required")
     _ensure_ascii_name(name, field="Repository name", code="invalid_repository")
     _validate_text_fields(payload, REPOSITORY_TEXT_FIELDS, code="invalid_repository")
+    _ensure_description_text(_description_value(payload), field="Repository description", code="invalid_repository")
     _ensure(repo_type in REPO_TYPES, 422, "invalid_repository", "Repository type must be one of: local, nfs, smb, s3", repo_type=repo_type)
     s3_config: dict[str, Any] | None = None
     if repo_type == "smb" and address and (not server or not share):
@@ -3141,6 +3147,7 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
     repository_mounts.refuse_path_edit(record, payload)
     original_path = str(record.get("path") or "")
     _validate_text_fields(payload, REPOSITORY_TEXT_FIELDS, code="invalid_repository")
+    _ensure_description_text(_description_value(payload), field="Repository description", code="invalid_repository")
     updated = _json_clone(record)
     changed = False
     previous_immutability: dict[str, Any] | None = None

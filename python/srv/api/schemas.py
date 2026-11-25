@@ -980,7 +980,7 @@ class CreateInventoryRequest(_LenientModel):
     password: LaxStr | None = None
     token: LaxStr | None = None
     insecure: LaxBool | None = Field(default=None, description="true accepts the server's certificate without checking it; false, null or omitted checks it")
-    description: LaxStr | None = None
+    description: LaxStr | None = Field(default=None, description="Free text in any script, one line without control characters")
     api: LaxStr | None = Field(default=None, description="vSphere only: how disks are read and written, vddk (the VMware VDDK) or soap (the vSphere SOAP API through abr-vmdk-tool); inherit or omitted uses the server-wide API (GET /system/vsphere)")
     transport: LaxStr | None = Field(default=None, description="The same as api (its earlier name); give one of them")
     vddk_library: LaxStr | None = Field(default=None, description="vSphere only: the full path of the VDDK library file on the backup server, which must export VixDiskLib_InitEx, or librevddk for the LibreVDDK library of the server; inherit, empty or omitted uses the server-wide one")
@@ -995,7 +995,7 @@ class UpdateInventoryRequest(_LenientModel):
     password: LaxStr | None = None
     token: LaxStr | None = None
     insecure: LaxBool | None = Field(default=None, description=f"{INSECURE}; {OMITTED_KEEPS}")
-    description: LaxStr | None = None
+    description: LaxStr | None = Field(default=None, description="Free text in any script, one line without control characters")
     api: LaxStr | None = Field(default=None, description=f"vSphere only: vddk or soap, or inherit to use the server-wide API; {OMITTED_KEEPS}")
     transport: LaxStr | None = Field(default=None, description="The same as api (its earlier name); give one of them")
     vddk_library: LaxStr | None = Field(default=None, description=f"vSphere only: the full path of a VDDK library file on the backup server, librevddk for the LibreVDDK library of the server, or inherit (or empty) to use the server-wide one; {OMITTED_KEEPS}")
@@ -1024,7 +1024,7 @@ class CreateRepositoryRequest(_LenientModel):
     share: LaxStr | None = Field(default=None, description=REPOSITORY_SHARE)
     username: LaxStr | None = Field(default=None, description=REPOSITORY_USERNAME)
     password: LaxStr | None = Field(default=None, description=REPOSITORY_PASSWORD)
-    description: LaxStr | None = None
+    description: LaxStr | None = Field(default=None, description="Free text in any script, one line without control characters")
     s3: Annotated[SkipValidation[S3Request] | None, _checked_booleans(S3Request)] = None
     bucket: LaxStr | None = None
     prefix: LaxStr | None = None
@@ -1054,7 +1054,7 @@ class UpdateRepositoryRequest(_LenientModel):
     share: LaxStr | None = Field(default=None, description=REPOSITORY_SHARE)
     username: LaxStr | None = Field(default=None, description=REPOSITORY_USERNAME)
     password: LaxStr | None = Field(default=None, description=REPOSITORY_PASSWORD)
-    description: LaxStr | None = None
+    description: LaxStr | None = Field(default=None, description="Free text in any script, one line without control characters")
     s3: Annotated[SkipValidation[S3Request] | None, _checked_booleans(S3Request)] = None
     bucket: LaxStr | None = None
     prefix: LaxStr | None = None

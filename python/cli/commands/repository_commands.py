@@ -279,7 +279,7 @@ class RepositoryCommands:
             "Hyper-V hosts open it with: user, DOMAIN\\user or user@domain (with --path, the inventory's when there is none)",
         )
         add_secret_argument(add, "--password", env_var=REPO_PASSWORD_ENV_VAR, help_text="Repository password")
-        add.add_argument("--description", help="Repository description")
+        add.add_argument("--description", help="Repository description: free text in any script, one line")
         add.add_argument("--bucket", help="S3 bucket name")
         add.add_argument("--prefix", help="S3 key prefix inside the bucket")
         add.add_argument("--region", help="S3 region")
@@ -429,7 +429,7 @@ class RepositoryCommands:
         edit.add_argument("--share", help="Updated remote repository share/export, or an SMB repository's share")
         edit.add_argument("--username", help="Updated repository username (\"\" for an SMB repository's share: the inventory's account)")
         add_secret_argument(edit, "--password", env_var=REPO_PASSWORD_ENV_VAR, help_text="Updated repository password")
-        edit.add_argument("--description", help="Updated repository description")
+        edit.add_argument("--description", help="Updated repository description: free text in any script, one line")
         edit.add_argument("--bucket", help="Updated S3 bucket name")
         edit.add_argument("--prefix", help="Updated S3 key prefix")
         edit.add_argument("--region", help="Updated S3 region")
