@@ -8,6 +8,9 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
+from pymongo.errors import ConnectionFailure
+
+from ..db import db_manager
 from .mongo_db_wrapper import TASKS, TASK_LOCK, claim_task, load_queued_tasks, persist_task
 from ..services import backup_copy, notification_detectors, replication_service
 from ..services.backup_catalog import discard_unregistered_output, register_backup_from_completed_task
@@ -22,6 +25,10 @@ UNRECORDED_RETRY_SECONDS = 30
 
 def _catalog_unavailable(exc: BaseException) -> bool:
     return getattr(exc, "code", None) == CATALOG_UNAVAILABLE
+
+
+def _catalog_unreachable(exc: BaseException) -> bool:
+    return isinstance(exc, ConnectionFailure) or _catalog_unavailable(exc)
 
 
 def _refresh_backup_decision(task: dict[str, object]) -> dict[str, object]:
@@ -113,6 +120,7 @@ class TaskProcessPool:
         self._futures_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._poller: threading.Thread | None = None
+        self._catalog_outage_reported = False
         self._unrecorded: set[str] = set()
         self._unrecorded_lock = threading.Lock()
         self._unrecorded_retry_at = 0.0
@@ -161,7 +169,9 @@ class TaskProcessPool:
             try:
                 self._dispatch_available_work()
             except Exception as exc:
-                logger.exception("Unexpected error in poll loop: %s", exc)
+                self._report_dispatch_error(exc)
+            if self._catalog_outage_reported and db_manager.catalog_answers():
+                self._catalog_outage_reported = False
             try:
                 self._retry_unrecorded_outcomes()
             except Exception as exc:
@@ -169,6 +179,19 @@ class TaskProcessPool:
             finally:
                 self._stop_event.wait(self._poll_interval_seconds)
         logger.debug("Task poller thread exiting.")
+
+    def _report_dispatch_error(self, exc: Exception) -> None:
+        if not _catalog_unreachable(exc):
+            logger.exception("Unexpected error in poll loop: %s", exc)
+            return
+        if self._catalog_outage_reported:
+            return
+        self._catalog_outage_reported = True
+        logger.error(
+            "The task pool cannot read the queued tasks: the catalog database is unreachable (%s). Queued tasks "
+            "wait; it keeps trying and logs nothing more about it until the database answers again",
+            type(exc).__name__,
+        )
 
     def _dispatch_available_work(self) -> None:
         available_slots, running_backups, busy_vm_keys = self._capacity_snapshot()

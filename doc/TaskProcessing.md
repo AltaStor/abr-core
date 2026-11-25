@@ -167,6 +167,8 @@ This is like a dispatcher standing beside the queue and repeatedly asking:
 - "Which workers are free?"
 - "Is there work waiting?"
 
+When the catalog database cannot be reached, the loop logs one line, "The task pool cannot read the queued tasks: the catalog database is unreachable (...)", and nothing more while the outage lasts; queued tasks wait. The database layer announces the outage once as well, and the database calls that fail during it are logged only at debug level; it logs when the database answers again, and a later outage is logged once more. Any other error in the loop is logged with its traceback every time, as before.
+
 ### `_dispatch_available_work()`
 
 At [task_pool.py](/path/to/backup-server/python/srv/core/task_pool.py#L61)
