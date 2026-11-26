@@ -1536,6 +1536,90 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(command[command.index("--transport") + 1], "nbdssl")
         self.assertIn("Disks are read over VDDK", [update.get("message") for update in updates])
 
+    def _quiesced_snapshot_on_its_own_delta(self) -> None:
+        default_change_ids = FakeVCenterNode.snapshot_change_ids
+        self.addCleanup(setattr, FakeVCenterNode, "snapshot_change_ids", default_change_ids)
+        FakeVCenterNode.snapshot_change_ids = [
+            {**default_change_ids[0], "datastore_path": "[datastore1] demo-vm/demo-vm-000002.vmdk"}
+        ]
+
+    def test_a_soap_backup_names_the_disk_by_its_base_file_when_the_snapshot_holds_its_own_delta(self) -> None:
+        self._register_vcenter_hypervisor()
+        self._quiesced_snapshot_on_its_own_delta()
+
+        result = self._run_backup("task-soap-vss", lambda update: None, vsphere_transport="soap")
+
+        self.assertEqual(result["status"], "completed", result)
+        [command] = [command for command in self.tool_commands if "backup" in command]
+        self.assertEqual(command[command.index("--vmdk") + 1], "[datastore1] demo-vm/demo-vm.vmdk")
+        self.assertEqual(command[command.index("--snapshot") + 1], "snapshot-456")
+
+    def test_a_vddk_backup_still_opens_the_snapshot_disk_file(self) -> None:
+        self._register_vcenter_hypervisor()
+        self._quiesced_snapshot_on_its_own_delta()
+
+        result = self._run_backup("task-vddk-vss", lambda update: None)
+
+        self.assertEqual(result["status"], "completed", result)
+        [command] = [command for command in self.tool_commands if "backup" in command]
+        self.assertEqual(command[command.index("--vmdk") + 1], "[datastore1] demo-vm/demo-vm-000002.vmdk")
+
+    def test_a_soap_incremental_names_the_disk_by_its_base_file_when_the_snapshot_holds_its_own_delta(self) -> None:
+        self._register_vcenter_hypervisor()
+        self._quiesced_snapshot_on_its_own_delta()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            previous = pathlib.Path(temp_dir) / "demo-vm" / "task-prev"
+            previous.mkdir(parents=True)
+            parent_manifest = previous / "manifest.json"
+            parent_manifest.write_text(
+                json.dumps(
+                    {
+                        "format_version": 1,
+                        "operation": "vm-backup",
+                        "vm_name": "demo-vm",
+                        "vm_external_id": "vm-uuid-1",
+                        "created_at": "2026-04-20T09:00:00+00:00",
+                        "disks": [
+                            {
+                                "index": 1,
+                                "datastore_path": "[datastore1] demo-vm/demo-vm.vmdk",
+                                "uuid": "disk-uuid-1",
+                                "change_id": "parent-change-001",
+                                "destination_path": "",
+                                "abr_path": str(previous),
+                                "abr_backup_name": "01-demo-vm.vmdk",
+                                "storage_mode": "local",
+                                "store_mode": "full",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            result = self._run_backup(
+                "task-soap-vss-incremental",
+                lambda update: None,
+                vsphere_transport="soap",
+                incremental=True,
+                destination_dir=temp_dir,
+                parent_manifest_path=str(parent_manifest),
+            )
+
+        self.assertEqual(result["status"], "completed", result)
+        [command] = [command for command in self.tool_commands if "backup" in command]
+        self.assertEqual(command[command.index("--type") + 1], "incremental")
+        self.assertEqual(command[command.index("--vmdk") + 1], "[datastore1] demo-vm/demo-vm.vmdk")
+
+    def test_disk_path_for_tool_takes_the_base_file_only_over_soap(self) -> None:
+        from python.srv.plugins.vcenter.vcenter_backup import disk_path_for_tool
+
+        snapshot, base = "[ds] vm/vm-000002.vmdk", "[ds] vm/vm.vmdk"
+        self.assertEqual(disk_path_for_tool("soap", snapshot_path=snapshot, base_path=base), base)
+        self.assertEqual(disk_path_for_tool("vddk", snapshot_path=snapshot, base_path=base), snapshot)
+        self.assertEqual(disk_path_for_tool(None, snapshot_path=snapshot, base_path=base), snapshot)
+        self.assertEqual(disk_path_for_tool("soap", snapshot_path=snapshot, base_path=""), snapshot)
+
     def test_a_backup_puts_its_snapshot_name_on_the_task_and_takes_it_off_again(self) -> None:
         self._register_vcenter_hypervisor()
         updates: list[dict[str, object]] = []

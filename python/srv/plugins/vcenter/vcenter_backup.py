@@ -999,6 +999,12 @@ def _build_vddk_args(
     return args
 
 
+def disk_path_for_tool(api: str | None, *, snapshot_path: str, base_path: str) -> str:
+    if api == SOAP and base_path:
+        return base_path
+    return snapshot_path
+
+
 def _build_backup_command(
     *,
     tool_path: Path,
@@ -2027,6 +2033,11 @@ def run_vcenter_backup(
                 )
                 for disk in live_disks
             }
+            live_base_paths = {
+                str(disk.get("uuid") or ""): str(disk.get("datastore_path") or "")
+                for disk in live_disks
+                if disk.get("uuid") and disk.get("datastore_path")
+            }
 
             disks = requested_disks or _get_discovered_vm_disks(str(task["hypervisor_id"]), vm_id)
             if not disks:
@@ -2412,7 +2423,11 @@ def run_vcenter_backup(
                         if change_entry is not None
                         else ""
                     )
-                    utility_datastore_path = snapshot_datastore_path or datastore_path
+                    utility_datastore_path = disk_path_for_tool(
+                        vsphere_transport,
+                        snapshot_path=snapshot_datastore_path or datastore_path,
+                        base_path=live_base_paths.get(uuid) or datastore_path,
+                    )
                     if query_changed_areas_only and not disk_key:
                         raise VCenterBackupError(
                             f"Snapshot did not return a disk key for disk {datastore_path or uuid or index}"
@@ -2915,7 +2930,11 @@ def run_vcenter_backup(
                         or change_id_by_datastore_path.get(datastore_path)
                         or change_id_by_index.get(index)
                     )
-                    transfer_datastore_path = str((snapshot_entry or {}).get("datastore_path") or "") or datastore_path
+                    transfer_datastore_path = disk_path_for_tool(
+                        vsphere_transport,
+                        snapshot_path=str((snapshot_entry or {}).get("datastore_path") or "") or datastore_path,
+                        base_path=live_base_paths.get(uuid) or datastore_path,
+                    )
                     live_snapshot_datastore_path = live_disk_paths.get(datastore_path, datastore_path)
                     if not is_virtual_center and not formatted_vm_moref:
                         transfer_datastore_path = live_snapshot_datastore_path
