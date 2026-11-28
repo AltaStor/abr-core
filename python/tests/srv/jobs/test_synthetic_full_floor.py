@@ -85,14 +85,66 @@ class SyntheticFullFloorTests(unittest.TestCase):
         self.assertEqual(error.status_code, 422)
         self.assertEqual(JOBS[job["id"]]["synthetic_full_schedule"]["every"], "1d")
 
-    def test_the_active_full_and_the_regular_schedule_keep_their_own_rules(self) -> None:
+    def test_the_regular_schedule_keeps_any_interval(self) -> None:
         job = self._create("plain", None)
 
-        edited = abr_v41.edit_job_record(
-            job["id"], {"active_full_schedule": {"type": "periodic", "every": "12h"}, "schedule": {"type": "periodic", "every": "15m"}}
-        )
+        edited = abr_v41.edit_job_record(job["id"], {"schedule": {"type": "periodic", "every": "15m"}})
 
-        self.assertEqual((edited["active_full_schedule"]["every"], edited["schedule"]["every"]), ("12h", "15m"))
+        self.assertEqual(edited["schedule"]["every"], "15m")
+
+    def _create_with(self, name: str, **schedules: dict) -> dict:
+        payload = {"name": name, "vms": ["vc-01"], "inventory_id": self.inventory["id"], "repo_id": "local", "active_full_schedule": FULL}
+        payload.update(schedules)
+        return abr_v41.create_backup_job(payload)
+
+    def test_an_active_full_or_a_verify_more_often_than_daily_is_refused_and_not_made(self) -> None:
+        for key, reason in (("active_full_schedule", "An active full makes a whole new full backup"), ("verify_schedule", "A verify reads the backup chain")):
+            for every in ("5m", "1h", "12h", "23h"):
+                with self.subTest(key=key, every=every):
+                    error = self._refused(lambda key=key, every=every: self._create_with(f"{key}-{every}", **{key: {"type": "periodic", "every": every}}))
+
+                    self.assertEqual((error.status_code, error.code), (422, "invalid_schedule"))
+                    self.assertEqual(error.message, f"{reason}, so it runs at most once a day: every must be at least 1d, not {every}")
+        self.assertEqual(list(JOBS.values()), [])
+
+    def test_daily_or_rarer_active_fulls_and_verifies_are_taken(self) -> None:
+        for key in ("active_full_schedule", "verify_schedule"):
+            for name, schedule in (
+                ("1d", {"type": "periodic", "every": "1d"}),
+                ("1440m", {"type": "periodic", "every": "1440m"}),
+                ("daily", {"type": "daily", "time": "03:00"}),
+                ("weekly", {"type": "weekly", "days": ["sunday"], "time": "03:00"}),
+            ):
+                with self.subTest(key=key, name=name):
+                    self.assertEqual(self._create_with(f"{key}-{name}", **{key: schedule})["name"], f"{key}-{name}")
+
+    def test_job_edit_refuses_a_shorter_active_full_or_verify_and_keeps_the_job(self) -> None:
+        job = self._create_with("edit", verify_schedule={"type": "periodic", "every": "7d"})
+        for key in ("active_full_schedule", "verify_schedule"):
+            with self.subTest(key=key):
+                before = JOBS[job["id"]][key]["every"]
+
+                error = self._refused(lambda key=key: abr_v41.edit_job_record(job["id"], {key: {"type": "periodic", "every": "5m"}}))
+
+                self.assertEqual(error.code, "invalid_schedule")
+                self.assertEqual(JOBS[job["id"]][key]["every"], before)
+
+    def test_a_job_stored_with_a_shorter_interval_still_takes_other_edits(self) -> None:
+        job = self._create_with("stored")
+        JOBS[job["id"]]["active_full_schedule"] = {**JOBS[job["id"]]["active_full_schedule"], "every": "5m", "interval_minutes": 5}
+
+        edited = abr_v41.edit_job_record(job["id"], {"description": "kept"})
+
+        self.assertEqual((edited["description"], edited["active_full_schedule"]["every"]), ("kept", "5m"))
+
+    def test_a_backup_copy_job_refuses_a_shorter_active_full_or_verify(self) -> None:
+        self._create("Nightly", None)
+        for key in ("active_full_schedule", "verify_schedule"):
+            with self.subTest(key=key):
+                schedules = {"active_full_schedule": FULL, key: {"type": "periodic", "every": "5m"}}
+                error = self._refused(lambda schedules=schedules: abr_v41.create_backup_copy_job({"name": "Copy", "source_jobs": ["Nightly"], "repo": "Copies", **schedules}))
+
+                self.assertEqual(error.code, "invalid_schedule")
 
     def test_a_backup_copy_job_has_the_same_floor(self) -> None:
         self._create("Nightly", None)

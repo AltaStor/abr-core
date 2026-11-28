@@ -4873,17 +4873,22 @@ def _schedule_from_request(raw: Any) -> dict[str, Any] | None:
     return _ensure_known_timezone(normalize_schedule_payload(raw))
 
 
-MIN_SYNTHETIC_FULL_MINUTES = 24 * 60
+MIN_WHOLE_RUN_MINUTES = 24 * 60
+WHOLE_RUN_REASONS = {
+    "synthetic_full_schedule": "A synthetic full rewrites the whole chain",
+    "active_full_schedule": "An active full makes a whole new full backup",
+    "verify_schedule": "A verify reads the backup chain",
+}
 
 
-def _synthetic_schedule_from_request(raw: Any) -> dict[str, Any] | None:
+def _daily_schedule_from_request(raw: Any, key: str) -> dict[str, Any] | None:
     schedule = _schedule_from_request(raw)
     if isinstance(schedule, dict) and schedule.get("kind") == "periodic":
         _ensure(
-            int(schedule.get("interval_minutes") or 0) >= MIN_SYNTHETIC_FULL_MINUTES,
+            int(schedule.get("interval_minutes") or 0) >= MIN_WHOLE_RUN_MINUTES,
             422,
             "invalid_schedule",
-            f"A synthetic full rewrites the whole chain, so it runs at most once a day: every must be at least 1d, not {schedule.get('every')}",
+            f"{WHOLE_RUN_REASONS[key]}, so it runs at most once a day: every must be at least 1d, not {schedule.get('every')}",
             every=schedule.get("every"),
         )
     return schedule
@@ -5357,7 +5362,7 @@ def verify_settings_from_request(
         if raw is None or (isinstance(raw, str) and raw.strip().lower() in {"", "none", "off"}):
             schedule = None
         else:
-            schedule = _schedule_from_request(raw)
+            schedule = _daily_schedule_from_request(raw, "verify_schedule")
             _ensure(
                 str((schedule or {}).get("kind") or "") != "weekly" or bool(_schedule_weekdays(schedule)),
                 422,
@@ -5479,8 +5484,8 @@ def create_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
     gfs["enabled"] = _coerce_gfs_enabled(raw_gfs.get("enabled") if isinstance(raw_gfs, dict) else None)
     active_full_days = _normalize_day_list(payload.get("active_full_days") or _split_csv(payload.get("active_full_days_csv")))
     synthetic_full_days = _normalize_day_list(payload.get("synthetic_full_days") or _split_csv(payload.get("synthetic_full_days_csv")))
-    active_full_schedule = _schedule_from_request(payload.get("active_full_schedule"))
-    synthetic_full_schedule = _synthetic_schedule_from_request(payload.get("synthetic_full_schedule"))
+    active_full_schedule = _daily_schedule_from_request(payload.get("active_full_schedule"), "active_full_schedule")
+    synthetic_full_schedule = _daily_schedule_from_request(payload.get("synthetic_full_schedule"), "synthetic_full_schedule")
     if "active_full_schedule" in payload and not _schedule_weekdays(active_full_schedule):
         active_full_days = []
     if "synthetic_full_schedule" in payload and not _schedule_weekdays(synthetic_full_schedule):
@@ -5601,8 +5606,8 @@ def create_backup_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
     gfs["enabled"] = _coerce_gfs_enabled(raw_gfs.get("enabled") if isinstance(raw_gfs, dict) else payload.get("gfs_enabled"))
     active_full_days = _normalize_day_list(payload.get("active_full_days") or ())
     synthetic_full_days = _normalize_day_list(payload.get("synthetic_full_days") or ())
-    active_full_schedule = _schedule_from_request(payload.get("active_full_schedule"))
-    synthetic_full_schedule = _synthetic_schedule_from_request(payload.get("synthetic_full_schedule"))
+    active_full_schedule = _daily_schedule_from_request(payload.get("active_full_schedule"), "active_full_schedule")
+    synthetic_full_schedule = _daily_schedule_from_request(payload.get("synthetic_full_schedule"), "synthetic_full_schedule")
     if "active_full_schedule" in payload and not _schedule_weekdays(active_full_schedule):
         active_full_days = []
     if "synthetic_full_schedule" in payload and not _schedule_weekdays(synthetic_full_schedule):
@@ -5937,8 +5942,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     for schedule_key, days_key, next_run_key in EXECUTION_SCHEDULE_FIELDS:
         if schedule_key not in payload:
             continue
-        read = _synthetic_schedule_from_request if schedule_key == "synthetic_full_schedule" else _schedule_from_request
-        schedule_value = read(payload[schedule_key])
+        schedule_value = _daily_schedule_from_request(payload[schedule_key], schedule_key)
         updated[schedule_key] = schedule_value
         updated[next_run_key] = _execution_schedule_next_run(schedule_value)
         updated[days_key] = _schedule_weekdays(schedule_value)
