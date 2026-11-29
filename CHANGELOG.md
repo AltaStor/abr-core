@@ -2,6 +2,78 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Added
+
+- Proxmox VE backup and recovery: full and incremental backups of the VMs of a Proxmox VE 9 cluster, taken by vzdump
+  through AltaStor's backup provider, with incrementals from the dirty bitmaps PVE keeps for the disks of a running VM;
+  synthetic fulls, backup copies and retention as for VMware and Hyper-V; recovery to a new VM or in place, with target
+  node, storage and bridge mapping.
+  Containers are not backed up.
+  The provider and its data movers, abr-nbd-tool and nbdkit-abr-plugin (built in the `abr-disk-tools` repository), come
+  in the abr-pve-backup package, which the backup server installs on every node that lacks it or has an older one, from
+  `tools/abr-pve-backup/` or `ALTASTOR_PVE_PACKAGE_PATH`.
+  The backup server reaches the nodes through the PVE API on TCP 8006 and over SSH on TCP 22, and the nodes reach the
+  repository themselves: S3 with an access key of its own, SMB, or a local repository shared over SMB.
+  A session keeps the UPID of its PVE task and follows the task again after a server restart, also one the server was
+  starting when it stopped.
+  See `doc/ProxmoxBackup.md`.
+  Needs abr-disk-tools with the `empty` command at `ALTASTOR_DISK_TOOL_PATH`, and the abr-pve-backup package.
+- Proxmox VE inventories: `abr inventory add --type proxmox-ve --username root@pam` takes root's password once, from
+  `ABR_INVENTORY_PASSWORD` or a prompt, and sets the cluster up over SSH.
+  The setup installs AltaStor's own SSH key, limited to the backup server's address, with the node helper
+  `abr-node-helper` as its forced command; pins the nodes' host keys and the API's certificates; and creates the PVE
+  user `abr@pve` with role `AltaStorBackup` and an API token per inventory.
+  It also installs the abr-pve-backup package and adds the backup storage `abr` on every node.
+  The password is not kept, a first setup that fails takes its key and token back, and a cluster or a node of one that
+  is added already is refused before anything on it changes.
+  `abr inventory edit --password` sets the cluster up again with the same key, `abr inventory rescan` reads the nodes
+  that joined and renewed certificates without the password, and `abr inventory remove` takes the token and key back
+  and reports what it could not take back as `warnings`.
+  The key runs only the helper's commands, and a run's secrets, the repository's keys and the encryption key, reach the
+  run's task over an SSH channel the backup server keeps open, never through a file or a command line on the node.
+  The SSH key and the token are encrypted at rest and masked in the API.
+  New Python dependency `paramiko`.
+- Proxmox VE backups run vzdump on the `abr` storage, one at a time per node, with fleecing images on the VM's own
+  storage; up to `ALTASTOR_PVE_PARALLEL_DISKS` disks of a VM are read at a time, and a run file expires
+  `ALTASTOR_PVE_RUN_FILE_MINUTES` after the backup server wrote it.
+  The free space on the fleecing storage is checked before vzdump starts: a backup without room for the VM's disks on
+  thick LVM or on ZFS that is not sparse is refused, and on a thin storage it starts with a warning, unless less than
+  `ALTASTOR_PVE_FLEECING_MIN_FREE_MIB` is free.
+  The TPM state and a disk whose bitmap PVE lost, through a restart, a stop or a migration that moved the disk, are
+  backed up in full within the incremental; an EFI disk is backed up incrementally like the others.
+  A vzdump run that succeeded in a session that failed afterwards makes the next backup a full, since PVE moved the
+  bitmaps on with it.
+  A stopped VM that has not run since its previous backup gets a restore point without changes, an empty incremental of
+  each disk written by the backup server, instead of a vzdump run that reads its disks in full;
+  `--unchanged-stopped-vm full` on `abr job create|edit` (`pve_unchanged_stopped_vm`) runs vzdump every time.
+  `--bandwidth-limit` (`pve_bandwidth_limit`) caps how fast a backup reads, in MiB/s, split evenly among the disks read
+  at a time.
+- Proxmox VE recovery restores each disk from its newest full backup and the incrementals on top of it, which nbdkit
+  serves on a kernel NBD device of the node for PVE's `qemu-img` to write; the node's `nbd` module and a free NBD device
+  are checked before anything starts.
+  `abr restore start` takes a node as `--target-host`, storages as `--datastore`, `--datastore-map` and
+  `--disk-datastore`, and bridges as `--network-map` and `--nic-network`.
+  A new VM gets the cluster's next free VMID, new MAC addresses and a new SMBIOS uuid, a name PVE cannot take is
+  refused when the restore is requested (`invalid_restore`), and a restore to a new VM that fails or is stopped removes
+  it.
+  An in-place restore turns the VM off and restores over it, each disk on the storage it is on now, and is refused
+  while the VM is protected or locked, or when it is no longer named as at the backup.
+  A physical disk, which no storage holds, is left as it is in place and written to a volume of a new VM, with a
+  warning.
+
+### Fixed
+
+- Retention could delete the expired restore points of a chain a restore was reading, and the restore lost its data
+  midway.
+  Retention now skips a chain while a restore session is queued or running for one of its points, and says so in its
+  report; `abr backup delete` refuses such a chain with `409 backup_chain_in_use`, as it does during a replication.
+- A synthetic full or a backup copy of a chain in which a disk was backed up in full within an incremental, such as a
+  vCenter disk that was resized or had no CBT baseline, merged that disk's backups from before its full one, which a
+  merge refuses.
+  Each disk's chain now starts at its newest full backup, and a backup copy stores such a disk whole.
+
 ## v26.11 (2026-11-27)
 
 This release backs up and recovers Hyper-V VMs, copies restore points with backup copy jobs and keeps replica VMs up to

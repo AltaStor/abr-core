@@ -89,6 +89,16 @@ def _backup_copy_rows(view: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _bandwidth_limit(value: str) -> int:
+    try:
+        limit = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a whole number of MiB/s") from None
+    if limit < 0:
+        raise argparse.ArgumentTypeError("the bandwidth limit cannot be negative")
+    return limit
+
+
 REPLICATION_HIDDEN_KEYS = frozenset(
     {
         "storage_layout",
@@ -111,6 +121,7 @@ REPLICATION_HIDDEN_KEYS = frozenset(
         "effective_transport",
         "encryption",
         "guest_consistency",
+        "unchanged_stopped_vm",
         "backup_copy",
         "source_job",
     }
@@ -533,6 +544,24 @@ class JobCommands:
                     "Hyper-V only: recovery checkpoint consistency. application quiesces a running guest "
                     "through VSS and falls back to crash-consistent when it cannot (default), unless "
                     "--on-quiesce-failure is fail; crash never involves the guest"
+                ),
+            )
+            parser.add_argument(
+                "--unchanged-stopped-vm",
+                choices=("skip", "full"),
+                help=(
+                    "Proxmox VE only: a stopped VM that has not run since its previous backup. skip records a "
+                    "restore point without changes instead of reading its disks (default); full backs it up with "
+                    "vzdump every time, which reads a stopped VM's disks in full"
+                ),
+            )
+            parser.add_argument(
+                "--bandwidth-limit",
+                type=_bandwidth_limit,
+                metavar="MIB",
+                help=(
+                    "Proxmox VE only: the most a backup reads in MiB/s, split evenly among the disks backed up at a "
+                    "time; 0 removes the limit"
                 ),
             )
         if include_policy_flags:

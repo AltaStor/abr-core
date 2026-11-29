@@ -702,6 +702,13 @@ Hyper-V jobs follow the same schedule rules: a full backup, then incrementals fr
 Example: 
 abr job create --name "HV nightly" --inventory "hv-cluster" --vms "sql-01,web-01" --repository "repo-01" --schedule daily --time "22:00" --retention-days 14 --guest-consistency application 
 
+Proxmox VE jobs follow the same schedule rules: a full backup, then incrementals from the dirty bitmaps PVE keeps for each disk of a running VM (see doc/ProxmoxBackup.md). A disk whose bitmap PVE lost, after the VM was restarted, stopped or migrated, and the TPM state are backed up in full within the incremental. PVE keeps no bitmap for a stopped VM, so vzdump reads its disks in full every time
+• --unchanged-stopped-vm <skip|full> sets what a backup does with a stopped VM that has not run since its previous backup: it was stopped then, is on the same node, its configuration and firewall settings are unchanged, and the node's task history shows only backups of it since. skip (the default) records a restore point without changes, an empty incremental of each disk, instead of reading the disks; full backs it up with vzdump every time. When any of these cannot be shown, the backup runs vzdump
+• --bandwidth-limit <MiB/s> caps how fast a backup reads, split evenly among the disks it backs up at a time, since each disk is read by a process of its own; 0 removes the limit. A restore is not limited: PVE applies its datacenter restore limit to its own backups only.
+
+Example: 
+abr job create --name "PVE nightly" --inventory "pve-cluster" --vms "101,web-01" --repository "s3-repo" --schedule daily --time "22:00" --retention-days 14 --active-full-schedule monthly --active-full-day-of-month 1 --active-full-time 02:00 --unchanged-stopped-vm skip 
+
 abr job create-copy 
 
 Description: Clone an existing job configuration. The copied job receives a new ID and name while preserving inventory, selected VMs, repository, schedule configuration, schedule enabled/disabled state, and existing backup options. Optional repository, schedule, and retention overrides are still accepted for compatibility. 
@@ -975,6 +982,12 @@ abr restore start --backup <backup-id> [--vm <name-or-id>] --target-inventory <n
 
 Legacy compatibility:
 abr restore start --point-id <id> [--name <new-name>] [--target-inventory <name>] [--target-host <host>] [--target-datastore <name>] [--network-map <src=dst>] [--nic-network <adapter=dst>] [--datastore-map <src=dst>] [--disk-datastore <disk=dst>] [--repo <name>] [--power-on] [--in-place] [--force] [--wait] 
+
+Proxmox VE restore points:
+A Proxmox VE restore point goes back to a Proxmox VE inventory. --target-host names a node, --datastore and --datastore-map name storages that hold VM disks on that node, --disk-datastore takes a disk's config key (scsi0, efidisk0, tpmstate0), and --network-map and --nic-network map the bridges of the adapters (net0, net1). PVE restores the VM from the configuration its backup recorded, and each disk from its newest full backup and the incrementals on top of it.
+• A new VM gets the cluster's next free VMID, new MAC addresses and a new SMBIOS uuid. Its name must suit PVE: letters, digits and hyphens, in parts separated by dots, up to 63 characters. A restore to a new VM that fails or is stopped removes the VM it had created.
+• An in-place restore turns the VM off and restores over it, keeping its VMID, MAC addresses and SMBIOS uuid, with each disk on the storage the VM keeps it on now. PVE removes the VM's disks before it writes the restored ones, so an in-place restore that fails leaves the VM without them; restore it again. It is refused while the VM is protected or locked, and when the VM with the backup's VMID is no longer named as it was at the backup.
+• The storage decides how a restored disk is provisioned, so a disk type is not applied.
 
 Targeted Restore Scenarios: 
  

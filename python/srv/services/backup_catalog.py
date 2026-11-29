@@ -1134,7 +1134,47 @@ def discard_unregistered_output(task: dict[str, Any]) -> bool:
     return removed_all
 
 
+def _follows_a_platform_task(record: dict[str, Any]) -> bool:
+    """A Proxmox VE backup or restore whose PVE task had started, or was being started: the task runs on in PVE without
+    the server, and the session follows it again when it runs once more, by its UPID or by looking for it."""
+    result = record.get("result") if isinstance(record.get("result"), dict) else {}
+    run = result.get("pve_run") if isinstance(result.get("pve_run"), dict) else {}
+    started = bool(run.get("upid")) or run.get("state") == "starting"
+    return str(record.get("task_type") or "") in ("backup", "restore") and started
+
+
+def _queue_again(record: dict[str, Any]) -> None:
+    updated = dict(record)
+    updated["status"] = "queued"
+    updated["updated_at"] = utc_now()
+    run = (updated.get("result") or {}).get("pve_run") or {}
+    restore = str(record.get("task_type") or "") == "restore"
+    kind = "restore" if restore else "vzdump"
+    if run.get("upid"):
+        message = (
+            f"The server stopped while {kind} task {run.get('upid')} ran on node {run.get('node')}; the session "
+            "follows that task again and " + ("finishes the restore" if restore else "registers its backup")
+        )
+    else:
+        message = (
+            f"The server stopped while the session started its {kind} task on node {run.get('node')}; the session "
+            "looks for that task and follows it, or starts again when it never started"
+        )
+    _append_task_log(updated, level="warn", message=message)
+    persist_task(updated)
+    logger.warning("Task %s was following a PVE task when the server last stopped; it runs again.", record.get("id"))
+
+
 def fail_interrupted_tasks() -> int:
+    running = [record for record in catalog_records(TASKS) if str(record.get("status") or "") == "running"]
+    for record in running:
+        if _follows_a_platform_task(record):
+            try:
+                _queue_again(record)
+            except Exception:
+                logger.exception("Could not queue task %s again; it is abandoned instead", record.get("id"))
+            else:
+                continue
     interrupted = [
         record
         for record in catalog_records(TASKS)

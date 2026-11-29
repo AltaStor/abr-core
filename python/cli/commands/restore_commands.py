@@ -80,6 +80,10 @@ class RestoreCommands:
                 "configuration on the --datastore volume even when --disk-datastore moves a disk elsewhere.\n"
                 "An in-place restore keeps the VM and replaces its disks; a Hyper-V VM with checkpoints is\n"
                 "refused, a VMware VM keeps its snapshots.\n\n"
+                "For Proxmox VE, --target-host names a node, --datastore and --datastore-map name storages\n"
+                "that hold VM disks there, and --network-map maps bridges; a new VM gets the next free VMID\n"
+                "and new MAC addresses. An in-place Proxmox VE restore turns the VM off and restores over\n"
+                "it; PVE removes its disks before it writes the restored ones.\n\n"
                 "Examples:\n"
                 '  abr restore start --restore-point <point-id> --new-name "sql-01-restored"\n'
                 '  abr restore start --backup <backup-id> --vm "sql-01" --target-inventory "vCenter-Prod" '

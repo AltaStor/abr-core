@@ -131,6 +131,8 @@ from python.srv.services.inventory_management import (
     inventory_type_from_record,
     normalize_inventory_type,
 )
+from python.srv.plugins.pve import inventory as pve_inventory
+from python.srv.plugins.pve.pve import vm_name_problem
 from python.srv.services import audit_service, replication_service
 from python.srv.services.backup_copy import (
     apply_copy_settings,
@@ -1854,6 +1856,13 @@ def create_inventory_record(payload: dict[str, Any]) -> dict[str, Any]:
     if inventory_type == "vsphere":
         _ensure(bool(username), 422, "invalid_inventory", "vSphere inventory requires username")
         _ensure(bool(password), 422, "invalid_inventory", "vSphere inventory requires password")
+    elif inventory_type == "proxmox-ve":
+        try:
+            pve_inventory.check_root_user(username)
+        except ValueError as exc:
+            raise api_error(422, "invalid_inventory", str(exc)) from exc
+        _ensure(bool(password), 422, "invalid_inventory", "Proxmox VE inventory requires root's password")
+        _ensure(not token, 422, "invalid_inventory", "Proxmox VE inventory takes no token: AltaStor creates its own")
     else:
         _ensure(bool(token or (username and password)), 422, "invalid_inventory", "Inventory requires either token or username/password")
     created_at = utc_now()
@@ -1931,6 +1940,9 @@ def create_inventory_record(payload: dict[str, Any]) -> dict[str, Any]:
             port=effective_port,
             reason=exc.reason,
         ) from exc
+    except pve_inventory.PveAlreadyRegisteredError as exc:
+        raise _already_registered_error(exc) from exc
+    record = pve_inventory.apply_setup(record, proof)
     try:
         record = _apply_inventory_identity(record, proof.get("identity") or {})
     except HyperVAlreadyRegisteredError as exc:
@@ -1955,7 +1967,7 @@ def _proof_of_connection(result: Any) -> dict[str, Any]:
     return result if isinstance(result, dict) else {}
 
 
-def _already_registered_error(exc: HyperVAlreadyRegisteredError) -> ApiError:
+def _already_registered_error(exc: HyperVAlreadyRegisteredError | pve_inventory.PveAlreadyRegisteredError) -> ApiError:
     return api_error(
         409,
         "inventory_already_registered",
@@ -2016,6 +2028,8 @@ def _recheck_inventory_connection(record: dict[str, Any], *, refuse_untrusted_ce
         updated["status_checked_at"] = checked_at
         updated["updated_at"] = checked_at
         return updated
+    except pve_inventory.PveAlreadyRegisteredError:
+        raise
     except Exception as exc:
         LOGGER.warning(
             "Could not re-check inventory %s after an edit: %s", record.get("id"), exc
@@ -2027,6 +2041,7 @@ def _recheck_inventory_connection(record: dict[str, Any], *, refuse_untrusted_ce
         return updated
     if not proof:
         return updated
+    updated = pve_inventory.apply_setup(updated, proof)
     updated = _apply_inventory_identity(updated, proof.get("identity") or {})
     updated["status"] = "available"
     updated["status_error"] = None
@@ -2069,7 +2084,7 @@ def edit_inventory_record(record_id: str, payload: dict[str, Any]) -> dict[str, 
         )
         try:
             normalized = _recheck_inventory_connection(normalized, refuse_untrusted_certificate=verifies and endpoint_or_tls_changed)
-        except HyperVAlreadyRegisteredError as exc:
+        except (HyperVAlreadyRegisteredError, pve_inventory.PveAlreadyRegisteredError) as exc:
             raise _already_registered_error(exc) from exc
     persist_hypervisor(normalized)
     return normalize_inventory_record(normalized)
@@ -2328,8 +2343,11 @@ def remove_inventory_record(record_id: str) -> dict[str, Any]:
             jobs=refs["jobs"],
             sessions=refs["tasks"],
         )
+    # A Proxmox VE cluster keeps the inventory's API token and SSH key until they are taken back.
+    warnings = pve_inventory.release(inventory) if inventory_type_from_record(inventory) == "proxmox-ve" else []
     delete_hypervisor(record_id)
-    return {"id": str(inventory.get("id") or record_id), "removed": True}
+    removed = {"id": str(inventory.get("id") or record_id), "removed": True}
+    return {**removed, "warnings": warnings} if warnings else removed
 
 
 def normalize_repository_record(record: dict[str, Any]) -> dict[str, Any]:
@@ -4946,8 +4964,12 @@ def _record_encryption_key(keys: list[dict[str, Any]], key: str) -> tuple[list[d
     return [*keys, {"key_id": next_id, "key": key}], next_id
 
 
+# A Proxmox VE backup's bandwidth limit, in MiB/s: 0 is none, and 1 TiB/s is beyond any link.
+MAX_BANDWIDTH_LIMIT_MIB = 1 << 20
+
 TASK_PARAMETER_CHOICES = {
     "hyperv_consistency": ("application", "crash"),
+    "pve_unchanged_stopped_vm": ("skip", "full"),
 }
 
 
@@ -4973,6 +4995,16 @@ def _validate_task_parameters(params: dict[str, Any], previous: dict[str, Any] |
             "task_parameters.compression_level must be an integer between 0 and 9",
         )
         result["compression_level"] = level
+    if result.get("pve_bandwidth_limit") is not None:
+        limit = _whole_number(result["pve_bandwidth_limit"])
+        _ensure(
+            limit is not None and 0 <= limit <= MAX_BANDWIDTH_LIMIT_MIB,
+            422,
+            "invalid_job",
+            "task_parameters.pve_bandwidth_limit must be a whole number of MiB/s between 0 and "
+            f"{MAX_BANDWIDTH_LIMIT_MIB}",
+        )
+        result["pve_bandwidth_limit"] = limit or None
 
     if "vsphere_transport" in result:
         try:
@@ -7132,6 +7164,13 @@ def apply_retention_to_chain(
             "run has finished"
         )
         return failures
+    restoring = _restores_reading(points)
+    if restoring:
+        report["skipped_reason"] = (
+            f"restore session {restoring[0]['id']} is reading this chain; its expired restore points go once that "
+            "restore has finished"
+        )
+        return failures
     unmounted = _point_repository_unmounted(points[-1])
     if unmounted:
         report["skipped_reason"] = unmounted
@@ -8880,17 +8919,42 @@ def _run_delete_session(
     return report
 
 
+def _restores_reading(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The restore sessions that are queued or running for a restore point of the chain these points make up: the
+    chain must keep its data until they have finished."""
+    point_ids = {str(point.get("id") or "") for point in points} - {""}
+    return [
+        task
+        for task in catalog_records(TASKS)
+        if isinstance(task, dict)
+        and str(task.get("task_type") or "") == "restore"
+        and _session_state(task) in _ACTIVE_SESSION_STATES
+        and str((task.get("parameters") if isinstance(task.get("parameters"), dict) else {}).get("point_id") or "")
+        in point_ids
+    ]
+
+
 def _ensure_chain_not_read(points: list[dict[str, Any]], backup_id: str, segment_id: str | None) -> None:
+    what = "segment" if segment_id is not None else "chain"
     reading = replication_service.sessions_reading(str(points[0].get("job_id") or ""), str(points[0].get("vm_id") or ""))
     _ensure(
         not reading,
         409,
         "backup_chain_in_use",
         f"Replication session {reading[0]['id'] if reading else ''} is reading the restore points of this backup "
-        f"chain to update its replica; delete the {'segment' if segment_id is not None else 'chain'} once that run "
-        "has finished",
+        f"chain to update its replica; delete the {what} once that run has finished",
         backup_id=backup_id,
         session_id=reading[0]["id"] if reading else None,
+    )
+    restoring = _restores_reading(points)
+    _ensure(
+        not restoring,
+        409,
+        "backup_chain_in_use",
+        f"Restore session {restoring[0]['id'] if restoring else ''} is reading the restore points of this backup "
+        f"chain; delete the {what} once that restore has finished",
+        backup_id=backup_id,
+        session_id=restoring[0]["id"] if restoring else None,
     )
 
 
@@ -9913,8 +9977,8 @@ def _capacity_bytes_from_disk_entry(disk: dict[str, Any]) -> int | None:
     return None
 
 
-_PLATFORM_LABELS = {"vsphere": "VMware", "hyper-v": "Hyper-V", "proxmox-ve": "Proxmox", "xcp-ng": "XCP-ng"}
-_POINT_KIND_TO_INVENTORY_TYPE = {"vcenter": "vsphere", "hyper-v": "hyper-v"}
+_PLATFORM_LABELS = {"vsphere": "VMware", "hyper-v": "Hyper-V", "proxmox-ve": "Proxmox VE", "xcp-ng": "XCP-ng"}
+_POINT_KIND_TO_INVENTORY_TYPE = {"vcenter": "vsphere", "hyper-v": "hyper-v", "proxmox-ve": "proxmox-ve"}
 
 
 def _point_inventory_type(point: dict[str, Any]) -> str | None:
@@ -9945,6 +10009,8 @@ def _restore_target_kind_matches(point: dict[str, Any], inventory: dict[str, Any
 _CSV_PATH = re.compile(r"^([A-Za-z]:\\ClusterStorage\\[^\\]+)(?:\\(.*))?$", re.IGNORECASE)
 _DRIVE_PATH = re.compile(r"^([A-Za-z]:)(?:\\(.*))?$")
 _UNC_PATH = re.compile(r"^(\\\\[^\\]+\\[^\\]+)(?:\\(.*))?$")
+# A Proxmox VE volume ID: a storage of two characters or more, which a Windows drive letter is not, and its volume.
+_PVE_VOLUME = re.compile(r"^([A-Za-z][A-Za-z0-9_.-]*[A-Za-z0-9]):([^/\\:]\S*)$")
 
 
 def _parse_windows_storage_path(raw: str) -> tuple[str | None, str | None, str | None]:
@@ -9970,6 +10036,9 @@ def _parse_windows_storage_path(raw: str) -> tuple[str | None, str | None, str |
 
 def _parse_datastore_path_parts(datastore_path: str | None) -> tuple[str | None, str | None, str | None]:
     raw = str(datastore_path or "").strip()
+    volume = _PVE_VOLUME.match(raw)
+    if volume:
+        return volume.group(1), None, volume.group(2)
     if not raw.startswith("["):
         return _parse_windows_storage_path(raw) if raw else (None, None, None)
     if "]" not in raw:
@@ -11921,6 +11990,12 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
         target_vm_name = str(request.get("target_vm_name") or defaults.get("target_vm_name") or point.get("vm_name") or "").strip()
     _ensure(bool(target_vm_name), 422, "invalid_restore", "Restore target VM name is required")
     _ensure_ascii_text(target_vm_name, field="Restore target VM name", code="invalid_restore", max_length=MAX_NAME_LENGTH)
+    pve_name_problem = (
+        vm_name_problem(target_vm_name)
+        if restore_mode != "in_place" and str(target_inventory.get("kind") or "") == "proxmox-ve"
+        else None
+    )
+    _ensure(pve_name_problem is None, 422, "invalid_restore", str(pve_name_problem))
     if restore_mode == "in_place":
         _ensure(
             _inventory_vm_name_exists(str(target_inventory["id"]), target_vm_name),

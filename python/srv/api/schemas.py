@@ -90,6 +90,16 @@ class TaskParametersDTO(_LenientModel):
     app_aware: DocBool = None
     dedup: DocBool = None
     hyperv_consistency: DocStr = None
+    pve_unchanged_stopped_vm: DocStr = Field(
+        default=None,
+        description="Proxmox VE backup jobs: skip (or omitted) records a restore point without changes for a stopped "
+        "VM that has not run since its previous backup; full backs it up with vzdump every time",
+    )
+    pve_bandwidth_limit: DocInt = Field(
+        default=None,
+        description="Proxmox VE backup jobs: the most a backup reads in MiB/s, split evenly among the disks backed up "
+        "at a time; omitted or 0 for no limit",
+    )
 
 
 class ExecutionChoiceDTO(_LenientModel):
@@ -1641,6 +1651,11 @@ class JobDeletedResult(DeletedResult):
 class RemovedResult(_LenientModel):
     id: DocStr = None
     removed: DocBool = None
+    warnings: DocStrArray = Field(
+        default=None,
+        description="What could not be cleaned up, such as a Proxmox VE inventory's token and SSH key on a cluster "
+        "that did not answer",
+    )
 
 
 
