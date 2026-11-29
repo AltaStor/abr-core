@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright © 2026 Norvitex OÜ
+# Copyright © 2026 Norvitex OÜ (AltaStor.com)
 
 """A fake abr-node-helper for the session tests, over the fake shell's own state: run files go to its written, result
 files come from its files, removals go to its removed, and offered secrets to its offered, with each offer in offers.

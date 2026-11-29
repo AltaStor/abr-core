@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright © 2026 Norvitex OÜ
+# Copyright © 2026 Norvitex OÜ (AltaStor.com)
 
 from __future__ import annotations
 
@@ -201,7 +201,7 @@ class RegistrationTests(unittest.TestCase):
         )
         self.assertEqual(HYPERVISORS, {})
 
-    def test_the_plugin_of_a_proxmox_inventory_is_a_pve_node(self):
+    def test_the_plugin_of_a_pve_inventory_is_a_pve_node(self):
         created = self.add()
         node = build_hypervisor_plugin(HYPERVISORS[created["id"]])
         self.assertIsInstance(node, PveNode)

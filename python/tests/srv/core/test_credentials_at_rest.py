@@ -143,7 +143,7 @@ class InventoryCredentialStorageTests(_KeyFileTestCase):
         self.assertEqual(HYPERVISORS["inv-1"]["metadata"]["credentials"]["password"], VCENTER_PASSWORD)
         self.assertEqual(HYPERVISORS["inv-1"]["metadata"]["token"], "vc-session-token")
 
-    def test_a_proxmox_inventorys_ssh_key_and_api_token_reach_the_database_encrypted(self) -> None:
+    def test_a_pve_inventorys_ssh_key_and_api_token_reach_the_database_encrypted(self) -> None:
         private_key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n"
         record = {
             "id": "inv-1",
