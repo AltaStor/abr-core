@@ -982,7 +982,7 @@ The SOURCE column holds the exact names the mapping flags take: a datastore name
 
 abr restore start 
 
-Description: Start a full VM restore workflow from a selected restore point or backup chain. 
+Description: Start a full VM restore workflow from a selected restore point or backup chain. When vCenter reports that it could not create the restore's VM but the host makes it after all, the restore waits up to 60 seconds for a VM with that name, on the target host and with the restore's annotation, removes it and says so in the session; one it cannot remove leaves a restore_vm_left warning that names it. 
 
 abr restore start --restore-point <id> --target-inventory <name> --target-host <host-or-id> --datastore <name-or-id> --new-name <name> [--network-map <src=dst>] [--nic-network <adapter=dst>] [--datastore-map <src=dst>] [--disk-datastore <disk=dst>] [--power-on] [--wait] 
 

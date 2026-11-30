@@ -295,6 +295,18 @@ def _distributed_portgroup_name(vm: Any, portgroup_key: str) -> str | None:
     return None
 
 
+class VmCreationFailed(RuntimeError):
+    def __init__(self, message: str, *, vm_name: str, host_name: str, annotation: str) -> None:
+        super().__init__(message)
+        self.created_vm_name = vm_name
+        self.created_host_name = host_name
+        self.created_annotation = annotation
+
+
+LEFT_VM_WAIT_SECONDS = 60
+LEFT_VM_POLL_SECONDS = 5
+
+
 def _display_dns_name(value: Any) -> str | None:
     name = str(value or "").strip()
     return name or None if name.lower() not in {"localhost", "unknown"} else None
@@ -1557,6 +1569,7 @@ class VCenterNode(Hypervisor):
             _normalize_vm_firmware(source_firmware) or "missing",
             requested_firmware,
         )
+        annotation = str(config_metadata.get("annotation") or f"Restored from backup on {self.host}")
         config_spec = vim.vm.ConfigSpec(
             name=vm_name,
             guestId=str(config_metadata.get("guest_id") or "otherGuest64"),
@@ -1564,7 +1577,7 @@ class VCenterNode(Hypervisor):
             numCPUs=int(config_metadata.get("num_cpu") or 1),
             files=vim.vm.FileInfo(vmPathName=vm_path),
             deviceChange=device_changes,
-            annotation=str(config_metadata.get("annotation") or f"Restored from backup on {self.host}"),
+            annotation=annotation,
         )
         config_spec.firmware = requested_firmware
 
@@ -1593,12 +1606,13 @@ class VCenterNode(Hypervisor):
         try:
             vm = self._wait_for_task(task)
         except RuntimeError as exc:
-            if not disk_placements:
-                raise
-            raise RuntimeError(
+            message = (
                 f"Could not create VM '{vm_name}' with the disk controllers it was backed up with "
                 f"({', '.join(disk_controllers)}): {exc}"
-            ) from exc
+                if disk_placements
+                else str(exc)
+            )
+            raise VmCreationFailed(message, vm_name=vm_name, host_name=host_name, annotation=annotation) from exc
         resulting_firmware = _normalize_vm_firmware(
             getattr(getattr(vm, "config", None), "firmware", None)
         )
@@ -1984,6 +1998,38 @@ class VCenterNode(Hypervisor):
                 "orphan",
             )
         )
+
+    def remove_vm_left_by_failed_creation(
+        self,
+        failure: VmCreationFailed,
+        *,
+        wait_seconds: float = LEFT_VM_WAIT_SECONDS,
+        poll_seconds: float = LEFT_VM_POLL_SECONDS,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + wait_seconds
+        found: str | None = None
+        problem: str | None = None
+        while True:
+            vm = self._get_vm(failure.created_vm_name)
+            if vm is not None:
+                found = str(getattr(vm, "_moId", "") or "")
+                annotation = getattr(getattr(vm, "config", None), "annotation", None)
+                host_name = getattr(getattr(getattr(vm, "runtime", None), "host", None), "name", None)
+                if annotation is not None and annotation != failure.created_annotation:
+                    return {"state": "foreign", "moref": found}
+                if annotation is not None and host_name == failure.created_host_name:
+                    try:
+                        self.destroy_vm(failure.created_vm_name, vm_moref=found)
+                    except Exception as exc:
+                        problem = _fault_message(exc)
+                    if self._get_vm_by_moref(found) is None:
+                        return {"state": "removed", "moref": found}
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(poll_seconds)
+        if found:
+            return {"state": "left", "moref": found, "problem": problem}
+        return {"state": "none"}
 
     def destroy_vm(self, vm_name: str, vm_moref: str | None = None) -> None:
         service_type = self.get_service_type()

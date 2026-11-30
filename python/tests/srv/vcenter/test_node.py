@@ -1350,6 +1350,78 @@ class VCenterNodeGetInventoryTests(unittest.TestCase):
         self.assertLessEqual(content.propertyCollector.calls, 4)
 
 
+class LeftVmAfterFailedCreationTests(unittest.TestCase):
+    def _node(self, sightings: list, *, destroy_fails: bool = False):
+        node = VCenterNode("vc.local", "administrator", "secret")
+        state = {"index": 0, "destroyed": []}
+
+        def get_vm(name):
+            vm = sightings[min(state["index"], len(sightings) - 1)]
+            state["index"] += 1
+            return None if vm is None or vm.get("_moId") in state["destroyed"] else types.SimpleNamespace(**vm)
+
+        def destroy(name, vm_moref=None):
+            if destroy_fails:
+                raise RuntimeError("vCenter task failed: The operation is not allowed in the current state.")
+            state["destroyed"].append(vm_moref)
+
+        node._get_vm = get_vm  # type: ignore[method-assign]
+        node.destroy_vm = destroy  # type: ignore[method-assign]
+        node._get_vm_by_moref = lambda moref: None if moref in state["destroyed"] else object()  # type: ignore[method-assign]
+        return node, state
+
+    @staticmethod
+    def _vm(*, annotation="Restored from backup on vc.local", host="esx-01.local", moref="vm-77"):
+        return {
+            "_moId": moref,
+            "config": None if annotation is None else types.SimpleNamespace(annotation=annotation),
+            "runtime": types.SimpleNamespace(host=None if host is None else types.SimpleNamespace(name=host)),
+        }
+
+    def _failure(self):
+        from python.srv.plugins.vcenter.vcenter import VmCreationFailed
+
+        return VmCreationFailed("vCenter task failed", vm_name="demo-r", host_name="esx-01.local", annotation="Restored from backup on vc.local")
+
+    def test_a_vm_that_shows_up_while_still_being_created_is_removed_once_it_is_ready(self) -> None:
+        node, state = self._node([None, self._vm(annotation=None, host=None), self._vm()])
+
+        outcome = node.remove_vm_left_by_failed_creation(self._failure(), wait_seconds=1, poll_seconds=0)
+
+        self.assertEqual(outcome, {"state": "removed", "moref": "vm-77"})
+        self.assertEqual(state["destroyed"], ["vm-77"])
+
+    def test_no_vm_within_the_wait_is_nothing_to_do(self) -> None:
+        node, state = self._node([None])
+
+        self.assertEqual(node.remove_vm_left_by_failed_creation(self._failure(), wait_seconds=0, poll_seconds=0), {"state": "none"})
+        self.assertEqual(state["destroyed"], [])
+
+    def test_a_vm_of_that_name_with_another_annotation_is_left_alone(self) -> None:
+        node, state = self._node([self._vm(annotation="Made by someone")])
+
+        outcome = node.remove_vm_left_by_failed_creation(self._failure(), wait_seconds=1, poll_seconds=0)
+
+        self.assertEqual(outcome, {"state": "foreign", "moref": "vm-77"})
+        self.assertEqual(state["destroyed"], [])
+
+    def test_a_vm_on_another_host_is_not_removed(self) -> None:
+        node, state = self._node([self._vm(host="esx-02.local")])
+
+        outcome = node.remove_vm_left_by_failed_creation(self._failure(), wait_seconds=0, poll_seconds=0)
+
+        self.assertEqual(outcome["state"], "left")
+        self.assertEqual(state["destroyed"], [])
+
+    def test_a_vm_that_cannot_be_removed_is_reported_left_with_the_reason(self) -> None:
+        node, _state = self._node([self._vm()], destroy_fails=True)
+
+        outcome = node.remove_vm_left_by_failed_creation(self._failure(), wait_seconds=0, poll_seconds=0)
+
+        self.assertEqual((outcome["state"], outcome["moref"]), ("left", "vm-77"))
+        self.assertIn("not allowed in the current state", outcome["problem"])
+
+
 class VCenterNodeListHostsTests(unittest.TestCase):
     def test_list_hosts_reads_every_kind_of_object_once(self) -> None:
         node = VCenterNode("vc.local", "administrator", "secret")

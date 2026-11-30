@@ -4526,6 +4526,62 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(FakeVCenterNode.destroyed_vms, [])
         self.assertEqual(FakeVCenterNode.destroyed_vm_requests, [])
 
+    def _failed_creation_node(self, outcome: dict, asked: list):
+        class FailedCreationNode(FakeVCenterNode):
+            def create_vm_shell(self, **kwargs):  # type: ignore[override]
+                error = RuntimeError(
+                    f"Could not create VM '{kwargs['vm_name']}' with the disk controllers it was backed up with (PVSCSI 0): "
+                    "vCenter task failed: A general system error occurred"
+                )
+                error.created_vm_name = kwargs["vm_name"]
+                error.created_host_name = kwargs["host_name"]
+                error.created_annotation = "Restored from backup on vc.local"
+                raise error
+
+            def remove_vm_left_by_failed_creation(self, failure):  # type: ignore[no-untyped-def]
+                asked.append((failure.created_vm_name, failure.created_host_name))
+                return dict(outcome)
+
+        return FailedCreationNode
+
+    def test_a_failed_creation_removes_the_vm_vcenter_made_after_all(self) -> None:
+        asked: list = []
+        updates: list = []
+
+        result = self._run_demo_restore(self._failed_creation_node({"state": "removed", "moref": "vm-77"}, asked), updates.append)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("A general system error occurred", str(result))
+        self.assertEqual(len(asked), 1)
+        messages = [str(update.get("message") or "") for update in updates]
+        self.assertTrue(any("created it on" in message and "that VM was removed" in message for message in messages), messages)
+        self.assertFalse([update for update in updates if update.get("warning")])
+
+    def test_a_failed_creation_whose_vm_cannot_go_warns_with_its_name(self) -> None:
+        asked: list = []
+        updates: list = []
+
+        result = self._run_demo_restore(
+            self._failed_creation_node({"state": "left", "moref": "vm-77", "problem": "InvalidState"}, asked), updates.append
+        )
+
+        self.assertEqual(result["status"], "failed")
+        warnings = [update["warning"] for update in updates if update.get("warning")]
+        self.assertEqual([warning["code"] for warning in warnings], ["restore_vm_left"])
+        self.assertIn(asked[0][0], warnings[0]["message"])
+        self.assertIn("remove it by hand", warnings[0]["message"])
+
+    def test_a_failed_creation_with_no_vm_after_it_adds_nothing(self) -> None:
+        asked: list = []
+        updates: list = []
+
+        result = self._run_demo_restore(self._failed_creation_node({"state": "none"}, asked), updates.append)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(len(asked), 1)
+        self.assertFalse([update for update in updates if update.get("warning")])
+        self.assertFalse([update for update in updates if "created it on" in str(update.get("message") or "")])
+
     def test_a_restore_without_the_moref_of_its_shell_destroys_nothing(self) -> None:
         class NoMorefNode(FakeVCenterNode):
             def create_vm_shell(self, **kwargs):  # type: ignore[override]
