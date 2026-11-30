@@ -295,6 +295,49 @@ def _distributed_portgroup_name(vm: Any, portgroup_key: str) -> str | None:
     return None
 
 
+class VmCreationFailed(RuntimeError):
+    def __init__(self, message: str, *, vm_name: str, host_name: str, annotation: str) -> None:
+        super().__init__(message)
+        self.created_vm_name = vm_name
+        self.created_host_name = host_name
+        self.created_annotation = annotation
+
+
+LEFT_VM_WAIT_SECONDS = 60
+LEFT_VM_POLL_SECONDS = 5
+
+
+def _display_dns_name(value: Any) -> str | None:
+    name = str(value or "").strip()
+    return name or None if name.lower() not in {"localhost", "unknown"} else None
+
+
+class _FetchedNetwork:
+    def __init__(self, moid: str, key: Any, name: str) -> None:
+        self._moId = moid
+        self.key = key
+        self.name = name
+
+
+class _FetchedGuest:
+    def __init__(self, net: Any) -> None:
+        self.net = net
+
+
+class _FetchedVm:
+    def __init__(self, obj: Any, props: dict[str, Any], networks: dict[str, _FetchedNetwork]) -> None:
+        self._moId = getattr(obj, "_moId", None)
+        self.name = props.get("name")
+        self.summary = props.get("summary")
+        self.config = props.get("config")
+        self.guest = _FetchedGuest(props.get("guest.net") or [])
+        self.network = [
+            networks.get(str(getattr(ref, "_moId", "")))
+            or _FetchedNetwork(str(getattr(ref, "_moId", "")), None, None)
+            for ref in (props.get("network") or [])
+        ]
+
+
 def _nic_network_name(vm: Any, device: Any) -> str | None:
     """Name of the network a NIC is on, as a restore will look it up.
 
@@ -378,7 +421,7 @@ class VCenterNode(Hypervisor):
         self._session_lock = threading.RLock()
         self._carried_alarms: dict[str, list[Any]] = {}
 
-    def _named_objects(self, object_types: Any, root: Any = None) -> List[tuple]:
+    def _retrieve_properties(self, object_types: Any, paths: list[str], root: Any = None) -> list[tuple]:
         types = list(object_types) if isinstance(object_types, (list, tuple)) else [object_types]
         content = self.si.RetrieveContent()
         container = content.viewManager.CreateContainerView(
@@ -395,28 +438,41 @@ class VCenterNode(Hypervisor):
             filter_spec = vmodl.query.PropertyCollector.FilterSpec(
                 objectSet=[object_spec],
                 propSet=[
-                    vmodl.query.PropertyCollector.PropertySpec(
-                        type=object_type, pathSet=["name"], all=False
-                    )
+                    vmodl.query.PropertyCollector.PropertySpec(type=object_type, pathSet=list(paths), all=False)
                     for object_type in types
                 ],
             )
             options = vmodl.query.PropertyCollector.RetrieveOptions()
-            found: List[tuple] = []
+            found: list[tuple] = []
             batch = collector.RetrievePropertiesEx([filter_spec], options)
             while batch is not None:
                 for entry in batch.objects or []:
-                    name = next(
-                        (prop.val for prop in (entry.propSet or []) if prop.name == "name"),
-                        None,
-                    )
-                    if isinstance(name, str):
-                        found.append((entry.obj, name))
+                    found.append((entry.obj, {prop.name: prop.val for prop in (entry.propSet or [])}))
                 token = getattr(batch, "token", None)
                 batch = collector.ContinueRetrievePropertiesEx(token) if token else None
             return found
         finally:
             container.Destroy()
+
+    def _named_objects(self, object_types: Any, root: Any = None) -> list[tuple]:
+        return [
+            (obj, props["name"])
+            for obj, props in self._retrieve_properties(object_types, ["name"], root)
+            if isinstance(props.get("name"), str)
+        ]
+
+    def _names_by_moid(self, object_types: Any, root: Any = None) -> dict[str, str]:
+        return {str(getattr(obj, "_moId", "")): name for obj, name in self._named_objects(object_types, root)}
+
+    def _fetched_networks(self) -> dict[str, Any]:
+        keys = {
+            str(getattr(obj, "_moId", "")): props.get("key")
+            for obj, props in self._retrieve_properties(vim.dvs.DistributedVirtualPortgroup, ["key"])
+        }
+        return {
+            moid: _FetchedNetwork(moid, keys.get(moid), name)
+            for moid, name in self._names_by_moid(vim.Network).items()
+        }
 
     @_retry_on_expired_session
     def _list_named_vms(self) -> List[tuple]:
@@ -1181,59 +1237,64 @@ class VCenterNode(Hypervisor):
             "boot_order": _boot_order_entries(config),
         }
 
-    def list_hosts(self) -> List[Dict[str, Any]]:
-        content = self.si.RetrieveContent()
-        container = content.viewManager.CreateContainerView(
-            content.rootFolder, [vim.HostSystem], True
+    def list_hosts(self) -> list[dict[str, Any]]:
+        hosts = self._retrieve_properties(
+            vim.HostSystem, ["name", "datastore", "network", "parent", "config.network.dnsConfig.hostName"]
         )
-        try:
-            items: list[dict[str, Any]] = []
-            for host in container.view:
-                datacenter = self._get_datacenter(host)
-                datastore_names = sorted(
-                    str(ds.name)
-                    for ds in (getattr(host, "datastore", None) or [])
-                    if getattr(ds, "name", None)
-                )
-                # Capacity/free space, keyed by name alongside `datastores`
-                # rather than folded into it, so existing consumers matching
-                # on plain datastore-name strings keep working untouched.
-                datastore_capacity: dict[str, dict[str, Optional[int]]] = {}
-                for ds in getattr(host, "datastore", None) or []:
-                    name = getattr(ds, "name", None)
-                    if not name:
-                        continue
-                    summary = getattr(ds, "summary", None)
-                    capacity = getattr(summary, "capacity", None)
-                    free = getattr(summary, "freeSpace", None)
-                    if capacity is None and free is None:
-                        continue
-                    datastore_capacity[str(name)] = {
-                        "capacity_bytes": int(capacity) if capacity is not None else None,
-                        "free_bytes": int(free) if free is not None else None,
-                    }
-                # The inventory tree groups hosts by cluster the way vSphere
-                # does; a standalone host has no cluster and sits directly
-                # under its datacenter.
-                cluster = self._host_cluster(host)
-                items.append(
-                    {
-                        # ``name`` is vCenter's own name for the host and stays the
-                        # identity everywhere (restore resolves targets by it), so
-                        # the friendly DNS name is carried separately for display.
-                        "name": host.name,
-                        "dns_name": self._host_dns_name(host),
-                        "datacenter": getattr(datacenter, "name", None),
-                        "cluster": self._cluster_label(cluster) if cluster is not None else None,
-                        "datastores": datastore_names,
-                        "datastore_capacity": datastore_capacity,
-                        "networks": self._host_network_names(host),
-                    }
-                )
-            items.sort(key=lambda item: item["name"])
-            return items
-        finally:
-            container.Destroy()
+        datastores = {
+            str(getattr(obj, "_moId", "")): props
+            for obj, props in self._retrieve_properties(vim.Datastore, ["name", "summary.capacity", "summary.freeSpace"])
+        }
+        network_names = self._names_by_moid(vim.Network)
+        cluster_names = self._names_by_moid(vim.ClusterComputeResource)
+        datacenter_by_host: dict[str, str] = {}
+        for datacenter, datacenter_name in self._named_objects(vim.Datacenter):
+            for host in self._names_by_moid(vim.HostSystem, root=datacenter):
+                datacenter_by_host.setdefault(host, datacenter_name)
+        items: list[dict[str, Any]] = []
+        for host, props in hosts:
+            host_datastores = [
+                datastores.get(str(getattr(ref, "_moId", ""))) or {} for ref in (props.get("datastore") or [])
+            ]
+            datastore_names = sorted(str(ds["name"]) for ds in host_datastores if ds.get("name"))
+            datastore_capacity: dict[str, dict[str, int | None]] = {}
+            for ds in host_datastores:
+                name = ds.get("name")
+                if not name:
+                    continue
+                capacity = ds.get("summary.capacity")
+                free = ds.get("summary.freeSpace")
+                if capacity is None and free is None:
+                    continue
+                datastore_capacity[str(name)] = {
+                    "capacity_bytes": int(capacity) if capacity is not None else None,
+                    "free_bytes": int(free) if free is not None else None,
+                }
+            parent = props.get("parent")
+            cluster = (
+                cluster_names.get(str(getattr(parent, "_moId", ""))) or "cluster"
+                if isinstance(parent, vim.ClusterComputeResource)
+                else None
+            )
+            items.append(
+                {
+                    "name": props.get("name"),
+                    "dns_name": _display_dns_name(props.get("config.network.dnsConfig.hostName")),
+                    "datacenter": datacenter_by_host.get(str(getattr(host, "_moId", ""))),
+                    "cluster": cluster,
+                    "datastores": datastore_names,
+                    "datastore_capacity": datastore_capacity,
+                    "networks": sorted(
+                        {
+                            network_names[str(getattr(ref, "_moId", ""))]
+                            for ref in (props.get("network") or [])
+                            if network_names.get(str(getattr(ref, "_moId", "")))
+                        }
+                    ),
+                }
+            )
+        items.sort(key=lambda item: item["name"])
+        return items
 
     @staticmethod
     def _host_cluster(host: Any) -> Optional[Any]:
@@ -1281,8 +1342,7 @@ class VCenterNode(Hypervisor):
             name = host.config.network.dnsConfig.hostName
         except Exception:  # unreachable host / bare MoRef — display is not worth failing on
             return None
-        name = str(name or "").strip()
-        return name or None if name.lower() not in {"localhost", "unknown"} else None
+        return _display_dns_name(name)
 
     @staticmethod
     def _cluster_label(cluster: Any) -> str:
@@ -1509,6 +1569,7 @@ class VCenterNode(Hypervisor):
             _normalize_vm_firmware(source_firmware) or "missing",
             requested_firmware,
         )
+        annotation = str(config_metadata.get("annotation") or f"Restored from backup on {self.host}")
         config_spec = vim.vm.ConfigSpec(
             name=vm_name,
             guestId=str(config_metadata.get("guest_id") or "otherGuest64"),
@@ -1516,7 +1577,7 @@ class VCenterNode(Hypervisor):
             numCPUs=int(config_metadata.get("num_cpu") or 1),
             files=vim.vm.FileInfo(vmPathName=vm_path),
             deviceChange=device_changes,
-            annotation=str(config_metadata.get("annotation") or f"Restored from backup on {self.host}"),
+            annotation=annotation,
         )
         config_spec.firmware = requested_firmware
 
@@ -1545,12 +1606,13 @@ class VCenterNode(Hypervisor):
         try:
             vm = self._wait_for_task(task)
         except RuntimeError as exc:
-            if not disk_placements:
-                raise
-            raise RuntimeError(
+            message = (
                 f"Could not create VM '{vm_name}' with the disk controllers it was backed up with "
                 f"({', '.join(disk_controllers)}): {exc}"
-            ) from exc
+                if disk_placements
+                else str(exc)
+            )
+            raise VmCreationFailed(message, vm_name=vm_name, host_name=host_name, annotation=annotation) from exc
         resulting_firmware = _normalize_vm_firmware(
             getattr(getattr(vm, "config", None), "firmware", None)
         )
@@ -1936,6 +1998,38 @@ class VCenterNode(Hypervisor):
                 "orphan",
             )
         )
+
+    def remove_vm_left_by_failed_creation(
+        self,
+        failure: VmCreationFailed,
+        *,
+        wait_seconds: float = LEFT_VM_WAIT_SECONDS,
+        poll_seconds: float = LEFT_VM_POLL_SECONDS,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + wait_seconds
+        found: str | None = None
+        problem: str | None = None
+        while True:
+            vm = self._get_vm(failure.created_vm_name)
+            if vm is not None:
+                found = str(getattr(vm, "_moId", "") or "")
+                annotation = getattr(getattr(vm, "config", None), "annotation", None)
+                host_name = getattr(getattr(getattr(vm, "runtime", None), "host", None), "name", None)
+                if annotation is not None and annotation != failure.created_annotation:
+                    return {"state": "foreign", "moref": found}
+                if annotation is not None and host_name == failure.created_host_name:
+                    try:
+                        self.destroy_vm(failure.created_vm_name, vm_moref=found)
+                    except Exception as exc:
+                        problem = _fault_message(exc)
+                    if self._get_vm_by_moref(found) is None:
+                        return {"state": "removed", "moref": found}
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(poll_seconds)
+        if found:
+            return {"state": "left", "moref": found, "problem": problem}
+        return {"state": "none"}
 
     def destroy_vm(self, vm_name: str, vm_moref: str | None = None) -> None:
         service_type = self.get_service_type()
@@ -2351,19 +2445,16 @@ class VCenterNode(Hypervisor):
             )
         return vms
 
-    def get_inventory(self) -> Dict[str, List[Dict[str, Any]]]:
-        inventory: Dict[str, List[Dict[str, Any]]] = {
+    def get_inventory(self) -> dict[str, list[dict[str, Any]]]:
+        inventory: dict[str, list[dict[str, Any]]] = {
             "virtual_machines": [],
             "disks": [],
             "network_adapters": [],
         }
-        # Resolving a host MoRef's name is a round-trip, and VMs cluster onto a
-        # handful of hosts — cache by MoRef so it costs one call per host.
-        host_names: Dict[str, str | None] = {}
+        host_names: dict[str, str | None] = dict(self._names_by_moid(vim.HostSystem))
+        networks = self._fetched_networks()
 
         def _running_host_name(runtime: Any) -> str | None:
-            """ESXi host the VM runs on. The inventory tree nests VMs under their
-            host, so without this every VM on a multi-host vCenter is unplaceable."""
             ref = getattr(runtime, "host", None)
             if ref is None:
                 return None
@@ -2371,11 +2462,16 @@ class VCenterNode(Hypervisor):
             if key not in host_names:
                 try:
                     host_names[key] = str(getattr(ref, "name", "") or "") or None
-                except Exception:  # host gone/unreachable — not worth failing discovery
+                except Exception:
                     host_names[key] = None
             return host_names[key]
 
-        for vm, vm_display_name in self._list_named_vms():
+        fetched = self._retrieve_properties(vim.VirtualMachine, ["name", "summary", "config", "network", "guest.net"])
+        for obj, props in fetched:
+            vm_display_name = props.get("name")
+            if not isinstance(vm_display_name, str) or vm_display_name.startswith("vCLS-"):
+                continue
+            vm = _FetchedVm(obj, props, networks)
             try:
                 summary = vm.summary
                 config = summary.config

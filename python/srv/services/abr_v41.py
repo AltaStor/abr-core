@@ -687,6 +687,11 @@ def _ensure_description_text(value: str | None, *, field: str, code: str) -> Non
     )
 
 
+def _description_value(payload: dict[str, Any]) -> str | None:
+    value = payload.get("description")
+    return None if value is None else str(value)
+
+
 def _validate_text_fields(
     payload: dict[str, Any],
     specs: tuple[tuple[str, str, int, bool], ...] | tuple[tuple[str, str, int, bool, bool], ...],
@@ -715,7 +720,6 @@ INVENTORY_TEXT_FIELDS = (
     ("username", "Inventory username", MAX_TEXT_LENGTH, False, True),
     ("password", "Inventory password", MAX_TEXT_LENGTH, True, True),
     ("token", "Inventory token", MAX_LONG_TEXT_LENGTH, True),
-    ("description", "Inventory description", MAX_LONG_TEXT_LENGTH, False),
 )
 
 REPOSITORY_TEXT_FIELDS = (
@@ -725,7 +729,6 @@ REPOSITORY_TEXT_FIELDS = (
     ("share", "Repository share", MAX_TEXT_LENGTH, False),
     ("username", "Repository username", MAX_TEXT_LENGTH, False),
     ("password", "Repository password", MAX_TEXT_LENGTH, True),
-    ("description", "Repository description", MAX_LONG_TEXT_LENGTH, False),
 )
 
 
@@ -1852,6 +1855,7 @@ def create_inventory_record(payload: dict[str, Any]) -> dict[str, Any]:
     _ensure(bool(name.strip()), 422, "invalid_inventory", "Inventory name is required")
     _ensure_ascii_name(name, field="Inventory name", code="invalid_inventory")
     _validate_text_fields(payload, INVENTORY_TEXT_FIELDS, code="invalid_inventory")
+    _ensure_description_text(_description_value(payload), field="Inventory description", code="invalid_inventory")
     _ensure(bool(address), 422, "invalid_inventory", "Inventory address is required")
     if inventory_type == "vsphere":
         _ensure(bool(username), 422, "invalid_inventory", "vSphere inventory requires username")
@@ -2053,6 +2057,7 @@ def _recheck_inventory_connection(record: dict[str, Any], *, refuse_untrusted_ce
 def edit_inventory_record(record_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     record = _inventory_record_for_update(record_id)
     _validate_text_fields(payload, INVENTORY_TEXT_FIELDS, code="invalid_inventory")
+    _ensure_description_text(_description_value(payload), field="Inventory description", code="invalid_inventory")
     normalized = dict(record)
     updates: dict[str, Any] = {}
     for field_name in ("name", "address", "port", "protocol", "username", "password", "description"):
@@ -2995,6 +3000,7 @@ def create_repository_record(
     _ensure(bool(name.strip()), 422, "invalid_repository", "Repository name is required")
     _ensure_ascii_name(name, field="Repository name", code="invalid_repository")
     _validate_text_fields(payload, REPOSITORY_TEXT_FIELDS, code="invalid_repository")
+    _ensure_description_text(_description_value(payload), field="Repository description", code="invalid_repository")
     _ensure(repo_type in REPO_TYPES, 422, "invalid_repository", "Repository type must be one of: local, nfs, smb, s3", repo_type=repo_type)
     s3_config: dict[str, Any] | None = None
     if repo_type == "smb" and address and (not server or not share):
@@ -3141,6 +3147,7 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
     repository_mounts.refuse_path_edit(record, payload)
     original_path = str(record.get("path") or "")
     _validate_text_fields(payload, REPOSITORY_TEXT_FIELDS, code="invalid_repository")
+    _ensure_description_text(_description_value(payload), field="Repository description", code="invalid_repository")
     updated = _json_clone(record)
     changed = False
     previous_immutability: dict[str, Any] | None = None
@@ -4488,7 +4495,7 @@ def rescan_repository(record_id: str) -> dict[str, Any]:
     updated["updated_at"] = metadata["last_scan_at"]
     persist_repository(updated)
     payload = normalize_repository_record(updated)
-    return {
+    result = {
         "id": payload["id"],
         "name": payload["name"],
         "status": payload["status"],
@@ -4496,6 +4503,14 @@ def rescan_repository(record_id: str) -> dict[str, Any]:
         "catalog": payload["catalog"],
         "restore_points": reconciled,
     }
+    unknown = sessions_not_in_catalog(repository)
+    if unknown:
+        result["sessions_not_in_catalog"] = len(unknown)
+        result["import_hint"] = (
+            f"{len(unknown)} backup session folder(s) under {repository.get('path')} are not in the catalog; "
+            f'register them with: abr backup import --path {repository.get("path")} --repo "{payload["name"]}"'
+        )
+    return result
 
 
 def remove_repository_record(record_id: str) -> dict[str, Any]:
@@ -4858,17 +4873,22 @@ def _schedule_from_request(raw: Any) -> dict[str, Any] | None:
     return _ensure_known_timezone(normalize_schedule_payload(raw))
 
 
-MIN_SYNTHETIC_FULL_MINUTES = 24 * 60
+MIN_WHOLE_RUN_MINUTES = 24 * 60
+WHOLE_RUN_REASONS = {
+    "synthetic_full_schedule": "A synthetic full rewrites the whole chain",
+    "active_full_schedule": "An active full makes a whole new full backup",
+    "verify_schedule": "A verify reads the backup chain",
+}
 
 
-def _synthetic_schedule_from_request(raw: Any) -> dict[str, Any] | None:
+def _daily_schedule_from_request(raw: Any, key: str) -> dict[str, Any] | None:
     schedule = _schedule_from_request(raw)
     if isinstance(schedule, dict) and schedule.get("kind") == "periodic":
         _ensure(
-            int(schedule.get("interval_minutes") or 0) >= MIN_SYNTHETIC_FULL_MINUTES,
+            int(schedule.get("interval_minutes") or 0) >= MIN_WHOLE_RUN_MINUTES,
             422,
             "invalid_schedule",
-            f"A synthetic full rewrites the whole chain, so it runs at most once a day: every must be at least 1d, not {schedule.get('every')}",
+            f"{WHOLE_RUN_REASONS[key]}, so it runs at most once a day: every must be at least 1d, not {schedule.get('every')}",
             every=schedule.get("every"),
         )
     return schedule
@@ -5342,7 +5362,7 @@ def verify_settings_from_request(
         if raw is None or (isinstance(raw, str) and raw.strip().lower() in {"", "none", "off"}):
             schedule = None
         else:
-            schedule = _schedule_from_request(raw)
+            schedule = _daily_schedule_from_request(raw, "verify_schedule")
             _ensure(
                 str((schedule or {}).get("kind") or "") != "weekly" or bool(_schedule_weekdays(schedule)),
                 422,
@@ -5464,8 +5484,8 @@ def create_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
     gfs["enabled"] = _coerce_gfs_enabled(raw_gfs.get("enabled") if isinstance(raw_gfs, dict) else None)
     active_full_days = _normalize_day_list(payload.get("active_full_days") or _split_csv(payload.get("active_full_days_csv")))
     synthetic_full_days = _normalize_day_list(payload.get("synthetic_full_days") or _split_csv(payload.get("synthetic_full_days_csv")))
-    active_full_schedule = _schedule_from_request(payload.get("active_full_schedule"))
-    synthetic_full_schedule = _synthetic_schedule_from_request(payload.get("synthetic_full_schedule"))
+    active_full_schedule = _daily_schedule_from_request(payload.get("active_full_schedule"), "active_full_schedule")
+    synthetic_full_schedule = _daily_schedule_from_request(payload.get("synthetic_full_schedule"), "synthetic_full_schedule")
     if "active_full_schedule" in payload and not _schedule_weekdays(active_full_schedule):
         active_full_days = []
     if "synthetic_full_schedule" in payload and not _schedule_weekdays(synthetic_full_schedule):
@@ -5586,8 +5606,8 @@ def create_backup_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
     gfs["enabled"] = _coerce_gfs_enabled(raw_gfs.get("enabled") if isinstance(raw_gfs, dict) else payload.get("gfs_enabled"))
     active_full_days = _normalize_day_list(payload.get("active_full_days") or ())
     synthetic_full_days = _normalize_day_list(payload.get("synthetic_full_days") or ())
-    active_full_schedule = _schedule_from_request(payload.get("active_full_schedule"))
-    synthetic_full_schedule = _synthetic_schedule_from_request(payload.get("synthetic_full_schedule"))
+    active_full_schedule = _daily_schedule_from_request(payload.get("active_full_schedule"), "active_full_schedule")
+    synthetic_full_schedule = _daily_schedule_from_request(payload.get("synthetic_full_schedule"), "synthetic_full_schedule")
     if "active_full_schedule" in payload and not _schedule_weekdays(active_full_schedule):
         active_full_days = []
     if "synthetic_full_schedule" in payload and not _schedule_weekdays(synthetic_full_schedule):
@@ -5922,8 +5942,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     for schedule_key, days_key, next_run_key in EXECUTION_SCHEDULE_FIELDS:
         if schedule_key not in payload:
             continue
-        read = _synthetic_schedule_from_request if schedule_key == "synthetic_full_schedule" else _schedule_from_request
-        schedule_value = read(payload[schedule_key])
+        schedule_value = _daily_schedule_from_request(payload[schedule_key], schedule_key)
         updated[schedule_key] = schedule_value
         updated[next_run_key] = _execution_schedule_next_run(schedule_value)
         updated[days_key] = _schedule_weekdays(schedule_value)
@@ -9670,6 +9689,118 @@ def import_backup_chain(*, path_value: str, repo_name: str | None = None, repo_i
     )
     persist_backup(point)
     return get_backup_chain(point["chain_id"])
+
+
+IMPORT_SEARCH_DEPTH = 5
+
+
+def backup_session_folders(root: Path) -> list[Path]:
+    found: list[Path] = []
+    base_depth = len(root.parts)
+    for top, dirs, files in os.walk(root, followlinks=False):
+        here = Path(top)
+        if "manifest.json" in files:
+            found.append(here)
+            dirs[:] = []
+        elif len(here.parts) - base_depth >= IMPORT_SEARCH_DEPTH:
+            dirs[:] = []
+    return found
+
+
+def _session_time(folder: Path) -> str:
+    try:
+        payload = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return str(payload.get("created_at") or "") if isinstance(payload, dict) else ""
+
+
+def _point_manifest_paths(point: dict[str, Any]) -> set[str]:
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    paths = {str(artifact.get("manifest_path") or "")}
+    paths.update(str(placement.get("manifest_path") or "") for placement in _restore_point_placements(point))
+    return {str(Path(path).resolve()) for path in paths if path}
+
+
+def _points_by_manifest(repository_id: str) -> dict[str, dict[str, Any]]:
+    found: dict[str, dict[str, Any]] = {}
+    for point in normalized_backup_points():
+        if str(point.get("repository_id") or "") != repository_id:
+            continue
+        for path in _point_manifest_paths(point):
+            found[path] = point
+    return found
+
+
+def import_backup_request(*, path_value: str, repo_name: str | None = None, repo_id: str | None = None) -> dict[str, Any]:
+    path = Path(path_value).expanduser()
+    if not path.is_dir() or (path / "manifest.json").exists():
+        return import_backup_chain(path_value=path_value, repo_name=repo_name, repo_id=repo_id)
+
+    repository = resolve_repository(name=repo_name, record_id=repo_id)
+    folders = sorted(backup_session_folders(path), key=lambda folder: (_session_time(folder), str(folder)))
+    _ensure(
+        bool(folders),
+        422,
+        "invalid_import",
+        f"No backup session is found under {path}: a session is a folder that holds a manifest.json, looked for "
+        f"up to {IMPORT_SEARCH_DEPTH} folder levels down",
+        path=str(path),
+    )
+
+    sessions: list[dict[str, Any]] = []
+    for folder in folders:
+        entry: dict[str, Any] = {"path": str(folder)}
+        try:
+            import_backup_chain(path_value=str(folder), repo_id=str(repository["id"]))
+            entry["result"] = "imported"
+        except ApiError as exc:
+            entry["result"] = "already_imported" if exc.code == "import_already_done" else "failed"
+            entry["message"] = exc.message
+        except (OSError, ValueError) as exc:
+            entry["result"] = "failed"
+            entry["message"] = f"{folder / 'manifest.json'} cannot be read: {exc}"
+        sessions.append(entry)
+
+    known = _points_by_manifest(str(repository["id"]))
+    for entry in sessions:
+        point = known.get(str((Path(entry["path"]) / "manifest.json").resolve()))
+        if point is not None and entry["result"] != "failed":
+            entry["restore_point_id"] = point.get("id")
+            entry["backup_id"] = point.get("chain_id")
+
+    counts = {result: sum(1 for entry in sessions if entry["result"] == result) for result in ("imported", "already_imported", "failed")}
+    LOGGER.info(
+        "Imported %d backup session(s) from %s into repository %s (%d already there, %d failed)",
+        counts["imported"],
+        path,
+        repository.get("name"),
+        counts["already_imported"],
+        counts["failed"],
+    )
+    return {
+        "path": str(path),
+        "repository_id": repository["id"],
+        "repository_name": repository["name"],
+        "sessions_found": len(sessions),
+        **counts,
+        "backup_ids": sorted({str(entry["backup_id"]) for entry in sessions if entry.get("backup_id")}),
+        "sessions": sessions,
+    }
+
+
+def sessions_not_in_catalog(repository: dict[str, Any]) -> list[str]:
+    if str(repository.get("type") or "").lower() not in {"local", "smb"}:
+        return []
+    root = Path(str(repository.get("path") or ""))
+    if not str(repository.get("path") or "") or not root.is_dir():
+        return []
+    known = _points_by_manifest(str(repository.get("id") or ""))
+    return [
+        str(folder)
+        for folder in sorted(backup_session_folders(root))
+        if str((folder / "manifest.json").resolve()) not in known
+    ]
 
 
 def _inventory_host_records(inventory_id: str) -> list[dict[str, Any]]:

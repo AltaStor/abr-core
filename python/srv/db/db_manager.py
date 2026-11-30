@@ -56,6 +56,10 @@ def _note_outage(name: str, exc: Exception) -> None:
     _outage_since = time.monotonic()
 
 
+def catalog_answers() -> bool:
+    return _outage_since is None
+
+
 def _note_answer() -> None:
     global _outage_since
     if _outage_since is not None:
@@ -76,7 +80,8 @@ def _retry(attempts: int = _RETRY_ATTEMPTS, base_delay: float = _RETRY_BASE_DELA
 
             delay = base_delay
             last_exc: Exception | None = None
-            tries = 1 if _in_outage() else attempts
+            in_outage = _in_outage()
+            tries = 1 if in_outage else attempts
 
             for attempt in range(1, tries + 1):
                 try:
@@ -101,7 +106,8 @@ def _retry(attempts: int = _RETRY_ATTEMPTS, base_delay: float = _RETRY_BASE_DELA
                 else:
                     _note_answer()
                     return result
-            logger.error(
+            logger.log(
+                logging.DEBUG if in_outage else logging.ERROR,
                 "All %d attempts failed in %s. Last error: %s",
                 tries, fn.__name__, last_exc,
             )

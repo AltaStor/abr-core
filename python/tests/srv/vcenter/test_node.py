@@ -49,35 +49,60 @@ class _FakeViewManager:
 
 
 class _FakePropertyCollector:
-    """Stands in for the real collector: one call, names for the whole view.
+    """Stands in for the real collector: one call, the asked properties for the whole view.
 
-    An object whose name cannot be read comes back without a propSet, the way
-    vCenter reports one that was destroyed or is still being created.
+    A property that cannot be read is left out of an object's propSet, and an object
+    vCenter no longer has (ManagedObjectNotFound) is not returned at all, the way
+    vCenter answers for one destroyed meanwhile. Network types answer with the
+    networks the VMs in the view are on.
     """
 
     def __init__(self, view: list[object]) -> None:
         self._view = view
         self.calls = 0
 
+    def _members(self, asked_types: list) -> list[object]:
+        if not any(isinstance(kind, type) and issubclass(kind, vim.Network) for kind in asked_types):
+            return list(self._view)
+        found: dict[str, object] = {}
+        for member in self._view:
+            try:
+                networks = getattr(member, "network", None) or []
+            except vmodl.fault.ManagedObjectNotFound:
+                continue
+            for network in networks:
+                found.setdefault(str(getattr(network, "_moId", id(network))), network)
+        return list(found.values())
+
+    @staticmethod
+    def _read(member: object, path: str) -> object:
+        if path == "name":
+            name = getattr(member, "_collector_name", _MISSING)
+            if name is not _MISSING:
+                return name
+        value = member
+        for part in path.split("."):
+            value = getattr(value, part)
+        return value
+
     def RetrievePropertiesEx(self, filter_specs: object, options: object) -> object:
         self.calls += 1
+        prop_set = filter_specs[0].propSet
+        paths = list(prop_set[0].pathSet) if prop_set else ["name"]
         entries = []
-        for member in self._view:
-            name = getattr(member, "_collector_name", _MISSING)
-            if name is _MISSING:
-                try:
-                    name = member.name
-                except Exception:
-                    entries.append(types.SimpleNamespace(obj=member, propSet=[]))
-                    continue
-            if name is None:
-                entries.append(types.SimpleNamespace(obj=member, propSet=[]))
+        for member in self._members([spec.type for spec in prop_set]):
+            found = []
+            try:
+                for path in paths:
+                    try:
+                        value = self._read(member, path)
+                    except AttributeError:
+                        continue
+                    if value is not None:
+                        found.append(types.SimpleNamespace(name=path, val=value))
+            except vmodl.fault.ManagedObjectNotFound:
                 continue
-            entries.append(
-                types.SimpleNamespace(
-                    obj=member, propSet=[types.SimpleNamespace(name="name", val=name)]
-                )
-            )
+            entries.append(types.SimpleNamespace(obj=member, propSet=found))
         return types.SimpleNamespace(objects=entries, token=None)
 
     def ContinueRetrievePropertiesEx(self, token: object) -> object:
@@ -1298,35 +1323,153 @@ class VCenterNodeGetInventoryTests(unittest.TestCase):
         self.assertEqual(inventory["disks"], [])
         self.assertEqual(inventory["network_adapters"], [])
 
-    def test_get_inventory_skips_a_vm_deleted_after_the_listing_and_names_it(self) -> None:
+    def test_get_inventory_leaves_out_a_vm_vcenter_no_longer_returns(self) -> None:
         node = VCenterNode("vc.local", "administrator", "secret")
         deleted = _DeletedAfterListingVm(name="ci-clone-7", moid="vm-19831")
+        vanishing = _fake_healthy_vm(name="dr-test-3", uuid="uuid-dr-3")
+        vanishing.config = _DeletedProperty()
 
         node.si = _FakeServiceInstance(
-            [_fake_healthy_vm(name="web-01", uuid="uuid-web-01"), deleted, _fake_healthy_vm(name="web-02", uuid="uuid-web-02")]
+            [_fake_healthy_vm(name="web-01", uuid="uuid-web-01"), deleted, vanishing, _fake_healthy_vm(name="web-02", uuid="uuid-web-02")]
         )
 
-        with self.assertLogs("python.srv.plugins.vcenter.vcenter", level="WARNING") as logs:
-            inventory = node.get_inventory()
+        inventory = node.get_inventory()
 
         self.assertEqual([vm["name"] for vm in inventory["virtual_machines"]], ["web-01", "web-02"])
         self.assertEqual({disk["vm_id"] for disk in inventory["disks"]}, {"uuid-web-01", "uuid-web-02"})
-        self.assertEqual(len(logs.output), 1)
-        self.assertIn("'ci-clone-7' (vm-19831)", logs.output[0])
-        self.assertIn("deleted from vCenter vc.local while the inventory rescan was reading it", logs.output[0])
 
-    def test_get_inventory_skips_a_vm_deleted_while_its_devices_are_read(self) -> None:
+    def test_get_inventory_reads_every_vm_in_a_few_calls(self) -> None:
         node = VCenterNode("vc.local", "administrator", "secret")
-        vanishing = _fake_healthy_vm(name="dr-test-3", uuid="uuid-dr-3")
-        vanishing.config = _DeletedProperty()
-        node.si = _FakeServiceInstance([vanishing, _fake_healthy_vm(name="web-01", uuid="uuid-web-01")])
+        node.si = _FakeServiceInstance([_fake_healthy_vm(name=f"web-{index:02d}", uuid=f"uuid-{index}") for index in range(20)])
+        content = node.si.RetrieveContent()
+        node.si.RetrieveContent = lambda: content
 
-        with self.assertLogs("python.srv.plugins.vcenter.vcenter", level="WARNING") as logs:
-            inventory = node.get_inventory()
+        inventory = node.get_inventory()
 
-        self.assertEqual([vm["name"] for vm in inventory["virtual_machines"]], ["web-01"])
-        self.assertIn("'dr-test-3'", logs.output[0])
-        self.assertIn("deleted from vCenter", logs.output[0])
+        self.assertEqual(len(inventory["virtual_machines"]), 20)
+        self.assertLessEqual(content.propertyCollector.calls, 4)
+
+
+class LeftVmAfterFailedCreationTests(unittest.TestCase):
+    def _node(self, sightings: list, *, destroy_fails: bool = False):
+        node = VCenterNode("vc.local", "administrator", "secret")
+        state = {"index": 0, "destroyed": []}
+
+        def get_vm(name):
+            vm = sightings[min(state["index"], len(sightings) - 1)]
+            state["index"] += 1
+            return None if vm is None or vm.get("_moId") in state["destroyed"] else types.SimpleNamespace(**vm)
+
+        def destroy(name, vm_moref=None):
+            if destroy_fails:
+                raise RuntimeError("vCenter task failed: The operation is not allowed in the current state.")
+            state["destroyed"].append(vm_moref)
+
+        node._get_vm = get_vm  # type: ignore[method-assign]
+        node.destroy_vm = destroy  # type: ignore[method-assign]
+        node._get_vm_by_moref = lambda moref: None if moref in state["destroyed"] else object()  # type: ignore[method-assign]
+        return node, state
+
+    @staticmethod
+    def _vm(*, annotation="Restored from backup on vc.local", host="esx-01.local", moref="vm-77"):
+        return {
+            "_moId": moref,
+            "config": None if annotation is None else types.SimpleNamespace(annotation=annotation),
+            "runtime": types.SimpleNamespace(host=None if host is None else types.SimpleNamespace(name=host)),
+        }
+
+    def _failure(self):
+        from python.srv.plugins.vcenter.vcenter import VmCreationFailed
+
+        return VmCreationFailed("vCenter task failed", vm_name="demo-r", host_name="esx-01.local", annotation="Restored from backup on vc.local")
+
+    def test_a_vm_that_shows_up_while_still_being_created_is_removed_once_it_is_ready(self) -> None:
+        node, state = self._node([None, self._vm(annotation=None, host=None), self._vm()])
+
+        outcome = node.remove_vm_left_by_failed_creation(self._failure(), wait_seconds=1, poll_seconds=0)
+
+        self.assertEqual(outcome, {"state": "removed", "moref": "vm-77"})
+        self.assertEqual(state["destroyed"], ["vm-77"])
+
+    def test_no_vm_within_the_wait_is_nothing_to_do(self) -> None:
+        node, state = self._node([None])
+
+        self.assertEqual(node.remove_vm_left_by_failed_creation(self._failure(), wait_seconds=0, poll_seconds=0), {"state": "none"})
+        self.assertEqual(state["destroyed"], [])
+
+    def test_a_vm_of_that_name_with_another_annotation_is_left_alone(self) -> None:
+        node, state = self._node([self._vm(annotation="Made by someone")])
+
+        outcome = node.remove_vm_left_by_failed_creation(self._failure(), wait_seconds=1, poll_seconds=0)
+
+        self.assertEqual(outcome, {"state": "foreign", "moref": "vm-77"})
+        self.assertEqual(state["destroyed"], [])
+
+    def test_a_vm_on_another_host_is_not_removed(self) -> None:
+        node, state = self._node([self._vm(host="esx-02.local")])
+
+        outcome = node.remove_vm_left_by_failed_creation(self._failure(), wait_seconds=0, poll_seconds=0)
+
+        self.assertEqual(outcome["state"], "left")
+        self.assertEqual(state["destroyed"], [])
+
+    def test_a_vm_that_cannot_be_removed_is_reported_left_with_the_reason(self) -> None:
+        node, _state = self._node([self._vm()], destroy_fails=True)
+
+        outcome = node.remove_vm_left_by_failed_creation(self._failure(), wait_seconds=0, poll_seconds=0)
+
+        self.assertEqual((outcome["state"], outcome["moref"]), ("left", "vm-77"))
+        self.assertIn("not allowed in the current state", outcome["problem"])
+
+
+class VCenterNodeListHostsTests(unittest.TestCase):
+    def test_list_hosts_reads_every_kind_of_object_once(self) -> None:
+        node = VCenterNode("vc.local", "administrator", "secret")
+        clustered, standalone = vim.HostSystem("host-1"), vim.HostSystem("host-2")
+        ds_a, ds_b = vim.Datastore("datastore-1"), vim.Datastore("datastore-2")
+        net, dvpg = vim.Network("network-7"), vim.dvs.DistributedVirtualPortgroup("dvportgroup-101")
+        cluster, datacenter = vim.ClusterComputeResource("domain-c7"), vim.Datacenter("datacenter-3")
+        answers = {
+            vim.HostSystem: [
+                (clustered, {"name": "esx-b", "datastore": [ds_a, ds_b], "network": [net, dvpg], "parent": cluster, "config.network.dnsConfig.hostName": "esx-b.lab"}),
+                (standalone, {"name": "esx-a", "datastore": [ds_b], "network": [net], "parent": vim.ComputeResource("domain-s9"), "config.network.dnsConfig.hostName": "localhost"}),
+            ],
+            vim.Datastore: [
+                (ds_a, {"name": "ds-a", "summary.capacity": 100, "summary.freeSpace": 40}),
+                (ds_b, {"name": "ds-b"}),
+            ],
+            vim.Network: [(net, {"name": "VM Network"}), (dvpg, {"name": "Prod"})],
+            vim.ClusterComputeResource: [(cluster, {"name": "Cluster-A"})],
+            vim.Datacenter: [(datacenter, {"name": "DC1"})],
+        }
+        asked: list = []
+
+        def retrieve(object_types, paths, root=None):
+            asked.append(object_types)
+            if object_types is vim.HostSystem and root is not None:
+                return [(host, {"name": props["name"]}) for host, props in answers[vim.HostSystem]]
+            return answers[object_types]
+
+        node._retrieve_properties = retrieve  # type: ignore[method-assign]
+
+        hosts = node.list_hosts()
+
+        self.assertEqual(
+            hosts,
+            [
+                {"name": "esx-a", "dns_name": None, "datacenter": "DC1", "cluster": None, "datastores": ["ds-b"], "datastore_capacity": {}, "networks": ["VM Network"]},
+                {
+                    "name": "esx-b",
+                    "dns_name": "esx-b.lab",
+                    "datacenter": "DC1",
+                    "cluster": "Cluster-A",
+                    "datastores": ["ds-a", "ds-b"],
+                    "datastore_capacity": {"ds-a": {"capacity_bytes": 100, "free_bytes": 40}},
+                    "networks": ["Prod", "VM Network"],
+                },
+            ],
+        )
+        self.assertEqual(len(asked), 6)
 
 
 class VmChangesDuringBackupTests(unittest.TestCase):

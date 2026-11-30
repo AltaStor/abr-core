@@ -279,7 +279,7 @@ class RepositoryCommands:
             "Hyper-V hosts open it with: user, DOMAIN\\user or user@domain (with --path, the inventory's when there is none)",
         )
         add_secret_argument(add, "--password", env_var=REPO_PASSWORD_ENV_VAR, help_text="Repository password")
-        add.add_argument("--description", help="Repository description")
+        add.add_argument("--description", help="Repository description: free text in any script, one line")
         add.add_argument("--bucket", help="S3 bucket name")
         add.add_argument("--prefix", help="S3 key prefix inside the bucket")
         add.add_argument("--region", help="S3 region")
@@ -392,7 +392,7 @@ class RepositoryCommands:
         for name, help_text, handler in (
             ("info", "Show repository details.", self.info),
             ("remove", "Remove/unlink a repository from ABR management.", self.remove),
-            ("rescan", "Refresh repository metadata/catalog state.", self.rescan),
+            ("rescan", "Refresh repository metadata/catalog state, and say how many session folders in the repository the catalog does not know, with the abr backup import command that registers them.", self.rescan),
             ("verify", "Verify repository availability and integrity.", self.verify),
         ):
             description = (
@@ -429,7 +429,7 @@ class RepositoryCommands:
         edit.add_argument("--share", help="Updated remote repository share/export, or an SMB repository's share")
         edit.add_argument("--username", help="Updated repository username (\"\" for an SMB repository's share: the inventory's account)")
         add_secret_argument(edit, "--password", env_var=REPO_PASSWORD_ENV_VAR, help_text="Updated repository password")
-        edit.add_argument("--description", help="Updated repository description")
+        edit.add_argument("--description", help="Updated repository description: free text in any script, one line")
         edit.add_argument("--bucket", help="Updated S3 bucket name")
         edit.add_argument("--prefix", help="Updated S3 key prefix")
         edit.add_argument("--region", help="Updated S3 region")
@@ -717,7 +717,10 @@ class RepositoryCommands:
 
     def rescan(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
-        deps.context.print_output(deps.context.api_client.post(f"api/v1/repositories/{self._resolve_id(deps, args)}/rescan"), [("id", "ID"), ("name", "NAME"), ("status", "STATUS"), ("last_scan_at", "LAST SCAN")])
+        result = deps.context.api_client.post(f"api/v1/repositories/{self._resolve_id(deps, args)}/rescan")
+        deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("status", "STATUS"), ("last_scan_at", "LAST SCAN")])
+        if isinstance(result, dict) and result.get("import_hint"):
+            print(f"Note: {result['import_hint']}", file=sys.stderr)
         return 0
 
     def verify(self, args: argparse.Namespace) -> int:

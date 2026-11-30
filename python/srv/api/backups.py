@@ -10,6 +10,7 @@ from python.srv.services import abr_v41
 from ._routing import build_router, register
 from .schemas import (
     BackupChainDTO,
+    BackupFolderImportResult,
     BackupDeleteResult,
     BackupList,
     BackupUndeleteResult,
@@ -99,9 +100,9 @@ def verify_backup(
     )
 
 
-def import_backup(payload: ImportBackupRequest = Body(default_factory=ImportBackupRequest)) -> BackupChainDTO:
+def import_backup(payload: ImportBackupRequest = Body(default_factory=ImportBackupRequest)) -> BackupChainDTO | BackupFolderImportResult:
     body = unset_excluded(payload)
-    return abr_v41.import_backup_chain(
+    return abr_v41.import_backup_request(
         path_value=str(body.get("path") or ""),
         repo_name=body.get("repo"),
         repo_id=body.get("repo_id"),

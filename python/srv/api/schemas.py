@@ -980,7 +980,7 @@ class CreateInventoryRequest(_LenientModel):
     password: LaxStr | None = None
     token: LaxStr | None = None
     insecure: LaxBool | None = Field(default=None, description="true accepts the server's certificate without checking it; false, null or omitted checks it")
-    description: LaxStr | None = None
+    description: LaxStr | None = Field(default=None, description="Free text in any script, one line without control characters")
     api: LaxStr | None = Field(default=None, description="vSphere only: how disks are read and written, vddk (the VMware VDDK) or soap (the vSphere SOAP API through abr-vmdk-tool); inherit or omitted uses the server-wide API (GET /system/vsphere)")
     transport: LaxStr | None = Field(default=None, description="The same as api (its earlier name); give one of them")
     vddk_library: LaxStr | None = Field(default=None, description="vSphere only: the full path of the VDDK library file on the backup server, which must export VixDiskLib_InitEx, or librevddk for the LibreVDDK library of the server; inherit, empty or omitted uses the server-wide one")
@@ -995,7 +995,7 @@ class UpdateInventoryRequest(_LenientModel):
     password: LaxStr | None = None
     token: LaxStr | None = None
     insecure: LaxBool | None = Field(default=None, description=f"{INSECURE}; {OMITTED_KEEPS}")
-    description: LaxStr | None = None
+    description: LaxStr | None = Field(default=None, description="Free text in any script, one line without control characters")
     api: LaxStr | None = Field(default=None, description=f"vSphere only: vddk or soap, or inherit to use the server-wide API; {OMITTED_KEEPS}")
     transport: LaxStr | None = Field(default=None, description="The same as api (its earlier name); give one of them")
     vddk_library: LaxStr | None = Field(default=None, description=f"vSphere only: the full path of a VDDK library file on the backup server, librevddk for the LibreVDDK library of the server, or inherit (or empty) to use the server-wide one; {OMITTED_KEEPS}")
@@ -1024,7 +1024,7 @@ class CreateRepositoryRequest(_LenientModel):
     share: LaxStr | None = Field(default=None, description=REPOSITORY_SHARE)
     username: LaxStr | None = Field(default=None, description=REPOSITORY_USERNAME)
     password: LaxStr | None = Field(default=None, description=REPOSITORY_PASSWORD)
-    description: LaxStr | None = None
+    description: LaxStr | None = Field(default=None, description="Free text in any script, one line without control characters")
     s3: Annotated[SkipValidation[S3Request] | None, _checked_booleans(S3Request)] = None
     bucket: LaxStr | None = None
     prefix: LaxStr | None = None
@@ -1054,7 +1054,7 @@ class UpdateRepositoryRequest(_LenientModel):
     share: LaxStr | None = Field(default=None, description=REPOSITORY_SHARE)
     username: LaxStr | None = Field(default=None, description=REPOSITORY_USERNAME)
     password: LaxStr | None = Field(default=None, description=REPOSITORY_PASSWORD)
-    description: LaxStr | None = None
+    description: LaxStr | None = Field(default=None, description="Free text in any script, one line without control characters")
     s3: Annotated[SkipValidation[S3Request] | None, _checked_booleans(S3Request)] = None
     bucket: LaxStr | None = None
     prefix: LaxStr | None = None
@@ -1275,9 +1275,33 @@ class StopSessionRequest(_LenientModel):
 
 
 class ImportBackupRequest(_LenientModel):
-    path: LaxStr | None = None
+    path: LaxStr | None = Field(
+        default=None,
+        description="A session folder (or its manifest.json) imports that session; any other folder, such as a "
+        "repository root or a job's or VM's folder, imports every session found under it, oldest first",
+    )
     repo: LaxStr | None = Field(default=None, description=REPOSITORY_NAME)
     repo_id: LaxStr | None = Field(default=None, description=REPOSITORY_ID)
+
+
+class BackupImportSessionDTO(_LenientModel):
+    path: DocStr = Field(default=None, description="The session folder")
+    result: DocStr = Field(default=None, description="imported, already_imported or failed")
+    restore_point_id: DocStr = None
+    backup_id: DocStr = None
+    message: DocStr = Field(default=None, description="Why the session was not imported")
+
+
+class BackupFolderImportResult(_LenientModel):
+    path: DocStr = None
+    repository_id: DocStr = None
+    repository_name: DocStr = None
+    sessions_found: DocInt = None
+    imported: DocInt = None
+    already_imported: DocInt = None
+    failed: DocInt = None
+    backup_ids: list[DocStr] | DocArray = Field(default=None, description="The chains the sessions are in")
+    sessions: list[BackupImportSessionDTO] | DocArray = None
 
 
 class CreateUserRequest(_LenientModel):
@@ -1744,6 +1768,11 @@ class RepositoryScanResult(_LenientModel):
     last_scan_at: DocStr = None
     catalog: RepositoryCatalogSummaryDTO | DocObject = None
     restore_points: RestorePointReconcileDTO | DocObject = None
+    sessions_not_in_catalog: DocInt = Field(
+        default=None,
+        description="Backup session folders in the repository's folder that the catalog does not know (local and SMB repositories); absent when there are none",
+    )
+    import_hint: DocStr = Field(default=None, description="The abr backup import command that registers them")
 
 
 class S3TestResult(_LenientModel):

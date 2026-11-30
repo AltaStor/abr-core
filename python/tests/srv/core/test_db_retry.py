@@ -56,6 +56,20 @@ class CatalogOutageRetryTests(unittest.TestCase):
         self.assertEqual(catalog.calls, 5)
         self.assertEqual(self.sleep.call_count, 2)
 
+    def test_the_calls_that_fail_during_a_reported_outage_log_nothing_above_debug(self) -> None:
+        catalog = _FlakyCatalog(failures=100)
+        with self.assertLogs("python.srv.db.db_manager", level="ERROR") as first, self.assertRaises(ConnectionFailure):
+            catalog.upsert()
+        self.assertTrue(any("All 3 attempts failed in upsert" in line for line in first.output))
+
+        with self.assertLogs("python.srv.db.db_manager", level="DEBUG") as later:
+            for _ in range(3):
+                with self.assertRaises(ConnectionFailure):
+                    catalog.upsert()
+
+        self.assertEqual([record.levelname for record in later.records], ["DEBUG"] * 3)
+        self.assertTrue(all("All 1 attempts failed in upsert" in record.getMessage() for record in later.records))
+
     def test_an_answer_ends_the_single_attempt_mode(self) -> None:
         down = _FlakyCatalog(failures=100)
         with self.assertRaises(ConnectionFailure):

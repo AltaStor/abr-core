@@ -119,6 +119,36 @@ def _note_after_swap(progress_callback: ProgressCallback, *args: Any, **extra: A
         pass
 
 
+def _remove_vm_left_by_failed_creation(node: Any, failure: Exception, progress_callback: ProgressCallback) -> None:
+    name, host = failure.created_vm_name, failure.created_host_name
+    outcome = node.remove_vm_left_by_failed_creation(failure)
+    state = outcome.get("state")
+    if state == "none":
+        return
+    if state == "removed":
+        message = f"vCenter reported the creation of VM {name} as failed but created it on {host} after all; that VM was removed"
+        logger.warning("%s (moRef=%s)", message, outcome.get("moref"))
+        _note_after_swap(progress_callback, "prepare", 5, message, worker_mode="vcenter-abr-vmdk-tool")
+        return
+    if state == "foreign":
+        message = f"A VM named {name} appeared on {host} after its creation failed, but this restore did not make it; it is left as it is"
+    else:
+        reason = outcome.get("problem") or "it was not ready to be removed in time"
+        message = (
+            f"vCenter reported the creation of VM {name} as failed but created it on {host} after all, and it could not "
+            f"be removed ({reason}); remove it by hand"
+        )
+    logger.warning("%s (moRef=%s)", message, outcome.get("moref"))
+    _note_after_swap(
+        progress_callback,
+        "prepare",
+        5,
+        message,
+        worker_mode="vcenter-abr-vmdk-tool",
+        warning={"code": "restore_vm_left", "message": message, "vm_name": name},
+    )
+
+
 def _finish_in_place(
     progress_callback: ProgressCallback,
     vm_name: str,
@@ -1148,19 +1178,24 @@ def run_vcenter_restore(
                     layout_entry["datastore_name"] = planned_disk["datastore"]
             disk_placements = _disk_placements(disk_entries)
             replica_marker = str(parameters.get("replica_marker") or "")
-            created_vm: dict[str, Any] = node.create_vm_shell(
-                vm_name=create_vm_name,
-                host_name=target_host_name,
-                datastore_name=target_datastore_name,
-                config_metadata=(
-                    {**vm_config, "network_adapters": []}
-                    if is_in_place
-                    else {**vm_config, "annotation": replica_marker} if replica_marker else vm_config
-                ),
-                disk_layout=disk_layout,
-                disk_placements=disk_placements,
-                **({"create_disks": False} if over_soap else {}),
-            )
+            try:
+                created_vm: dict[str, Any] = node.create_vm_shell(
+                    vm_name=create_vm_name,
+                    host_name=target_host_name,
+                    datastore_name=target_datastore_name,
+                    config_metadata=(
+                        {**vm_config, "network_adapters": []}
+                        if is_in_place
+                        else {**vm_config, "annotation": replica_marker} if replica_marker else vm_config
+                    ),
+                    disk_layout=disk_layout,
+                    disk_placements=disk_placements,
+                    **({"create_disks": False} if over_soap else {}),
+                )
+            except Exception as exc:
+                if getattr(exc, "created_vm_name", None):
+                    _remove_vm_left_by_failed_creation(node, exc, progress_callback)
+                raise
             soap_cluster = node.compute_resource_name(target_host_name) if over_soap else None
             thick_kept_thin: list[int] = []
             try:
