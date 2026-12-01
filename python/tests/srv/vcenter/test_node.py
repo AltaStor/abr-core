@@ -8,19 +8,29 @@ import sys
 import threading
 import time
 import types
-from typing import Any
-from datetime import datetime, timezone
 import unittest
+from datetime import datetime, timezone
+from typing import Any
 from unittest.mock import patch
 
 try:
-    from python.srv.plugins.vcenter.vcenter import VCenterNode, _normalize_disk_uuid
+    from python.srv.plugins.vcenter.vcenter import (
+        VCenterNode,
+        VmCreationFailed,
+        _normalize_disk_uuid,
+        vm_name_being_created,
+    )
 except ModuleNotFoundError:
     repo_root = pathlib.Path(__file__).resolve().parents[4]
     venv_lib = repo_root / ".venv" / "lib"
     for site_packages in sorted(venv_lib.glob("python*/site-packages")):
         sys.path.insert(0, str(site_packages))
-    from python.srv.plugins.vcenter.vcenter import VCenterNode, _normalize_disk_uuid
+    from python.srv.plugins.vcenter.vcenter import (
+        VCenterNode,
+        VmCreationFailed,
+        _normalize_disk_uuid,
+        vm_name_being_created,
+    )
 
 from pyVmomi import vim, vmodl
 
@@ -1056,6 +1066,64 @@ class VCenterNodeFirmwareTests(unittest.TestCase):
         self.assertEqual(removed, [{"vm_name": "demo-vm-restored", "vm_moref": "vm-restore-001"}])
 
         self.assertEqual(vm_folder.calls[0]["config"].firmware, "efi")
+
+    def _shell_node(self, created_vm: object) -> tuple[VCenterNode, object]:
+        node = VCenterNode("vc.local", "administrator", "secret")
+        host, datacenter, vm_folder, _created = _fake_vm_create_context(resulting_firmware="efi")
+        node._get_host = lambda host_name: host if host_name == "esx-01.local" else None  # type: ignore[method-assign]
+        node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
+        node._get_datacenter = lambda obj: datacenter  # type: ignore[method-assign]
+        node._wait_for_task = lambda task: created_vm  # type: ignore[method-assign]
+        return node, vm_folder
+
+    def _create_shell(self, node: VCenterNode, vm_name: str = "demo-vm-restored") -> dict[str, object]:
+        return node.create_vm_shell(
+            vm_name=vm_name,
+            host_name="esx-01.local",
+            datastore_name="ds-01",
+            config_metadata={"guest_id": "ubuntu64Guest", "firmware": "efi", "network_adapters": []},
+            disk_layout=[],
+        )
+
+    def test_create_vm_shell_names_a_create_task_that_returns_no_vm(self) -> None:
+        node, _folder = self._shell_node(None)
+
+        with self.assertRaises(VmCreationFailed) as caught:
+            self._create_shell(node)
+
+        self.assertEqual(str(caught.exception), "vCenter reported VM 'demo-vm-restored' as created on esx-01.local but did not return the VM")
+        self.assertEqual(caught.exception.created_vm_name, "demo-vm-restored")
+        self.assertEqual(caught.exception.created_host_name, "esx-01.local")
+
+    def test_create_vm_shell_refuses_a_name_another_restore_is_creating_on_the_same_vcenter(self) -> None:
+        _context, _datacenter, _folder, created_vm = _fake_vm_create_context(resulting_firmware="efi")
+        node, vm_folder = self._shell_node(created_vm)
+
+        with vm_name_being_created("VC.local", "Demo-VM-Restored"), self.assertRaises(ValueError) as caught:
+            self._create_shell(node)
+
+        self.assertEqual(
+            str(caught.exception),
+            "VM 'demo-vm-restored' is being created on vc.local by another restore right now, so this restore does not create "
+            "it a second time; choose another name, or wait for that restore and use its VM",
+        )
+        self.assertEqual(vm_folder.calls, [])
+        self.assertEqual(self._create_shell(node)["vm_name"], "demo-vm-restored")
+
+    def test_create_vm_shell_frees_the_name_when_the_create_fails(self) -> None:
+        node, _folder = self._shell_node(None)
+
+        with self.assertRaises(VmCreationFailed):
+            self._create_shell(node)
+        with self.assertRaises(VmCreationFailed):
+            self._create_shell(node)
+
+    def test_the_same_name_on_another_vcenter_or_another_name_is_not_held_up(self) -> None:
+        _context, _datacenter, _folder, created_vm = _fake_vm_create_context(resulting_firmware="efi")
+        node, _vm_folder = self._shell_node(created_vm)
+
+        with vm_name_being_created("vc-other.local", "demo-vm-restored"), vm_name_being_created("vc.local", "another-vm"):
+            self.assertEqual(self._create_shell(node)["vm_name"], "demo-vm-restored")
 
     def test_create_vm_shell_preserves_source_scsi_controller_type(self) -> None:
         node = VCenterNode("vc.local", "administrator", "secret")

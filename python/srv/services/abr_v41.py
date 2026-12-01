@@ -12303,6 +12303,27 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
     return task, point, restore_summary
 
 
+_RESTORE_START_LOCK = threading.Lock()
+
+
+def _restore_onto_same_new_vm(parameters: dict[str, Any]) -> dict[str, Any] | None:
+    if parameters.get("restore_mode") == "in_place":
+        return None
+    name = str(parameters.get("target_vm_name") or "").casefold()
+    inventory_id = str(parameters.get("target_inventory_id") or "")
+    for other in catalog_records(TASKS):
+        other_parameters = other.get("parameters") if isinstance(other.get("parameters"), dict) else {}
+        if (
+            other.get("task_type") == "restore"
+            and _session_state(other) in _ACTIVE_SESSION_STATES
+            and other_parameters.get("restore_mode") != "in_place"
+            and str(other_parameters.get("target_inventory_id") or "") == inventory_id
+            and str(other_parameters.get("target_vm_name") or "").casefold() == name
+        ):
+            return other
+    return None
+
+
 def restore_start(payload: dict[str, Any]) -> dict[str, Any]:
     task, point, restore_summary = plan_restore_session(payload)
     parameters = task["parameters"]
@@ -12314,7 +12335,18 @@ def restore_start(payload: dict[str, Any]) -> dict[str, Any]:
     for warning in task.get("warnings") or []:
         _append_task_log(task, level="warn", message=warning["message"], component="session")
         LOGGER.warning("Restore session %s: %s", task["id"], warning["message"])
-    persist_task(task)
+    with _RESTORE_START_LOCK:
+        running = _restore_onto_same_new_vm(parameters)
+        _ensure(
+            running is None,
+            409,
+            "restore_target_busy",
+            f"A restore onto {parameters.get('target_vm_name')} is already running (session {(running or {}).get('id')}): "
+            "wait for it to end, or restore under another name",
+            vm_name=parameters.get("target_vm_name"),
+            session_id=(running or {}).get("id"),
+        )
+        persist_task(task)
     session = session_to_dto(task)
     return {
         **session,

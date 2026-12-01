@@ -306,6 +306,26 @@ class VmCreationFailed(RuntimeError):
 LEFT_VM_WAIT_SECONDS = 60
 LEFT_VM_POLL_SECONDS = 5
 
+_VM_NAMES_BEING_CREATED: set[tuple[str, str]] = set()
+_VM_NAMES_LOCK = threading.Lock()
+
+
+@contextmanager
+def vm_name_being_created(server: str, vm_name: str) -> Iterator[None]:
+    key = (str(server).lower(), vm_name.casefold())
+    with _VM_NAMES_LOCK:
+        if key in _VM_NAMES_BEING_CREATED:
+            raise ValueError(
+                f"VM '{vm_name}' is being created on {server} by another restore right now, so this restore does not "
+                "create it a second time; choose another name, or wait for that restore and use its VM"
+            )
+        _VM_NAMES_BEING_CREATED.add(key)
+    try:
+        yield
+    finally:
+        with _VM_NAMES_LOCK:
+            _VM_NAMES_BEING_CREATED.discard(key)
+
 
 def _display_dns_name(value: Any) -> str | None:
     name = str(value or "").strip()
@@ -1395,7 +1415,11 @@ class VCenterNode(Hypervisor):
         found = getattr(getattr(task, "info", None), "result", None)
         return any(str(getattr(item, "path", "")) == folder for item in getattr(found, "file", None) or [])
 
-    def create_vm_shell(
+    def create_vm_shell(self, *, vm_name: str, **kwargs: Any) -> dict[str, Any]:
+        with vm_name_being_created(self.host, vm_name):
+            return self._create_vm_shell(vm_name=vm_name, **kwargs)
+
+    def _create_vm_shell(
         self,
         *,
         vm_name: str,
@@ -1613,6 +1637,13 @@ class VCenterNode(Hypervisor):
                 else str(exc)
             )
             raise VmCreationFailed(message, vm_name=vm_name, host_name=host_name, annotation=annotation) from exc
+        if vm is None:
+            raise VmCreationFailed(
+                f"vCenter reported VM '{vm_name}' as created on {host_name} but did not return the VM",
+                vm_name=vm_name,
+                host_name=host_name,
+                annotation=annotation,
+            )
         resulting_firmware = _normalize_vm_firmware(
             getattr(getattr(vm, "config", None), "firmware", None)
         )
