@@ -103,7 +103,11 @@ class HyperVBackupError(RuntimeError):
     pass
 
 
-_WRITE_FAILED = re.compile(r"write error|no space left|not enough space|disk full|ENOSPC", re.IGNORECASE)
+_WRITE_FAILED = re.compile(
+    r"write error|no space left|not enough space|disk full|ENOSPC|failed to save data range"
+    r"|writing \d+ bytes to '.*?' failed|writing '.*?' failed when it was closed|failed to create file '",
+    re.IGNORECASE,
+)
 _NO_SPACE = re.compile(r"no space left|not enough space|disk full|ENOSPC", re.IGNORECASE)
 _NETWORK_LOST = re.compile(
     r"network name is no longer available|network path was not found|semaphore timeout|unexpected network error"
@@ -111,7 +115,8 @@ _NETWORK_LOST = re.compile(
     re.IGNORECASE,
 )
 _READ_FAILED = re.compile(
-    r"error reading file|failed to read from data file|failed to load data range|read error", re.IGNORECASE
+    r"error reading file|failed to read from data file|failed to load data range|read error|reading \d+ bytes at \d+ failed",
+    re.IGNORECASE,
 )
 _S3_NETWORK = re.compile(
     r"network error|couldn't connect|could not connect|failed to connect|connection refused|connection reset"
