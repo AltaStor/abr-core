@@ -222,7 +222,10 @@ each disk, and the bridge and link state of each network adapter.
 Before anything is written the restore checks that the node is in the cluster and online, that it has a free kernel
 NBD device (the package gives each node 64, and a restore holds one while PVE copies a disk), that every target storage
 holds VM disks on that node and is active, and that every mapped bridge exists there. A restore that fails or is
-stopped removes the VM it had created.
+stopped removes the VM it had created. When PVE cannot copy a disk (`copy failed`, `qemu-img convert ... failed`), the
+backup server checks the backups of that restore point's chain on the appliance, as `abr backup verify` does, and when
+one fails its CRC32C check the session says the backup data is damaged, names the backup, the disk and the restore
+point, and gives PVE's own message after it.
 
 **In place** (`abr restore start --in-place --force`) restores over the VM itself, keeping its VMID, MAC addresses and
 SMBIOS uuid, with each disk on the storage the VM keeps it on now. The VM is turned off first. It is refused while the
@@ -324,5 +327,6 @@ task takes them, and then in the processes that use them.
 | `Storage ... does not hold VM disks on node ...` | Restore to a storage that holds VM disks on that node and is enabled there |
 | `would land on bridge ..., which node ... does not have` | Map the adapter to a bridge of the target node with `--network-map` or `--nic-network` |
 | `In-place recovery replaces VM ..., which is now named ...` | The VMID belongs to another VM now; restore as a new VM, or rename the VM back if it is the same one |
+| `the backup data is damaged: backup ... fails its CRC32C check` | The restore point's backup data is damaged on the repository; run `abr backup verify --id <chain>` to mark the damaged points, and restore from an earlier intact point |
 | `PVE had removed the disks of ... before the restore failed` | Restore the VM again from the same restore point once the cause is fixed |
 | `start backups of this storage from AltaStor`, `AltaStor restore points are restored from AltaStor` (PVE task log) | The backup or restore was started in PVE; start it from AltaStor |

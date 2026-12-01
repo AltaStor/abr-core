@@ -636,6 +636,48 @@ class SessionTests(unittest.TestCase):
             cluster.api.started[-1], (f"DELETE /nodes/{NODE}/qemu/120", {"purge": 1, "destroy-unreferenced-disks": 1})
         )
 
+    def _copy_failure(self) -> FakeCluster:
+        cluster = FakeCluster({"status": "stopped", "exitstatus": "copy failed: command '/usr/bin/qemu-img convert -p -n -f raw -O raw -- /dev/nbd0 zeroinit:/dev/zvol/x' failed: exit code 1"})
+        cluster.result = {"run_id": "task-9", "status": "error", "error": "copy failed"}
+        cluster.log = ["TASK ERROR: copy failed: command '/usr/bin/qemu-img convert ...' failed: exit code 1"]
+        return cluster
+
+    def test_a_copy_that_failed_on_damaged_data_says_the_backup_is_damaged(self):
+        cluster = self._copy_failure()
+        damaged = pve_restore.DiskToolCorruptBackup("CRC32C mismatch for restored chunk 0!", corrupt_ranges=1, data_ranges=40)
+        with patch.object(pve_restore, "verify_disk_tool_backup", side_effect=damaged) as verified, self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster)
+        message = str(caught.exception)
+        self.assertIn("failed: the backup data is damaged: backup", message)
+        self.assertIn("fails its CRC32C check (1 of 40 data ranges; CRC32C mismatch for restored chunk 0!)", message)
+        self.assertIn("PVE reported: copy failed", message)
+        self.assertIn("VM 120 the restore had created was removed", message)
+        verified.assert_called_once()
+
+    def test_a_copy_that_failed_on_intact_data_keeps_pves_reason(self):
+        cluster = self._copy_failure()
+        with patch.object(pve_restore, "verify_disk_tool_backup") as verified, self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster)
+        self.assertNotIn("damaged", str(caught.exception))
+        self.assertIn("failed: copy failed: command", str(caught.exception))
+        verified.assert_called()
+
+    def test_a_failure_that_is_not_the_copy_checks_no_data(self):
+        cluster = FakeCluster({"status": "stopped", "exitstatus": "drive-scsi0: S3 bucket 'b' is not accessible"})
+        cluster.result = {"run_id": "task-9", "status": "error", "error": "serving drive-scsi0 failed"}
+        with patch.object(pve_restore, "verify_disk_tool_backup") as verified, self.assertRaises(PveRestoreError):
+            self.run_session(cluster)
+        verified.assert_not_called()
+
+    def test_a_check_that_cannot_run_keeps_pves_reason(self):
+        cluster = self._copy_failure()
+        with (
+            patch.object(pve_restore, "verify_disk_tool_backup", side_effect=pve_restore.StorageToolError("no access")),
+            self.assertRaises(PveRestoreError) as caught,
+        ):
+            self.run_session(cluster)
+        self.assertIn("failed: copy failed", str(caught.exception))
+
     def test_a_stop_stops_the_task_and_removes_the_vm(self):
         cluster = FakeCluster({"status": "stopped", "exitstatus": "interrupted by signal"})
         cluster.stop_during_task = True

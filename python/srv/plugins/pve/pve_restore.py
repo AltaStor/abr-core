@@ -30,7 +30,14 @@ from urllib.parse import quote
 
 from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES
 from ...core.server_defaults import env_int
-from ...core.storage_tool import chain_source_names, describe_bytes
+from ...core.storage_tool import (
+    DiskToolCorruptBackup,
+    StorageToolError,
+    chain_source_names,
+    condense_disk_tool_message,
+    describe_bytes,
+    verify_disk_tool_backup,
+)
 from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...core.utils import utc_now
 from ...services.synthetic_full import starts_disk_chain
@@ -481,6 +488,41 @@ def _failure(status: dict[str, Any], result: dict[str, Any] | None, errors: list
     reason = task_error(status) or str((result or {}).get("error") or "").strip() or "unknown error"
     more = [line for line in errors if line not in reason and reason not in line and "NOT cleaned up" not in line]
     return reason.rstrip(".") + (f"; the task log says: {more[0].rstrip('.')}" if more else "")
+
+
+_COPY_FAILED = re.compile(r"copy failed|qemu-img|input/output error|\bnbd\b", re.IGNORECASE)
+
+
+def copy_failed(reason: str, errors: Collection[str]) -> bool:
+    return any(_COPY_FAILED.search(str(text or "")) for text in (reason, *errors))
+
+
+def damaged_layer(
+    repository: Mapping[str, Any],
+    chains: Mapping[str, list[dict[str, Any]]],
+    encryption_key: str,
+    emit: Callable[..., None],
+) -> str | None:
+    emit("finalize", 90, "PVE could not copy the backup data; checking that data on this appliance")
+    for drive, layers in chains.items():
+        for layer in layers:
+            try:
+                verify_disk_tool_backup(
+                    dict(repository), layer["abr_path"], layer["abr_backup_name"], encryption_key=encryption_key
+                )
+            except DiskToolCorruptBackup as exc:
+                chain_id = str((BACKUPS.get(layer["point_id"]) or {}).get("chain_id") or "")
+                check = condense_disk_tool_message(exc)
+                return (
+                    f"the backup data is damaged: backup {layer['abr_backup_name']} of disk {drive}, in restore point "
+                    f"{layer['point_id']}, fails its CRC32C check ({exc.corrupt_ranges} of {exc.data_ranges} data ranges"
+                    + (f"; {check}" if check else "")
+                    + ")"
+                    + (f". Run abr backup verify --id {chain_id} to mark the damaged restore points" if chain_id else "")
+                )
+            except StorageToolError as exc:
+                logger.warning("Could not check backup %s of disk %s: %s", layer["abr_backup_name"], drive, exc)
+    return None
 
 
 def _vm_path(node: str, vmid: str) -> str:
@@ -940,8 +982,11 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                 note = _in_place_note(cluster, node, target_vmid, source_name) if mode == "in_place" else ""
                 if stopped():
                     raise TaskStopRequested("Session stop requested" + note)
+                reason = _failure(status, result, log.errors)
+                damage = damaged_layer(repository, chains, encryption_key, emit) if copy_failed(reason, log.errors) else None
                 raise PveRestoreError(
-                    f"The restore to VM {target_vmid} on node {node} failed: {_failure(status, result, log.errors)}"
+                    f"The restore to VM {target_vmid} on node {node} failed: "
+                    + (f"{damage}. PVE reported: {reason}" if damage else reason)
                     + note
                 )
             for warning in (result or {}).get("warnings") or []:
