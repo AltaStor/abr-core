@@ -306,7 +306,7 @@ class TaskLogTests(unittest.TestCase):
             ],
         )
         self.assertEqual(events[2][2], {"log_entry": False})
-        self.assertEqual(events[4][2], {"log_level": "warn"})
+        self.assertEqual(events[4][2], {"log_level": "error"})
         self.assertEqual(log.lines, 6)
 
 

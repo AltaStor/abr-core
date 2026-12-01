@@ -7639,9 +7639,9 @@ def session_to_dto(task: dict[str, Any], *, include_logs: bool = True) -> dict[s
         "transferred_bytes": result.get("transferred_bytes"),
         "errors": error
         or (
-            []
-            if not message or _session_state(task) == "completed"
-            else [{"message": message, **({"detail": result["detail"]} if result.get("detail") else {})}]
+            [{"message": message, **({"detail": result["detail"]} if result.get("detail") else {})}]
+            if message and _session_state(task) == "failed"
+            else []
         ),
         "warnings": task.get("warnings") if isinstance(task.get("warnings"), list) else [],
     }

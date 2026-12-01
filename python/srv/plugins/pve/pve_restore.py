@@ -412,7 +412,7 @@ class RestoreLog:
         elif text.startswith(("ERROR:", "TASK ERROR:", "error ", "unable to restore")):
             message = text.split(":", 1)[1].strip() if text.startswith(("ERROR:", "TASK ERROR:")) else text
             self.errors.append(message)
-            self.emit("transfer", self.progress(), text, log_level="warn")
+            self.emit("transfer", self.progress(), text, log_level="error")
         elif text.startswith(("WARN:", "warning:")):
             self.emit("transfer", self.progress(), text, log_level="warn")
 
@@ -660,12 +660,13 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
 
     def emit(stage: str, progress: int, message: str, **extra: object) -> None:
         try:
-            if extra.pop("log_level", None) == "warn":
+            level = extra.pop("log_level", None)
+            if level == "warn":
                 warnings.append(message)
                 logger.warning("%s", message)
                 _emit(progress_callback, stage, progress, message, log_level="warn", **extra)
             else:
-                _emit(progress_callback, stage, progress, message, **extra)
+                _emit(progress_callback, stage, progress, message, **({"log_level": level} if level else {}), **extra)
         except TaskStopRequested:
             stop["requested"] = True
 
@@ -945,6 +946,13 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                 )
             for warning in (result or {}).get("warnings") or []:
                 emit("finalize", 91, f"The provider warned: {warning}", log_level="warn")
+            if log.errors and not stopped():
+                emit(
+                    "finalize",
+                    91,
+                    f"The restore task reported errors although it completed: {'; '.join(log.errors[:3])}",
+                    log_level="warn",
+                )
             # The VM is complete; nothing below undoes it.
             created = False
 

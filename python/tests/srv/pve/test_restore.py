@@ -336,7 +336,7 @@ class RestoreLogTests(unittest.TestCase):
         log = RestoreLog({"drive-scsi0": 1}, lambda *args, **extra: messages.append(extra))
         log.line("TASK ERROR: unable to restore VM 120 - storage 'nope' does not exist")
         self.assertEqual(log.errors, ["unable to restore VM 120 - storage 'nope' does not exist"])
-        self.assertEqual(messages, [{"log_level": "warn"}])
+        self.assertEqual(messages, [{"log_level": "error"}])
 
 
 # ---- sessions --------------------------------------------------------------------------------------------------

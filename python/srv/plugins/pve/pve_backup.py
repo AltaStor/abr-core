@@ -473,7 +473,7 @@ class TaskLog:
             assert match is not None
             self.emit("transfer", self.progress(), f"{match.group(1)}: dirty bitmap {match.group(2)}")
         elif text.startswith("ERROR:") or text.startswith("TASK ERROR:"):
-            self.emit("transfer", self.progress(), text, log_level="warn")
+            self.emit("transfer", self.progress(), text, log_level="error")
 
 
 # ---- the result ----------------------------------------------------------------------------------------------------
@@ -715,11 +715,12 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
 
     def emit(stage: str, progress: int, message: str, **extra: object) -> None:
         try:
-            if extra.pop("log_level", None) == "warn":
+            level = extra.pop("log_level", None)
+            if level == "warn":
                 warnings.append(message)
                 _warn(progress_callback, stage, progress, message, **extra)
             else:
-                _emit(progress_callback, stage, progress, message, **extra)
+                _emit(progress_callback, stage, progress, message, **({"log_level": level} if level else {}), **extra)
         except TaskStopRequested:
             stop["requested"] = True
 
@@ -868,6 +869,13 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
             finally:
                 _remove_run_files(shell, vmid)
 
+        if errors and not stopped():
+            emit(
+                "finalize",
+                97,
+                f"vzdump reported errors although the backup of {vm_name} completed: {'; '.join(errors[:3])}",
+                log_level="warn",
+            )
         duration = time.time() - start_time
         summary = (
             f"Proxmox VE backup of {vm_name} completed: {registered['backup_mode']} backup of "
