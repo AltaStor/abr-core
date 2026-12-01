@@ -69,7 +69,9 @@ root's password, on the node given, and:
 The role holds what backups, restores and the inventory need: `Datastore.AllocateSpace`, `Datastore.Audit`, `SDN.Use`,
 `Sys.Audit`, `VM.Allocate`, `VM.Audit`, `VM.Backup`, `VM.Config.Network`, `VM.Config.Options` and `VM.PowerMgmt`.
 The setup can run again: `abr inventory edit --password` sets the cluster up anew with the same key, and says what it
-changed. A first setup that fails takes back what it made.
+changed. A first setup that fails takes back what it made. Installing the package takes a while on a node that does not
+have it yet; `abr inventory add` and `abr inventory edit` wait for the whole setup, up to 15 minutes as
+`abr inventory rescan` does.
 
 `abr inventory rescan` reads the cluster's nodes and certificates over SSH from a node the inventory has pinned before
 it lists the VMs: a node that joined the cluster gets its address and host keys, a node that left is dropped, and a

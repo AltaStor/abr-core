@@ -515,6 +515,12 @@ inventory add. job create, and job edit with new VMs, waits for that discovery
 as long as inventory rescan does (up to 15 minutes), so it reports the outcome
 the server reaches instead of failing while the job is still being created.
 
+inventory add waits for the server's setup as long as inventory rescan does (up
+to 15 minutes), and inventory edit does too. Setting up a proxmox-ve inventory
+installs abr-pve-backup on every node that lacks it, which takes a while on a
+new node; the command reports the inventory once the setup is done instead of
+failing while the server is still setting the cluster up.
+
 A hyper-v inventory speaks WinRM over HTTPS on port 5986 unless --protocol
 http is given (port 5985). --port moves the port and keeps the protocol, so
 HTTPS works on any port the host's listener uses. HTTPS is never given up for
