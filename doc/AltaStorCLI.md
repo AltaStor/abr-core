@@ -376,6 +376,26 @@ readable and writable by the service account. Nothing is created when a check fa
 the outcome is kept on the repository - repo list and repo info report a repository whose 
 last check failed as unavailable rather than as healthy, until repo verify passes again. 
 
+An s3 repository that is refused names the check that failed and why, the same way in repo add, 
+repo edit, repo verify and POST /api/v1/repositories/test-s3 (the web console's Test connection): 
+credentials (the S3 server does not know the access key, or the secret key does not belong to it), 
+region (the server refused the region; the region it expects is named when it says so), 
+endpoint_tls (TLS failed: the endpoint answers in plain HTTP, or its certificate is not trusted), 
+bucket_exists (the bucket does not exist), bucket_access (the server denied the key the bucket 
+without saying whether the bucket exists; Garage answers a missing bucket this way), 
+read_permission and delete_permission (the key may write but not read back or delete; the test 
+backup it could not delete is named), and connectivity with the server's own words for anything 
+else. When the storage tool gets no reason from the server (an S3 server answers a refused 
+HEAD request without a body), the server asks the bucket once more with a signed read-only 
+listing under a prefix that does not exist, and takes the reason from that answer. The bucket and region 
+checks say ok only after the S3 server accepted them. Test connection checks a bucket without 
+creating it and answers HTTP 200 with status error and the failed check; a request it cannot 
+run at all (a missing or malformed field) is 422. A bucket name has to follow the S3 naming 
+rules (3 to 63 lowercase letters, digits, dots and hyphens, starting and ending with a letter or 
+digit, no two dots in a row, not an IP address), and a prefix may not hold an empty, . or .. part 
+(a//b); slashes around a prefix are dropped (/lead is lead). Both are refused at once with 422 
+invalid_repository; a repository added before these rules keeps its name through repo edit. 
+
 --create-bucket creates the S3 bucket when it does not exist; without it a missing bucket 
 is refused. Object Lock can only be turned on while a bucket is being created and --create-bucket 
 does not turn it on, so a bucket created this way can never hold immutable backups, and 

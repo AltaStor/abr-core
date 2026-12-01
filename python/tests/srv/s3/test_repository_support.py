@@ -76,7 +76,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         return str(path)
 
     @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
-    @patch("python.srv.services.abr_v41.s3_bucket_is_reachable", return_value=True)
+    @patch("python.srv.services.abr_v41.s3_bucket_open_error", return_value=None)
     @patch("python.srv.services.abr_v41.probe_repository_access")
     def test_create_s3_repository_masks_secrets_in_response(self, _probe, _bucket, _connect) -> None:
         repository = abr_v41.create_repository_record(
@@ -113,7 +113,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         self.assertEqual(extract_s3_config(stored)["secret_key"], "super-secret-key")
 
     @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
-    @patch("python.srv.services.abr_v41.s3_bucket_is_reachable", return_value=True)
+    @patch("python.srv.services.abr_v41.s3_bucket_open_error", return_value=None)
     @patch("python.srv.services.abr_v41.probe_repository_access")
     def test_resolve_s3_repository_keeps_stored_credentials_while_masking_response(
         self, _probe, _bucket, _connect
@@ -195,7 +195,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         self.assertIsNone(repository["metadata"].get("password"))
 
     @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
-    @patch("python.srv.services.abr_v41.s3_bucket_is_reachable", return_value=True)
+    @patch("python.srv.services.abr_v41.s3_bucket_open_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_verify_s3_repository_uses_native_disk_tool(
         self, run_disk_tool_mock: object, _bucket: object, _connect_probe: object
@@ -226,13 +226,12 @@ class S3RepositorySupportTests(unittest.TestCase):
         for command in commands:
             self.assertEqual(command[command.index("--mode") + 1], "s3")
             self.assertEqual(command[command.index("--folder") + 1], "altastor-backups")
-        # Verifying a repository provisions the bucket when it is missing...
-        self.assertIn("--create-folder", commands[0])
+        self.assertNotIn("--create-folder", commands[0])
         # ...and the probe must not survive the check.
         self.assertIn("--force", commands[2])
         self.assertEqual(commands[0][commands[0].index("--name") + 1], commands[2][commands[2].index("--name") + 1])
 
-    @patch("python.srv.services.abr_v41.s3_bucket_is_reachable", return_value=True)
+    @patch("python.srv.services.abr_v41.s3_bucket_open_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_delete_backup_artifacts_from_s3_point_deletes_remote_and_local_cache(
         self, run_disk_tool_mock: object, _bucket: object
@@ -859,7 +858,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         # The connectivity probe (backup/verify/remove), then the existence
         # pre-check and the block-level verify of the stored artifact.
         commands = [call.args[0][0] for call in run_disk_tool_mock.call_args_list]
-        self.assertEqual(commands, ["backup", "verify", "remove", "list", "verify"])
+        self.assertEqual(commands, ["info", "backup", "verify", "remove", "list", "verify"])
         block_check = next(
             check for check in payload["checks"] if check["name"] == "block_consistency"
         )
@@ -1008,7 +1007,7 @@ class S3EndpointReachabilityTests(unittest.TestCase):
         self.assertEqual(clock[0] - 1000.0, float(budget))
         self.assertEqual(granted, [float(budget)])
 
-    @patch("python.srv.services.abr_v41.s3_bucket_is_reachable", return_value=True)
+    @patch("python.srv.services.abr_v41.s3_bucket_open_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_verify_fails_fast_without_handing_a_dead_endpoint_to_the_mover(
         self, run_disk_tool_mock: object, _bucket: object

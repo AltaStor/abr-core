@@ -65,6 +65,7 @@ from python.srv.core.credential_encryption import (
     is_encrypted,
     unreadable_encryption_key_message,
 )
+from python.srv.core.s3_diagnosis import ACCESS_CHECKS, CONNECTIVITY, describe_probe_failure, describe_s3_failure
 from python.srv.core.server_defaults import env_int
 from python.srv.core.subprocess_util import run_capped
 from python.srv.core.secure_archive import (
@@ -2603,7 +2604,32 @@ def _normalize_s3_configuration(payload: dict[str, Any], *, existing: dict[str, 
     return current
 
 
-def _validate_s3_configuration(config: dict[str, Any]) -> None:
+_S3_BUCKET_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+_IPV4_ADDRESS = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+
+def s3_bucket_name_problem(bucket: str) -> str | None:
+    if _S3_BUCKET_NAME.fullmatch(bucket) and ".." not in bucket and not _IPV4_ADDRESS.fullmatch(bucket):
+        return None
+    return (
+        f"S3 bucket name '{bucket}' does not follow the S3 naming rules: 3 to 63 lowercase letters, digits, dots and "
+        "hyphens, starting and ending with a letter or digit, without two dots in a row and not in the form of an IP "
+        "address"
+    )
+
+
+def s3_prefix_problem(prefix: str) -> str | None:
+    if not prefix:
+        return None
+    if any(part in ("", ".", "..") for part in prefix.split("/")):
+        return (
+            f"S3 prefix '{prefix}' has an empty, '.' or '..' part; separate its parts with single slashes, like "
+            "backups/site-a"
+        )
+    return None
+
+
+def _validate_s3_configuration(config: dict[str, Any], *, previous: dict[str, Any] | None = None) -> None:
     for key, label, max_length, redact in (
         ("bucket", "S3 bucket", MAX_TEXT_LENGTH, False),
         ("prefix", "S3 prefix", MAX_LONG_TEXT_LENGTH, False),
@@ -2625,6 +2651,13 @@ def _validate_s3_configuration(config: dict[str, Any]) -> None:
 
     bucket = str(config.get("bucket") or "").strip()
     _ensure(bool(bucket), 422, "invalid_repository", "s3 repositories require bucket")
+    if previous is None or bucket != str(previous.get("bucket") or "").strip():
+        problem = s3_bucket_name_problem(bucket)
+        _ensure(problem is None, 422, "invalid_repository", problem or "", bucket=bucket)
+    prefix = normalize_s3_prefix(config.get("prefix"))
+    if previous is None or prefix != normalize_s3_prefix(previous.get("prefix")):
+        problem = s3_prefix_problem(prefix)
+        _ensure(problem is None, 422, "invalid_repository", problem or "", prefix=prefix)
 
     region = str(config.get("region") or "").strip()
     _ensure(bool(region), 422, "invalid_repository", "s3 repositories require region")
@@ -3199,7 +3232,7 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
     elif repo_type == "s3":
         current_s3 = extract_s3_config(updated)
         next_s3 = _normalize_s3_configuration(payload, existing=current_s3)
-        _validate_s3_configuration(next_s3)
+        _validate_s3_configuration(next_s3, previous=current_s3)
         previous_immutability = normalize_immutability_config(current_s3.get("immutability"))
         next_immutability = normalize_immutability_config(next_s3.get("immutability"))
         next_s3_config = next_s3
@@ -3465,12 +3498,10 @@ def _s3_format_checks(config: dict[str, Any]) -> tuple[list[dict[str, Any]], str
 
     if not bucket:
         return [{"name": "bucket", "status": "failed"}], "S3 bucket is missing"
-    checks.append({"name": "bucket", "status": "ok", "message": bucket})
 
     if not region:
         checks.append({"name": "region", "status": "failed"})
         return checks, "S3 region is missing"
-    checks.append({"name": "region", "status": "ok", "message": region})
 
     if endpoint_url:
         parsed = urlparse(endpoint_url)
@@ -3489,34 +3520,44 @@ def _s3_format_checks(config: dict[str, Any]) -> tuple[list[dict[str, Any]], str
 
 
 def s3_bucket_is_reachable(config: dict[str, Any]) -> bool:
+    return s3_bucket_open_error(config) is None
+
+
+def s3_bucket_open_error(config: dict[str, Any]) -> str | None:
     try:
         read_storage_folder_info(
             {"type": "s3", "s3": config},
             str(config.get("prefix") or "").strip(),
             timeout=_s3_probe_timeout(),
         )
-    except StorageToolError:
-        return False
-    return True
+    except StorageToolError as exc:
+        return str(exc)
+    return None
+
+
+def s3_accepted_checks(config: dict[str, Any]) -> list[dict[str, Any]]:
+    bucket = str(config.get("bucket") or "").strip()
+    region = str(config.get("region") or "").strip()
+    return [
+        {"name": "bucket", "status": "ok", "message": f"S3 bucket '{bucket}' opened"},
+        {"name": "region", "status": "ok", "message": f"Region '{region}' accepted by the S3 server"},
+    ]
 
 
 def _s3_connectivity_checks(
-    config: dict[str, Any], *, create_bucket: bool = True
+    config: dict[str, Any], *, create_bucket: bool = False
 ) -> tuple[list[dict[str, Any]], str | None]:
     checks, error = _s3_format_checks(config)
     if error is not None:
         return checks, error
     prefix = str(config.get("prefix") or "").strip()
-    bucket = str(config.get("bucket") or "").strip()
 
-    if not create_bucket and not s3_bucket_is_reachable(config):
-        checks.append({"name": "bucket_exists", "status": "failed", "message": bucket})
-        return checks, (
-            f"S3 bucket '{bucket}' could not be opened. Check that it exists and that these "
-            "credentials can use it; if it has not been created yet, pass --create-bucket. A bucket "
-            "created that way cannot hold immutable backups, because Object Lock can only be turned "
-            "on while a bucket is being created."
-        )
+    if not create_bucket:
+        open_error = s3_bucket_open_error(config)
+        if open_error is not None:
+            failure = describe_s3_failure(config, open_error)
+            checks.append(failure.as_check())
+            return checks, failure.message
 
     try:
         probe_repository_access(
@@ -3527,9 +3568,11 @@ def _s3_connectivity_checks(
             create_folder=create_bucket,
         )
     except StorageToolError as exc:
-        checks.append({"name": "connectivity", "status": "failed", "message": str(exc)})
-        return checks, "S3 repository validation failed"
+        failure = describe_probe_failure(config, exc)
+        checks.append(failure.as_check())
+        return checks, failure.message
 
+    checks.extend(s3_accepted_checks(config))
     checks.append({"name": "connectivity", "status": "ok", "message": "Bucket/prefix access validated through native storage tool"})
     return checks, None
 
@@ -3537,6 +3580,13 @@ def _s3_connectivity_checks(
 def _verify_s3_repository(repository: dict[str, Any], *, whole_chains: bool = False) -> dict[str, Any]:
     config = extract_s3_config(repository)
     checks, error = _s3_connectivity_checks(config)
+    if error is not None and checks and checks[-1].get("name") == "bucket_exists":
+        error = (
+            f"S3 bucket '{config.get('bucket')}' of this repository is not on "
+            f"{config.get('endpoint_url') or 'AWS S3'} any more: it was deleted, or the repository's endpoint or "
+            "account now leads elsewhere. Nothing was created; its backups are not reachable until the bucket is back"
+        )
+        checks[-1] = {**checks[-1], "message": error}
     if error is not None:
         return {"status": "error", "checks": checks, "message": error}
 
@@ -3639,9 +3689,14 @@ def _s3_immutability_checks(
     try:
         snapshot = _s3_object_lock_snapshot(config)
     except StorageToolError as exc:
+        failure = describe_s3_failure(config, exc)
+        if failure.check != CONNECTIVITY:
+            checks.append(failure.as_check())
+            return checks, failure.message
         detail = condense_disk_tool_message(exc)
         checks.append({"name": "object_lock", "status": "failed", "message": detail})
         return checks, f"Could not read the Object Lock configuration of S3 bucket '{bucket}': {detail}"
+    checks.extend(s3_accepted_checks(config))
 
     supported_mode = snapshot["supported_mode"]
     default_mode = snapshot["default_mode"]
@@ -3965,9 +4020,12 @@ def _assert_immutability_is_usable(config: dict[str, Any], *, write_probe: bool 
     result = validate_s3_immutability_config(config, write_probe=write_probe)
     if result.get("status") == "success":
         return
+    access_failed = any(
+        check.get("status") == "failed" and check.get("name") in ACCESS_CHECKS for check in result.get("checks") or []
+    )
     raise api_error(
         422,
-        "repository_immutability_unsupported",
+        "repository_validation_failed" if access_failed else "repository_immutability_unsupported",
         str(result.get("message") or "S3 repository cannot be configured for immutable backups"),
         checks=result.get("checks") or [],
     )
