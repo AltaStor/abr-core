@@ -6222,6 +6222,7 @@ def delete_job_record(job_id: str, *, delete_replica: bool = False) -> dict[str,
         replication_service.ensure_source_job_free(job)
     ensure_job_not_used_by_copies(job)
     removed = replication_service.delete_replica(normalize_job_record(job)) if delete_replica else None
+    _keep_job_name_on_sessions(job)
     delete_job(job_id)
     result: dict[str, Any] = {"id": str(job.get("id") or job_id), "deleted": True}
     if removed is not None:
@@ -7570,17 +7571,49 @@ def _synthetic_full_report(result: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+_JOB_LOG_LINE = re.compile(r"^Job (.+?): ")
+
+
+def deleted_job_name(task: dict[str, Any]) -> str:
+    parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+    if parameters.get("job_name"):
+        return str(parameters["job_name"])
+    for line in (task.get("logs") if isinstance(task.get("logs"), list) else [])[:10]:
+        match = _JOB_LOG_LINE.match(str((line or {}).get("message") or "")) if isinstance(line, dict) else None
+        if match:
+            return match.group(1)
+    return ""
+
+
+def _keep_job_name_on_sessions(job: dict[str, Any]) -> None:
+    job_id = str(job.get("id") or "")
+    name = str(job.get("name") or "")
+    if not job_id or not name:
+        return
+    owned = [task for task in catalog_records(TASKS) if str(task.get("job_id") or "") == job_id]
+    for task in owned:
+        parameters = dict(task.get("parameters") if isinstance(task.get("parameters"), dict) else {})
+        if parameters.get("job_name") == name:
+            continue
+        parameters["job_name"] = name
+        task["parameters"] = parameters
+        persist_task(task)
+
+
 def session_to_dto(task: dict[str, Any], *, include_logs: bool = True) -> dict[str, Any]:
     result = task.get("result") if isinstance(task.get("result"), dict) else {}
     error = task.get("error") if isinstance(task.get("error"), dict) else {}
     job = resolve_job(record_id=str(task.get("job_id") or "")) if task.get("job_id") and str(task.get("job_id")) in JOBS else None
+    job_dto: dict[str, Any] | None = {"id": job["id"], "name": job["name"]} if job else None
+    if job is None and task.get("job_id"):
+        job_dto = {"id": str(task.get("job_id")), "name": deleted_job_name(task) or None, "deleted": True}
     vm_name, source_vm_name = _session_vm_names(task)
     finished_at, message = _session_end(task, result)
     dto: dict[str, Any] = {
         "id": task.get("id"),
         "state": _session_state(task),
         "type": session_type_of(task),
-        "job": {"id": job["id"], "name": job["name"]} if job else None,
+        "job": job_dto,
         "vm_id": task.get("resource_external_id") if str(task.get("resource_type") or "") == "virtual_machine" else None,
         # The VM this session acts on, by name. For a restore this is the VM
         # being created (e.g. "testVM-restore"); source_vm_name is where the
@@ -7604,10 +7637,23 @@ def session_to_dto(task: dict[str, Any], *, include_logs: bool = True) -> dict[s
         # non-vCenter (mock) engines and for restores, which don't track them.
         "processed_bytes": result.get("processed_bytes"),
         "transferred_bytes": result.get("transferred_bytes"),
-        "errors": error or ([] if not message or _session_state(task) == "completed" else [{"message": message}]),
+        "errors": error
+        or (
+            []
+            if not message or _session_state(task) == "completed"
+            else [{"message": message, **({"detail": result["detail"]} if result.get("detail") else {})}]
+        ),
         "warnings": task.get("warnings") if isinstance(task.get("warnings"), list) else [],
     }
     parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+    repository_id = str(parameters.get("repository_id") or result.get("repository_id") or "")
+    if repository_id:
+        repository = REPOSITORIES.get(repository_id)
+        dto["repository"] = {
+            "id": repository_id,
+            "name": (repository or {}).get("name") or parameters.get("repository_name"),
+            "exists": repository is not None,
+        }
     if parameters.get("vsphere_transport"):
         dto["transport"] = parameters["vsphere_transport"]
         for key, field in (
@@ -7676,7 +7722,9 @@ def list_sessions(
         sessions = [
             session
             for session in sessions
-            if isinstance(session.get("job"), dict) and str(session["job"].get("name") or "").lower() == lowered
+            if isinstance(session.get("job"), dict)
+            and not session["job"].get("deleted")
+            and str(session["job"].get("name") or "").lower() == lowered
         ]
     sessions.sort(key=lambda item: (str(item.get("started_at") or ""), str(item.get("id") or "")), reverse=True)
     return sessions

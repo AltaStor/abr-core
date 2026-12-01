@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import pathlib
+import shutil
 import sys
 import tempfile
 import types
@@ -9724,6 +9725,26 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(result["status"], "stopped")
         self.assertEqual(leftovers, [])
         self.assertIn("01-demo-vm.vmdk", self.removed_backup_names)
+
+    def test_a_disk_whose_folder_vanished_still_reports_what_the_tool_stored(self) -> None:
+        stored_events: list[dict] = []
+
+        def fake_run(command: list[str], **kwargs) -> FakeCompletedProcess:
+            self._write_abr_artifacts(command)
+            shutil.rmtree(abr_artifact_path(command).parent)
+            return FakeCompletedProcess(
+                returncode=0, stdout='{"status": "ok", "raw_data_size": 8192, "stored_data_size": 3000}'
+            )
+
+        def keep_stored(update: dict) -> None:
+            if str(update.get("message") or "").startswith("Stored disk"):
+                stored_events.append(dict(update))
+
+        result, _leftovers = self._run_stopped_backup(fake_run, keep_stored)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(stored_events)
+        self.assertEqual(stored_events[-1]["transferred_bytes"], 3000)
 
     def test_a_backup_that_fails_after_a_disk_finished_leaves_no_data_behind(self) -> None:
         calls: list[int] = []

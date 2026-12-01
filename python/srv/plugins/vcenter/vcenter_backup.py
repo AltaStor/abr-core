@@ -2920,7 +2920,7 @@ def run_vcenter_backup(
                         }
                     )
                     if repository_type != "s3":
-                        total_transferred_bytes = _dir_size_bytes(task_root)
+                        total_transferred_bytes = max(_dir_size_bytes(task_root), int(tool_sizes["stored"] or 0))
                     _emit_progress(
                         progress_callback,
                         "transfer",
@@ -3372,7 +3372,7 @@ def run_vcenter_backup(
                         }
                     )
                     if repository_type != "s3":
-                        total_transferred_bytes = _dir_size_bytes(task_root)
+                        total_transferred_bytes = max(_dir_size_bytes(task_root), int(tool_sizes["stored"] or 0))
                     _emit_progress(
                         progress_callback,
                         "transfer",
