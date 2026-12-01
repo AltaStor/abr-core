@@ -1501,9 +1501,14 @@ class TaskExecutorTests(unittest.TestCase):
 
             def fake_run(command: list[str], **kwargs) -> FakeCompletedProcess:
                 self.tool_commands.append(list(command))
+                if "backup" in command:
+                    self.tool_timeouts.append(kwargs.get("timeout"))
+                    if getattr(self, "tool_error", None) is not None:
+                        raise self.tool_error
                 return FakeCompletedProcess(returncode=0, stdout="ok")
 
             self.tool_commands: list[list[str]] = []
+            self.tool_timeouts: list[object] = []
             with patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}):
                 with patch("python.srv.plugins.vcenter.vcenter_backup.run_capped", side_effect=fake_run):
                     return run_task(task, progress_callback=progress_callback)
@@ -1564,9 +1569,7 @@ class TaskExecutorTests(unittest.TestCase):
         [command] = [command for command in self.tool_commands if "backup" in command]
         self.assertEqual(command[command.index("--vmdk") + 1], "[datastore1] demo-vm/demo-vm-000002.vmdk")
 
-    def test_a_soap_incremental_names_the_disk_by_its_base_file_when_the_snapshot_holds_its_own_delta(self) -> None:
-        self._register_vcenter_hypervisor()
-        self._quiesced_snapshot_on_its_own_delta()
+    def _run_incremental(self, task_id: str, progress_callback, **parameters) -> dict[str, object]:
         with tempfile.TemporaryDirectory() as temp_dir:
             previous = pathlib.Path(temp_dir) / "demo-vm" / "task-prev"
             previous.mkdir(parents=True)
@@ -1596,20 +1599,88 @@ class TaskExecutorTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-
-            result = self._run_backup(
-                "task-soap-vss-incremental",
-                lambda update: None,
-                vsphere_transport="soap",
+            return self._run_backup(
+                task_id,
+                progress_callback,
                 incremental=True,
                 destination_dir=temp_dir,
                 parent_manifest_path=str(parent_manifest),
+                **parameters,
             )
+
+    def test_a_soap_incremental_names_the_disk_by_its_base_file_when_the_snapshot_holds_its_own_delta(self) -> None:
+        self._register_vcenter_hypervisor()
+        self._quiesced_snapshot_on_its_own_delta()
+
+        result = self._run_incremental("task-soap-vss-incremental", lambda update: None, vsphere_transport="soap")
 
         self.assertEqual(result["status"], "completed", result)
         [command] = [command for command in self.tool_commands if "backup" in command]
         self.assertEqual(command[command.index("--type") + 1], "incremental")
         self.assertEqual(command[command.index("--vmdk") + 1], "[datastore1] demo-vm/demo-vm.vmdk")
+
+    def test_a_soap_incremental_gets_the_time_budget_of_a_full_read(self) -> None:
+        self._register_vcenter_hypervisor()
+
+        result = self._run_incremental("task-soap-incremental-budget", lambda update: None, vsphere_transport="soap")
+
+        self.assertEqual(result["status"], "completed", result)
+        [command] = [command for command in self.tool_commands if "backup" in command]
+        self.assertEqual(command[command.index("--type") + 1], "incremental")
+        self.assertEqual(self.tool_timeouts, [_disk_timeout_seconds(900, 40)])
+
+    def test_a_vddk_incremental_keeps_the_time_budget_of_its_changed_blocks(self) -> None:
+        self._register_vcenter_hypervisor()
+
+        result = self._run_incremental("task-vddk-incremental-budget", lambda update: None)
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(self.tool_timeouts, [_disk_timeout_seconds(900, 4096 / 1024**3)])
+        self.assertLess(self.tool_timeouts[0], _disk_timeout_seconds(900, 40))
+
+    def test_a_soap_incremental_says_it_reads_the_whole_disk(self) -> None:
+        from python.srv.plugins.vcenter.vcenter_backup import SOAP_INCREMENTAL_NOTE
+
+        self._register_vcenter_hypervisor()
+        soap_updates: list[dict[str, object]] = []
+        vddk_updates: list[dict[str, object]] = []
+        full_updates: list[dict[str, object]] = []
+
+        self._run_incremental("task-soap-incremental-note", soap_updates.append, vsphere_transport="soap")
+        self._run_incremental("task-vddk-incremental-note", vddk_updates.append)
+        self._run_backup("task-soap-full-note", full_updates.append, vsphere_transport="soap")
+
+        self.assertEqual([u.get("message") for u in soap_updates].count(SOAP_INCREMENTAL_NOTE), 1)
+        self.assertNotIn(SOAP_INCREMENTAL_NOTE, [u.get("message") for u in vddk_updates])
+        self.assertNotIn(SOAP_INCREMENTAL_NOTE, [u.get("message") for u in full_updates])
+
+    def test_an_incremental_out_of_time_names_the_disk_and_the_budget(self) -> None:
+        self._register_vcenter_hypervisor()
+        self.tool_error = subprocess.TimeoutExpired(cmd=["abr-vmdk-tool"], timeout=1, output="copy started")
+        self.tool_error.stderr = "still reading"
+
+        result = self._run_incremental("task-soap-incremental-timeout", lambda update: None, vsphere_transport="soap")
+
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["result"]["error_type"], "VCenterBackupError")
+        message = result["result"]["message"]
+        self.assertIn(
+            "Incremental disk backup failed for [datastore1] demo-vm/demo-vm.vmdk: the backup tool did not finish in "
+            f"{_disk_timeout_seconds(900, 40)} seconds and was stopped",
+            message,
+        )
+        self.assertIn("Tool output: copy started\nstill reading", message)
+        self.assertNotIn("Command '", message)
+        self.assertEqual(FakeVCenterNode.snapshots_removed, FakeVCenterNode.snapshots_created)
+
+    def test_incremental_timeout_seconds_follows_the_transport(self) -> None:
+        from python.srv.plugins.vcenter.vcenter_backup import (
+            incremental_timeout_seconds,
+        )
+
+        self.assertEqual(incremental_timeout_seconds("soap", 900, 4096, 4396), 4396)
+        self.assertEqual(incremental_timeout_seconds("vddk", 900, 4096, 4396), _disk_timeout_seconds(900, 4096 / 1024**3))
+        self.assertEqual(incremental_timeout_seconds("vddk", 900, 0, 4396), 900)
 
     def test_disk_path_for_tool_takes_the_base_file_only_over_soap(self) -> None:
         from python.srv.plugins.vcenter.vcenter_backup import disk_path_for_tool
