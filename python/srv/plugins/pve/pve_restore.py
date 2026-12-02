@@ -555,13 +555,37 @@ def _destroy_vm(cluster: PveNode, node: str, vmid: str) -> str:
     try:
         status = _run_task(cluster, _vm_path(node, vmid), "DELETE", purge=1, **{"destroy-unreferenced-disks": 1})
     except PveApiError as exc:
-        return f"VM {vmid} the restore created on node {node} could not be removed ({exc}); remove it by hand"
+        return what_is_left(cluster, node, vmid, str(exc))
     if not task_succeeded(status):
-        return (
-            f"VM {vmid} the restore created on node {node} could not be removed ({task_error(status)}); remove it "
-            "by hand"
-        )
+        return what_is_left(cluster, node, vmid, task_error(status))
     return ""
+
+
+def what_is_left(cluster: PveNode, node: str, vmid: str, why: str) -> str:
+    by_hand = f"VM {vmid} the restore created on node {node} could not be removed ({why}); remove it by hand"
+    try:
+        present = any(
+            str(item.get("vmid")) == str(vmid) for item in cluster.api.get(f"/nodes/{quote(node, safe='')}/qemu") or []
+        )
+        if present:
+            return by_hand
+        volumes = sorted(
+            str(item.get("volid"))
+            for storage in cluster.image_storages(node)
+            for item in cluster.api.get(
+                f"/nodes/{quote(node, safe='')}/storage/{quote(storage, safe='')}/content", vmid=vmid
+            )
+            or []
+            if item.get("volid")
+        )
+    except PveApiError:
+        return by_hand
+    if volumes:
+        return (
+            f"VM {vmid} the restore created on node {node} is gone, but its volumes {', '.join(volumes)} are left; "
+            "remove them by hand with pvesm free <volume>"
+        )
+    return f"PVE had already removed VM {vmid} the restore created on node {node}; nothing of it is left"
 
 
 def _in_place_note(cluster: PveNode, node: str, vmid: str, vm_name: str) -> str:

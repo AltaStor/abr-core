@@ -224,7 +224,8 @@ each disk, and the bridge and link state of each network adapter.
 Before anything is written the restore checks that the node is in the cluster and online, that it has a free kernel
 NBD device (the package gives each node 64, and a restore holds one while PVE copies a disk), that every target storage
 holds VM disks on that node and is active, and that every mapped bridge exists there. A restore that fails or is
-stopped removes the VM it had created. When PVE cannot copy a disk (`copy failed`, `qemu-img convert ... failed`), the
+stopped removes the VM it had created; when PVE has removed that VM itself, the session says so, and it asks to remove
+by hand only what is really left on the node, the VM or the volumes it names. When PVE cannot copy a disk (`copy failed`, `qemu-img convert ... failed`), the
 backup server checks the backups of that restore point's chain on the appliance, as `abr backup verify` does, and when
 one fails its CRC32C check the session says the backup data is damaged, names the backup, the disk and the restore
 point, and gives PVE's own message after it.

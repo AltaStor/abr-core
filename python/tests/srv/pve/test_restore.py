@@ -371,6 +371,56 @@ class FakeShell:
         self.files.pop(path, None)
 
 
+class _LeftApi:
+    def __init__(self, vms, volumes, broken=False):
+        self.vms, self.volumes, self.broken = vms, volumes, broken
+
+    def get(self, path, **params):
+        if self.broken:
+            raise PveApiError(f"GET {path}: 595 no route")
+        if path.endswith("/qemu"):
+            return [{"vmid": vmid} for vmid in self.vms]
+        storage = path.split("/storage/")[1].split("/")[0]
+        return [{"volid": volid} for volid in self.volumes.get(storage, []) if f"-{params['vmid']}-" in volid]
+
+
+class _LeftCluster:
+    def __init__(self, vms=(), volumes=None, broken=False):
+        self.api = _LeftApi(list(vms), volumes or {}, broken)
+
+    def image_storages(self, node):
+        return {"lvm": {}, "zfs": {}}
+
+
+class WhatIsLeftTests(unittest.TestCase):
+    WHY = "DELETE /nodes/n1/qemu/104: Configuration file 'nodes/n1/qemu-server/104.conf' does not exist"
+
+    def test_a_vm_pve_already_removed_is_not_left_to_remove_by_hand(self):
+        text = pve_restore.what_is_left(_LeftCluster(), "n1", "104", self.WHY)
+
+        self.assertEqual(text, "PVE had already removed VM 104 the restore created on node n1; nothing of it is left")
+        self.assertNotIn("by hand", text)
+
+    def test_volumes_left_of_a_removed_vm_are_named_to_remove_by_hand(self):
+        cluster = _LeftCluster(volumes={"lvm": ["lvm:vm-104-disk-0", "lvm:vm-105-disk-0"], "zfs": ["zfs:vm-104-disk-1"]})
+
+        text = pve_restore.what_is_left(cluster, "n1", "104", self.WHY)
+
+        self.assertIn("is gone, but its volumes lvm:vm-104-disk-0, zfs:vm-104-disk-1 are left; remove them by hand", text)
+        self.assertNotIn("vm-105", text)
+
+    def test_a_vm_still_there_is_left_to_remove_by_hand_as_before(self):
+        text = pve_restore.what_is_left(_LeftCluster(vms=[104]), "n1", "104", "VM is locked (create)")
+
+        self.assertEqual(text, "VM 104 the restore created on node n1 could not be removed (VM is locked (create)); remove it by hand")
+
+    def test_a_node_that_cannot_be_asked_keeps_the_by_hand_advice(self):
+        text = pve_restore.what_is_left(_LeftCluster(broken=True), "n1", "104", self.WHY)
+
+        self.assertIn("could not be removed", text)
+        self.assertIn("remove it by hand", text)
+
+
 class FakeApi:
     def __init__(self, cluster: "FakeCluster") -> None:
         self.cluster = cluster
