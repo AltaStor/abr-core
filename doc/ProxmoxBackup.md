@@ -166,8 +166,10 @@ still is, is on the same node, its configuration and firewall settings are uncha
 only backups of it since. When any of these cannot be shown, the backup runs vzdump.
 `abr job edit --unchanged-stopped-vm full` turns this off for a job.
 
-**Bandwidth.** `abr job edit --bandwidth-limit <MiB/s>` caps how fast a backup reads, split evenly among the disks it
-backs up at a time; 0 removes the limit.
+**Bandwidth.** `abr job edit --bandwidth-limit <MiB/s>` caps how fast a backup reads, for the backup as a whole: with a
+limit the disks are read one at a time, each at the whole limit, and the session says so ("reading at most 50 MiB/s, one
+disk at a time"); a VM's EFI disk and TPM state do not take a share of it. 0 removes the limit, and the disks are read up
+to `ALTASTOR_PVE_PARALLEL_DISKS` at a time again.
 
 A stop from AltaStor stops the PVE task, and the provider lets the running tools discard what they wrote before it ends.
 

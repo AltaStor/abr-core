@@ -262,12 +262,6 @@ def disk_bitmaps(disks: list[dict[str, Any]], previous: dict[str, Any] | None, i
 # ---- the run file --------------------------------------------------------------------------------------------------
 
 
-def disk_bandwidth(limit: int, parallel: int, disks: int) -> int:
-    """The provider limits each disk, so a backup's limit is split among the disks it reads at a time; at least
-    1 MiB/s each."""
-    return max(limit // max(min(parallel, disks), 1), 1)
-
-
 def exported_sizes(
     disks: list[dict[str, Any]], previous: dict[str, Any] | None, bitmaps: dict[str, str]
 ) -> dict[str, int]:
@@ -305,12 +299,12 @@ def build_run_file(
     bandwidth_limit: int | None = None,
     sizes: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    parallel = env_int("ALTASTOR_PVE_PARALLEL_DISKS")
+    parallel = 1 if bandwidth_limit else env_int("ALTASTOR_PVE_PARALLEL_DISKS")
     options: dict[str, Any] = {"compression": int(compression), "parallel_disks": parallel}
     if immutability:
         options["immutability"] = immutability
     if bandwidth_limit:
-        options["bwlimit"] = disk_bandwidth(int(bandwidth_limit), parallel, len(disks))
+        options["bwlimit"] = max(int(bandwidth_limit), 1)
     stamp = "%Y-%m-%dT%H:%M:%SZ"
     return {
         "format": "abr-pve-run",
@@ -1407,7 +1401,7 @@ def _start(
         "transfer",
         15,
         f"Started vzdump task {upid} on node {node}, with fleecing images on {fleecing}"
-        + (f", reading at most {limit} MiB/s per disk" if limit else ""),
+        + (f", reading at most {limit} MiB/s, one disk at a time" if limit else ""),
     )
     return upid, task_id, offer
 
