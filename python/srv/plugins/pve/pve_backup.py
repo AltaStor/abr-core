@@ -262,12 +262,6 @@ def disk_bitmaps(disks: list[dict[str, Any]], previous: dict[str, Any] | None, i
 # ---- the run file --------------------------------------------------------------------------------------------------
 
 
-def disk_bandwidth(limit: int, parallel: int, disks: int) -> int:
-    """The provider limits each disk, so a backup's limit is split among the disks it reads at a time; at least
-    1 MiB/s each."""
-    return max(limit // max(min(parallel, disks), 1), 1)
-
-
 def exported_sizes(
     disks: list[dict[str, Any]], previous: dict[str, Any] | None, bitmaps: dict[str, str]
 ) -> dict[str, int]:
@@ -305,12 +299,12 @@ def build_run_file(
     bandwidth_limit: int | None = None,
     sizes: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    parallel = env_int("ALTASTOR_PVE_PARALLEL_DISKS")
+    parallel = 1 if bandwidth_limit else env_int("ALTASTOR_PVE_PARALLEL_DISKS")
     options: dict[str, Any] = {"compression": int(compression), "parallel_disks": parallel}
     if immutability:
         options["immutability"] = immutability
     if bandwidth_limit:
-        options["bwlimit"] = disk_bandwidth(int(bandwidth_limit), parallel, len(disks))
+        options["bwlimit"] = max(int(bandwidth_limit), 1)
     stamp = "%Y-%m-%dT%H:%M:%SZ"
     return {
         "format": "abr-pve-run",
@@ -473,7 +467,7 @@ class TaskLog:
             assert match is not None
             self.emit("transfer", self.progress(), f"{match.group(1)}: dirty bitmap {match.group(2)}")
         elif text.startswith("ERROR:") or text.startswith("TASK ERROR:"):
-            self.emit("transfer", self.progress(), text, log_level="warn")
+            self.emit("transfer", self.progress(), text, log_level="error")
 
 
 # ---- the result ----------------------------------------------------------------------------------------------------
@@ -715,11 +709,12 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
 
     def emit(stage: str, progress: int, message: str, **extra: object) -> None:
         try:
-            if extra.pop("log_level", None) == "warn":
+            level = extra.pop("log_level", None)
+            if level == "warn":
                 warnings.append(message)
                 _warn(progress_callback, stage, progress, message, **extra)
             else:
-                _emit(progress_callback, stage, progress, message, **extra)
+                _emit(progress_callback, stage, progress, message, **({"log_level": level} if level else {}), **extra)
         except TaskStopRequested:
             stop["requested"] = True
 
@@ -868,6 +863,13 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
             finally:
                 _remove_run_files(shell, vmid)
 
+        if errors and not stopped():
+            emit(
+                "finalize",
+                97,
+                f"vzdump reported errors although the backup of {vm_name} completed: {'; '.join(errors[:3])}",
+                log_level="warn",
+            )
         duration = time.time() - start_time
         summary = (
             f"Proxmox VE backup of {vm_name} completed: {registered['backup_mode']} backup of "
@@ -1399,7 +1401,7 @@ def _start(
         "transfer",
         15,
         f"Started vzdump task {upid} on node {node}, with fleecing images on {fleecing}"
-        + (f", reading at most {limit} MiB/s per disk" if limit else ""),
+        + (f", reading at most {limit} MiB/s, one disk at a time" if limit else ""),
     )
     return upid, task_id, offer
 

@@ -306,7 +306,7 @@ class TaskLogTests(unittest.TestCase):
             ],
         )
         self.assertEqual(events[2][2], {"log_entry": False})
-        self.assertEqual(events[4][2], {"log_level": "warn"})
+        self.assertEqual(events[4][2], {"log_level": "error"})
         self.assertEqual(log.lines, 6)
 
 
@@ -1167,13 +1167,7 @@ class StartedTaskTests(unittest.TestCase):
 
 
 class BandwidthTests(unittest.TestCase):
-    def test_the_limit_is_split_among_the_disks_read_at_a_time(self):
-        self.assertEqual(pve_backup.disk_bandwidth(100, 4, 3), 33)
-        self.assertEqual(pve_backup.disk_bandwidth(100, 4, 8), 25)
-        self.assertEqual(pve_backup.disk_bandwidth(100, 4, 1), 100)
-        self.assertEqual(pve_backup.disk_bandwidth(2, 4, 8), 1)
-
-    def test_the_run_file_carries_each_disks_share_only_with_a_limit(self):
+    def test_the_run_file_carries_the_whole_limit_and_one_disk_at_a_time_only_with_a_limit(self):
         common = dict(
             run_id="t",
             task_user="abr@pve!a",
@@ -1190,8 +1184,11 @@ class BandwidthTests(unittest.TestCase):
         with patch.dict("os.environ", ENV):
             limited = build_run_file(**common, bandwidth_limit=90)
             free = build_run_file(**common)
-        self.assertEqual(limited["options"]["bwlimit"], 30)
+            tiny = build_run_file(**common, bandwidth_limit=1)
+        self.assertEqual((limited["options"]["bwlimit"], limited["options"]["parallel_disks"]), (90, 1))
+        self.assertEqual((tiny["options"]["bwlimit"], tiny["options"]["parallel_disks"]), (1, 1))
         self.assertNotIn("bwlimit", free["options"])
+        self.assertEqual(free["options"]["parallel_disks"], int(ENV.get("ALTASTOR_PVE_PARALLEL_DISKS", 4)))
 
     def test_the_job_option_takes_whole_mib_per_second_and_0_removes_it(self):
         from python.srv.services import abr_v41

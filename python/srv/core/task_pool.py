@@ -12,6 +12,7 @@ from pymongo.errors import ConnectionFailure
 
 from ..db import db_manager
 from .mongo_db_wrapper import TASKS, TASK_LOCK, claim_task, load_queued_tasks, persist_task
+from .repository_failure import describe_repository_failure
 from ..services import backup_copy, notification_detectors, replication_service
 from ..services.backup_catalog import discard_unregistered_output, register_backup_from_completed_task
 from .task_executor import TaskStopRequested, run_task
@@ -69,6 +70,16 @@ def vm_key_for_task(task: dict[str, object]) -> tuple[str, str] | None:
     if not external_id:
         return None
     return (str(task.get("hypervisor_id") or ""), external_id)
+
+
+def _keep_unfinished_run_facts(result: dict[str, object], previous_result: dict[str, object], task: dict[str, object]) -> None:
+    for field in ("processed_bytes", "transferred_bytes"):
+        if not result.get(field) and previous_result.get(field):
+            result[field] = previous_result[field]
+    parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+    described = describe_repository_failure(str(result.get("message") or ""), parameters)
+    if described is not None:
+        result["message"], result["detail"] = described
 
 
 def _keep_backup_snapshot(result: dict[str, object], previous_result: dict[str, object]) -> None:
@@ -365,6 +376,7 @@ class TaskProcessPool:
                 task["status"] = "failed"
                 task["result"] = {"message": str(exc), "finished_at": utc_now(), "progress": previous_result.get("progress")}
                 _keep_backup_snapshot(task["result"], previous_result)
+                _keep_unfinished_run_facts(task["result"], previous_result, task)
                 task["updated_at"] = utc_now()
                 try:
                     persist_task(dict(task))
@@ -388,6 +400,8 @@ class TaskProcessPool:
             if result.get("progress") is None:
                 result["progress"] = 100 if final_status == "completed" else previous_result.get("progress")
             _keep_backup_snapshot(result, previous_result)
+            if final_status != "completed":
+                _keep_unfinished_run_facts(result, previous_result, task)
             finished = dict(task)
             finished["status"] = final_status
             finished["result"] = result
@@ -401,6 +415,8 @@ class TaskProcessPool:
                     "message": str(result.get("message") or f"Task {final_status}"),
                 }
             )
+            if result.get("detail"):
+                logs.append({"timestamp": utc_now(), "level": "error", "component": "engine", "message": f"Detail: {result['detail']}"})
             finished["logs"] = logs
             unrecorded_backup = None
             try:

@@ -47,7 +47,7 @@ class StopQueuedSessionTests(unittest.TestCase):
         self.assertEqual(session["state"], "stopped")
         self.assertEqual(session["message"], "Stopped before execution started")
         self.assertGreaterEqual(datetime.fromisoformat(session["finished_at"]), before)
-        self.assertEqual(session["errors"], [{"message": "Stopped before execution started"}])
+        self.assertEqual(session["errors"], [])
         self.assertEqual(session["resolved_backup_type"], "ActiveFull")
         self.assertEqual(session["logs"][-1]["message"], "Session stopped before execution started")
 

@@ -251,7 +251,7 @@ class S3ImmutabilityRepositoryTests(unittest.TestCase):
         for days in (999, 1000, 36500):
             with self.subTest(days=days):
                 abr_v41._validate_s3_configuration(
-                    {"bucket": "b", "region": "us-east-1", "immutability": {"mode": "governance", "retention_days": days}}
+                    {"bucket": "bucket-b", "region": "us-east-1", "immutability": {"mode": "governance", "retention_days": days}}
                 )
 
     def test_unknown_retention_scope_is_rejected(self) -> None:

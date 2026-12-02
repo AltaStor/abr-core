@@ -376,6 +376,26 @@ readable and writable by the service account. Nothing is created when a check fa
 the outcome is kept on the repository - repo list and repo info report a repository whose 
 last check failed as unavailable rather than as healthy, until repo verify passes again. 
 
+An s3 repository that is refused names the check that failed and why, the same way in repo add, 
+repo edit, repo verify and POST /api/v1/repositories/test-s3 (the web console's Test connection): 
+credentials (the S3 server does not know the access key, or the secret key does not belong to it), 
+region (the server refused the region; the region it expects is named when it says so), 
+endpoint_tls (TLS failed: the endpoint answers in plain HTTP, or its certificate is not trusted), 
+bucket_exists (the bucket does not exist), bucket_access (the server denied the key the bucket 
+without saying whether the bucket exists; Garage answers a missing bucket this way), 
+read_permission and delete_permission (the key may write but not read back or delete; the test 
+backup it could not delete is named), and connectivity with the server's own words for anything 
+else. When the storage tool gets no reason from the server (an S3 server answers a refused 
+HEAD request without a body), the server asks the bucket once more with a signed read-only 
+listing under a prefix that does not exist, and takes the reason from that answer. The bucket and region 
+checks say ok only after the S3 server accepted them. Test connection checks a bucket without 
+creating it and answers HTTP 200 with status error and the failed check; a request it cannot 
+run at all (a missing or malformed field) is 422. A bucket name has to follow the S3 naming 
+rules (3 to 63 lowercase letters, digits, dots and hyphens, starting and ending with a letter or 
+digit, no two dots in a row, not an IP address), and a prefix may not hold an empty, . or .. part 
+(a//b); slashes around a prefix are dropped (/lead is lead). Both are refused at once with 422 
+invalid_repository; a repository added before these rules keeps its name through repo edit. 
+
 --create-bucket creates the S3 bucket when it does not exist; without it a missing bucket 
 is refused. Object Lock can only be turned on while a bucket is being created and --create-bucket 
 does not turn it on, so a bucket created this way can never hold immutable backups, and 
@@ -515,6 +535,12 @@ inventory add. job create, and job edit with new VMs, waits for that discovery
 as long as inventory rescan does (up to 15 minutes), so it reports the outcome
 the server reaches instead of failing while the job is still being created.
 
+inventory add waits for the server's setup as long as inventory rescan does (up
+to 15 minutes), and inventory edit does too. Setting up a proxmox-ve inventory
+installs abr-pve-backup on every node that lacks it, which takes a while on a
+new node; the command reports the inventory once the setup is done instead of
+failing while the server is still setting the cluster up.
+
 A hyper-v inventory speaks WinRM over HTTPS on port 5986 unless --protocol
 http is given (port 5985). --port moves the port and keeps the protocol, so
 HTTPS works on any port the host's listener uses. HTTPS is never given up for
@@ -571,7 +597,8 @@ environment has, and neither over soap; the server log names the one passed.
 Over soap:
 - a running VM is backed up through vSphere's export of the backup snapshot,
   which streams the whole disk: an incremental takes as long to read as a full,
-  and keeps only what changed;
+  keeps only what changed, and gets the same time budget as a full of that
+  disk (its session says so);
 - a backup needs vCenter: an ESXi host registered on its own cannot export the
   backup snapshot, so a SOAP backup of its VMs is refused at the start of the
   session with the advice to use vddk (restores to such a host over soap work);
@@ -690,7 +717,7 @@ Notes & Behavior:
 --verify-schedule = when the job's backups are verified, set like a full schedule (--verify-time, --verify-days, --verify-day-of-month, --verify-every, --verify-enabled / --verify-disabled; none removes it). Each run checks the newest restore point of every chain the job wrote (each VM in each repository) together with the points it builds on - its full and the incrementals between them, the data a restore of it reads - so damage in that full is found on the next run; every --verify-whole-chain-every-th run (4 by default, 1 for every run) checks every restore point of each chain, older chains included. A run waits while the job backs up, and a backup the job is due to take waits while it verifies. Each chain gets a verify session of its own in the job's history (abr session list --job <name>), and job info shows the next run (verify_next_run_at) and the last one (last_verify: its number, scope, result and sessions). Like the full schedules it rides along with the job: a disabled job verifies nothing. A backup copy job takes the same options for its own chains; job create-copy copies the source job's verify schedule. A new job has none until one is set. 
 A job carries three independent schedules: the base --schedule produces incrementals, --active-full-schedule reads the full VM again, and --synthetic-full-schedule takes an incremental and merges it into a new full on the repository. When more than one is due at the same moment the job runs a single session, with active full taking priority over synthetic full and synthetic full over the incremental. Each full schedule takes either form of switch-off: --active-full-schedule none / --synthetic-full-schedule none removes it and forgets its settings, while --active-full-disabled / --synthetic-full-disabled suspends it and keeps them for a later --active-full-enabled / --synthetic-full-enabled. A periodic active full, synthetic full or verify runs at most once a day: --active-full-every, --synthetic-full-every and --verify-every under 1d are refused on job create, create-backup-copy and job edit, since each of them makes a whole new full, rewrites the whole chain or reads it (a daily, weekly or monthly one has no such limit, and the base --schedule periodic --every for incrementals keeps any interval). 
 
-Each disk gets the same time limit whether it is backed up, merged into a synthetic full or copied by a backup copy job: BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS (900 s by default) is a floor, scaled by the disk's capacity at BACKUPSERVER_VCENTER_MIN_TRANSFER_MBPS (10 MB/s), so a disk that can be backed up can also be merged and copied; a disk of unknown size keeps the floor. When a disk does run out of time, the session says how far the tool got: "Merging disk 1/2 failed: backup tool timed out after 5420s with the disk 28% done". 
+Each disk gets the same time limit whether it is backed up, merged into a synthetic full or copied by a backup copy job: BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS (900 s by default) is a floor, scaled by the disk's capacity at BACKUPSERVER_VCENTER_MIN_TRANSFER_MBPS (10 MB/s), so a disk that can be backed up can also be merged and copied; a disk of unknown size keeps the floor. An incremental over VDDK is budgeted on its changed blocks; over the vSphere SOAP API it reads the whole disk and gets the budget of a full. An incremental that runs out of time fails with "Incremental disk backup failed for <disk>: the backup tool did not finish in <N> seconds and was stopped". When a disk does run out of time, the session says how far the tool got: "Merging disk 1/2 failed: backup tool timed out after 5420s with the disk 28% done". 
 A backup job cannot be created without at least one enabled full backup schedule - an active full, a synthetic full, or the legacy day lists - because operational retention can only free a chain once a newer full starts the next one, and a job that only ever takes incrementals keeps a chain that retention can never prune. The same check runs on edit whenever retention or a full schedule is touched, so the last remaining full schedule cannot be removed or suspended. 
 The full schedules ride along with the job: a job whose base schedule is disabled, or which has no base schedule at all, runs nothing until it is enabled again. 
 Jobs that already use --active-full-days or --synthetic-full-days keep working: those day lists are read as weekly full schedules at the job's own schedule time. 
@@ -706,7 +733,7 @@ abr job create --name "HV nightly" --inventory "hv-cluster" --vms "sql-01,web-01
 
 Proxmox VE jobs follow the same schedule rules: a full backup, then incrementals from the dirty bitmaps PVE keeps for each disk of a running VM (see doc/ProxmoxBackup.md). A disk whose bitmap PVE lost, after the VM was restarted, stopped or migrated, and the TPM state are backed up in full within the incremental. PVE keeps no bitmap for a stopped VM, so vzdump reads its disks in full every time
 • --unchanged-stopped-vm <skip|full> sets what a backup does with a stopped VM that has not run since its previous backup: it was stopped then, is on the same node, its configuration and firewall settings are unchanged, and the node's task history shows only backups of it since. skip (the default) records a restore point without changes, an empty incremental of each disk, instead of reading the disks; full backs it up with vzdump every time. When any of these cannot be shown, the backup runs vzdump
-• --bandwidth-limit <MiB/s> caps how fast a backup reads, split evenly among the disks it backs up at a time, since each disk is read by a process of its own; 0 removes the limit. A restore is not limited: PVE applies its datacenter restore limit to its own backups only.
+• --bandwidth-limit <MiB/s> caps how fast a backup reads, for the backup as a whole: with a limit the disks are read one at a time, each at the whole limit, so a VM's small volumes (an EFI disk, a TPM state) do not take a share of it, and the session's first line says "reading at most <MiB/s> MiB/s, one disk at a time"; 0 removes the limit, and the disks are read several at a time again. A restore is not limited: PVE applies its datacenter restore limit to its own backups only.
 
 Example: 
 abr job create --name "PVE nightly" --inventory "pve-cluster" --vms "101,web-01" --repository "s3-repo" --schedule daily --time "22:00" --retention-days 14 --active-full-schedule monthly --active-full-day-of-month 1 --active-full-time 02:00 --unchanged-stopped-vm skip 
@@ -862,6 +889,8 @@ abr session info --id <id> [--watch]
 Notes: 
 • consistency is quiesced when VMware Tools quiesced the guest for the backup snapshot and crash_consistent when it did not; consistency_reason then says why: tools_not_installed, tools_not_running, quiesce_failed (the job is set to --on-quiesce-failure crash-consistent), not_quiesced, or vm_not_running (the VM was powered off, so nothing ran in it and the backup is consistent; no warning is given). It is empty for sessions that take no snapshot and for backups made before this was recorded. For a Hyper-V VM, consistency is application or crash, the recovery checkpoint the backup was made from; when the job asks for application and gets crash, consistency_reason says why: vss_failed (the application-consistent checkpoint failed, typically the Backup (volume shadow copy) integration service in the guest, and a crash-consistent one was taken instead) or vm_not_running (the VM was not running, so there was no guest to quiesce). It is empty for an application-consistent backup and for a job set to --guest-consistency crash. The restore point carries the same two fields. 
 • warnings in --output json are objects with code, message and vm_name, on VMware and Hyper-V alike, so a client picks them by code rather than by their text. A Hyper-V backup gives crash_consistent (the guest could not be quiesced and the checkpoint is crash-consistent, as on VMware), change_tracking_reset (resilient change tracking lost the previous position, also after a disk was replaced), change_tracking_missing, disk_size_changed, no_previous_backup (these four take a full backup instead), disk_skipped, reference_point_failed, reference_point_left, storage_lost, disk_retried, disk_tool_notice, checkpoint_left and session_leftover_kept. Warnings of sessions from before these codes have a message only. consistency keeps its spelling per platform (Hyper-V application or crash, VMware quiesced or crash_consistent). 
+• job names the job a session ran for. When the job has since been deleted, job keeps its id and name with deleted: true (the name the job had when it was deleted; for sessions of jobs deleted before this was kept, the name from the session's log), so the session is not left without a job. A session that ran without a job (a restore, a verify, a deletion) has job null. repository names the repository the session wrote to, with exists: false once it has been removed. session list --job <name> lists the sessions of the job by that name that exists now. 
+• errors gives the reason a session failed, and is empty for every other state: while a session runs, its progress is in message, and a session stopped on request says so in message without an error. warnings holds what a run that went on wants said; the ERROR: lines a Proxmox VE task prints go to the session log at level error, into the failure reason when the run fails, and into one warning when the run completes all the same, but not into warnings when the run was stopped, since they only report the stop. When a backup failed because the repository's folder could not be written (missing or removed while the run wrote to it, permission denied, full, read-only or an I/O error), the message names the repository, its folder and what to do, and detail keeps the operating system's own error; the session log has both. A session that failed or was stopped keeps the processed_bytes and transferred_bytes it had reported. 
 • --watch follows the session's real progress on stderr as a live bar (redrawn in place on an interactive terminal; printed as one line every 5s otherwise) until it reaches a terminal state (completed/failed/stopped/canceled), then prints the final session details, same as a plain `session info` would. Useful for reattaching to a session already started elsewhere (e.g. without `job start --wait`, or after reconnecting to the terminal). If the session it followed did not end completed, the command exits non-zero for the same reason --wait does above -- a plain `session info` (no --watch) always exits 0 regardless of the session's state, since it is just reporting whatever is in the catalog rather than waiting on an outcome. 
 
 abr session log 
@@ -982,7 +1011,7 @@ The SOURCE column holds the exact names the mapping flags take: a datastore name
 
 abr restore start 
 
-Description: Start a full VM restore workflow from a selected restore point or backup chain. When vCenter reports that it could not create the restore's VM but the host makes it after all, the restore waits up to 60 seconds for a VM with that name, on the target host and with the restore's annotation, removes it and says so in the session; one it cannot remove leaves a restore_vm_left warning that names it. 
+Description: Start a full VM restore workflow from a selected restore point or backup chain. When vCenter reports that it could not create the restore's VM but the host makes it after all, the restore waits up to 60 seconds for a VM with that name, on the target host and with the restore's annotation, removes it and says so in the session; one it cannot remove leaves a restore_vm_left warning that names it. A restore onto a new VM name that another restore in the same inventory is still restoring onto (queued or running) is refused at start (409 restore_target_busy, which names that session); two restores that reach vCenter at the same moment with one name create the VM once, and the other fails without touching it. 
 
 abr restore start --restore-point <id> --target-inventory <name> --target-host <host-or-id> --datastore <name-or-id> --new-name <name> [--network-map <src=dst>] [--nic-network <adapter=dst>] [--datastore-map <src=dst>] [--disk-datastore <disk=dst>] [--power-on] [--wait] 
 

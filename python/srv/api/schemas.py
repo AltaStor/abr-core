@@ -97,8 +97,9 @@ class TaskParametersDTO(_LenientModel):
     )
     pve_bandwidth_limit: DocInt = Field(
         default=None,
-        description="Proxmox VE backup jobs: the most a backup reads in MiB/s, split evenly among the disks backed up "
-        "at a time; omitted or 0 for no limit",
+        description="Proxmox VE backup jobs: the most a backup reads in MiB/s, for the backup as a whole: with a limit "
+        "the disks are read one at a time, each at the whole limit; omitted or 0 for no limit, and the disks are read "
+        "several at a time",
     )
 
 

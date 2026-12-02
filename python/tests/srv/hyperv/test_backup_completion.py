@@ -408,6 +408,45 @@ class _LossCase(unittest.TestCase):
         return str(raised.exception)
 
 
+NEW_TOOL_WRITE_ERRORS = (
+    (
+        "Virtual disk 'C:\\Hyper-V\\vm\\disk.vhdx' attached read-only as \\\\.\\PhysicalDrive3; failed to save data range at "
+        "offset 8061452288; writing 472878 bytes to '\\\\files\\abr-x$\\vm\\run/01-disk.vhdx.abrd' failed: No such file or directory"
+    ),
+    "writing '\\\\files\\abr-x$\\vm\\run/01-disk.vhdx.abrd' failed when it was closed: Input/output error",
+    "failed to create file '\\\\files\\abr-x$\\vm\\run/01-disk.vhdx.abri': No such file or directory",
+)
+
+
+class NewToolTextTests(_LossCase):
+    def test_the_write_failures_of_vhdx_tools_26_12_count_as_a_lost_share(self) -> None:
+        for text in NEW_TOOL_WRITE_ERRORS:
+            with self.subTest(text=text[:60]):
+                self.notices.clear()
+                self.removed.clear()
+                node = _ScriptedNode([{"exit_code": 1, "result": None, "lines": [f"Error: {text}"]}, WRITTEN])
+
+                outputs = self._run(node)
+
+                self.assertEqual(node.calls, ["backup", "info", "backup"])
+                self.assertEqual(outputs[0]["change_id"], "rct-2")
+                self.assertTrue(any("(attempt 2 of 3)" in notice for notice in self.notices), self.notices)
+
+    def test_a_share_that_stays_lost_names_the_share_not_the_missing_file(self) -> None:
+        failure = {"exit_code": 1, "result": None, "lines": [f"Error: {NEW_TOOL_WRITE_ERRORS[0]}"]}
+        node = _ScriptedNode([failure], [CLOSED] * 400)
+
+        with patch.object(hyperv_backup, "reconnect_seconds", return_value=0):
+            message = self._fails(node)
+
+        self.assertIn(f"lost the repository share {SHARE}", message)
+
+    def test_a_new_tool_failure_on_a_full_share_still_says_the_repository_ran_out_of_space(self) -> None:
+        text = NEW_TOOL_WRITE_ERRORS[0].replace("No such file or directory", "No space left on device")
+
+        self.assertIsNotNone(hyperv_backup.out_of_space_detail({"type": "smb", "path": "/x"}, text, 10, None))
+
+
 class ShareLossTests(_LossCase):
     def test_a_share_lost_and_back_by_the_time_the_tool_fails_writes_the_disk_again(self) -> None:
         node = _ScriptedNode([WRITE_FAILED, WRITTEN])

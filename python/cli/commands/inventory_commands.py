@@ -17,6 +17,7 @@ from ..progress_watch import run_with_elapsed_indicator
 from .base import CommandDependencies
 
 INVENTORY_SCAN_TIMEOUT_SECONDS = 900
+INVENTORY_SETUP_TIMEOUT_SECONDS = INVENTORY_SCAN_TIMEOUT_SECONDS
 WINRM_PROTOCOLS = ("https", "http")
 
 
@@ -214,7 +215,7 @@ class InventoryCommands:
             prompt="Inventory password",
             needed=bool(args.username) and (args.type == "vsphere" or not token),
         )
-        result = deps.context.api_client.post("api/v1/inventories", json={
+        payload = {
             "name": args.name,
             "type": args.type,
             "address": args.address,
@@ -228,7 +229,13 @@ class InventoryCommands:
             **({"api": args.api} if args.api else {}),
             **({"transport": args.transport} if args.transport else {}),
             **({"vddk_library": args.vddk_lib} if args.vddk_lib else {}),
-        })
+        }
+        result = run_with_elapsed_indicator(
+            lambda: deps.context.api_client.post(
+                "api/v1/inventories", json=payload, timeout=INVENTORY_SETUP_TIMEOUT_SECONDS
+            ),
+            label="Registering the inventory",
+        )
         deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("type", "TYPE"), ("endpoint", "ENDPOINT"), ("status", "STATUS")])
         return 0
 
@@ -262,7 +269,13 @@ class InventoryCommands:
             payload["insecure"] = True
         if args.secure:
             payload["insecure"] = False
-        result = deps.context.api_client.patch(f"api/v1/inventories/{self._resolve_id(deps, args)}", json=payload)
+        inventory_id = self._resolve_id(deps, args)
+        result = run_with_elapsed_indicator(
+            lambda: deps.context.api_client.patch(
+                f"api/v1/inventories/{inventory_id}", json=payload, timeout=INVENTORY_SETUP_TIMEOUT_SECONDS
+            ),
+            label="Updating the inventory",
+        )
         deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("type", "TYPE"), ("endpoint", "ENDPOINT"), ("status", "STATUS")])
         return 0
 

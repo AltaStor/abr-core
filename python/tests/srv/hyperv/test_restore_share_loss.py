@@ -11,6 +11,7 @@ from python.srv.plugins.hyperv.hyperv_restore import HyperVRestoreError
 
 SHARE = r"\\server\share"
 READ_LOST = "Error reading file, expected 1052430 bytes, got 0 bytes!; Failed to read from data file!; failed to load data range 804"
+NEW_READ_LOST = "reading 1052430 bytes at 4096 failed, after 0 bytes: No such file or directory"
 
 
 def ok() -> dict:
@@ -83,6 +84,14 @@ class RestoreShareLossTests(unittest.TestCase):
         self.assertEqual(len(node.commands), 2)
         self.assertEqual(node.removed, [[r"D:\Hyper-V\vm\disk.vhdx"]])
         self.assertTrue(any(f"HV-01 lost the repository share {SHARE} while reading disk SCSI0:0" in m and "(attempt 2 of 3)" in m for m in self._messages()))
+
+    def test_the_read_failure_of_vhdx_tools_26_12_counts_as_a_lost_share(self) -> None:
+        node = _Node(failed(NEW_READ_LOST), ok())
+
+        self._restore(node)
+
+        self.assertEqual(len(node.commands), 2)
+        self.assertTrue(any("(attempt 2 of 3)" in m for m in self._messages()))
 
     def test_a_chain_starts_again_from_its_full_backup(self) -> None:
         node = _Node(ok(), failed(READ_LOST), ok(), ok())

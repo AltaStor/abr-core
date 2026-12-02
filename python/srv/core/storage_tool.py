@@ -792,6 +792,13 @@ def remove_disk_tool_backup(
     )
 
 
+class ProbeStepError(StorageToolError):
+    def __init__(self, step: str, backup_name: str, cause: StorageToolError) -> None:
+        super().__init__(str(cause))
+        self.step = step
+        self.backup_name = backup_name
+
+
 def probe_repository_access(
     repository: dict[str, Any],
     *,
@@ -805,38 +812,45 @@ def probe_repository_access(
     abr-vmdk-tool has no single validate command, so this is the sequence that
     stands in for it: back up a small probe file (creating the folder/bucket if
     it is missing), read every block back through verify, then delete it. Raises
-    StorageToolError on the first step that fails, and leaves nothing behind
-    unless the run dies between backup and remove.
+    ProbeStepError, a StorageToolError naming the step, on the first step that
+    fails, and leaves nothing behind unless the run dies between backup and remove
+    or the remove itself is refused.
     """
     with tempfile.NamedTemporaryFile(prefix="abr-probe-", suffix=".bin") as probe:
         # A non-zero pattern: an all-zero probe is elided as an empty block and
         # produces a backup with no index records to verify.
         probe.write(b"\xa5" * 512)
         probe.flush()
-        run_disk_tool(
-            [
-                "backup",
-                "--name",
-                backup_name,
-                *disk_tool_storage_args(repository, abr_path=abr_path, create_folder=create_folder),
-                "--source",
-                probe.name,
-            ],
-            timeout=timeout,
-        )
+        try:
+            run_disk_tool(
+                [
+                    "backup",
+                    "--name",
+                    backup_name,
+                    *disk_tool_storage_args(repository, abr_path=abr_path, create_folder=create_folder),
+                    "--source",
+                    probe.name,
+                ],
+                timeout=timeout,
+            )
+        except StorageToolError as exc:
+            raise ProbeStepError("write", backup_name, exc) from exc
 
     try:
         verify_disk_tool_backup(repository, abr_path, backup_name, timeout=timeout)
-    except StorageToolError:
+    except StorageToolError as exc:
         # The read-back failure is the diagnostic worth reporting, so the
         # cleanup runs on a best-effort basis and does not mask it.
         try:
             remove_disk_tool_backup(repository, abr_path, backup_name, timeout=timeout)
         except StorageToolError:
             pass
-        raise
+        raise ProbeStepError("read", backup_name, exc) from exc
 
-    remove_disk_tool_backup(repository, abr_path, backup_name, timeout=timeout)
+    try:
+        remove_disk_tool_backup(repository, abr_path, backup_name, timeout=timeout)
+    except StorageToolError as exc:
+        raise ProbeStepError("delete", backup_name, exc) from exc
 
 
 DISK_TOOL_NAME = "abr-vmdk-tool"
