@@ -92,6 +92,72 @@ class OpenTests(_SessionCase):
         self.assertEqual(self.lookup.call_count, 2)
 
 
+class StoredSidTests(_SessionCase):
+    def opened_for(self, lock_sids: dict) -> str:
+        repository = _repository(self.root, lock_sids=lock_sids)
+        with patch.object(smb_acl, "open_session") as opened:
+            session_lock.open_task_session(repository, self.session)
+        return opened.call_args.args[2]
+
+    def test_the_sids_the_repository_check_kept_are_used_without_a_lookup(self) -> None:
+        kept = {"host_account": "CORP\\abr-hosts", "host": "S-1-5-21-7-7-7-1009", "core_account": "CORP\\abr-core"}
+
+        self.assertEqual(self.opened_for(kept), "S-1-5-21-7-7-7-1009")
+        self.lookup.assert_not_called()
+
+    def test_an_account_renamed_since_the_check_is_looked_up(self) -> None:
+        kept = {"host_account": "CORP\\old-hosts", "host": "S-1-5-21-7-7-7-1009"}
+
+        self.assertEqual(self.opened_for(kept), HOST_SID)
+        self.lookup.assert_called_once_with("CORP\\abr-hosts")
+
+
+class CheckShareTests(_SessionCase):
+    def check(self, report: smb_acl.ProbeReport | Exception, repository: dict | None = None) -> dict | None:
+        effect = {"side_effect": report} if isinstance(report, Exception) else {"return_value": report}
+        with patch.object(smb_acl, "probe_share", **effect) as self.probe:
+            return session_lock.check_share(repository or self.repository)
+
+    def test_a_share_that_locks_passes_with_the_sids_of_both_accounts(self) -> None:
+        sids = {"host": HOST_SID, "core": CORE_SID}
+
+        check = self.check(smb_acl.ProbeReport(sids, None, 21, 1.4))
+
+        self.assertEqual((check["name"], check["status"], check["sids"]), ("session_lock", "ok", sids))
+        core, host = self.probe.call_args.args
+        self.assertEqual((core.access.username, host.access.username), ("abr-core", "abr-hosts"))
+        self.assertEqual(host.access.password, "host-secret")
+        self.assertEqual(self.probe.call_args.kwargs, {"host_name": "CORP\\abr-hosts", "core_name": "CORP\\abr-core"})
+
+    def test_a_probe_folder_left_behind_is_a_warning_to_remove_it(self) -> None:
+        check = self.check(smb_acl.ProbeReport({"host": HOST_SID, "core": CORE_SID}, "\\\\nas\\p", 21, 1.4))
+
+        self.assertEqual(check["status"], "warning")
+        self.assertTrue(check["message"].endswith("probe folder \\\\nas\\p could not be removed: remove it by hand"))
+
+    def test_an_unmet_expectation_fails_the_check_with_its_fix(self) -> None:
+        refusal = smb_acl.ProbeFailed("the host account CORP\\abr-hosts can write into the repository's folder")
+
+        check = self.check(refusal)
+
+        self.assertEqual(check["status"], "failed")
+        self.assertEqual(
+            check["message"],
+            "Backup sessions cannot be locked: the host account CORP\\abr-hosts can write into the repository's folder",
+        )
+
+    def test_a_host_password_the_server_cannot_read_fails_the_check(self) -> None:
+        check = self.check(smb_acl.ProbeReport({}, None, 0, 0), _repository(self.root, host_password="abr-enc:v1:x"))
+
+        self.assertIn("the password of the host account CORP\\abr-hosts cannot be read", check["message"])
+        self.probe.assert_not_called()
+
+    def test_outside_lock_mode_there_is_nothing_to_check(self) -> None:
+        for repository in (_repository(self.root, host_username=None, host_password=None), {"type": "s3"}):
+            with self.subTest(repository=repository):
+                self.assertIsNone(self.check(smb_acl.ProbeReport({}, None, 0, 0), repository))
+
+
 class LockTests(_SessionCase):
     def test_a_locked_session_is_recorded_with_what_it_took(self) -> None:
         with patch.object(smb_acl, "lock_session", return_value=LockReport(4, 4, 3, 16, 0.84)) as locked:

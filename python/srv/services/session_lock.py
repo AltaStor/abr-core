@@ -103,6 +103,7 @@ def apply_host_account(record: dict[str, Any], payload: dict[str, Any]) -> bool:
         changed = bool(stored_name)
         metadata[HOST_USERNAME] = None
         metadata[HOST_PASSWORD] = None
+        metadata.pop("lock_sids", None)
         record["metadata"] = metadata
         return changed
     name = name_given.strip() if name_given is not None else stored_name
@@ -240,6 +241,26 @@ def _sid(acl: smb_acl.Smbcacls, account: str) -> str:
     return sid
 
 
+def stored_sids(repository: dict[str, Any], sids: dict[str, str]) -> dict[str, str]:
+    """The accounts' SIDs as the repository record keeps them, with the names they belong to."""
+    return {
+        "host_account": host_account(repository)[0],
+        "host": sids["host"],
+        "core_account": core_account(repository)[0],
+        "core": sids["core"],
+    }
+
+
+def _account_sid(acl: smb_acl.Smbcacls, repository: dict[str, Any], role: str) -> str:
+    """The SID of the host or core account: as the repository check stored it while the name is the same, otherwise
+    looked up."""
+    name = (host_account if role == "host" else core_account)(repository)[0]
+    stored = _metadata(repository).get("lock_sids")
+    if isinstance(stored, dict) and stored.get(f"{role}_account") == name and stored.get(role):
+        return str(stored[role])
+    return _sid(acl, name)
+
+
 def open_task_session(repository: dict[str, Any] | None, session: Path) -> None:
     """Let the host account write into a session folder the core just made; nothing outside lock mode."""
     if not in_lock_mode(repository):
@@ -247,7 +268,7 @@ def open_task_session(repository: dict[str, Any] | None, session: Path) -> None:
     host_name = host_account(repository)[0]
     try:
         with _acl(repository) as acl:
-            smb_acl.open_session(acl, session, _sid(acl, host_name))
+            smb_acl.open_session(acl, session, _account_sid(acl, repository, "host"))
     except smb_acl.SmbAclError as exc:
         raise SessionLockError(
             f"The session folder {session} could not be opened for the host account {host_name}, so the hosts "
@@ -261,8 +282,8 @@ def lock_task_session(repository: dict[str, Any] | None, session: Path) -> dict[
         return None
     try:
         with _acl(repository) as acl:
-            host_sid = _sid(acl, host_account(repository)[0])
-            core_sid = _sid(acl, core_account(repository)[0])
+            host_sid = _account_sid(acl, repository, "host")
+            core_sid = _account_sid(acl, repository, "core")
             report = smb_acl.lock_session(acl, session, host_sid, core_sid)
     except (smb_acl.SmbAclError, SessionLockError) as exc:
         LOGGER.warning("Could not lock session %s of repository %s: %s", session, repository.get("name"), exc)
@@ -307,7 +328,7 @@ def host_access_problem(repository: dict[str, Any] | None, session: Path) -> str
                 "permission Change"
             )
         with _acl(repository) as acl:
-            opened = smb_acl.is_open(acl.read(session), _sid(acl, host_name))
+            opened = smb_acl.is_open(acl.read(session), _account_sid(acl, repository, "host"))
     except (smb_acl.SmbAclError, SessionLockError) as exc:
         LOGGER.warning("Could not find out why the hosts cannot write into %s: %s", session, exc)
         return None
@@ -433,3 +454,33 @@ def start_lock_pass() -> threading.Thread:
 def request_lock_pass() -> None:
     """Run the background pass soon, for example when a repository got its host account."""
     _PASS["wake"].set()
+
+
+# ---- the repository check --------------------------------------------------------------------------------------------
+
+CHECK_NAME = "session_lock"
+
+
+def check_share(repository: dict[str, Any]) -> dict[str, Any] | None:
+    """Prove on the share that sessions can be opened and locked (smb_acl.probe_share). None outside lock mode; a
+    failed check names the first unmet expectation and its fix, and a passed one carries the accounts' SIDs."""
+    if not in_lock_mode(repository):
+        return None
+    host_name, stored = host_account(repository)
+    password = decrypt_secret(stored)
+    try:
+        if not isinstance(password, str) or not password or is_encrypted(password):
+            raise SessionLockError(
+                f"the password of the host account {host_name} cannot be read with the credential key"
+            )
+        host_access = smb_acl.ShareAccess.of(repository, account=host_name, password=password)
+        with _acl(repository) as core, smb_acl.Smbcacls(host_access) as host:
+            report = smb_acl.probe_share(core, host, host_name=host_name, core_name=core_account(repository)[0])
+    except (smb_acl.SmbAclError, SessionLockError) as exc:
+        return {"name": CHECK_NAME, "status": "failed", "message": f"Backup sessions cannot be locked: {exc}"}
+    check = {"name": CHECK_NAME, "status": "warning" if report.left else "ok", "sids": report.sids}
+    check["message"] = (
+        f"A probe session was opened for {host_name}, written by it, locked and refused every change it then tried"
+        + (f"; the probe folder {report.left} could not be removed: remove it by hand" if report.left else "")
+    )
+    return check

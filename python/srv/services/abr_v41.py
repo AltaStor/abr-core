@@ -4348,7 +4348,10 @@ def test_smb_connection(payload: dict[str, Any]) -> dict[str, Any]:
         server = server or parsed_server
         share = share or parsed_share
     if not path:
-        return _test_mounted_smb_share(str(payload.get("name") or "").strip(), server, share, payload.get("username"), payload.get("password"))
+        return _test_mounted_smb_share(
+            str(payload.get("name") or "").strip(), server, share, payload.get("username"), payload.get("password"),
+            payload=payload,
+        )
     _ensure_appliance_folder("smb", path)
     _ensure_smb_repository_share(server, share, payload.get("username"), payload.get("password"))
     record = {
@@ -4357,7 +4360,11 @@ def test_smb_connection(payload: dict[str, Any]) -> dict[str, Any]:
         "path": path,
         "metadata": {"server": server, "share": share, "username": payload.get("username"), "password": payload.get("password")},
     }
-    result = _with_share_account(_verify_local_repository(record, check_backups=False), record)
+    session_lock.apply_host_account(record, payload)
+    result = _with_session_lock_check(
+        _with_share_account(_verify_local_repository(record, check_backups=False), record), record
+    )
+    result.pop("lock_sids", None)
     if result.get("status") != "success":
         return {"status": "error", "checks": result.get("checks") or [], "message": result.get("message")}
     return {
@@ -4367,7 +4374,9 @@ def test_smb_connection(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _test_mounted_smb_share(name: str, server: str, share: str, username: Any, password: Any) -> dict[str, Any]:
+def _test_mounted_smb_share(
+    name: str, server: str, share: str, username: Any, password: Any, *, payload: dict[str, Any] | None = None
+) -> dict[str, Any]:
     from python.srv.services import repository_mounts
 
     _ensure_mountable_share(server, share, username, password)
@@ -4380,10 +4389,14 @@ def _test_mounted_smb_share(name: str, server: str, share: str, username: Any, p
         "type": "smb",
         "metadata": {"server": server, "share": share, "username": username, "password": password, "managed_mount": True},
     }
+    session_lock.apply_host_account(probe, payload or {})
     mounted = repository_mounts.mount(probe, trial=True)
     try:
         checked = {**probe, "path": str(mounted.get("mount_point") or repository_mounts.mount_point(probe_id, trial=True))}
-        result = _with_share_account(_verify_local_repository(checked, check_backups=False), checked)
+        result = _with_session_lock_check(
+            _with_share_account(_verify_local_repository(checked, check_backups=False), checked), checked
+        )
+        result.pop("lock_sids", None)
     finally:
         try:
             repository_mounts.unmount(probe, trial=True)
@@ -4403,7 +4416,7 @@ def _test_mounted_smb_share(name: str, server: str, share: str, username: Any, p
 def _repository_verification_result(repository: dict[str, Any]) -> dict[str, Any]:
     repo_type = str(repository.get("type") or "")
     if is_file_repository(repository):
-        return _verify_local_repository(repository, whole_chains=True, samba=True)
+        return _with_session_lock_check(_verify_local_repository(repository, whole_chains=True, samba=True), repository)
     if repo_type == "s3":
         return _verify_s3_repository(repository, whole_chains=True)
     return _verify_remote_repository(repository)
@@ -4454,7 +4467,9 @@ def _repository_registration_checks(
 ) -> dict[str, Any] | None:
     repo_type = str(record.get("type") or "")
     if is_file_repository(record):
-        return _with_share_account(_verify_local_repository(record, check_backups=False), record)
+        return _with_session_lock_check(
+            _with_share_account(_verify_local_repository(record, check_backups=False), record), record
+        )
     if repo_type != "s3":
         return None
     config = extract_s3_config(record)
@@ -4490,6 +4505,26 @@ def _with_share_account(result: dict[str, Any], record: dict[str, Any]) -> dict[
     return checked
 
 
+def _with_session_lock_check(result: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
+    """In lock mode, the probe of the share that proves sessions can be opened and locked; a probe that fails fails
+    the result, and one that passes leaves the accounts' SIDs in lock_sids for the caller to keep."""
+    if result.get("status") != "success":
+        return result
+    check = session_lock.check_share(record)
+    if check is None:
+        return result
+    sids = check.pop("sids", None)
+    checked = {**result, "checks": [*(result.get("checks") or []), check]}
+    if check["status"] == "failed":
+        return {**checked, "status": "error", "message": check["message"]}
+    if check["status"] == "warning":
+        checked["warnings"] = [*(result.get("warnings") or []), check["message"]]
+        checked["message"] = f"{result.get('message')}. Warning: {check['message']}"
+    if sids:
+        checked["lock_sids"] = session_lock.stored_sids(record, sids)
+    return checked
+
+
 def _assert_bucket_creation_is_sensible(record: dict[str, Any], *, create_bucket: bool) -> None:
     if not create_bucket or str(record.get("type") or "") != "s3":
         return
@@ -4513,6 +4548,8 @@ def _assert_repository_is_usable(
     result = _repository_registration_checks(record, create_bucket=create_bucket)
     if result is None:
         return None
+    if result.get("lock_sids"):
+        record["metadata"] = {**(record.get("metadata") or {}), "lock_sids": result.pop("lock_sids")}
     if str(result.get("status") or "") != "success":
         raise api_error(
             422,
@@ -4532,6 +4569,8 @@ def verify_repository(record_id: str) -> dict[str, Any]:
         result = _repository_verification_result(repository)
     stored = _json_clone(repository)
     stored["last_verify"] = _verification_summary(result)
+    if result.get("lock_sids"):
+        stored["metadata"] = {**(stored.get("metadata") or {}), "lock_sids": result.pop("lock_sids")}
     persist_repository(stored)
     payload = normalize_repository_record(stored)
     payload.update(result)

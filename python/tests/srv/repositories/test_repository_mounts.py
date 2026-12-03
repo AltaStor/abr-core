@@ -18,7 +18,7 @@ from python.srv.core.mongo_db_wrapper import (
     REPOSITORIES,
     TASKS,
 )
-from python.srv.services import abr_v41, repository_mounts, share_mount
+from python.srv.services import abr_v41, repository_mounts, session_lock, share_mount
 from python.srv.services.api_errors import ApiError, api_error
 
 PASSWORD = "Nas-Secret,with=odd chars"
@@ -206,11 +206,16 @@ class CreateTests(_MountsCase):
         self.assertEqual(self.broker.calls, [])
 
     def test_a_share_with_a_host_account_keeps_it_for_the_hosts(self) -> None:
-        created = self.add(host_username="CORP\\abr-hosts", host_password="hosts")
+        checked = {"name": "session_lock", "status": "ok", "message": "locked", "sids": {"host": "S-1", "core": "S-2"}}
+        with patch.object(session_lock, "check_share", return_value=checked) as probe:
+            created = self.add(host_username="CORP\\abr-hosts", host_password="hosts")
 
         self.assertTrue(created["session_lock"]["enabled"])
-        self.assertEqual(REPOSITORIES[created["id"]]["metadata"]["host_username"], "CORP\\abr-hosts")
+        metadata = REPOSITORIES[created["id"]]["metadata"]
+        self.assertEqual(metadata["host_username"], "CORP\\abr-hosts")
         self.assertEqual(self.mount_arguments()[0]["username"], "backup")
+        self.assertEqual(probe.call_args.args[0]["path"], created["path"])
+        self.assertEqual(metadata["lock_sids"]["host"], "S-1")
 
     def test_a_share_that_cannot_be_mounted_leaves_no_repository(self) -> None:
         self.broker.refuse["mount"] = broker_client.BrokerRefused("refused", "//nas.example/backups/vm could not be mounted: mount error 13 (Permission denied): the user name or password is wrong")

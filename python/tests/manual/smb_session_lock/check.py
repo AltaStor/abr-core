@@ -34,7 +34,15 @@ import time
 from pathlib import Path, PurePosixPath
 
 from python.srv.core.share_accounts import account_parts
-from python.srv.services.smb_acl import ShareAccess, SmbAclError, Smbcacls, lock_session, open_session
+from python.srv.services.smb_acl import (
+    ProbeFailed,
+    ShareAccess,
+    SmbAclError,
+    Smbcacls,
+    lock_session,
+    open_session,
+    probe_share,
+)
 
 ROOT = Path("/share")
 DENIED = ("NT_STATUS_ACCESS_DENIED", "NT_STATUS_CANNOT_DELETE", "NT_STATUS_MEDIA_WRITE_PROTECTED")
@@ -106,6 +114,32 @@ def local(path: str, root: Path) -> Path:
     return root.joinpath(*PurePosixPath(path.replace("\\", "/")).parts)
 
 
+def probe(lab: Lab, options: argparse.Namespace) -> int:
+    """The repository check alone, which a share prepared as documented passes and a share with a known fault fails
+    with that fault's reason."""
+    metadata = {"server": options.server, "share": options.share}
+    repository = {"name": "check", "type": "smb", "path": str(ROOT), "metadata": metadata}
+    (core_user, core_password), (host_user, host_password) = lab.accounts["core"], lab.accounts["host"]
+    tools = {"smbcacls": lab.bin("smbcacls"), "rpcclient": lab.bin("rpcclient"), "smbclient": lab.bin("smbclient")}
+    core_access = ShareAccess.of(repository, account=core_user, password=core_password)
+    host_access = ShareAccess.of(repository, account=host_user, password=host_password)
+    try:
+        with Smbcacls(core_access, environment=lab.environment, **tools) as core, Smbcacls(
+            host_access, environment=lab.environment, **tools
+        ) as host:
+            report = probe_share(core, host, host_name=host_user, core_name=core_user)
+    except ProbeFailed as exc:
+        passed = bool(options.expect) and options.expect in str(exc)
+        print(f"[{'PASS' if passed else 'FAIL'}] the repository check refused the share: {exc}")
+        return 0 if passed else 1
+    passed = not options.expect
+    print(
+        f"[{'PASS' if passed else 'FAIL'}] the repository check passed in {report.seconds:.2f} s with {report.calls} "
+        f"calls" + (f", left {report.left}" if report.left else "")
+    )
+    return 0 if passed and not report.left else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--server", required=True, help="The file server, by name or address")
@@ -113,8 +147,12 @@ def main() -> int:
     parser.add_argument("--tools", help="A folder with unpacked smbclient packages, when they are not installed")
     parser.add_argument("--local-root", help="Where this machine sees the share's folder, to list sessions there")
     parser.add_argument("--files", type=int, default=0, help="Extra small files the host writes, to time the lock")
+    parser.add_argument("--probe", action="store_true", help="Run only the repository check of lock mode")
+    parser.add_argument("--expect", help="With --probe: the check must fail with a reason that holds this text")
     options = parser.parse_args()
     lab = Lab(options)
+    if options.probe:
+        return probe(lab, options)
     root = Path(options.local_root) if options.local_root else ROOT
     top = f"abr-lock-check-{secrets.token_hex(3)}"
     chain, session, other = f"{top}\\chain", f"{top}\\chain\\s1", f"{top}\\chain\\s2"

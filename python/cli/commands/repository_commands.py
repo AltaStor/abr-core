@@ -24,6 +24,8 @@ IMMUTABILITY_MODES = ("none", "governance", "compliance")
 DEFAULT_REPOSITORY_TIMEOUT_SECONDS = 300
 IMMUTABILITY_VALIDATION_TIMEOUT_SECONDS = 21600
 STORAGE_VALIDATION_TIMEOUT_SECONDS = 900
+# An edit of these reruns the repository check, which in lock mode probes a session on the share.
+SMB_CONNECTION_FIELDS = ("path", "server", "share", "username", "password", "host_username", "host_password")
 SHARE_COLUMNS = [
     ("name", "NAME"),
     ("path", "PATH"),
@@ -658,6 +660,14 @@ class RepositoryCommands:
                     else "Validating repository storage"
                 ),
             )
+        elif payload.get("host_username"):
+            # The repository check opens, locks and probes a session on the share as both accounts.
+            result = run_with_elapsed_indicator(
+                lambda: deps.context.api_client.post(
+                    "api/v1/repositories", json=payload, timeout=STORAGE_VALIDATION_TIMEOUT_SECONDS
+                ),
+                label="Validating repository storage",
+            )
         elif repo_type == "local" and payload.get("shared") is not False:
             # Sharing the new folder runs smbpasswd and a Samba reload through the shares broker.
             result = deps.context.api_client.post(
@@ -756,6 +766,8 @@ class RepositoryCommands:
             if getattr(args, "create_bucket", None):
                 payload["create_bucket"] = True
         changes_connection = any(key != "description" for key in payload.get("s3") or {})
+        if str(current.get("type") or "").lower() == "smb":
+            changes_connection = any(key in payload for key in SMB_CONNECTION_FIELDS)
         if _configures_immutability(args) or (changes_connection and _current_immutability(current)[0] != "none"):
             result = run_with_elapsed_indicator(
                 lambda: deps.context.api_client.patch(

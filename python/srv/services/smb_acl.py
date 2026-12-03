@@ -352,6 +352,15 @@ class Smbcacls:
             what=f"Cannot change the permissions of {self.label(local)}",
         )
 
+    def grants_itself(self, local: Path, sid: str) -> bool:
+        """Whether the account may add a Full Control entry for a SID to an item, writing the DACL alone; the check
+        of a share uses it to prove that the host account may not."""
+        try:
+            self._smbcacls(local, DACL_ONLY, "-a", f"ACL:{sid}:ALLOWED/0x0/FULL", what="DACL write")
+        except SmbAclError:
+            return False
+        return True
+
     def take_ownership(self, local: Path, sid: str) -> None:
         self._smbcacls(local, "-C", sid, what=f"Cannot take ownership of {self.label(local)}")
 
@@ -406,15 +415,11 @@ class ProbeRefusal:
     status: str
 
 
-def write_probe(acl: Smbcacls, folder: Path) -> ProbeRefusal | None:
-    """Write a small file into a folder of the share and delete it again with the object's account; None when the
-    account may do both."""
+def smbclient(acl: Smbcacls, commands: str, what: str) -> ProbeRefusal | None:
+    """Run smbclient commands on the share with the object's account; None when all of them worked, otherwise where
+    the account was stopped: at logon, at the share, or at an operation."""
     if acl._auth is None:
         raise SmbAclError("The SMB account is not ready: open the ACL session first")
-    source = acl._auth.parent / "probe"
-    source.write_bytes(b"AltaStor Backup write probe\n")
-    name = f"abr-write-probe-{secrets.token_hex(4)}"
-    remote = "\\".join(part for part in (acl.access.remote_path(folder), name) if part)
     argv = [
         acl.smbclient,
         acl.access.service,
@@ -422,7 +427,7 @@ def write_probe(acl: Smbcacls, folder: Path) -> ProbeRefusal | None:
         str(acl._auth),
         "--client-protection=encrypt",
         "-c",
-        f'put "{source}" "{remote}"; del "{remote}"',
+        commands,
     ]
     acl.calls += 1
     try:
@@ -437,7 +442,7 @@ def write_probe(acl: Smbcacls, folder: Path) -> ProbeRefusal | None:
     except FileNotFoundError as exc:
         raise SmbAclError("smbclient is not installed on this server (package smbclient)") from exc
     except (subprocess.TimeoutExpired, OSError) as exc:
-        raise SmbAclError(f"The write probe into {acl.label(folder)} did not finish: {exc}") from exc
+        raise SmbAclError(f"{what} did not finish: {exc}") from exc
     text = done.stdout + "\n" + done.stderr
     status = re.findall(r"NT_STATUS_[A-Z_]+", text)
     if done.returncode == 0 and not status:
@@ -448,6 +453,25 @@ def write_probe(acl: Smbcacls, folder: Path) -> ProbeRefusal | None:
     if "tree connect failed" in text or found == "NT_STATUS_BAD_NETWORK_NAME":
         return ProbeRefusal("share", found)
     return ProbeRefusal("write", found)
+
+
+def scratch_file(acl: Smbcacls) -> Path:
+    """A small local file to write through the share, in the object's private folder."""
+    if acl._auth is None:
+        raise SmbAclError("The SMB account is not ready: open the ACL session first")
+    source = acl._auth.parent / "probe"
+    if not source.exists():
+        source.write_bytes(b"AltaStor Backup write probe\n")
+    return source
+
+
+def write_probe(acl: Smbcacls, folder: Path) -> ProbeRefusal | None:
+    """Write a small file into a folder of the share and delete it again with the object's account; None when the
+    account may do both."""
+    source = scratch_file(acl)
+    name = f"abr-write-probe-{secrets.token_hex(4)}"
+    remote = "\\".join(part for part in (acl.access.remote_path(folder), name) if part)
+    return smbclient(acl, f'put "{source}" "{remote}"; del "{remote}"', f"The write probe into {acl.label(folder)}")
 
 
 def is_open(descriptor: SecurityDescriptor, host_sid: str) -> bool:
@@ -504,3 +528,126 @@ def check_locked(acl: Smbcacls, items: Iterable[Path], host_sid: str, core_sid: 
         for item in items
         for problem in lock_problems(acl.read(item), host_sid, core_sid)
     ]
+
+
+# ---- the check of a share --------------------------------------------------------------------------------------------
+
+
+class ProbeFailed(SmbAclError):
+    """The share did not meet an expectation of the check; the message says which and how to fix it."""
+
+
+@dataclass
+class ProbeReport:
+    sids: dict[str, str]
+    left: str | None
+    calls: int
+    seconds: float
+
+
+def _host_reason(refusal: ProbeRefusal, host_name: str, unc: str) -> str:
+    if refusal.stage == "logon":
+        return f"the file server refuses the host account {host_name} ({refusal.status}): check its password"
+    if refusal.stage == "share":
+        return f"the host account {host_name} may not open {unc} ({refusal.status}): give it share permission Change"
+    return (
+        f"the host account {host_name} cannot write into a session the repository's account opened for it "
+        f"({refusal.status}): give it share permission Change, and make sure the file server keeps NT ACLs"
+    )
+
+
+def probe_share(core: Smbcacls, host: Smbcacls, *, host_name: str, core_name: str) -> ProbeReport:
+    """The repository check of lock mode, all of it over SMB.
+
+    The core account makes a probe chain folder and session, opens the session and locks it once the host account has
+    written into it; the host account must write into the open session only, may not change the permissions of its
+    own files, must read the locked session, and must be refused every change after the lock, with backup intent too.
+    The core account deletes the probe at the end.
+    Raises ProbeFailed with the first unmet expectation and its fix."""
+    started = time.monotonic()
+    calls = core.calls + host.calls
+    unc = core.access.unc
+    probe = core.access.root / f"abr-lock-check-{secrets.token_hex(3)}"
+    chain, session = probe / "chain", probe / "chain" / "session"
+    file, folder = session / "probe.abrd", session / "sub"
+    data = scratch_file(host)
+
+    def remote(item: Path) -> str:
+        return core.access.remote_path(item)
+
+    def as_host(commands: str) -> ProbeRefusal | None:
+        return smbclient(host, commands, f"The host account's check on {unc}")
+
+    def host_writes_into(where: Path) -> bool:
+        name = remote(where / "abr-check.bin")
+        return as_host(f'put "{data}" "{name}"; del "{name}"') is None
+
+    host_sid = core.lookup_sid(host_name)
+    core_sid = core.lookup_sid(core_name)
+    made = smbclient(core, f'mkdir "{remote(probe)}"; mkdir "{remote(chain)}"; mkdir "{remote(session)}"', "mkdir")
+    if made is not None:
+        raise ProbeFailed(f"the repository's account {core_name} cannot make folders in {unc} ({made.status})")
+    left: str | None = None
+    try:
+        open_session(core, session, host_sid)
+        refusal = as_host(f'put "{data}" "{remote(file)}"; mkdir "{remote(folder)}"')
+        if refusal is not None:
+            raise ProbeFailed(_host_reason(refusal, host_name, unc))
+        if host.grants_itself(file, host_sid):
+            raise ProbeFailed(
+                f"the host account {host_name} may change the permissions of the files it writes, which only share "
+                f"permission Full allows: give it share permission Change on {unc}, not Full"
+            )
+        if host_writes_into(core.access.root):
+            raise ProbeFailed(
+                f"the host account {host_name} can write into the repository's folder {unc}: give it only Read & "
+                "execute there, inherited by everything below"
+            )
+        if host_writes_into(chain):
+            raise ProbeFailed(
+                f"the host account {host_name} can write into a folder the repository's account made: give it only "
+                f"Read & execute on {unc}, inherited by everything below"
+            )
+        try:
+            lock_session(core, session, host_sid, core_sid, below=[folder, file])
+        except ProbeFailed:
+            raise
+        except SmbAclError as exc:
+            raise ProbeFailed(
+                f"a session cannot be locked on {unc}: the file server does not keep NT ACLs as written, or refuses "
+                f"the repository's account the change of owner ({exc})"
+            ) from exc
+        if as_host(f'get "{remote(file)}" "{data.parent / "read.bin"}"') is not None:
+            raise ProbeFailed(
+                f"the host account {host_name} cannot read a locked session, so restores would fail: give it Read & "
+                f"execute on {unc}"
+            )
+        for what, commands in (
+            ("overwrite a backup file", f'put "{data}" "{remote(file)}"'),
+            ("delete a backup file", f'del "{remote(file)}"'),
+            ("rename a backup file", f'rename "{remote(file)}" "{remote(file)}.x"'),
+            ("add a file", f'put "{data}" "{remote(session / "new.bin")}"'),
+        ):
+            if as_host(commands) is None:
+                raise ProbeFailed(
+                    f"the host account {host_name} could still {what} in a locked session: the file server does not "
+                    "apply the permissions the lock wrote, or the account gets more rights through a group"
+                )
+        if host.grants_itself(file, host_sid):
+            raise ProbeFailed(f"the host account {host_name} could still change the permissions of a locked file")
+        if as_host(f'backup; del "{remote(file)}"') is None:
+            raise ProbeFailed(
+                f"the host account {host_name} deleted a locked file with backup intent: it holds backup or restore "
+                "privileges on the file server (Administrators or Backup Operators), which pass over every lock; use "
+                "an account without them"
+            )
+    finally:
+        try:
+            removed = smbclient(core, f'deltree "{remote(probe)}"', "deltree") is None
+        except SmbAclError:
+            removed = False
+        if not removed:
+            left = core.label(probe)
+    return ProbeReport(
+        {"host": host_sid, "core": core_sid}, left, core.calls + host.calls - calls, time.monotonic() - started
+    )

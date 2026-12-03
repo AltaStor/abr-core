@@ -87,6 +87,17 @@ All notable changes to this project are documented in this file.
   the host account: a password the file server refuses, a share the account may not open, or a session that is not
   open.
   `ALTASTOR_SMB_ACL_CALL_SECONDS` (60) limits each smbcacls call.
+- The share of an SMB repository with a host account is checked for locked sessions before the host account is
+  taken: `abr repo add`, `abr repo edit` of the share or an account, the SMB connection test and `abr repo verify`
+  open, write, lock and probe a session in a folder `abr-lock-check-<hex>` as both accounts, all over SMB, and delete
+  it again.
+  The host account must write into the open session only, must not change the permissions of its own files (share
+  permission Full allows that), must read the locked session and must be refused every change after the lock,
+  with backup intent too (Administrators and Backup Operators pass over every lock).
+  A share that fails is refused with the first unmet expectation and its fix, and nothing is stored.
+  A passed check keeps both accounts' SIDs in the repository (`metadata.lock_sids`), which the backups use instead
+  of a lookup while the account names stay the same.
+  The CLI waits up to 15 minutes for such an add or edit.
 
 ### Changed
 

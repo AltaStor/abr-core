@@ -580,6 +580,14 @@ class RepositoryMetadataDTO(_LenientModel):
     host_password: DocStrOrNull = Field(
         default=None, description="smb: the host account's password, always masked; it is never returned"
     )
+    lock_sids: DocObject = Field(
+        default=None,
+        description=(
+            "smb with a host account: the SIDs the repository check found for the host and core accounts "
+            "(host, core) with the account names they belong to (host_account, core_account); backups use them "
+            "while the names stay the same, and repo verify renews them"
+        ),
+    )
 
 
 class RepositorySessionLockDTO(_LenientModel):

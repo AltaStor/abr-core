@@ -19,6 +19,14 @@ from python.srv.services.session_lock import protection_view, same_account
 
 SHARE = {"server": "nas.example.test", "share": "AbrBackups", "username": "CORP\\abr-core", "password": "core-secret"}
 HOST = {"host_username": "CORP\\abr-hosts", "host_password": "host-secret"}
+SIDS = {"host": "S-1-5-21-1-2-3-1009", "core": "S-1-5-21-1-2-3-1008"}
+
+
+def passed_probe(record: dict) -> dict | None:
+    """The repository check of a share that holds locked sessions, as session_lock.check_share reports it."""
+    if not session_lock.in_lock_mode(record):
+        return None
+    return {"name": "session_lock", "status": "ok", "message": "A probe session was locked", "sids": dict(SIDS)}
 
 
 class SameAccountTests(unittest.TestCase):
@@ -61,6 +69,9 @@ class _SmbRepositoryCase(unittest.TestCase):
         )
         self.check = account.start()
         self.addCleanup(account.stop)
+        probe = patch.object(session_lock, "check_share", side_effect=lambda record: passed_probe(record))
+        self.probe = probe.start()
+        self.addCleanup(probe.stop)
 
     def create(self, **fields: object) -> dict:
         payload = {"name": "NAS", "type": "smb", "path": str(self.path), **SHARE, **fields}
@@ -207,6 +218,97 @@ class EditTests(_SmbRepositoryCase):
 
         self.check.assert_not_called()
         self.assertEqual(self.metadata(self.repository)["host_password"], "host-secret")
+
+
+class RepositoryCheckTests(_SmbRepositoryCase):
+    def failing(self, message: str) -> None:
+        failed = {"name": "session_lock", "status": "failed", "message": f"Backup sessions cannot be locked: {message}"}
+        self.probe.side_effect = lambda record: failed if session_lock.in_lock_mode(record) else None
+
+    def test_a_host_account_is_taken_once_the_share_proved_it_can_lock_and_the_sids_are_kept(self) -> None:
+        created = self.create(**HOST)
+
+        checked = self.probe.call_args.args[0]
+        self.assertEqual(checked["metadata"]["host_username"], "CORP\\abr-hosts")
+        self.assertEqual(self.metadata(created)["lock_sids"], {
+            "host_account": "CORP\\abr-hosts",
+            "host": SIDS["host"],
+            "core_account": "CORP\\abr-core",
+            "core": SIDS["core"],
+        })
+
+    def test_a_share_that_cannot_lock_refuses_the_host_account_and_keeps_nothing(self) -> None:
+        self.failing("the host account CORP\\abr-hosts may change the permissions of the files it writes")
+
+        error = self.refused(lambda: self.create(**HOST))
+
+        self.assertIn("may change the permissions of the files it writes", error.message)
+        self.assertEqual(REPOSITORIES, {})
+
+    def test_a_repository_with_one_account_keeps_no_sids(self) -> None:
+        created = self.create()
+
+        self.assertNotIn("lock_sids", self.metadata(created))
+
+    def test_a_probe_left_on_the_share_is_a_warning(self) -> None:
+        left = {"name": "session_lock", "status": "warning", "message": "remove it by hand", "sids": dict(SIDS)}
+        self.probe.side_effect = lambda record: left
+
+        created = self.create(**HOST)
+
+        self.assertIn("remove it by hand", created["warnings"])
+        self.assertEqual(self.metadata(created)["lock_sids"]["host"], SIDS["host"])
+
+    def test_an_edit_that_cannot_lock_leaves_the_repository_as_it_was(self) -> None:
+        repository = self.create()
+        self.failing("the host account CORP\\abr-hosts can write into the repository's folder")
+
+        error = self.refused(abr_v41.edit_repository_record, repository["id"], dict(HOST))
+
+        self.assertIn("can write into the repository's folder", error.message)
+        self.assertIsNone(self.metadata(repository).get("host_username"))
+
+    def test_removing_the_host_account_forgets_its_sids(self) -> None:
+        repository = self.create(**HOST)
+
+        abr_v41.edit_repository_record(repository["id"], {"host_username": ""})
+
+        self.assertNotIn("lock_sids", self.metadata(repository))
+
+    def test_verify_probes_the_share_again_and_keeps_the_sids_it_found(self) -> None:
+        repository = self.create(**HOST)
+        self.probe.reset_mock()
+        renewed = {"host": "S-1-5-21-9", "core": "S-1-5-21-8"}
+        self.probe.side_effect = lambda record: {**passed_probe(record), "sids": renewed}
+
+        verified = abr_v41.verify_repository(repository["id"])
+
+        self.probe.assert_called_once()
+        self.assertEqual(verified["status"], "success")
+        self.assertNotIn("lock_sids", verified)
+        self.assertEqual(self.metadata(repository)["lock_sids"]["host"], "S-1-5-21-9")
+
+    def test_verify_fails_on_a_share_that_no_longer_locks(self) -> None:
+        repository = self.create(**HOST)
+        self.failing("a session cannot be locked on \\\\nas.example.test\\AbrBackups")
+
+        verified = abr_v41.verify_repository(repository["id"])
+
+        self.assertEqual(verified["status"], "error")
+        self.assertIn("a session cannot be locked", verified["message"])
+        self.assertEqual(REPOSITORIES[repository["id"]]["last_verify"]["status"], "error")
+        self.assertEqual(self.metadata(repository)["lock_sids"]["host"], SIDS["host"])
+
+    def test_the_connection_test_probes_with_the_host_account_and_keeps_nothing(self) -> None:
+        payload = {"type": "smb", "path": str(self.path), **SHARE, **HOST}
+
+        with patch.object(abr_v41, "_ensure_smb_repository_share"):
+            result = abr_v41.test_smb_connection(payload)
+
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(self.probe.call_args.args[0]["metadata"]["host_username"], "CORP\\abr-hosts")
+        self.assertNotIn("lock_sids", result)
+        self.assertEqual(REPOSITORIES, {})
 
 
 class HostsAccountTests(unittest.TestCase):

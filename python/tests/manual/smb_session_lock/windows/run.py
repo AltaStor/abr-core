@@ -3,8 +3,9 @@
 
 """Runs the locked session check against a Windows file server reached over WinRM as an administrator.
 
-setup.ps1 makes two local accounts with new random passwords, a folder and a hidden share; the check runs from this
-machine over SMB; cleanup.ps1 removes everything again, also when the check fails.
+setup.ps1 makes two local accounts with new random passwords, a folder and a hidden share; the repository check and
+the session cycle run from this machine over SMB, and then the repository check again with each fault fault.ps1 can
+put in, which it must name; cleanup.ps1 removes everything again, also when a check fails.
 The administrator comes from ABR_LOCK_ADMIN_USER and ABR_LOCK_ADMIN_PASSWORD; other options go to the check.
 
 Example:
@@ -25,6 +26,14 @@ from pypsrp.wsman import WSMan
 
 HERE = Path(__file__).resolve().parent
 SHARE = "abr-lock-check$"
+# Faults the repository check must name, and words of the reason it gives for each.
+# A host account in Backup Operators is not among them: the check's accounts are local ones, and Windows filters the
+# privileges of local accounts out of network logons (UAC remote restrictions), so they cannot delete with backup
+# intent over SMB anyway. A domain account in that group would be refused.
+FAULTS = (
+    ("full", "share permission Full"),
+    ("root", "can write into the repository's folder"),
+)
 
 
 def powershell(server: str, script: Path, parameters: dict[str, str]) -> list[str]:
@@ -64,7 +73,14 @@ def main() -> int:
             "ABR_LOCK_HOST_PASSWORD": passwords["HostPassword"],
         }
         command = [sys.executable, "-m", "python.tests.manual.smb_session_lock.check", "--share", SHARE, *arguments]
-        return subprocess.run(command, env=environment, check=False).returncode
+        failed = subprocess.run([*command, "--probe"], env=environment, check=False).returncode
+        failed |= subprocess.run(command, env=environment, check=False).returncode
+        for fault, expected in FAULTS:
+            powershell(server, HERE / "fault.ps1", {"Fault": fault})
+            probe = [*command, "--probe", "--expect", expected]
+            failed |= subprocess.run(probe, env=environment, check=False).returncode
+        powershell(server, HERE / "fault.ps1", {"Fault": "none"})
+        return failed
     finally:
         print(f"{server}: {' '.join(powershell(server, HERE / 'cleanup.ps1', {}))}")
 

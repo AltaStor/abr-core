@@ -10,7 +10,7 @@ import socket
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -432,6 +432,47 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
         sent = self._edit_s3_repository(request_mock, "governance", "--description", "Offsite copy")
 
         self.assertEqual(sent["json"], {"description": "Offsite copy", "s3": {"description": "Offsite copy"}})
+        self.assertEqual(sent["timeout"], 30)
+
+    def _send_smb_repository(self, request_mock: object, *argv: str) -> dict[str, object]:
+        from python.cli.commands import repository_commands
+        from python.cli.parsing.parser_builder import build_parser
+
+        current = {"id": "repo-1", "name": "NAS", "type": "smb"}
+        request_mock.side_effect = [_FakeCliResponse(current), _FakeCliResponse(dict(current, status="available"))]
+        args = build_parser().parse_args(["repo", *argv])
+        args.base_url = "http://example.test"
+        args.output = "json"
+        secrets = {"ABR_REPO_PASSWORD": "core", "ABR_REPO_HOST_PASSWORD": "hosts"}
+        command = RepositoryCommands().edit if argv[0] == "edit" else RepositoryCommands().create
+
+        with patch.dict("os.environ", secrets), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(command(args), 0)
+
+        self.repository_commands = repository_commands
+        return request_mock.call_args.kwargs
+
+    @patch("python.cli.api.client.requests.request")
+    def test_repo_add_with_a_host_account_waits_for_the_share_probe(self, request_mock: object) -> None:
+        sent = self._send_smb_repository(
+            request_mock, "add", "--name", "NAS", "--type", "smb", "--address", "//nas/share",
+            "--username", "CORP\\core", "--host-user", "CORP\\hosts",
+        )
+
+        self.assertEqual(sent["json"]["host_username"], "CORP\\hosts")
+        self.assertEqual(sent["timeout"], self.repository_commands.STORAGE_VALIDATION_TIMEOUT_SECONDS)
+
+    @patch("python.cli.api.client.requests.request")
+    def test_repo_edit_of_an_smb_account_waits_for_the_share_probe(self, request_mock: object) -> None:
+        for flags in (["--host-user", "CORP\\hosts"], ["--host-password"], ["--password"], ["--no-host-user"]):
+            with self.subTest(flags=flags):
+                sent = self._send_smb_repository(request_mock, "edit", "--id", "repo-1", *flags)
+                self.assertEqual(sent["timeout"], self.repository_commands.STORAGE_VALIDATION_TIMEOUT_SECONDS)
+
+    @patch("python.cli.api.client.requests.request")
+    def test_repo_edit_of_an_smb_description_keeps_the_usual_timeout(self, request_mock: object) -> None:
+        sent = self._send_smb_repository(request_mock, "edit", "--id", "repo-1", "--description", "Offsite")
+
         self.assertEqual(sent["timeout"], 30)
 
     @patch("python.cli.api.client.requests.request")
