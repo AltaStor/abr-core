@@ -87,6 +87,7 @@ All notable changes to this project are documented in this file.
   the host account: a password the file server refuses, a share the account may not open, or a session that is not
   open.
   `ALTASTOR_SMB_ACL_CALL_SECONDS` (60) limits each smbcacls call.
+  `doc/LockedSessions.md` tells how to prepare a share for it and what the lock covers and what it does not.
 - The share of an SMB repository with a host account is checked for locked sessions before the host account is
   taken: `abr repo add`, `abr repo edit` of the share or an account, the SMB connection test and `abr repo verify`
   open, write, lock and probe a session in a folder `abr-lock-check-<hex>` as both accounts, all over SMB, and delete

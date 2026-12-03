@@ -260,6 +260,9 @@ of their own.
 - **Access control.** The client's own permission checks are off (`noperm`), and every file shows as the node's root
   with modes 0700 and 0600 only to satisfy the tools' folder checks. Who may read or change the backups is decided by
   the share's ACLs for the account the nodes use, and by the private namespace on the node.
+- **Locked sessions.** With a host account, or on a share of this server after `abr repo share protect on`, the nodes
+  may write only into the session of the running backup, and each session is locked against them once its manifest is
+  written (`LockedSessions.md`).
 
 ## Encryption keys
 

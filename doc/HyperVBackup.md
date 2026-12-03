@@ -71,7 +71,8 @@ the account on every run; nothing is set up on the hosts. Every host needs TCP
 445 to the appliance. A local repository added unshared (`--no-share`), or one
 whose share could not be made, is shared later with `abr repo share add` or the
 "Share over SMB" switch in its settings. `DeploymentBuildAndScenario.md` covers
-how the share is made.
+how the share is made. `abr repo share protect on` locks each backup session
+against the hosts once it is written (`LockedSessions.md`).
 
 ### An SMB repository
 
@@ -95,7 +96,10 @@ of its own, so the host opens the share for each run with the repository's
 `--username` and `--password`, or with its host account (`--host-user` and
 `--host-password`) when it has one. The inventory's account is never used for
 the share: a share mounted by hand without an account is refused for Hyper-V
-jobs, restores and replicas.
+jobs, restores and replicas. With a host account the hosts get only that
+account, and each backup session is locked against it once it is written, so a
+compromised host cannot change the backups written before; `LockedSessions.md`
+covers how to prepare the share for it.
 `--password` without a value reads `ABR_REPO_PASSWORD` or prompts for it, so the
 password never shows on the command line.
 
@@ -324,7 +328,10 @@ Lock validation. Credentials and encryption keys are never written to either.
 | `cannot reach repository` | The reason that follows it: the S3 endpoint, keys and bucket the repository names, or its share, as seen from that node |
 | `can read repository ... but cannot write to it` | Give the account it names write access to the share, or set an account that has it (`abr repo edit --username ... --password`) |
 | `abr-vhdx-tool on ... ended unexpectedly (exit code ...)` | The tool stopped without reporting an error of its own: it was killed, ran out of memory or was stopped by antivirus software on that host (the host's Application event log, and the antivirus log). Its last output is quoted for context only |
-| `cannot open the repository share` | The share's account (the repository's `--username`, else the inventory's), and that every node reaches the share on TCP 445 |
+| `cannot open the repository share` | The share's account (the repository's host account, else its `--username`), and that every node reaches the share on TCP 445 |
+| `could not be opened for the host account` | The repository account could not give the host account Modify on the new session; the reason follows (`LockedSessions.md`) |
+| `could not be locked against the hosts` | A warning: the backup is kept and the server locks the session later; the reason follows (`LockedSessions.md`) |
+| `The cause: the session folder ... is not open for the host account` | The session lost its ACL entry before the host wrote: look for another process that resets the folder's permissions |
 | `lost the repository share` | The network between that node and the file server, and the file server itself. The run waited for the share and wrote the disk again; it fails only when the share stays away longer than `ALTASTOR_HYPERV_RECONNECT_SECONDS` or the disk fails on every attempt |
 | `lost the S3 storage`, `the S3 storage ... did not answer` | The network between that node and the S3 endpoint (firewall, load balancer, proxy) and the S3 service itself. During a run the backup waited for it and wrote the disk again, the same as for a share |
 | `ran out of space` | Free space in the repository's filesystem (the share), or point the job at another repository |

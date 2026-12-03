@@ -110,6 +110,8 @@ VDDK, or a vCenter or Hyper-V endpoint.
   recovery need from the host, how they run, and what to check when they fail.
 - [Proxmox VE backup and recovery](doc/ProxmoxBackup.md) - what Proxmox VE backup
   and recovery need from the cluster, how they run, and what to check when they fail.
+- [Locked backup sessions](doc/LockedSessions.md) - preparing an SMB share so that
+  hypervisors may write only into the running backup's session, and what the lock covers.
 - [Roles, permissions and the audit log](doc/RBAC.md) - the built-in roles,
   the permission matrix, how requests are authorized, and the audit log.
 - [Two-factor sign-in](doc/TwoFactorSignIn.md) - authenticator app codes and
