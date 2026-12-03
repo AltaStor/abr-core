@@ -37,6 +37,8 @@ Important notes:
   [RBAC.md](./RBAC.md).
 - After `abr inventory add`, run `abr inventory rescan` before using VM names
   in `abr job create`.
+- Old sessions and audit records are removed by the limits `abr settings history show|set`
+  shows and changes.
 - `abr job start --full` is the canonical full-backup flag.
   `--force-full` remains accepted as a compatibility alias.
 

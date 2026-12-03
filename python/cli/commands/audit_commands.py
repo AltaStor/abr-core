@@ -25,7 +25,7 @@ class AuditCommands:
             description=(
                 "List audit records, newest first: who ran which function on what, with the role "
                 "they held then, the result (allowed, denied or failed) and the session it started. "
-                "Times are UTC.\n\n"
+                "Times are UTC. Old records are removed by the limits of abr settings history.\n\n"
                 "Examples:\n"
                 "  abr audit list\n"
                 "  abr audit list --result denied\n"
