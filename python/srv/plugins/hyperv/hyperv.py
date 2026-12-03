@@ -21,6 +21,7 @@ import requests
 from ...core.credential_encryption import StoredCredentialUnreadable, is_encrypted, unreadable_credential_message
 from ...core.mongo_db_wrapper import HYPERVISORS, JOBS, catalog_records, update_hypervisor_fields
 from ...core.server_defaults import env_int
+from ...core.share_accounts import hosts_account, missing_hosts_account
 from ...core.storage_tool import mask_secret_values, redact_disk_tool_command, split_disk_tool_secrets
 from ..hypervisor import Hypervisor, ProgressCallback, guest_ip_address
 from . import vhdx_tool
@@ -1208,7 +1209,8 @@ class HyperVNode(Hypervisor):
         env = dict(env or {})
         share_password = env.pop("ABR_SMB_PASSWORD", None)
         if env.get("ABR_SMB_SHARE") and not env.get("ABR_SMB_USER"):
-            env["ABR_SMB_USER"], share_password = self.user, self.password
+            # The inventory's account is never lent to a repository's share: it may be a domain administrator.
+            raise HyperVError(f"No account is given to open the repository share {env['ABR_SMB_SHARE']} with")
         secure = {TOOL_SECRET_PARAMETERS[name]: value for name, value in secrets}
         if env.get("ABR_SMB_SHARE") and share_password:
             secure["SharePassword"] = share_password
@@ -1610,10 +1612,9 @@ def _share_account_probe(hypervisor: dict[str, Any], repository: dict[str, Any],
     from .hyperv_backup import HyperVBackupError, connection_settings, open_node
 
     unc = vhdx_tool.windows_share(repository) or ""
-    metadata = repository.get("metadata") if isinstance(repository.get("metadata"), dict) else {}
+    account = hosts_account(repository)[0]
     try:
         connection = connection_settings(hypervisor)
-        account = str(metadata.get("username") or "").strip() or f"{connection['user']} (the inventory's account)"
         with open_node(connection) as node:
             host = node.nodes[0]
             args, env = vhdx_tool.storage_invocation(repository, abr_path=None)
@@ -1638,6 +1639,9 @@ def check_share_account(repository: dict[str, Any]) -> dict[str, Any] | None:
     metadata = repository.get("metadata") if isinstance(repository.get("metadata"), dict) else {}
     if metadata.get("support_hyperv") or not vhdx_tool.windows_share(repository):
         return None
+    missing = missing_hosts_account(repository)
+    if missing:
+        return _share_account_check("warning", f"The share account was not checked. {missing}")
     inventories = _hyperv_inventories_for(str(repository.get("id") or ""))
     if not inventories:
         return _share_account_check(

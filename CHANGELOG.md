@@ -73,6 +73,15 @@ All notable changes to this project are documented in this file.
   A repository with one account works as before, its sessions open to the hosts.
   The sessions themselves are locked in a later step of this work.
 
+### Changed
+
+- Hyper-V hosts no longer open a repository's share with the Hyper-V inventory's account, which is often a domain
+  administrator, when the repository has no account of its own.
+  Only a share mounted by hand can lack one: such a repository is refused for Hyper-V and Proxmox VE jobs when they
+  are added or edited (`repository_without_account`), and a backup, restore or replica of an existing job fails at its
+  start, both naming `abr repo edit --username --password` as the fix.
+  Give such repositories an account before upgrading; vSphere jobs keep using them as they are.
+
 ### Fixed
 
 - Retention could delete the expired restore points of a chain a restore was reading, and the restore lost its data

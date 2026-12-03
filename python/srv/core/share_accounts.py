@@ -61,3 +61,14 @@ def hosts_account(repository: dict[str, Any] | None) -> tuple[str, Any]:
     has one, otherwise its one account; an empty name when it has none."""
     return host_account(repository) if has_host_account(repository) else core_account(repository)
 
+
+def missing_hosts_account(repository: dict[str, Any] | None) -> str | None:
+    """Why the hosts cannot open an SMB repository's share: it has no account for them, and they are given no other.
+    None when they can, and for other repositories."""
+    if str((repository or {}).get("type") or "").strip().lower() != "smb" or hosts_account(repository)[0]:
+        return None
+    name = str((repository or {}).get("name") or (repository or {}).get("id") or "")
+    return (
+        f"Repository {name} has no account for the Hyper-V hosts and Proxmox VE nodes to open its share with, and "
+        f'they are given no other: give it one with abr repo edit --name "{name}" --username --password'
+    )

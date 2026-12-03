@@ -92,7 +92,10 @@ not mount the share itself; `--path` must already be mounted.
 Local repositories that named a share before SMB repositories existed become
 SMB repositories when the server starts. A WinRM session has no network credentials
 of its own, so the host opens the share for each run with the repository's
-`--username` and `--password`, or the inventory's account when it has none.
+`--username` and `--password`, or with its host account (`--host-user` and
+`--host-password`) when it has one. The inventory's account is never used for
+the share: a share mounted by hand without an account is refused for Hyper-V
+jobs, restores and replicas.
 `--password` without a value reads `ABR_REPO_PASSWORD` or prompts for it, so the
 password never shows on the command line.
 

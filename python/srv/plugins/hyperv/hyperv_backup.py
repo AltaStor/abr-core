@@ -650,6 +650,7 @@ def run_hyperv_backup(
     try:
         repository = vhdx_tool.for_hyperv_host(repository, connection["host"])
         vhdx_tool.ensure_hyperv_repository(repository)
+        vhdx_tool.ensure_hosts_account(repository)
     except vhdx_tool.VhdxToolError as exc:
         raise HyperVBackupError(str(exc)) from exc
     destination_root, task_root, abr_path = _resolve_backup_storage_layout(
@@ -1144,10 +1145,9 @@ def _cannot_write_message(
         return f"{source_node} cannot write to repository {repository_label}: {out_of_space_message(repository, free)}"
     share = str(storage_env.get("ABR_SMB_SHARE") or vhdx_tool.windows_share(repository) or repository.get("path") or "")
     account = str(storage_env.get("ABR_SMB_USER") or "")
-    who = f"the account {account}" if account else "the account of the Hyper-V inventory"
     return (
-        f"{source_node} can read repository {repository_label} but cannot write to it: {who} has no write access "
-        f"to {share}. Give it write access to the share, or set an account that has it ({detail})"
+        f"{source_node} can read repository {repository_label} but cannot write to it: the account {account} has no "
+        f"write access to {share}. Give it write access to the share, or set an account that has it ({detail})"
     )
 
 

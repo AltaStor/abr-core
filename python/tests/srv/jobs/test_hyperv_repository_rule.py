@@ -44,9 +44,16 @@ class HyperVRepositoryRuleTests(unittest.TestCase):
             "name": "Share",
             "type": "smb",
             "path": tempfile.mkdtemp(),
-            "metadata": {"server": "nas.example", "share": "backups"},
+            "metadata": {"server": "nas.example", "share": "backups", "username": "NAS\\backup", "password": "secret"},
         }
         REPOSITORIES["smb-no-share"] = {"id": "smb-no-share", "name": "Half share", "type": "smb", "path": tempfile.mkdtemp()}
+        REPOSITORIES["smb-no-account"] = {
+            "id": "smb-no-account",
+            "name": "Hand mount",
+            "type": "smb",
+            "path": tempfile.mkdtemp(),
+            "metadata": {"server": "nas.example", "share": "backups"},
+        }
         self.hyperv = self._inventory("hyper-v", "Hyper-V", "10.0.0.1", "vm-hv", "hv-01")
         self.vcenter = self._inventory("vsphere", "vCenter", "10.0.0.2", "vm-vc", "vc-01")
 
@@ -98,6 +105,34 @@ class HyperVRepositoryRuleTests(unittest.TestCase):
         for repo_id in ("s3", "smb"):
             with self.subTest(repo_id=repo_id):
                 self.assertEqual(self._create(f"hv-{repo_id}", self.hyperv, "hv-01", repo_id)["name"], f"hv-{repo_id}")
+
+    def test_a_hyperv_job_on_a_share_without_an_account_is_refused_with_the_fix(self) -> None:
+        error = self._refused(lambda: self._create("hv-hand", self.hyperv, "hv-01", "smb-no-account"))
+
+        self.assertEqual(error.code, "repository_without_account")
+        self.assertIn('abr repo edit --name "Hand mount" --username --password', error.message)
+        self.assertEqual(JOBS, {})
+
+    def test_a_hyperv_job_edited_onto_a_share_without_an_account_is_refused_and_kept(self) -> None:
+        job = self._create("hv-edit-hand", self.hyperv, "hv-01", "smb")
+
+        error = self._refused(lambda: abr_v41.edit_job_record(job["id"], {"repo_id": "smb-no-account"}))
+
+        self.assertEqual(error.code, "repository_without_account")
+        self.assertEqual(JOBS[job["id"]]["repo_id"], "smb")
+
+    def test_a_proxmox_job_on_a_share_without_an_account_is_refused_too(self) -> None:
+        HYPERVISORS["pve"] = {"id": "pve", "name": "PVE", "type": "proxmox-ve", "kind": "proxmox-ve"}
+
+        error = self._refused(
+            lambda: abr_v41._ensure_hosts_reach_repository("pve", REPOSITORIES["smb-no-account"])
+        )
+
+        self.assertEqual(error.code, "repository_without_account")
+        abr_v41._ensure_hosts_reach_repository("pve", REPOSITORIES["smb"])
+
+    def test_a_vcenter_job_on_a_share_without_an_account_is_still_made(self) -> None:
+        self.assertEqual(self._create("vc-hand", self.vcenter, "vc-01", "smb-no-account")["name"], "vc-hand")
 
     def test_a_vcenter_job_on_a_local_repository_is_still_made(self) -> None:
         self.assertEqual(self._create("vc-local", self.vcenter, "vc-01", "local")["name"], "vc-local")

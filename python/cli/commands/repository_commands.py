@@ -292,8 +292,9 @@ class RepositoryCommands:
         add.add_argument("--share", help="Remote repository share/export, or an SMB repository's share (and folder)")
         add.add_argument(
             "--username",
-            help="Repository username; for an SMB repository, the account this server mounts its share with and "
-            "Hyper-V hosts open it with: user, DOMAIN\\user or user@domain (with --path, the inventory's when there is none)",
+            help="Repository username; for an SMB repository, the account this server mounts its share with, which "
+            "Hyper-V hosts and Proxmox VE nodes open it with too unless --host-user is given: user, DOMAIN\\user or "
+            "user@domain. A share mounted by hand (--path) may lack one, and then only vSphere jobs use it",
         )
         add_secret_argument(add, "--password", env_var=REPO_PASSWORD_ENV_VAR, help_text="Repository password")
         add.add_argument(
@@ -455,7 +456,10 @@ class RepositoryCommands:
         edit.add_argument("--address", help="Updated remote repository address, or an SMB repository's \\\\server\\share")
         edit.add_argument("--server", help="Updated remote repository server, or the server of an SMB repository's share")
         edit.add_argument("--share", help="Updated remote repository share/export, or an SMB repository's share")
-        edit.add_argument("--username", help="Updated repository username (\"\" for an SMB repository's share: the inventory's account)")
+        edit.add_argument(
+            "--username",
+            help="Updated repository username; for an SMB repository, the account this server opens its share with",
+        )
         add_secret_argument(edit, "--password", env_var=REPO_PASSWORD_ENV_VAR, help_text="Updated repository password")
         edit_host = edit.add_mutually_exclusive_group()
         edit_host.add_argument(

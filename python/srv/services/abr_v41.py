@@ -112,6 +112,7 @@ from python.srv.core.storage_tool import (
     session_data_folder,
     verify_disk_tool_backup,
 )
+from python.srv.core.share_accounts import missing_hosts_account
 from python.srv.core.time_zones import load_zone
 from python.srv.core.utils import utc_now
 from python.srv.services.inventory_management import (
@@ -1458,27 +1459,41 @@ def keep_hyperv_jobs_falling_back() -> list[str]:
     return moved
 
 
-def _ensure_hyperv_reaches_repository(inventory_id: Any, repository: dict[str, Any]) -> None:
-    if not _inventory_is_hyperv(inventory_id):
+def _ensure_hosts_reach_repository(inventory_id: Any, repository: dict[str, Any]) -> None:
+    """Hyper-V hosts and Proxmox VE nodes write and read the backups themselves, through the repository's share and
+    with an account of the repository's own."""
+    inventory = HYPERVISORS.get(str(inventory_id or ""))
+    kind = inventory_type_from_record(inventory) if isinstance(inventory, dict) else None
+    if kind not in {"hyper-v", "proxmox-ve"}:
         return
     stored = REPOSITORIES.get(str(repository.get("id") or "")) or repository
-    try:
-        ensure_hyperv_repository(stored)
-    except VhdxToolError:
-        switch = (
-            f", or share {repository.get('name')} over SMB (abr repo share add --name \"{repository.get('name')}\")"
-            if str(stored.get("type") or "").lower() == "local"
-            else ""
-        )
-        raise api_error(
-            422,
-            "hyperv_repository_unreachable",
-            f"Hyper-V VMs need an S3 or SMB repository: abr-vhdx-tool writes their disks from the Hyper-V host, "
-            f"which cannot reach {repository.get('name')}, a folder of this appliance. Use an S3 repository, or an "
-            f"SMB repository (abr repo add --type smb --path --server --share){switch}",
-            repository=repository.get("name"),
-            repository_id=repository.get("id"),
-        ) from None
+    if kind == "hyper-v":
+        try:
+            ensure_hyperv_repository(stored)
+        except VhdxToolError:
+            switch = (
+                f", or share {repository.get('name')} over SMB (abr repo share add --name \"{repository.get('name')}\")"
+                if str(stored.get("type") or "").lower() == "local"
+                else ""
+            )
+            raise api_error(
+                422,
+                "hyperv_repository_unreachable",
+                f"Hyper-V VMs need an S3 or SMB repository: abr-vhdx-tool writes their disks from the Hyper-V host, "
+                f"which cannot reach {repository.get('name')}, a folder of this appliance. Use an S3 repository, or "
+                f"an SMB repository (abr repo add --type smb --path --server --share){switch}",
+                repository=repository.get("name"),
+                repository_id=repository.get("id"),
+            ) from None
+    missing = missing_hosts_account(stored)
+    _ensure(
+        missing is None,
+        422,
+        "repository_without_account",
+        str(missing),
+        repository=repository.get("name"),
+        repository_id=repository.get("id"),
+    )
 
 
 def _hyperv_vm_parts(
@@ -2920,9 +2935,10 @@ def _ensure_smb_repository_share(
     previous_username: Any = None,
     stored_password: Any = None,
 ) -> None:
-    """An SMB repository's server and share name the share Hyper-V hosts reach
-    its folder by (abr-vhdx-tool writes there from the host); its username and
-    password are the account that opens it, else the inventory's."""
+    """An SMB repository's server and share name the share Hyper-V hosts and
+    Proxmox VE nodes reach its folder by (they write the backups there
+    themselves); its username and password are the account that opens it.
+    Only a share mounted by hand may lack one, and then only vSphere jobs use it."""
     _ensure(
         bool(str(server or "").strip()) and bool(str(share or "").strip()),
         422,
@@ -2936,8 +2952,8 @@ def _ensure_smb_repository_share(
         bool(account) or not given,
         422,
         "invalid_repository",
-        "An SMB repository's password needs the account it belongs to: give username with password, or "
-        "leave both out so the hosts open the share with the inventory's account",
+        "An SMB repository's password needs the account it belongs to: give username with password, or leave both "
+        "out for a share mounted by hand that only vSphere jobs use (Hyper-V and Proxmox VE jobs need an account)",
     )
     keeps_stored = bool(previous) and account == previous and bool(str(stored_password or ""))
     _ensure(
@@ -3300,7 +3316,7 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
             metadata[field_name] = value or None
             changed = True
     if repo_type == "smb" and not metadata.get("username"):
-        # Without an account the hosts open the share with the inventory's,
+        # A share mounted by hand without an account serves vSphere jobs only,
         # so a password left behind would only be a secret kept for nothing.
         metadata["password"] = None
     if repo_type != "s3":
@@ -5617,7 +5633,7 @@ def create_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
             vm_tokens=tokens,
         )
         inventory = candidate_inventories[0]
-    _ensure_hyperv_reaches_repository(inventory["id"], repository)
+    _ensure_hosts_reach_repository(inventory["id"], repository)
     vm_ids, vm_names = _resolve_vm_selection(str(inventory["id"]), tokens, auto_discover=True)
     _ensure_unique_vms(vm_ids, vm_names)
     job = {
@@ -6122,7 +6138,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             updated["vm_reassignments"] = []
             changed = True
         if any(key in payload for key in ("repo", "repo_id", "inventory", "inventory_id")):
-            _ensure_hyperv_reaches_repository(updated["inventory_id"], resolve_repository(record_id=updated["repo_id"]))
+            _ensure_hosts_reach_repository(updated["inventory_id"], resolve_repository(record_id=updated["repo_id"]))
     else:
         changed = apply_copy_settings(updated, payload, creating=False) or changed
     if _touches_full_backup_policy(payload):
@@ -11787,7 +11803,7 @@ def start_job_record(
             "A target repository is only used by a synthetic full",
         )
         target_repository = _find_by_id(catalog_records(REPOSITORIES), target_repository_id, label="Repository")
-        _ensure_hyperv_reaches_repository(job.get("inventory_id"), target_repository)
+        _ensure_hosts_reach_repository(job.get("inventory_id"), target_repository)
         _ensure(
             repository_supports_synthetic(normalize_repository_record(target_repository)),
             422,
