@@ -396,12 +396,16 @@ class LockReport:
     seconds: float
 
 
-def lock_session(acl: Smbcacls, session: Path, host_sid: str, core_sid: str) -> LockReport:
+def lock_session(
+    acl: Smbcacls, session: Path, host_sid: str, core_sid: str, *, below: Iterable[Path] | None = None
+) -> LockReport:
     """Take every right to change a session away from the host account, keeping Read, and make the core account the
-    owner of each item; then read everything back and refuse a session that is still not locked."""
+    owner of each item; then read everything back and refuse a session that is still not locked.
+
+    The items below the session come from the core's mount unless they are given."""
     started = time.monotonic()
     calls = acl.calls
-    items = [session, *session_items(session)]
+    items = [session, *(session_items(session) if below is None else below)]
     changed = owned = 0
     for item in items:
         descriptor = acl.read(item)

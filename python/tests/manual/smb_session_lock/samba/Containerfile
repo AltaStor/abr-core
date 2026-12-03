@@ -1,0 +1,6 @@
+# A Samba file server that keeps NT ACLs, as a NAS would, for the locked session check.
+FROM docker.io/library/debian:trixie
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends samba smbclient acl attr python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY smb.conf /etc/samba/smb.conf
