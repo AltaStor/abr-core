@@ -1,0 +1,428 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
+"""Backup session ACLs in SMB repositories, read and written with smbcacls as the repository's core account.
+
+The core account opens a session folder for the host account with one Modify entry that what the host creates inherits.
+After the backup it locks the session: it drops that entry, limits every entry of the host account on each item below
+to Read & execute, takes ownership of each item, and reads everything back.
+
+Every write sends the DACL alone (--set-security-info=4): smbcacls otherwise sends the owner and group too, which the
+server refuses on items another account owns.
+The lock walks the session item by item instead of relying on inheritance: smbcacls writes a folder's DACL without the
+auto-inherited flag unless the SDDL carries AR, and files then hold explicit copies of the session's entries that
+--propagate-inheritance does not reach.
+The items are found through the core's own mount of the share, so listing them costs no SMB calls.
+
+This module needs nothing beyond the standard library, so it also runs where only smbclient and Python are installed.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Iterable
+
+from ..core.server_defaults import env_int
+from ..core.share_accounts import account_parts
+
+READ_EXECUTE = 0x1200A9
+MODIFY = 0x1301BF
+FULL_CONTROL = 0x1F01FF
+DACL_ONLY = "--set-security-info=4"
+SID_PATTERN = re.compile(r"S-1-\d+(?:-\d+)+")
+
+RIGHT_CODES = {
+    "FA": FULL_CONTROL,
+    "FR": 0x120089,
+    "FW": 0x120116,
+    "FX": 0x1200A0,
+    "SD": 0x10000,
+    "RC": 0x20000,
+    "WD": 0x40000,
+    "WO": 0x80000,
+    "CC": 0x1,
+    "DC": 0x2,
+    "LC": 0x4,
+    "SW": 0x8,
+    "RP": 0x10,
+    "WP": 0x20,
+    "DT": 0x40,
+    "LO": 0x80,
+    "CR": 0x100,
+}
+# Generic rights mapped to what they mean on files and folders, so that a mask can be limited to reading.
+GENERIC_CODES = {"GA": FULL_CONTROL, "GR": 0x120089, "GW": 0x120116, "GX": 0x1200A0}
+GENERIC_BITS = {0x10000000: FULL_CONTROL, 0x80000000: 0x120089, 0x40000000: 0x120116, 0x20000000: 0x1200A0}
+DACL_FLAGS = ("P", "AR", "AI", "NO_ACCESS_CONTROL")
+NOISE = ("failed to lookup domain sid", "RPC fault code")
+
+
+class SmbAclError(Exception):
+    """A session could not be opened, locked or checked; the message says which item and why."""
+
+
+def rights_mask(rights: str) -> int:
+    """An SDDL access mask, hexadecimal or two-letter codes, with generic rights mapped to file rights."""
+    text = str(rights or "").strip()
+    if text.lower().startswith("0x"):
+        mask = int(text, 16)
+    elif text.isdigit():
+        mask = int(text)
+    else:
+        if len(text) % 2:
+            raise SmbAclError(f"Unknown access rights {text!r} in an ACL")
+        mask = 0
+        for index in range(0, len(text), 2):
+            code = text[index : index + 2]
+            if code not in RIGHT_CODES and code not in GENERIC_CODES:
+                raise SmbAclError(f"Unknown access right {code!r} in an ACL")
+            mask |= RIGHT_CODES.get(code) or GENERIC_CODES[code]
+    for bit, meaning in GENERIC_BITS.items():
+        if mask & bit:
+            mask = (mask & ~bit) | meaning
+    return mask
+
+
+@dataclass(frozen=True)
+class Ace:
+    kind: str
+    flags: str
+    rights: str
+    object_type: str = ""
+    inherited_object_type: str = ""
+    sid: str = ""
+    rest: tuple[str, ...] = ()
+
+    @classmethod
+    def parse(cls, text: str) -> "Ace":
+        parts = text.split(";")
+        if len(parts) < 6:
+            raise SmbAclError(f"Cannot read the ACL entry ({text})")
+        return cls(parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], tuple(parts[6:]))
+
+    def text(self) -> str:
+        fields = (self.kind, self.flags, self.rights, self.object_type, self.inherited_object_type, self.sid)
+        return "(" + ";".join([*fields, *self.rest]) + ")"
+
+    @property
+    def mask(self) -> int:
+        return rights_mask(self.rights)
+
+    @property
+    def inherited(self) -> bool:
+        return "ID" in [self.flags[index : index + 2] for index in range(0, len(self.flags), 2)]
+
+    def allows(self, sid: str) -> bool:
+        return self.kind == "A" and self.sid == sid
+
+
+@dataclass
+class SecurityDescriptor:
+    owner: str | None
+    group: str | None
+    dacl_flags: list[str] = field(default_factory=list)
+    aces: list[Ace] = field(default_factory=list)
+
+    @classmethod
+    def parse(cls, text: str) -> "SecurityDescriptor":
+        """The owner, group and DACL of SDDL as smbcacls --sddl prints it: O:<sid>G:<sid>D:<flags>(<ace>)..."""
+        line = next((line.strip() for line in str(text).splitlines() if re.match(r"^\s*(O:|G:|D:)", line)), "")
+        match = re.match(
+            r"^(?:O:(?P<owner>S(?:-\d+)+|[A-Z]{2}))?(?:G:(?P<group>S(?:-\d+)+|[A-Z]{2}))?"
+            r"D:(?P<flags>[A-Z_]*)(?P<aces>(?:\([^)]*\))*)",
+            line,
+        )
+        if not match:
+            raise SmbAclError(f"Cannot read the security descriptor ({line or 'nothing was printed'})")
+        flags = re.findall(r"NO_ACCESS_CONTROL|AR|AI|P", match.group("flags"))
+        aces = [Ace.parse(ace) for ace in re.findall(r"\(([^)]*)\)", match.group("aces"))]
+        return cls(match.group("owner"), match.group("group"), flags, aces)
+
+    def dacl_sddl(self) -> str:
+        flags = "".join(flag for flag in DACL_FLAGS if flag in self.dacl_flags)
+        return "D:" + flags + "".join(ace.text() for ace in self.aces)
+
+
+def opening_entry(host_sid: str) -> Ace:
+    """Modify for the session folder and, through OICI, for everything created in it."""
+    return Ace("A", "OICI", f"0x{MODIFY:x}", sid=host_sid)
+
+
+def opened(descriptor: SecurityDescriptor, host_sid: str) -> SecurityDescriptor:
+    """The session folder's DACL with the host's Modify entry first; AR and AI make the new items inherit it."""
+    entry = opening_entry(host_sid)
+    flags = [*descriptor.dacl_flags, *(flag for flag in ("AR", "AI") if flag not in descriptor.dacl_flags)]
+    return SecurityDescriptor(None, None, flags, [entry, *(ace for ace in descriptor.aces if ace != entry)])
+
+
+def locked(descriptor: SecurityDescriptor, host_sid: str, *, session_folder: bool) -> SecurityDescriptor | None:
+    """The DACL with every allow entry of the host limited to Read & execute, or None when it is so already.
+
+    On the session folder itself the host's own entries go, the one that opened it among them: what the folder
+    inherits from the chain folder still lets the host read it."""
+    aces: list[Ace] = []
+    for ace in descriptor.aces:
+        if ace.allows(host_sid):
+            if session_folder and not ace.inherited:
+                continue
+            mask = ace.mask & READ_EXECUTE
+            if not mask:
+                continue
+            if mask != ace.mask:
+                ace = replace(ace, rights=f"0x{mask:x}")
+        if ace not in aces:
+            aces.append(ace)
+    if aces == descriptor.aces:
+        return None
+    return SecurityDescriptor(None, None, list(descriptor.dacl_flags), aces)
+
+
+def lock_problems(descriptor: SecurityDescriptor, host_sid: str, core_sid: str | None) -> list[str]:
+    """What still lets the host change an item after the lock, and an owner other than the core account."""
+    problems = [
+        f"the host account still has {ace.text()}"
+        for ace in descriptor.aces
+        if ace.allows(host_sid) and ace.mask & ~READ_EXECUTE
+    ]
+    if core_sid and descriptor.owner != core_sid:
+        problems.append(f"it is owned by {descriptor.owner or 'nobody'}, not by the repository's account")
+    return problems
+
+
+def session_items(session: Path) -> list[Path]:
+    """The folders and files below a session folder, parents before their contents, as the core's mount shows them."""
+    found: list[Path] = []
+    for folder, folders, files in os.walk(session, followlinks=False):
+        folders.sort()
+        base = Path(folder)
+        found.extend(base / name for name in folders)
+        found.extend(base / name for name in sorted(files))
+    return found
+
+
+@dataclass(frozen=True)
+class ShareAccess:
+    """Where a repository's share is, the folder of the share its path is mounted from, and the account to use."""
+
+    server: str
+    share: str
+    folder: tuple[str, ...]
+    root: Path
+    username: str
+    domain: str
+    password: str
+
+    @classmethod
+    def of(cls, repository: dict[str, Any], *, account: str, password: str) -> "ShareAccess":
+        metadata = repository.get("metadata") if isinstance(repository.get("metadata"), dict) else {}
+        server = str(repository.get("server") or metadata.get("server") or "").strip().strip("\\/")
+        share = str(repository.get("share") or metadata.get("share") or "").replace("\\", "/").strip("/")
+        parts = [part for part in share.split("/") if part]
+        if not server or not parts:
+            raise SmbAclError(f"Repository {repository.get('name')} names no share to work on")
+        user, domain = account_parts(account)
+        if not user or not password:
+            raise SmbAclError(f"Repository {repository.get('name')} has no account to work on its share with")
+        root = Path(str(repository.get("path") or "")).expanduser().resolve()
+        return cls(server, parts[0], tuple(parts[1:]), root, user, domain, str(password))
+
+    @property
+    def service(self) -> str:
+        return f"//{self.server}/{self.share}"
+
+    @property
+    def unc(self) -> str:
+        return "\\\\" + "\\".join([self.server, self.share, *self.folder])
+
+    def remote_path(self, local: Path) -> str:
+        """An item of the core's mount as a path in the share."""
+        try:
+            relative = Path(local).resolve().relative_to(self.root)
+        except ValueError:
+            raise SmbAclError(f"{local} is outside the repository's folder {self.root}") from None
+        return "\\".join([*self.folder, *relative.parts])
+
+
+class Smbcacls:
+    """smbcacls and rpcclient as one account, with its password in a private file while the object is open."""
+
+    def __init__(
+        self,
+        access: ShareAccess,
+        *,
+        smbcacls: str = "smbcacls",
+        rpcclient: str = "rpcclient",
+        timeout: float | None = None,
+        environment: dict[str, str] | None = None,
+    ) -> None:
+        self.access = access
+        self.smbcacls = smbcacls
+        self.rpcclient = rpcclient
+        self.timeout = timeout if timeout is not None else env_int("ALTASTOR_SMB_ACL_CALL_SECONDS")
+        self.environment = environment
+        self.calls = 0
+        self._work: tempfile.TemporaryDirectory | None = None
+        self._auth: Path | None = None
+
+    def __enter__(self) -> "Smbcacls":
+        self._work = tempfile.TemporaryDirectory(prefix="abr-smb-acl-")
+        auth = Path(self._work.name) / "auth"
+        descriptor = os.open(auth, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w") as handle:
+            handle.write(f"username={self.access.username}\npassword={self.access.password}\n")
+            if self.access.domain:
+                handle.write(f"domain={self.access.domain}\n")
+        self._auth = auth
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self._work is not None:
+            self._work.cleanup()
+        self._work = None
+        self._auth = None
+
+    def _run(self, argv: list[str], what: str) -> str:
+        if self._auth is None:
+            raise SmbAclError("The SMB account is not ready: open the ACL session first")
+        self.calls += 1
+        try:
+            done = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+                check=False,
+                env={**os.environ, **self.environment} if self.environment else None,
+            )
+        except FileNotFoundError as exc:
+            raise SmbAclError(f"{Path(argv[0]).name} is not installed on this server (package smbclient)") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise SmbAclError(f"{what}: {self.access.server} did not answer within {self.timeout:g} s") from exc
+        except OSError as exc:
+            raise SmbAclError(f"{what}: {Path(argv[0]).name} could not be run: {exc}") from exc
+        lines = [
+            line.strip()
+            for line in (done.stdout + "\n" + done.stderr).splitlines()
+            if line.strip() and not any(noise in line for noise in NOISE)
+        ]
+        status = re.findall(r"NT_STATUS_[A-Z_]+", "\n".join(lines))
+        if done.returncode != 0 or status or any("Failed" in line or "can't apply" in line for line in lines):
+            reason = status[-1] if status else (lines[-1] if lines else f"exit code {done.returncode}")
+            raise SmbAclError(f"{what}: {reason}")
+        return done.stdout
+
+    def _smbcacls(self, local: Path, *options: str, what: str) -> str:
+        return self._run(
+            [
+                self.smbcacls,
+                self.access.service,
+                self.access.remote_path(local),
+                "-A",
+                str(self._auth),
+                "--client-protection=encrypt",
+                *options,
+            ],
+            what,
+        )
+
+    def label(self, local: Path) -> str:
+        path = self.access.remote_path(local)
+        return f"\\\\{self.access.server}\\{self.access.share}" + (f"\\{path}" if path else "")
+
+    def read(self, local: Path) -> SecurityDescriptor:
+        output = self._smbcacls(local, "--sddl", what=f"Cannot read the permissions of {self.label(local)}")
+        return SecurityDescriptor.parse(output)
+
+    def write_dacl(self, local: Path, descriptor: SecurityDescriptor) -> None:
+        self._smbcacls(
+            local,
+            "--sddl",
+            DACL_ONLY,
+            "-S",
+            descriptor.dacl_sddl(),
+            what=f"Cannot change the permissions of {self.label(local)}",
+        )
+
+    def take_ownership(self, local: Path, sid: str) -> None:
+        self._smbcacls(local, "-C", sid, what=f"Cannot take ownership of {self.label(local)}")
+
+    def lookup_sid(self, account: str) -> str:
+        """The SID the file server knows an account by."""
+        name = account.replace('"', "")
+        output = self._run(
+            [
+                self.rpcclient,
+                self.access.server,
+                "-A",
+                str(self._auth),
+                "--client-protection=encrypt",
+                "-c",
+                f'lookupnames "{name}"',
+            ],
+            f"Cannot look up the account {account} on {self.access.server}",
+        )
+        for line in output.splitlines():
+            found = re.search(rf"\s({SID_PATTERN.pattern})\s+\((?P<kind>[^:)]*):\s*\d+\)", line)
+            if not found:
+                continue
+            sid, kind = found.group(1), found.group("kind").strip()
+            if kind.lower() != "user":
+                raise SmbAclError(f"{account} is a {kind.lower()} on {self.access.server}, not a user account")
+            if sid.startswith("S-1-22-"):
+                # Samba's SID for a Unix user without an SMB account, which never opens a share.
+                raise SmbAclError(f"{self.access.server} has no SMB account {account}, only a Unix user of that name")
+            return sid
+        raise SmbAclError(f"{self.access.server} does not know the account {account}")
+
+
+def open_session(acl: Smbcacls, session: Path, host_sid: str) -> None:
+    """Let the host account write into a session folder the core made, and into what it creates there."""
+    descriptor = acl.read(session)
+    acl.write_dacl(session, opened(descriptor, host_sid))
+
+
+@dataclass
+class LockReport:
+    items: int
+    changed: int
+    owned: int
+    calls: int
+    seconds: float
+
+
+def lock_session(acl: Smbcacls, session: Path, host_sid: str, core_sid: str) -> LockReport:
+    """Take every right to change a session away from the host account, keeping Read, and make the core account the
+    owner of each item; then read everything back and refuse a session that is still not locked."""
+    started = time.monotonic()
+    calls = acl.calls
+    items = [session, *session_items(session)]
+    changed = owned = 0
+    for item in items:
+        descriptor = acl.read(item)
+        limited = locked(descriptor, host_sid, session_folder=item == session)
+        if limited is not None:
+            acl.write_dacl(item, limited)
+            changed += 1
+        if descriptor.owner != core_sid:
+            acl.take_ownership(item, core_sid)
+            owned += 1
+    problems = check_locked(acl, items, host_sid, core_sid)
+    if problems:
+        shown = "; ".join(problems[:3]) + (f"; and {len(problems) - 3} more" if len(problems) > 3 else "")
+        raise SmbAclError(f"The session is not locked: {shown}")
+    return LockReport(len(items), changed, owned, acl.calls - calls, time.monotonic() - started)
+
+
+def check_locked(acl: Smbcacls, items: Iterable[Path], host_sid: str, core_sid: str | None) -> list[str]:
+    """Problems that would let the host change the given items, read from the file server."""
+    return [
+        f"{acl.label(item)}: {problem}"
+        for item in items
+        for problem in lock_problems(acl.read(item), host_sid, core_sid)
+    ]
