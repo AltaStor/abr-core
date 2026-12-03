@@ -1943,6 +1943,57 @@ class RecycleBinSettingsRequest(_LenientModel):
     keep_days: RawInt | None = Field(default=None, description="A whole number from 0 to 365; 0 turns the recycle bin off. Chains already in it keep their purge date")
 
 
+class HistoryLimitsDTO(_LenientModel):
+    session_days: DocInt = Field(default=None, description="Days a finished session is kept after it ended; 0 turns this limit off")
+    session_count: DocInt = Field(default=None, description="The most sessions kept, newest first; 0 turns this limit off")
+    audit_days: DocInt = Field(default=None, description="Days an audit record is kept; 0 turns this limit off")
+    audit_count: DocInt = Field(default=None, description="The most audit records kept, newest first; 0 turns this limit off")
+
+
+class HistoryCollectionDTO(_LenientModel):
+    records: DocInt = Field(default=None, description="Records kept now")
+    oldest_at: DocStrOrNull = Field(default=None, description="When the oldest record kept was made")
+    last_sweep_at: DocStrOrNull = Field(default=None, description="When the last history clean-up ran")
+    last_removed: DocIntOrNull = Field(default=None, description="How many records the last clean-up removed")
+    last_cutoff: DocStrOrNull = Field(default=None, description="Audit only: the last clean-up removed records older than this")
+
+
+class HistoryCollectionsDTO(_LenientModel):
+    sessions: HistoryCollectionDTO | None = None
+    audit: HistoryCollectionDTO | None = None
+    login_sessions: HistoryCollectionDTO | None = None
+
+
+class HistoryRemovalDTO(_LenientModel):
+    sessions: DocInt = None
+    audit: DocInt = None
+    login_sessions: DocInt = None
+
+
+class HistorySettingsDTO(HistoryLimitsDTO):
+    defaults: HistoryLimitsDTO | None = Field(default=None, description="The limits in force while none is set")
+    is_default: DocBool = Field(default=None, description="True while no limit was ever set, so the defaults apply")
+    updated_at: DocStrOrNull = None
+    updated_by: DocStrOrNull = None
+    sweep_interval_seconds: DocInt = Field(default=None, description="How often the clean-up runs (BACKUPSERVER_HISTORY_PURGE_SECONDS)")
+    last_sweep_at: DocStrOrNull = None
+    collections: HistoryCollectionsDTO | None = None
+    dry_run: DocBool = Field(default=None, description="PUT only: true when nothing was saved")
+    to_remove: HistoryRemovalDTO | None = Field(
+        default=None, description="PUT only: the records the given limits remove now; without dry_run the clean-up removes them at once"
+    )
+
+
+class HistorySettingsRequest(_LenientModel):
+    session_days: RawInt | None = Field(default=None, description="0, or 7 to 3650")
+    session_count: RawInt | None = Field(default=None, description="0, or 1000 to 100000; session_days and session_count cannot both be 0")
+    audit_days: RawInt | None = Field(default=None, description="0, or 30 to 3650")
+    audit_count: RawInt | None = Field(default=None, description="0, or 10000 to 10000000; both audit limits 0 keeps the audit log for good")
+    use_defaults: Annotated[Any, Field(json_schema_extra={"type": "boolean"})] = Field(
+        default=None, description="true goes back to the defaults; not with the other fields"
+    )
+
+
 class BackupVerifyResult(_LenientModel):
     id: DocStr = None
     session_id: DocStr = None

@@ -43,6 +43,8 @@ def unfinished_marked_vm(state: dict[str, Any], job_id: str, replica_session: st
     session_id = marker_session(state["marker_text"], job_id)
     if replica_session and session_id == replica_session:
         return False
+    if session_id and session_id not in TASKS:
+        return str(state.get("name") or "").endswith(f"-staging-{session_id[:8]}")
     return _session_status(session_id) != "completed"
 
 

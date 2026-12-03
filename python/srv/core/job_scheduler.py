@@ -72,6 +72,11 @@ class JobScheduler:
         self._access_lock_sweep_at = time.monotonic()
         self._deletion_sweep: threading.Thread | None = None
         self._deletion_sweep_at = float("-inf")
+        self._history_sweep: threading.Thread | None = None
+        self._history_sweep_seconds = env_int("BACKUPSERVER_HISTORY_PURGE_SECONDS")
+        self._history_sweep_at = (
+            time.monotonic() + env_int("BACKUPSERVER_HISTORY_PURGE_DELAY_SECONDS", minimum=0) - self._history_sweep_seconds
+        )
         self._reported_clock_anomalies: dict[str, str] = {}
 
     def start(self) -> None:
@@ -120,6 +125,10 @@ class JobScheduler:
                 self._retry_pending_deletions()
             except Exception:
                 logger.exception("Could not start the retry of restore points waiting for deletion")
+            try:
+                self._clean_history()
+            except Exception:
+                logger.exception("Could not start the clean-up of old history")
             finally:
                 self._stop_event.wait(self._poll_interval_seconds)
         logger.debug("Job scheduler thread exiting.")
@@ -155,6 +164,21 @@ class JobScheduler:
             daemon=True,
         )
         self._deletion_sweep.start()
+
+    def _clean_history(self) -> None:
+        from python.srv.services import history_retention
+
+        if self._history_sweep is not None and self._history_sweep.is_alive():
+            return
+        now = time.monotonic()
+        if not history_retention.sweep_requested() and now - self._history_sweep_at < self._history_sweep_seconds:
+            return
+        history_retention.take_sweep_request()
+        self._history_sweep_at = now
+        self._history_sweep = threading.Thread(
+            target=history_retention.sweep_history, name="history-clean-up", daemon=True
+        )
+        self._history_sweep.start()
 
     def _dispatch_due_jobs(self) -> None:
         now = datetime.fromisoformat(utc_now())

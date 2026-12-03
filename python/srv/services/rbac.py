@@ -91,6 +91,7 @@ FUNCTIONS: tuple[Function, ...] = (
     _f("system.import", "Import a catalog export over the current catalog", ADMINISTER),
     _f("system.clock_confirm", "Confirm the server time after a clock jump so retention deletes again", ADMINISTER),
     _f("system.recycle_bin", "Set how long deleted backups stay in the recycle bin", ADMINISTER),
+    _f("system.history", "Set how long session history and audit records are kept", ADMINISTER),
     _f("tls.view", "View the HTTPS certificate", READ),
     _f("tls.edit", "Install or revert the HTTPS certificate", ADMINISTER),
     _f("notification.view", "View the notification settings, events and delivery history", READ),

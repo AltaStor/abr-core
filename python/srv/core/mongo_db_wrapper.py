@@ -9,7 +9,7 @@ import re
 import threading
 from collections import deque
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, TypeVar
 
 from pymongo.errors import DuplicateKeyError, PyMongoError
@@ -57,6 +57,7 @@ _T = TypeVar("_T")
 
 CATALOG_UNAVAILABLE_MESSAGE = "The catalog database is unavailable. Retry once it recovers."
 CATALOG_WRITE_FAILED_MESSAGE = "The catalog database is unavailable; the change was not applied. Retry once it recovers."
+REMOVAL_BATCH = 1000
 
 
 def _run_db_write(write: Callable[[], _T]) -> _T:
@@ -705,6 +706,25 @@ def get_session(token: str) -> dict[str, Any] | None:
     return SESSIONS.get(session_key(token))
 
 
+def _moment_of(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, str) and value:
+        try:
+            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment
+
+
+def login_session_expired(session: dict[str, Any], now: datetime) -> bool:
+    expires_at = _moment_of(session.get("expires_at"))
+    absolute_expires_at = _moment_of(session.get("absolute_expires_at"))
+    return expires_at is None or expires_at <= now or (absolute_expires_at is not None and absolute_expires_at <= now)
+
+
 def load_sessions() -> dict[str, dict[str, Any]]:
     db = get_database()
     if db is None:
@@ -713,11 +733,25 @@ def load_sessions() -> dict[str, dict[str, Any]]:
     rehashed = db.rehash_legacy_session_tokens(token_digest)
     if rehashed:
         LOGGER.info("Replaced %d stored session token(s) with their digests.", rehashed)
-    return {
-        item["token"]: _normalize_record(item)
-        for item in db.find("sessions", {})
-        if isinstance(item, dict) and is_token_digest(item.get("token"))
-    }
+    now = datetime.now(timezone.utc)
+    loaded: dict[str, dict[str, Any]] = {}
+    expired: list[str] = []
+    for item in db.find("sessions", {}):
+        if not isinstance(item, dict) or not is_token_digest(item.get("token")):
+            continue
+        if login_session_expired(item, now):
+            expired.append(item["token"])
+        else:
+            loaded[item["token"]] = _normalize_record(item)
+    try:
+        for start in range(0, len(expired), REMOVAL_BATCH):
+            db.delete_many("sessions", {"token": {"$in": expired[start : start + REMOVAL_BATCH]}})
+    except PyMongoError as exc:
+        LOGGER.warning("Could not remove the expired login sessions from the catalog; the history clean-up retries: %s", exc)
+    else:
+        if expired:
+            LOGGER.info("Removed %d expired login session(s) from the catalog.", len(expired))
+    return loaded
 
 
 def persist_session(record: dict[str, Any]) -> None:
@@ -783,6 +817,73 @@ def delete_other_sessions_for_user(user_id: str, keep_token: str) -> None:
                 token = session.get("token")
                 if isinstance(token, str) and token != keep_key:
                     db.delete("sessions", "token", token)
+
+
+def remove_tasks(chosen: dict[str, dict[str, Any]]) -> int:
+    removed = 0
+    ids = list(chosen)
+    for start in range(0, len(ids), REMOVAL_BATCH):
+        with CATALOG_LOCK:
+            batch = [task_id for task_id in ids[start : start + REMOVAL_BATCH] if TASKS.get(task_id) is chosen[task_id]]
+            if not batch:
+                continue
+            db = get_database()
+            if db is not None:
+                _run_db_write(lambda db=db, batch=batch: db.delete_many("tasks", {"id": {"$in": batch}}))
+            for task_id in batch:
+                TASKS.pop(task_id, None)
+            removed += len(batch)
+    return removed
+
+
+def remove_audit_records_before(cutoff: str) -> int:
+    db = get_database()
+    if db is not None:
+        removed = 0
+        while True:
+            batch = _run_db_write(lambda: db.delete_batch("audit", {"timestamp": {"$lt": cutoff}}, REMOVAL_BATCH))
+            removed += batch
+            if not batch:
+                return removed
+    with CATALOG_LOCK:
+        kept = [record for record in AUDIT_RECORDS if str(record.get("timestamp") or "") >= cutoff]
+        removed = len(AUDIT_RECORDS) - len(kept)
+        AUDIT_RECORDS.clear()
+        AUDIT_RECORDS.extend(kept)
+    return removed
+
+
+def count_audit_records(before: str | None = None) -> int:
+    query = {"timestamp": {"$lt": before} if before is not None else {"$gte": ""}}
+    db = get_database()
+    if db is not None:
+        return db.count("audit", query)
+    with CATALOG_LOCK:
+        return sum(1 for record in AUDIT_RECORDS if before is None or str(record.get("timestamp") or "") < before)
+
+
+def audit_timestamp_at(rank: int, *, newest: bool) -> str | None:
+    db = get_database()
+    if db is not None:
+        value = db.value_at_rank("audit", "timestamp", rank, descending=newest)
+        return str(value) if value is not None else None
+    with CATALOG_LOCK:
+        stamps = sorted((str(record.get("timestamp") or "") for record in AUDIT_RECORDS), reverse=newest)
+    return stamps[rank] if 0 <= rank < len(stamps) else None
+
+
+def remove_login_sessions(expired: Callable[[dict[str, Any]], bool]) -> int:
+    with CATALOG_LOCK:
+        db = get_database()
+        stored = db.find("sessions", {}) if db is not None else catalog_records(SESSIONS)
+        tokens = [str(item["token"]) for item in stored if isinstance(item.get("token"), str) and expired(item)]
+        for start in range(0, len(tokens), REMOVAL_BATCH):
+            batch = tokens[start : start + REMOVAL_BATCH]
+            if db is not None:
+                _run_db_write(lambda batch=batch: db.delete_many("sessions", {"token": {"$in": batch}}))
+        for token in tokens:
+            SESSIONS.pop(token, None)
+    return len(tokens)
 
 
 def append_audit_record(record: dict[str, Any]) -> None:
