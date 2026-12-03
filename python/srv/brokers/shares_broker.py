@@ -50,8 +50,19 @@ SHARE_SETTINGS = {
     "directory mask": "0750",
     "server smb encrypt": "required",
 }
+# A protected share is served as the share account itself; what it writes belongs to the owner of the folder, the
+# service account, and takes the folder's POSIX ACL, which lets it write into an open session only.
+PROTECTED_SETTINGS = {
+    "create mask": "0660",
+    "directory mask": "0770",
+    "inherit owner": "unix only",
+    "inherit acls": "yes",
+    "map archive": "no",
+}
 ADD_FIELDS = ("share", "user", "password", "path")
+ADD_OPTIONS = ("protected",)
 REMOVE_FIELDS = ("share", "user")
+PROTECT_FIELDS = ("share", "user", "protected")
 CLOSED = 0
 CLOSE_FAILED = 1
 CLOSED_WITHOUT_RELOAD = 2
@@ -99,10 +110,29 @@ def _service_account(samba: Samba) -> pwd.struct_passwd:
         raise BrokerError(REFUSED, f"there is no account {samba.service_user} for the shared folders to belong to") from exc
 
 
-def _arguments(arguments: Mapping[str, Any], names: Sequence[str]) -> dict[str, str]:
-    if set(arguments) != set(names) or not all(isinstance(arguments[name], str) for name in names):
-        raise BrokerError(INVALID_REQUEST, f"the arguments must be exactly {', '.join(names)}, each a text")
-    return {name: str(arguments[name]) for name in names}
+def _arguments(arguments: Mapping[str, Any], names: Sequence[str], options: Sequence[str] = ()) -> dict[str, str]:
+    given = set(arguments)
+    texts = all(isinstance(value, str) for value in arguments.values())
+    if not set(names) <= given or not given <= {*names, *options} or not texts:
+        allowed = f"exactly {', '.join(names)}" + (f", and maybe {', '.join(options)}" if options else "")
+        raise BrokerError(INVALID_REQUEST, f"the arguments must be {allowed}, each a text")
+    return {name: str(arguments[name]) for name in given}
+
+
+def _flag(value: str, what: str) -> bool:
+    if value not in ("yes", "no"):
+        raise BrokerError(INVALID_REQUEST, f"{what} must be yes or no")
+    return value == "yes"
+
+
+def _section(samba: Samba, folder: Path, user: str, group: str, *, protected: bool) -> dict[str, str]:
+    """A share's settings: served as the service account, or in protected mode as the share account itself."""
+    section = {"path": str(folder), **SHARE_SETTINGS, "valid users": user}
+    if protected:
+        section.update(PROTECTED_SETTINGS)
+    else:
+        section.update({"force user": samba.service_user, "force group": group})
+    return section
 
 
 def _check_name(value: str, pattern: re.Pattern[str], what: str, example: str) -> str:
@@ -366,10 +396,11 @@ def _reload(samba: Samba) -> None:
 
 
 def add_share(samba: Samba, arguments: Mapping[str, Any]) -> dict[str, Any]:
-    request = _arguments(arguments, ADD_FIELDS)
+    request = _arguments(arguments, ADD_FIELDS, ADD_OPTIONS)
     share = _check_name(request["share"], SHARE_PATTERN, "share name", "abr-xxxxxxxx$")
     user = _check_name(request["user"], USER_PATTERN, "account name", "abr-smb-xxxxxxxx")
     password = _check_name(request["password"], PASSWORD_PATTERN, "password", "32 to 128 letters and digits")
+    protected = _flag(request.get("protected", "no"), "protected")
     folder, group = _check_folder(samba, request["path"])
 
     with _locked(samba):
@@ -388,7 +419,7 @@ def add_share(samba: Samba, arguments: Mapping[str, Any]) -> dict[str, Any]:
         snapshot = _snapshot(samba)
         created = False
         try:
-            sections[share] = {"path": str(folder), **SHARE_SETTINGS, "valid users": user, "force user": samba.service_user, "force group": group}
+            sections[share] = _section(samba, folder, user, group, protected=protected)
             _write_shares(samba, sections)
             included = _with_include(samba, snapshot.smb_conf)
             if included != snapshot.smb_conf:
@@ -407,7 +438,48 @@ def add_share(samba: Samba, arguments: Mapping[str, Any]) -> dict[str, Any]:
                 raise BrokerError(exc.code, f"{exc.message}; {undone}") from exc
             raise
 
-    return {"share": share, "user": user, "path": str(folder)}
+    return {"share": share, "user": user, "path": str(folder), **({"protected": True} if protected else {})}
+
+
+def protect_share(samba: Samba, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """Move a share to the protected mode or back, and close its connections so that clients open it again in the new
+    mode; the configuration is put back when Samba does not take it."""
+    request = _arguments(arguments, PROTECT_FIELDS)
+    share = _check_name(request["share"], SHARE_PATTERN, "share name", "abr-xxxxxxxx$")
+    user = _check_name(request["user"], USER_PATTERN, "account name", "abr-smb-xxxxxxxx")
+    protected = _flag(request["protected"], "protected")
+
+    with _locked(samba):
+        _preflight(samba)
+        sections = _our_sections(samba)
+        section = sections.get(share)
+        if section is None:
+            raise BrokerError(REFUSED, f"{share} is not one of the shares of AltaStor Backup")
+        if section.get("valid users") != user:
+            owner = section.get("valid users")
+            raise BrokerError(REFUSED, f"{share} belongs to the account {owner}, not to {user}; it is left as it is")
+        folder, group = _check_folder(samba, section.get("path", ""))
+        wanted = _section(samba, folder, user, group, protected=protected)
+        if section == wanted:
+            return {"share": share, "protected": protected, "changed": False}
+
+        snapshot = _snapshot(samba)
+        try:
+            sections[share] = wanted
+            _write_shares(samba, sections)
+            if _command(samba, ["testparm", "-s", str(samba.smb_conf)], check=False).returncode != 0:
+                raise BrokerError(FAILED, f"the Samba configuration does not validate with {share} changed")
+            _reload(samba)
+        except BaseException as exc:
+            _restore(samba, snapshot)
+            if smbd_running(samba):
+                _command(samba, ["smbcontrol", "smbd", "reload-config"], check=False)
+            if isinstance(exc, BrokerError):
+                raise BrokerError(exc.code, f"{exc.message}; the share is left as it was") from exc
+            raise
+        _command(samba, ["smbcontrol", "smbd", "close-share", share], check=False)
+
+    return {"share": share, "protected": protected, "changed": True}
 
 
 def _undo_add(samba: Samba, snapshot: _Snapshot, created_user: str | None) -> str | None:
@@ -549,6 +621,7 @@ def operations(samba: Samba) -> dict[str, Operation]:
         "add-share": lambda arguments: add_share(samba, arguments),
         "remove-share": lambda arguments: remove_share(samba, arguments),
         "include-shares": lambda arguments: include_shares(samba, arguments),
+        "protect-share": lambda arguments: protect_share(samba, arguments),
     }
 
 
