@@ -3628,7 +3628,10 @@ def _verify_s3_repository(repository: dict[str, Any], *, whole_chains: bool = Fa
             retention_days=immutability["retention_days"],
             write_probe=False,
         )
-        checks.extend(immutability_checks)
+        passed = {check.get("name") for check in checks if check.get("status") == "ok"}
+        checks.extend(
+            check for check in immutability_checks if check.get("status") != "ok" or check.get("name") not in passed
+        )
         if immutability_error is not None:
             return {"status": "error", "checks": checks, "message": immutability_error}
     else:

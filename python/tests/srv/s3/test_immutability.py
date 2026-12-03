@@ -528,6 +528,43 @@ class S3ImmutabilityValidationFlowTests(unittest.TestCase):
 
     @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
+    def test_repo_verify_of_an_immutable_repository_lists_each_check_once(self, run_mock, _connect) -> None:
+        run_mock.side_effect = _disk_tool_stub()
+        repository = abr_v41.create_repository_record(
+            {
+                "name": "ObjectRepo",
+                "type": "s3",
+                "s3": dict(S3_SETTINGS, immutability={"mode": "governance", "retention_days": 30}),
+            }
+        )
+
+        names = [check["name"] for check in abr_v41.verify_repository(repository["id"])["checks"]]
+
+        self.assertEqual(len(names), len(set(names)), names)
+        self.assertEqual(names.count("bucket"), 1)
+        self.assertEqual(names.count("region"), 1)
+        self.assertIn("object_lock", names)
+
+    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.core.storage_tool.run_disk_tool")
+    def test_repo_verify_keeps_an_object_lock_failure_named_like_an_earlier_check(self, run_mock, _connect) -> None:
+        run_mock.side_effect = _disk_tool_stub()
+        repository = abr_v41.create_repository_record(
+            {
+                "name": "ObjectRepo",
+                "type": "s3",
+                "s3": dict(S3_SETTINGS, immutability={"mode": "governance", "retention_days": 30}),
+            }
+        )
+        failed = {"name": "region", "status": "failed", "message": "The S3 server expects region eu-west-1"}
+        with patch.object(abr_v41, "_s3_immutability_checks", return_value=([failed], failed["message"])):
+            result = abr_v41.verify_repository(repository["id"])
+
+        self.assertEqual(result["status"], "error")
+        self.assertIn(failed, result["checks"])
+
+    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_plain_repo_verify_skips_immutability_when_disabled(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub(supported_mode="none")
         repository = abr_v41.create_repository_record({"name": "ObjectRepo", "type": "s3", "s3": dict(S3_SETTINGS)})
