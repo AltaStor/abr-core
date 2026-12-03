@@ -39,6 +39,7 @@ from python.srv.core.storage_tool import (
     with_smb_type,
 )
 from python.srv.core.utils import utc_now
+from python.srv.services import session_lock
 from python.srv.services.abr_v41 import (
     _append_task_log,
     apply_retention_to_chain,
@@ -465,6 +466,7 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
     if not normalized_record.get("segment_id"):
         normalized_record["segment_id"] = normalized_record["id"]
     persist_backup(normalized_record)
+    session_lock.request_lock_pass_for(normalized_record)
     _adopt_id_layout(normalized_job, result)
     if generation.get("starts_new_generation") and generation.get("expires_at"):
         try:

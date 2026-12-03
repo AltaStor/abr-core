@@ -339,6 +339,35 @@ class CatalogTests(_SessionCase):
 
         self.assertEqual(point["session_lock"], state)
 
+    def _task(self, task_id: str, repository_id: str = "repo-1", **result: object) -> dict:
+        return {
+            "id": task_id,
+            "task_type": "backup",
+            "status": "completed",
+            "parameters": {"repository_id": repository_id},
+            "result": {"backup_root": str(self.session), **result},
+        }
+
+    def test_a_session_this_server_wrote_wakes_the_pass_at_once(self) -> None:
+        with patch.object(session_lock, "request_lock_pass") as woken:
+            point = backup_catalog.register_backup_from_completed_task(self._task("synthetic-1"))
+
+        self.assertNotIn("session_lock", point)
+        woken.assert_called_once_with()
+
+    def test_a_session_with_a_lock_state_or_outside_lock_mode_does_not_wake_the_pass(self) -> None:
+        REPOSITORIES["repo-2"] = {**_repository(self.root), "id": "repo-2", "metadata": {"username": "x"}}
+        tasks = [
+            self._task("hyperv-1", session_lock={"state": "locked", "locked_at": "t"}),
+            self._task("hyperv-2", session_lock={"state": "failed", "error": "refused"}),
+            self._task("vmware-1", repository_id="repo-2"),
+        ]
+        with patch.object(session_lock, "request_lock_pass") as woken:
+            points = [backup_catalog.register_backup_from_completed_task(task) for task in tasks]
+
+        self.assertEqual([point["repository_id"] for point in points], ["repo-1", "repo-1", "repo-2"])
+        woken.assert_not_called()
+
     def test_the_pass_locks_what_is_not_locked_and_skips_the_rest(self) -> None:
         gone = self.root / "web" / "gone"
         done = self.root / "web" / "done"

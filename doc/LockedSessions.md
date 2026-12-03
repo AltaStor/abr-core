@@ -188,7 +188,8 @@ item as the repository account, and reads everything back. A lock costs four cal
 Samba 4.22 and Windows Server 2025; a session holds two files a disk and the manifest files.
 
 Sessions the server writes itself (VMware backups, backup copies, synthetic fulls) are never opened for the
-hypervisors. The background pass records them as locked.
+hypervisors. The server wakes the background pass as soon as such a session, or one `abr backup import` takes in, is
+recorded; the pass locks it and records it as locked.
 
 `abr backup info` shows the SESSION LOCK of each restore point: `locked`, or `failed` with the reason. A lock that
 fails keeps the backup, and the session ends with the warning `session_lock_failed`. The server tries every session

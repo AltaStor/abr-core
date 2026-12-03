@@ -488,6 +488,19 @@ def request_lock_pass() -> None:
     _PASS["wake"].set()
 
 
+def request_lock_pass_for(point: dict[str, Any] | None) -> bool:
+    """Run the background pass soon for a restore point this server wrote itself into a lock-mode repository, such as
+    a VMware backup, a backup copy, a synthetic full or an import, so its session shows as locked within seconds.
+    A point that already has a lock state does not wake it: Hyper-V and Proxmox VE backups lock their own sessions,
+    and a lock that has just failed waits for the next pass."""
+    if not isinstance(point, dict) or isinstance(point.get("session_lock"), dict) or _point_session(point) is None:
+        return False
+    if not in_lock_mode(REPOSITORIES.get(str(point.get("repository_id") or ""))):
+        return False
+    request_lock_pass()
+    return True
+
+
 # ---- the repository check --------------------------------------------------------------------------------------------
 
 CHECK_NAME = "session_lock"

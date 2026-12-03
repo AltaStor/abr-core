@@ -9862,6 +9862,7 @@ def import_backup_chain(*, path_value: str, repo_name: str | None = None, repo_i
         }
     )
     persist_backup(point)
+    session_lock.request_lock_pass_for(point)
     return get_backup_chain(point["chain_id"])
 
 

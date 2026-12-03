@@ -12,7 +12,7 @@ from pathlib import Path
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
 from python.srv.core.storage_tool import session_data_folder
 from python.srv.plugins.vcenter import vcenter_restore
-from python.srv.services import abr_v41
+from python.srv.services import abr_v41, session_lock
 from python.srv.services.api_errors import ApiError
 
 VM = "vm-ext-1"
@@ -123,6 +123,18 @@ class MovedFolderImportTests(unittest.TestCase):
         abr_v41.import_backup_chain(path_value=str(session), repo_id="other")
 
         self.assertEqual(sorted(point["repository_id"] for point in BACKUPS.values()), ["new", "other"])
+
+    def test_a_session_imported_into_a_protected_share_wakes_the_lock_pass(self) -> None:
+        plain = self._session("s1", "2026-11-01T01:00:00+00:00", "ActiveFull")
+        protected = self._session("s2", "2026-11-02T01:00:00+00:00", "Incremental", "s1")
+        with patch.object(session_lock, "request_lock_pass") as woken:
+            self._import(plain)
+            woken.assert_not_called()
+            REPOSITORIES["new"]["metadata"] = {"support_hyperv": True, "share_protected": True, "username": "abr-smb-x"}
+            point = self._import(protected)
+
+        self.assertNotIn("session_lock", point)
+        woken.assert_called_once_with()
 
     def test_an_imported_point_keeps_its_platform_and_goes_back_to_it(self) -> None:
         session = self._session("s1", "2026-11-01T01:00:00+00:00", "ActiveFull")
