@@ -143,6 +143,11 @@ session the server lost by a restart follows the same task again when the server
 A backup is of the whole VM, with the disks [What a backup takes](#what-a-backup-takes) lists; disk-level backups are
 refused.
 
+A job keeps a VM by its VMID. When the VM is deleted and another one created under the same VMID, the job's backups
+of it fail and name the new VM's SMBIOS uuid next to the one the job's last restore point recorded, rather than continue
+the deleted VM's chain: back the new VM up with a job of its own. The deleted VM's restore points stay restorable. A VM
+restored in place keeps its SMBIOS uuid, and its job goes on as before.
+
 **Full and incremental.** The first backup is a full, the following ones incrementals, with active and synthetic full
 backups on their own schedules, as for the other platforms. PVE keeps a disk's dirty bitmap only while the VM runs, so
 one disk can be backed up in full within an incremental session:
@@ -333,6 +338,7 @@ task takes them, and then in the processes that use them.
 | `cannot name a Proxmox VE VM` | Choose a name of letters, digits and hyphens, in parts separated by dots |
 | `Storage ... does not hold VM disks on node ...` | Restore to a storage that holds VM disks on that node and is enabled there |
 | `would land on bridge ..., which node ... does not have` | Map the adapter to a bridge of the target node with `--network-map` or `--nic-network` |
+| `VM ... is not the VM this job backed up: its SMBIOS UUID is ...` | The job's VM was deleted and another created under its VMID; back the new VM up with a job of its own and remove it from this job |
 | `In-place recovery replaces VM ..., which is now named ...` | The VMID belongs to another VM now; restore as a new VM, or rename the VM back if it is the same one |
 | `the backup data is damaged: backup ... fails its CRC32C check` | The restore point's backup data is damaged on the repository; run `abr backup verify --id <chain>` to mark the damaged points, and restore from an earlier intact point |
 | `PVE had removed the disks of ... before the restore failed` | Restore the VM again from the same restore point once the cause is fixed |

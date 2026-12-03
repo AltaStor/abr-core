@@ -285,6 +285,22 @@ def access_from_record(record: Mapping[str, Any]) -> PveAccess:
 # ---- the cluster ---------------------------------------------------------------------------------------------------
 
 
+_SMBIOS_UUID = re.compile(r"(?:^|,)\s*uuid=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})")
+
+
+def smbios_uuid(value: Any) -> str:
+    match = _SMBIOS_UUID.search(str(value or ""))
+    return match.group(1).lower() if match else ""
+
+
+def guest_config_smbios_uuid(text: Any) -> str:
+    for line in str(text or "").splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() == "smbios1":
+            return smbios_uuid(value)
+    return ""
+
+
 class PveNode(Hypervisor):
     PLATFORM = PLATFORM
 

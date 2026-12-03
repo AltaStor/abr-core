@@ -147,6 +147,7 @@ from python.srv.services.backup_copy import (
     no_source_left_message,
 )
 from python.srv.services.backup_mode import (
+    continues_chain_message,
     object_lock_actual_retention_days,
     object_lock_expiry,
     restore_point_copied_at,
@@ -6649,6 +6650,11 @@ def _record_refreshed_decision(
     return task
 
 
+def _vm_checked_by_plugin(task: dict[str, Any]) -> bool:
+    hypervisor = HYPERVISORS.get(str(task.get("hypervisor_id") or "")) or {}
+    return inventory_type_from_record(hypervisor) == "proxmox-ve"
+
+
 def bind_backup_parent(task: dict[str, Any]) -> dict[str, Any]:
     if str(task.get("task_type") or "") != "backup":
         return task
@@ -6678,14 +6684,11 @@ def bind_backup_parent(task: dict[str, Any]) -> dict[str, Any]:
         return task
     parameters.update(binding)
     task["parameters"] = parameters
-    if previous is not None:
+    if previous is not None and not _vm_checked_by_plugin(task):
         _append_task_log(
             task,
             level="info",
-            message=(
-                f"Continues this job's backup chain from restore point {binding['parent_point_id']} "
-                f"(session {binding['parent_task_id']})"
-            ),
+            message=continues_chain_message(binding["parent_point_id"], binding["parent_task_id"]),
             component="session",
         )
     persist_task(task)

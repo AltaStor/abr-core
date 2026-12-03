@@ -246,3 +246,7 @@ def object_lock_generation_plan(
         "expires_at": own_expiry.isoformat(),
         "starts_new_generation": True,
     }
+
+
+def continues_chain_message(parent_point_id: Any, parent_task_id: Any) -> str:
+    return f"Continues this job's backup chain from restore point {parent_point_id} (session {parent_task_id})"

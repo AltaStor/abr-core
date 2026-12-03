@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from ...core.credential_encryption import decrypt_secret, is_encrypted
-from ...core.mongo_db_wrapper import HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV, TASKS, catalog_records
+from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV, TASKS, catalog_records
 from ...core.server_defaults import env_int
 from ...core.share_accounts import hosts_account, missing_hosts_account
 from ...core.storage_tool import (
@@ -54,7 +54,11 @@ from ...core.storage_tool import (
 from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...core.utils import utc_now
 from ...services import session_lock
-from ...services.backup_mode import encryption_changed_since_last_backup, resolve_job_backup_mode
+from ...services.backup_mode import (
+    continues_chain_message,
+    encryption_changed_since_last_backup,
+    resolve_job_backup_mode,
+)
 from ...services.repository_mounts import account_and_domain
 from ..hyperv.hyperv_backup import (
     _discard_session,
@@ -76,7 +80,7 @@ from ..vcenter.vcenter_backup import (
     _resolve_immutability_plan,
     _resolve_repository,
 )
-from .pve import PveError, PveNode, restore_metadata, vm_disks
+from .pve import PveError, PveNode, guest_config_smbios_uuid, restore_metadata, smbios_uuid, vm_disks
 from .pve_api import PveApiError, Upid, task_error, task_succeeded
 from .setup import PveSetupError, ensure_package, package_path
 from .node_helper import SecretsOffer
@@ -571,6 +575,49 @@ def _target(task: dict[str, Any]) -> dict[str, Any]:
     return resource
 
 
+_POINTS_GONE = {"deleting", "deleted"}
+
+
+def recorded_smbios_uuid(point: dict[str, Any]) -> str:
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    try:
+        manifest = json.loads(Path(str(artifact.get("manifest_path") or "")).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    vm_config = manifest.get("vm_config") if isinstance(manifest, dict) and isinstance(manifest.get("vm_config"), dict) else {}
+    return guest_config_smbios_uuid(vm_config.get("guest_config"))
+
+
+def replaced_vm(job_id: str, vmid: str, current_uuid: str) -> tuple[dict[str, Any], str] | None:
+    if not job_id or not current_uuid:
+        return None
+    points = sorted(
+        (
+            point
+            for point in catalog_records(BACKUPS)
+            if str(point.get("job_id") or "") == job_id
+            and str(point.get("vm_id") or "") == vmid
+            and str(point.get("status") or "") not in _POINTS_GONE
+        ),
+        key=lambda point: str(point.get("created_at") or ""),
+        reverse=True,
+    )
+    for point in points:
+        recorded = recorded_smbios_uuid(point)
+        if recorded:
+            return None if recorded == current_uuid else (point, recorded)
+    return None
+
+
+def replaced_vm_message(vmid: str, vm_name: str, node: str, current_uuid: str, point: dict[str, Any], recorded: str) -> str:
+    return (
+        f"VM {vm_name} ({vmid}) on node {node} is not the VM this job backed up: its SMBIOS UUID is {current_uuid}, and "
+        f"restore point {point.get('id')} of VMID {vmid} was taken from a VM with {recorded}. The VM was deleted and "
+        "another created under its VMID, so this job does not back the new one up onto the deleted VM's chain. Back the "
+        "new VM up with a job of its own, and remove it from this job; the deleted VM's restore points stay restorable"
+    )
+
+
 def _record_run(progress_callback: ProgressCallback, run: dict[str, Any]) -> None:
     if progress_callback is None:
         return
@@ -739,6 +786,12 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
             located["status"] = cluster.vm_state(node, vmid) or located.get("status")
             config = cluster.vm_config(node, vmid)
             vm_name = str(config.get("name") or located.get("name") or vm_name)
+            current_uuid = smbios_uuid(config.get("smbios1"))
+            replaced = None if resumed is not None else replaced_vm(str(task.get("job_id") or ""), vmid, current_uuid)
+            if replaced is not None:
+                raise PveBackupError(replaced_vm_message(vmid, vm_name, node, current_uuid, *replaced))
+            if parameters.get("parent_point_id") and resumed is None and not unrecorded:
+                emit("prepare", 8, continues_chain_message(parameters["parent_point_id"], parameters.get("parent_task_id")))
             disks = [disk for disk in vm_disks(vmid, config) if disk["backup"]]
             if not disks:
                 raise PveBackupError(f"VM {vm_name} ({vmid}) has no disk vzdump backs up: each is marked backup=0")

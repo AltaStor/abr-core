@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from python.srv.core.mongo_db_wrapper import HYPERVISORS, RESOURCES_BY_HV, TASKS
+from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, RESOURCES_BY_HV, TASKS
 from python.srv.core.task_executor import TaskStopRequested
 from python.tests.srv.pve.fake_helper import FakeHelper
 from python.srv.plugins.pve import pve_backup
@@ -52,6 +52,11 @@ S3 = {
         }
     },
 }
+
+OLD_UUID = "6f0c2a3e-1b7d-4c55-9e0a-2d4b8f1c7a90"
+NEW_UUID = "c41d9e62-7a0b-4f3e-8d21-95e7b0a3f6c4"
+PARENT = {"parent_point_id": "point-old", "parent_task_id": "run-0"}
+CONTINUES = "Continues this job's backup chain"
 
 CONFIG = {
     "name": "web",
@@ -888,6 +893,66 @@ class SessionTests(unittest.TestCase):
         with self.assertRaisesRegex(PveBackupError, "Fleecing storage local-lvm has 1.0 GiB free"):
             self.run_session(cluster)
         self.assertEqual(cluster.api.started, [])
+
+    def _point_of_vm(self, uuid: str) -> None:
+        manifest = self.folder / "old-manifest.json"
+        manifest.write_text(json.dumps({"vm_config": {"guest_config": f"name: web\nsmbios1: uuid={uuid}\n"}}))
+        point = {
+            "id": "point-old",
+            "job_id": "job-1",
+            "vm_id": "9002",
+            "status": "available",
+            "created_at": "2026-12-01T10:00:00+00:00",
+            "artifact": {"manifest_path": str(manifest)},
+        }
+        self.enterContext(patch.dict(BACKUPS, {"point-old": point}, clear=True))
+
+    def test_a_vm_created_under_a_deleted_vms_vmid_is_refused_before_vzdump(self):
+        self._point_of_vm(OLD_UUID)
+        cluster = FakeCluster(_result({"scsi0": ("new", "new", "full")}))
+        with (
+            patch.dict(CONFIG, {"smbios1": f"uuid={NEW_UUID.upper()}"}),
+            self.assertRaisesRegex(
+                PveBackupError,
+                rf"VM web \(9002\) on node node1 is not the VM this job backed up: its SMBIOS UUID is {NEW_UUID}, "
+                rf"and restore point point-old of VMID 9002 was taken from a VM with {OLD_UUID}",
+            ),
+        ):
+            self.run_session(cluster, parameters=PARENT)
+        self.assertEqual(cluster.api.started, [])
+        self.assertEqual(cluster.shell_.written, {})
+        self.assertFalse(any(CONTINUES in str(update.get("message")) for update in self.progress))
+
+    def test_the_same_vm_is_backed_up_as_before(self):
+        self._point_of_vm(OLD_UUID)
+        cluster = FakeCluster(
+            _result(
+                {
+                    "scsi0": ("new", "new", "full"),
+                    "efidisk0": ("new", "new", "full"),
+                    "tpmstate0": ("new", "new", "full"),
+                }
+            )
+        )
+        with patch.dict(CONFIG, {"smbios1": f"base64=0,uuid={OLD_UUID}"}):
+            outcome = self.run_session(cluster, parameters=PARENT)
+        self.assertEqual(len(cluster.api.started), 1)
+        self.assertEqual(outcome["hypervisor_kind"], "proxmox-ve")
+        lines = [str(update.get("message")) for update in self.progress if CONTINUES in str(update.get("message"))]
+        self.assertEqual(lines, [f"{CONTINUES} from restore point point-old (session run-0)"])
+
+    def test_a_run_without_a_parent_says_nothing_about_continuing(self):
+        cluster = FakeCluster(
+            _result(
+                {
+                    "scsi0": ("new", "new", "full"),
+                    "efidisk0": ("new", "new", "full"),
+                    "tpmstate0": ("new", "new", "full"),
+                }
+            )
+        )
+        self.run_session(cluster)
+        self.assertFalse(any(CONTINUES in str(update.get("message")) for update in self.progress))
 
     def test_a_disk_level_backup_is_refused(self):
         task = {"id": "t", "hypervisor_id": "inv-1", "resource_type": "disk", "resource_external_id": "9002:scsi0"}
