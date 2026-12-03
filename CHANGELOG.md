@@ -62,6 +62,16 @@ All notable changes to this project are documented in this file.
   while the VM is protected or locked, or when it is no longer named as at the backup.
   A physical disk, which no storage holds, is left as it is in place and written to a volume of a new VM, with a
   warning.
+- SMB repositories take a second account for the hypervisors: `abr repo add` and `abr repo edit` with `--host-user`
+  and `--host-password` (or `ABR_REPO_HOST_PASSWORD`), and `abr repo edit --no-host-user` to remove it.
+  The host account is the only one Hyper-V hosts and Proxmox VE nodes get, for backups, restores and replicas, while
+  `--username` stays on the backup server; the two must differ, and the host account needs the repository's own
+  account with it.
+  Its password is stored encrypted and never shown.
+  The repository's `session_lock` (in `abr repo info` and the API) says whether its backup sessions are locked against
+  the hosts and which account the hosts use.
+  A repository with one account works as before, its sessions open to the hosts.
+  The sessions themselves are locked in a later step of this work.
 
 ### Fixed
 

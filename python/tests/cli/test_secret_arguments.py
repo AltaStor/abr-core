@@ -249,6 +249,43 @@ class SecretCommandTests(unittest.TestCase):
         payload = self._run(base, {"ABR_REPO_SECRET_KEY": "from-env"})
         self.assertNotIn("secret_key", payload["s3"])
 
+    def test_repo_add_smb_takes_the_host_password_from_its_own_variable(self) -> None:
+        base = ["repo", "add", "--name", "r", "--type", "smb", "--address", "//nas/share", "--username", "CORP\\core"]
+        payload = self._run(
+            [*base, "--host-user", "CORP\\hosts"], {"ABR_REPO_PASSWORD": "core", "ABR_REPO_HOST_PASSWORD": "hosts"}
+        )
+        self.assertEqual((payload["host_username"], payload["host_password"]), ("CORP\\hosts", "hosts"))
+        payload = self._run([*base, "--host-user", "CORP\\hosts"], {"ABR_REPO_PASSWORD": "core"}, prompt=["typed"])
+        self.assertEqual(payload["host_password"], "typed")
+        payload = self._run(base, {"ABR_REPO_PASSWORD": "core", "ABR_REPO_HOST_PASSWORD": "hosts"})
+        self.assertNotIn("host_username", payload)
+        self.assertNotIn("host_password", payload)
+
+    def test_repo_edit_sets_or_removes_the_host_account(self) -> None:
+        payload = self._run(["repo", "edit", "--name", "r", "--host-user", "CORP\\hosts"], {}, prompt=["typed"])
+        self.assertEqual((payload["host_username"], payload["host_password"]), ("CORP\\hosts", "typed"))
+        payload = self._run(["repo", "edit", "--name", "r", "--no-host-user"], {"ABR_REPO_HOST_PASSWORD": "hosts"})
+        self.assertEqual(payload, {"host_username": ""})
+        payload = self._run(["repo", "edit", "--name", "r", "--host-password"], {"ABR_REPO_HOST_PASSWORD": "hosts"})
+        self.assertEqual(payload, {"host_password": "hosts"})
+
+    def test_repo_host_options_are_refused_where_they_mean_nothing(self) -> None:
+        for argv, message in (
+            (
+                ["repo", "add", "--name", "r", "--type", "s3", "--bucket", "b", "--region", "r", "--host-user", "h"],
+                "only available for smb repositories",
+            ),
+            (
+                ["repo", "add", "--name", "r", "--type", "smb", "--address", "//nas/s", "--host-user", "h"],
+                "--host-user needs --username",
+            ),
+        ):
+            with self.subTest(argv=argv), self.assertRaises(ValueError) as caught:
+                self._run(argv, {"ABR_REPO_HOST_PASSWORD": "hosts"})
+            self.assertIn(message, str(caught.exception))
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            self.parser.parse_args(["repo", "edit", "--name", "r", "--host-user", "h", "--no-host-user"])
+
     def test_repo_edit_leaves_the_password_alone_unless_asked(self) -> None:
         payload = self._run(["repo", "edit", "--name", "r", "--description", "d"], {"ABR_REPO_PASSWORD": "from-env"})
         self.assertNotIn("password", payload)

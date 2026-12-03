@@ -80,6 +80,17 @@ class StoredSecretTests(_RepositoryCase):
         self.assertEqual(REPOSITORIES["repo-smb"]["metadata"]["password"], SMB_PASSWORD)
         self.assertEqual(REPOSITORIES["repo-s3"]["metadata"]["s3"]["secret_key"], S3_SECRET)
 
+    def test_the_host_password_is_stored_encrypted_and_read_back(self) -> None:
+        repository = _smb()
+        repository["metadata"].update({"host_username": "abr-hosts", "host_password": "Host-Secret-3"})
+
+        mongo_db_wrapper.persist_repository(repository)
+
+        stored = self.stored("repo-smb")["metadata"]["host_password"]
+        self.assertTrue(stored.startswith(PREFIX))
+        self.assertNotIn("Host-Secret-3", self.db.everything_written())
+        self.assertEqual(self.load()["repo-smb"]["metadata"]["host_password"], "Host-Secret-3")
+
     def test_an_edited_secret_is_stored_encrypted_too(self) -> None:
         mongo_db_wrapper.persist_repository(_smb())
         mongo_db_wrapper.persist_repository(_smb("New-Password-9"))

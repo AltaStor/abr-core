@@ -196,6 +196,22 @@ class CreateTests(_MountsCase):
                 self.assertIn(words, self.refused(lambda changes=changes: self.add(**changes)).message)
         self.assertEqual(self.broker.calls, [])
 
+    def test_a_host_account_the_repository_cannot_have_is_refused_before_the_broker(self) -> None:
+        for changes, words in (
+            ({"host_username": "backup@corp.local", "host_password": "x"}, "must differ from the repository's account"),
+            ({"host_username": "CORP\\abr-hosts"}, "needs host_password with it"),
+        ):
+            with self.subTest(changes=changes):
+                self.assertIn(words, self.refused(lambda changes=changes: self.add(**changes)).message)
+        self.assertEqual(self.broker.calls, [])
+
+    def test_a_share_with_a_host_account_keeps_it_for_the_hosts(self) -> None:
+        created = self.add(host_username="CORP\\abr-hosts", host_password="hosts")
+
+        self.assertTrue(created["session_lock"]["enabled"])
+        self.assertEqual(REPOSITORIES[created["id"]]["metadata"]["host_username"], "CORP\\abr-hosts")
+        self.assertEqual(self.mount_arguments()[0]["username"], "backup")
+
     def test_a_share_that_cannot_be_mounted_leaves_no_repository(self) -> None:
         self.broker.refuse["mount"] = broker_client.BrokerRefused("refused", "//nas.example/backups/vm could not be mounted: mount error 13 (Permission denied): the user name or password is wrong")
 

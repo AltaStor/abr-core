@@ -151,7 +151,7 @@ from python.srv.services.backup_mode import (
     restore_point_copied_at,
     restore_point_taken_at,
 )
-from python.srv.services import backup_retries, clock_guard, deleted_backups
+from python.srv.services import backup_retries, clock_guard, deleted_backups, session_lock
 from python.srv.services.share_mount import (
     SMB_FILESYSTEMS,
     mount_holding,
@@ -2379,6 +2379,9 @@ def normalize_repository_record(record: dict[str, Any]) -> dict[str, Any]:
         item["share"] = metadata.get("share")
     if metadata.get("username") is not None:
         item["username"] = metadata.get("username")
+    if metadata.get("host_username"):
+        item["host_username"] = metadata.get("host_username")
+    item["session_lock"] = session_lock.protection_view(item)
     if metadata.get("description") is not None:
         item["description"] = metadata.get("description")
     item["default"] = bool(metadata.get(DEFAULT_REPOSITORY_MARK))
@@ -3002,6 +3005,7 @@ def _create_managed_smb_repository(
     record_id = str(uuid4())
     repository_mounts.mount_arguments(record_id, str(server), str(share), str(username), str(password))
     probe = {"id": record_id, "name": name, "type": "smb", "metadata": {"server": server, "share": share, "username": username, "password": password}}
+    session_lock.apply_host_account(_json_clone(probe), payload)
     refuse_unstorable_repository_secrets(probe, None)
     repository_mounts.mount(probe)
     try:
@@ -3129,6 +3133,7 @@ def create_repository_record(
             }
         ),
     }
+    session_lock.apply_host_account(record, payload)
     create_bucket = bool(payload.get("create_bucket"))
     bucket_was_missing = (
         repo_type == "s3" and create_bucket and not s3_bucket_is_reachable(s3_config)
@@ -3316,6 +3321,8 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
                     conflicting_repository=conflict.get("name"),
                     path=updated.get("path"),
                 )
+    if session_lock.apply_host_account(updated, payload):
+        changed = True
     _ensure(changed, 422, "invalid_repository", "repo edit requires at least one editable option")
     refuse_unstorable_repository_secrets(updated, record)
     repository_mounts.apply_change(record, updated)
@@ -4407,6 +4414,8 @@ def _repository_connection_identity(record: dict[str, Any]) -> tuple[str, ...]:
         str(metadata.get("share") or ""),
         str(metadata.get("username") or ""),
         str(metadata.get("password") or ""),
+        str(metadata.get("host_username") or ""),
+        str(metadata.get("host_password") or ""),
     )
 
 

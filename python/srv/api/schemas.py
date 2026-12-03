@@ -571,6 +571,31 @@ class RepositoryMetadataDTO(_LenientModel):
     share: DocStr = Field(default=None, description="smb: the share, and a folder in it when one was given")
     username: DocStr = Field(default=None, description="smb: the account the share is opened with")
     password: DocStr = Field(default=None, description="smb: the account's password, always masked; it is never returned")
+    host_username: DocStrOrNull = Field(
+        default=None,
+        description=(
+            "smb: the account Hyper-V hosts and Proxmox VE nodes open the share with, when the repository has one"
+        ),
+    )
+    host_password: DocStrOrNull = Field(
+        default=None, description="smb: the host account's password, always masked; it is never returned"
+    )
+
+
+class RepositorySessionLockDTO(_LenientModel):
+    enabled: bool = Field(
+        default=False,
+        description=(
+            "true when each backup session is locked against the hosts once its backup is written: the repository "
+            "has a host account"
+        ),
+    )
+    hosts_account: DocStrOrNull = Field(
+        default=None, description="The account Hyper-V hosts and Proxmox VE nodes open the share with"
+    )
+    message: DocStr = Field(
+        default=None, description="A sentence saying whether the hosts can change the backups, and how to lock them"
+    )
 
 
 class RepositoryDTO(_LenientModel):
@@ -607,6 +632,14 @@ class RepositoryDTO(_LenientModel):
     default: bool = Field(default=False, description="true for the default repository, where a new backup job stores when none is named; set it with PATCH {\"default\": true}")
     initial: bool = Field(default=False, description="true for the Initial Repo, the local repository the server made at its first start")
     support_hyperv: bool = Field(default=False, description="true while this server shares the repository's folder over SMB (a shared local repository; its type is then smb)")
+    host_username: DocStrOrNull = Field(default=None, description="smb: the host account, when the repository has one")
+    session_lock: RepositorySessionLockDTO | None = Field(
+        default=None,
+        description=(
+            "smb: whether backup sessions are locked against the Hyper-V hosts and Proxmox VE nodes; null for other "
+            "repositories"
+        ),
+    )
     share_error: DocStrOrNull = Field(default=None, description="On create only: why the new local repository could not be shared; it is added unshared")
     backup_chain_count: int = 0
     restore_point_count: int = 0
@@ -1014,6 +1047,15 @@ REPOSITORY_USERNAME = (
     "smb: the account the share is opened with, user or DOMAIN\\user; required when this server mounts the share (no path)"
 )
 REPOSITORY_PASSWORD = "smb: the password of that account; required with it. It is stored encrypted and never returned"
+REPOSITORY_HOST_USERNAME = (
+    "smb on another server: the account Hyper-V hosts and Proxmox VE nodes get instead of username, which then "
+    "stays on this server; with it each backup session is locked against the hosts once its backup is written. It "
+    "needs share permission Change and Read on the repository's folder, and must differ from username. An empty "
+    "string removes it"
+)
+REPOSITORY_HOST_PASSWORD = (
+    "smb: the password of the host account; required with it. It is stored encrypted and never returned"
+)
 
 
 class CreateRepositoryRequest(_LenientModel):
@@ -1025,6 +1067,8 @@ class CreateRepositoryRequest(_LenientModel):
     share: LaxStr | None = Field(default=None, description=REPOSITORY_SHARE)
     username: LaxStr | None = Field(default=None, description=REPOSITORY_USERNAME)
     password: LaxStr | None = Field(default=None, description=REPOSITORY_PASSWORD)
+    host_username: LaxStr | None = Field(default=None, description=REPOSITORY_HOST_USERNAME)
+    host_password: LaxStr | None = Field(default=None, description=REPOSITORY_HOST_PASSWORD)
     description: LaxStr | None = Field(default=None, description="Free text in any script, one line without control characters")
     s3: Annotated[SkipValidation[S3Request] | None, _checked_booleans(S3Request)] = None
     bucket: LaxStr | None = None
@@ -1055,6 +1099,8 @@ class UpdateRepositoryRequest(_LenientModel):
     share: LaxStr | None = Field(default=None, description=REPOSITORY_SHARE)
     username: LaxStr | None = Field(default=None, description=REPOSITORY_USERNAME)
     password: LaxStr | None = Field(default=None, description=REPOSITORY_PASSWORD)
+    host_username: LaxStr | None = Field(default=None, description=REPOSITORY_HOST_USERNAME)
+    host_password: LaxStr | None = Field(default=None, description=REPOSITORY_HOST_PASSWORD)
     description: LaxStr | None = Field(default=None, description="Free text in any script, one line without control characters")
     s3: Annotated[SkipValidation[S3Request] | None, _checked_booleans(S3Request)] = None
     bucket: LaxStr | None = None
