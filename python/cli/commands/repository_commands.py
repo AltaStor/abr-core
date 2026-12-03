@@ -32,6 +32,7 @@ SHARE_COLUMNS = [
     ("shared", "SHARED"),
     ("network_path", "NETWORK PATH"),
     ("username", "ACCOUNT"),
+    ("protected", "PROTECTED"),
 ]
 
 
@@ -379,11 +380,14 @@ class RepositoryCommands:
                 "its password is kept encrypted and never shown. The repository is an SMB repository from then on. "
                 "del removes the share and the account and keeps the backups; it is refused while Hyper-V jobs back up "
                 "into the repository. show lists the local repositories and their shares, check writes, reads back "
-                "and deletes a test file through a share.\n\n"
+                "and deletes a test file through a share. protect on moves a share to the protected mode, in which "
+                "the hosts may write only into the session of a running backup and each session is locked against "
+                "them once its backup is written; protect off moves it back.\n\n"
                 "Examples:\n"
                 "  abr repo share show\n"
                 '  abr repo share add --name "Local-Repo-1"\n'
                 '  abr repo share check --name "Local-Repo-1"\n'
+                '  abr repo share protect on --name "Local-Repo-1"\n'
                 '  abr repo share del --name "Local-Repo-1"'
             ),
             formatter_class=CompactHelpFormatter,
@@ -409,6 +413,26 @@ class RepositoryCommands:
             )
             add_name_or_id_selector(parser, name_help="Repository name", id_help="Repository ID")
             parser.set_defaults(handler=handler)
+        protect = share_commands.add_parser(
+            "protect",
+            help="Lock the backup sessions of a share against the hosts (on), or stop doing so (off).",
+            description=(
+                "on moves a share of this server to the protected mode: the hosts open it as its own account, which "
+                "keeps Read on every backup and may write only into the session of a running backup, and each session "
+                "is locked once its backup is written. The sessions already there are locked right away, and the share "
+                "is checked with a probe session; a share that fails the check stays as it was. The repository's file "
+                "system must keep POSIX ACLs. off moves the share back: its account then acts as this server's account "
+                "on the folder again, and may change and delete every backup. Both are refused while sessions use the "
+                "repository.\n\n"
+                "Examples:\n"
+                '  abr repo share protect on --name "Local-Repo-1"\n'
+                '  abr repo share protect off --name "Local-Repo-1"'
+            ),
+            formatter_class=CompactHelpFormatter,
+        )
+        protect.add_argument("state", choices=("on", "off"), help="on to protect the share, off to stop")
+        add_name_or_id_selector(protect, name_help="Repository name", id_help="Repository ID")
+        protect.set_defaults(handler=self.share_protect)
 
         list_parser = commands.add_parser(
             "list",
@@ -712,6 +736,26 @@ class RepositoryCommands:
             f"api/v1/repositories/{self._resolve_id(deps, args)}/share/check", timeout=DEFAULT_REPOSITORY_TIMEOUT_SECONDS
         )
         deps.context.print_output(result, [*SHARE_COLUMNS, ("message", "RESULT")])
+        return 0
+
+    def share_protect(self, args: argparse.Namespace) -> int:
+        deps = CommandDependencies(args)
+        repository_id = self._resolve_id(deps, args)
+        protected = args.state == "on"
+        result = run_with_elapsed_indicator(
+            lambda: deps.context.api_client.put(
+                f"api/v1/repositories/{repository_id}/share/protection",
+                json={"protected": protected},
+                timeout=STORAGE_VALIDATION_TIMEOUT_SECONDS,
+            ),
+            label="Protecting the share" if protected else "Moving the share out of the protected mode",
+        )
+        deps.context.print_output(result, SHARE_COLUMNS)
+        if isinstance(result, dict):
+            if result.get("message"):
+                print(result["message"], file=sys.stderr)
+            for warning in result.get("warnings") or []:
+                print(f"Warning: {warning}", file=sys.stderr)
         return 0
 
     def list(self, args: argparse.Namespace) -> int:

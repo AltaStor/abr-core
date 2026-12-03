@@ -98,6 +98,20 @@ All notable changes to this project are documented in this file.
   A passed check keeps both accounts' SIDs in the repository (`metadata.lock_sids`), which the backups use instead
   of a lookup while the account names stay the same.
   The CLI waits up to 15 minutes for such an add or edit.
+- `abr repo share protect on|off` (`PUT /api/v1/repositories/{id}/share/protection`) locks the backup sessions of a
+  share of this server against the hosts.
+  In the protected mode Samba serves the share as its own account instead of as the service user, with inherit owner
+  and inherit acls, and POSIX ACLs limit the account to Read on every backup and to writing into the session of a
+  running backup.
+  The server opens each Hyper-V and Proxmox VE session for the account and locks it once the manifest is written,
+  leaving folders 2750 and files 0640; failed locks are tried again by the same background pass.
+  protect on locks the sessions already there, lets the account pass through folders above the repository that the
+  service user owns (`/var/lib/altastor-backup` for the Initial Repo), proves the share with a probe session and puts
+  the share back when the probe fails; it needs a file system with POSIX ACLs.
+  protect off moves the share back and removes the account's entries, with a warning.
+  `abr repo share check` probes a protected share the same way, `abr repo share show` has a PROTECTED column, and a
+  protected share is restored in its mode when the server starts.
+  The ACLs are written through the kernel's extended attributes, so the `acl` package is not needed.
 
 ### Changed
 

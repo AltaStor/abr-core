@@ -39,7 +39,7 @@ from python.srv.plugins.hyperv.vhdx_tool import (
     appliance_address_toward,
     configured_share_server,
 )
-from python.srv.services import abr_v41
+from python.srv.services import abr_v41, posix_acl
 from python.srv.services.api_errors import ApiError, api_error
 
 logger = logging.getLogger(__name__)
@@ -51,6 +51,8 @@ SHARES_CONF_ENV = "ABR_SAMBA_SHARES_CONF"
 DEFAULT_SHARES_CONF = "/etc/altastor-backup/samba-shares.conf"
 SMB_CONF = Path("/etc/samba/smb.conf")
 SHARE_MARK = "support_hyperv"
+PROTECTED_MARK = "share_protected"
+PASSAGE_MARK = "share_passage"
 SHARE_FIELDS = ("server", "share", "username", "password")
 NAME_ALPHABET = string.ascii_lowercase + string.digits
 PASSWORD_ALPHABET = string.ascii_letters + string.digits
@@ -72,6 +74,11 @@ def broker_socket() -> str:
 
 def _metadata(record: dict[str, Any]) -> dict[str, Any]:
     return dict(record.get("metadata") if isinstance(record.get("metadata"), dict) else {})
+
+
+def is_protected(record: dict[str, Any] | None) -> bool:
+    """Whether a share of this server is in protected mode, in which its sessions are locked against the hosts."""
+    return is_shared(record) and bool(_metadata(record or {}).get(PROTECTED_MARK))
 
 
 def is_shared(record: dict[str, Any] | None) -> bool:
@@ -375,6 +382,9 @@ def unshare_repository(record: dict[str, Any]) -> dict[str, Any]:
 def _remove_share(record: dict[str, Any]) -> dict[str, Any]:
     metadata = _metadata(record)
     share, user = str(metadata.get("share") or ""), str(metadata.get("username") or "")
+    if is_protected(record):
+        # Before the account goes: a system account made later could get its uid, and with it Read on the backups.
+        _release_folder(record, keep_going=True)
     if share and user:
         result = _call_broker("remove-share", {"share": share, "user": user}, what=f"The share of {_name(record)} could not be removed")
         if isinstance(result, dict) and result.get("account_error"):
@@ -397,6 +407,8 @@ def _clear_share(record: dict[str, Any]) -> dict[str, Any]:
     for field in SHARE_FIELDS:
         metadata[field] = None
     metadata[SHARE_MARK] = False
+    metadata.pop(PROTECTED_MARK, None)
+    metadata.pop(PASSAGE_MARK, None)
     updated.update({"type": "local", "metadata": metadata, "updated_at": utc_now()})
     persist_repository(updated)
     return updated
@@ -428,7 +440,13 @@ def _restore_share(record: dict[str, Any]) -> str:
     try:
         _call_broker(
             "add-share",
-            {"share": share, "user": user, "password": password, "path": _folder(record)},
+            {
+                "share": share,
+                "user": user,
+                "password": password,
+                "path": _folder(record),
+                **({"protected": "yes"} if is_protected(record) else {}),
+            },
             what=f"The share {share} of {_name(record)} could not be restored",
         )
     except ApiError as exc:
@@ -514,7 +532,114 @@ def share_view(record: dict[str, Any]) -> dict[str, Any]:
         "network_path": network_path(record),
         "share": metadata.get("share") if shared else None,
         "username": metadata.get("username") if shared else None,
+        "protected": is_protected(record),
     }
+
+
+def protect_share(record: dict[str, Any], protected: bool) -> dict[str, Any]:
+    """Move a share of this server to the protected mode, in which the hosts open it as its own account and each backup
+    session is locked against them, or back to the mode in which the account acts as this server's.
+
+    Protecting gives the share account Read on the folder and everything in it, which locks the sessions there, lets it
+    pass through the folders above, moves the Samba share to the protected mode and proves it with the check of the
+    share; a check that fails puts the share back. Both directions are refused while sessions use the repository."""
+    with LOCK:
+        if not is_shared(record):
+            raise api_error(409, "repository_not_shared", f"{_name(record)} is not shared; share it first")
+        refuse_while_sessions_use(record, action="protected" if protected else "moved out of the protected mode")
+        return _protect(record) if protected else _unprotect(record)
+
+
+def _protect(record: dict[str, Any]) -> dict[str, Any]:
+    metadata = _metadata(record)
+    was_protected = is_protected(record)
+    user = str(metadata.get("username") or "")
+    folder = Path(_folder(record))
+    try:
+        posix_acl.check_support(folder)
+        passage = posix_acl.grant_passage(folder, user)
+        changed = posix_acl.protect_tree(folder, user)
+    except posix_acl.PosixAclError as exc:
+        raise api_error(409, "repository_share_not_protected", f"{_name(record)} cannot be protected: {exc}") from exc
+    passage = sorted({*(metadata.get(PASSAGE_MARK) or []), *passage})
+    updated = {**record, "metadata": {**metadata, PROTECTED_MARK: True, PASSAGE_MARK: passage}, "updated_at": utc_now()}
+    persist_repository(updated)
+    try:
+        _set_mode(updated, protected=True)
+        checked = check_share(updated)
+    except ApiError as exc:
+        if was_protected:
+            raise api_error(exc.status_code, exc.code, f"{exc.message}. {_name(record)} stays protected") from exc
+        _put_back(updated, f"{_name(record)} is not protected: {exc.message}")
+        raise api_error(exc.status_code, exc.code, f"{exc.message}. {_name(record)} is left unprotected") from exc
+
+    from python.srv.services import session_lock
+
+    session_lock.request_lock_pass()
+    logger.info("The share of %s is protected: %d items limited to Read for %s.", _name(record), changed, user)
+    return {
+        **share_view(updated),
+        "message": (
+            f"{network_path(updated)} is protected: {user} keeps Read on every backup in it, may write only into the "
+            "session of a running backup, and each session is locked once its backup is written. "
+            f"{checked.get('message')}"
+        ),
+    }
+
+
+def _unprotect(record: dict[str, Any]) -> dict[str, Any]:
+    _set_mode(record, protected=False)
+    updated = _release_folder(record, keep_going=True)
+    user = _metadata(record).get("username")
+    return {
+        **share_view(updated),
+        "warnings": [
+            f"The sessions of {_name(record)} are no longer protected: the hosts open {network_path(record)} as "
+            f"{user}, which acts as this server's account on the folder and may change and delete every backup in it. "
+            "Protect it again with abr repo share protect on"
+        ],
+    }
+
+
+def _set_mode(record: dict[str, Any], *, protected: bool) -> None:
+    metadata = _metadata(record)
+    arguments = {
+        "share": str(metadata.get("share") or ""),
+        "user": str(metadata.get("username") or ""),
+        "protected": "yes" if protected else "no",
+    }
+    change = "protected" if protected else "moved out of the protected mode"
+    _call_broker("protect-share", arguments, what=f"The share of {_name(record)} could not be {change}")
+
+
+def _put_back(record: dict[str, Any], what: str) -> None:
+    """Undo a protection that did not pass: the share back in Samba's former mode, the ACL entries gone."""
+    try:
+        _set_mode(record, protected=False)
+    except ApiError as exc:
+        logger.warning("%s, and its share could not be moved back: %s", what, exc.message)
+    _release_folder(record, keep_going=True)
+
+
+def _release_folder(record: dict[str, Any], *, keep_going: bool) -> dict[str, Any]:
+    """Take the share account's ACL entries off the folder and the folders above it, and record the share as not
+    protected.
+    A failure is logged when keep_going, since the share account then acts as this server's account anyway."""
+    metadata = _metadata(record)
+    user = str(metadata.get("username") or "")
+    try:
+        posix_acl.release_tree(Path(_folder(record)), user)
+        posix_acl.revoke_passage(metadata.get(PASSAGE_MARK) or [], user)
+    except posix_acl.PosixAclError as exc:
+        if not keep_going:
+            raise
+        logger.warning("The ACL entries of %s on %s could not all be removed: %s", user, _name(record), exc)
+    updated = dict(record)
+    updated["metadata"] = {key: value for key, value in metadata.items() if key not in (PROTECTED_MARK, PASSAGE_MARK)}
+    updated["updated_at"] = utc_now()
+    if str(record.get("id") or "") in REPOSITORIES:
+        persist_repository(updated)
+    return updated
 
 
 def list_shares() -> dict[str, Any]:
@@ -608,6 +733,8 @@ def check_share(record: dict[str, Any]) -> dict[str, Any]:
 
     folder = Path(_folder(record))
     target = f"//{share_server()}/{metadata.get('share')}"
+    if is_protected(record):
+        return _check_protected_share(record, folder, target, password)
     name = f"abr-share-check-{int(time.time())}-{secrets.token_hex(4)}.txt"
     with tempfile.TemporaryDirectory(prefix="abr-share-check-") as work:
         auth, sent, received = Path(work, "auth"), Path(work, "sent"), Path(work, "received")
@@ -629,3 +756,46 @@ def check_share(record: dict[str, Any]) -> dict[str, Any]:
             raise _check_failed(f"the test file is still in {folder} after it was deleted through the share")
 
     return {**share_view(record), "checked": True, "message": f"{network_path(record)} as {metadata.get('username')}: write, read back and delete passed"}
+
+
+# What smbclient says when it does not reach the share at all, as opposed to a refused operation.
+UNREACHED = (
+    "NT_STATUS_LOGON_FAILURE",
+    "NT_STATUS_BAD_NETWORK_NAME",
+    "NT_STATUS_CONNECTION_REFUSED",
+    "NT_STATUS_IO_TIMEOUT",
+    "NT_STATUS_HOST_UNREACHABLE",
+    "tree connect failed",
+)
+
+
+def _check_protected_share(record: dict[str, Any], folder: Path, target: str, password: str) -> dict[str, Any]:
+    """The check of a protected share: a probe session opened, written through the share, locked and refused every
+    change, as posix_acl.probe_share does it."""
+    metadata = _metadata(record)
+    user = str(metadata.get("username") or "")
+    with tempfile.TemporaryDirectory(prefix="abr-share-check-") as work:
+        auth = Path(work, "auth")
+        auth.write_text(f"username={user}\npassword={password}\n")
+        auth.chmod(0o600)
+
+        def as_share(commands: str) -> str | None:
+            try:
+                _smbclient(target, auth, commands)
+            except _SmbclientFailed as exc:
+                if any(marker in str(exc) for marker in UNREACHED):
+                    raise _smbclient_failure(record, folder, str(exc)) from exc
+                return str(exc)
+            return None
+
+        try:
+            report = posix_acl.probe_share(folder, user, as_share)
+        except posix_acl.PosixAclError as exc:
+            raise _check_failed(f"{network_path(record)} does not lock sessions: {exc}") from exc
+    message = (
+        f"{network_path(record)} as {user}: a probe session was opened, written through the share, locked and refused "
+        "every change"
+    )
+    if report.left:
+        message += f"; the probe folder {report.left} could not be removed: remove it by hand"
+    return {**share_view(record), "checked": True, "message": message}

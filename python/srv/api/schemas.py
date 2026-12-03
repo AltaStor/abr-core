@@ -676,6 +676,30 @@ class RepositoryShareDTO(_LenientModel):
     network_path: DocStrOrNull = Field(default=None, description="The share as \\\\<host>\\<share>, or null when it is not shared")
     share: DocStrOrNull = Field(default=None, description="The hidden share name, abr-xxxxxxxx$")
     username: DocStrOrNull = Field(default=None, description="The Samba account that may open the share, abr-smb-xxxxxxxx; its password is never shown")
+    protected: DocBool = Field(
+        default=None,
+        description=(
+            "true while the share is in protected mode: the hosts open it as its own account, which keeps only Read "
+            "on the backups and may write into the session of a running backup only, and each session is locked once "
+            "its backup is written"
+        ),
+    )
+
+
+class RepositoryShareProtectionRequest(_LenientModel):
+    protected: StrictBool = Field(
+        description=(
+            "true moves the share to the protected mode, false back to the mode in which its account acts as this "
+            "server's"
+        )
+    )
+
+
+class RepositoryShareProtectionResult(RepositoryShareDTO):
+    message: DocStrOrNull = Field(
+        default=None, description="What the protection means and what the check of the share found"
+    )
+    warnings: DocStrArray = Field(default=None, description="Said when the protection is turned off")
 
 
 class RepositoryShareList(_LenientModel):

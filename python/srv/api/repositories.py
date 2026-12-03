@@ -19,6 +19,8 @@ from .schemas import (
     RepositoryShareCheckResult,
     RepositoryShareDTO,
     RepositoryShareList,
+    RepositoryShareProtectionRequest,
+    RepositoryShareProtectionResult,
     RepositoryVerifyResult,
     S3TestResult,
     UpdateRepositoryRequest,
@@ -71,6 +73,12 @@ def unshare_repository(repository_id: str) -> RepositoryShareDTO:
 
 def check_repository_share(repository_id: str) -> RepositoryShareCheckResult:
     return repository_shares.check_share(repository_shares.stored_repository(repository_id))
+
+
+def protect_repository_share(
+    repository_id: str, payload: RepositoryShareProtectionRequest = Body(...)
+) -> RepositoryShareProtectionResult:
+    return repository_shares.protect_share(repository_shares.stored_repository(repository_id), payload.protected)
 
 
 def list_repositories() -> RepositoryList:
@@ -132,4 +140,5 @@ register(router, [
     ("/{repository_id}/share", share_repository, ["POST"], "repository.edit"),
     ("/{repository_id}/share", unshare_repository, ["DELETE"], "repository.edit"),
     ("/{repository_id}/share/check", check_repository_share, ["POST"], "repository.verify"),
+    ("/{repository_id}/share/protection", protect_repository_share, ["PUT"], "repository.edit"),
 ])

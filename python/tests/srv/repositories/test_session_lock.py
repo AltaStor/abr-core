@@ -12,7 +12,7 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES, TASKS
 from python.srv.plugins.hyperv import hyperv_backup
 from python.srv.plugins.pve import pve_backup
-from python.srv.services import backup_catalog, session_lock, smb_acl
+from python.srv.services import backup_catalog, posix_acl, session_lock, smb_acl
 from python.srv.services.smb_acl import LockReport, SmbAclError
 
 HOST_SID = "S-1-5-21-1-2-3-1009"
@@ -234,6 +234,80 @@ class HostAccessTests(_SessionCase):
     def test_a_host_that_can_write_from_here_names_no_cause(self) -> None:
         self.assertIsNone(self.problem(None))
         self.assertIsNone(session_lock.host_access_problem({"type": "s3"}, self.session))
+
+
+class OwnShareTests(_SessionCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.own = {
+            "id": "repo-own",
+            "name": "Local-Repo-1",
+            "type": "smb",
+            "path": str(self.root),
+            "metadata": {
+                "support_hyperv": True,
+                "share": "abr-k3j9x2qa$",
+                "username": "abr-smb-p4m8z1wt",
+                "share_protected": True,
+            },
+        }
+
+    def unprotected(self) -> dict:
+        return {**self.own, "metadata": {**self.own["metadata"], "share_protected": False}}
+
+    def test_a_protected_share_of_this_server_is_in_lock_mode_and_an_unprotected_one_is_not(self) -> None:
+        self.assertTrue(session_lock.in_lock_mode(self.own))
+        self.assertFalse(session_lock.in_lock_mode(self.unprotected()))
+
+    def test_its_sessions_are_opened_and_locked_with_posix_acls_for_the_share_account(self) -> None:
+        report = posix_acl.LockReport(3, 3, 0.01)
+        with patch.object(posix_acl, "open_session") as opened, patch.object(
+            posix_acl, "lock_session", return_value=report
+        ) as locked, patch.object(smb_acl, "open_session") as smb_opened:
+            session_lock.open_task_session(self.own, self.session)
+            state = session_lock.lock_task_session(self.own, self.session)
+
+        opened.assert_called_once_with(self.session, "abr-smb-p4m8z1wt")
+        locked.assert_called_once_with(self.session, "abr-smb-p4m8z1wt")
+        smb_opened.assert_not_called()
+        self.assertEqual((state["state"], state["items"]), ("locked", 3))
+
+    def test_a_session_that_cannot_be_opened_names_the_share_account(self) -> None:
+        refusal = posix_acl.PosixAclError("the file system of /srv does not keep POSIX ACLs")
+        with patch.object(posix_acl, "open_session", side_effect=refusal), self.assertRaises(
+            session_lock.SessionLockError
+        ) as raised:
+            session_lock.open_task_session(self.own, self.session)
+
+        self.assertIn("could not be opened for the share account abr-smb-p4m8z1wt", str(raised.exception))
+
+    def test_a_lock_that_fails_is_recorded_for_the_background_pass(self) -> None:
+        with patch.object(posix_acl, "lock_session", side_effect=posix_acl.PosixAclError("not locked")):
+            state = session_lock.lock_task_session(self.own, self.session)
+
+        self.assertEqual((state["state"], state["error"]), ("failed", "not locked"))
+
+    def test_a_session_not_open_for_the_share_account_is_the_cause_of_a_refused_write(self) -> None:
+        with patch.object(posix_acl, "is_open", return_value=False):
+            problem = session_lock.host_access_problem(self.own, self.session)
+        self.assertIn("is not open for the share account abr-smb-p4m8z1wt", problem)
+        with patch.object(posix_acl, "is_open", return_value=True):
+            self.assertIsNone(session_lock.host_access_problem(self.own, self.session))
+
+    def test_the_repository_check_leaves_a_share_of_this_server_to_its_share_check(self) -> None:
+        with patch.object(smb_acl, "probe_share") as probed:
+            self.assertIsNone(session_lock.check_share(self.own))
+
+        probed.assert_not_called()
+
+    def test_the_view_says_whether_the_sessions_are_locked_and_how_to_lock_them(self) -> None:
+        protected = session_lock.protection_view(self.own)
+        unprotected = session_lock.protection_view(self.unprotected())
+
+        self.assertEqual((protected["enabled"], protected["hosts_account"]), (True, "abr-smb-p4m8z1wt"))
+        self.assertIn("Backup sessions are locked after each backup", protected["message"])
+        self.assertFalse(unprotected["enabled"])
+        self.assertIn("abr repo share protect on locks each session after its backup", unprotected["message"])
 
 
 class CatalogTests(_SessionCase):

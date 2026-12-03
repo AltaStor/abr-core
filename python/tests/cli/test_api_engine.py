@@ -475,6 +475,39 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
 
         self.assertEqual(sent["timeout"], 30)
 
+    def _protect_share(self, request_mock: object, state: str, answer: dict) -> tuple[dict, str]:
+        from python.cli.parsing.parser_builder import build_parser
+
+        request_mock.return_value = _FakeCliResponse({"id": "repo-1", "name": "Local-Repo-1", **answer})
+        args = build_parser().parse_args(["repo", "share", "protect", state, "--id", "repo-1"])
+        args.base_url = "http://example.test"
+        args.output = "json"
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(RepositoryCommands().share_protect(args), 0)
+
+        self.assertEqual(
+            request_mock.call_args.args, ("PUT", "http://example.test/api/v1/repositories/repo-1/share/protection")
+        )
+        return request_mock.call_args.kwargs, err.getvalue()
+
+    @patch("python.cli.api.client.requests.request")
+    def test_repo_share_protect_on_waits_for_the_share_check(self, request_mock: object) -> None:
+        from python.cli.commands import repository_commands
+
+        sent, said = self._protect_share(request_mock, "on", {"protected": True, "message": "\\\\h\\s$ is protected"})
+
+        self.assertEqual(sent["json"], {"protected": True})
+        self.assertEqual(sent["timeout"], repository_commands.STORAGE_VALIDATION_TIMEOUT_SECONDS)
+        self.assertIn("is protected", said)
+
+    @patch("python.cli.api.client.requests.request")
+    def test_repo_share_protect_off_prints_the_warning(self, request_mock: object) -> None:
+        sent, said = self._protect_share(request_mock, "off", {"protected": False, "warnings": ["no longer protected"]})
+
+        self.assertEqual(sent["json"], {"protected": False})
+        self.assertIn("Warning: no longer protected", said)
+
     @patch("python.cli.api.client.requests.request")
     def test_repo_verify_posts_and_prints_result(self, request_mock: object) -> None:
         request_mock.return_value = _FakeCliResponse(

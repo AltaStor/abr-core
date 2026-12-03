@@ -6,6 +6,8 @@
 An SMB repository with a host account is in lock mode: Hyper-V hosts and Proxmox VE nodes get only the host account,
 which has Change on the share and Read on the repository, and the core account opens each session for it while the
 backup runs and locks the session once the backup is written.
+A share of this server in protected mode is in lock mode too: the hosts get its share account, and this server opens
+and locks the sessions with POSIX ACLs on the folder.
 A repository with one account works as before, its sessions open to the hosts.
 """
 
@@ -29,7 +31,7 @@ from ..core.share_accounts import (
     host_account,
 )
 from ..core.utils import utc_now
-from . import smb_acl
+from . import posix_acl, smb_acl
 from .api_errors import ApiError, api_error
 
 LOGGER = logging.getLogger(__name__)
@@ -48,6 +50,10 @@ def _is_smb(record: dict[str, Any]) -> bool:
 
 def _is_own_share(record: dict[str, Any]) -> bool:
     return bool(_metadata(record).get("support_hyperv"))
+
+
+def _is_protected_share(record: dict[str, Any]) -> bool:
+    return _is_own_share(record) and bool(_metadata(record).get("share_protected"))
 
 
 def _split_account(account: str) -> tuple[str, str]:
@@ -154,15 +160,15 @@ def protection_view(record: dict[str, Any]) -> dict[str, Any] | None:
     if not _is_smb(record):
         return None
     metadata = _metadata(record)
-    if _is_own_share(record):
+    if _is_own_share(record) and not _is_protected_share(record):
         account = str(metadata.get("username") or "").strip() or None
         return {
             "enabled": False,
             "hosts_account": account,
             "message": f"Backup sessions are not locked: the hosts open this server's share as {account}, which may "
-            "change and delete every backup in it",
+            "change and delete every backup in it. abr repo share protect on locks each session after its backup",
         }
-    host_name, _ = host_account(record)
+    host_name, _ = host_account(record) if not _is_own_share(record) else core_account(record)
     if host_name:
         counts = session_counts(str(record.get("id") or ""))
         message = (
@@ -204,7 +210,15 @@ class SessionLockError(Exception):
 
 
 def in_lock_mode(repository: dict[str, Any] | None) -> bool:
-    return isinstance(repository, dict) and has_host_account(repository) and not _is_own_share(repository)
+    if not isinstance(repository, dict):
+        return False
+    if _is_own_share(repository):
+        return _is_protected_share(repository)
+    return has_host_account(repository)
+
+
+def _share_account(repository: dict[str, Any]) -> str:
+    return str(_metadata(repository).get("username") or "")
 
 
 def _acl(repository: dict[str, Any]) -> smb_acl.Smbcacls:
@@ -265,6 +279,15 @@ def open_task_session(repository: dict[str, Any] | None, session: Path) -> None:
     """Let the host account write into a session folder the core just made; nothing outside lock mode."""
     if not in_lock_mode(repository):
         return
+    if _is_own_share(repository):
+        try:
+            posix_acl.open_session(session, _share_account(repository))
+        except posix_acl.PosixAclError as exc:
+            raise SessionLockError(
+                f"The session folder {session} could not be opened for the share account "
+                f"{_share_account(repository)}, so the hosts could not write the backup into it: {exc}"
+            ) from exc
+        return
     host_name = host_account(repository)[0]
     try:
         with _acl(repository) as acl:
@@ -281,21 +304,22 @@ def lock_task_session(repository: dict[str, Any] | None, session: Path) -> dict[
     if not in_lock_mode(repository):
         return None
     try:
-        with _acl(repository) as acl:
-            host_sid = _account_sid(acl, repository, "host")
-            core_sid = _account_sid(acl, repository, "core")
-            report = smb_acl.lock_session(acl, session, host_sid, core_sid)
-    except (smb_acl.SmbAclError, SessionLockError) as exc:
+        if _is_own_share(repository):
+            report = posix_acl.lock_session(session, _share_account(repository))
+        else:
+            with _acl(repository) as acl:
+                host_sid = _account_sid(acl, repository, "host")
+                core_sid = _account_sid(acl, repository, "core")
+                report = smb_acl.lock_session(acl, session, host_sid, core_sid)
+    except (smb_acl.SmbAclError, posix_acl.PosixAclError, SessionLockError) as exc:
         LOGGER.warning("Could not lock session %s of repository %s: %s", session, repository.get("name"), exc)
         return {"state": FAILED, "error": str(exc), "failed_at": utc_now()}
     LOGGER.info(
-        "Locked session %s of repository %s: %d items, %d changed, %d taken over, %d calls in %.2f s",
+        "Locked session %s of repository %s: %d items, %d changed in %.2f s",
         session,
         repository.get("name"),
         report.items,
         report.changed,
-        report.owned,
-        report.calls,
         report.seconds,
     )
     return {"state": LOCKED, "locked_at": utc_now(), "items": report.items, "seconds": round(report.seconds, 2)}
@@ -307,6 +331,14 @@ def host_access_problem(repository: dict[str, Any] | None, session: Path) -> str
     share permission that only lets it read. None outside lock mode and when the write works from here."""
     if not in_lock_mode(repository):
         return None
+    if _is_own_share(repository):
+        account = _share_account(repository)
+        try:
+            opened = posix_acl.is_open(session, account)
+        except posix_acl.PosixAclError as exc:
+            LOGGER.warning("Could not find out why the hosts cannot write into %s: %s", session, exc)
+            return None
+        return None if opened else f"the session folder {session} is not open for the share account {account}"
     host_name, stored = host_account(repository)
     password = decrypt_secret(stored)
     if not isinstance(password, str) or not password or is_encrypted(password):
@@ -462,9 +494,10 @@ CHECK_NAME = "session_lock"
 
 
 def check_share(repository: dict[str, Any]) -> dict[str, Any] | None:
-    """Prove on the share that sessions can be opened and locked (smb_acl.probe_share). None outside lock mode; a
-    failed check names the first unmet expectation and its fix, and a passed one carries the accounts' SIDs."""
-    if not in_lock_mode(repository):
+    """Prove on the share that sessions can be opened and locked (smb_acl.probe_share). None outside lock mode and for
+    a share of this server, which abr repo share check probes; a failed check names the first unmet expectation and
+    its fix, and a passed one carries the accounts' SIDs."""
+    if not in_lock_mode(repository) or _is_own_share(repository):
         return None
     host_name, stored = host_account(repository)
     password = decrypt_secret(stored)
