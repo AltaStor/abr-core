@@ -219,6 +219,7 @@ def build_vcenter_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
                     # way vSphere does. None for a standalone host.
                     "cluster_name": cluster_by_host.get(str(vm.get("host") or "")),
                     "cluster_external_id": cluster_by_host.get(str(vm.get("host") or "")),
+                    "connection_state": vm.get("connection_state"),
                 },
             }
         )

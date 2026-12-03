@@ -635,6 +635,14 @@ Examples:
 abr inventory list-vms --name Prod-vCenter 
 abr inventory list-vms --name Prod-vCenter --filter web --output json 
 
+CONNECTION shows a vSphere VM's connection state in vCenter at the last scan. A
+VM that is orphaned (no ESXi host has it in its inventory), inaccessible (its
+files on the datastore cannot be reached) or invalid (vCenter cannot read its
+configuration) cannot be backed up: job create and job edit still take it, with
+a warning, and its backup fails before any snapshot, naming the state. The
+other VMs of the job are backed up as usual. Re-register such a VM in vCenter,
+or remove it from the job.
+
 abr inventory info 
 
 Description: Display connection properties and discovery metadata. 
