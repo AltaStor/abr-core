@@ -593,6 +593,13 @@ class RepositorySessionLockDTO(_LenientModel):
     hosts_account: DocStrOrNull = Field(
         default=None, description="The account Hyper-V hosts and Proxmox VE nodes open the share with"
     )
+    sessions: DocObject = Field(
+        default=None,
+        description=(
+            "With enabled: how many sessions of the repository's restore points are locked, pending (not locked yet, "
+            "such as those written before the host account was given) and failed (a lock that is tried again)"
+        ),
+    )
     message: DocStr = Field(
         default=None, description="A sentence saying whether the hosts can change the backups, and how to lock them"
     )
@@ -697,6 +704,15 @@ class RestorePointDTO(_LenientModel):
     compression_level: int | None = None
     encryption_enabled: bool | None = None
     immutability_expires_at: str | None = None
+    session_lock: DocObject = Field(
+        default=None,
+        description=(
+            "SMB repositories with a host account: state locked, with locked_at, items and seconds, when the hosts "
+            "can no longer change the session's files; or failed, with error and failed_at, until a later pass locks "
+            "it. Null for other repositories and for sessions written before the repository got its host account, "
+            "which the server locks in the background"
+        ),
+    )
     consistency: DocStr = None
     consistency_reason: DocStr = None
     restore_point_id: DocStr = None

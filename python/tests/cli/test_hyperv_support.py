@@ -181,6 +181,27 @@ class BackupInfoTests(unittest.TestCase):
         point_line = next(line for line in text.splitlines() if line.startswith("p-1"))
         self.assertIn("weekly,monthly", point_line)
         self.assertIn("2026-11-05T23:00:00+00:00", point_line)
+        self.assertNotIn("SESSION LOCK", text)
+
+    @patch("python.cli.api.client.requests.request")
+    def test_session_lock_states_show_before_the_recycle_bin(self, request_mock) -> None:
+        request_mock.return_value = _FakeResponse({
+            "id": "backup-1",
+            "name": "job / vm / nas",
+            "restore_points": [
+                {"id": "p-1", "execution_type": "ActiveFull", "session_lock": {"state": "locked", "locked_at": "t"}},
+                {"id": "p-2", "execution_type": "Incremental", "session_lock": {"state": "failed", "error": "x"},
+                 "purge_after": "2026-12-10T00:00:00+00:00"},
+            ],
+        })
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            BackupCommands().info(_args(output="table", id="backup-1"))
+        lines = stdout.getvalue().splitlines()
+        header = next(line for line in lines if line.startswith("ID"))
+        self.assertLess(header.index("SESSION LOCK"), header.index("IN RECYCLE BIN UNTIL"))
+        self.assertIn("locked", next(line for line in lines if line.startswith("p-1")))
+        self.assertIn("failed", next(line for line in lines if line.startswith("p-2")))
 
 
 if __name__ == "__main__":

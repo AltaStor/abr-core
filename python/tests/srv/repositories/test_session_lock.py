@@ -1,0 +1,246 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES, TASKS
+from python.srv.plugins.hyperv import hyperv_backup
+from python.srv.plugins.pve import pve_backup
+from python.srv.services import backup_catalog, session_lock, smb_acl
+from python.srv.services.smb_acl import LockReport, SmbAclError
+
+HOST_SID = "S-1-5-21-1-2-3-1009"
+CORE_SID = "S-1-5-21-1-2-3-1008"
+
+
+def _repository(root: Path, **metadata: object) -> dict:
+    return {
+        "id": "repo-1",
+        "name": "NAS",
+        "type": "smb",
+        "path": str(root),
+        "metadata": {
+            "server": "nas.example.test",
+            "share": "AbrBackups",
+            "username": "CORP\\abr-core",
+            "password": "core-secret",
+            "host_username": "CORP\\abr-hosts",
+            "host_password": "host-secret",
+            **metadata,
+        },
+    }
+
+
+class _SessionCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="abr-session-lock-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.session = self.root / "web" / "task-1"
+        self.session.mkdir(parents=True)
+        self.repository = _repository(self.root)
+        session_lock._SIDS.clear()
+        self.addCleanup(session_lock._SIDS.clear)
+        sids = {"CORP\\abr-hosts": HOST_SID, "CORP\\abr-core": CORE_SID}
+        lookup = patch.object(smb_acl.Smbcacls, "lookup_sid", side_effect=lambda account: sids[account])
+        self.lookup = lookup.start()
+        self.addCleanup(lookup.stop)
+
+
+class OpenTests(_SessionCase):
+    def test_a_session_is_opened_for_the_host_account_by_its_sid(self) -> None:
+        with patch.object(smb_acl, "open_session") as opened:
+            session_lock.open_task_session(self.repository, self.session)
+
+        acl, folder, sid = opened.call_args.args
+        self.assertEqual((folder, sid), (self.session, HOST_SID))
+        self.assertEqual((acl.access.username, acl.access.domain, acl.access.share), ("abr-core", "CORP", "AbrBackups"))
+
+    def test_a_repository_with_one_account_or_another_type_is_left_alone(self) -> None:
+        one_account = _repository(self.root, host_username=None, host_password=None)
+        own_share = _repository(self.root, support_hyperv=True)
+        with patch.object(smb_acl, "open_session") as opened:
+            for repository in (one_account, own_share, {"type": "s3"}, None):
+                session_lock.open_task_session(repository, self.session)
+
+        opened.assert_not_called()
+
+    def test_a_session_that_cannot_be_opened_stops_the_backup_with_the_cause(self) -> None:
+        refusal = SmbAclError("Cannot change the permissions of \\\\nas\\AbrBackups\\web: NT_STATUS_ACCESS_DENIED")
+        with patch.object(smb_acl, "open_session", side_effect=refusal), self.assertRaises(
+            hyperv_backup.HyperVBackupError
+        ) as raised:
+            hyperv_backup._make_task_root(self.repository, self.root / "web" / "task-2")
+
+        self.assertIn("could not be opened for the host account CORP\\abr-hosts", str(raised.exception))
+        self.assertIn("NT_STATUS_ACCESS_DENIED", str(raised.exception))
+
+    def test_the_sids_are_looked_up_once_and_again_after_a_while(self) -> None:
+        with patch.object(smb_acl, "open_session"):
+            session_lock.open_task_session(self.repository, self.session)
+            session_lock.open_task_session(self.repository, self.session)
+            self.assertEqual(self.lookup.call_count, 1)
+            later = session_lock.time.monotonic() + session_lock.SID_KEEP_SECONDS + 1
+            with patch.object(session_lock.time, "monotonic", return_value=later):
+                session_lock.open_task_session(self.repository, self.session)
+
+        self.assertEqual(self.lookup.call_count, 2)
+
+
+class LockTests(_SessionCase):
+    def test_a_locked_session_is_recorded_with_what_it_took(self) -> None:
+        with patch.object(smb_acl, "lock_session", return_value=LockReport(4, 4, 3, 16, 0.84)) as locked:
+            state = session_lock.lock_task_session(self.repository, self.session)
+
+        self.assertEqual(locked.call_args.args[1:], (self.session, HOST_SID, CORE_SID))
+        self.assertEqual((state["state"], state["items"], state["seconds"]), ("locked", 4, 0.84))
+        self.assertIsNone(session_lock.lock_warning(state))
+        self.assertEqual(session_lock.lock_message(state), "Locked the session against the hosts: 4 items in 0.84 s")
+
+    def test_a_lock_that_fails_keeps_the_backup_and_says_it_is_tried_again(self) -> None:
+        with patch.object(smb_acl, "lock_session", side_effect=SmbAclError("The session is not locked: x")):
+            state = session_lock.lock_task_session(self.repository, self.session)
+
+        self.assertEqual((state["state"], state["error"]), ("failed", "The session is not locked: x"))
+        self.assertEqual(
+            session_lock.lock_warning(state),
+            "The backup is kept, but its session could not be locked against the hosts: The session is not locked: "
+            "x. This server tries again every 15 minutes",
+        )
+
+    def test_a_password_the_server_cannot_read_fails_the_lock_by_name(self) -> None:
+        repository = _repository(self.root, password="abr-enc:v1:unreadable")
+
+        state = session_lock.lock_task_session(repository, self.session)
+
+        self.assertEqual(state["state"], "failed")
+        self.assertIn("The password of CORP\\abr-core of repository NAS cannot be read", state["error"])
+
+    def test_both_flows_put_a_failed_lock_among_the_warnings(self) -> None:
+        failed = {"state": "failed", "error": "refused", "failed_at": "t"}
+        events: list[dict] = []
+        with patch.object(session_lock, "lock_task_session", return_value=failed):
+            hyperv_warnings: list[str] = []
+            state = hyperv_backup._lock_session(
+                self.repository, self.session, hyperv_warnings, events.append, "web"
+            )
+            pve_warnings: list[str] = []
+            pve_backup._lock_session(self.repository, self.session, pve_warnings, lambda *args, **kwargs: None)
+
+        self.assertIs(state, failed)
+        self.assertEqual(hyperv_warnings, pve_warnings)
+        self.assertIn("could not be locked against the hosts: refused", hyperv_warnings[0])
+        self.assertEqual(events[0]["warning"]["code"], "session_lock_failed")
+
+    def test_outside_lock_mode_nothing_is_locked_or_said(self) -> None:
+        warnings: list[str] = []
+        with patch.object(smb_acl, "lock_session") as locked:
+            state = pve_backup._lock_session({"type": "s3"}, self.session, warnings, lambda *args, **kwargs: None)
+
+        self.assertIsNone(state)
+        self.assertEqual(warnings, [])
+        locked.assert_not_called()
+
+
+class HostAccessTests(_SessionCase):
+    def problem(self, refusal: smb_acl.ProbeRefusal | None, session_folder: str = "") -> str | None:
+        with patch.object(smb_acl, "write_probe", return_value=refusal), patch.object(
+            smb_acl.Smbcacls, "read", return_value=smb_acl.SecurityDescriptor.parse(session_folder or "D:")
+        ):
+            return session_lock.host_access_problem(self.repository, self.session)
+
+    def test_each_refusal_is_named_with_its_fix(self) -> None:
+        opened = f"D:AI(A;OICI;0x1301bf;;;{HOST_SID})(A;OICIID;FA;;;{CORE_SID})"
+        for refusal, folder, words in (
+            (smb_acl.ProbeRefusal("logon", "NT_STATUS_LOGON_FAILURE"), "", "abr repo edit --host-password"),
+            (smb_acl.ProbeRefusal("share", "NT_STATUS_ACCESS_DENIED"), "", "may not open the share"),
+            (smb_acl.ProbeRefusal("write", "NT_STATUS_ACCESS_DENIED"), "", "is not open for the host account"),
+            (smb_acl.ProbeRefusal("write", "NT_STATUS_ACCESS_DENIED"), opened, "give it share permission Change"),
+        ):
+            with self.subTest(refusal=refusal, folder=folder):
+                self.assertIn(words, self.problem(refusal, folder))
+
+    def test_a_host_that_can_write_from_here_names_no_cause(self) -> None:
+        self.assertIsNone(self.problem(None))
+        self.assertIsNone(session_lock.host_access_problem({"type": "s3"}, self.session))
+
+
+class CatalogTests(_SessionCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for store in (BACKUPS, REPOSITORIES, TASKS):
+            store.clear()
+            self.addCleanup(store.clear)
+        REPOSITORIES["repo-1"] = self.repository
+
+    def _point(self, point_id: str, folder: Path, state: dict | None = None) -> None:
+        BACKUPS[point_id] = {
+            "id": point_id,
+            "repository_id": "repo-1",
+            "artifact": {"backup_root": str(folder)},
+            **({"session_lock": state} if state else {}),
+        }
+
+    def test_a_restore_point_keeps_the_lock_state_of_its_session(self) -> None:
+        state = {"state": "locked", "locked_at": "2026-12-03T10:00:00+00:00", "items": 4, "seconds": 0.8}
+        task = {
+            "id": "task-1",
+            "task_type": "backup",
+            "status": "completed",
+            "result": {"repository_id": "repo-1", "backup_root": str(self.session), "session_lock": state},
+        }
+
+        point = backup_catalog.register_backup_from_completed_task(task)
+
+        self.assertEqual(point["session_lock"], state)
+
+    def test_the_pass_locks_what_is_not_locked_and_skips_the_rest(self) -> None:
+        gone = self.root / "web" / "gone"
+        done = self.root / "web" / "done"
+        done.mkdir()
+        self._point("new", self.session)
+        self._point("failed", done, {"state": "failed", "error": "x"})
+        self._point("locked", done, {"state": "locked", "locked_at": "t"})
+        self._point("gone", gone)
+        REPOSITORIES["repo-2"] = {**_repository(self.root), "id": "repo-2", "metadata": {"username": "x"}}
+        BACKUPS["other"] = {"id": "other", "repository_id": "repo-2", "artifact": {"backup_root": str(done)}}
+        report = LockReport(2, 2, 1, 8, 0.2)
+        with patch.object(smb_acl, "lock_session", return_value=report) as locked:
+            counts = session_lock.lock_pending_sessions()
+
+        self.assertEqual(counts, {"locked": 2, "failed": 0, "missing": 1})
+        self.assertEqual(sorted(call.args[1].name for call in locked.call_args_list), ["done", "task-1"])
+        self.assertEqual(BACKUPS["new"]["session_lock"]["state"], "locked")
+        self.assertEqual(BACKUPS["failed"]["session_lock"]["state"], "locked")
+        self.assertNotIn("session_lock", BACKUPS["gone"])
+        self.assertNotIn("session_lock", BACKUPS["other"])
+
+    def test_the_repository_view_counts_sessions_not_locked_yet(self) -> None:
+        self._point("new", self.session)
+        self._point("failed", self.session, {"state": "failed", "error": "x"})
+        self._point("locked", self.session, {"state": "locked", "locked_at": "t"})
+
+        view = session_lock.protection_view(self.repository)
+
+        self.assertEqual(view["sessions"], {"locked": 1, "pending": 1, "failed": 1})
+        self.assertTrue(view["message"].endswith(
+            ". 2 of 3 sessions are not locked yet, 1 after a failed attempt; this server locks them in the background"
+        ))
+
+    def test_a_lock_that_fails_again_is_recorded_for_the_next_pass(self) -> None:
+        self._point("new", self.session)
+        with patch.object(smb_acl, "lock_session", side_effect=SmbAclError("refused")):
+            counts = session_lock.lock_pending_sessions()
+
+        self.assertEqual(counts["failed"], 1)
+        self.assertEqual(BACKUPS["new"]["session_lock"]["error"], "refused")
+        self.assertEqual([point["id"] for point in session_lock.pending_points("repo-1")], ["new"])
+
+
+if __name__ == "__main__":
+    unittest.main()

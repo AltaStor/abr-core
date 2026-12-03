@@ -459,6 +459,8 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
     }
     if isinstance(result.get("copy_source"), dict):
         record["copy_source"] = dict(result["copy_source"])
+    if isinstance(result.get("session_lock"), dict):
+        record["session_lock"] = dict(result["session_lock"])
     normalized_record = normalize_backup_point(record)
     if not normalized_record.get("segment_id"):
         normalized_record["segment_id"] = normalized_record["id"]

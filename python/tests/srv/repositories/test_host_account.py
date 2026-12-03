@@ -13,7 +13,7 @@ from python.srv.core.mongo_db_wrapper import REPOSITORIES
 from python.srv.core.share_accounts import hosts_account
 from python.srv.core.storage_tool import SECRET_MASK
 from python.srv.plugins.hyperv import hyperv
-from python.srv.services import abr_v41
+from python.srv.services import abr_v41, session_lock
 from python.srv.services.api_errors import ApiError
 from python.srv.services.session_lock import protection_view, same_account
 
@@ -147,6 +147,13 @@ class EditTests(_SmbRepositoryCase):
         self.assertTrue(edited["session_lock"]["enabled"])
         self.check.assert_called_once()
         self.assertEqual(self.check.call_args.args[0]["metadata"]["host_username"], "CORP\\abr-hosts")
+
+    def test_the_sessions_held_already_are_locked_when_the_lock_turns_on(self) -> None:
+        with patch.object(session_lock, "request_lock_pass") as requested:
+            self.edit(dict(HOST))
+            self.edit({"host_password": "renewed"})
+
+        requested.assert_called_once_with()
 
     def test_a_new_host_password_alone_is_kept_with_the_account(self) -> None:
         self.edit(dict(HOST))

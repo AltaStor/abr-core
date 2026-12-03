@@ -3372,6 +3372,9 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
     except BaseException:
         repository_mounts.revert_change(record, updated)
         raise
+    if session_lock.in_lock_mode(updated) and not session_lock.in_lock_mode(record):
+        # The sessions the repository holds already are locked in the background, as later failed locks are.
+        session_lock.request_lock_pass()
     edited = normalize_repository_record(updated)
     edited["warnings"] = [*edited.get("warnings", []), *((registration_check or {}).get("warnings") or [])]
     if next_immutability is not None:
@@ -7927,6 +7930,7 @@ def backup_chain_to_dto(points: list[dict[str, Any]]) -> dict[str, Any]:
             "gfs_marks": point.get("gfs_marks"),
             "gfs_protected": point.get("gfs_protected"),
             "immutability_expires_at": point.get("immutability_expires_at"),
+            "session_lock": point.get("session_lock") if isinstance(point.get("session_lock"), dict) else None,
             "parent_point_id": point.get("parent_point_id"),
             "status": point.get("status"),
             "corruption": point.get("corruption") if point.get("status") == POINT_CORRUPT and isinstance(point.get("corruption"), dict) else None,

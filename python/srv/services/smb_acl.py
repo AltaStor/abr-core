@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import subprocess
 import tempfile
 import time
@@ -258,12 +259,14 @@ class Smbcacls:
         *,
         smbcacls: str = "smbcacls",
         rpcclient: str = "rpcclient",
+        smbclient: str = "smbclient",
         timeout: float | None = None,
         environment: dict[str, str] | None = None,
     ) -> None:
         self.access = access
         self.smbcacls = smbcacls
         self.rpcclient = rpcclient
+        self.smbclient = smbclient
         self.timeout = timeout if timeout is not None else env_int("ALTASTOR_SMB_ACL_CALL_SECONDS")
         self.environment = environment
         self.calls = 0
@@ -379,6 +382,77 @@ class Smbcacls:
                 raise SmbAclError(f"{self.access.server} has no SMB account {account}, only a Unix user of that name")
             return sid
         raise SmbAclError(f"{self.access.server} does not know the account {account}")
+
+
+LOGON_REFUSED = (
+    "NT_STATUS_LOGON_FAILURE",
+    "NT_STATUS_WRONG_PASSWORD",
+    "NT_STATUS_ACCOUNT_DISABLED",
+    "NT_STATUS_ACCOUNT_LOCKED_OUT",
+    "NT_STATUS_ACCOUNT_EXPIRED",
+    "NT_STATUS_PASSWORD_EXPIRED",
+    "NT_STATUS_PASSWORD_MUST_CHANGE",
+    "NT_STATUS_ACCOUNT_RESTRICTION",
+    "NT_STATUS_INVALID_LOGON_HOURS",
+    "NT_STATUS_INVALID_WORKSTATION",
+)
+
+
+@dataclass(frozen=True)
+class ProbeRefusal:
+    """Where an account's write into a folder of the share stopped: at logon, at the share, or at the write itself."""
+
+    stage: str
+    status: str
+
+
+def write_probe(acl: Smbcacls, folder: Path) -> ProbeRefusal | None:
+    """Write a small file into a folder of the share and delete it again with the object's account; None when the
+    account may do both."""
+    if acl._auth is None:
+        raise SmbAclError("The SMB account is not ready: open the ACL session first")
+    source = acl._auth.parent / "probe"
+    source.write_bytes(b"AltaStor Backup write probe\n")
+    name = f"abr-write-probe-{secrets.token_hex(4)}"
+    remote = "\\".join(part for part in (acl.access.remote_path(folder), name) if part)
+    argv = [
+        acl.smbclient,
+        acl.access.service,
+        "-A",
+        str(acl._auth),
+        "--client-protection=encrypt",
+        "-c",
+        f'put "{source}" "{remote}"; del "{remote}"',
+    ]
+    acl.calls += 1
+    try:
+        done = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=acl.timeout,
+            check=False,
+            env={**os.environ, **acl.environment} if acl.environment else None,
+        )
+    except FileNotFoundError as exc:
+        raise SmbAclError("smbclient is not installed on this server (package smbclient)") from exc
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise SmbAclError(f"The write probe into {acl.label(folder)} did not finish: {exc}") from exc
+    text = done.stdout + "\n" + done.stderr
+    status = re.findall(r"NT_STATUS_[A-Z_]+", text)
+    if done.returncode == 0 and not status:
+        return None
+    found = status[0] if status else f"exit code {done.returncode}"
+    if found in LOGON_REFUSED or "session setup failed" in text:
+        return ProbeRefusal("logon", found)
+    if "tree connect failed" in text or found == "NT_STATUS_BAD_NETWORK_NAME":
+        return ProbeRefusal("share", found)
+    return ProbeRefusal("write", found)
+
+
+def is_open(descriptor: SecurityDescriptor, host_sid: str) -> bool:
+    """Whether a session folder carries the entry that opens it for the host account."""
+    return opening_entry(host_sid) in descriptor.aces
 
 
 def open_session(acl: Smbcacls, session: Path, host_sid: str) -> None:

@@ -71,7 +71,22 @@ All notable changes to this project are documented in this file.
   The repository's `session_lock` (in `abr repo info` and the API) says whether its backup sessions are locked against
   the hosts and which account the hosts use.
   A repository with one account works as before, its sessions open to the hosts.
-  The sessions themselves are locked in a later step of this work.
+- Locked backup sessions in SMB repositories with a host account: the backup server makes each session folder of a
+  Hyper-V or Proxmox VE backup, opens it for the host account while the hosts write the backup, and locks it once the
+  manifest is written.
+  The lock limits the host account to Read & execute on every folder and file of the session and makes the
+  repository's account their owner, so a compromised hypervisor can no longer change, delete or rename a finished
+  backup, while restores and incrementals read as before.
+  The work is done with smbcacls and rpcclient of the `smbclient` package, as the repository's account, sending the
+  DACL alone.
+  A lock that fails keeps the backup with a warning (`session_lock_failed`); the server tries again when it starts and
+  every `ALTASTOR_SESSION_LOCK_RETRY_MINUTES` (15), and the same pass locks the sessions a repository held before it
+  got its host account, and those this server wrote itself.
+  `abr backup info` shows a SESSION LOCK column, and `abr repo info` how many sessions are locked, pending and failed.
+  When the hosts cannot write into an open session, the error names the cause the server finds by writing into it as
+  the host account: a password the file server refuses, a share the account may not open, or a session that is not
+  open.
+  `ALTASTOR_SMB_ACL_CALL_SECONDS` (60) limits each smbcacls call.
 
 ### Changed
 

@@ -42,6 +42,11 @@ WINDOWS_ROOT = (
     "700089176)"
     "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;LC;;;BU)(A;CIIO;DC;;;BU)(A;OICIIO;GA;;;CO)"
 )
+# smbclient's answers to the write probe, recorded from Samba 4.22: a wrong password, a share without permission for
+# the account, and a folder it may not write into.
+PROBE_LOGON = "session setup failed: NT_STATUS_LOGON_FAILURE\n"
+PROBE_SHARE = "tree connect failed: NT_STATUS_ACCESS_DENIED\n"
+PROBE_WRITE = "NT_STATUS_ACCESS_DENIED opening remote file \\s\\p1\nNT_STATUS_ACCESS_DENIED listing \\s\\p1\n"
 WINDOWS_LOOKUP = "ALTA\\david.livesey S-1-5-21-1884937018-3731584818-1047026234-1604 (User: 1)\n"
 WINDOWS_GROUP_LOOKUP = "Administrators S-1-5-32-544 (Local Group: 4)\n"
 NOISE = "failed to lookup domain sid: NT_STATUS_RPC_PROCNUM_OUT_OF_RANGE\n"
@@ -288,6 +293,20 @@ class SmbcaclsTests(unittest.TestCase):
                     fake.lookup = answer
                     with self.assertRaisesRegex(SmbAclError, message):
                         acl.lookup_sid(answer.split(" ", 1)[0] or "x")
+
+    def test_the_write_probe_says_where_the_account_was_stopped(self) -> None:
+        for output, code, expected in (
+            ("", 0, None),
+            (PROBE_LOGON, 1, smb_acl.ProbeRefusal("logon", "NT_STATUS_LOGON_FAILURE")),
+            (PROBE_SHARE, 1, smb_acl.ProbeRefusal("share", "NT_STATUS_ACCESS_DENIED")),
+            (PROBE_WRITE, 1, smb_acl.ProbeRefusal("write", "NT_STATUS_ACCESS_DENIED")),
+        ):
+            with self.subTest(expected=expected), patch.object(
+                smb_acl.subprocess, "run", return_value=subprocess.CompletedProcess([], code, "", output)
+            ) as run, Smbcacls(self.access, timeout=5) as acl:
+                self.assertEqual(smb_acl.write_probe(acl, self.session), expected)
+            command = run.call_args.args[0][-1]
+            self.assertRegex(command, r'^put "[^"]+/probe" "altastor\\web\\task-1\\abr-write-probe-[0-9a-f]{8}"; del ')
 
     def test_an_unmapped_name_is_refused_with_the_servers_status(self) -> None:
         with patch.object(

@@ -86,6 +86,7 @@ from .services import (
     notification_service,
     repository_mounts,
     repository_shares,
+    session_lock,
     tls_certificate_service,
 )
 from .services.abr_v41 import PRODUCT_NAME, keep_hyperv_jobs_falling_back, product_version
@@ -339,6 +340,7 @@ async def lifespan(_: FastAPI):
 
         repository_shares.restore_shares_in_background()
         repository_mounts.mount_in_background()
+        session_lock.start_lock_pass()
 
         try:
             clock_guard.load()

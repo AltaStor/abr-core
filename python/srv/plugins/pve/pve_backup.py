@@ -53,6 +53,7 @@ from ...core.storage_tool import (
 )
 from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...core.utils import utc_now
+from ...services import session_lock
 from ...services.backup_mode import encryption_changed_since_last_backup, resolve_job_backup_mode
 from ...services.repository_mounts import account_and_domain
 from ..hyperv.hyperv_backup import (
@@ -962,7 +963,10 @@ def _register(
     if not task_succeeded(status) or result is None or result.get("status") != "ok":
         if stopped():
             raise TaskStopRequested("Session stop requested")
-        raise PveBackupError(_failure(vmid, node, status, result, errors))
+        message = _failure(vmid, node, status, result, errors)
+        # In lock mode a refused share often shows only as a mount or write error: find the cause as the host.
+        problem = session_lock.host_access_problem(repository, task_root)
+        raise PveBackupError(f"{message}. The cause: {problem}" if problem else message)
     for warning in result.get("warnings") or []:
         emit("finalize", 88, f"The provider warned: {warning}", log_level="warn")
     outputs = disk_outputs(result, disks, repository, abr_path)
@@ -1055,6 +1059,7 @@ def _register(
     _write_manifest(
         manifest_path, manifest, repository, abr_path, task_root, destination_root, written, str(task.get("id"))
     )
+    reported["session_lock"] = _lock_session(repository, task_root, warnings, emit)
     return reported
 
 
@@ -1258,6 +1263,7 @@ def _unchanged_session(
     _write_manifest(
         manifest_path, manifest, repository, abr_path, task_root, destination_root, written, str(task.get("id"))
     )
+    reported["session_lock"] = _lock_session(repository, task_root, warnings, emit)
     duration = time.time() - start_time
     summary = (
         f"Proxmox VE backup of {vm_name} completed: VM not run since its previous backup, restore point without "
@@ -1410,6 +1416,20 @@ def _start(
         + (f", reading at most {limit} MiB/s, one disk at a time" if limit else ""),
     )
     return upid, task_id, offer
+
+
+def _lock_session(
+    repository: dict[str, Any], task_root: Path, warnings: list[str], emit: Callable[..., None]
+) -> dict[str, Any] | None:
+    """Lock a written session against the host account; a lock that fails keeps the backup with a warning."""
+    state = session_lock.lock_task_session(repository, task_root)
+    warning = session_lock.lock_warning(state)
+    if warning:
+        warnings.append(warning)
+        emit("finalize", 96, warning, log_level="warn")
+    elif session_lock.lock_message(state):
+        emit("finalize", 96, str(session_lock.lock_message(state)))
+    return state
 
 
 def _write_manifest(
