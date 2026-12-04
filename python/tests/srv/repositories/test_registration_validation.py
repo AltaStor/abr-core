@@ -162,6 +162,43 @@ class S3RegistrationValidationTests(unittest.TestCase):
         probe.assert_not_called()
 
 
+class S3IdempotentEditTests(unittest.TestCase):
+    setUp = S3RegistrationValidationTests.setUp
+    tearDown = S3RegistrationValidationTests.tearDown
+
+    def _repository(self) -> dict:
+        payload = {**S3_PAYLOAD, "s3": {**S3_PAYLOAD["s3"], "description": "kept"}}
+        with patch.object(abr_v41, "probe_repository_access"):
+            return abr_v41.create_repository_record(payload)
+
+    def test_an_option_given_with_its_current_value_is_an_edit_that_changes_nothing(self) -> None:
+        repository = self._repository()
+        current = REPOSITORIES[repository["id"]]["metadata"]["s3"]
+        for field in ("bucket", "prefix", "region", "endpoint_url", "access_key", "path_style", "description"):
+            for payload in ({field: current[field]}, {"s3": {field: current[field]}}):
+                with self.subTest(payload=payload), patch.object(abr_v41, "probe_repository_access") as probe:
+                    before = abr_v41._json_clone(REPOSITORIES[repository["id"]])
+                    abr_v41.edit_repository_record(repository["id"], payload)
+
+                    probe.assert_not_called()
+                    after = REPOSITORIES[repository["id"]]
+                    self.assertEqual((after["path"], after["metadata"]), (before["path"], before["metadata"]))
+
+    def test_the_whole_current_state_given_at_once_is_taken(self) -> None:
+        repository = self._repository()
+        current = REPOSITORIES[repository["id"]]["metadata"]["s3"]
+        payload = {field: current[field] for field in ("bucket", "prefix", "region", "endpoint_url", "access_key", "path_style", "description")}
+        with patch.object(abr_v41, "probe_repository_access"):
+            self.assertEqual(abr_v41.edit_repository_record(repository["id"], payload)["name"], repository["name"])
+
+    def test_no_option_at_all_is_still_refused(self) -> None:
+        repository = self._repository()
+        for payload in ({}, {"s3": {}}):
+            with self.subTest(payload=payload), self.assertRaises(ApiError) as caught:
+                abr_v41.edit_repository_record(repository["id"], payload)
+            self.assertEqual(caught.exception.message, "repo edit requires at least one editable option")
+
+
 class S3OverlapTests(unittest.TestCase):
     setUp = S3RegistrationValidationTests.setUp
     tearDown = S3RegistrationValidationTests.tearDown

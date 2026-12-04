@@ -2541,6 +2541,26 @@ def _raw_s3_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return payload.get("s3") if isinstance(payload.get("s3"), dict) else {}
 
 
+S3_EDIT_FIELDS = (
+    "bucket",
+    "prefix",
+    "region",
+    "endpoint_url",
+    "access_key",
+    "secret_key",
+    "profile",
+    "path_style",
+    "verify_tls",
+    "description",
+    "immutability",
+)
+
+
+def _s3_edit_given(payload: dict[str, Any]) -> bool:
+    raw = _raw_s3_payload(payload)
+    return any(payload.get(field) is not None or raw.get(field) is not None for field in S3_EDIT_FIELDS)
+
+
 def _normalize_s3_configuration(payload: dict[str, Any], *, existing: dict[str, Any] | None = None) -> dict[str, Any]:
     current = dict(existing or {})
     raw = _raw_s3_payload(payload)
@@ -3288,7 +3308,7 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
             comparable_s3 = dict(comparable_metadata["s3"])
             comparable_s3["immutability"] = normalize_immutability_config(comparable_s3.get("immutability"))
             comparable_metadata["s3"] = comparable_s3
-        if next_path != updated.get("path") or next_metadata != comparable_metadata:
+        if next_path != updated.get("path") or next_metadata != comparable_metadata or _s3_edit_given(payload):
             changed = True
         updated["path"] = next_path
         updated["metadata"] = next_metadata
