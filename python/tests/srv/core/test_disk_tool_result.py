@@ -48,7 +48,7 @@ class UnreadableToolResultTests(unittest.TestCase):
     def test_an_empty_stderr_is_said_plainly(self) -> None:
         with self.assertLogs("python.srv.core.storage_tool", level="ERROR"), self.assertRaises(StorageToolError) as ctx:
             parse_disk_tool_result(_completed(""), COMMAND)
-        self.assertIn("the tool wrote nothing to stderr", str(ctx.exception))
+        self.assertIn("the tool wrote nothing to stderr; what it wrote to stdout is in the server log", str(ctx.exception))
 
     def test_a_long_output_is_logged_only_by_its_tail(self) -> None:
         completed = _completed("x" * 50000 + "\nEND-OF-OUTPUT\n")
