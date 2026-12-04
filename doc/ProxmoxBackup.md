@@ -67,7 +67,9 @@ root's password, on the node given, and:
 4. installs the package on every node that is up, and adds the storage `abr` of type `abr` for backups.
 
 The role holds what backups, restores and the inventory need: `Datastore.AllocateSpace`, `Datastore.Audit`, `SDN.Use`,
-`Sys.Audit`, `VM.Allocate`, `VM.Audit`, `VM.Backup`, `VM.Config.Network`, `VM.Config.Options` and `VM.PowerMgmt`.
+`Sys.Audit`, `VM.Allocate`, `VM.Audit`, `VM.Backup`, `VM.Config.CPU`, `VM.Config.HWType`, `VM.Config.Memory`,
+`VM.Config.Network`, `VM.Config.Options` and `VM.PowerMgmt`. The CPU, hardware and memory privileges let a failed
+in-place restore put the VM's settings back (see Recovery); an inventory set up before has them after its next setup.
 The setup can run again: `abr inventory edit --password` sets the cluster up anew with the same key, and says what it
 changed. A first setup that fails takes back what it made. Installing the package takes a while on a node that does not
 have it yet; `abr inventory add` and `abr inventory edit` wait for the whole setup, up to 15 minutes as
@@ -237,9 +239,16 @@ point, and gives PVE's own message after it.
 
 **In place** (`abr restore start --in-place --force`) restores over the VM itself, keeping its VMID, MAC addresses and
 SMBIOS uuid, with each disk on the storage the VM keeps it on now. The VM is turned off first. It is refused while the
-VM is protected or locked, and when the VM with the backup's VMID is no longer named as it was at the backup. PVE
-removes the VM's disks before it writes the restored ones, so an in-place restore that fails leaves the VM without
-them; the session says whether it did, and the VM is restored again from the same point.
+VM is protected or locked, and when the VM with the backup's VMID is no longer named as it was at the backup, unless
+it is the empty shell a failed in-place restore leaves (no name and no disks, and nothing else than its memory, or the
+backup's SMBIOS uuid). PVE removes the VM's drives and replaces its whole configuration (name, CPU, memory, network,
+options, hardware) with an empty one before it writes the restored ones. The server saves the configuration before the
+restore, and when PVE's restore task fails it puts it back, all but the drives and the boot order, each setting it can:
+the session says what was put back, names whatever was not with its value and PVE's reason (a setting only root may set,
+or one the inventory's token has no privilege for: `abr inventory edit --password` gives it the missing ones), and calls
+the VM "VM <VMID>, formerly <name>" when the name could not be put back. A VM PVE left locked is named with
+`qm unlock <VMID>`. Restoring it again from an intact point brings the drives and the boot order back, also over a shell
+an earlier failure left.
 
 `--power-on` starts the VM after the restore; a VM that does not start is restored all the same, with a warning. A
 restore's task is followed by its UPID too, so a restore survives a restart of the backup server. Two restores of one

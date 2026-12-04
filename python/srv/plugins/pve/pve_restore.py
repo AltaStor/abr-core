@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Collection, Mapping
 from urllib.parse import quote
 
-from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES
+from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, TASKS, catalog_records
 from ...core.server_defaults import env_int
 from ...core.storage_tool import (
     DiskToolCorruptBackup,
@@ -46,7 +46,9 @@ from ..vcenter.vcenter_restore import _resolve_point_chain
 from .pve import (
     PveError,
     PveNode,
+    guest_config_smbios_uuid,
     parse_property_string,
+    smbios_uuid,
     vm_disks,
     vm_name_problem,
     vm_network_adapters,
@@ -588,6 +590,182 @@ def what_is_left(cluster: PveNode, node: str, vmid: str, why: str) -> str:
     return f"PVE had already removed VM {vmid} the restore created on node {node}; nothing of it is left"
 
 
+CONFIG_GROUPS = (
+    (
+        "options",
+        "VM.Config.Options",
+        frozenset(
+            {
+                "agent", "autostart", "bios", "description", "keyboard", "localtime", "migrate_downtime",
+                "migrate_speed", "name", "onboot", "ostype", "protection", "reboot", "startdate", "tags", "tdf",
+                "template",
+            }
+        ),
+        None,
+    ),
+    ("network", "VM.Config.Network", frozenset(), re.compile(r"net\d+")),
+    (
+        "CPU",
+        "VM.Config.CPU",
+        frozenset({"cores", "cpu", "cpulimit", "cpuunits", "numa", "smp", "sockets", "vcpus"}),
+        re.compile(r"numa\d+"),
+    ),
+    ("memory", "VM.Config.Memory", frozenset({"memory", "balloon", "shares", "allow-ksm"}), None),
+    (
+        "hardware",
+        "VM.Config.HWType",
+        frozenset(
+            {"acpi", "hotplug", "kvm", "machine", "scsihw", "smbios1", "tablet", "vga", "watchdog", "audio0", "rng0"}
+        ),
+        None,
+    ),
+)
+_DRIVE_KEY = re.compile(r"(?:ide|sata|scsi|virtio|unused)\d+|efidisk0|tpmstate0|boot|bootdisk")
+_NOT_CONFIG = frozenset({"digest", "meta", "lock", "pending", "runningcpu", "runningmachine", "vmgenid", "parent"})
+_CLOUD_INIT = re.compile(r"ci[a-z]*|ipconfig\d+|sshkeys|nameserver|searchdomain")
+_SHELL_KEYS = frozenset({"memory", "meta", "digest", "vmgenid"})
+
+
+def saved_config(config: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in config.items()
+        if key not in _NOT_CONFIG and not _DRIVE_KEY.fullmatch(key) and isinstance(value, (str, int, float))
+    }
+
+
+def failed_restore_shell(config: dict[str, Any], backup_uuid: str) -> bool:
+    if config.get("name") or vm_disks("", config):
+        return False
+    return set(config) <= _SHELL_KEYS or bool(backup_uuid and smbios_uuid(config.get("smbios1")) == backup_uuid)
+
+
+def _group_of(key: str) -> int | None:
+    for index, (_label, _privilege, keys, pattern) in enumerate(CONFIG_GROUPS):
+        if key in keys or (pattern is not None and pattern.fullmatch(key)):
+            return index
+    return None
+
+
+def _setting(key: str, value: Any) -> str:
+    return key if key == "cipassword" else f'{key}="{value}"'
+
+
+def _put(cluster: PveNode, node: str, vmid: str, values: dict[str, Any]) -> str | None:
+    try:
+        cluster.api.put(f"{_vm_path(node, vmid)}/config", **values)
+    except PveApiError as exc:
+        return str(exc).split("/config: ", 1)[-1].strip()
+    return None
+
+
+def put_back_config(
+    cluster: PveNode, node: str, vmid: str, original: dict[str, Any]
+) -> tuple[list[str], list[str], bool]:
+    groups: dict[int, dict[str, Any]] = {}
+    by_hand: list[str] = []
+    for key, value in saved_config(original).items():
+        index = _group_of(key)
+        if key in ("name", "tags"):
+            continue
+        if index is not None:
+            groups.setdefault(index, {})[key] = value
+        elif _CLOUD_INIT.fullmatch(key):
+            by_hand.append(f"{_setting(key, value)} (needs VM.Config.Cloudinit)")
+        else:
+            by_hand.append(f"{_setting(key, value)} (only root may set it)")
+    put_back: list[str] = []
+    name_back = True
+    if original.get("name"):
+        refused = _put(cluster, node, vmid, {"name": original["name"]})
+        name_back = refused is None
+        if refused:
+            by_hand.append(f'{_setting("name", original["name"])} ({refused})')
+    for index in sorted(groups):
+        label, _privilege, _keys, _pattern = CONFIG_GROUPS[index]
+        values = groups[index]
+        if _put(cluster, node, vmid, values) is None:
+            put_back.append(label)
+            continue
+        taken = False
+        for key, value in values.items():
+            refused = _put(cluster, node, vmid, {key: value})
+            if refused:
+                by_hand.append(f"{_setting(key, value)} ({refused})")
+            else:
+                taken = True
+        if taken:
+            put_back.append(f"part of its {label}")
+    if original.get("tags"):
+        refused = _put(cluster, node, vmid, {"tags": original["tags"]})
+        if refused:
+            by_hand.append(f"{_setting('tags', original['tags'])} ({refused})")
+    return put_back, by_hand, name_back
+
+
+def earlier_saved_config(hypervisor_id: str, vmid: str) -> dict[str, Any] | None:
+    found: tuple[str, dict[str, Any]] | None = None
+    for record in catalog_records(TASKS):
+        result = record.get("result") if isinstance(record.get("result"), dict) else {}
+        run = result.get("pve_run") if isinstance(result.get("pve_run"), dict) else {}
+        saved = run.get("original_config")
+        if (
+            record.get("task_type") == "restore"
+            and str(record.get("hypervisor_id") or "") == hypervisor_id
+            and str(run.get("target_vmid") or "") == vmid
+            and isinstance(saved, dict)
+            and saved.get("name")
+        ):
+            created = str(record.get("created_at") or "")
+            if found is None or created > found[0]:
+                found = (created, saved)
+    return dict(found[1]) if found else None
+
+
+def _listed(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def _in_place_failed(
+    cluster: PveNode, node: str, vmid: str, vm_name: str, original: dict[str, Any] | None
+) -> str:
+    try:
+        current = cluster.vm_config(node, vmid)
+    except PveApiError:
+        return (
+            f". Check {vm_name} ({vmid}): PVE may have removed its drives and replaced its configuration before the "
+            "restore failed"
+        )
+    left = vm_disks(vmid, current)
+    if left and current.get("name"):
+        return f". {vm_name} ({vmid}) keeps its {len(left)} disk(s) and its configuration"
+    if current.get("name"):
+        return _in_place_note(cluster, node, vmid, vm_name)
+    replaced = f"PVE had removed the drives of VM {vmid}, formerly {vm_name}, and replaced its configuration"
+    if current.get("lock"):
+        return (
+            f". {replaced} before the restore failed, and left it locked ({current['lock']}): run qm unlock {vmid} "
+            "on the node, then restore it again"
+        )
+    if not original:
+        return f". {replaced} before the restore failed; restore it again"
+    put_back, by_hand, name_back = put_back_config(cluster, node, vmid, original)
+    remedy = (
+        f"; restore it again, or set by hand what was not put back: {'; '.join(by_hand)}. Where the inventory's "
+        "token lacks a privilege, abr inventory edit --password gives it"
+        if by_hand
+        else "; restore it again"
+    )
+    if not put_back and not name_back:
+        return f". {replaced} before the restore failed; none of its settings could be put back{remedy}"
+    named = f"{vm_name} ({vmid})" if name_back else f"VM {vmid}, formerly {vm_name},"
+    back = ["name", *put_back] if name_back and original.get("name") else put_back
+    return (
+        f". PVE had removed the drives of {named} and replaced its configuration before the restore failed; its "
+        f"{_listed(back) if back else 'no'} settings were put back, not its drives and boot order{remedy}"
+    )
+
+
 def _in_place_note(cluster: PveNode, node: str, vmid: str, vm_name: str) -> str:
     """What a failed restore left of the VM it replaced: PVE removes its disks before it writes the restored ones."""
     try:
@@ -765,6 +943,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
     created = False
     run_state: dict[str, Any] = {}
     left_out: set[str] = set()
+    original_config: dict[str, Any] | None = None
     try:
         with PveNode.from_record(hypervisor) as cluster:
             if unrecorded:
@@ -791,8 +970,18 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         ) from exc
                     node = str(located.get("node") or "")
                     current = cluster.vm_config(node, source_vmid)
+                    original_config = saved_config(current) or None
                     current_name = str(current.get("name") or located.get("name") or "")
-                    if current_name != source_name:
+                    shell_left = failed_restore_shell(current, guest_config_smbios_uuid(guest_config))
+                    if shell_left:
+                        original_config = earlier_saved_config(str(task.get("hypervisor_id") or ""), source_vmid)
+                        emit(
+                            "prepare",
+                            13,
+                            f"VM {source_vmid} has no name and no disks, as a failed in-place restore leaves it; "
+                            f"restoring {source_name} over it",
+                        )
+                    elif current_name != source_name:
                         raise PveRestoreError(
                             f"In-place recovery replaces VM {source_vmid}, which is now named {current_name}, not "
                             f"{source_name} as when it was backed up. Restore it as a new VM, or rename the VM back "
@@ -897,8 +1086,8 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         emit(
                             "prepare",
                             15,
-                            f"PVE removes the disks of {source_name} before it writes the restored ones; if the "
-                            "restore fails, the VM is left without them",
+                            f"PVE removes the drives of {source_name} and replaces its configuration before it writes "
+                            "the restored ones; if the restore fails, its configuration is put back, not its drives",
                         )
                     if stopped():
                         raise TaskStopRequested("Session stop requested")
@@ -940,6 +1129,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                                 "run_id": task_id,
                                 "storages": storages,
                                 "prepared_at": time.time(),
+                                **({"original_config": original_config} if original_config else {}),
                             },
                         )
                         try:
@@ -972,6 +1162,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         "run_id": task_id,
                         "storages": storages,
                         "started_at": utc_now(),
+                        **({"original_config": original_config} if original_config else {}),
                     }
                     _record_run(progress_callback, run_state)
                     emit(
@@ -1003,7 +1194,11 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                 lock.release()
 
             if not task_succeeded(status):
-                note = _in_place_note(cluster, node, target_vmid, source_name) if mode == "in_place" else ""
+                note = (
+                    _in_place_failed(cluster, node, target_vmid, source_name, run_state.get("original_config"))
+                    if mode == "in_place"
+                    else ""
+                )
                 if stopped():
                     raise TaskStopRequested("Session stop requested" + note)
                 reason = _failure(status, result, log.errors)
