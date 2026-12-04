@@ -789,7 +789,7 @@ class SessionWarningDTO(_LenientModel):
         default=None,
         description=(
             "What the warning is about, a stable name a client can pick warnings by: crash_consistent (the backup is "
-            "crash-consistent because the guest could not be quiesced, on VMware and Hyper-V alike), change_tracking_reset, "
+            "crash-consistent because the guest could not be quiesced, on VMware, Hyper-V and Proxmox VE alike), change_tracking_reset, "
             "disk_size_changed, ... Warnings from before codes were given may have none"
         ),
     )

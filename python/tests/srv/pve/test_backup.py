@@ -35,6 +35,8 @@ from python.srv.services import backup_catalog
 
 UPID = "UPID:node1:0004B3A2:01C9F3E1:691F0A2B:vzdump:9002:abr@pve!altastor-inv1:"
 ENV = {"ALTASTOR_PVE_PARALLEL_DISKS": "4", "ALTASTOR_PVE_RUN_FILE_MINUTES": "60"}
+FREEZE = "INFO: issuing guest-agent 'fs-freeze' command"
+THAW = "INFO: issuing guest-agent 'fs-thaw' command"
 
 S3 = {
     "id": "repo-s3",
@@ -1161,6 +1163,7 @@ class StoppedVmTests(SessionTests):
                 }
             )
         )
+        cluster.log = [FREEZE, THAW, *cluster.log]
         with patch.object(pve_backup, "last_vzdump_task", lambda *args: "task-0"):
             outcome = self.run_session(cluster, {"resolved_backup_type": "Incremental"})
         self.assertEqual(outcome["warnings"], [])
@@ -1333,6 +1336,156 @@ class InterruptedSessionTests(unittest.TestCase):
         self.assertIn("follows that task again", persisted["pve"]["logs"][-1]["message"])
         self.assertEqual(persisted["pve-before-start"]["status"], "failed")
         self.assertNotIn("done", persisted)
+
+
+class ConsistencyTests(unittest.TestCase):
+    def outcome(self, lines, *, running=True, agent="1"):
+        state: dict = {}
+        for line in lines:
+            pve_backup.quiesce_line(state, line)
+        return pve_backup.backup_consistency(state, running=running, agent=agent, vm_name="web", vmid="9002")
+
+    def test_a_freeze_and_thaw_make_a_file_system_consistent_backup(self):
+        self.assertEqual(self.outcome([FREEZE, "INFO: drive-scsi0: 50%", THAW]), ("filesystem", None, None))
+
+    def test_a_failed_freeze_is_crash_consistent_and_named(self):
+        state: dict = {}
+        failure = "ERROR: VM 9002 qmp command 'guest-fsfreeze-freeze' failed - got timeout"
+        flagged = [pve_backup.quiesce_line(state, line) for line in (FREEZE, failure, THAW, "ERROR: thaw failed")]
+        consistency, reason, warning = pve_backup.backup_consistency(state, running=True, agent="1", vm_name="web", vmid="9002")
+
+        self.assertEqual(flagged, [False, True, False, False])
+        self.assertEqual((consistency, reason), ("crash", "freeze_failed"))
+        self.assertIn("could not freeze its file systems (VM 9002 qmp command 'guest-fsfreeze-freeze' failed - got timeout)", warning)
+
+    def test_each_skipped_freeze_names_its_reason(self):
+        disabled = "INFO: skipping guest filesystem freeze - disabled in VM options"
+        cases = (
+            ([disabled], "0", "agent_disabled", "qm set 9002 --agent 1"),
+            ([disabled], "", "agent_disabled", "not enabled"),
+            ([disabled], "enabled=0", "agent_disabled", "not enabled"),
+            ([disabled], "1,freeze-fs-on-backup=0", "freeze_disabled", "guest agent option freeze-fs"),
+            ([disabled], "enabled=1,guest-fsfreeze=0", "freeze_disabled", "guest agent option freeze-fs"),
+            ([disabled], "1,freeze-fs=off", "freeze_disabled", "guest agent option freeze-fs"),
+            ([disabled], "enabled=yes,freeze-fs=off", "freeze_disabled", "guest agent option freeze-fs"),
+            ([disabled], "off", "agent_disabled", "not enabled"),
+            ([], "on", "not_frozen", "did not freeze"),
+            ([], "enabled=True,type=virtio", "not_frozen", "did not freeze"),
+            (["INFO: skipping guest filesystem freeze - some future reason"], "1", "not_frozen", "did not freeze"),
+            (["INFO: skipping guest filesystem freeze - agent configured but not running?"], "1", "agent_not_running", "qemu-guest-agent"),
+            (["INFO: skipping guest-agent 'fs-freeze', agent configured but not running?"], "1", "agent_not_running", "does not answer"),
+            ([], "1", "not_frozen", "did not freeze"),
+        )
+        for lines, agent, reason, text in cases:
+            with self.subTest(lines=lines, agent=agent):
+                consistency, got, warning = self.outcome(lines, agent=agent)
+                self.assertEqual((consistency, got), ("crash", reason))
+                self.assertIn(text, warning)
+                self.assertIn("crash consistent", warning)
+
+    def test_a_freeze_error_over_several_lines_is_kept_whole(self):
+        state: dict = {}
+        flagged = [pve_backup.quiesce_line(state, line) for line in (FREEZE, "ERROR: first part", "ERROR: second part", THAW, "ERROR: later")]
+
+        self.assertEqual(flagged, [False, True, True, False, False])
+        self.assertEqual(state["error"], "first part second part")
+
+    def test_what_vzdump_did_decides_before_the_power_state_read_earlier(self):
+        self.assertEqual(self.outcome([FREEZE, THAW], running=False), ("filesystem", None, None))
+        self.assertEqual(
+            pve_backup.backup_consistency(None, running=False, agent="0", vm_name="web", vmid="9002"), (None, None, None)
+        )
+
+    def test_an_already_frozen_guest_is_file_system_consistent(self):
+        self.assertEqual(
+            self.outcome(["INFO: skipping guest filesystem freeze - already frozen"]), ("filesystem", None, None)
+        )
+
+    def test_a_vm_that_was_not_running_is_crash_consistent_without_a_warning(self):
+        self.assertEqual(self.outcome([], running=False, agent="0"), ("crash", "vm_not_running", None))
+
+    def test_a_run_whose_freeze_lines_were_not_read_records_nothing(self):
+        self.assertEqual(
+            pve_backup.backup_consistency(None, running=True, agent="1", vm_name="web", vmid="9002"), (None, None, None)
+        )
+
+
+class ConsistencySessionTests(SessionTests):
+    def cluster(self, *lines, state="running"):
+        cluster = FakeCluster(
+            _result({"scsi0": ("new", "new", "full"), "efidisk0": ("new", "new", "full"), "tpmstate0": ("new", "new", "full")})
+        )
+        cluster.log = [*lines, *cluster.log]
+        cluster.state = state
+        return cluster
+
+    def warnings(self):
+        return [update["warning"] for update in self.progress if isinstance(update.get("warning"), dict)]
+
+    def test_a_frozen_guest_records_a_file_system_consistent_backup(self):
+        outcome = self.run_session(self.cluster(FREEZE, THAW))
+
+        self.assertEqual((outcome["consistency"], outcome["consistency_reason"], outcome["warnings"]), ("filesystem", None, []))
+        self.assertEqual(outcome["pve_run"]["quiesce"], {"freeze": "issued", "thaw": True})
+        self.assertTrue(any("file-system consistent" in str(update.get("message")) for update in self.progress))
+
+    def test_a_running_vm_without_the_agent_is_crash_consistent_with_a_coded_warning(self):
+        outcome = self.run_session(self.cluster("INFO: skipping guest filesystem freeze - disabled in VM options"))
+
+        self.assertEqual((outcome["consistency"], outcome["consistency_reason"]), ("crash", "agent_disabled"))
+        self.assertEqual([warning["code"] for warning in self.warnings()], ["crash_consistent"])
+        self.assertEqual(self.warnings()[0]["vm_name"], "web")
+        self.assertEqual(len(outcome["warnings"]), 1)
+
+    def test_a_failed_freeze_warns_once_and_not_again_as_a_vzdump_error(self):
+        failure = "ERROR: VM 9002 qmp command 'guest-fsfreeze-freeze' failed - got timeout"
+        outcome = self.run_session(self.cluster(FREEZE, failure, THAW))
+
+        self.assertEqual((outcome["consistency"], outcome["consistency_reason"]), ("crash", "freeze_failed"))
+        self.assertEqual(len(outcome["warnings"]), 1)
+        self.assertNotIn("vzdump reported errors", outcome["warnings"][0])
+
+    def test_a_vm_that_was_stopped_is_crash_consistent_without_a_warning(self):
+        outcome = self.run_session(self.cluster(state="stopped"))
+
+        self.assertEqual((outcome["consistency"], outcome["consistency_reason"], outcome["warnings"]), ("crash", "vm_not_running", []))
+
+    def test_the_manifest_carries_the_consistency_and_the_warning(self):
+        manifests: list[dict] = []
+        with patch.object(pve_backup, "_write_manifest", lambda path, manifest, *args: manifests.append(manifest)):
+            self.run_session(self.cluster("INFO: skipping guest filesystem freeze - disabled in VM options"))
+
+        self.assertEqual((manifests[0]["consistency"], manifests[0]["consistency_reason"]), ("crash", "agent_disabled"))
+        self.assertTrue(any("not enabled" in warning for warning in manifests[0]["warnings"]))
+
+    def test_the_run_records_the_power_state_as_soon_as_it_starts(self):
+        self.run_session(self.cluster(FREEZE, THAW, state="stopped"))
+
+        recorded = [update["pve_run"] for update in self.progress if isinstance(update.get("pve_run"), dict)]
+        self.assertTrue(recorded)
+        self.assertTrue(all(run.get("power_state") == "stopped" for run in recorded), recorded)
+
+    def test_a_resumed_run_keeps_the_freeze_it_recorded_before_the_restart(self):
+        cluster = self.cluster()
+        cluster.shell_.files[RESULT_FILE] = json.dumps(cluster.result).encode()
+        earlier = {
+            "pve_run": {
+                "upid": UPID, "node": "node1", "vmid": "9002", "run_id": "task-1", "log_lines": 120,
+                "power_state": "running", "quiesce": {"freeze": "issued", "thaw": True},
+            }
+        }
+        outcome = self.run_session(cluster, result=earlier)
+
+        self.assertEqual((outcome["consistency"], outcome["consistency_reason"], outcome["warnings"]), ("filesystem", None, []))
+
+    def test_a_resumed_run_from_before_this_was_recorded_leaves_it_unknown_without_a_warning(self):
+        cluster = self.cluster()
+        cluster.shell_.files[RESULT_FILE] = json.dumps(cluster.result).encode()
+        earlier = {"pve_run": {"upid": UPID, "node": "node1", "vmid": "9002", "run_id": "task-1", "log_lines": 120}}
+        outcome = self.run_session(cluster, result=earlier)
+
+        self.assertEqual((outcome["consistency"], outcome["consistency_reason"], outcome["warnings"]), (None, None, []))
+        self.assertNotIn("quiesce", outcome["pve_run"])
 
 
 if __name__ == "__main__":
