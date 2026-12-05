@@ -12,6 +12,8 @@ from python.srv.plugins.pve.pve import (
     PveError,
     PveNode,
     access_from_record,
+    agent_enabled,
+    guest_address,
     parse_property_string,
     parse_size,
     vm_disks,
@@ -219,6 +221,8 @@ def _cluster(node2_online: bool = True) -> FakePve:
         ("GET", "/cluster/status"): {"data": status},
         ("GET", "/cluster/resources"): {"data": resources},
         ("GET", "/nodes/node1/version"): {"data": {"version": "9.2.26"}},
+        ("GET", "/nodes/node1/status"): {"data": {"cpuinfo": {"model": "Intel(R) Xeon(R) Silver 4210R CPU @ 2.40GHz"}}},
+        ("GET", "/nodes/node2/status"): {"data": {"cpuinfo": {"model": "AMD EPYC 7302P 16-Core Processor"}}},
         ("GET", "/nodes/node2/version"): {"data": {"version": "9.2.26"}},
         ("GET", "/nodes/node1/network"): {"data": [{"iface": "vmbr1"}, {"iface": "vmbr0"}]},
         ("GET", "/nodes/node2/network"): {"data": [{"iface": "vmbr0"}]},
@@ -274,6 +278,68 @@ class NodeTests(unittest.TestCase):
         self.assertEqual(first["networks"], ["vmbr0", "vmbr1"])
         self.assertTrue(first["backup_storage_active"])
         self.assertFalse(hosts[1]["backup_storage_active"])
+
+    def test_hosts_name_their_cpu_model(self):
+        hosts = self.node(_cluster()).list_hosts()
+        self.assertEqual(
+            [host["cpu_model"] for host in hosts],
+            ["Intel(R) Xeon(R) Silver 4210R CPU @ 2.40GHz", "AMD EPYC 7302P 16-Core Processor"],
+        )
+
+    def test_a_vm_has_the_address_its_guest_agent_reports(self):
+        fake = _cluster()
+        config = {**CONFIG_9002, "agent": "1,fstrim_cloned_disks=1"}
+        fake.routes[("GET", "/nodes/node1/qemu/9002/config")] = {"data": config}
+        fake.routes[("GET", "/nodes/node1/qemu/9002/agent/network-get-interfaces")] = {
+            "data": {
+                "result": [
+                    {"name": "lo", "ip-addresses": [{"ip-address-type": "ipv4", "ip-address": "127.0.0.1"}]},
+                    {
+                        "name": "ens18",
+                        "ip-addresses": [
+                            {"ip-address-type": "ipv6", "ip-address": "fe80::be24:11ff:fe3a:427e"},
+                            {"ip-address-type": "ipv6", "ip-address": "2001:db8::181"},
+                            {"ip-address-type": "ipv4", "ip-address": "192.168.12.181"},
+                        ],
+                    },
+                ]
+            }
+        }
+        vms = self.node(fake).get_inventory()["virtual_machines"]
+        self.assertEqual([vm["ip_address"] for vm in vms], ["192.168.12.181", None])
+        # VM 9004 does not turn the agent on: it is not asked.
+        self.assertNotIn(
+            "/api2/json/nodes/node2/qemu/9004/agent/network-get-interfaces", [r.url.path for r in fake.requests]
+        )
+
+    def test_a_token_without_the_agent_privilege_leaves_the_address_empty_and_says_why_once(self):
+        fake = _cluster()
+        for vm_id, node in (("9002", "node1"), ("9004", "node2")):
+            path = f"/nodes/{node}/qemu/{vm_id}/config"
+            config = fake.routes[("GET", path)]["data"]
+            fake.routes[("GET", path)] = {"data": {**config, "agent": "1"}}
+            fake.routes[("GET", f"/nodes/{node}/qemu/{vm_id}/agent/network-get-interfaces")] = httpx.Response(
+                403, json={"data": None}, extensions={"reason_phrase": b"Permission check failed"}
+            )
+        with self.assertLogs("python.srv.plugins.pve.pve", "INFO") as logs:
+            vms = self.node(fake).get_inventory()["virtual_machines"]
+        self.assertEqual([vm["ip_address"] for vm in vms], [None, None])
+        self.assertEqual(len([line for line in logs.output if "VM.GuestAgent.Audit" in line]), 1)
+
+    def test_the_agent_counts_as_on_only_when_the_configuration_says_so(self):
+        self.assertEqual(
+            [agent_enabled({"agent": value}) for value in ("1", "enabled=1,type=virtio", "0", "enabled=0", "")],
+            [True, True, False, False, False],
+        )
+        self.assertFalse(agent_enabled({}))
+
+    def test_the_address_is_the_first_ipv4_else_ipv6_never_loopback_or_link_local(self):
+        self.assertEqual(
+            guest_address([{"ip-addresses": [{"ip-address": "fe80::1%ens18"}, {"ip-address": "2001:db8::5"}]}]),
+            "2001:db8::5",
+        )
+        self.assertIsNone(guest_address([{"ip-addresses": [{"ip-address": "169.254.0.9"}, {"ip-address": "::1"}]}]))
+        self.assertIsNone(guest_address({"error": "agent not running"}))
 
     def test_a_node_that_is_down_is_listed_as_unavailable_without_asking_it(self):
         fake = _cluster(node2_online=False)

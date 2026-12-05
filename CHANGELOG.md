@@ -149,6 +149,10 @@ All notable changes to this project are documented in this file.
   Its session now says what it has read and stored so far, as a VMware or Hyper-V one does: a disk in a full backup
   counts its percent of its size, a disk that is done the bytes the provider reported for it, and what is stored is
   measured in the session's folder when the backup server sees it (a local or SMB repository), every few seconds.
+- The inventory tree had no `ip_address` for a Proxmox VE VM and no `cpu_model` for its node (ABR-694).
+  A rescan now asks the QEMU guest agent of each running VM that turns it on for its address, and reads each node's
+  CPU model. The agent needs the new privilege `VM.GuestAgent.Audit` of role `AltaStorBackup`: an inventory set up
+  before shows no addresses until `abr inventory edit --password` sets the cluster up again.
 
 ## v26.11 (2026-11-27)
 

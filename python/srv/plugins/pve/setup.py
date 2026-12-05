@@ -59,7 +59,8 @@ STORAGE = "abr"
 PACKAGE = "abr-pve-backup"
 SUPPORTED_MAJOR_VERSION = 9
 # What backups, restores, the inventory and the checks around them need, found the smallest set on PVE 9: restores
-# create VMs and edit their configuration and network, and reading other users' tasks needs Sys.Audit.
+# create VMs and edit their configuration and network, reading other users' tasks needs Sys.Audit, and the inventory
+# asks the guest agents for the VMs' addresses with VM.GuestAgent.Audit.
 PRIVILEGES = (
     "Datastore.AllocateSpace",
     "Datastore.Audit",
@@ -73,6 +74,7 @@ PRIVILEGES = (
     "VM.Config.Memory",
     "VM.Config.Network",
     "VM.Config.Options",
+    "VM.GuestAgent.Audit",
     "VM.PowerMgmt",
 )
 KEY_MARK = "altastor-inventory"

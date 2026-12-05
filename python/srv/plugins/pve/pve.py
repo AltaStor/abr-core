@@ -15,6 +15,7 @@ VM's ID is its external ID, and a disk is named by its VM and its drive key, suc
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import threading
@@ -24,7 +25,7 @@ from typing import Any, Dict, List, Mapping
 from urllib.parse import quote
 
 from ..hypervisor import Hypervisor, ProgressCallback
-from .pve_api import DEFAULT_PORT, PveApi, PveApiError
+from .pve_api import DEFAULT_PORT, PveApi, PveApiError, PvePermissionError
 from .ssh import DEFAULT_PORT as SSH_PORT
 from .ssh import NodeShell
 
@@ -212,6 +213,30 @@ def restore_metadata(vm_id: str, name: str, node: str, config: Mapping[str, Any]
     }
 
 
+def agent_enabled(config: Mapping[str, Any]) -> bool:
+    """Whether the VM's configuration turns the QEMU guest agent on (`agent: 1` or `agent: enabled=1,...`)."""
+    first = parse_property_string(str(config.get("agent") or ""), "enabled").get("enabled", "")
+    return first.strip().lower() in ("1", "on", "yes", "true")
+
+
+def guest_address(interfaces: Any) -> str | None:
+    """The address to show for a VM from the guest agent's network-get-interfaces: its first IPv4 address, else its
+    first IPv6 one, never a loopback or link-local address."""
+    found: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for interface in interfaces if isinstance(interfaces, list) else []:
+        if not isinstance(interface, Mapping):
+            continue
+        for entry in interface.get("ip-addresses") or []:
+            try:
+                address = ipaddress.ip_address(str((entry or {}).get("ip-address") or "").split("%", 1)[0])
+            except ValueError:
+                continue
+            if not (address.is_loopback or address.is_link_local or address.is_unspecified):
+                found.append(address)
+    found.sort(key=lambda address: address.version)
+    return str(found[0]) if found else None
+
+
 def _drive_order(key: str) -> tuple[int, int, str]:
     match = re.match(r"^(ide|sata|scsi|virtio|efidisk|tpmstate)(\d+)$", key)
     if not match:
@@ -310,6 +335,8 @@ class PveNode(Hypervisor):
         self._shells: dict[str, NodeShell] = {}
         self._lock = threading.Lock()
         self._status: list[dict[str, Any]] | None = None
+        # Set once a scan learnt that the token may not ask the guest agents, so it says so once.
+        self._agent_refused = False
 
     @classmethod
     def from_record(cls, record: Mapping[str, Any]) -> "PveNode":
@@ -432,6 +459,7 @@ class PveNode(Hypervisor):
                     "backup_storage_active": bool(storages.get(self.access.storage, {}).get("active")),
                     "networks": self.bridges(name) if available else [],
                     "cpu_count": int(item.get("maxcpu") or 0),
+                    "cpu_model": self._node_cpu_model(name) if available else "",
                     "memory_bytes": int(item.get("maxmem") or 0),
                     "status": "connected" if available else "unavailable",
                 }
@@ -444,6 +472,34 @@ class PveNode(Hypervisor):
         except PveApiError as exc:
             logger.warning("Could not read the PVE version of node %s: %s", node, exc)
             return ""
+
+    def _node_cpu_model(self, node: str) -> str:
+        try:
+            status = self.api.get(f"/nodes/{quote(node, safe='')}/status") or {}
+        except PveApiError as exc:
+            logger.warning("Could not read the CPU of node %s: %s", node, exc)
+            return ""
+        return str((status.get("cpuinfo") or {}).get("model") or "").strip()
+
+    def guest_ip_address(self, node: str, vm_id: str) -> str | None:
+        """The VM's address as its QEMU guest agent reports it, None when the agent does not answer. PVE 9 asks for
+        VM.GuestAgent.Audit, which clusters set up before it was added to AltaStor's role lack until set up again."""
+        path = f"/nodes/{quote(node, safe='')}/qemu/{quote(str(vm_id), safe='')}/agent/network-get-interfaces"
+        try:
+            answer = self.api.get(path)
+        except PvePermissionError:
+            if not self._agent_refused:
+                self._agent_refused = True
+                logger.info(
+                    "The PVE token may not ask the guest agents for the VMs' addresses (VM.GuestAgent.Audit): edit "
+                    "the environment with root's password to set the cluster up again"
+                )
+            return None
+        except PveApiError as exc:
+            # The agent is configured but not running in the guest, or did not answer in time.
+            logger.debug("No address from the guest agent of VM %s on node %s: %s", vm_id, node, exc)
+            return None
+        return guest_address((answer or {}).get("result") if isinstance(answer, Mapping) else None)
 
     def bridges(self, node: str) -> list[str]:
         try:
@@ -474,7 +530,9 @@ class PveNode(Hypervisor):
     def vm_config(self, node: str, vm_id: str) -> dict[str, Any]:
         return dict(self.api.get(f"/nodes/{quote(node, safe='')}/qemu/{quote(str(vm_id), safe='')}/config") or {})
 
-    def _vm_record(self, item: Mapping[str, Any], config: Mapping[str, Any] | None) -> dict[str, Any]:
+    def _vm_record(
+        self, item: Mapping[str, Any], config: Mapping[str, Any] | None, ip_address: str | None = None
+    ) -> dict[str, Any]:
         vm_id = str(item.get("vmid") or "")
         config = config or {}
         os_type = str(config.get("ostype") or "")
@@ -486,7 +544,7 @@ class PveNode(Hypervisor):
             "memory_mb": int(item.get("maxmem") or 0) // (1 << 20),
             "guest_os": GUEST_OS.get(os_type, os_type),
             "os_type": os_type,
-            "ip_address": None,
+            "ip_address": ip_address,
             "firmware": "efi" if config.get("bios") == "ovmf" else "bios",
             "machine": str(config.get("machine") or ""),
             "host": str(item.get("node") or ""),
@@ -503,21 +561,24 @@ class PveNode(Hypervisor):
             key=lambda item: int(item.get("vmid") or 0),
         )
 
-        def read(item: Mapping[str, Any]) -> dict[str, Any] | None:
+        def read(item: Mapping[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+            node, vm_id = str(item.get("node")), str(item.get("vmid"))
             try:
-                return self.vm_config(str(item.get("node")), str(item.get("vmid")))
+                config = self.vm_config(node, vm_id)
             except PveApiError as exc:
                 # A VM on a node that is down keeps its configuration in /etc/pve, but the API reads it on that node.
-                logger.warning(
-                    "Could not read the configuration of VM %s on node %s: %s", item.get("vmid"), item.get("node"), exc
-                )
-                return None
+                logger.warning("Could not read the configuration of VM %s on node %s: %s", vm_id, node, exc)
+                return None, None
+            # Only a running VM's agent can answer, and only one its configuration turns on.
+            running = item.get("status") == "running"
+            return config, self.guest_ip_address(node, vm_id) if running and agent_enabled(config) else None
 
+        self._agent_refused = False
         with ThreadPoolExecutor(max_workers=CONFIG_READERS) as pool:
-            configs = list(pool.map(read, vms))
+            read_vms = list(pool.map(read, vms))
         records: Dict[str, List[Dict[str, Any]]] = {"virtual_machines": [], "disks": [], "network_adapters": []}
-        for item, config in zip(vms, configs):
-            record = self._vm_record(item, config)
+        for item, (config, ip_address) in zip(vms, read_vms):
+            record = self._vm_record(item, config, ip_address)
             record["config_read"] = config is not None
             records["virtual_machines"].append(record)
             if config is not None:

@@ -70,8 +70,11 @@ root's password, on the node given, and:
 
 The role holds what backups, restores and the inventory need: `Datastore.AllocateSpace`, `Datastore.Audit`, `SDN.Use`,
 `Sys.Audit`, `VM.Allocate`, `VM.Audit`, `VM.Backup`, `VM.Config.CPU`, `VM.Config.HWType`, `VM.Config.Memory`,
-`VM.Config.Network`, `VM.Config.Options` and `VM.PowerMgmt`. The CPU, hardware and memory privileges let a failed
-in-place restore put the VM's settings back (see Recovery); an inventory set up before has them after its next setup.
+`VM.Config.Network`, `VM.Config.Options`, `VM.GuestAgent.Audit` and `VM.PowerMgmt`. The CPU, hardware and memory
+privileges let a failed in-place restore put the VM's settings back (see Recovery); an inventory set up before has them
+after its next setup. `VM.GuestAgent.Audit` lets a rescan ask the QEMU guest agent of each running VM that turns it on
+for the VM's address (its first IPv4 address, else IPv6); an inventory set up without it shows no addresses until its
+next setup. A rescan also reads each node's CPU model.
 The setup can run again: `abr inventory edit --password` sets the cluster up anew with the same key, and says what it
 changed. A first setup that fails takes back what it made. Installing the package takes a while on a node that does not
 have it yet; `abr inventory add` and `abr inventory edit` wait for the whole setup, up to 15 minutes as
