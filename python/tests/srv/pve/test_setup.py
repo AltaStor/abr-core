@@ -16,6 +16,8 @@ from python.srv.plugins.pve.setup import (
     authorized_key_line,
     ensure_package,
     known_host_keys,
+    package_architecture,
+    package_path,
     package_version,
     pve_major_version,
     restrict_key,
@@ -45,6 +47,7 @@ class FakeCluster:
         self.tokens: dict[str, str] = {}
         self.storages: dict[str, dict] = {}
         self.installed: str | None = None
+        self.architecture = "amd64"
         self.apt_fails = False
         self.created_tokens = 0
         self.helper_calls: list[list[str]] = []
@@ -149,6 +152,7 @@ class FakeCluster:
             answer = {
                 "helper": helper_version(path.read_bytes()),
                 "package": self.installed,
+                "architecture": self.architecture,
                 "restricted": 'command="' in self.authorized_keys(),
             }
         elif command == "update-helper":
@@ -382,6 +386,45 @@ class SetupTests(unittest.TestCase):
                          ["update-helper", "package-status", "install-package"])
         self.assertEqual((self.root / "etc/pve/priv/abr-node-helper").read_bytes(), helper_text("0.2.0"))
 
+    def appliance(self, *packages: tuple[str, str]):
+        """Patches the appliance's tools/abr-pve-backup/ to hold the given packages, as (file name, version)."""
+        root = self.package.parent / "appliance"
+        folder = root / "tools/abr-pve-backup"
+        folder.mkdir(parents=True)
+        for name, version in packages:
+            make_package(folder / name, version)
+        self.enterContext(patch.object(setup, "APP_ROOT", root))
+        self.enterContext(patch.object(setup, "REPO_ROOT", root))
+        self.enterContext(patch.dict("os.environ", {"ALTASTOR_PVE_PACKAGE_PATH": ""}))
+        return folder
+
+    def test_a_node_gets_the_package_of_its_architecture(self):
+        # The packages of every architecture lie side by side; the one handed in serves for the helper.
+        folder = self.appliance(("abr-pve-backup_0.2.0_amd64.deb", "0.2.0"), ("abr-pve-backup_0.2.1_arm64.deb", "0.2.1"))
+        (self.root / "etc/pve/priv/abr-node-helper").write_bytes(helper_text("0.1.0"))
+        self.cluster.architecture = "arm64"
+        with NodeShell("127.0.0.1", port=self.node.port, password="root-password") as shell:
+            self.assertEqual(ensure_package(shell, "node1", folder / "abr-pve-backup_0.2.0_amd64.deb"), "0.2.1")
+        self.assertEqual(self.cluster.installed, "0.2.1")
+
+    def test_a_node_of_an_architecture_without_a_package_is_refused(self):
+        self.appliance(("abr-pve-backup_0.2.0_amd64.deb", "0.2.0"))
+        (self.root / "etc/pve/priv/abr-node-helper").write_bytes(helper_text("0.1.0"))
+        self.cluster.architecture = "arm64"
+        with NodeShell("127.0.0.1", port=self.node.port, password="root-password") as shell:
+            with self.assertRaisesRegex(PveSetupError, "Node node1 is arm64, .* not support Proxmox VE on arm64"):
+                ensure_package(shell, "node1", self.package)
+        self.assertNotIn("install-package", [words[0] for words in self.cluster.helper_calls])
+
+    def test_a_node_of_another_architecture_keeps_the_package_it_has(self):
+        self.appliance(("abr-pve-backup_0.2.0_amd64.deb", "0.2.0"))
+        (self.root / "etc/pve/priv/abr-node-helper").write_bytes(helper_text("0.1.0"))
+        self.cluster.installed = "0.1.5"
+        self.cluster.architecture = "arm64"
+        with NodeShell("127.0.0.1", port=self.node.port, password="root-password") as shell:
+            self.assertEqual(ensure_package(shell, "node1", self.package), "0.1.5")
+        self.assertNotIn("install-package", [words[0] for words in self.cluster.helper_calls])
+
     def test_a_key_from_before_the_helper_is_moved_onto_it(self):
         private, public = generate_key_pair("")
         old = f'from="127.0.0.1",restrict {public} altastor-inventory:inv-1234-5678\n'
@@ -448,6 +491,16 @@ class LineTests(unittest.TestCase):
         self.assertEqual(package_version(Path("abr-pve-backup_0.1.0+g1a2b_amd64.deb")), "0.1.0+g1a2b")
         with self.assertRaisesRegex(PveSetupError, "is not named as the abr-pve-backup package is"):
             package_version(Path("abr-pve-backup.deb"))
+        self.assertEqual(package_architecture(Path("abr-pve-backup_0.1.0_arm64.deb")), "arm64")
+
+    def test_a_configured_package_counts_only_for_its_architecture(self):
+        with tempfile.TemporaryDirectory() as folder:
+            package = Path(folder) / "abr-pve-backup_0.2.0_amd64.deb"
+            make_package(package, "0.2.0")
+            with patch.dict("os.environ", {"ALTASTOR_PVE_PACKAGE_PATH": str(package)}):
+                self.assertEqual(package_path(), package.resolve())
+                self.assertEqual(package_path("amd64"), package.resolve())
+                self.assertIsNone(package_path("arm64"))
 
 
 if __name__ == "__main__":

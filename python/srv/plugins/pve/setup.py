@@ -148,26 +148,45 @@ def pve_major_version(text: str) -> int | None:
 # ---- the package ---------------------------------------------------------------------------------------------------
 
 
-def package_version(path: Path) -> str:
+def _package_name(path: Path) -> re.Match[str]:
     match = PACKAGE_NAME.match(path.name)
     if not match:
         raise PveSetupError(
             f"{path} is not named as the abr-pve-backup package is: abr-pve-backup_<version>_<arch>.deb"
         )
-    return match.group(1)
+    return match
 
 
-def package_path() -> Path | None:
-    """This appliance's abr-pve-backup package, which abr-core installs on the nodes; None when it has none."""
+def package_version(path: Path) -> str:
+    return _package_name(path).group(1)
+
+
+def package_architecture(path: Path) -> str:
+    """The Debian architecture a package is built for, such as amd64; "all" would suit every node."""
+    return _package_name(path).group(2)
+
+
+def _fits(path: Path, architecture: str) -> bool:
+    return package_architecture(path) in (architecture, "all")
+
+
+def package_path(architecture: str | None = None) -> Path | None:
+    """This appliance's abr-pve-backup package for nodes of the given Debian architecture, or of any architecture when
+    none is given: each carries the same node helper. None when it has none."""
     configured = os.environ.get("ALTASTOR_PVE_PACKAGE_PATH", "").strip()
     if configured:
         path = Path(configured).expanduser()
-        return path.resolve() if path.is_file() else None
+        return path.resolve() if path.is_file() and (architecture is None or _fits(path, architecture)) else None
+    # The packages of every architecture lie side by side in one folder.
     found: list[Path] = []
     for root in (APP_ROOT, REPO_ROOT):
         folder = root / "tools" / "abr-pve-backup"
         if folder.is_dir():
-            found += [path for path in folder.iterdir() if PACKAGE_NAME.match(path.name) and path.is_file()]
+            found += [
+                path
+                for path in folder.iterdir()
+                if PACKAGE_NAME.match(path.name) and path.is_file() and (architecture is None or _fits(path, architecture))
+            ]
     if not found:
         return None
     # The newest by modification time: version strings do not sort as text.
@@ -191,9 +210,20 @@ def ensure_package(shell: NodeShell, node: str, package: Path | None, progress: 
     """Installs the package through the node helper on a node that lacks it or has an older one, with apt so that its
     dependencies come from the node's Debian repositories; returns the version the node has."""
     state = ensure_helper(shell, package)
+    # A helper older than the package's names no architecture, and ensure_helper has just replaced such a one.
+    architecture = str(state.get("architecture") or "")
+    offered = package
+    if package is not None and architecture and not _fits(package, architecture):
+        package = package_path(architecture)
     if package is None:
         if state.get("package"):
             return str(state["package"])
+        if offered is not None:
+            raise PveSetupError(
+                f"Node {node} is {architecture}, and this appliance has no {PACKAGE} package for {architecture}: "
+                f"AltaStor does not support Proxmox VE on {architecture} yet. Install {PACKAGE} on the node, or put "
+                f"{PACKAGE}_<version>_{architecture}.deb on this appliance in tools/abr-pve-backup/"
+            )
         raise PveSetupError(
             f"Node {node} does not have the {PACKAGE} package, and this appliance has none to install. Install "
             f"{PACKAGE} on every node, or put it on this appliance in tools/abr-pve-backup/ or at "

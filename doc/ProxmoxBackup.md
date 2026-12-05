@@ -25,8 +25,10 @@ the other platforms.
 The appliance carries its own copy of the package and installs it with `apt` on every node that lacks it or has an
 older one, when the cluster is set up and before each backup or restore on a node, so its dependencies come from the
 node's Debian repositories. `ALTASTOR_PVE_PACKAGE_PATH` names the package; unset, the server takes the newest
-`abr-pve-backup_<version>_<arch>.deb` in `tools/abr-pve-backup/`. With no package on the appliance, each node must have
-it installed already.
+`abr-pve-backup_<version>_<arch>.deb` in `tools/abr-pve-backup/` whose `<arch>` is the node's Debian architecture, as
+the node helper reports it, so packages of several architectures can lie side by side there. AltaStor builds the
+package for amd64 only so far. A node of an architecture the appliance has no package for keeps a package installed
+on it by hand, and is refused without one. With no package on the appliance, each node must have it installed already.
 
 ## What it needs
 
@@ -310,7 +312,7 @@ so every storage that holds VM disk images is expected to work.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `ALTASTOR_PVE_PACKAGE_PATH` | empty | The abr-pve-backup package the appliance installs on the nodes; empty takes the newest in `tools/abr-pve-backup/` |
+| `ALTASTOR_PVE_PACKAGE_PATH` | empty | The abr-pve-backup package the appliance installs on the nodes of its architecture; empty takes the newest for each node's architecture in `tools/abr-pve-backup/` |
 | `ALTASTOR_PVE_PARALLEL_DISKS` | 4 | How many disks of one VM the provider backs up at a time |
 | `ALTASTOR_PVE_RUN_FILE_MINUTES` | 60 | How long a run file is valid after the backup server writes it |
 | `ALTASTOR_PVE_FLEECING_MIN_FREE_MIB` | 1024 | The least free space a thin fleecing storage needs for a backup to start |

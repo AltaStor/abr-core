@@ -13,7 +13,9 @@ All notable changes to this project are documented in this file.
   Containers are not backed up.
   The provider and its data movers, abr-nbd-tool and nbdkit-abr-plugin (built in the `abr-disk-tools` repository), come
   in the abr-pve-backup package, which the backup server installs on every node that lacks it or has an older one, from
-  `tools/abr-pve-backup/` or `ALTASTOR_PVE_PACKAGE_PATH`.
+  `tools/abr-pve-backup/` or `ALTASTOR_PVE_PACKAGE_PATH`. Packages of several architectures lie side by side in that
+  folder, and each node gets the one for its Debian architecture; a node of an architecture without a package keeps
+  the package it has and is refused without one.
   The backup server reaches the nodes through the PVE API on TCP 8006 and over SSH on TCP 22, and the nodes reach the
   repository themselves: S3 with an access key of its own, SMB, or a local repository shared over SMB.
   A session keeps the UPID of its PVE task and follows the task again after a server restart, also one the server was
