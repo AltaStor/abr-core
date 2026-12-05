@@ -275,6 +275,7 @@ def _restore_disk_layers(
                     else ["--name", layer["abr_backup_name"]]
                 ),
                 *storage_args,
+                *vhdx_tool.chain_read_invocation(repository),
                 "--vhdx",
                 target,
             ]

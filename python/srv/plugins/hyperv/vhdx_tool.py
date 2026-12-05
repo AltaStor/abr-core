@@ -32,7 +32,15 @@ from typing import Any, Iterable
 
 from ...core.credential_encryption import decrypt_secret, is_encrypted
 from ...core.share_accounts import hosts_account, missing_hosts_account
-from ...core.storage_tool import APP_ROOT, REPO_ROOT, RETENTION_TILL_OPTION, disk_tool_storage_args, is_s3_repository
+from ...core.storage_tool import (
+    APP_ROOT,
+    READ_THREADS_OPTION,
+    REPO_ROOT,
+    RETENTION_TILL_OPTION,
+    chain_read_args,
+    disk_tool_storage_args,
+    is_s3_repository,
+)
 
 TOOL_NAME = "abr-vhdx-tool.exe"
 TOOL_NAME_LABEL = "abr-vhdx-tool"
@@ -123,6 +131,11 @@ def supports_retention_till() -> bool:
 
 def restores_chains() -> bool:
     return _local_tool_mentions(_RESTORES_CHAINS_TEXT)
+
+
+def chain_read_invocation(repository: dict[str, Any]) -> list[str]:
+    """How the tool reads a chain from the repository, for a tool that takes --read-threads."""
+    return chain_read_args(repository, supported=_local_tool_mentions(READ_THREADS_OPTION))
 
 
 def remote_work_dir() -> str:

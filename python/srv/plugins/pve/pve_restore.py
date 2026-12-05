@@ -38,6 +38,7 @@ from ...core.storage_tool import (
     chain_source_names,
     condense_disk_tool_message,
     describe_bytes,
+    s3_chain_read_settings,
     verify_disk_tool_backup,
 )
 from ...core.task_executor import TaskStopRequested, cancel_requested
@@ -302,6 +303,15 @@ def disk_targets(
 # ---- the run file --------------------------------------------------------------------------------------------------
 
 
+def restore_repository(repository: dict[str, Any]) -> dict[str, Any]:
+    """The repository of a restore's run file: on S3, with the threads and read-ahead nbdkit-abr-plugin reads with."""
+    s3 = repository.get("s3")
+    if repository.get("mode") != "s3" or not isinstance(s3, dict):
+        return repository
+    threads, ahead = s3_chain_read_settings()
+    return {**repository, "s3": {**s3, "read_threads": threads, "read_ahead": ahead}}
+
+
 def build_run_file(
     *,
     run_id: str,
@@ -331,7 +341,7 @@ def build_run_file(
         "target_vmid": int(target_vmid),
         "guest_config": guest_config,
         "firewall_config": firewall_config or None,
-        "repository": repository,
+        "repository": restore_repository(repository),
         "disks": {
             drive_device(disk["drive"]): {"size": int(disk["capacity_bytes"]), "chain": chains[disk["drive"]]}
             for disk in disks

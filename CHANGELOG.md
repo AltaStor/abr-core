@@ -124,6 +124,11 @@ All notable changes to this project are documented in this file.
   are added or edited (`repository_without_account`), and a backup, restore or replica of an existing job fails at its
   start, both naming `abr repo edit --username --password` as the fix.
   Give such repositories an account before upgrading; vSphere jobs keep using them as they are.
+- Restores, synthetic fulls and backup copies read a chain on an S3 repository with the threads and read-ahead of
+  `ALTASTOR_S3_READ_THREADS` (8) and `ALTASTOR_S3_READ_AHEAD` (16): abr-vmdk-tool and abr-vhdx-tool take them as
+  `--read-threads` and `--read-ahead`, and a Proxmox VE restore passes them to nbdkit-abr-plugin on the node through
+  its run file. More requests in flight hide the endpoint's latency; in the lab, 8 threads read a chain from MinIO in
+  half the time 4 took. Tools and providers older than the options read with their own defaults.
 
 ### Fixed
 

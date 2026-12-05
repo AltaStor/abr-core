@@ -253,6 +253,33 @@ def s3_block_generation_days() -> int:
     return env_int("ALTASTOR_S3_BLOCK_GENERATION_DAYS")
 
 
+READ_THREADS_OPTION = "--read-threads"
+READ_AHEAD_OPTION = "--read-ahead"
+
+# The most threads and blocks ahead the tools and the nbdkit plugin take.
+MAX_READ_THREADS = 64
+MAX_READ_AHEAD = 256
+
+
+def s3_chain_read_settings() -> tuple[int, int]:
+    """Threads and blocks fetched ahead for reading a chain on S3, from the server settings."""
+    threads = min(env_int("ALTASTOR_S3_READ_THREADS", minimum=0), MAX_READ_THREADS)
+    ahead = min(env_int("ALTASTOR_S3_READ_AHEAD", minimum=0), MAX_READ_AHEAD)
+    return threads, ahead
+
+
+def chain_read_args(repository: dict[str, Any] | None, *, supported: bool) -> list[str]:
+    """--read-threads and --read-ahead for a tool that reads a chain from the repository.
+
+    Only for S3, whose requests wait for the endpoint's latency; a tool reads a local or SMB chain with its own
+    defaults. Nothing when the tool is older than the options.
+    """
+    if not supported or not is_s3_repository(repository):
+        return []
+    threads, ahead = s3_chain_read_settings()
+    return [READ_THREADS_OPTION, str(threads), READ_AHEAD_OPTION, str(ahead)]
+
+
 def s3_endpoint_connect_timeout() -> int:
     return env_int("ALTASTOR_S3_CONNECT_TIMEOUT_SECONDS")
 
@@ -532,6 +559,10 @@ def disk_tool_restores_chains(tool_path: Path | None = None) -> bool:
     return _disk_tool_help_mentions(tool_path, "restore", SOURCE_NAMES_OPTION)
 
 
+def disk_tool_reads_with_threads(tool_path: Path | None = None) -> bool:
+    return _disk_tool_help_mentions(tool_path, "restore", READ_THREADS_OPTION)
+
+
 def disk_tool_has_soap_api(tool_path: Path | None = None) -> bool:
     return _disk_tool_help_mentions(tool_path, "backup", "'soap'")
 
@@ -637,6 +668,7 @@ def copy_disk_tool_chain(
         *disk_tool_source_storage_args(source_repository, abr_path=source_abr_path),
         "--source-names",
         ",".join(source_names),
+        *chain_read_args(source_repository, supported=disk_tool_reads_with_threads()),
     ]
     if compression_level is not None:
         command.extend(["--compression", str(compression_level)])

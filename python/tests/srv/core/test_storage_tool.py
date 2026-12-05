@@ -106,3 +106,61 @@ class RepositoryFolderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ChainReadArgsTests(unittest.TestCase):
+    S3 = {"type": "s3", "s3": {"bucket": "abr", "endpoint_url": "http://minio:9000"}}
+    LOCAL = {"type": "local", "path": "/srv/abr"}
+    SETTINGS = {"ALTASTOR_S3_READ_THREADS": "8", "ALTASTOR_S3_READ_AHEAD": "16"}
+
+    def test_a_chain_on_s3_is_read_with_the_threads_and_read_ahead_of_the_settings(self) -> None:
+        with patch.dict("os.environ", self.SETTINGS):
+            args = storage_tool.chain_read_args(self.S3, supported=True)
+        self.assertEqual(args, ["--read-threads", "8", "--read-ahead", "16"])
+
+    def test_settings_above_what_the_tools_take_are_capped(self) -> None:
+        with patch.dict("os.environ", {"ALTASTOR_S3_READ_THREADS": "100", "ALTASTOR_S3_READ_AHEAD": "1000"}):
+            args = storage_tool.chain_read_args(self.S3, supported=True)
+        self.assertEqual(args, ["--read-threads", "64", "--read-ahead", "256"])
+
+    def test_zero_threads_is_a_setting_of_its_own(self) -> None:
+        with patch.dict("os.environ", {"ALTASTOR_S3_READ_THREADS": "0", "ALTASTOR_S3_READ_AHEAD": "0"}):
+            args = storage_tool.chain_read_args(self.S3, supported=True)
+        self.assertEqual(args, ["--read-threads", "0", "--read-ahead", "0"])
+
+    def test_a_local_chain_and_an_older_tool_get_nothing(self) -> None:
+        with patch.dict("os.environ", self.SETTINGS):
+            self.assertEqual(storage_tool.chain_read_args(self.LOCAL, supported=True), [])
+            self.assertEqual(storage_tool.chain_read_args(self.S3, supported=False), [])
+
+    def test_a_copy_reads_its_source_chain_on_s3_with_the_settings(self) -> None:
+        commands = []
+
+        def run(command, **_kwargs):
+            commands.append(command)
+            return object()
+
+        with (
+            patch.dict("os.environ", self.SETTINGS),
+            patch.object(storage_tool, "disk_tool_reads_with_threads", return_value=True),
+            patch.object(storage_tool, "run_disk_tool", side_effect=run),
+            patch.object(storage_tool, "parse_disk_tool_result", return_value={}),
+        ):
+            storage_tool.copy_disk_tool_chain(
+                source_repository=self.S3,
+                source_abr_path="vm-1",
+                source_names=["full", "inc1"],
+                destination_repository=self.LOCAL,
+                destination_abr_path=None,
+                backup_name="merged",
+            )
+            storage_tool.copy_disk_tool_chain(
+                source_repository=self.LOCAL,
+                source_abr_path=None,
+                source_names=["full", "inc1"],
+                destination_repository=self.S3,
+                destination_abr_path="vm-1",
+                backup_name="merged",
+            )
+        self.assertEqual(commands[0][-4:], ["--read-threads", "8", "--read-ahead", "16"])
+        self.assertNotIn("--read-threads", commands[1])

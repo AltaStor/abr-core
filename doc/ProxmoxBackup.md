@@ -321,6 +321,7 @@ so every storage that holds VM disk images is expected to work.
 | `ALTASTOR_PVE_PARALLEL_DISKS` | 4 | How many disks of one VM the provider backs up at a time |
 | `ALTASTOR_PVE_RUN_FILE_MINUTES` | 60 | How long a run file is valid after the backup server writes it |
 | `ALTASTOR_PVE_FLEECING_MIN_FREE_MIB` | 1024 | The least free space a thin fleecing storage needs for a backup to start |
+| `ALTASTOR_S3_READ_THREADS`, `ALTASTOR_S3_READ_AHEAD` | 8, 16 | How nbdkit-abr-plugin on the node reads a restore's chains on an S3 repository: threads fetching and decoding at once, and stored blocks fetched ahead. The same settings serve the tools' restores, synthetic fulls and backup copies |
 
 ## Monitoring and logging
 

@@ -24,7 +24,9 @@ from .disk_transport import (
 )
 from ...core.storage_tool import (
     build_s3_location,
+    chain_read_args,
     chain_source_names,
+    disk_tool_reads_with_threads,
     disk_tool_restores_chains,
     disk_tool_storage_args,
     extract_s3_config,
@@ -671,6 +673,7 @@ def _build_abr_restore_command(
         "restore",
         *(["--source-names", ",".join(source_names)] if source_names else ["--name", backup_name]),
         *disk_tool_storage_args(repository, abr_path=abr_path),
+        *chain_read_args(repository, supported=disk_tool_reads_with_threads(tool_path)),
     ]
     if force:
         command.append("--force")

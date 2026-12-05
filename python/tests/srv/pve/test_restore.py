@@ -30,11 +30,12 @@ from python.srv.plugins.pve.pve_restore import (
     point_ctime,
     qualified_chains,
     restore_guest_config,
+    restore_repository,
     run_pve_restore,
 )
 from python.srv.services import abr_v41, backup_catalog
 
-ENV = {"ALTASTOR_PVE_RUN_FILE_MINUTES": "60"}
+ENV = {"ALTASTOR_PVE_RUN_FILE_MINUTES": "60", "ALTASTOR_S3_READ_THREADS": "8", "ALTASTOR_S3_READ_AHEAD": "16"}
 NODE = "node1"
 UPID = "UPID:node1:0004B3A2:01C9F3E1:691F0A2B:qmrestore:120:abr@pve!altastor-inv1:"
 START_UPID = "UPID:node1:0004B3A3:01C9F3E2:691F0A2C:qmstart:120:abr@pve!altastor-inv1:"
@@ -271,7 +272,7 @@ class RunFileTests(unittest.TestCase):
                 target_vmid="120",
                 guest_config=GUEST_CONFIG,
                 firewall_config="",
-                repository={"mode": "s3", "folder": "backups", "path": "pve/web"},
+                repository={"mode": "s3", "folder": "backups", "path": "pve/web", "s3": {"access_key": "AK"}},
                 secrets={"key": "k", "secret_key": ""},
                 disks=[_disk("scsi0", "t", "full"), _disk("tpmstate0", "t", "full")],
                 chains={"scsi0": ["task-a/scsi0", "task-b/scsi0"], "tpmstate0": ["task-b/tpmstate0"]},
@@ -290,6 +291,13 @@ class RunFileTests(unittest.TestCase):
         )
         self.assertIsNone(run["firewall_config"])
         self.assertEqual(run["secrets"], {"key": "k"})
+        # nbdkit-abr-plugin reads a chain on S3 with the threads and read-ahead of the settings.
+        self.assertEqual(run["repository"]["s3"], {"access_key": "AK", "read_threads": 8, "read_ahead": 16})
+
+    def test_a_restore_from_a_folder_gets_no_read_settings(self):
+        repository = {"mode": "file", "folder": "/srv/abr", "path": "pve/web"}
+        with patch.dict("os.environ", ENV):
+            self.assertEqual(restore_repository(repository), repository)
 
     def test_a_restore_is_named_after_the_points_time(self):
         self.assertEqual(point_ctime({"created_at": "2026-11-17T21:00:00Z"}), 1794949200)
