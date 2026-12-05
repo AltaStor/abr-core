@@ -49,6 +49,12 @@ def _vm_reassignment_messages(job: object) -> list[str]:
     return [str(entry.get("message")) for entry in entries if isinstance(entry, dict) and entry.get("message")]
 
 
+def _print_job_warnings(result: object) -> None:
+    warnings = result.get("warnings") if isinstance(result, dict) else None
+    for warning in warnings if isinstance(warnings, list) else []:
+        print(f"Warning: {warning}", file=sys.stderr)
+
+
 def _last_run_text(run: object) -> str:
     if not isinstance(run, dict) or not run.get("result"):
         return ""
@@ -830,6 +836,7 @@ class JobCommands:
             deps.context.api_client.post("api/v1/jobs", json=payload, timeout=INVENTORY_SCAN_TIMEOUT_SECONDS)
         )
         deps.context.print_output(result, self._columns())
+        _print_job_warnings(result)
         return 0
 
     def create_backup_copy(self, args: argparse.Namespace) -> int:
@@ -932,6 +939,7 @@ class JobCommands:
             deps.context.api_client.patch(f"api/v1/jobs/{job_id}", json=payload, timeout=INVENTORY_SCAN_TIMEOUT_SECONDS)
         )
         deps.context.print_output(result, self._columns())
+        _print_job_warnings(result)
         return 0
 
     def delete(self, args: argparse.Namespace) -> int:

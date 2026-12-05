@@ -249,6 +249,29 @@ class Database:
             logger.debug("Deleted '%s' from '%s'.", doc_id, collection)
         return deleted
 
+    @_retry()
+    def delete_many(self, collection: str, query: dict[str, Any]) -> int:
+        return int(self._db[collection].delete_many(query).deleted_count)
+
+    @_retry()
+    def delete_batch(self, collection: str, query: dict[str, Any], limit: int) -> int:
+        ids = [document["_id"] for document in self._db[collection].find(query, {"_id": 1}).limit(limit)]
+        if not ids:
+            return 0
+        return int(self._db[collection].delete_many({"_id": {"$in": ids}}).deleted_count)
+
+    @_retry()
+    def count(self, collection: str, query: dict[str, Any]) -> int:
+        return int(self._db[collection].count_documents(query))
+
+    @_retry()
+    def value_at_rank(self, collection: str, field: str, rank: int, *, descending: bool) -> Any:
+        order = DESCENDING if descending else ASCENDING
+        cursor = self._db[collection].find({field: {"$gte": ""}}, {"_id": 0, field: 1})
+        for document in cursor.sort(field, order).skip(rank).limit(1):
+            return document.get(field)
+        return None
+
     def get_pending_jobs(self) -> list[dict[str, Any]]:
         return self.find("jobs", {"status": "active"})
 

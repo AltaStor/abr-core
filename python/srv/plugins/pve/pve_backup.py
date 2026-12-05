@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from ...core.credential_encryption import decrypt_secret, is_encrypted
-from ...core.mongo_db_wrapper import HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV, TASKS, catalog_records
+from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV, TASKS, catalog_records
 from ...core.server_defaults import env_int
 from ...core.share_accounts import hosts_account, missing_hosts_account
 from ...core.storage_tool import (
@@ -54,7 +54,11 @@ from ...core.storage_tool import (
 from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...core.utils import utc_now
 from ...services import session_lock
-from ...services.backup_mode import encryption_changed_since_last_backup, resolve_job_backup_mode
+from ...services.backup_mode import (
+    continues_chain_message,
+    encryption_changed_since_last_backup,
+    resolve_job_backup_mode,
+)
 from ...services.repository_mounts import account_and_domain
 from ..hyperv.hyperv_backup import (
     _discard_session,
@@ -76,7 +80,7 @@ from ..vcenter.vcenter_backup import (
     _resolve_immutability_plan,
     _resolve_repository,
 )
-from .pve import PveError, PveNode, restore_metadata, vm_disks
+from .pve import PveError, PveNode, guest_config_smbios_uuid, restore_metadata, smbios_uuid, vm_disks
 from .pve_api import PveApiError, Upid, task_error, task_succeeded
 from .setup import PveSetupError, ensure_package, package_path
 from .node_helper import SecretsOffer
@@ -477,6 +481,95 @@ class TaskLog:
             self.emit("transfer", self.progress(), text, log_level="error")
 
 
+_FREEZE_ISSUED = "issuing guest-agent 'fs-freeze' command"
+_THAW_ISSUED = "issuing guest-agent 'fs-thaw' command"
+_FREEZE_SKIPPED = re.compile(r"skipping guest(?: filesystem freeze -|-agent 'fs-freeze',)\s*(.+)$")
+_FREEZE_OFF_KEYS = ("freeze-fs", "freeze-fs-on-backup", "guest-fsfreeze")
+_PVE_TRUE = ("1", "on", "yes", "true")
+
+
+def quiesce_line(state: dict[str, Any], text: str) -> bool:
+    follows_freeze = state.pop("after_freeze", False)
+    if _FREEZE_ISSUED in text:
+        state.update(freeze="issued", after_freeze=True)
+        return False
+    if _THAW_ISSUED in text:
+        state["thaw"] = True
+        return False
+    skipped = _FREEZE_SKIPPED.search(text)
+    if skipped:
+        state.update(freeze="skipped", skip_reason=skipped.group(1).strip())
+        return False
+    if follows_freeze and text.startswith("ERROR:"):
+        detail = text.split(":", 1)[1].strip()
+        state["error"] = f"{state['error']} {detail}" if state.get("error") else detail
+        state["after_freeze"] = True
+        return True
+    return False
+
+
+def _agent_options(agent: Any) -> tuple[bool, bool]:
+    enabled, freeze = False, True
+    for index, part in enumerate(str(agent or "").split(",")):
+        key, _, value = part.strip().partition("=")
+        key, value = key.strip().lower(), value.strip().lower()
+        if index == 0 and not value:
+            enabled = key in _PVE_TRUE
+        elif key == "enabled":
+            enabled = value in _PVE_TRUE
+        elif key in _FREEZE_OFF_KEYS:
+            freeze = value in _PVE_TRUE
+    return enabled, freeze
+
+
+def backup_consistency(
+    quiesce: dict[str, Any] | None, *, running: bool, agent: Any, vm_name: str, vmid: str
+) -> tuple[str | None, str | None, str | None]:
+    if quiesce is None:
+        return None, None, None
+    tail = "the backup is crash consistent"
+    freeze = quiesce.get("freeze")
+    reason = str(quiesce.get("skip_reason") or "")
+    enabled, _freeze_on = _agent_options(agent)
+    if freeze == "issued" and not quiesce.get("error"):
+        return "filesystem", None, None
+    if freeze == "issued":
+        return (
+            "crash",
+            "freeze_failed",
+            f"The QEMU guest agent of VM {vm_name} could not freeze its file systems ({quiesce['error']}), so {tail}",
+        )
+    if freeze == "skipped" and "already frozen" in reason:
+        return "filesystem", None, None
+    if freeze == "skipped" and "not running" in reason:
+        return (
+            "crash",
+            "agent_not_running",
+            (
+                f"The QEMU guest agent is enabled for VM {vm_name} but does not answer in the guest, so its file "
+                f"systems were not frozen and {tail}. Start the qemu-guest-agent service in the guest"
+            ),
+        )
+    if freeze == "skipped" and "disabled" in reason and enabled:
+        return (
+            "crash",
+            "freeze_disabled",
+            f"Freezing the file systems on backup is turned off for VM {vm_name} (guest agent option freeze-fs), so {tail}",
+        )
+    if freeze is None and not running:
+        return "crash", "vm_not_running", None
+    if (freeze == "skipped" and "disabled" in reason) or (freeze is None and not enabled):
+        return (
+            "crash",
+            "agent_disabled",
+            (
+                f"The QEMU guest agent is not enabled for VM {vm_name}, so its file systems were not frozen and "
+                f"{tail}. Install the agent in the guest and enable it: qm set {vmid} --agent 1"
+            ),
+        )
+    return "crash", "not_frozen", f"vzdump did not freeze the file systems of VM {vm_name}, so {tail}"
+
+
 # ---- the result ----------------------------------------------------------------------------------------------------
 
 
@@ -569,6 +662,49 @@ def _target(task: dict[str, Any]) -> dict[str, Any]:
             "still there; if it has been deleted, it cannot be backed up"
         )
     return resource
+
+
+_POINTS_GONE = {"deleting", "deleted"}
+
+
+def recorded_smbios_uuid(point: dict[str, Any]) -> str:
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    try:
+        manifest = json.loads(Path(str(artifact.get("manifest_path") or "")).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    vm_config = manifest.get("vm_config") if isinstance(manifest, dict) and isinstance(manifest.get("vm_config"), dict) else {}
+    return guest_config_smbios_uuid(vm_config.get("guest_config"))
+
+
+def replaced_vm(job_id: str, vmid: str, current_uuid: str) -> tuple[dict[str, Any], str] | None:
+    if not job_id or not current_uuid:
+        return None
+    points = sorted(
+        (
+            point
+            for point in catalog_records(BACKUPS)
+            if str(point.get("job_id") or "") == job_id
+            and str(point.get("vm_id") or "") == vmid
+            and str(point.get("status") or "") not in _POINTS_GONE
+        ),
+        key=lambda point: str(point.get("created_at") or ""),
+        reverse=True,
+    )
+    for point in points:
+        recorded = recorded_smbios_uuid(point)
+        if recorded:
+            return None if recorded == current_uuid else (point, recorded)
+    return None
+
+
+def replaced_vm_message(vmid: str, vm_name: str, node: str, current_uuid: str, point: dict[str, Any], recorded: str) -> str:
+    return (
+        f"VM {vm_name} ({vmid}) on node {node} is not the VM this job backed up: its SMBIOS UUID is {current_uuid}, and "
+        f"restore point {point.get('id')} of VMID {vmid} was taken from a VM with {recorded}. The VM was deleted and "
+        "another created under its VMID, so this job does not back the new one up onto the deleted VM's chain. Back the "
+        "new VM up with a job of its own, and remove it from this job; the deleted VM's restore points stay restorable"
+    )
 
 
 def _record_run(progress_callback: ProgressCallback, run: dict[str, Any]) -> None:
@@ -739,6 +875,12 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
             located["status"] = cluster.vm_state(node, vmid) or located.get("status")
             config = cluster.vm_config(node, vmid)
             vm_name = str(config.get("name") or located.get("name") or vm_name)
+            current_uuid = smbios_uuid(config.get("smbios1"))
+            replaced = None if resumed is not None else replaced_vm(str(task.get("job_id") or ""), vmid, current_uuid)
+            if replaced is not None:
+                raise PveBackupError(replaced_vm_message(vmid, vm_name, node, current_uuid, *replaced))
+            if parameters.get("parent_point_id") and resumed is None and not unrecorded:
+                emit("prepare", 8, continues_chain_message(parameters["parent_point_id"], parameters.get("parent_task_id")))
             disks = [disk for disk in vm_disks(vmid, config) if disk["backup"]]
             if not disks:
                 raise PveBackupError(f"VM {vm_name} ({vmid}) has no disk vzdump backs up: each is marked backup=0")
@@ -812,17 +954,27 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                     "vmid": vmid,
                     "run_id": run_id,
                     "started_at": str((resumed or {}).get("started_at") or utc_now()),
+                    "power_state": str((resumed or {}).get("power_state") or located.get("status") or ""),
                 }
                 log = TaskLog({drive_device(disk["drive"]): int(disk["capacity_bytes"]) for disk in disks}, emit)
                 log.lines = log_start
                 errors: list[str] = []
+                known = log_start == 0 or isinstance((resumed or {}).get("quiesce"), dict)
+                quiesce: dict[str, Any] = dict((resumed or {}).get("quiesce") or {})
+                if known:
+                    run_state["quiesce"] = quiesce
 
                 def on_line(text: str) -> None:
-                    if text.startswith(("ERROR:", "TASK ERROR:")):
+                    before = dict(quiesce)
+                    freeze_failed = quiesce_line(quiesce, text)
+                    if text.startswith(("ERROR:", "TASK ERROR:")) and not freeze_failed:
                         errors.append(text.split(":", 1)[1].strip())
                     log.line(text)
-                    if log.lines % 50 == 0:
-                        _record_run(progress_callback, {**run_state, "log_lines": log.lines})
+                    if log.lines % 50 == 0 or (known and quiesce != before):
+                        _record_run(
+                            progress_callback,
+                            {**run_state, **({"quiesce": dict(quiesce)} if known else {}), "log_lines": log.lines},
+                        )
 
                 status = cluster.api.wait_task(upid, on_log=on_line, should_stop=stopped, log_start=log_start)
                 run_state.update(
@@ -866,6 +1018,8 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                     written=written,
                     stopped=stopped,
                     emit=emit,
+                    quiesce=dict(run_state["quiesce"]) if isinstance(run_state.get("quiesce"), dict) else None,
+                    power_state=str(run_state.get("power_state") or ""),
                 )
             finally:
                 _remove_run_files(shell, vmid)
@@ -955,6 +1109,8 @@ def _register(
     written: list[str],
     stopped: Callable[[], bool],
     emit: Callable[..., None],
+    quiesce: dict[str, Any] | None = None,
+    power_state: str = "",
 ) -> dict[str, Any]:
     """Writes the manifest of a run that succeeded and returns what the session result reports of it.
 
@@ -969,6 +1125,21 @@ def _register(
         raise PveBackupError(f"{message}. The cause: {problem}" if problem else message)
     for warning in result.get("warnings") or []:
         emit("finalize", 88, f"The provider warned: {warning}", log_level="warn")
+    consistency, consistency_reason, consistency_warning = backup_consistency(
+        quiesce, running=power_state != "stopped", agent=config.get("agent"), vm_name=vm_name, vmid=vmid
+    )
+    if consistency_warning:
+        emit(
+            "finalize",
+            88,
+            consistency_warning,
+            log_level="warn",
+            warning={"code": "crash_consistent", "message": consistency_warning, "vm_name": vm_name},
+        )
+    elif consistency == "filesystem":
+        emit("finalize", 88, f"The guest agent froze the file systems of {vm_name} for the backup: it is file-system consistent")
+    elif consistency_reason == "vm_not_running":
+        emit("finalize", 88, f"{vm_name} was not running, so nothing changed its disks during the backup")
     outputs = disk_outputs(result, disks, repository, abr_path)
     lost = [
         output["drive"]
@@ -1041,6 +1212,8 @@ def _register(
         "transferred_bytes": total_stored,
         "logical_bytes": total_read,
         "compression_ratio": compression_ratio,
+        "consistency": consistency,
+        "consistency_reason": consistency_reason,
     }
     manifest = {
         **reported,
@@ -1227,6 +1400,8 @@ def _unchanged_session(
         "incremental": True,
         "differential": False,
         "unchanged": True,
+        "consistency": "crash",
+        "consistency_reason": "vm_not_running",
         "pve": pve_details,
         "backup_root": str(task_root),
         "manifest_path": str(manifest_path),
@@ -1388,7 +1563,14 @@ def _start(
     offer = shell.helper.offer_secrets(base, offered) if offered else None
     _record_run(
         progress_callback,
-        {"state": STARTING, "node": node, "vmid": vmid, "run_id": task_id, "prepared_at": time.time()},
+        {
+            "state": STARTING,
+            "node": node,
+            "vmid": vmid,
+            "run_id": task_id,
+            "prepared_at": time.time(),
+            "power_state": str(located.get("status") or ""),
+        },
     )
     try:
         upid = cluster.api.start_task(
@@ -1406,7 +1588,15 @@ def _start(
         shell.helper.remove_run(base)
         raise
     _record_run(
-        progress_callback, {"upid": upid, "node": node, "vmid": vmid, "run_id": task_id, "started_at": utc_now()}
+        progress_callback,
+        {
+            "upid": upid,
+            "node": node,
+            "vmid": vmid,
+            "run_id": task_id,
+            "started_at": utc_now(),
+            "power_state": str(located.get("status") or ""),
+        },
     )
     limit = run["options"].get("bwlimit")
     emit(

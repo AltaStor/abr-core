@@ -81,6 +81,8 @@ COMMAND_FUNCTIONS: dict[str, str] = {
     "settings vsphere show": "inventory.view",
     "settings recycle-bin show": "backup.view",
     "settings recycle-bin set": "system.recycle_bin",
+    "settings history show": "system.view",
+    "settings history set": "system.history",
     "settings vsphere set": "inventory.edit",
     "system clock show": "system.view",
     "system clock confirm": "system.clock_confirm",

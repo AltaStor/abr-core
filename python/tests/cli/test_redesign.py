@@ -729,6 +729,7 @@ class InventoryListVmsCommandTests(unittest.TestCase):
                 ("label", "NAME"),
                 ("host_name", "HOST"),
                 ("power_state", "POWER STATE"),
+                ("connection_state", "CONNECTION"),
                 ("guest_os", "GUEST OS"),
                 ("cpu_count", "CPU"),
                 ("memory_mb", "MEMORY"),

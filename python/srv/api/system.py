@@ -9,6 +9,7 @@ from python.srv.services import (
     abr_v41,
     clock_guard,
     deleted_backups,
+    history_retention,
     support_bundle_service,
     system_log_service,
     tls_certificate_service,
@@ -21,6 +22,8 @@ from .schemas import (
     CatalogRestoreResult,
     CatalogSnapshotRequest,
     CatalogSnapshotResult,
+    HistorySettingsDTO,
+    HistorySettingsRequest,
     RecycleBinSettingsDTO,
     RecycleBinSettingsRequest,
     SupportBundleResult,
@@ -198,6 +201,27 @@ def update_recycle_bin_settings(
     return settings
 
 
+def get_history_settings() -> HistorySettingsDTO:
+    """The session history and audit log limits in force and their defaults, and for sessions, audit records and
+    login sessions: the records kept, the oldest one, the last clean-up and how many records it removed."""
+    return history_retention.settings_view()
+
+
+def update_history_settings(
+    request: Request,
+    payload: HistorySettingsRequest,
+    dry_run: bool = Query(default=False, description="Only report how many records the given limits remove now; save nothing"),
+) -> HistorySettingsDTO:
+    """Set the limits; fields left out keep their value, use_defaults goes back to the defaults. A value outside its
+    range gets 422 invalid_history_settings naming the range. A record is removed when it breaks either limit of
+    its kind; sessions still needed are kept whatever their age. Without dry_run the clean-up runs at once."""
+    view, old, new = history_retention.change_limits(
+        unset_excluded(payload), user=getattr(request.state, "user_name", None), dry_run=dry_run
+    )
+    request.state.audit.details.update({"old": old, "new": new, "dry_run": dry_run, "to_remove": view["to_remove"]})
+    return view
+
+
 register(router, [
     ("/version", system_version, ["GET"], "system.view"),
     ("/info", system_info, ["GET"], "system.view"),
@@ -215,4 +239,6 @@ register(router, [
     ("/vsphere", update_vsphere_settings, ["PUT"], "inventory.edit"),
     ("/recycle-bin", get_recycle_bin_settings, ["GET"], "backup.view"),
     ("/recycle-bin", update_recycle_bin_settings, ["PUT"], "system.recycle_bin"),
+    ("/history", get_history_settings, ["GET"], "system.view"),
+    ("/history", update_history_settings, ["PUT"], "system.history"),
 ])

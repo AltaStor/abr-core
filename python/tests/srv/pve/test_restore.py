@@ -434,8 +434,17 @@ class FakeApi:
     def task_log(self, upid, start=0, limit=None):
         return list(self.cluster.task_logs.get(upid, []))
 
+    def put(self, path, **params):
+        self.cluster.puts.append((path, params))
+        for privilege, keys in self.cluster.refused.items():
+            if set(params) & keys:
+                raise PveApiError(f"PUT {path}: Permission check failed ({privilege})", status=403, path=path)
+        self.cluster.config.update(params)
+
     def start_task(self, path, method="POST", **params):
         self.started.append((path if method == "POST" else f"{method} {path}", params))
+        if path.endswith("/qemu") and self.cluster.config_after_start is not None:
+            self.cluster.config = dict(self.cluster.config_after_start)
         if path.endswith("/qemu"):
             if self.cluster.taken:
                 self.cluster.taken.pop(0)
@@ -486,6 +495,9 @@ class FakeCluster:
         self.storages = {"local-lvm": {"storage": "local-lvm", "active": 1}, "local-zfs": {"active": 1}}
         self.state = "running"
         self.config = dict(CONFIG)
+        self.config_after_start: dict | None = None
+        self.puts: list[tuple[str, dict]] = []
+        self.refused: dict[str, set] = {}
         self.located = {"vmid": 9002, "node": NODE, "name": "web", "status": "running"}
         self.stop_during_task = False
         self.stopped_by_task = None
@@ -873,13 +885,124 @@ class SessionTests(unittest.TestCase):
                     self.run_session(cluster)
                 self.assertEqual(cluster.api.started, [])
 
-    def test_an_in_place_restore_that_failed_says_whether_the_vm_kept_its_disks(self):
+    def failed_in_place(self, **refused):
         cluster = FakeCluster({"status": "stopped", "exitstatus": "command failed"})
         cluster.state = "stopped"
-        cluster.config = {"memory": "128"}
-        with self.assertRaisesRegex(PveRestoreError, "PVE had removed the disks of web \\(9002\\) before the restore"):
+        cluster.config.update(agent="1", description="the web server", smbios1="uuid=1234", boot="order=scsi0;net0")
+        cluster.config_after_start = {"memory": "128", "meta": "rtime=1"}
+        cluster.refused = refused
+        with self.assertRaises(PveRestoreError) as caught:
             self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+        return cluster, str(caught.exception)
+
+    def test_a_failed_in_place_restore_puts_the_configuration_back_without_the_disks(self):
+        cluster, message = self.failed_in_place()
+
+        kept = {key: value for key, value in CONFIG.items() if key not in ("scsi0", "efidisk0", "tpmstate0")}
+        for key, value in {**kept, "agent": "1", "description": "the web server", "smbios1": "uuid=1234"}.items():
+            self.assertEqual(cluster.config.get(key), value, key)
+        for key in ("scsi0", "efidisk0", "tpmstate0", "boot"):
+            self.assertNotIn(key, cluster.config)
         self.assertEqual(len(cluster.api.started), 1)
+        self.assertIn("PVE had removed the drives of web (9002) and replaced its configuration", message)
+        self.assertIn("its name, options, network, CPU, memory and hardware settings were put back, not its drives and boot order; restore it again", message)
+        self.assertNotIn("set by hand", message)
+
+    def test_what_the_token_may_not_set_is_named_with_its_values(self):
+        cluster, message = self.failed_in_place(**{"VM.Config.CPU": {"cores", "sockets"}, "VM.Config.Memory": {"memory"}})
+
+        self.assertEqual((cluster.config.get("name"), cluster.config.get("memory")), ("web", "128"))
+        self.assertIn("its name, options, network and hardware settings were put back, not its drives", message)
+        self.assertIn('cores="2" (Permission check failed (VM.Config.CPU))', message)
+        self.assertIn('memory="2048" (Permission check failed (VM.Config.Memory))', message)
+        self.assertIn("abr inventory edit --password gives it", message)
+
+    def test_without_any_setting_put_back_the_vm_is_named_by_its_vmid(self):
+        everything = {"name", "bios", "ostype", "agent", "description", "net0", "net1", "cores", "sockets", "memory", "smbios1"}
+        _cluster, message = self.failed_in_place(**{"VM.Config.Options": everything})
+
+        self.assertIn("VM 9002, formerly web,", message)
+        self.assertIn("none of its settings could be put back", message)
+        self.assertIn('name="web"', message)
+
+    def test_a_refused_tag_does_not_cost_the_name(self):
+        cluster = FakeCluster({"status": "stopped", "exitstatus": "command failed"})
+        cluster.state = "stopped"
+        cluster.config.update(tags="prod;web")
+        cluster.config_after_start = {"memory": "128"}
+        cluster.refused = {"Sys.Modify": {"tags"}}
+        with self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+        message = str(caught.exception)
+
+        self.assertEqual(cluster.config.get("name"), "web")
+        self.assertIn("web (9002)", message)
+        self.assertIn('tags="prod;web" (Permission check failed (Sys.Modify))', message)
+
+    def test_one_refused_key_does_not_cost_the_rest_of_its_group(self):
+        cluster, message = self.failed_in_place(**{"VM.Config.HWType": {"smbios1"}})
+
+        self.assertEqual(cluster.config.get("bios"), "ovmf")
+        self.assertIn('smbios1="uuid=1234"', message)
+
+    def test_a_locked_shell_is_named_with_the_unlock_command(self):
+        cluster = FakeCluster({"status": "stopped", "exitstatus": "command failed"})
+        cluster.state = "stopped"
+        cluster.config_after_start = {"memory": "128", "lock": "create"}
+        with self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+
+        self.assertIn("left it locked (create): run qm unlock 9002 on the node, then restore it again", str(caught.exception))
+        self.assertEqual(cluster.puts, [])
+
+    def test_a_second_failure_over_the_shell_puts_back_what_the_first_one_saved(self):
+        saved = {"name": "web", "cores": 2, "memory": "2048", "net0": "virtio=BC:24:11:00:00:01,bridge=vmbr0,firewall=1"}
+        earlier = {
+            "id": "first", "task_type": "restore", "hypervisor_id": "inv-1", "created_at": "2026-12-04T10:00:00+00:00",
+            "result": {"pve_run": {"target_vmid": "9002", "original_config": saved}},
+        }
+        cluster = FakeCluster({"status": "stopped", "exitstatus": "command failed"})
+        cluster.state = "stopped"
+        cluster.config = {"memory": "128", "meta": "rtime=1"}
+        with patch.object(pve_restore, "catalog_records", lambda collection: [earlier]), self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+
+        self.assertEqual((cluster.config.get("name"), cluster.config.get("cores"), cluster.config.get("memory")), ("web", 2, "2048"))
+        self.assertIn("its name, network, CPU and memory settings were put back", str(caught.exception))
+
+    def test_a_vm_without_a_name_that_is_not_the_shell_is_still_refused(self):
+        cluster = FakeCluster()
+        cluster.config = {"memory": "4096", "cores": 4, "net0": "virtio=BC:24:11:99:99:99,bridge=vmbr0", "smbios1": "uuid=0f0f0f0f-0000-4000-8000-000000000000"}
+        cluster.located = {**cluster.located, "name": "VM 9002"}
+        with self.assertRaisesRegex(PveRestoreError, "is now named"):
+            self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+        self.assertEqual(cluster.api.started, [])
+
+    def test_a_failed_in_place_restore_that_kept_the_vm_says_so(self):
+        cluster = FakeCluster({"status": "stopped", "exitstatus": "command failed"})
+        cluster.state = "stopped"
+        with self.assertRaisesRegex(PveRestoreError, "web \\(9002\\) keeps its 3 disk\\(s\\) and its configuration"):
+            self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+        self.assertEqual(cluster.puts, [])
+
+    def test_the_configuration_is_saved_in_the_run_so_a_restart_can_put_it_back(self):
+        _cluster, _message = self.failed_in_place()
+
+        runs = [update["pve_run"] for update in self.progress if isinstance(update.get("pve_run"), dict)]
+        self.assertTrue(runs)
+        self.assertTrue(all(run.get("original_config", {}).get("name") == "web" for run in runs))
+        self.assertNotIn("scsi0", runs[-1]["original_config"])
+
+    def test_a_restore_over_the_empty_shell_a_failed_one_left_goes_ahead(self):
+        cluster = FakeCluster({"status": "stopped", "exitstatus": "OK"})
+        cluster.state = "stopped"
+        cluster.config = {"memory": "128", "meta": "rtime=1"}
+        try:
+            self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+        except PveRestoreError as exc:
+            self.assertNotIn("now named", str(exc))
+        self.assertEqual(len(cluster.api.started), 1)
+        self.assertTrue(any("has no name and no disks, as a failed in-place restore leaves it" in str(update.get("message")) for update in self.progress))
 
     def test_an_in_place_restore_over_a_vm_with_another_name_is_refused(self):
         cluster = FakeCluster()

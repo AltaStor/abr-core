@@ -1004,7 +1004,7 @@ def parse_disk_tool_result(completed: Any, command: list[str]) -> dict[str, Any]
         )
         last_line = next((line.strip() for line in reversed(stderr_tail.splitlines()) if line.strip()), "")
         detail = f"exit code {returncode}; " + (
-            f"the tool said: {last_line[:300]}" if last_line else "the tool wrote nothing to stderr"
+            f"the tool said: {last_line[:300]}" if last_line else "the tool wrote nothing to stderr; what it wrote to stdout is in the server log"
         )
         raise StorageToolError(f"{exc} ({detail})") from exc
 

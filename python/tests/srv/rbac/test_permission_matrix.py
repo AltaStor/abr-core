@@ -31,6 +31,7 @@ EXPECTED_MATRIX = {
     "system.import": "A",
     "system.clock_confirm": "A",
     "system.recycle_bin": "A",
+    "system.history": "A",
     "tls.view": "AU",
     "tls.edit": "A",
     "notification.view": "AU",

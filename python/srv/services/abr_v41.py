@@ -147,6 +147,7 @@ from python.srv.services.backup_copy import (
     no_source_left_message,
 )
 from python.srv.services.backup_mode import (
+    continues_chain_message,
     object_lock_actual_retention_days,
     object_lock_expiry,
     restore_point_copied_at,
@@ -1347,6 +1348,7 @@ def _new_inventory_vm_tree_node(
     cpu_model: str | None = None,
     health: str | None = None,
     disk_capacity_bytes: int | None = None,
+    connection_state: str | None = None,
 ) -> dict[str, Any]:
     return {
         "id": node_id,
@@ -1366,6 +1368,7 @@ def _new_inventory_vm_tree_node(
         "cpu_count": cpu_count,
         "memory_mb": memory_mb,
         "power_state": power_state,
+        "connection_state": connection_state,
         "ip_address": ip_address,
         "host_status": host_status,
         "cpu_model": cpu_model,
@@ -1726,6 +1729,7 @@ def list_inventory_vm_tree() -> list[dict[str, Any]]:
                 ip_address=_nullable_str(payload.get("ip_address") or payload.get("ip")),
                 health=power_state,
                 disk_capacity_bytes=disk_capacity_by_vm.get(vm_id),
+                connection_state=_nullable_str(payload.get("connection_state")),
             )
             if hyperv_parts is not None:
                 vm_node["hyperv"] = _hyperv_vm_details(payload, *(part.get(vm_id, []) for part in hyperv_parts))
@@ -2537,6 +2541,26 @@ def _raw_s3_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return payload.get("s3") if isinstance(payload.get("s3"), dict) else {}
 
 
+S3_EDIT_FIELDS = (
+    "bucket",
+    "prefix",
+    "region",
+    "endpoint_url",
+    "access_key",
+    "secret_key",
+    "profile",
+    "path_style",
+    "verify_tls",
+    "description",
+    "immutability",
+)
+
+
+def _s3_edit_given(payload: dict[str, Any]) -> bool:
+    raw = _raw_s3_payload(payload)
+    return any(payload.get(field) is not None or raw.get(field) is not None for field in S3_EDIT_FIELDS)
+
+
 def _normalize_s3_configuration(payload: dict[str, Any], *, existing: dict[str, Any] | None = None) -> dict[str, Any]:
     current = dict(existing or {})
     raw = _raw_s3_payload(payload)
@@ -3284,7 +3308,7 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
             comparable_s3 = dict(comparable_metadata["s3"])
             comparable_s3["immutability"] = normalize_immutability_config(comparable_s3.get("immutability"))
             comparable_metadata["s3"] = comparable_s3
-        if next_path != updated.get("path") or next_metadata != comparable_metadata:
+        if next_path != updated.get("path") or next_metadata != comparable_metadata or _s3_edit_given(payload):
             changed = True
         updated["path"] = next_path
         updated["metadata"] = next_metadata
@@ -3624,7 +3648,10 @@ def _verify_s3_repository(repository: dict[str, Any], *, whole_chains: bool = Fa
             retention_days=immutability["retention_days"],
             write_probe=False,
         )
-        checks.extend(immutability_checks)
+        passed = {check.get("name") for check in checks if check.get("status") == "ok"}
+        checks.extend(
+            check for check in immutability_checks if check.get("status") != "ok" or check.get("name") not in passed
+        )
         if immutability_error is not None:
             return {"status": "error", "checks": checks, "message": immutability_error}
     else:
@@ -5589,6 +5616,20 @@ def _ensure_full_backup_schedule(job: dict[str, Any]) -> None:
     )
 
 
+def _vm_state_warnings(inventory_id: str, vm_ids: list[str]) -> list[str]:
+    from python.srv.plugins.vcenter.vcenter import vm_state_problem
+
+    resources = RESOURCES_BY_HV.get(str(inventory_id)) or {}
+    warnings = []
+    for vm_id in vm_ids:
+        resource = resources.get(("virtual_machine", str(vm_id))) or {}
+        payload = resource.get("payload") if isinstance(resource.get("payload"), dict) else {}
+        problem = vm_state_problem(str(resource.get("name") or vm_id), payload.get("connection_state"))
+        if problem:
+            warnings.append(f"{problem}. Until then its backups fail")
+    return warnings
+
+
 def create_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
     name = str(payload.get("name") or "")
     vm_tokens = payload.get("vms")
@@ -5713,7 +5754,9 @@ def create_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
     _ensure_job_transport(job)
     _ensure_job_guest_consistency(job, task_parameters)
     job["retry_count"], job["retry_interval_minutes"] = backup_retries.settings_from_request(payload, {}, creating=True)
-    return job_to_dto(_persist_canonical_job(job))
+    created = job_to_dto(_persist_canonical_job(job))
+    warnings = _vm_state_warnings(str(inventory["id"]), vm_ids)
+    return {**created, "warnings": warnings} if warnings else created
 
 
 def create_backup_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
@@ -6156,6 +6199,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         "invalid_job",
         f"{', '.join(backup_only)} apply to backup jobs only: backup copy job {updated.get('name')} reads the VMs of its sources",
     )
+    vm_warnings: list[str] = []
     if updated["job_type"] == "backup":
         if "repo" in payload or "repo_id" in payload:
             repository = resolve_repository(name=payload.get("repo"), record_id=payload.get("repo_id"))
@@ -6178,6 +6222,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             updated["vm_ids"] = vm_ids
             updated["vm_names"] = vm_names
             updated["vm_reassignments"] = []
+            vm_warnings = _vm_state_warnings(str(updated["inventory_id"]), vm_ids)
             changed = True
         if any(key in payload for key in ("repo", "repo_id", "inventory", "inventory_id")):
             _ensure_hosts_reach_repository(updated["inventory_id"], resolve_repository(record_id=updated["repo_id"]))
@@ -6186,7 +6231,8 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     if _touches_full_backup_policy(payload):
         _ensure_full_backup_schedule(updated)
     _ensure_job_guest_consistency(updated, payload.get("task_parameters"), current.get("task_parameters"))
-    return _finish_job_edit(updated, payload, changed, was_enabled)
+    edited = _finish_job_edit(updated, payload, changed, was_enabled)
+    return {**edited, "warnings": vm_warnings} if vm_warnings else edited
 
 
 def session_transport_parameters(inventory: dict[str, Any] | None, job: dict[str, Any] | None = None) -> dict[str, str]:
@@ -6649,6 +6695,11 @@ def _record_refreshed_decision(
     return task
 
 
+def _vm_checked_by_plugin(task: dict[str, Any]) -> bool:
+    hypervisor = HYPERVISORS.get(str(task.get("hypervisor_id") or "")) or {}
+    return inventory_type_from_record(hypervisor) == "proxmox-ve"
+
+
 def bind_backup_parent(task: dict[str, Any]) -> dict[str, Any]:
     if str(task.get("task_type") or "") != "backup":
         return task
@@ -6678,14 +6729,11 @@ def bind_backup_parent(task: dict[str, Any]) -> dict[str, Any]:
         return task
     parameters.update(binding)
     task["parameters"] = parameters
-    if previous is not None:
+    if previous is not None and not _vm_checked_by_plugin(task):
         _append_task_log(
             task,
             level="info",
-            message=(
-                f"Continues this job's backup chain from restore point {binding['parent_point_id']} "
-                f"(session {binding['parent_task_id']})"
-            ),
+            message=continues_chain_message(binding["parent_point_id"], binding["parent_task_id"]),
             component="session",
         )
     persist_task(task)

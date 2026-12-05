@@ -115,6 +115,7 @@ class ProcessCancelled(RuntimeError):
     pass
 
 _DEFAULT_PROGRESS_POLL_SECONDS = 1.0
+_READ_BLOCK_BYTES = 1 << 16
 
 
 def _max_capture_bytes() -> int:
@@ -165,12 +166,9 @@ def _progress_prefix() -> list[str]:
 
 
 def _read_tail(handle, max_bytes: int, text: bool):
-    handle.flush()
-    handle.seek(0, os.SEEK_END)
-    total = handle.tell()
+    total = os.fstat(handle.fileno()).st_size
     start = max(0, total - max_bytes)
-    handle.seek(start)
-    data = handle.read()
+    data = _read_from(handle, start)
     truncated = start > 0
     if text:
         out = data.decode("utf-8", errors="replace")
@@ -180,6 +178,16 @@ def _read_tail(handle, max_bytes: int, text: bool):
     if truncated:
         return _TRUNCATION_NOTICE.format(kept=len(data), total=total).encode() + data
     return data
+
+
+def _read_from(handle, pos: int) -> bytes:
+    fd = handle.fileno()
+    end = os.fstat(fd).st_size
+    parts: list[bytes] = []
+    while pos < end and (data := os.pread(fd, min(_READ_BLOCK_BYTES, end - pos), pos)):
+        parts.append(data)
+        pos += len(data)
+    return b"".join(parts)
 
 
 def _wait_with_progress(
@@ -196,8 +204,7 @@ def _wait_with_progress(
     last_reported: tuple[int, int] | None = None
     while True:
         finished = proc.poll() is not None
-        out_f.seek(pos)
-        chunk = out_f.read()
+        chunk = _read_from(out_f, pos)
         if chunk:
             if finished:
                 usable = chunk

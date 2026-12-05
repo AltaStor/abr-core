@@ -403,6 +403,19 @@ def _fault_message(error: Any) -> str:
 
 
 
+_VM_STATE_PROBLEMS = {
+    "orphaned": "no ESXi host has it in its inventory, so its disks cannot be read. Re-register it in vCenter, or remove it from the job",
+    "inaccessible": "its files on the datastore cannot be reached, so its disks cannot be read. Make its datastore reachable again, or remove it from the job",
+    "invalid": "vCenter cannot read its configuration, so its disks cannot be read. Re-register it in vCenter, or remove it from the job",
+}
+
+
+def vm_state_problem(vm_name: str, connection_state: Any) -> str | None:
+    state = str(connection_state or "").lower()
+    reason = _VM_STATE_PROBLEMS.get(state)
+    return f"VM '{vm_name}' is {state} in vCenter: {reason}" if reason else None
+
+
 def _reported_ip_address(vm: Any, summary: Any) -> str:
     guest = getattr(summary, "guest", None)
     address = guest_ip_address([getattr(guest, "ipAddress", None)])
@@ -859,6 +872,10 @@ class VCenterNode(Hypervisor):
         vm = self._get_vm(vm_name)
         if not vm:
             raise ValueError(f"VM '{vm_name}' not found on {self.host}.")
+
+        problem = vm_state_problem(vm_name, getattr(getattr(vm, "runtime", None), "connectionState", ""))
+        if problem:
+            raise RuntimeError(problem)
 
         host = getattr(getattr(vm, "runtime", None), "host", None)
         if host is None:
@@ -2525,6 +2542,7 @@ class VCenterNode(Hypervisor):
                     "ip_address": _reported_ip_address(vm, summary),
                     "firmware": firmware,
                     "host": _running_host_name(runtime),
+                    "connection_state": str(getattr(runtime, "connectionState", "") or "") or None,
                 }
 
                 disk_entries = []

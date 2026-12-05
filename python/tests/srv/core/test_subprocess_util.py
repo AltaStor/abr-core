@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -225,6 +228,36 @@ class RunCappedProgressTests(unittest.TestCase):
             progress_poll_seconds=0.05,
         )
         self.assertEqual(updates, [7, 42])
+
+    def test_reading_the_progress_leaves_the_offset_the_tool_writes_at(self) -> None:
+        with tempfile.TemporaryFile() as handle:
+            handle.write(b"6%\n{\n  \"st")
+            handle.flush()
+            end = os.lseek(handle.fileno(), 0, os.SEEK_CUR)
+
+            self.assertEqual(subprocess_util._read_from(handle, 3), b"{\n  \"st")
+            self.assertTrue(subprocess_util._read_tail(handle, 5, True).endswith("  \"st"))
+            self.assertEqual(os.lseek(handle.fileno(), 0, os.SEEK_CUR), end)
+
+    def test_a_result_written_in_small_pieces_arrives_whole_while_progress_is_read(self) -> None:
+        document = json.dumps({"status": "ok", "merged_from": 2, "names": [f"disk-{index}" for index in range(20)]}, indent=2)
+        script = (
+            "import os, sys, time\n"
+            "for p in (0, 1, 2, 6):\n"
+            "    os.write(1, f'{p}%\\n'.encode()); time.sleep(0.001)\n"
+            "doc = sys.argv[1]\n"
+            "for i in range(0, len(doc), 7):\n"
+            "    os.write(1, doc[i:i + 7].encode()); time.sleep(0.0003)\n"
+            "os.write(1, b'\\n')\n"
+        )
+        for _ in range(40):
+            result = run_capped(
+                ["python3", "-c", script, document],
+                timeout=20,
+                on_progress=lambda _pct, _idx: None,
+                progress_poll_seconds=0.001,
+            )
+            self.assertEqual(result.stdout, "0%\n1%\n2%\n6%\n" + document + "\n")
 
     def test_progress_prefix_is_unbuffered_not_line_buffered(self) -> None:
         # -oL flushes on newline only, which never arrives mid-transfer for a

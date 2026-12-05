@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import argparse
 
+import requests
+
 from ..compact_help_formatter import CompactHelpFormatter
-from ..exit_codes import INVALID_STATE
+from ..errors import CliStructuredError
+from ..exit_codes import INVALID_STATE, NOT_FOUND
 from ..progress_watch import session_watch_succeeded, watch_session
 from .base import CommandDependencies
 
@@ -20,7 +23,7 @@ class SessionCommands:
             "list",
             help="List sessions.",
             description=(
-                "List sessions, newest first.\n\n"
+                "List sessions, newest first. Old sessions are removed by the limits of abr settings history.\n\n"
                 "Examples:\n"
                 "  abr session list\n"
                 '  abr session list --job "Job-SQL-Server"\n'
@@ -94,13 +97,37 @@ class SessionCommands:
         deps.context.print_output(deps.context.api_client.get("api/v1/sessions", params=params), self._columns())
         return 0
 
+    @staticmethod
+    def _fetch(read, session_id: str):
+        try:
+            return read()
+        except requests.HTTPError as exc:
+            response = exc.response
+            try:
+                body = response.json() if response is not None else None
+            except ValueError:
+                body = None
+            error = body.get("error") if isinstance(body, dict) else None
+            if response is None or response.status_code != 404 or not isinstance(error, dict) or error.get("code") != "session_not_found":
+                raise
+            raise CliStructuredError(
+                code="session_not_found",
+                message=(
+                    f"{str(error.get('message') or f'Session not found: {session_id}').rstrip('.')}. Sessions past the history limits are "
+                    "removed (abr settings history show)."
+                ),
+                exit_code=NOT_FOUND,
+                details={"record_id": session_id},
+            ) from exc
+
     def info(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
         watching = getattr(args, "watch", False)
+        client = deps.context.api_client
         if watching:
-            session = watch_session(deps.context.api_client, args.id)
+            session = self._fetch(lambda: watch_session(client, args.id), args.id)
         else:
-            session = deps.context.api_client.get(f"api/v1/sessions/{args.id}")
+            session = self._fetch(lambda: client.get(f"api/v1/sessions/{args.id}"), args.id)
         deps.context.print_output(session)
         if watching and not session_watch_succeeded(session):
             return INVALID_STATE
@@ -108,7 +135,7 @@ class SessionCommands:
 
     def log(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
-        payload = deps.context.api_client.get(f"api/v1/sessions/{args.id}/log")
+        payload = self._fetch(lambda: deps.context.api_client.get(f"api/v1/sessions/{args.id}/log"), args.id)
         if str(getattr(args, "output", "table")) == "table":
             logs = payload.get("logs") if isinstance(payload, dict) and isinstance(payload.get("logs"), list) else []
             deps.context.print_output(

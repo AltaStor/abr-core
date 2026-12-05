@@ -62,6 +62,7 @@ other role is allowed exactly what it lists.
 | `system.import` | administer | ✓ | – | – | – | – |
 | `system.clock_confirm` | administer | ✓ | – | – | – | – |
 | `system.recycle_bin` | administer | ✓ | – | – | – | – |
+| `system.history` | administer | ✓ | – | – | – | – |
 | `tls.view` | read | ✓ | – | – | – | ✓ |
 | `tls.edit` | administer | ✓ | – | – | – | – |
 | `notification.view` | read | ✓ | – | – | – | ✓ |

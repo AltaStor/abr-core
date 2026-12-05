@@ -64,7 +64,7 @@ class RemoveReplicaVmsTests(unittest.TestCase):
 
     def test_the_replica_and_the_temporary_vms_of_this_job_are_removed(self) -> None:
         self.replica["disks"] = [{"slot": "1000:0", "path": "[ds] sql-01-replica-staging-abcdef12/01-disk-abr-replica-12345678-b.vmdk", "size_bytes": 1, "parent_path": ""}]
-        self.platform.vm("vm-s", "sql-01-replica-staging-11111111", marker=f"abr-replica:{JOB_ID}:s2")
+        self.platform.vm("vm-s", "sql-01-replica-staging-11111111", marker=f"abr-replica:{JOB_ID}:11111111-0000-4000-8000-000000000002")
         self.platform.vm("vm-on", "sql-01-replica-staging-22222222", marker=f"abr-replica:{JOB_ID}:s3", powered_on=True)
         self.platform.vm("vm-other", "other-replica", marker="abr-replica:another-job:s1")
 
@@ -128,8 +128,8 @@ class UnfinishedMarkedVmTests(unittest.TestCase):
     def tearDown(self) -> None:
         TASKS.clear()
 
-    def _vm(self, session: str) -> dict[str, Any]:
-        return {"marker_text": f"note\nabr-replica:{JOB_ID}:{session}"}
+    def _vm(self, session: str, name: str = "sql-01-replica-copy") -> dict[str, Any]:
+        return {"name": name, "marker_text": f"note\nabr-replica:{JOB_ID}:{session}"}
 
     def test_the_session_that_made_the_replica_marks_a_copy_even_without_its_record(self) -> None:
         self.assertFalse(unfinished_marked_vm(self._vm("first"), JOB_ID, "first"))
@@ -143,7 +143,14 @@ class UnfinishedMarkedVmTests(unittest.TestCase):
         TASKS["s3"] = {"id": "s3", "status": "failed"}
 
         self.assertTrue(unfinished_marked_vm(self._vm("s3"), JOB_ID, "first"))
-        self.assertTrue(unfinished_marked_vm(self._vm("s9"), JOB_ID, ""))
+        self.assertTrue(unfinished_marked_vm(self._vm("99999999-aaaa", "sql-01-replica-staging-99999999"), JOB_ID, ""))
+        self.assertTrue(unfinished_marked_vm(self._vm(""), JOB_ID, ""))
+
+    def test_a_vm_marked_by_a_session_no_longer_in_the_history_is_kept_unless_it_is_that_sessions_staging_vm(self) -> None:
+        self.assertFalse(unfinished_marked_vm(self._vm("77777777-aaaa"), JOB_ID, ""))
+        self.assertFalse(unfinished_marked_vm(self._vm("77777777-aaaa", "sql-01-replica-staging-88888888"), JOB_ID, ""))
+        self.assertFalse(unfinished_marked_vm(self._vm("77777777-aaaa", "sql-01-replica-staging-77777777-clone"), JOB_ID, ""))
+        self.assertTrue(unfinished_marked_vm(self._vm("77777777-aaaa", "sql-01-replica-staging-77777777"), JOB_ID, ""))
 
 
 class RunCleanupKeepsCopiesTests(unittest.TestCase):
@@ -158,11 +165,20 @@ class RunCleanupKeepsCopiesTests(unittest.TestCase):
 
     def test_a_clone_of_the_replica_survives_a_run_even_when_the_session_record_is_gone(self) -> None:
         self.platform.vm("vm-clone", "sql-01-replica-clone", marker=f"abr-replica:{JOB_ID}:first")
-        self.platform.vm("vm-left", "sql-01-replica-staging-66666666", marker=f"abr-replica:{JOB_ID}:s6")
+        self.platform.vm("vm-left", "sql-01-replica-staging-66666666", marker=f"abr-replica:{JOB_ID}:66666666-0000-4000-8000-000000000006")
 
         clean_first_run_leftovers(self.job, {"target_datastore": "ds", "replica_name": "sql-01-replica"}, Node(), self.platform, None)
 
         self.assertEqual(self.platform.destroyed, ["vm-left"])
+
+    def test_a_copy_of_an_older_replica_survives_a_run_and_a_replica_delete_once_its_session_left_the_history(self) -> None:
+        self.platform.vm("vm-old-copy", "sql-01-replica-before-move", marker=f"abr-replica:{JOB_ID}:44444444-0000-4000-8000-000000000004")
+
+        clean_first_run_leftovers(self.job, {"target_datastore": "ds", "replica_name": "sql-01-replica"}, Node(), self.platform, None)
+        result = remove_replica_vms(self.job, Node(), self.platform)
+
+        self.assertEqual(self.platform.destroyed, ["vm-r"])
+        self.assertEqual(result["kept_vms"], ["sql-01-replica-before-move"])
 
 
 class DeleteReplicaTests(unittest.TestCase):
