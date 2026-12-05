@@ -3,6 +3,7 @@
 
 """A fake abr-node-helper for the session tests, over the fake shell's own state: run files go to its written, result
 files come from its files, removals go to its removed, and offered secrets to its offered, with each offer in offers.
+Restores to clean go to its cleaned, in the order of its removed, and the answer comes from its leftovers.
 """
 
 from __future__ import annotations
@@ -40,6 +41,14 @@ class FakeHelper:
             if self.shell.files.pop(path, None) is not None:
                 removed.append(path)
         return removed
+
+    def clean_restore(self, base: str) -> dict:
+        self.shell.cleaned = [*getattr(self.shell, "cleaned", []), base]
+        self.shell.removed.append(f"clean-restore {base}")
+        answer = getattr(self.shell, "leftovers", None)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer or {"devices": {"released": [], "kept": {}}, "vm": None}
 
     def offer_secrets(self, base: str, secrets: dict[str, str]) -> FakeOffer:
         offer = FakeOffer()

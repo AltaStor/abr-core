@@ -246,6 +246,12 @@ class NodeHelper:
     def remove_run(self, base: str) -> list[str]:
         return [str(name) for name in self.answer("remove-run", base).get("removed") or []]
 
+    def clean_restore(self, base: str) -> dict[str, Any]:
+        """Releases what a restore's task left behind when it ended without the provider's cleanup, as when it was
+        killed: the NBD devices of the run whose task is gone, with their nbdkit, and the lock "create" of its VM.
+        The answer names the devices released and, by device, why one was kept, and the VM with its lock."""
+        return self.answer("clean-restore", base)
+
     def offer_secrets(self, base: str, secrets: dict[str, str]) -> SecretsOffer:
         """Has the helper keep a run's secrets for its task; returns once they are on offer."""
         channel = self.shell.start(quote_command([*HELPER_COMMAND, "hand-secrets", base]))

@@ -16,6 +16,7 @@ from python.tests.srv.pve.fake_helper import FakeHelper
 from python.srv.plugins.pve import pve_restore
 from python.srv.plugins.pve.pve import PveAccess, restore_metadata, vm_name_problem
 from python.srv.plugins.pve.pve_api import PveApiError
+from python.srv.plugins.pve.node_helper import NodeHelperError
 from python.srv.plugins.pve.ssh import CommandResult
 from python.srv.plugins.pve.pve_restore import (
     PveRestoreError,
@@ -740,6 +741,76 @@ class SessionTests(unittest.TestCase):
             self.run_session(cluster)
         self.assertIn("failed: copy failed", str(caught.exception))
 
+    def _killed_task(self) -> FakeCluster:
+        """PVE's restore task was killed outright while it copied scsi0: the provider released nothing."""
+        cluster = FakeCluster({"status": "stopped", "exitstatus": "unexpected status"})
+        cluster.result = {
+            "run_id": "task-9",
+            "status": "running",
+            "disks": {
+                "drive-efidisk0": {"status": "released", "nbd_device": "/dev/nbd1"},
+                "drive-scsi0": {"status": "serving", "nbd_device": "/dev/nbd0"},
+            },
+        }
+        cluster.log = ["INFO: serving drive-scsi0 from a chain of 3 backups at /dev/nbd0"]
+        return cluster
+
+    def test_what_a_killed_task_left_is_released_before_its_vm_is_removed(self):
+        cluster = self._killed_task()
+        cluster.shell_.leftovers = {
+            "devices": {"released": ["/dev/nbd0"], "kept": {}},
+            "vm": {"vmid": "120", "lock": "create", "unlocked": True, "kept": None},
+        }
+        with self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster)
+        self.assertEqual(
+            str(caught.exception),
+            "The restore to VM 120 on node node1 failed: unexpected status. VM 120 the restore had created was removed",
+        )
+        base = f"restore-9002-{point_ctime(BACKUPS['point-c'])}"
+        self.assertEqual(cluster.shell_.cleaned, [base])
+        removed = cluster.shell_.removed
+        # The run file names the VM to the helper, so it goes afterwards.
+        self.assertIn(f"/run/abr/{base}.json", removed[removed.index(f"clean-restore {base}") :])
+        self.assertIn("The restore task had left NBD device(s) /dev/nbd0 attached on node node1; released them",
+                      self.messages())
+        self.assertIn("The restore task had left VM 120 locked (create); unlocked it", self.messages())
+        self.assertEqual(cluster.api.started[-1][0], f"DELETE /nodes/{NODE}/qemu/120")
+
+    def test_what_the_helper_cannot_release_is_named_with_the_way_to_release_it(self):
+        cluster = self._killed_task()
+        cluster.shell_.leftovers = {
+            "devices": {"released": [], "kept": {"/dev/nbd0": "nbd-client -d failed with exit code 1"}},
+            "vm": {"vmid": "120", "lock": "create", "unlocked": False, "kept": "qm unlock failed with exit code 2"},
+        }
+        with self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster)
+        self.assertIn(
+            "failed: unexpected status. NBD device(s) /dev/nbd0 on node node1 are still attached (/dev/nbd0: nbd-client "
+            "-d failed with exit code 1); detach them as root on the node with nbd-client -d /dev/nbd0; VM 120 on node "
+            "node1 stays locked (create): qm unlock failed with exit code 2",
+            str(caught.exception),
+        )
+
+    def test_without_the_helper_the_devices_still_serving_are_named(self):
+        cluster = self._killed_task()
+        cluster.shell_.leftovers = NodeHelperError(
+            "The node helper on pve1.example.com refused clean-restore: unknown command clean-restore"
+        )
+        with self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster)
+        self.assertIn(
+            "NBD device(s) /dev/nbd0 on node node1 are still attached (the node helper did not release them: The node "
+            "helper on pve1.example.com refused clean-restore: unknown command clean-restore); detach them as root on "
+            "the node with nbd-client -d /dev/nbd0",
+            str(caught.exception),
+        )
+
+    def test_a_restore_that_succeeds_leaves_nothing_to_release(self):
+        cluster = FakeCluster()
+        self.run_session(cluster)
+        self.assertEqual(getattr(cluster.shell_, "cleaned", []), [])
+
     def test_a_stop_stops_the_task_and_removes_the_vm(self):
         cluster = FakeCluster({"status": "stopped", "exitstatus": "interrupted by signal"})
         cluster.stop_during_task = True
@@ -748,6 +819,7 @@ class SessionTests(unittest.TestCase):
             with self.assertRaisesRegex(TaskStopRequested, "VM 120 the restore had created was removed"):
                 self.run_session(cluster)
         self.assertTrue(cluster.stopped_by_task)
+        self.assertEqual(cluster.shell_.cleaned, [f"restore-9002-{point_ctime(BACKUPS['point-c'])}"])
         self.assertEqual(cluster.api.started[-1][0], f"DELETE /nodes/{NODE}/qemu/120")
 
     def test_a_stop_before_the_task_starts_leaves_nothing_to_undo(self):

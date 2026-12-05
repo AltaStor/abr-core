@@ -96,6 +96,7 @@ shared `authorized_keys`, so every node has it, also before the package is insta
 | `version`, `package-status` | The helper's version, the installed package's, and whether the package is current |
 | `install-package` | Installs the abr-pve-backup package that comes on its input, with `apt`; any other package is refused |
 | `put-run`, `get-result`, `remove-run` | Writes a run file to `/run/abr`, reads a result file, removes a run's files; only names of runs |
+| `clean-restore` | Releases what a restore's task left behind when it was killed: the NBD devices of the run, their nbdkit, and the lock `create` of the run's VM, once no task works on it |
 | `hand-secrets` | Keeps a run's secrets in memory and hands them once to the PVE task the run file names |
 | `nbd-devices` | How many kernel NBD devices the node has and how many are in use |
 | `cluster-info` | The cluster's members, SSH host keys and API certificates from `/etc/pve`, and the node's public host keys |
@@ -234,7 +235,11 @@ Before anything is written the restore checks that the node is in the cluster an
 NBD device (the package gives each node 64, and a restore holds one while PVE copies a disk), that every target storage
 holds VM disks on that node and is active, and that every mapped bridge exists there. A restore that fails or is
 stopped removes the VM it had created; when PVE has removed that VM itself, the session says so, and it asks to remove
-by hand only what is really left on the node, the VM or the volumes it names. When PVE cannot copy a disk (`copy failed`, `qemu-img convert ... failed`), the
+by hand only what is really left on the node, the VM or the volumes it names. A restore task killed outright (the OOM
+killer, `kill -9`) runs none of the provider's cleanup and leaves the kernel NBD devices it read from attached and the
+VM locked `create`, which the inventory's token cannot remove; the node helper releases the devices of that run and
+unlocks the VM first, the session log says so, and the session names a device it could not release with the
+`nbd-client -d` command that does. When PVE cannot copy a disk (`copy failed`, `qemu-img convert ... failed`), the
 backup server checks the backups of that restore point's chain on the appliance, as `abr backup verify` does, and when
 one fails its CRC32C check the session says the backup data is damaged, names the backup, the disk and the restore
 point, and gives PVE's own message after it.
@@ -346,6 +351,7 @@ task takes them, and then in the processes that use them.
 | `lvcreate ... vm-<vmid>-fleece-0 ... already exists`, after `Block device drive-...-fleecing is in use` in the PVE task log | A vzdump task of the VM was killed outright (SIGKILL, out of memory) and left its fleecing images attached to the VM, which PVE's own clean-up does not detach for a backup provider. Unlock the VM (`qm unlock <vmid>`) and stop and start it; the next backup removes the images |
 | `Fleecing storage ... has ... free` | Free room on that storage, or give the job another one |
 | `All ... kernel NBD devices of node ... are in use` | Too many restores at once on that node, or other NBD users; run the restore when one has ended |
+| `NBD device(s) ... on node ... are still attached` | A restore task was killed and the node helper could not release its device: run the `nbd-client -d` command the message gives, as root on the node. Until then LVM commands on the node may hang on the device |
 | `cannot name a Proxmox VE VM` | Choose a name of letters, digits and hyphens, in parts separated by dots |
 | `Storage ... does not hold VM disks on node ...` | Restore to a storage that holds VM disks on that node and is enabled there |
 | `would land on bridge ..., which node ... does not have` | Map the adapter to a bridge of the target node with `--network-map` or `--nic-network` |

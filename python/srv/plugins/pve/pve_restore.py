@@ -10,7 +10,9 @@
 3. Write the run file /run/abr/restore-<vmid>-<ctime>.json on the target node over SSH, and start the restore with the
    inventory's API token: as a new VM with new MAC addresses, or over the source VM, which is stopped first. The
    provider serves each disk's chain with nbdkit, and PVE copies it to a new volume with qemu-img.
-4. Follow the task. A restore to a new VM that fails leaves an empty VM behind, which is destroyed.
+4. Follow the task. A restore to a new VM that fails leaves an empty VM behind, which is destroyed. A task killed
+   outright, by the OOM killer or kill -9, also leaves the kernel NBD devices it read from and the VM locked "create",
+   which the inventory's token cannot remove; the node helper releases both first.
 
 PVE removes the disks of a VM it restores over before it writes the restored ones, so a failed in-place restore
 leaves that VM without them. The task runs in pvedaemon and does not depend on abr-core: its UPID is kept with the
@@ -484,6 +486,61 @@ def _read_result(shell: NodeShell, vmid: str, ctime: int, run_id: str) -> dict[s
     return result if isinstance(result, dict) and str(result.get("run_id") or "") == run_id else None
 
 
+def _serving_devices(result: Mapping[str, Any] | None) -> list[str]:
+    """The NBD devices of the disks the provider had not released yet, by the result file."""
+    disks = (result or {}).get("disks")
+    if not isinstance(disks, dict):
+        return []
+    return sorted(
+        {
+            str(disk["nbd_device"])
+            for disk in disks.values()
+            if isinstance(disk, dict) and disk.get("status") == "serving" and disk.get("nbd_device")
+        }
+    )
+
+
+def _devices_left(node: str, devices: list[str], why: str) -> str:
+    commands = "; ".join(f"nbd-client -d {device}" for device in devices)
+    return (
+        f"NBD device(s) {', '.join(devices)} on node {node} are still attached ({why}); detach them as root on the node "
+        f"with {commands}"
+    )
+
+
+def clean_restore(
+    shell: NodeShell, node: str, base: str, result: dict[str, Any] | None, emit: Callable[..., None]
+) -> str:
+    """Has the node helper release what a restore's task left behind when it ended without the provider's cleanup, as
+    when it was killed: the NBD devices it read from, with their nbdkit, and the lock "create" of its VM, which the
+    inventory's token may not skip. Returns what is still left on the node, or an empty text."""
+    try:
+        answer = shell.helper.clean_restore(base)
+    except (SshError, OSError) as exc:
+        logger.warning("Could not release what restore %s left on %s: %s", base, shell.address, exc)
+        devices = _serving_devices(result)
+        return _devices_left(node, devices, f"the node helper did not release them: {exc}") if devices else ""
+    devices = answer.get("devices") if isinstance(answer.get("devices"), dict) else {}
+    released = [str(device) for device in devices.get("released") or []]
+    kept = devices.get("kept") if isinstance(devices.get("kept"), dict) else {}
+    vm = answer.get("vm") if isinstance(answer.get("vm"), dict) else {}
+    if released:
+        emit(
+            "finalize",
+            90,
+            f"The restore task had left NBD device(s) {', '.join(released)} attached on node {node}; released them",
+        )
+    if vm.get("unlocked"):
+        emit("finalize", 90, f"The restore task had left VM {vm.get('vmid')} locked ({vm.get('lock')}); unlocked it")
+    left = []
+    if kept:
+        reasons = "; ".join(f"{device}: {reason}" for device, reason in sorted(kept.items()))
+        left.append(_devices_left(node, sorted(str(device) for device in kept), reasons))
+    if vm.get("kept"):
+        left.append(f"VM {vm.get('vmid')} on node {node} stays locked ({vm.get('lock')}): {vm['kept']}")
+    return "; ".join(left)
+
+
 def _failure(status: dict[str, Any], result: dict[str, Any] | None, errors: list[str]) -> str:
     """Why a restore failed: the task's own error, which carries the provider's reason, and an error line of the task
     log that tells more. PVE's note that it left the VM behind is not one: abr-core removes that VM."""
@@ -941,6 +998,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
     node = ""
     target_vmid = ""
     created = False
+    left_on_node = ""
     run_state: dict[str, Any] = {}
     left_out: set[str] = set()
     original_config: dict[str, Any] | None = None
@@ -1187,6 +1245,9 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                 )
                 _record_run(progress_callback, run_state)
                 result = _read_result(shell, source_vmid, ctime, str(run_state.get("run_id") or task_id))
+                # Before the run files go: the helper finds the run's VM by them.
+                if not task_succeeded(status):
+                    left_on_node = clean_restore(shell, node, run_base(source_vmid, ctime), result, emit)
                 _remove_run_files(shell, source_vmid, ctime)
             finally:
                 if offer is not None:
@@ -1199,14 +1260,16 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                     if mode == "in_place"
                     else ""
                 )
+                left = f". {left_on_node}" if left_on_node else ""
                 if stopped():
-                    raise TaskStopRequested("Session stop requested" + note)
+                    raise TaskStopRequested("Session stop requested" + note + left)
                 reason = _failure(status, result, log.errors)
                 damage = damaged_layer(repository, chains, encryption_key, emit) if copy_failed(reason, log.errors) else None
                 raise PveRestoreError(
                     f"The restore to VM {target_vmid} on node {node} failed: "
                     + (f"{damage}. PVE reported: {reason}" if damage else reason)
                     + note
+                    + left
                 )
             for warning in (result or {}).get("warnings") or []:
                 emit("finalize", 91, f"The provider warned: {warning}", log_level="warn")
