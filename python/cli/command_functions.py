@@ -35,6 +35,7 @@ COMMAND_FUNCTIONS: dict[str, str] = {
     "repo share add": "repository.edit",
     "repo share del": "repository.edit",
     "repo share check": "repository.verify",
+    "repo share protect": "repository.edit",
     "repo list": "repository.view",
     "repo info": "repository.view",
     "repo edit": "repository.edit",

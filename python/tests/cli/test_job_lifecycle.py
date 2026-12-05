@@ -1021,8 +1021,20 @@ class JobEngineLifecycleTests(unittest.TestCase):
         REPOSITORIES.clear()
         RESOURCES_BY_HV.clear()
         TASKS.clear()
-        REPOSITORIES["repo-1"] = {"id": "repo-1", "name": "Repo One", "type": "smb", "metadata": {"server": "nas.example", "share": "backups"}, "path": "/tmp/repo-1"}
-        REPOSITORIES["repo-2"] = {"id": "repo-2", "name": "Repo Two", "type": "smb", "metadata": {"server": "nas.example", "share": "backups"}, "path": "/tmp/repo-2"}
+        REPOSITORIES["repo-1"] = {
+            "id": "repo-1",
+            "name": "Repo One",
+            "type": "smb",
+            "metadata": {"server": "nas.example", "share": "backups", "username": "NAS\\backup", "password": "secret"},
+            "path": "/tmp/repo-1",
+        }
+        REPOSITORIES["repo-2"] = {
+            "id": "repo-2",
+            "name": "Repo Two",
+            "type": "smb",
+            "metadata": {"server": "nas.example", "share": "backups", "username": "NAS\\backup", "password": "secret"},
+            "path": "/tmp/repo-2",
+        }
         self.inventory = abr_v41.create_inventory_record(
             {
                 "name": "vcenter-main",

@@ -57,6 +57,7 @@ from ...core.server_defaults import env_int
 from ...core.subprocess_util import ProcessCancelled
 from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...core.utils import utc_now
+from ...services import session_lock
 from ...services.backup_mode import encryption_changed_since_last_backup, resolve_job_backup_mode
 from ..vcenter.vcenter_backup import (
     VCenterBackupError,
@@ -348,6 +349,7 @@ def _remove_left_session_data(
 
 
 def _make_task_root(repository: dict[str, Any], task_root: Path) -> None:
+    """Make the session folder through this server's own mount, and in lock mode open it for the host account."""
     try:
         ensure_private_directory(task_root)
     except OSError as exc:
@@ -355,6 +357,24 @@ def _make_task_root(repository: dict[str, Any], task_root: Path) -> None:
         if error is None:
             raise
         raise error from exc
+    try:
+        session_lock.open_task_session(repository, task_root)
+    except session_lock.SessionLockError as exc:
+        raise HyperVBackupError(str(exc)) from exc
+
+
+def _lock_session(
+    repository: dict[str, Any], task_root: Path, warnings: list[str], progress_callback: ProgressCallback, vm_name: str
+) -> dict[str, Any] | None:
+    """Lock a written session against the host account; a lock that fails keeps the backup with a warning."""
+    state = session_lock.lock_task_session(repository, task_root)
+    warning = session_lock.lock_warning(state)
+    if warning:
+        warnings.append(warning)
+        _warn(progress_callback, "finalize", 96, warning, code="session_lock_failed", vm_name=vm_name)
+    elif session_lock.lock_message(state):
+        _emit(progress_callback, "finalize", 96, str(session_lock.lock_message(state)))
+    return state
 
 
 def lost_host(exc: BaseException) -> HyperVUnreachableError | None:
@@ -650,6 +670,7 @@ def run_hyperv_backup(
     try:
         repository = vhdx_tool.for_hyperv_host(repository, connection["host"])
         vhdx_tool.ensure_hyperv_repository(repository)
+        vhdx_tool.ensure_hosts_account(repository)
     except vhdx_tool.VhdxToolError as exc:
         raise HyperVBackupError(str(exc)) from exc
     destination_root, task_root, abr_path = _resolve_backup_storage_layout(
@@ -718,7 +739,15 @@ def run_hyperv_backup(
             tool_path = node.ensure_disk_tool(source_node)
             _emit(progress_callback, "prepare", 10, f"abr-vhdx-tool is ready on {source_node} at {tool_path}")
             _check_repository_access(
-                node, source_node, storage_args, storage_env, repository_label, task_id, progress_callback, repository
+                node,
+                source_node,
+                storage_args,
+                storage_env,
+                repository_label,
+                task_id,
+                progress_callback,
+                repository,
+                session=task_root,
             )
 
             # A checkpoint can only be application consistent when there is
@@ -988,6 +1017,7 @@ def run_hyperv_backup(
                     f"The backup of {vm_name} was written but could not be flushed to stable storage in "
                     f"{task_root}: {exc}. It is not kept, so a crash cannot leave a restore point with empty files."
                 ) from exc
+            session_lock_state = _lock_session(repository, task_root, warnings, progress_callback, vm_name)
 
         if not stop_requested_after_completion and cancel_requested(task_id):
             stop_requested_after_completion = True
@@ -1043,6 +1073,7 @@ def run_hyperv_backup(
             "storage_mode": _storage_mode(repository),
             "repository_storage_path": abr_path,
             "immutability_generation": immutability_generation,
+            "session_lock": session_lock_state,
             "vm_config": vm_config,
             "disk_count": len(disk_outputs),
             "disks": disk_outputs,
@@ -1098,7 +1129,14 @@ def _check_repository_access(
     task_id: str,
     progress_callback: ProgressCallback,
     repository: dict[str, Any] | None = None,
+    *,
+    session: Path | None = None,
 ) -> None:
+    def refused(message: str) -> HyperVBackupError:
+        """In lock mode the tool's own words do not say why: find it out by writing into the session as the host."""
+        problem = session_lock.host_access_problem(repository, session) if session is not None else None
+        return HyperVBackupError(f"{message}. The cause: {problem}" if problem else message)
+
     def tool(args: list[str]) -> tuple[bool, str]:
         run = node.run_disk_tool(
             source_node,
@@ -1120,12 +1158,12 @@ def _check_repository_access(
             f"did not answer (a network error). Check the network between {source_node} and the S3 storage"
         )
     if not reached:
-        raise HyperVBackupError(f"{source_node} cannot reach repository {repository_label}: {detail}")
+        raise refused(f"{source_node} cannot reach repository {repository_label}: {detail}")
     if isinstance(repository, dict) and not is_s3_repository(repository):
         source = f"{node.ensure_host_bundle(source_node)}\\{WRITE_CHECK_SOURCE}"
         written, detail = tool(["meta_save", "--json", "--name", WRITE_CHECK_NAME, *storage_args, "--source", source])
         if not written:
-            raise HyperVBackupError(_cannot_write_message(repository, storage_env, source_node, repository_label, detail))
+            raise refused(_cannot_write_message(repository, storage_env, source_node, repository_label, detail))
         removed, detail = tool(["remove", "--json", "--force", "--name", WRITE_CHECK_NAME, *storage_args])
         if not removed:
             logger.warning("Could not remove the write check %s from %s: %s", WRITE_CHECK_NAME, repository_label, detail)
@@ -1144,10 +1182,9 @@ def _cannot_write_message(
         return f"{source_node} cannot write to repository {repository_label}: {out_of_space_message(repository, free)}"
     share = str(storage_env.get("ABR_SMB_SHARE") or vhdx_tool.windows_share(repository) or repository.get("path") or "")
     account = str(storage_env.get("ABR_SMB_USER") or "")
-    who = f"the account {account}" if account else "the account of the Hyper-V inventory"
     return (
-        f"{source_node} can read repository {repository_label} but cannot write to it: {who} has no write access "
-        f"to {share}. Give it write access to the share, or set an account that has it ({detail})"
+        f"{source_node} can read repository {repository_label} but cannot write to it: the account {account} has no "
+        f"write access to {share}. Give it write access to the share, or set an account that has it ({detail})"
     )
 
 

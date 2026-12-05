@@ -197,12 +197,15 @@ class BackupCommands:
                     "gfs": ",".join(
                         mark for mark, held in (point.get("gfs_marks") or {}).items() if held
                     ),
+                    "session_lock_state": (point.get("session_lock") or {}).get("state") or "",
                 }
                 for point in restore_points
             ]
             columns = RESTORE_POINT_COLUMNS
+            if any(point.get("session_lock") for point in restore_points):
+                columns = [*columns, ("session_lock_state", "SESSION LOCK")]
             if any(point.get("purge_after") for point in restore_points):
-                columns = [*RESTORE_POINT_COLUMNS, ("purge_after", "IN RECYCLE BIN UNTIL")]
+                columns = [*columns, ("purge_after", "IN RECYCLE BIN UNTIL")]
             deps.context.print_output(rows, columns)
         return 0
 

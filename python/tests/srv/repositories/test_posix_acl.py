@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
+from __future__ import annotations
+
+import errno
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from python.srv.services import posix_acl
+from python.srv.services.posix_acl import EXECUTE, READ, RWX, RX, USER, WRITE, PosixAclError, ProbeFailed
+
+SHARE = "nobody"
+
+
+def _uid() -> int:
+    return pwd.getpwnam(SHARE).pw_uid
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+def _keeps_acls(folder: Path) -> bool:
+    try:
+        posix_acl.check_support(folder)
+    except PosixAclError:
+        return False
+    return True
+
+
+class _AclCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.base = Path(tempfile.mkdtemp(prefix="abr-posix-acl-"))
+        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+        if not _keeps_acls(self.base):
+            self.skipTest("the file system of the temporary folder does not keep POSIX ACLs")
+        self.root = self.base / "repository"
+        self.chain = self.root / "web"
+        self.session = self.chain / "task-1"
+        for folder in (self.root, self.chain, self.session):
+            folder.mkdir()
+            os.chmod(folder, 0o750)
+
+    def share_rights(self, path: Path, *, default: bool = False) -> int:
+        acl = posix_acl.default_acl(path) if default else posix_acl.access_acl(path)
+        return acl.rights_of(_uid())
+
+    def write_as_samba(self, path: Path, *, folder: bool = False) -> None:
+        """An item made in the session as Samba makes it, with its create or directory mask."""
+        if folder:
+            path.mkdir(mode=0o770)
+        else:
+            os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o660))
+
+
+class AclFormTests(unittest.TestCase):
+    def test_the_kernel_form_is_read_back_as_written(self) -> None:
+        acl = posix_acl.Acl.of_mode(0o750).setting(USER, RX, 1009).setting(posix_acl.MASK, RX)
+
+        self.assertEqual(posix_acl.Acl.parse(acl.blob()), acl)
+        self.assertEqual(acl.text(), "u::rwx,u:1009:r-x,g::r-x,m::r-x,o::---")
+
+    def test_a_named_entry_counts_only_within_the_mask(self) -> None:
+        acl = posix_acl.Acl.of_mode(0o750).setting(USER, RWX, 1009).setting(posix_acl.MASK, READ)
+
+        self.assertEqual(acl.rights_of(1009), READ)
+        self.assertEqual(acl.rights_of(1010), 0)
+
+    def test_something_else_than_an_acl_is_refused(self) -> None:
+        with self.assertRaises(PosixAclError):
+            posix_acl.Acl.parse(b"\x01\x00")
+
+
+class SessionTests(_AclCase):
+    def test_an_open_session_lets_the_share_account_write_into_it_and_into_what_is_made_there(self) -> None:
+        posix_acl.open_session(self.session, SHARE)
+
+        self.assertEqual(_mode(self.session), 0o2770)
+        self.assertTrue(posix_acl.is_open(self.session, SHARE))
+        self.assertEqual(self.share_rights(self.session, default=True), RWX)
+        self.write_as_samba(self.session / "disk0.abrd")
+        self.assertEqual(self.share_rights(self.session / "disk0.abrd") & WRITE, WRITE)
+
+    def test_a_locked_session_keeps_read_for_the_share_account_and_the_modes_this_server_wants(self) -> None:
+        posix_acl.open_session(self.session, SHARE)
+        self.write_as_samba(self.session / "sub", folder=True)
+        for name in ("disk0.abrd", "disk0.abri", "sub/part.bin"):
+            self.write_as_samba(self.session / name)
+
+        report = posix_acl.lock_session(self.session, SHARE)
+
+        self.assertEqual((report.items, report.changed), (5, 5))
+        self.assertFalse(posix_acl.is_open(self.session, SHARE))
+        for folder in (self.session, self.session / "sub"):
+            self.assertEqual((_mode(folder), self.share_rights(folder)), (0o2750, RX))
+            self.assertEqual(self.share_rights(folder, default=True), RX)
+        for name in ("disk0.abrd", "disk0.abri", "sub/part.bin"):
+            self.assertEqual((_mode(self.session / name), self.share_rights(self.session / name)), (0o640, READ))
+
+    def test_a_second_lock_changes_nothing(self) -> None:
+        posix_acl.open_session(self.session, SHARE)
+        self.write_as_samba(self.session / "disk0.abrd")
+        posix_acl.lock_session(self.session, SHARE)
+
+        self.assertEqual(posix_acl.lock_session(self.session, SHARE).changed, 0)
+
+    def test_what_getfacl_shows_of_a_locked_file(self) -> None:
+        if shutil.which("getfacl") is None:
+            self.skipTest("getfacl is not installed")
+        posix_acl.open_session(self.session, SHARE)
+        self.write_as_samba(self.session / "disk0.abrd")
+        posix_acl.lock_session(self.session, SHARE)
+
+        shown = subprocess.run(
+            ["getfacl", "-c", "-n", "-p", str(self.session / "disk0.abrd")], capture_output=True, text=True, check=True
+        ).stdout
+
+        self.assertIn(f"user:{_uid()}:r--", shown)
+        self.assertIn("mask::r--", shown)
+
+    def test_an_item_this_server_does_not_own_fails_the_lock_by_name(self) -> None:
+        posix_acl.open_session(self.session, SHARE)
+        self.write_as_samba(self.session / "disk0.abrd")
+
+        with patch.object(posix_acl.os, "geteuid", return_value=os.geteuid() + 1), self.assertRaises(
+            PosixAclError
+        ) as raised:
+            posix_acl.lock_session(self.session, SHARE)
+
+        message = str(raised.exception)
+        self.assertTrue(message.startswith(f"The session is not locked: {self.session}: it belongs to "))
+        self.assertIn(f"; {self.session / 'disk0.abrd'}: it belongs to ", message)
+
+    def test_an_unknown_share_account_is_named(self) -> None:
+        with self.assertRaisesRegex(PosixAclError, "there is no system account abr-smb-nobody9 on this server"):
+            posix_acl.open_session(self.session, "abr-smb-nobody9")
+
+
+class RepositoryFolderTests(_AclCase):
+    def test_protecting_a_folder_locks_every_session_in_it_and_what_is_made_later(self) -> None:
+        (self.session / "disk0.abrd").write_bytes(b"x")
+        os.chmod(self.session / "disk0.abrd", 0o640)
+
+        changed = posix_acl.protect_tree(self.root, SHARE)
+
+        self.assertEqual(changed, 4)
+        self.assertEqual(self.share_rights(self.root), RX)
+        self.assertEqual(self.share_rights(self.session / "disk0.abrd"), READ)
+        later = self.chain / "task-2"
+        later.mkdir()
+        self.assertEqual(self.share_rights(later) & WRITE, 0)
+        self.assertEqual(posix_acl.protect_tree(self.root, SHARE), 0)
+
+    def test_releasing_a_folder_leaves_it_as_it_was_before_with_sessions_written_while_protected(self) -> None:
+        before = {path: _mode(path) for path in (self.root, self.chain)}
+        posix_acl.protect_tree(self.root, SHARE)
+        posix_acl.open_session(self.session, SHARE)
+        self.write_as_samba(self.session / "disk0.abrd")
+        posix_acl.lock_session(self.session, SHARE)
+
+        posix_acl.release_tree(self.root, SHARE)
+
+        self.assertEqual({path: _mode(path) for path in before}, before)
+        self.assertEqual((_mode(self.session), _mode(self.session / "disk0.abrd")), (0o2750, 0o640))
+        for path in (self.root, self.chain, self.session, self.session / "disk0.abrd"):
+            self.assertIsNone(posix_acl.access_acl(path).get(USER, _uid()))
+        self.assertIsNone(posix_acl.default_acl(self.root))
+
+    def test_a_file_system_without_acls_is_refused_by_name(self) -> None:
+        refusal = OSError(errno.EOPNOTSUPP, "Operation not supported")
+        with patch.object(posix_acl.os, "setxattr", side_effect=refusal), self.assertRaises(PosixAclError) as raised:
+            posix_acl.check_support(self.root)
+
+        self.assertIn("does not keep POSIX ACLs (ext4 and XFS do, ZFS with acltype=posixacl)", str(raised.exception))
+        self.assertEqual(list(self.root.glob(".abr-acl-check-*")), [])
+
+
+class PassageTests(_AclCase):
+    def closed(self) -> list[Path]:
+        return [parent for parent in self.root.parents if not os.stat(parent).st_mode & stat.S_IXOTH]
+
+    def test_the_share_account_may_pass_through_the_folders_above_that_others_may_not(self) -> None:
+        closed = self.closed()
+
+        granted = posix_acl.grant_passage(self.root, SHARE)
+
+        self.assertEqual(granted, [str(parent) for parent in closed])
+        for parent in closed:
+            self.assertEqual(self.share_rights(parent), EXECUTE)
+        posix_acl.revoke_passage(granted, SHARE)
+        for parent in closed:
+            self.assertIsNone(posix_acl.access_acl(parent).get(USER, _uid()))
+
+    def test_a_folder_of_another_owner_that_others_may_not_pass_is_refused_with_the_command(self) -> None:
+        closed = self.base
+        os.chmod(closed, 0o750)
+        real_stat = os.stat
+
+        def stat_as_root(path, *args, **kwargs):
+            status = real_stat(path, *args, **kwargs)
+            if Path(path) == closed:
+                return os.stat_result((status.st_mode, *status[1:4], 0, *status[5:]))
+            return status
+
+        with patch.object(posix_acl.os, "stat", side_effect=stat_as_root), self.assertRaises(PosixAclError) as raised:
+            posix_acl.grant_passage(self.root, SHARE)
+
+        self.assertIn(f"may not pass through {closed}, which belongs to root", str(raised.exception))
+        self.assertIn(f"setfacl -m u:{SHARE}:x {closed} as root", str(raised.exception))
+        self.assertIsNone(posix_acl.access_acl(closed).get(USER, _uid()))
+
+
+class _Samba:
+    """smbclient against a protected share, run by this test's account: each operation is allowed only when the share
+    account's ACL entries allow it, and is then done on the folder as Samba would, with its create masks."""
+
+    def __init__(self, root: Path, *, force_user: bool = False, refuse_writes: bool = False) -> None:
+        self.root = root
+        self.force_user = force_user
+        self.refuse_writes = refuse_writes
+        self.done: list[str] = []
+
+    def may(self, path: Path, bits: int) -> bool:
+        if self.force_user:
+            return True
+        for folder in [self.root, *reversed(path.parents)]:
+            if self.root in folder.parents or folder == self.root:
+                if folder != path and not posix_acl.access_acl(folder).rights_of(_uid()) & EXECUTE:
+                    return False
+        return posix_acl.access_acl(path).rights_of(_uid()) & bits == bits
+
+    def __call__(self, commands: str) -> str | None:
+        for command in commands.split(";"):
+            verb, *names = [quoted or bare for quoted, bare in re.findall(r'"([^"]*)"|(\S+)', command)]
+            refusal = self.run(verb, names)
+            if refusal:
+                return f"NT_STATUS_ACCESS_DENIED {verb}"
+            self.done.append(verb)
+        return None
+
+    def run(self, verb: str, names: list[str]) -> bool:
+        def local(name: str) -> Path:
+            return self.root.joinpath(*name.split("\\"))
+
+        target = local(names[-1] if verb in ("put", "mkdir", "del", "rmdir") else names[0])
+        writes = self.may(target.parent, WRITE | EXECUTE) and not self.refuse_writes
+        if verb == "put":
+            if target.exists():
+                if not self.may(target, WRITE) or self.refuse_writes:
+                    return True
+            elif not writes:
+                return True
+            descriptor = os.open(target, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o660)
+            os.write(descriptor, Path(names[0]).read_bytes())
+            os.close(descriptor)
+        elif verb == "mkdir":
+            if not writes:
+                return True
+            target.mkdir(mode=0o770)
+        elif verb == "get":
+            if not self.may(target, READ):
+                return True
+            Path(names[1]).write_bytes(target.read_bytes())
+        elif verb in ("del", "rmdir"):
+            if not writes:
+                return True
+            target.rmdir() if verb == "rmdir" else target.unlink()
+        elif verb == "rename":
+            if not writes:
+                return True
+            target.rename(local(names[1]))
+        return False
+
+
+class ProbeTests(_AclCase):
+    def setUp(self) -> None:
+        super().setUp()
+        posix_acl.protect_tree(self.root, SHARE)
+
+    def test_a_protected_share_passes_and_the_probe_is_removed(self) -> None:
+        samba = _Samba(self.root)
+
+        report = posix_acl.probe_share(self.root, SHARE, samba)
+
+        self.assertIsNone(report.left)
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["web"])
+        self.assertEqual(samba.done, ["put", "mkdir", "get"])
+
+    def test_a_share_samba_still_serves_as_this_servers_account_is_refused(self) -> None:
+        with self.assertRaises(ProbeFailed) as raised:
+            posix_acl.probe_share(self.root, SHARE, _Samba(self.root, force_user=True))
+
+        self.assertIn("can write into the repository's folder", str(raised.exception))
+        self.assertIn("(force user)", str(raised.exception))
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["web"])
+
+    def test_a_share_that_cannot_write_into_an_open_session_names_the_samba_settings(self) -> None:
+        with self.assertRaises(ProbeFailed) as raised:
+            posix_acl.probe_share(self.root, SHARE, _Samba(self.root, refuse_writes=True))
+
+        self.assertIn("cannot write into a session opened for it (NT_STATUS_ACCESS_DENIED put)", str(raised.exception))
+        self.assertIn("without force user and with inherit acls = yes", str(raised.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

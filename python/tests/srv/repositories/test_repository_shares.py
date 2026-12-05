@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import pwd
 import socket
 import stat
 import subprocess
@@ -21,7 +22,7 @@ from python.srv.brokers import broker_core, shares_broker
 from python.srv.core import broker_client, credential_encryption, mongo_db_wrapper
 from python.srv.core.mongo_db_wrapper import HYPERVISORS, JOBS, REPOSITORIES, TASKS
 from python.srv.plugins.hyperv import vhdx_tool
-from python.srv.services import abr_v41, rbac, repository_shares, share_mount
+from python.srv.services import abr_v41, posix_acl, rbac, repository_shares, session_lock, share_mount
 from python.srv.services.api_errors import ApiError
 from python.tests.srv.brokers.fake_samba import SMB_CONF_TEXT, current_user, make_system
 from python.tests.srv.rbac.rbac_case import RbacApiCase
@@ -462,6 +463,180 @@ class InUseTests(_SharesCase):
         self.task("t-1", status="queued", parameters={"repository_id": self.repository["id"]})
 
         self.assertEqual(self.refused(self.unshare).code, "repository_share_busy")
+
+
+class ProtectTests(_SharesCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.share()
+        if not self.keeps_acls():
+            self.skipTest("the file system of the temporary folder does not keep POSIX ACLs")
+        self.uid = pwd.getpwnam("nobody").pw_uid
+        account = patch.object(posix_acl, "account_id", return_value=self.uid)
+        account.start()
+        self.addCleanup(account.stop)
+        check = patch.object(repository_shares, "check_share", return_value={"checked": True, "message": "Probed."})
+        self.check = check.start()
+        self.addCleanup(check.stop)
+        lock_pass = patch.object(session_lock, "request_lock_pass")
+        self.lock_pass = lock_pass.start()
+        self.addCleanup(lock_pass.stop)
+        self.broker.calls.clear()
+
+    def keeps_acls(self) -> bool:
+        try:
+            posix_acl.check_support(self.folder)
+        except posix_acl.PosixAclError:
+            return False
+        return True
+
+    def protect(self, protected: bool = True) -> dict:
+        return repository_shares.protect_share(self.stored(), protected)
+
+    def share_entry(self, path: Path):
+        return posix_acl.access_acl(path).get(posix_acl.USER, self.uid)
+
+    def test_protecting_gives_the_account_read_moves_the_share_and_locks_the_sessions_in_the_background(self) -> None:
+        session = self.folder / "web" / "task-1"
+        session.mkdir(parents=True)
+        (session / "disk0.abrd").write_bytes(b"x")
+
+        result = self.protect()
+
+        metadata = self.stored()["metadata"]
+        self.assertEqual(
+            self.broker.calls,
+            [("protect-share", {"share": metadata["share"], "user": metadata["username"], "protected": "yes"})],
+        )
+        self.assertTrue(result["protected"])
+        self.assertTrue(metadata["share_protected"])
+        self.assertEqual(self.share_entry(session / "disk0.abrd").perm, posix_acl.READ)
+        self.assertEqual(self.share_entry(self.folder).perm, posix_acl.RX)
+        self.assertIn("may write only into the session of a running backup", result["message"])
+        self.assertTrue(result["message"].endswith("Probed."))
+        self.check.assert_called_once()
+        self.lock_pass.assert_called_once_with()
+
+    def test_a_share_that_fails_its_check_is_put_back_as_it_was(self) -> None:
+        self.check.side_effect = repository_shares._check_failed("\\\\host\\abr-x$ does not lock sessions: refused")
+
+        error = self.refused(self.protect)
+
+        self.assertEqual((error.status_code, error.code), (409, "repository_share_check_failed"))
+        self.assertTrue(error.message.endswith("does not lock sessions: refused. Local-Repo-1 is left unprotected"))
+        self.assertEqual([arguments["protected"] for _, arguments in self.broker.calls], ["yes", "no"])
+        self.assertNotIn("share_protected", self.stored()["metadata"])
+        self.assertIsNone(self.share_entry(self.folder))
+
+    def test_a_file_system_without_acls_is_refused_before_samba_is_touched(self) -> None:
+        refusal = posix_acl.PosixAclError("the file system of /srv does not keep POSIX ACLs")
+        with patch.object(posix_acl, "check_support", side_effect=refusal):
+            error = self.refused(self.protect)
+
+        self.assertEqual((error.status_code, error.code), (409, "repository_share_not_protected"))
+        self.assertIn("Local-Repo-1 cannot be protected: the file system of /srv does not keep", error.message)
+        self.assertEqual(self.broker.calls, [])
+
+    def test_the_way_back_moves_the_share_first_and_takes_the_entries_off_with_a_warning(self) -> None:
+        self.protect()
+        self.broker.calls.clear()
+
+        result = self.protect(False)
+
+        self.assertEqual([arguments["protected"] for _, arguments in self.broker.calls], ["no"])
+        self.assertFalse(result["protected"])
+        self.assertIsNone(self.share_entry(self.folder))
+        self.assertIn("are no longer protected", result["warnings"][0])
+
+    def test_protection_waits_for_the_sessions_that_use_the_repository(self) -> None:
+        TASKS["t-1"] = {"id": "t-1", "status": "running", "parameters": {"repository_id": self.repository["id"]}}
+
+        for protected in (True, False):
+            with self.subTest(protected=protected):
+                self.assertEqual(self.refused(lambda: self.protect(protected)).code, "repository_share_busy")
+        self.assertEqual(self.broker.calls, [])
+
+    def test_a_repository_that_is_not_shared_cannot_be_protected(self) -> None:
+        self.unshare()
+
+        self.assertEqual(self.refused(self.protect).code, "repository_not_shared")
+
+    def test_removing_a_protected_share_takes_the_entries_off_before_the_account(self) -> None:
+        self.protect()
+        passage = self.stored()["metadata"]["share_passage"]
+
+        self.unshare()
+
+        self.assertIsNone(self.share_entry(self.folder))
+        for parent in passage:
+            self.assertIsNone(self.share_entry(Path(parent)))
+        self.assertNotIn("share_protected", self.stored()["metadata"])
+
+    def test_a_protected_share_is_restored_in_its_mode(self) -> None:
+        self.protect()
+        self.broker.calls.clear()
+
+        repository_shares.restore_shares()
+
+        self.assertEqual(self.broker.calls[0][0], "add-share")
+        self.assertEqual(self.broker.calls[0][1]["protected"], "yes")
+
+
+class ProtectedCheckTests(_SharesCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.share()
+        self.serve()
+        stored = self.stored()
+        REPOSITORIES[stored["id"]] = {**stored, "metadata": {**stored["metadata"], "share_protected": True}}
+        self.smbclient = _SmbClient(self.folder)
+        for target, name, value in (
+            (repository_shares.subprocess, "run", {"side_effect": self.smbclient}),
+            (repository_shares.shutil, "which", {"return_value": "/usr/bin/smbclient"}),
+        ):
+            handle = patch.object(target, name, **value)
+            handle.start()
+            self.addCleanup(handle.stop)
+
+    def check(self) -> dict:
+        return repository_shares.check_share(self.stored())
+
+    def probe(self, *commands: str) -> list[str | None]:
+        answers: list[str | None] = []
+
+        def probe_share(folder, account, as_share):
+            answers.extend(as_share(command) for command in commands)
+            return posix_acl.ProbeReport(None, 0.5)
+
+        with patch.object(posix_acl, "probe_share", side_effect=probe_share):
+            result = self.check()
+        self.assertIn("a probe session was opened, written through the share, locked and refused", result["message"])
+        return answers
+
+    def test_a_protected_share_is_checked_with_a_probe_session_as_its_account(self) -> None:
+        self.assertEqual(self.probe('mkdir "x"'), [None])
+        self.assertEqual(self.smbclient.auth[0][0].splitlines()[0], f"username={self.stored()['metadata']['username']}")
+
+    def test_a_refused_operation_is_an_answer_for_the_probe(self) -> None:
+        self.smbclient.status = "NT_STATUS_ACCESS_DENIED opening remote file \\x\n"
+
+        self.assertIn("NT_STATUS_ACCESS_DENIED", self.probe('put "a" "x"')[0])
+
+    def test_a_share_that_is_not_reached_at_all_is_named_as_by_the_plain_check(self) -> None:
+        self.smbclient.status = "session setup failed: NT_STATUS_LOGON_FAILURE\n"
+
+        with patch.object(posix_acl, "probe_share", side_effect=lambda folder, account, as_share: as_share("ls")):
+            error = self.refused(self.check)
+
+        self.assertIn("Samba refuses the share's account", error.message)
+
+    def test_an_unmet_expectation_fails_the_check_with_its_reason(self) -> None:
+        failed = posix_acl.ProbeFailed("the share account abr-smb-x can write into the repository's folder")
+        with patch.object(posix_acl, "probe_share", side_effect=failed):
+            error = self.refused(self.check)
+
+        self.assertEqual((error.status_code, error.code), (409, "repository_share_check_failed"))
+        self.assertIn("does not lock sessions: the share account abr-smb-x can write", error.message)
 
 
 class UnshareTests(_SharesCase):
@@ -1081,6 +1256,7 @@ class ShareApiTests(RbacApiCase):
                 ("/api/v1/repositories/{repository_id}/share", "POST"): "repository.edit",
                 ("/api/v1/repositories/{repository_id}/share", "DELETE"): "repository.edit",
                 ("/api/v1/repositories/{repository_id}/share/check", "POST"): "repository.verify",
+                ("/api/v1/repositories/{repository_id}/share/protection", "PUT"): "repository.edit",
             },
         )
 

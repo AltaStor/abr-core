@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ...core.credential_encryption import decrypt_secret, is_encrypted
+from ...core.share_accounts import hosts_account, missing_hosts_account
 from ...core.storage_tool import APP_ROOT, REPO_ROOT, RETENTION_TILL_OPTION, disk_tool_storage_args, is_s3_repository
 
 TOOL_NAME = "abr-vhdx-tool.exe"
@@ -219,12 +220,20 @@ def ensure_hyperv_repository(repository: dict[str, Any] | None) -> None:
         raise VhdxToolError(HYPERV_REPOSITORY_MESSAGE)
 
 
+def ensure_hosts_account(repository: dict[str, Any] | None) -> None:
+    """The hosts open an SMB repository's share only with an account of the repository's own."""
+    problem = missing_hosts_account(repository)
+    if problem:
+        raise VhdxToolError(problem)
+
+
 def _share_invocation(
     repository: dict[str, Any], *, abr_path: str | None, create_folder: bool
 ) -> tuple[list[str], dict[str, str]]:
     """An SMB repository's folder as the hosts see it: the same place under
-    its share, which run_tool.ps1 opens with the repository's account (a
-    WinRM session has no network credentials of its own)."""
+    its share, which run_tool.ps1 opens with the account the repository
+    gives the hosts (a WinRM session has no network credentials of its own):
+    the host account in lock mode, otherwise its one account."""
     share = windows_share(repository) or ""
     root = Path(str(repository.get("path") or "")).expanduser().resolve()
     target = Path(abr_path).expanduser().resolve() if abr_path else root
@@ -241,16 +250,16 @@ def _share_invocation(
         args.append("--create-folder")
     server, share_name = share.lstrip("\\").split("\\")[:2]
     env = {"ABR_SMB_SHARE": f"\\\\{server}\\{share_name}"}
-    username = _repository_field(repository, "username").strip()
-    if username:
-        password = decrypt_secret(_repository_field(repository, "password"))
-        if is_encrypted(password):
-            raise VhdxToolError(
-                f"The stored password of the share of repository {repository.get('name')} cannot be decrypted with "
-                "this appliance's credential key"
-            )
-        env["ABR_SMB_USER"] = username
-        env["ABR_SMB_PASSWORD"] = password
+    ensure_hosts_account(repository)
+    username, stored_password = hosts_account(repository)
+    password = decrypt_secret(stored_password)
+    if is_encrypted(password):
+        raise VhdxToolError(
+            f"The stored password of {username}, the account the hosts open the share of repository "
+            f"{repository.get('name')} with, cannot be decrypted with this appliance's credential key"
+        )
+    env["ABR_SMB_USER"] = username
+    env["ABR_SMB_PASSWORD"] = str(password or "")
     return args, env
 
 

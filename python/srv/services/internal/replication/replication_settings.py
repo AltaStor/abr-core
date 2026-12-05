@@ -385,7 +385,7 @@ def validate_replication_settings(job: dict[str, Any], settings: dict[str, Any],
     from python.srv.services.abr_v41 import (
         MAX_NAME_LENGTH,
         _ensure_ascii_text,
-        _ensure_hyperv_reaches_repository,
+        _ensure_hosts_reach_repository,
         _inventory_vm_name_exists,
         plan_restore_session,
         resolve_repository,
@@ -411,7 +411,7 @@ def validate_replication_settings(job: dict[str, Any], settings: dict[str, Any],
         )
     repository_id = str(point.get("repository_id") or "")
     if repository_id:
-        _ensure_hyperv_reaches_repository(target_inventory["id"], resolve_repository(record_id=repository_id))
+        _ensure_hosts_reach_repository(target_inventory["id"], resolve_repository(record_id=repository_id))
 
     resolved = dict(
         settings,

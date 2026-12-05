@@ -11,6 +11,7 @@ from ..compact_help_formatter import CompactHelpFormatter
 from ..exit_codes import INVALID_STATE
 from ..parsing.common_arguments import add_name_or_id_selector
 from ..parsing.secret_arguments import (
+    REPO_HOST_PASSWORD_ENV_VAR,
     REPO_PASSWORD_ENV_VAR,
     REPO_SECRET_KEY_ENV_VAR,
     add_secret_argument,
@@ -23,12 +24,15 @@ IMMUTABILITY_MODES = ("none", "governance", "compliance")
 DEFAULT_REPOSITORY_TIMEOUT_SECONDS = 300
 IMMUTABILITY_VALIDATION_TIMEOUT_SECONDS = 21600
 STORAGE_VALIDATION_TIMEOUT_SECONDS = 900
+# An edit of these reruns the repository check, which in lock mode probes a session on the share.
+SMB_CONNECTION_FIELDS = ("path", "server", "share", "username", "password", "host_username", "host_password")
 SHARE_COLUMNS = [
     ("name", "NAME"),
     ("path", "PATH"),
     ("shared", "SHARED"),
     ("network_path", "NETWORK PATH"),
     ("username", "ACCOUNT"),
+    ("protected", "PROTECTED"),
 ]
 
 
@@ -147,9 +151,13 @@ def _validate_create_args(args: argparse.Namespace) -> None:
         if getattr(args, "server", None) or getattr(args, "share", None):
             raise ValueError("local repositories have no SMB share: use --type smb for a folder Hyper-V hosts reach")
         return
+    if repo_type != "smb" and (getattr(args, "host_username", None) or getattr(args, "host_password", None)):
+        raise ValueError("--host-user and --host-password are only available for smb repositories")
     if repo_type == "smb":
         if not getattr(args, "address", None) and not (getattr(args, "server", None) and getattr(args, "share", None)):
             raise ValueError("smb repositories require --address \\\\server\\share, or --server and --share")
+        if getattr(args, "host_username", None) and not getattr(args, "username", None):
+            raise ValueError("--host-user needs --username, the account this server keeps for itself")
         return
     if repo_type == "s3":
         s3_payload = _build_s3_payload(args)
@@ -180,6 +188,12 @@ def _validate_edit_args(current: dict[str, object], args: argparse.Namespace) ->
     _validate_immutability_args(args, repo_type=repo_type, current=current)
     if getattr(args, "create_bucket", None) and repo_type != "s3":
         raise ValueError("--create-bucket is only available for s3 repositories")
+    if repo_type != "smb" and any(
+        getattr(args, name, None) for name in ("host_username", "host_password", "no_host_user")
+    ):
+        raise ValueError("--host-user, --host-password and --no-host-user are only available for smb repositories")
+    if getattr(args, "no_host_user", None) and getattr(args, "host_password", None):
+        raise ValueError("--no-host-user removes the host account and its password: give it without --host-password")
     if repo_type != "s3":
         return
     s3_payload = _build_s3_payload(args)
@@ -243,16 +257,22 @@ class RepositoryCommands:
                 "/run/altastor-backup-mounts/<repository id>, with --username (user, DOMAIN\\user or user@domain) and "
                 "--password; --address may name a folder inside the share. With --path it is a share mounted by hand at "
                 "that folder.\n\n"
+                "--host-user and --host-password give an SMB repository a second account for the Hyper-V hosts and "
+                "Proxmox VE nodes, with share permission Change and Read on the folder; --username then stays on this "
+                "server, and each backup session is locked against the hosts once its backup is written.\n\n"
                 "A local repository is shared over SMB from this server right away, so Hyper-V hosts can back up "
                 "into it: a hidden share and an account the server generates (see abr repo share). --no-share adds it "
                 "unshared; when sharing fails it is added unshared with a warning.\n\n"
-                f"The SMB password is read from {REPO_PASSWORD_ENV_VAR} and the S3 secret key from "
-                f"{REPO_SECRET_KEY_ENV_VAR}, or prompted for when they are not set; avoid --password VALUE "
-                "and --secret-key VALUE, which show them to every local user.\n\n"
+                f"The SMB password is read from {REPO_PASSWORD_ENV_VAR}, the host account's from "
+                f"{REPO_HOST_PASSWORD_ENV_VAR} and the S3 secret key from {REPO_SECRET_KEY_ENV_VAR}, or prompted for "
+                "when they are not set; avoid --password VALUE and --secret-key VALUE, which show them to every local "
+                "user.\n\n"
                 "Examples:\n"
                 '  abr repo add --name "Local-Repo-1" --type local --path /mnt/backups/repo1\n'
                 '  abr repo add --name "NAS" --type smb --address \'\\\\nas\\backups\\vm\' '
                 '--username "backup@corp.local"\n'
+                '  abr repo add --name "NAS-Locked" --type smb --address \'\\\\nas\\AbrBackups\' '
+                '--username "CORP\\abr-core" --host-user "CORP\\abr-hosts"\n'
                 '  abr repo add --name "SMB-Repo" --type smb --path /mnt/hv --address \'\\\\fileserver\\hv\' '
                 '--username "CORP\\backupsvc"\n'
                 "  abr repo add --name \"SMB-Repo-2\" --type smb --path /mnt/hv2 --server backup01 --share hv2\n"
@@ -275,10 +295,20 @@ class RepositoryCommands:
         add.add_argument("--share", help="Remote repository share/export, or an SMB repository's share (and folder)")
         add.add_argument(
             "--username",
-            help="Repository username; for an SMB repository, the account this server mounts its share with and "
-            "Hyper-V hosts open it with: user, DOMAIN\\user or user@domain (with --path, the inventory's when there is none)",
+            help="Repository username; for an SMB repository, the account this server mounts its share with, which "
+            "Hyper-V hosts and Proxmox VE nodes open it with too unless --host-user is given: user, DOMAIN\\user or "
+            "user@domain. A share mounted by hand (--path) may lack one, and then only vSphere jobs use it",
         )
         add_secret_argument(add, "--password", env_var=REPO_PASSWORD_ENV_VAR, help_text="Repository password")
+        add.add_argument(
+            "--host-user",
+            dest="host_username",
+            help="SMB: the account Hyper-V hosts and Proxmox VE nodes get instead of --username, with share permission "
+            "Change; with it each backup session is locked against the hosts once its backup is written",
+        )
+        add_secret_argument(
+            add, "--host-password", env_var=REPO_HOST_PASSWORD_ENV_VAR, help_text="SMB: the host account's password"
+        )
         add.add_argument("--description", help="Repository description: free text in any script, one line")
         add.add_argument("--bucket", help="S3 bucket name")
         add.add_argument("--prefix", help="S3 key prefix inside the bucket")
@@ -350,11 +380,14 @@ class RepositoryCommands:
                 "its password is kept encrypted and never shown. The repository is an SMB repository from then on. "
                 "del removes the share and the account and keeps the backups; it is refused while Hyper-V jobs back up "
                 "into the repository. show lists the local repositories and their shares, check writes, reads back "
-                "and deletes a test file through a share.\n\n"
+                "and deletes a test file through a share. protect on moves a share to the protected mode, in which "
+                "the hosts may write only into the session of a running backup and each session is locked against "
+                "them once its backup is written; protect off moves it back.\n\n"
                 "Examples:\n"
                 "  abr repo share show\n"
                 '  abr repo share add --name "Local-Repo-1"\n'
                 '  abr repo share check --name "Local-Repo-1"\n'
+                '  abr repo share protect on --name "Local-Repo-1"\n'
                 '  abr repo share del --name "Local-Repo-1"'
             ),
             formatter_class=CompactHelpFormatter,
@@ -380,6 +413,26 @@ class RepositoryCommands:
             )
             add_name_or_id_selector(parser, name_help="Repository name", id_help="Repository ID")
             parser.set_defaults(handler=handler)
+        protect = share_commands.add_parser(
+            "protect",
+            help="Lock the backup sessions of a share against the hosts (on), or stop doing so (off).",
+            description=(
+                "on moves a share of this server to the protected mode: the hosts open it as its own account, which "
+                "keeps Read on every backup and may write only into the session of a running backup, and each session "
+                "is locked once its backup is written. The sessions already there are locked right away, and the share "
+                "is checked with a probe session; a share that fails the check stays as it was. The repository's file "
+                "system must keep POSIX ACLs. off moves the share back: its account then acts as this server's account "
+                "on the folder again, and may change and delete every backup. Both are refused while sessions use the "
+                "repository.\n\n"
+                "Examples:\n"
+                '  abr repo share protect on --name "Local-Repo-1"\n'
+                '  abr repo share protect off --name "Local-Repo-1"'
+            ),
+            formatter_class=CompactHelpFormatter,
+        )
+        protect.add_argument("state", choices=("on", "off"), help="on to protect the share, off to stop")
+        add_name_or_id_selector(protect, name_help="Repository name", id_help="Repository ID")
+        protect.set_defaults(handler=self.share_protect)
 
         list_parser = commands.add_parser(
             "list",
@@ -414,6 +467,8 @@ class RepositoryCommands:
                 '  abr repo edit --name "Local-Repo-1" --description "Primary on-prem repository"\n'
                 '  abr repo edit --name "SMB-Repo" --server backup01 --share repo1 --username "CORP\\backupsvc" '
                 "--password\n"
+                '  abr repo edit --name "SMB-Repo" --host-user "CORP\\abr-hosts" --host-password\n'
+                '  abr repo edit --name "SMB-Repo" --no-host-user\n'
                 '  abr repo edit --id <repo-id> --new-name "Local-Repo-1-Renamed"\n'
                 '  abr repo edit --name "S3-Repo" --default\n'
                 '  abr repo edit --name "S3-WORM" --immutable governance --immutability-days 30\n'
@@ -427,8 +482,29 @@ class RepositoryCommands:
         edit.add_argument("--address", help="Updated remote repository address, or an SMB repository's \\\\server\\share")
         edit.add_argument("--server", help="Updated remote repository server, or the server of an SMB repository's share")
         edit.add_argument("--share", help="Updated remote repository share/export, or an SMB repository's share")
-        edit.add_argument("--username", help="Updated repository username (\"\" for an SMB repository's share: the inventory's account)")
+        edit.add_argument(
+            "--username",
+            help="Updated repository username; for an SMB repository, the account this server opens its share with",
+        )
         add_secret_argument(edit, "--password", env_var=REPO_PASSWORD_ENV_VAR, help_text="Updated repository password")
+        edit_host = edit.add_mutually_exclusive_group()
+        edit_host.add_argument(
+            "--host-user",
+            dest="host_username",
+            help="SMB: give the repository a host account, which the Hyper-V hosts and Proxmox VE nodes get instead of "
+            "--username, or another one; each backup session is then locked against the hosts once it is written",
+        )
+        edit_host.add_argument(
+            "--no-host-user",
+            dest="no_host_user",
+            action="store_true",
+            default=None,
+            help="SMB: remove the host account; the hosts get the repository's account again and new sessions are not "
+            "locked, while locked ones stay locked",
+        )
+        add_secret_argument(
+            edit, "--host-password", env_var=REPO_HOST_PASSWORD_ENV_VAR, help_text="SMB: the host account's password"
+        )
         edit.add_argument("--description", help="Updated repository description: free text in any script, one line")
         edit.add_argument("--bucket", help="Updated S3 bucket name")
         edit.add_argument("--prefix", help="Updated S3 key prefix")
@@ -557,6 +633,12 @@ class RepositoryCommands:
             prompt="Repository password",
             needed=repo_type == "smb" and bool(getattr(args, "username", None)),
         )
+        args.host_password = resolve_secret(
+            getattr(args, "host_password", None),
+            env_var=REPO_HOST_PASSWORD_ENV_VAR,
+            prompt="Host account password",
+            needed=repo_type == "smb" and bool(getattr(args, "host_username", None)),
+        )
         args.secret_key = resolve_secret(
             getattr(args, "secret_key", None),
             env_var=REPO_SECRET_KEY_ENV_VAR,
@@ -574,6 +656,9 @@ class RepositoryCommands:
             "password": args.password,
             "description": args.description,
         }
+        if getattr(args, "host_username", None):
+            payload["host_username"] = args.host_username
+            payload["host_password"] = args.host_password
         payload.update({k: v for k, v in _parse_remote_address(args.type, args.address).items() if payload.get(k) in {None, ""}})
         if getattr(args, "shared", None) is False:
             payload["shared"] = False
@@ -598,6 +683,14 @@ class RepositoryCommands:
                     if immutability
                     else "Validating repository storage"
                 ),
+            )
+        elif payload.get("host_username"):
+            # The repository check opens, locks and probes a session on the share as both accounts.
+            result = run_with_elapsed_indicator(
+                lambda: deps.context.api_client.post(
+                    "api/v1/repositories", json=payload, timeout=STORAGE_VALIDATION_TIMEOUT_SECONDS
+                ),
+                label="Validating repository storage",
             )
         elif repo_type == "local" and payload.get("shared") is not False:
             # Sharing the new folder runs smbpasswd and a Samba reload through the shares broker.
@@ -645,6 +738,26 @@ class RepositoryCommands:
         deps.context.print_output(result, [*SHARE_COLUMNS, ("message", "RESULT")])
         return 0
 
+    def share_protect(self, args: argparse.Namespace) -> int:
+        deps = CommandDependencies(args)
+        repository_id = self._resolve_id(deps, args)
+        protected = args.state == "on"
+        result = run_with_elapsed_indicator(
+            lambda: deps.context.api_client.put(
+                f"api/v1/repositories/{repository_id}/share/protection",
+                json={"protected": protected},
+                timeout=STORAGE_VALIDATION_TIMEOUT_SECONDS,
+            ),
+            label="Protecting the share" if protected else "Moving the share out of the protected mode",
+        )
+        deps.context.print_output(result, SHARE_COLUMNS)
+        if isinstance(result, dict):
+            if result.get("message"):
+                print(result["message"], file=sys.stderr)
+            for warning in result.get("warnings") or []:
+                print(f"Warning: {warning}", file=sys.stderr)
+        return 0
+
     def list(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
         payload = deps.context.api_client.get("api/v1/repositories")
@@ -666,6 +779,12 @@ class RepositoryCommands:
         args.password = resolve_secret(
             getattr(args, "password", None), env_var=REPO_PASSWORD_ENV_VAR, prompt="Repository password"
         )
+        args.host_password = resolve_secret(
+            getattr(args, "host_password", None),
+            env_var=REPO_HOST_PASSWORD_ENV_VAR,
+            prompt="Host account password",
+            needed=bool(getattr(args, "host_username", None)),
+        )
         args.secret_key = resolve_secret(
             getattr(args, "secret_key", None), env_var=REPO_SECRET_KEY_ENV_VAR, prompt="S3 secret key"
         )
@@ -679,6 +798,8 @@ class RepositoryCommands:
             "password": args.password,
             "description": args.description,
             "default": getattr(args, "default", None),
+            "host_username": "" if getattr(args, "no_host_user", None) else getattr(args, "host_username", None),
+            "host_password": getattr(args, "host_password", None),
         }.items() if value is not None}
         if args.address:
             payload.update(_parse_remote_address(str(current.get("type") or ""), args.address))
@@ -689,6 +810,8 @@ class RepositoryCommands:
             if getattr(args, "create_bucket", None):
                 payload["create_bucket"] = True
         changes_connection = any(key != "description" for key in payload.get("s3") or {})
+        if str(current.get("type") or "").lower() == "smb":
+            changes_connection = any(key in payload for key in SMB_CONNECTION_FIELDS)
         if _configures_immutability(args) or (changes_connection and _current_immutability(current)[0] != "none"):
             result = run_with_elapsed_indicator(
                 lambda: deps.context.api_client.patch(

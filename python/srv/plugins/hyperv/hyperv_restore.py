@@ -477,6 +477,7 @@ def run_hyperv_restore(
     try:
         repository = vhdx_tool.for_hyperv_host(repository, connection["host"])
         vhdx_tool.ensure_hyperv_repository(repository)
+        vhdx_tool.ensure_hosts_account(repository)
     except vhdx_tool.VhdxToolError as exc:
         raise HyperVRestoreError(str(exc)) from exc
     encryption_key = str(parameters.get("encryption_key") or "").strip()

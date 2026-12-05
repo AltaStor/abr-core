@@ -426,7 +426,7 @@ def delete_job(job_id: str) -> bool:
         return deleted
 
 
-REPOSITORY_SECRET_PATHS = (("metadata", "password"), ("metadata", "s3", "secret_key"))
+REPOSITORY_SECRET_PATHS = (("metadata", "password"), ("metadata", "host_password"), ("metadata", "s3", "secret_key"))
 
 
 def _repository_secret_holders(record: dict[str, Any]) -> list[tuple[dict[str, Any], str]]:

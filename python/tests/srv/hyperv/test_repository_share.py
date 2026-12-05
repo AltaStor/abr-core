@@ -12,7 +12,7 @@ from unittest.mock import patch
 from pypsrp.complex_objects import PSInvocationState
 
 from python.srv.plugins.hyperv import vhdx_tool
-from python.srv.plugins.hyperv.hyperv import HyperVNode
+from python.srv.plugins.hyperv.hyperv import HyperVError, HyperVNode
 
 RUN_TOOL = Path(vhdx_tool.__file__).resolve().parent / "scripts" / "run_tool.ps1"
 
@@ -43,6 +43,24 @@ class ShareInvocationTests(unittest.TestCase):
             {"ABR_SMB_SHARE": r"\\192.0.2.90\hv-backups", "ABR_SMB_USER": "abr-share", "ABR_SMB_PASSWORD": "s3cret"},
         )
         self.assertNotIn("s3cret", " ".join(args))
+
+    def test_in_lock_mode_the_tool_gets_the_host_account_and_never_the_repositorys(self) -> None:
+        repository = _smb_repository(self.root, server="nas", share="hv", username="CORP\\abr-core", password="core")
+        repository["metadata"] = {"host_username": "CORP\\abr-hosts", "host_password": "hosts"}
+
+        _args, env = vhdx_tool.storage_invocation(repository, abr_path=f"{self.root}/job-1")
+
+        self.assertEqual((env["ABR_SMB_USER"], env["ABR_SMB_PASSWORD"]), ("CORP\\abr-hosts", "hosts"))
+        self.assertNotIn("core", repr(env))
+
+    def test_a_share_without_an_account_is_refused_with_the_fix(self) -> None:
+        repository = _smb_repository(self.root, server="backup01", share="hv")
+
+        with self.assertRaises(vhdx_tool.VhdxToolError) as raised:
+            vhdx_tool.storage_invocation(repository, abr_path=self.root)
+
+        self.assertIn("Repository HV-SMB has no account for the Hyper-V hosts", str(raised.exception))
+        self.assertIn('abr repo edit --name "HV-SMB" --username --password', str(raised.exception))
 
     def test_a_share_that_goes_on_into_a_folder_is_opened_at_its_root(self) -> None:
         repository = _smb_repository(self.root, server="backup01", share="hv/altastor", username="abr-share", password="x")
@@ -175,12 +193,14 @@ class RunDiskToolSendsTheSharePasswordSecurelyTests(unittest.TestCase):
         self.assertEqual(shell.parameters["ToolEnv"], {"ABR_SMB_SHARE": r"\\192.0.2.90\hv", "ABR_SMB_USER": "abr-share"})
         self.assertNotIn("s3cret", repr(shell.parameters["ToolEnv"]) + repr(shell.parameters["ToolArgs"]))
 
-    def test_a_share_without_its_own_account_is_opened_with_the_inventorys_account(self) -> None:
-        pool = self._run({"ABR_SMB_SHARE": r"\\192.0.2.90\hv"})
-        shell = pool.shells[0]
+    def test_a_share_without_an_account_is_never_opened_with_the_inventorys_account(self) -> None:
+        _FakePool.last = None
 
-        self.assertEqual(pool.serialized, [("inventory-secret", "SS")])
-        self.assertEqual(shell.parameters["ToolEnv"]["ABR_SMB_USER"], "CORP\\svc")
+        with self.assertRaises(HyperVError) as raised:
+            self._run({"ABR_SMB_SHARE": r"\\192.0.2.90\hv"})
+
+        self.assertIn("No account is given to open the repository share \\\\192.0.2.90\\hv", str(raised.exception))
+        self.assertIsNone(_FakePool.last)
 
     def test_a_run_without_a_share_sends_no_password(self) -> None:
         pool = self._run({"AWS_ACCESS_KEY_ID": "AKIAEXAMPLE"})

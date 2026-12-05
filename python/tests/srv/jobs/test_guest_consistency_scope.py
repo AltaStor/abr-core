@@ -37,7 +37,7 @@ class GuestConsistencyScopeTests(unittest.TestCase):
             "name": "Share",
             "type": "smb",
             "path": tempfile.mkdtemp(),
-            "metadata": {"server": "nas.example", "share": "backups"},
+            "metadata": {"server": "nas.example", "share": "backups", "username": "NAS\\backup", "password": "secret"},
         }
         self.hyperv = self._inventory("hyper-v", "Hyper-V", "10.0.0.1", "vm-hv", "hv-01")
         self.vcenter = self._inventory("vsphere", "vCenter", "10.0.0.2", "vm-vc", "vc-01")

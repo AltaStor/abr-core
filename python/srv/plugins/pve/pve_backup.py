@@ -35,6 +35,7 @@ from typing import Any, Callable
 from ...core.credential_encryption import decrypt_secret, is_encrypted
 from ...core.mongo_db_wrapper import HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV, TASKS, catalog_records
 from ...core.server_defaults import env_int
+from ...core.share_accounts import hosts_account, missing_hosts_account
 from ...core.storage_tool import (
     StorageToolError,
     apply_repository_immutability,
@@ -52,6 +53,7 @@ from ...core.storage_tool import (
 )
 from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...core.utils import utc_now
+from ...services import session_lock
 from ...services.backup_mode import encryption_changed_since_last_backup, resolve_job_backup_mode
 from ...services.repository_mounts import account_and_domain
 from ..hyperv.hyperv_backup import (
@@ -140,7 +142,8 @@ def run_file_path(vmid: str, suffix: str = "json") -> str:
 def node_repository(
     repository: dict[str, Any], abr_path: str, node_address: str
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """The run file's repository and the secrets it needs: an S3 bucket, or the share of an SMB repository.
+    """The run file's repository and the secrets it needs: an S3 bucket, or the share of an SMB repository with the
+    account the repository gives the hosts, its host account in lock mode and otherwise its one account.
 
     A local repository is a folder of the appliance alone; the nodes reach it only when the appliance shares it over
     SMB, as it does for Hyper-V hosts.
@@ -185,16 +188,20 @@ def node_repository(
         raise PveBackupError(
             f"{abr_path} is outside the folder of repository {name} ({root}), all the nodes reach"
         ) from None
-    username, domain = account_and_domain(str(reached.get("username") or metadata.get("username") or ""))
+    missing = missing_hosts_account(reached)
+    if missing:
+        raise PveBackupError(missing)
+    account, stored_password = hosts_account(reached)
+    username, domain = account_and_domain(account)
     smb = {"share": f"//{server}/{share.split('/')[0]}", "username": username, "version": "3.1.1", "seal": True}
     if domain:
         smb["domain"] = domain
     secrets: dict[str, str] = {}
-    password = decrypt_secret(reached.get("password") or metadata.get("password") or "")
+    password = decrypt_secret(stored_password or "")
     if is_encrypted(password):
         raise PveBackupError(
-            f"The stored password of the share of repository {name} cannot be decrypted with this appliance's "
-            "credential key"
+            f"The stored password of {account}, the account the nodes open the share of repository {name} with, "
+            "cannot be decrypted with this appliance's credential key"
         )
     if password:
         secrets["smb_password"] = str(password)
@@ -956,7 +963,10 @@ def _register(
     if not task_succeeded(status) or result is None or result.get("status") != "ok":
         if stopped():
             raise TaskStopRequested("Session stop requested")
-        raise PveBackupError(_failure(vmid, node, status, result, errors))
+        message = _failure(vmid, node, status, result, errors)
+        # In lock mode a refused share often shows only as a mount or write error: find the cause as the host.
+        problem = session_lock.host_access_problem(repository, task_root)
+        raise PveBackupError(f"{message}. The cause: {problem}" if problem else message)
     for warning in result.get("warnings") or []:
         emit("finalize", 88, f"The provider warned: {warning}", log_level="warn")
     outputs = disk_outputs(result, disks, repository, abr_path)
@@ -1049,6 +1059,7 @@ def _register(
     _write_manifest(
         manifest_path, manifest, repository, abr_path, task_root, destination_root, written, str(task.get("id"))
     )
+    reported["session_lock"] = _lock_session(repository, task_root, warnings, emit)
     return reported
 
 
@@ -1252,6 +1263,7 @@ def _unchanged_session(
     _write_manifest(
         manifest_path, manifest, repository, abr_path, task_root, destination_root, written, str(task.get("id"))
     )
+    reported["session_lock"] = _lock_session(repository, task_root, warnings, emit)
     duration = time.time() - start_time
     summary = (
         f"Proxmox VE backup of {vm_name} completed: VM not run since its previous backup, restore point without "
@@ -1404,6 +1416,20 @@ def _start(
         + (f", reading at most {limit} MiB/s, one disk at a time" if limit else ""),
     )
     return upid, task_id, offer
+
+
+def _lock_session(
+    repository: dict[str, Any], task_root: Path, warnings: list[str], emit: Callable[..., None]
+) -> dict[str, Any] | None:
+    """Lock a written session against the host account; a lock that fails keeps the backup with a warning."""
+    state = session_lock.lock_task_session(repository, task_root)
+    warning = session_lock.lock_warning(state)
+    if warning:
+        warnings.append(warning)
+        emit("finalize", 96, warning, log_level="warn")
+    elif session_lock.lock_message(state):
+        emit("finalize", 96, str(session_lock.lock_message(state)))
+    return state
 
 
 def _write_manifest(

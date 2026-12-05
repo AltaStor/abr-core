@@ -86,6 +86,26 @@ class ShareAccountCheckTests(unittest.TestCase):
         self.assertEqual((node, args[:2]), ("HV-NODE-01", ["info", "--json"]))
         self.assertEqual((env["ABR_SMB_USER"], env["ABR_SMB_PASSWORD"]), ("NAS\\backup", "new"))
 
+    def test_in_lock_mode_the_host_opens_the_share_with_the_host_account(self) -> None:
+        self.repository["metadata"].update({"host_username": "NAS\\abr-hosts", "host_password": "hosts"})
+
+        result = self._check({"exit_code": 0, "result": {"command": "info", "status": "ok"}, "lines": ["{", "}"]})
+
+        self.assertEqual(
+            result["message"], "HV-NODE-01 opened the share \\\\nas.example.test\\backups as NAS\\abr-hosts"
+        )
+        _node, _args, env = self.node.calls[0]
+        self.assertEqual((env["ABR_SMB_USER"], env["ABR_SMB_PASSWORD"]), ("NAS\\abr-hosts", "hosts"))
+
+    def test_a_share_without_an_account_is_not_opened_with_the_inventorys(self) -> None:
+        self.repository["metadata"] = {"server": "nas.example.test", "share": "backups"}
+
+        result = self._check({"exit_code": 0, "result": {"status": "ok"}, "lines": []})
+
+        self.assertEqual(result["status"], "warning")
+        self.assertIn("Repository Shared has no account for the Hyper-V hosts and Proxmox VE nodes", result["message"])
+        self.assertEqual(self.node.calls, [])
+
     def test_a_host_that_refuses_the_password_fails_the_check_with_its_reason(self) -> None:
         result = self._check({"exit_code": 1, "result": None, "lines": REFUSED_LINES})
 

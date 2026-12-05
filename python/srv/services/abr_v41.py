@@ -112,6 +112,7 @@ from python.srv.core.storage_tool import (
     session_data_folder,
     verify_disk_tool_backup,
 )
+from python.srv.core.share_accounts import missing_hosts_account
 from python.srv.core.time_zones import load_zone
 from python.srv.core.utils import utc_now
 from python.srv.services.inventory_management import (
@@ -151,7 +152,7 @@ from python.srv.services.backup_mode import (
     restore_point_copied_at,
     restore_point_taken_at,
 )
-from python.srv.services import backup_retries, clock_guard, deleted_backups
+from python.srv.services import backup_retries, clock_guard, deleted_backups, session_lock
 from python.srv.services.share_mount import (
     SMB_FILESYSTEMS,
     mount_holding,
@@ -1458,27 +1459,41 @@ def keep_hyperv_jobs_falling_back() -> list[str]:
     return moved
 
 
-def _ensure_hyperv_reaches_repository(inventory_id: Any, repository: dict[str, Any]) -> None:
-    if not _inventory_is_hyperv(inventory_id):
+def _ensure_hosts_reach_repository(inventory_id: Any, repository: dict[str, Any]) -> None:
+    """Hyper-V hosts and Proxmox VE nodes write and read the backups themselves, through the repository's share and
+    with an account of the repository's own."""
+    inventory = HYPERVISORS.get(str(inventory_id or ""))
+    kind = inventory_type_from_record(inventory) if isinstance(inventory, dict) else None
+    if kind not in {"hyper-v", "proxmox-ve"}:
         return
     stored = REPOSITORIES.get(str(repository.get("id") or "")) or repository
-    try:
-        ensure_hyperv_repository(stored)
-    except VhdxToolError:
-        switch = (
-            f", or share {repository.get('name')} over SMB (abr repo share add --name \"{repository.get('name')}\")"
-            if str(stored.get("type") or "").lower() == "local"
-            else ""
-        )
-        raise api_error(
-            422,
-            "hyperv_repository_unreachable",
-            f"Hyper-V VMs need an S3 or SMB repository: abr-vhdx-tool writes their disks from the Hyper-V host, "
-            f"which cannot reach {repository.get('name')}, a folder of this appliance. Use an S3 repository, or an "
-            f"SMB repository (abr repo add --type smb --path --server --share){switch}",
-            repository=repository.get("name"),
-            repository_id=repository.get("id"),
-        ) from None
+    if kind == "hyper-v":
+        try:
+            ensure_hyperv_repository(stored)
+        except VhdxToolError:
+            switch = (
+                f", or share {repository.get('name')} over SMB (abr repo share add --name \"{repository.get('name')}\")"
+                if str(stored.get("type") or "").lower() == "local"
+                else ""
+            )
+            raise api_error(
+                422,
+                "hyperv_repository_unreachable",
+                f"Hyper-V VMs need an S3 or SMB repository: abr-vhdx-tool writes their disks from the Hyper-V host, "
+                f"which cannot reach {repository.get('name')}, a folder of this appliance. Use an S3 repository, or "
+                f"an SMB repository (abr repo add --type smb --path --server --share){switch}",
+                repository=repository.get("name"),
+                repository_id=repository.get("id"),
+            ) from None
+    missing = missing_hosts_account(stored)
+    _ensure(
+        missing is None,
+        422,
+        "repository_without_account",
+        str(missing),
+        repository=repository.get("name"),
+        repository_id=repository.get("id"),
+    )
 
 
 def _hyperv_vm_parts(
@@ -2379,6 +2394,9 @@ def normalize_repository_record(record: dict[str, Any]) -> dict[str, Any]:
         item["share"] = metadata.get("share")
     if metadata.get("username") is not None:
         item["username"] = metadata.get("username")
+    if metadata.get("host_username"):
+        item["host_username"] = metadata.get("host_username")
+    item["session_lock"] = session_lock.protection_view(item)
     if metadata.get("description") is not None:
         item["description"] = metadata.get("description")
     item["default"] = bool(metadata.get(DEFAULT_REPOSITORY_MARK))
@@ -2917,9 +2935,10 @@ def _ensure_smb_repository_share(
     previous_username: Any = None,
     stored_password: Any = None,
 ) -> None:
-    """An SMB repository's server and share name the share Hyper-V hosts reach
-    its folder by (abr-vhdx-tool writes there from the host); its username and
-    password are the account that opens it, else the inventory's."""
+    """An SMB repository's server and share name the share Hyper-V hosts and
+    Proxmox VE nodes reach its folder by (they write the backups there
+    themselves); its username and password are the account that opens it.
+    Only a share mounted by hand may lack one, and then only vSphere jobs use it."""
     _ensure(
         bool(str(server or "").strip()) and bool(str(share or "").strip()),
         422,
@@ -2933,8 +2952,8 @@ def _ensure_smb_repository_share(
         bool(account) or not given,
         422,
         "invalid_repository",
-        "An SMB repository's password needs the account it belongs to: give username with password, or "
-        "leave both out so the hosts open the share with the inventory's account",
+        "An SMB repository's password needs the account it belongs to: give username with password, or leave both "
+        "out for a share mounted by hand that only vSphere jobs use (Hyper-V and Proxmox VE jobs need an account)",
     )
     keeps_stored = bool(previous) and account == previous and bool(str(stored_password or ""))
     _ensure(
@@ -3002,6 +3021,7 @@ def _create_managed_smb_repository(
     record_id = str(uuid4())
     repository_mounts.mount_arguments(record_id, str(server), str(share), str(username), str(password))
     probe = {"id": record_id, "name": name, "type": "smb", "metadata": {"server": server, "share": share, "username": username, "password": password}}
+    session_lock.apply_host_account(_json_clone(probe), payload)
     refuse_unstorable_repository_secrets(probe, None)
     repository_mounts.mount(probe)
     try:
@@ -3129,6 +3149,7 @@ def create_repository_record(
             }
         ),
     }
+    session_lock.apply_host_account(record, payload)
     create_bucket = bool(payload.get("create_bucket"))
     bucket_was_missing = (
         repo_type == "s3" and create_bucket and not s3_bucket_is_reachable(s3_config)
@@ -3295,7 +3316,7 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
             metadata[field_name] = value or None
             changed = True
     if repo_type == "smb" and not metadata.get("username"):
-        # Without an account the hosts open the share with the inventory's,
+        # A share mounted by hand without an account serves vSphere jobs only,
         # so a password left behind would only be a secret kept for nothing.
         metadata["password"] = None
     if repo_type != "s3":
@@ -3316,6 +3337,8 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
                     conflicting_repository=conflict.get("name"),
                     path=updated.get("path"),
                 )
+    if session_lock.apply_host_account(updated, payload):
+        changed = True
     _ensure(changed, 422, "invalid_repository", "repo edit requires at least one editable option")
     refuse_unstorable_repository_secrets(updated, record)
     repository_mounts.apply_change(record, updated)
@@ -3349,6 +3372,9 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
     except BaseException:
         repository_mounts.revert_change(record, updated)
         raise
+    if session_lock.in_lock_mode(updated) and not session_lock.in_lock_mode(record):
+        # The sessions the repository holds already are locked in the background, as later failed locks are.
+        session_lock.request_lock_pass()
     edited = normalize_repository_record(updated)
     edited["warnings"] = [*edited.get("warnings", []), *((registration_check or {}).get("warnings") or [])]
     if next_immutability is not None:
@@ -4322,7 +4348,10 @@ def test_smb_connection(payload: dict[str, Any]) -> dict[str, Any]:
         server = server or parsed_server
         share = share or parsed_share
     if not path:
-        return _test_mounted_smb_share(str(payload.get("name") or "").strip(), server, share, payload.get("username"), payload.get("password"))
+        return _test_mounted_smb_share(
+            str(payload.get("name") or "").strip(), server, share, payload.get("username"), payload.get("password"),
+            payload=payload,
+        )
     _ensure_appliance_folder("smb", path)
     _ensure_smb_repository_share(server, share, payload.get("username"), payload.get("password"))
     record = {
@@ -4331,7 +4360,11 @@ def test_smb_connection(payload: dict[str, Any]) -> dict[str, Any]:
         "path": path,
         "metadata": {"server": server, "share": share, "username": payload.get("username"), "password": payload.get("password")},
     }
-    result = _with_share_account(_verify_local_repository(record, check_backups=False), record)
+    session_lock.apply_host_account(record, payload)
+    result = _with_session_lock_check(
+        _with_share_account(_verify_local_repository(record, check_backups=False), record), record
+    )
+    result.pop("lock_sids", None)
     if result.get("status") != "success":
         return {"status": "error", "checks": result.get("checks") or [], "message": result.get("message")}
     return {
@@ -4341,7 +4374,9 @@ def test_smb_connection(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _test_mounted_smb_share(name: str, server: str, share: str, username: Any, password: Any) -> dict[str, Any]:
+def _test_mounted_smb_share(
+    name: str, server: str, share: str, username: Any, password: Any, *, payload: dict[str, Any] | None = None
+) -> dict[str, Any]:
     from python.srv.services import repository_mounts
 
     _ensure_mountable_share(server, share, username, password)
@@ -4354,10 +4389,14 @@ def _test_mounted_smb_share(name: str, server: str, share: str, username: Any, p
         "type": "smb",
         "metadata": {"server": server, "share": share, "username": username, "password": password, "managed_mount": True},
     }
+    session_lock.apply_host_account(probe, payload or {})
     mounted = repository_mounts.mount(probe, trial=True)
     try:
         checked = {**probe, "path": str(mounted.get("mount_point") or repository_mounts.mount_point(probe_id, trial=True))}
-        result = _with_share_account(_verify_local_repository(checked, check_backups=False), checked)
+        result = _with_session_lock_check(
+            _with_share_account(_verify_local_repository(checked, check_backups=False), checked), checked
+        )
+        result.pop("lock_sids", None)
     finally:
         try:
             repository_mounts.unmount(probe, trial=True)
@@ -4377,7 +4416,7 @@ def _test_mounted_smb_share(name: str, server: str, share: str, username: Any, p
 def _repository_verification_result(repository: dict[str, Any]) -> dict[str, Any]:
     repo_type = str(repository.get("type") or "")
     if is_file_repository(repository):
-        return _verify_local_repository(repository, whole_chains=True, samba=True)
+        return _with_session_lock_check(_verify_local_repository(repository, whole_chains=True, samba=True), repository)
     if repo_type == "s3":
         return _verify_s3_repository(repository, whole_chains=True)
     return _verify_remote_repository(repository)
@@ -4407,6 +4446,8 @@ def _repository_connection_identity(record: dict[str, Any]) -> tuple[str, ...]:
         str(metadata.get("share") or ""),
         str(metadata.get("username") or ""),
         str(metadata.get("password") or ""),
+        str(metadata.get("host_username") or ""),
+        str(metadata.get("host_password") or ""),
     )
 
 
@@ -4426,7 +4467,9 @@ def _repository_registration_checks(
 ) -> dict[str, Any] | None:
     repo_type = str(record.get("type") or "")
     if is_file_repository(record):
-        return _with_share_account(_verify_local_repository(record, check_backups=False), record)
+        return _with_session_lock_check(
+            _with_share_account(_verify_local_repository(record, check_backups=False), record), record
+        )
     if repo_type != "s3":
         return None
     config = extract_s3_config(record)
@@ -4462,6 +4505,26 @@ def _with_share_account(result: dict[str, Any], record: dict[str, Any]) -> dict[
     return checked
 
 
+def _with_session_lock_check(result: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
+    """In lock mode, the probe of the share that proves sessions can be opened and locked; a probe that fails fails
+    the result, and one that passes leaves the accounts' SIDs in lock_sids for the caller to keep."""
+    if result.get("status") != "success":
+        return result
+    check = session_lock.check_share(record)
+    if check is None:
+        return result
+    sids = check.pop("sids", None)
+    checked = {**result, "checks": [*(result.get("checks") or []), check]}
+    if check["status"] == "failed":
+        return {**checked, "status": "error", "message": check["message"]}
+    if check["status"] == "warning":
+        checked["warnings"] = [*(result.get("warnings") or []), check["message"]]
+        checked["message"] = f"{result.get('message')}. Warning: {check['message']}"
+    if sids:
+        checked["lock_sids"] = session_lock.stored_sids(record, sids)
+    return checked
+
+
 def _assert_bucket_creation_is_sensible(record: dict[str, Any], *, create_bucket: bool) -> None:
     if not create_bucket or str(record.get("type") or "") != "s3":
         return
@@ -4485,6 +4548,8 @@ def _assert_repository_is_usable(
     result = _repository_registration_checks(record, create_bucket=create_bucket)
     if result is None:
         return None
+    if result.get("lock_sids"):
+        record["metadata"] = {**(record.get("metadata") or {}), "lock_sids": result.pop("lock_sids")}
     if str(result.get("status") or "") != "success":
         raise api_error(
             422,
@@ -4504,6 +4569,8 @@ def verify_repository(record_id: str) -> dict[str, Any]:
         result = _repository_verification_result(repository)
     stored = _json_clone(repository)
     stored["last_verify"] = _verification_summary(result)
+    if result.get("lock_sids"):
+        stored["metadata"] = {**(stored.get("metadata") or {}), "lock_sids": result.pop("lock_sids")}
     persist_repository(stored)
     payload = normalize_repository_record(stored)
     payload.update(result)
@@ -5608,7 +5675,7 @@ def create_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
             vm_tokens=tokens,
         )
         inventory = candidate_inventories[0]
-    _ensure_hyperv_reaches_repository(inventory["id"], repository)
+    _ensure_hosts_reach_repository(inventory["id"], repository)
     vm_ids, vm_names = _resolve_vm_selection(str(inventory["id"]), tokens, auto_discover=True)
     _ensure_unique_vms(vm_ids, vm_names)
     job = {
@@ -6113,7 +6180,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             updated["vm_reassignments"] = []
             changed = True
         if any(key in payload for key in ("repo", "repo_id", "inventory", "inventory_id")):
-            _ensure_hyperv_reaches_repository(updated["inventory_id"], resolve_repository(record_id=updated["repo_id"]))
+            _ensure_hosts_reach_repository(updated["inventory_id"], resolve_repository(record_id=updated["repo_id"]))
     else:
         changed = apply_copy_settings(updated, payload, creating=False) or changed
     if _touches_full_backup_policy(payload):
@@ -7902,6 +7969,7 @@ def backup_chain_to_dto(points: list[dict[str, Any]]) -> dict[str, Any]:
             "gfs_marks": point.get("gfs_marks"),
             "gfs_protected": point.get("gfs_protected"),
             "immutability_expires_at": point.get("immutability_expires_at"),
+            "session_lock": point.get("session_lock") if isinstance(point.get("session_lock"), dict) else None,
             "parent_point_id": point.get("parent_point_id"),
             "status": point.get("status"),
             "corruption": point.get("corruption") if point.get("status") == POINT_CORRUPT and isinstance(point.get("corruption"), dict) else None,
@@ -9794,6 +9862,7 @@ def import_backup_chain(*, path_value: str, repo_name: str | None = None, repo_i
         }
     )
     persist_backup(point)
+    session_lock.request_lock_pass_for(point)
     return get_backup_chain(point["chain_id"])
 
 
@@ -11778,7 +11847,7 @@ def start_job_record(
             "A target repository is only used by a synthetic full",
         )
         target_repository = _find_by_id(catalog_records(REPOSITORIES), target_repository_id, label="Repository")
-        _ensure_hyperv_reaches_repository(job.get("inventory_id"), target_repository)
+        _ensure_hosts_reach_repository(job.get("inventory_id"), target_repository)
         _ensure(
             repository_supports_synthetic(normalize_repository_record(target_repository)),
             422,

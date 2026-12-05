@@ -51,7 +51,7 @@ class NameWhitespaceValidationTests(unittest.TestCase):
             "id": "repo-1",
             "name": "Repo One",
             "type": "smb",
-            "metadata": {"server": "nas.example", "share": "backups"},
+            "metadata": {"server": "nas.example", "share": "backups", "username": "NAS\\backup", "password": "secret"},
             "path": tempfile.mkdtemp(),
         }
         self.inventory = abr_v41.create_inventory_record(

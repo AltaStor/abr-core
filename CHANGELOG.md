@@ -62,6 +62,66 @@ All notable changes to this project are documented in this file.
   while the VM is protected or locked, or when it is no longer named as at the backup.
   A physical disk, which no storage holds, is left as it is in place and written to a volume of a new VM, with a
   warning.
+- SMB repositories take a second account for the hypervisors: `abr repo add` and `abr repo edit` with `--host-user`
+  and `--host-password` (or `ABR_REPO_HOST_PASSWORD`), and `abr repo edit --no-host-user` to remove it.
+  The host account is the only one Hyper-V hosts and Proxmox VE nodes get, for backups, restores and replicas, while
+  `--username` stays on the backup server; the two must differ, and the host account needs the repository's own
+  account with it.
+  Its password is stored encrypted and never shown.
+  The repository's `session_lock` (in `abr repo info` and the API) says whether its backup sessions are locked against
+  the hosts and which account the hosts use.
+  A repository with one account works as before, its sessions open to the hosts.
+- Locked backup sessions in SMB repositories with a host account: the backup server makes each session folder of a
+  Hyper-V or Proxmox VE backup, opens it for the host account while the hosts write the backup, and locks it once the
+  manifest is written.
+  The lock limits the host account to Read & execute on every folder and file of the session and makes the
+  repository's account their owner, so a compromised hypervisor can no longer change, delete or rename a finished
+  backup, while restores and incrementals read as before.
+  The work is done with smbcacls and rpcclient of the `smbclient` package, as the repository's account, sending the
+  DACL alone.
+  A lock that fails keeps the backup with a warning (`session_lock_failed`); the server tries again when it starts and
+  every `ALTASTOR_SESSION_LOCK_RETRY_MINUTES` (15), and the same pass locks the sessions a repository held before it
+  got its host account, and those this server wrote itself.
+  `abr backup info` shows a SESSION LOCK column, and `abr repo info` how many sessions are locked, pending and failed.
+  When the hosts cannot write into an open session, the error names the cause the server finds by writing into it as
+  the host account: a password the file server refuses, a share the account may not open, or a session that is not
+  open.
+  `ALTASTOR_SMB_ACL_CALL_SECONDS` (60) limits each smbcacls call.
+  `doc/LockedSessions.md` tells how to prepare a share for it and what the lock covers and what it does not.
+- The share of an SMB repository with a host account is checked for locked sessions before the host account is
+  taken: `abr repo add`, `abr repo edit` of the share or an account, the SMB connection test and `abr repo verify`
+  open, write, lock and probe a session in a folder `abr-lock-check-<hex>` as both accounts, all over SMB, and delete
+  it again.
+  The host account must write into the open session only, must not change the permissions of its own files (share
+  permission Full allows that), must read the locked session and must be refused every change after the lock,
+  with backup intent too (Administrators and Backup Operators pass over every lock).
+  A share that fails is refused with the first unmet expectation and its fix, and nothing is stored.
+  A passed check keeps both accounts' SIDs in the repository (`metadata.lock_sids`), which the backups use instead
+  of a lookup while the account names stay the same.
+  The CLI waits up to 15 minutes for such an add or edit.
+- `abr repo share protect on|off` (`PUT /api/v1/repositories/{id}/share/protection`) locks the backup sessions of a
+  share of this server against the hosts.
+  In the protected mode Samba serves the share as its own account instead of as the service user, with inherit owner
+  and inherit acls, and POSIX ACLs limit the account to Read on every backup and to writing into the session of a
+  running backup.
+  The server opens each Hyper-V and Proxmox VE session for the account and locks it once the manifest is written,
+  leaving folders 2750 and files 0640; failed locks are tried again by the same background pass.
+  protect on locks the sessions already there, lets the account pass through folders above the repository that the
+  service user owns (`/var/lib/altastor-backup` for the Initial Repo), proves the share with a probe session and puts
+  the share back when the probe fails; it needs a file system with POSIX ACLs.
+  protect off moves the share back and removes the account's entries, with a warning.
+  `abr repo share check` probes a protected share the same way, `abr repo share show` has a PROTECTED column, and a
+  protected share is restored in its mode when the server starts.
+  The ACLs are written through the kernel's extended attributes, so the `acl` package is not needed.
+
+### Changed
+
+- Hyper-V hosts no longer open a repository's share with the Hyper-V inventory's account, which is often a domain
+  administrator, when the repository has no account of its own.
+  Only a share mounted by hand can lack one: such a repository is refused for Hyper-V and Proxmox VE jobs when they
+  are added or edited (`repository_without_account`), and a backup, restore or replica of an existing job fails at its
+  start, both naming `abr repo edit --username --password` as the fix.
+  Give such repositories an account before upgrading; vSphere jobs keep using them as they are.
 
 ### Fixed
 

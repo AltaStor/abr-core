@@ -197,15 +197,20 @@ class RepositoryWriteCheckTests(unittest.TestCase):
         )
         self.assertEqual([call[0] for call in node.calls], ["info", "meta_save"])
 
-    def test_a_share_without_its_own_account_names_the_inventory_account(self) -> None:
-        env = {key: value for key, value in SMB_ENV.items() if key == "ABR_SMB_SHARE"}
+    def test_in_lock_mode_a_refused_write_check_names_the_cause_found_as_the_host(self) -> None:
         node = _ScriptedNode({"meta_save": WRITE_REFUSED})
+        cause = "the session folder /mnt/hv/vm/task-1 is not open for the host account NAS\\abr-hosts"
         with patch.object(hyperv_backup, "cancel_requested", return_value=False), patch.object(
             hyperv_backup, "filesystem_free_bytes", return_value=50 * 1024**3
-        ), self.assertRaises(hyperv_backup.HyperVBackupError) as raised:
-            hyperv_backup._check_repository_access(node, "NODE-A", SMB_ARGS, env, "Shared", "task-1", None, SMB_REPOSITORY)
+        ), patch.object(hyperv_backup.session_lock, "host_access_problem", return_value=cause) as diagnosed:
+            with self.assertRaises(hyperv_backup.HyperVBackupError) as raised:
+                hyperv_backup._check_repository_access(
+                    node, "NODE-A", SMB_ARGS, SMB_ENV, "Shared", "task-1", None, SMB_REPOSITORY,
+                    session=Path("/mnt/hv/vm/task-1"),
+                )
 
-        self.assertIn("the account of the Hyper-V inventory has no write access", str(raised.exception))
+        self.assertTrue(str(raised.exception).endswith(f". The cause: {cause}"))
+        self.assertEqual(diagnosed.call_args.args, (SMB_REPOSITORY, Path("/mnt/hv/vm/task-1")))
 
     def test_a_full_share_is_named_as_out_of_space_not_as_a_permission(self) -> None:
         _node, error, _ = self._check({"meta_save": WRITE_REFUSED}, free=1024)

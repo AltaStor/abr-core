@@ -394,6 +394,80 @@ class AccountRollbackTests(_BrokerCase):
         self.assertNotIn(USER, self.system.accounts)
 
 
+class ProtectShareTests(_BrokerCase):
+    PROTECTED = {
+        "create mask": "0660",
+        "directory mask": "0770",
+        "inherit owner": "unix only",
+        "inherit acls": "yes",
+        "map archive": "no",
+    }
+
+    def protect(self, protected: str = "yes", share: str = SHARE, user: str = USER) -> dict:
+        return shares_broker.protect_share(self.samba, {"share": share, "user": user, "protected": protected})
+
+    def test_a_protected_share_is_served_as_its_own_account_with_inherited_owner_and_acls(self) -> None:
+        self.add()
+
+        result = self.protect()
+
+        self.assertEqual(result, {"share": SHARE, "protected": True, "changed": True})
+        section = self.ours()[SHARE]
+        self.assertNotIn("force user", section)
+        self.assertNotIn("force group", section)
+        self.assertEqual({key: section[key] for key in self.PROTECTED}, self.PROTECTED)
+        self.assertEqual((section["valid users"], section["server smb encrypt"]), (USER, "required"))
+        self.assertIn(["smbcontrol", "smbd", "close-share", SHARE], [argv for argv, _ in self.system.calls])
+
+    def test_the_way_back_serves_the_share_as_the_service_account_as_it_was_added(self) -> None:
+        self.add()
+        added = self.ours()[SHARE]
+        self.protect()
+
+        result = self.protect("no")
+
+        self.assertEqual(result["changed"], True)
+        self.assertEqual(self.ours()[SHARE], added)
+
+    def test_a_share_already_in_the_mode_is_left_alone_without_a_reload(self) -> None:
+        self.add()
+        self.system.calls.clear()
+
+        self.assertEqual(self.protect("no"), {"share": SHARE, "protected": False, "changed": False})
+        self.assertNotIn("smbcontrol", self.tools_run())
+
+    def test_a_share_is_added_again_in_its_protected_mode(self) -> None:
+        result = self.add(protected="yes")
+
+        self.assertTrue(result["protected"])
+        self.assertEqual(self.ours()[SHARE]["inherit owner"], "unix only")
+        self.assertNotIn("force user", self.ours()[SHARE])
+
+    def test_a_failing_reload_puts_the_share_back_as_it_was(self) -> None:
+        self.add()
+        before = self.system.shares_conf.read_text()
+        self.system.failing_calls = {("smbcontrol", "reload-config")}
+
+        self.assertIn("the share is left as it was", self.refused(self.protect, FAILED).message)
+        self.assertEqual(self.system.shares_conf.read_text(), before)
+
+    def test_a_share_that_is_not_ours_or_of_another_account_is_refused(self) -> None:
+        self.add()
+
+        self.assertIn("is not one of the shares", self.refused(lambda: self.protect(share=OTHER_SHARE)).message)
+        self.assertIn(f"belongs to the account {USER}", self.refused(lambda: self.protect(user=OTHER_USER)).message)
+
+    def test_invalid_arguments_are_refused(self) -> None:
+        for arguments in (
+            {"share": SHARE, "user": USER, "protected": "on"},
+            {"share": SHARE, "user": USER},
+            {"share": SHARE, "user": USER, "protected": "yes", "path": "/"},
+        ):
+            with self.subTest(arguments=arguments):
+                self.refused(lambda arguments=arguments: shares_broker.protect_share(self.samba, arguments), INVALID_REQUEST)
+        self.refused(lambda: self.add(protected="maybe"), INVALID_REQUEST)
+
+
 class RemoveShareTests(_BrokerCase):
     def test_removing_the_last_share_leaves_smb_conf_byte_for_byte_as_it_was(self) -> None:
         self.add()
@@ -679,8 +753,11 @@ class SectionTextTests(unittest.TestCase):
 
 
 class EntryPointTests(unittest.TestCase):
-    def test_the_operations_are_exactly_add_remove_and_include(self) -> None:
-        self.assertEqual(sorted(shares_broker.operations(shares_broker.Samba("altastor-backup"))), ["add-share", "include-shares", "remove-share"])
+    def test_the_operations_are_exactly_add_remove_include_and_protect(self) -> None:
+        self.assertEqual(
+            sorted(shares_broker.operations(shares_broker.Samba("altastor-backup"))),
+            ["add-share", "include-shares", "protect-share", "remove-share"],
+        )
 
     def test_the_service_user_defaults_to_altastor_backup(self) -> None:
         captured = {}
@@ -696,7 +773,10 @@ class EntryPointTests(unittest.TestCase):
 
         with patch.object(shares_broker.os, "umask") as umask:
             self.assertEqual(shares_broker.main([]), 0)
-            self.assertEqual(captured, {"service_user": "altastor-backup", "operations": ["add-share", "include-shares", "remove-share"]})
+            self.assertEqual(
+                captured,
+                {"service_user": "altastor-backup", "operations": ["add-share", "include-shares", "protect-share", "remove-share"]},
+            )
             shares_broker.main(["--service-user", "as"])
 
         self.assertEqual(captured["service_user"], "as")

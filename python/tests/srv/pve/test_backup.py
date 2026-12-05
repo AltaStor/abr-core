@@ -148,6 +148,30 @@ class RepositoryTests(unittest.TestCase):
         )
         self.assertEqual(secrets, {"smb_password": "share-secret"})
 
+    def test_in_lock_mode_the_nodes_get_the_host_account_and_never_the_repositorys(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        smb = {
+            "id": "repo-smb",
+            "name": "NAS",
+            "type": "smb",
+            "path": str(root),
+            "server": "nas",
+            "share": "backups",
+            "username": "CORP\\abr-core",
+            "password": "core-secret",
+            "metadata": {"host_username": "abr-hosts@corp.example.com", "host_password": "hosts-secret"},
+        }
+        repository, secrets = node_repository(smb, str(root / "web" / "task-1"), "pve1.example.com")
+        self.assertEqual(repository["smb"]["username"], "abr-hosts")
+        self.assertEqual(repository["smb"]["domain"], "corp.example.com")
+        self.assertEqual(secrets, {"smb_password": "hosts-secret"})
+
+    def test_a_share_without_an_account_is_refused_with_the_fix(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        smb = {"id": "repo-smb", "name": "NAS", "type": "smb", "path": str(root), "server": "nas", "share": "backups"}
+        with self.assertRaisesRegex(PveBackupError, 'no account for the Hyper-V hosts.*abr repo edit --name "NAS"'):
+            node_repository(smb, str(root / "web" / "task-1"), "pve1.example.com")
+
     def test_a_local_repository_this_appliance_shares_is_reached_at_its_address_toward_the_node(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         local = {
