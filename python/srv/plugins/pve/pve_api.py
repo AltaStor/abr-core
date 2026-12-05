@@ -319,6 +319,7 @@ class PveApi:
         upid: str,
         *,
         on_log: Callable[[str], None] | None = None,
+        on_poll: Callable[[], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
         log_start: int = 0,
         poll_seconds: float = TASK_POLL_SECONDS,
@@ -328,9 +329,10 @@ class PveApi:
     ) -> dict[str, Any]:
         """Follows a task until it ends and returns its last status.
 
-        Every new log line goes to on_log. When should_stop answers true the task is stopped once, and followed on
-        until it has ended, so that its cleanup has run. log_start skips the lines a caller has already seen, as when
-        abr-core takes up a task again after a restart.
+        Every new log line goes to on_log, and on_poll is called after each look at a task that still runs. When
+        should_stop answers true the task is stopped once, and followed on until it has ended, so that its cleanup has
+        run. log_start skips the lines a caller has already seen, as when abr-core takes up a task again after a
+        restart.
         """
         stop_sent = False
         unreachable_since: float | None = None
@@ -357,6 +359,8 @@ class PveApi:
                     on_log(line)
             if status.get("status") != "running":
                 return status
+            if on_poll is not None:
+                on_poll()
             if not stop_sent and should_stop is not None and should_stop():
                 logger.info("Stopping PVE task %s", upid)
                 try:

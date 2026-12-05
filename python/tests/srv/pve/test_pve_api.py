@@ -208,6 +208,14 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(seen, ["INFO: starting", "INFO: 50%", "TASK OK"])
         self.assertEqual((stops, len(sleeps)), ([], 2))
 
+    def test_on_poll_is_called_after_each_look_at_a_running_task(self):
+        polls: list[str] = []
+        self.follow(
+            [("running", ["a"]), ("running", ["a", "b"]), ("OK", ["a", "b", "TASK OK"])],
+            on_poll=lambda: polls.append("poll"),
+        )
+        self.assertEqual(polls, ["poll", "poll"])
+
     def test_following_from_a_line_skips_what_was_seen(self):
         _final, seen, _stops, _sleeps = self.follow([("OK", ["a", "b", "c"])], log_start=2)
         self.assertEqual(seen, ["c"])

@@ -336,9 +336,73 @@ class TaskLogTests(unittest.TestCase):
                 (60, "ERROR: drive-scsi1: the share went away"),
             ],
         )
-        self.assertEqual(events[2][2], {"log_entry": False})
+        self.assertEqual(events[2][2], {"log_entry": False, "processed_bytes": 0, "transferred_bytes": 0})
+        self.assertEqual(events[3][2], {"processed_bytes": 540672, "transferred_bytes": 4553})
         self.assertEqual(events[4][2], {"log_level": "error"})
         self.assertEqual(log.lines, 6)
+
+    def test_each_report_says_what_was_read_and_stored_so_far(self):
+        events: list[dict] = []
+        log = TaskLog(
+            {"drive-scsi0": 1000, "drive-scsi1": 400},
+            lambda stage, progress, message, **extra: events.append(extra),
+        )
+        for line in (
+            "INFO: drive-scsi0: full backup to scsi0, bitmap new",
+            "INFO: drive-scsi0: 30%",
+            "INFO: drive-scsi1: incremental backup to scsi1, bitmap reuse",
+            "INFO: drive-scsi1: 50%",
+            "INFO: drive-scsi1: incremental backup scsi1, 20 bytes read, 7 stored",
+            "INFO: drive-scsi0: full backup scsi0, 990 bytes read, 300 stored",
+        ):
+            log.line(line)
+        self.assertEqual(
+            [(extra["processed_bytes"], extra["transferred_bytes"]) for extra in events],
+            # A full disk counts its percent of its size; an incremental disk, whose percent is of its dirty blocks,
+            # counts once it is done, with the provider's own figures.
+            [(0, 0), (300, 0), (300, 0), (300, 0), (320, 7), (1010, 307)],
+        )
+
+    def test_what_is_stored_is_measured_in_the_sessions_folder_and_reported_between_lines(self):
+        events: list[tuple] = []
+        now = {"t": 0.0}
+        stored = {"bytes": 0}
+        log = TaskLog(
+            {"drive-scsi0": 1000},
+            lambda stage, progress, message, **extra: events.append((message, extra)),
+            measure_stored=lambda: stored["bytes"],
+            clock=lambda: now["t"],
+        )
+        log.line("INFO: drive-scsi0: full backup to scsi0, bitmap new")
+        log.tick()  # too early
+        stored["bytes"] = 120
+        now["t"] = 6.0
+        log.tick()
+        now["t"] = 12.0
+        log.tick()  # nothing moved: no report
+        self.assertEqual(
+            events,
+            [
+                ("drive-scsi0: full backup, PVE bitmap new", {"processed_bytes": 0, "transferred_bytes": 0}),
+                (
+                    "drive-scsi0: full backup, PVE bitmap new",
+                    {"log_entry": False, "processed_bytes": 0, "transferred_bytes": 120},
+                ),
+            ],
+        )
+
+    def test_a_folder_that_cannot_be_read_falls_back_to_the_disks_that_are_done(self):
+        def unreadable() -> int:
+            raise OSError("stale file handle")
+
+        events: list[dict] = []
+        log = TaskLog(
+            {"drive-scsi0": 1000},
+            lambda stage, progress, message, **extra: events.append(extra),
+            measure_stored=unreadable,
+        )
+        log.line("INFO: drive-scsi0: full backup scsi0, 990 bytes read, 300 stored")
+        self.assertEqual(events[-1], {"processed_bytes": 990, "transferred_bytes": 300})
 
 
 def _result(kinds: dict[str, tuple[str, str, str]], status: str = "ok") -> dict:
@@ -516,10 +580,12 @@ class FakeApi:
             self.cluster.shell_.files[RESULT_FILE] = json.dumps(self.cluster.result).encode()
         return UPID
 
-    def wait_task(self, upid, *, on_log, should_stop, log_start=0):
+    def wait_task(self, upid, *, on_log, should_stop, log_start=0, on_poll=None):
         self.followed.append({"upid": upid, "log_start": log_start})
         for line in self.cluster.log:
             on_log(line)
+            if on_poll is not None:
+                on_poll()
         if self.cluster.stop_during_task:
             self.cluster.stopped_by_task = should_stop()
         return self.cluster.status

@@ -145,6 +145,10 @@ All notable changes to this project are documented in this file.
   The node helper now releases the devices of such a run and unlocks its VM, which the session then removes, and a
   device it cannot release is named with the command that does.
   Needs abr-pve-backup 1.0.9.
+- A Proxmox VE backup in progress gave no `processed_bytes` or `transferred_bytes` until it ended (ABR-694).
+  Its session now says what it has read and stored so far, as a VMware or Hyper-V one does: a disk in a full backup
+  counts its percent of its size, a disk that is done the bytes the provider reported for it, and what is stored is
+  measured in the session's folder when the backup server sees it (a local or SMB repository), every few seconds.
 
 ## v26.11 (2026-11-27)
 

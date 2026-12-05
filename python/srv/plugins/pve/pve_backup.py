@@ -73,6 +73,7 @@ from ..hyperv.vhdx_tool import VhdxToolError, for_hyperv_host
 from ..vcenter.vcenter_backup import (
     VCenterBackupError,
     _compression_ratio,
+    _dir_size_bytes,
     _emit_progress,
     _resolve_backup_storage_layout,
     _resolve_compression_level,
@@ -434,20 +435,81 @@ _BITMAP = re.compile(r"^INFO: (\S+): dirty-bitmap status: (.+)$")
 
 class TaskLog:
     """Turns the provider's lines in the task log into progress and messages: the start and end of each disk, the
-    bitmap PVE kept or made, and errors. Each disk's percent counts by its size."""
+    bitmap PVE kept or made, and errors. Each disk's percent counts by its size.
 
-    def __init__(self, sizes: dict[str, int], emit: Callable[..., None], start: int = 15, span: int = 73) -> None:
+    Every progress report also says what the run has read and stored so far, as a VMware or Hyper-V session does
+    (ABR-694): a disk that is done counts with the bytes the provider reported for it; a disk in a full backup counts
+    its percent of its size, as the vSphere data mover's percent is counted; a disk in an incremental, whose percent is
+    of its dirty blocks alone, counts once it is done. What is stored is measured in the session's folder when this
+    server sees it (a local or SMB repository), and is otherwise the sum of the disks that are done. tick() reports the
+    same between the provider's lines, which come only every ten percent of a disk."""
+
+    def __init__(
+        self,
+        sizes: dict[str, int],
+        emit: Callable[..., None],
+        start: int = 15,
+        span: int = 73,
+        *,
+        measure_stored: Callable[[], int] | None = None,
+        tick_seconds: float = 5.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.capacity = {device: max(int(size), 0) for device, size in sizes.items()}
         self.sizes = {device: max(size, 1) for device, size in sizes.items()}
         self.percent: dict[str, int] = {}
+        self.kind: dict[str, str] = {}
+        self.read_done: dict[str, int] = {}
+        self.stored_done: dict[str, int] = {}
         self.emit = emit
         self.start = start
         self.span = span
         self.lines = 0
+        self.message = ""
+        self.measure_stored = measure_stored
+        self.tick_seconds = tick_seconds
+        self.clock = clock
+        self.reported_at: float | None = None
+        self.reported: tuple[int, int] | None = None
 
     def progress(self) -> int:
         total = sum(self.sizes.values()) or 1
         done = sum(self.sizes[device] * self.percent.get(device, 0) / 100 for device in self.sizes)
         return self.start + int(self.span * done / total)
+
+    def counters(self) -> dict[str, int]:
+        read = 0
+        for device in set(self.capacity) | set(self.read_done):
+            if device in self.read_done:
+                read += self.read_done[device]
+            elif self.kind.get(device) == "full":
+                read += self.capacity.get(device, 0) * self.percent.get(device, 0) // 100
+        stored = sum(self.stored_done.values())
+        if self.measure_stored is not None:
+            try:
+                # The folder never holds less than the disks that are done, whatever the share's cache says.
+                stored = max(stored, int(self.measure_stored()))
+            except OSError:
+                pass
+        return {"processed_bytes": read, "transferred_bytes": stored}
+
+    def _report(self, message: str, **extra: object) -> None:
+        self.message = message
+        counters = self.counters()
+        self.reported_at = self.clock()
+        self.reported = (counters["processed_bytes"], counters["transferred_bytes"])
+        self.emit("transfer", self.progress(), message, **extra, **counters)
+
+    def tick(self) -> None:
+        """Reports the counters again when they moved and the last report is tick_seconds old, so that a console
+        shows a live rate between the provider's lines. Never writes a session log line."""
+        if self.reported_at is None or self.clock() - self.reported_at < self.tick_seconds:
+            return
+        counters = self.counters()
+        if (counters["processed_bytes"], counters["transferred_bytes"]) == self.reported:
+            self.reported_at = self.clock()
+            return
+        self._report(self.message, log_entry=False)
 
     def line(self, text: str) -> None:
         self.lines += 1
@@ -455,28 +517,27 @@ class TaskLog:
         percent = _PERCENT.match(text)
         if percent:
             self.percent[percent.group(1)] = min(int(percent.group(2)), 100)
-            self.emit("transfer", self.progress(), f"{percent.group(1)}: {percent.group(2)}%", log_entry=False)
+            self._report(f"{percent.group(1)}: {percent.group(2)}%", log_entry=False)
             return
         started = _STARTED.match(text)
         finished = _FINISHED.match(text)
         if finished:
-            self.percent[finished.group(1)] = 100
-            self.emit(
-                "transfer",
-                self.progress(),
-                f"{finished.group(1)}: {finished.group(2)} backup done, {_gib(int(finished.group(3)))} read, "
+            device = finished.group(1)
+            self.percent[device] = 100
+            self.kind[device] = finished.group(2)
+            self.read_done[device] = int(finished.group(3))
+            self.stored_done[device] = int(finished.group(4))
+            self._report(
+                f"{device}: {finished.group(2)} backup done, {_gib(int(finished.group(3)))} read, "
                 f"{_gib(int(finished.group(4)))} stored",
             )
         elif started:
-            self.emit(
-                "transfer",
-                self.progress(),
-                f"{started.group(1)}: {started.group(2)} backup, PVE bitmap {started.group(3)}",
-            )
+            self.kind[started.group(1)] = started.group(2)
+            self._report(f"{started.group(1)}: {started.group(2)} backup, PVE bitmap {started.group(3)}")
         elif _BITMAP.match(text):
             match = _BITMAP.match(text)
             assert match is not None
-            self.emit("transfer", self.progress(), f"{match.group(1)}: dirty bitmap {match.group(2)}")
+            self._report(f"{match.group(1)}: dirty bitmap {match.group(2)}")
         elif text.startswith("ERROR:") or text.startswith("TASK ERROR:"):
             self.emit("transfer", self.progress(), text, log_level="error")
 
@@ -956,7 +1017,12 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                     "started_at": str((resumed or {}).get("started_at") or utc_now()),
                     "power_state": str((resumed or {}).get("power_state") or located.get("status") or ""),
                 }
-                log = TaskLog({drive_device(disk["drive"]): int(disk["capacity_bytes"]) for disk in disks}, emit)
+                log = TaskLog(
+                    {drive_device(disk["drive"]): int(disk["capacity_bytes"]) for disk in disks},
+                    emit,
+                    # The nodes write an S3 repository's objects straight to the bucket: nothing here to measure.
+                    measure_stored=None if is_s3_repository(repository) else lambda: _dir_size_bytes(task_root),
+                )
                 log.lines = log_start
                 errors: list[str] = []
                 known = log_start == 0 or isinstance((resumed or {}).get("quiesce"), dict)
@@ -976,7 +1042,9 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                             {**run_state, **({"quiesce": dict(quiesce)} if known else {}), "log_lines": log.lines},
                         )
 
-                status = cluster.api.wait_task(upid, on_log=on_line, should_stop=stopped, log_start=log_start)
+                status = cluster.api.wait_task(
+                    upid, on_log=on_line, on_poll=log.tick, should_stop=stopped, log_start=log_start
+                )
                 run_state.update(
                     {"finished_at": utc_now(), "vzdump_ok": task_succeeded(status), "log_lines": log.lines}
                 )
