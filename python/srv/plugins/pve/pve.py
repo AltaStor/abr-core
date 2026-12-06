@@ -538,7 +538,7 @@ class PveNode(Hypervisor):
         os_type = str(config.get("ostype") or "")
         return {
             "vm_id": vm_id,
-            "name": str(item.get("name") or config.get("name") or f"VM {vm_id}"),
+            "name": str(config.get("name") or item.get("name") or f"VM {vm_id}"),
             "power_state": str(item.get("status") or ""),
             "num_cpu": int(item.get("maxcpu") or 0),
             "memory_mb": int(item.get("maxmem") or 0) // (1 << 20),
@@ -604,7 +604,7 @@ class PveNode(Hypervisor):
         located = self.locate_vm(vm_name)
         vm_id, node = str(located.get("vmid")), str(located.get("node") or "")
         config = self.vm_config(node, vm_id)
-        metadata = restore_metadata(vm_id, str(located.get("name") or config.get("name") or ""), node, config)
+        metadata = restore_metadata(vm_id, str(config.get("name") or located.get("name") or ""), node, config)
         return {**metadata, "vm_id": vm_id, "disks": vm_disks(vm_id, config)}
 
     # ---- backup and restore -----------------------------------------------------------------------------------------
