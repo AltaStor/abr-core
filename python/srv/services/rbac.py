@@ -139,6 +139,14 @@ FUNCTIONS: tuple[Function, ...] = (
     _f("backup.import", "Import a backup from a repository path", CONFIGURE),
     _f("restore.view", "List restore points and restore placement options", READ),
     _f("restore.start", "Restore a VM", OPERATE, starts_session=True),
+    _f(
+        "restore.files_browse",
+        "Open a restore point's file systems, browse and search them, and close the session",
+        READ,
+        starts_session=True,
+    ),
+    _f("restore.files_download", "Download files and folders of a restore point", OPERATE),
+    _f("restore.files_restore", "Restore files of a restore point into a VM", OPERATE, starts_session=True),
 )
 
 FUNCTIONS_BY_ID: Mapping[str, Function] = MappingProxyType({function.id: function for function in FUNCTIONS})
@@ -208,6 +216,9 @@ _EVERY_ROLE = (
     "system.view",
 )
 
+# File-level restore goes to the roles that restore VMs: it shows the content of the same restore points.
+_FILE_RESTORE = ("restore.files_browse", "restore.files_download", "restore.files_restore")
+
 # The permission matrix: what each role is allowed. The Administrator is
 # allowed everything, including functions added in later releases; every other
 # role is allowed exactly what is listed and nothing else.
@@ -244,6 +255,7 @@ _GRANTS: Mapping[str, frozenset[str]] = MappingProxyType({
         "backup.undelete",
         "restore.view",
         "restore.start",
+        *_FILE_RESTORE,
     )),
     BACKUP_OPERATOR: frozenset((
         *_EVERY_ROLE,
@@ -273,6 +285,7 @@ _GRANTS: Mapping[str, frozenset[str]] = MappingProxyType({
         "backup.verify",
         "restore.view",
         "restore.start",
+        *_FILE_RESTORE,
     )),
     AUDITOR: frozenset((
         *_EVERY_ROLE,

@@ -181,6 +181,7 @@ def _new_record(
             "file_browse": {
                 "state": "starting",
                 "owner": owner,
+                "point_created_at": point.get("created_at"),
                 "idle_minutes": round(limits.idle_seconds / 60),
                 "lifetime_hours": round(limits.lifetime_seconds / 3600),
             },
@@ -558,6 +559,12 @@ def _live(session_id: str, user: Mapping[str, Any]) -> LiveSession:
             session_id=session_id,
         )
     return live
+
+
+def ready_record(session_id: str, user: Mapping[str, Any]) -> dict[str, Any]:
+    """The record of a ready session of the user's, with the volumes it found."""
+    _live(session_id, user)
+    return dict(TASKS.get(session_id) or {})
 
 
 @contextlib.contextmanager

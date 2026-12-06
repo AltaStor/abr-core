@@ -6,6 +6,15 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- File-level restore: open a restore point of a vSphere, Hyper-V or Proxmox VE VM from any repository, browse and
+  search its file systems, and download files and folders as tar or zip, without restoring the VM.
+  The API is under `/api/v1/restore/files`, the CLI is `abr restore files open | sessions | volumes | ls | find | size |
+  get | close`, and downloads go through one-time links that a browser opens without the session token.
+  New functions `restore.files_browse`, `restore.files_download` and `restore.files_restore` (reserved for restores
+  into VMs) go to the Administrator, Backup Administrator and Restore Operator roles.
+  A session is seen only by its owner and administrators; every download is audited with the restore point and the
+  first paths, and the session log keeps every path.
+  Needs nbdkit, `python3-guestfs` and nbdkit-abr-plugin on the backup server; see `doc/FileLevelRestore.md`.
 - Proxmox VE backup and recovery: full and incremental backups of the VMs of a Proxmox VE 9 cluster, taken by vzdump
   through AltaStor's backup provider, with incrementals from the dirty bitmaps PVE keeps for the disks of a running VM;
   synthetic fulls, backup copies and retention as for VMware and Hyper-V; recovery to a new VM or in place, with target
@@ -130,6 +139,8 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Audit log: a POST is recorded whatever its headers say; only a GET with `X-ABR-Refresh: 1` counts as a client's own
+  background refresh and is left out.
 - Hyper-V hosts no longer open a repository's share with the Hyper-V inventory's account, which is often a domain
   administrator, when the repository has no account of its own.
   Only a share mounted by hand can lack one: such a repository is refused for Hyper-V and Proxmox VE jobs when they

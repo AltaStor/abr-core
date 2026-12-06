@@ -47,6 +47,7 @@ from .api import notifications as notifications_api
 from .api import jobs as jobs_api
 from .api import repositories as repositories_api
 from .api import restore as restore_api
+from .api import restore_files as restore_files_api
 from .api import roles as roles_api
 from .api import sessions as sessions_api
 from .api import system as system_api
@@ -577,10 +578,12 @@ for domain in (
     sessions_api,
     backups_api,
     restore_api,
+    restore_files_api,
     system_api,
     notifications_api,
 ):
     app.include_router(domain.router)
+app.include_router(restore_files_api.download_router)
 app.include_router(dashboard_router)
 
 
