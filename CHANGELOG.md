@@ -153,6 +153,10 @@ All notable changes to this project are documented in this file.
   A rescan now asks the QEMU guest agent of each running VM that turns it on for its address, and reads each node's
   CPU model. The agent needs the new privilege `VM.GuestAgent.Audit` of role `AltaStorBackup`: an inventory set up
   before shows no addresses until `abr inventory edit --password` sets the cluster up again.
+- The "Backup job failed" message of a run whose failed VMs the job retries came about half an hour after the first
+  failure, after the last attempt (3 more, 10 minutes apart, by default), and said nothing of the attempts, so it looked
+  lost (ABR-705). It still comes once, after the last attempt, so a VM a retry backs up sends no failure; it now says
+  how many attempts each VM had and that the job retries, and `doc/Notifications.md` says when it comes.
 
 ## v26.11 (2026-11-27)
 

@@ -78,8 +78,16 @@ def task_finished(task: dict[str, Any]) -> None:
         LOGGER.exception("Could not work out the notifications for task %s", task.get("id"))
 
 
+def _attempts(vm: dict[str, Any]) -> int:
+    """How many times the run tried to back the VM up: the attempt of its last session (ABR-705)."""
+    from . import backup_retries
+
+    sessions = [TASKS.get(session_id) for session_id in vm.get("session_ids") or []]
+    return max((backup_retries.attempt_of(task) for task in sessions if isinstance(task, dict)), default=1)
+
+
 def _backup_finished(task: dict[str, Any]) -> None:
-    from . import abr_v41
+    from . import abr_v41, backup_retries
 
     job = JOBS.get(str(task.get("job_id") or ""))
     if not isinstance(job, dict):
@@ -117,11 +125,23 @@ def _backup_finished(task: dict[str, Any]) -> None:
         "",
         "Per VM:",
     ]
+    # A run is over, and this message sent, only once a failed VM's automatic retries are done (the job's retry
+    # setting, 3 attempts more 10 minutes apart by default), so the message says how often each VM was tried.
+    attempts = {id(vm): _attempts(vm) for vm in summary["vms"]}
     for vm in summary["vms"]:
         line = f"  {vm.get('vm_name') or vm.get('vm_id')}: {vm['result']}"
+        if attempts[id(vm)] > 1:
+            line += f" after {attempts[id(vm)]} attempts"
         if vm.get("message"):
             line += f" - {vm['message']}"
         lines.append(line)
+    retry_count, retry_interval = backup_retries.retry_settings(job)
+    if summary["failed"] and retry_count:
+        lines += [
+            "",
+            f"The job tries a failed VM {retry_count} more time(s), {retry_interval} minute(s) apart, and this message "
+            "comes after the last attempt.",
+        ]
     lines += ["", f"Job ID: {job.get('id')}, run ID: {run_id}. Session logs: abr session list --job \"{name}\""]
     notify(
         event[0],
@@ -142,7 +162,13 @@ def _backup_finished(task: dict[str, Any]) -> None:
             "warning": summary["warning"],
             "stopped": summary["stopped"],
             "vms": [
-                {"id": vm.get("vm_id"), "name": vm.get("vm_name"), "result": vm["result"], "message": vm.get("message")}
+                {
+                    "id": vm.get("vm_id"),
+                    "name": vm.get("vm_name"),
+                    "result": vm["result"],
+                    "message": vm.get("message"),
+                    "attempts": attempts[id(vm)],
+                }
                 for vm in summary["vms"]
             ],
         },

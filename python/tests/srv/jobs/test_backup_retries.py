@@ -184,6 +184,27 @@ class RetryDecisionTests(unittest.TestCase):
 
         self.assertEqual(abr_v41.job_run_summary(JOBS["job-1"])["result"], "failed")
 
+    def test_the_failed_mail_comes_after_the_last_attempt_and_names_the_attempts(self) -> None:
+        from python.srv.services import notification_detectors
+
+        sent: list[tuple] = []
+        notification_detectors._notified_runs.clear()
+        self.addCleanup(notification_detectors._notified_runs.clear)
+        with patch.object(notification_detectors, "notify", lambda *args, **kwargs: sent.append((args, kwargs))), \
+                patch.object(notification_detectors, "_check_repository_space"):
+            notification_detectors.task_finished(_failed("t1", "job-1"))
+            self.assertEqual(sent, [])  # retries are pending: the run is not over
+
+            TASKS["t1"]["retried_by"] = "t4"
+            JOBS["job-1"]["last_run"]["session_ids"].append("t4")
+            notification_detectors.task_finished(_failed("t4", "job-1", attempt=4, created="2026-11-23T12:30:00+00:00"))
+
+        [(args, kwargs)] = sent
+        self.assertEqual(args[0], "job.failed")
+        self.assertIn("db-01: failed after 4 attempts - the host did not answer", args[2])
+        self.assertIn("3 more time(s), 10 minute(s) apart, and this message comes after the last attempt", args[2])
+        self.assertEqual(kwargs["details"]["vms"][0]["attempts"], 4)
+
 
 class CliRetryOptionTests(unittest.TestCase):
     def _args(self, **values) -> SimpleNamespace:
