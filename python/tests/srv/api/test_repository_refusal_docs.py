@@ -52,6 +52,62 @@ class RefusalListTests(unittest.TestCase):
         self.assertEqual(responses["422"]["content"]["application/json"]["schema"], {"$ref": "#/components/schemas/HTTPValidationError"})
 
 
+PROTECTION = ("/api/v1/repositories/{repository_id}/share/protection", "put")
+PROTECTION_REFUSALS = {
+    "404": ("repository_not_found",),
+    "409": (
+        "repository_not_shared",
+        "repository_share_busy",
+        "repository_share_not_protected",
+        "repository_share_check_failed",
+        "smbclient_missing",
+        "repository_share_refused",
+    ),
+    "422": ("validation_error",),
+}
+
+
+class ShareProtectionRefusalTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        path, method = PROTECTION
+        cls.responses = app.openapi()["paths"][path][method]["responses"]
+
+    def test_the_call_lists_404_409_and_422_with_the_error_body_the_server_sends(self) -> None:
+        self.assertEqual(sorted(self.responses), ["200", "404", "409", "422"])
+        for status in PROTECTION_REFUSALS:
+            with self.subTest(status):
+                body = self.responses[status]["content"]["application/json"]
+                self.assertEqual(body["schema"], {"$ref": "#/components/schemas/ApiErrorDTO"})
+
+    def test_each_code_is_named_in_the_description_of_its_status(self) -> None:
+        for status, codes in PROTECTION_REFUSALS.items():
+            for code in codes:
+                with self.subTest(status=status, code=code):
+                    self.assertIn(code, self.responses[status]["description"])
+
+    def test_which_refusals_answer_both_directions_and_which_only_true(self) -> None:
+        description = self.responses["409"]["description"]
+
+        for code in ("repository_not_shared", "repository_share_busy"):
+            self.assertIn(f"{code}: ", description)
+            self.assertIn("for true and false alike", description.split(f"{code}: ", 1)[1].split(". ", 1)[0])
+        for code in ("repository_share_not_protected", "repository_share_check_failed", "smbclient_missing"):
+            self.assertTrue(description.split(f"{code}: ", 1)[1].startswith("true only"))
+        self.assertIn("error.details.sessions", description)
+
+    def test_every_example_is_a_body_the_server_sends_under_its_own_code(self) -> None:
+        for status, codes in PROTECTION_REFUSALS.items():
+            examples = self.responses[status]["content"]["application/json"]["examples"]
+            for name, example in examples.items():
+                with self.subTest(status=status, example=name):
+                    ApiErrorDTO.model_validate(example["value"])
+                    self.assertEqual(example["value"]["error"]["code"], name)
+                    self.assertIn(name, codes)
+        busy = self.responses["409"]["content"]["application/json"]["examples"]["repository_share_busy"]["value"]
+        self.assertEqual(list(busy["error"]["details"]), ["sessions"])
+
+
 class ManagedMountFieldTests(unittest.TestCase):
     def test_managed_mount_is_a_documented_field_of_the_repository_metadata(self) -> None:
         schemas = app.openapi()["components"]["schemas"]

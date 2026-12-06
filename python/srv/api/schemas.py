@@ -559,6 +559,73 @@ SMB_MOUNT_REFUSALS = {
 }
 
 
+def _refusal(summary: str, code: str, message: str, details: dict | None = None) -> dict:
+    error = {"code": code, "message": message, **({"details": details} if details else {})}
+    return {"summary": summary, "value": {"error": error}}
+
+
+SHARE_PROTECTION_REFUSALS = {
+    404: {
+        "model": ApiErrorDTO,
+        "description": "repository_not_found: no repository has this id; error.details.record_id repeats it.",
+        "content": {"application/json": {"examples": {"repository_not_found": _refusal(
+            "an unknown repository id", "repository_not_found", "Repository not found", {"record_id": "1f6b2c84-0000-4c1e-9d55-7a1f3e2b9c10"},
+        )}}},
+    },
+    409: {
+        "model": ApiErrorDTO,
+        "description": (
+            "Refused; error.code says why. repository_not_shared: the repository is not "
+            "shared by this server, for true and false alike; share it first (POST /api/v1/repositories/{repository_id}/share). "
+            "repository_share_busy: sessions use the repository (a backup into it, a restore, copy or synthetic full from "
+            "it), for true and false alike; error.details.sessions lists their ids; try again when they finish. "
+            "repository_share_not_protected: true only; the folder cannot be protected: its file system does not keep "
+            "POSIX ACLs (ext4 and XFS do, ZFS with acltype=posixacl), something in it does not belong to this server's "
+            "account, or a folder above it of another owner lets other accounts nothing; the message names the folder "
+            "and what to do. repository_share_check_failed: true only; the check of the protected share after the move "
+            "failed, the message says why. smbclient_missing: true only; smbclient is not installed, so the share cannot "
+            "be checked. repository_share_refused: the shares broker refused to change the mode of the Samba share."
+        ),
+        "content": {"application/json": {"examples": {
+            "repository_not_shared": _refusal(
+                "a repository that is not shared", "repository_not_shared", "local-repo-1 is not shared; share it first",
+            ),
+            "repository_share_busy": _refusal(
+                "a backup is running into the repository",
+                "repository_share_busy",
+                "local-repo-1 cannot be protected while 1 session(s) use it; try again when they finish",
+                {"sessions": ["971b7bfe-e042-4de7-a3d2-f375e7f46ad1"]},
+            ),
+            "repository_share_not_protected": _refusal(
+                "a file system without POSIX ACLs",
+                "repository_share_not_protected",
+                "local-repo-1 cannot be protected: the file system of /mnt/usb/backups/.abr-acl-check-k2j3x9qa does not "
+                "keep POSIX ACLs (ext4 and XFS do, ZFS with acltype=posixacl), so its sessions cannot be locked",
+            ),
+            "repository_share_check_failed": _refusal(
+                "the check after the move failed",
+                "repository_share_check_failed",
+                "Samba (smbd) on this server does not answer at 192.168.14.105, so \\\\192.168.14.105\\abr-ypl3xj7p$ cannot be "
+                "reached (smbclient //192.168.14.105/abr-ypl3xj7p$ failed: do_connect: Connection to 192.168.14.105 failed "
+                "(Error NT_STATUS_CONNECTION_REFUSED)). local-repo-1 is left unprotected",
+            ),
+        }}},
+    },
+    422: {
+        "model": ApiErrorDTO,
+        "description": (
+            "validation_error: the body is missing or protected is not true or false; error.details.issues names each field."
+        ),
+        "content": {"application/json": {"examples": {"validation_error": _refusal(
+            "protected is not a boolean",
+            "validation_error",
+            "Request validation failed",
+            {"issues": [{"location": ["body", "protected"], "message": "Input should be a valid boolean", "type": "bool_type"}]},
+        )}}},
+    },
+}
+
+
 class RepositoryMetadataDTO(_LenientModel):
     managed_mount: DocBool = Field(
         default=None,

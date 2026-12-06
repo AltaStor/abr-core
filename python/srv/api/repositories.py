@@ -9,6 +9,7 @@ from python.srv.services import abr_v41, default_repository, repository_shares
 
 from ._routing import build_router, register
 from .schemas import (
+    SHARE_PROTECTION_REFUSALS,
     SMB_MOUNT_REFUSALS,
     CreateRepositoryRequest,
     RemovedResult,
@@ -140,5 +141,5 @@ register(router, [
     ("/{repository_id}/share", share_repository, ["POST"], "repository.edit"),
     ("/{repository_id}/share", unshare_repository, ["DELETE"], "repository.edit"),
     ("/{repository_id}/share/check", check_repository_share, ["POST"], "repository.verify"),
-    ("/{repository_id}/share/protection", protect_repository_share, ["PUT"], "repository.edit"),
+    ("/{repository_id}/share/protection", protect_repository_share, ["PUT"], "repository.edit", SHARE_PROTECTION_REFUSALS),
 ])
