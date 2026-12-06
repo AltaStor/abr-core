@@ -3,17 +3,23 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 
-from python.srv.api.schemas import ApiErrorDTO, RepositoryDTO
+from python.srv.api.schemas import ApiErrorDTO, RepositoryDTO, RepositoryErrorDTO
 from python.srv.backup_server import app
+from python.srv.core.mongo_db_wrapper import REPOSITORIES
+from python.srv.services import rbac
 from python.srv.services.api_errors import api_error
+from python.tests.srv.rbac.rbac_case import RbacApiCase
 
 DOCUMENTED = (
-    ("/api/v1/repositories", "post"),
-    ("/api/v1/repositories/{repository_id}", "patch"),
-    ("/api/v1/repositories/test-smb", "post"),
+    ("/api/v1/repositories", "post", "RepositoryErrorDTO"),
+    ("/api/v1/repositories/{repository_id}", "patch", "RepositoryErrorDTO"),
+    ("/api/v1/repositories/test-smb", "post", "ApiErrorDTO"),
 )
+CHECKED = DOCUMENTED[:2]
 
 
 class RefusalListTests(unittest.TestCase):
@@ -22,12 +28,12 @@ class RefusalListTests(unittest.TestCase):
         cls.spec = app.openapi()
 
     def test_create_edit_and_test_smb_list_both_smb_refusals_with_the_error_body(self) -> None:
-        for path, method in DOCUMENTED:
+        for path, method, schema in DOCUMENTED:
             with self.subTest(f"{method} {path}"):
                 refused = self.spec["paths"][path][method]["responses"]["422"]
                 body = refused["content"]["application/json"]
 
-                self.assertEqual(body["schema"], {"$ref": "#/components/schemas/ApiErrorDTO"})
+                self.assertEqual(body["schema"], {"$ref": f"#/components/schemas/{schema}"})
                 for code in ("share_mount_failed", "invalid_repository", "validation_error"):
                     self.assertIn(code, refused["description"])
                     self.assertEqual(body["examples"][code]["value"]["error"]["code"], code)
@@ -44,12 +50,85 @@ class RefusalListTests(unittest.TestCase):
         for name, example in examples.items():
             with self.subTest(name):
                 ApiErrorDTO.model_validate(example["value"])
+                RepositoryErrorDTO.model_validate(example["value"])
         ApiErrorDTO.model_validate(api_error(422, "share_mount_failed", "mount error 13", repository="r").to_payload())
+
+    def test_create_and_edit_name_the_failed_check_and_describe_its_checks(self) -> None:
+        for path, method, _schema in CHECKED:
+            with self.subTest(f"{method} {path}"):
+                refused = self.spec["paths"][path][method]["responses"]["422"]
+                example = refused["content"]["application/json"]["examples"]["repository_validation_failed"]["value"]["error"]
+
+                self.assertIn("repository_validation_failed", refused["description"])
+                self.assertIn("error.details.checks", refused["description"])
+                self.assertEqual(example["code"], "repository_validation_failed")
+                self.assertEqual(example["details"]["checks"][-1]["status"], "failed")
+                self.assertEqual(example["message"], example["details"]["checks"][-1]["message"])
+
+    def test_the_checks_have_a_documented_shape(self) -> None:
+        schemas = self.spec["components"]["schemas"]
+        body = schemas["RepositoryErrorBodyDTO"]["properties"]["details"]
+        checks = schemas["RepositoryErrorDetailsDTO"]["properties"]["checks"]
+        check = schemas["VerifyCheckDTO"]["properties"]
+
+        self.assertIn({"$ref": "#/components/schemas/RepositoryErrorDetailsDTO"}, body["anyOf"])
+        self.assertIn({"items": {"$ref": "#/components/schemas/VerifyCheckDTO"}, "type": "array"}, checks["anyOf"])
+        for field in ("name", "status", "message", "share", "path", "found"):
+            self.assertIn("description", check[field], field)
+        for name in ("share_mount", "share_account", "session_lock"):
+            self.assertIn(name, check["name"]["description"])
+        for status in ("ok", "warning", "failed", "skipped"):
+            self.assertIn(status, check["status"]["description"])
+
+    def test_test_smb_says_a_failed_check_is_answered_with_status_error(self) -> None:
+        responses = self.spec["paths"]["/api/v1/repositories/test-smb"]["post"]["responses"]
+
+        self.assertEqual(responses["200"]["content"]["application/json"]["schema"], {"$ref": "#/components/schemas/S3TestResult"})
+        self.assertIn("error when the share or the folder failed a check", responses["200"]["description"])
+        self.assertNotIn("repository_validation_failed:", responses["422"]["description"])
 
     def test_other_routes_keep_their_responses(self) -> None:
         responses = self.spec["paths"]["/api/v1/repositories/test-s3"]["post"]["responses"]
 
         self.assertEqual(responses["422"]["content"]["application/json"]["schema"], {"$ref": "#/components/schemas/HTTPValidationError"})
+
+
+
+class FailedCheckAnswerTests(RbacApiCase):
+    def setUp(self) -> None:
+        super().setUp()
+        REPOSITORIES.clear()
+        self.addCleanup(REPOSITORIES.clear)
+        folder = tempfile.TemporaryDirectory(prefix="abr-failed-check-")
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.documented = app.openapi()["paths"]
+
+    def test_a_repository_that_fails_its_check_is_refused_with_the_documented_body(self) -> None:
+        locked = self.folder / "read-only"
+        locked.mkdir(mode=0o500)
+        self.addCleanup(locked.chmod, 0o700)
+        body = {"name": "R", "type": "local", "path": str(locked), "shared": False}
+
+        response = self.client.post("/api/v1/repositories", json=body, headers=self.headers(rbac.ADMINISTRATOR))
+
+        self.assertEqual(response.status_code, 422, response.text)
+        error = RepositoryErrorDTO.model_validate(response.json()).error
+        self.assertEqual(error.code, "repository_validation_failed")
+        self.assertIn(("writable", "failed"), [(check.name, check.status) for check in error.details.checks])
+        self.assertIn(error.code, self.documented["/api/v1/repositories"]["post"]["responses"]["422"]["description"])
+
+    def test_test_smb_answers_a_folder_that_is_not_the_share_with_status_error_and_its_checks(self) -> None:
+        body = {"name": "R", "type": "smb", "path": str(self.folder), "address": "\\\\files01\\backups", "username": "u", "password": "p"}
+
+        response = self.client.post("/api/v1/repositories/test-smb", json=body, headers=self.headers(rbac.ADMINISTRATOR))
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "error")
+        share_mount = response.json()["checks"][-1]
+        self.assertEqual((share_mount["name"], share_mount["status"]), ("share_mount", "failed"))
+        self.assertEqual((share_mount["share"], share_mount["path"]), ("\\\\files01\\backups", str(self.folder)))
+        self.assertIn("is not the share", response.json()["message"])
 
 
 PROTECTION = ("/api/v1/repositories/{repository_id}/share/protection", "put")
