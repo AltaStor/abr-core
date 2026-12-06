@@ -81,6 +81,7 @@ from .services import (
     auth_service,
     backup_catalog,
     clock_guard,
+    flr_sessions,
     initial_repository,
     notification_detectors,
     notification_service,
@@ -290,6 +291,15 @@ async def lifespan(_: FastAPI):
         TASKS.clear()
         TASKS.update(load_tasks())
         try:
+            # Before the interrupted tasks: a file-level restore session left open ends, it is not retried or swept.
+            ended = flr_sessions.recover_at_startup()
+            if ended:
+                logger.info(
+                    "Marked %d file-level restore session(s) ended: the server stopped while they were open.", ended
+                )
+        except Exception:
+            logger.exception("Could not end the file-level restore sessions an earlier run left; continuing startup.")
+        try:
             abandoned = backup_catalog.fail_interrupted_tasks()
             if abandoned:
                 logger.warning(
@@ -364,6 +374,8 @@ async def lifespan(_: FastAPI):
         JOB_SCHEDULER.start()
         logger.info("Background job scheduler started.")
 
+        flr_sessions.start()
+
         if TLS_RUNTIME is not None:
             tls_certificate_service.register_live_tls(
                 TLS_RUNTIME.cert_path, TLS_RUNTIME.key_path, TLS_RUNTIME.ssl_context
@@ -410,6 +422,10 @@ async def lifespan(_: FastAPI):
             JOB_SCHEDULER.stop()
             JOB_SCHEDULER = None
         clock_guard.forget()
+        try:
+            flr_sessions.shutdown()
+        except Exception:
+            logger.exception("Could not close the open file-level restore sessions.")
         if TASK_POOL:
             logger.debug("Stopping task pool...")
             TASK_POOL.stop(wait=True)
