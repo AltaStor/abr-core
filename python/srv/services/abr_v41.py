@@ -12161,6 +12161,48 @@ def _resolve_restore_encryption_key(point: dict[str, Any]) -> str | None:
     return found[0] if found else None
 
 
+def restore_point_key(point: dict[str, Any], given_key: str = "") -> str | None:
+    """The key that decrypts a restore point for a restore of it: the key given with the request, which has to be
+    the one the point was written with, or else the stored one. Raises an API error when there is none to use."""
+    point_id = str(point.get("id") or "")
+    given_key = given_key.strip()
+    key_problem = credential_key_problem() if given_key else None
+    _ensure(
+        key_problem is None,
+        503,
+        "credential_key_unavailable",
+        f"{key_problem}. The encryption key given for this restore is not stored. {KEY_REPAIR_HINT}, then repeat "
+        "the restore.",
+        point_id=point_id,
+    )
+    own_key = _point_own_key(point) if given_key and _point_is_encrypted(point) else None
+    _ensure(
+        own_key is None or own_key == given_key,
+        409,
+        "encryption_key_mismatch",
+        f"The encryption key given does not decrypt restore point {point_id}: the point was written with another key. "
+        "Repeat the restore without an encryption key to use the stored one, or give the key the point was written with.",
+        point_id=point_id,
+    )
+    encryption_key = given_key or _resolve_restore_encryption_key(point)
+    _ensure(
+        bool(encryption_key) or not _point_is_encrypted(point),
+        409,
+        "encryption_key_unavailable",
+        "This restore point is encrypted and no decryption key is stored for it. Repeat the restore with an "
+        "explicit encryption key.",
+        point_id=point_id,
+    )
+    _ensure(
+        not is_encrypted(encryption_key),
+        409,
+        "encryption_key_unreadable",
+        unreadable_encryption_key_message("of this restore point"),
+        point_id=point_id,
+    )
+    return encryption_key or None
+
+
 def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str]:
     point = _resolve_restore_source_point(payload)
     point_id = str(point.get("id") or "")
@@ -12432,41 +12474,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
     scenario = "backup_copy" if repo is not None and str(repo.get("id") or "") != str(point.get("repository_id") or "") else "out_of_place"
     power_on = bool(request.get("power_on_after_restore"))
     connect_nics = bool(request.get("connect_nics"))
-    given_key = str(payload.get("encryption_key") or "").strip()
-    key_problem = credential_key_problem() if given_key else None
-    _ensure(
-        key_problem is None,
-        503,
-        "credential_key_unavailable",
-        f"{key_problem}. The encryption key given for this restore is not stored. {KEY_REPAIR_HINT}, then repeat "
-        "the restore.",
-        point_id=point_id,
-    )
-    own_key = _point_own_key(point) if given_key and _point_is_encrypted(point) else None
-    _ensure(
-        own_key is None or own_key == given_key,
-        409,
-        "encryption_key_mismatch",
-        f"The encryption key given does not decrypt restore point {point_id}: the point was written with another key. "
-        "Repeat the restore without an encryption key to use the stored one, or give the key the point was written with.",
-        point_id=point_id,
-    )
-    encryption_key = given_key or _resolve_restore_encryption_key(point)
-    _ensure(
-        bool(encryption_key) or not _point_is_encrypted(point),
-        409,
-        "encryption_key_unavailable",
-        "This restore point is encrypted and no decryption key is stored for it. Repeat the restore with an "
-        "explicit encryption key.",
-        point_id=point_id,
-    )
-    _ensure(
-        not is_encrypted(encryption_key),
-        409,
-        "encryption_key_unreadable",
-        unreadable_encryption_key_message("of this restore point"),
-        point_id=point_id,
-    )
+    encryption_key = restore_point_key(point, str(payload.get("encryption_key") or ""))
     transport_parameters = session_transport_parameters(target_inventory)
     if transport_parameters:
         problem = disk_transport.transport_problem(
