@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import grp
 import os
 import pwd
 import re
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -34,7 +37,8 @@ LOCK_FILE = Path("/run/lock/altastor-backup-shares.lock")
 SHARES_CONF_MODE = 0o640
 FOLDER_MODE = 0o755
 ACCOUNT_COMMENT = "AltaStor Backup SMB share"
-OUR_ACCOUNT_COMMENTS = frozenset({ACCOUNT_COMMENT, "AltaStor Backup Hyper-V share"})
+ACL_LEFT_COMMENT = "AltaStor Backup SMB share, ACL entries left"
+OUR_ACCOUNT_COMMENTS = frozenset({ACCOUNT_COMMENT, ACL_LEFT_COMMENT, "AltaStor Backup Hyper-V share"})
 SHARE_PATTERN = re.compile(r"abr-[a-z0-9]{8}\$")
 USER_PATTERN = re.compile(r"abr-smb-[a-z0-9]{8}")
 PASSWORD_PATTERN = re.compile(r"[A-Za-z0-9]{32,128}")
@@ -66,6 +70,14 @@ PROTECT_FIELDS = ("share", "user", "protected")
 CLOSED = 0
 CLOSE_FAILED = 1
 CLOSED_WITHOUT_RELOAD = 2
+ACCOUNTS_LEFT = 3
+ACL_ACCESS = "system.posix_acl_access"
+ACL_DEFAULT = "system.posix_acl_default"
+ACL_VERSION = 2
+ACL_HEADER = struct.Struct("<I")
+ACL_ENTRY = struct.Struct("<HHI")
+ACL_USER, ACL_GROUP_OBJ, ACL_GROUP, ACL_MASK = 0x02, 0x04, 0x08, 0x10
+READ_ONLY, READ_EXECUTE, ALL_RIGHTS = 4, 5, 7
 
 
 @dataclass(frozen=True, slots=True)
@@ -574,26 +586,161 @@ def include_shares(samba: Samba, arguments: Mapping[str, Any]) -> dict[str, Any]
     return {"included": True, "shares": shares}
 
 
+def _listed_account_names(samba: Samba) -> set[str]:
+    names = set()
+    commands = [["getent", "passwd"]] + ([["pdbedit", "-L"]] if samba.which("pdbedit") is not None else [])
+    for argv in commands:
+        for line in _command(samba, argv, check=False).stdout.splitlines():
+            name = line.split(":", 1)[0].strip()
+            if USER_PATTERN.fullmatch(name):
+                names.add(name)
+    return names
+
+
+def _acl_entries(path: Path, name: str) -> list[tuple[int, int, int]] | None:
+    try:
+        blob = os.getxattr(path, name, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno in (errno.ENODATA, errno.EOPNOTSUPP, errno.ENOTSUP):
+            return None
+        raise
+    if len(blob) < ACL_HEADER.size or (len(blob) - ACL_HEADER.size) % ACL_ENTRY.size or ACL_HEADER.unpack_from(blob)[0] != ACL_VERSION:
+        raise OSError(errno.EINVAL, "an ACL in a form this broker does not read")
+    return [ACL_ENTRY.unpack_from(blob, offset) for offset in range(ACL_HEADER.size, len(blob), ACL_ENTRY.size)]
+
+
+def _without_user(entries: list[tuple[int, int, int]], uid: int, widest: int) -> list[tuple[int, int, int]]:
+    kept = [entry for entry in entries if (entry[0], entry[2]) != (ACL_USER, uid)]
+    if not any(tag in (ACL_USER, ACL_GROUP) for tag, _perm, _ident in kept):
+        return [entry for entry in kept if entry[0] != ACL_MASK]
+    group_class = 0
+    for tag, perm, _ident in kept:
+        if tag in (ACL_USER, ACL_GROUP_OBJ, ACL_GROUP):
+            group_class |= perm
+    return [(tag, group_class & widest if tag == ACL_MASK else perm, ident) for tag, perm, ident in kept]
+
+
+def _drop_acl_entries(path: Path, uid: int, widest: int, *, folder: bool) -> None:
+    for name, limit in ((ACL_ACCESS, widest), *(((ACL_DEFAULT, READ_EXECUTE),) if folder else ())):
+        entries = _acl_entries(path, name)
+        if entries is None or not any((tag, ident) == (ACL_USER, uid) for tag, _perm, ident in entries):
+            continue
+        kept = _without_user(entries, uid, limit)
+        if name == ACL_DEFAULT and not any(tag in (ACL_USER, ACL_GROUP) for tag, _perm, _ident in kept):
+            os.removexattr(path, name, follow_symlinks=False)
+        else:
+            blob = ACL_HEADER.pack(ACL_VERSION) + b"".join(ACL_ENTRY.pack(*entry) for entry in kept)
+            os.setxattr(path, name, blob, follow_symlinks=False)
+
+
+def _raise(exc: OSError) -> None:
+    raise exc
+
+
+def _tree(top: Path) -> Generator[tuple[Path, bool], None, None]:
+    yield top, True
+    for folder, folders, files in os.walk(top, onerror=_raise, followlinks=False):
+        for name in [*folders, *files]:
+            item = Path(folder) / name
+            try:
+                mode = os.lstat(item).st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISLNK(mode):
+                yield item, stat.S_ISDIR(mode)
+
+
+def _by_hand(user: str, path: str) -> str:
+    return (
+        f"remove them with setfacl -R -x u:{user},d:u:{user} {path} and setfacl -x u:{user} on each folder above it, "
+        f"then the account with userdel {user}"
+    )
+
+
+def _release_entries(user: str, folders: list[str]) -> str | None:
+    try:
+        uid = pwd.getpwnam(user).pw_uid
+    except KeyError:
+        return None
+    for path in folders:
+        top = Path(path)
+        try:
+            if top.is_dir() and not top.is_symlink():
+                for item, folder in _tree(top):
+                    _drop_acl_entries(item, uid, READ_EXECUTE if folder else READ_ONLY, folder=folder)
+            for parent in top.parents:
+                if parent.is_dir():
+                    _drop_acl_entries(parent, uid, ALL_RIGHTS, folder=False)
+        except OSError as exc:
+            return (
+                f"{user} is kept as a system account without Samba access, since its ACL entries on {path} could not "
+                f"be removed ({exc.filename or path}: {exc.strerror or exc}); {_by_hand(user, path)}"
+            )
+    return None
+
+
+def _keep_without_samba(samba: Samba, user: str, left: str) -> str:
+    if _samba_account_state(samba, user) is not False:
+        problem = _remove_samba_account(samba, user)
+        if problem:
+            left = f"{left}; its Samba account could not be removed either ({problem})"
+    if _account_comment(samba, user) != ACL_LEFT_COMMENT:
+        _command(samba, ["usermod", "--comment", ACL_LEFT_COMMENT, user], check=False)
+    return left
+
+
+def _remove_our_accounts(samba: Samba, folders: Mapping[str, list[str]]) -> dict[str, list[str]]:
+    outcome: dict[str, list[str]] = {"removed": [], "kept": [], "problems": []}
+    for user in sorted(_listed_account_names(samba)):
+        comment = _account_comment(samba, user)
+        if comment is not None and comment not in OUR_ACCOUNT_COMMENTS:
+            outcome["kept"].append(user)
+            continue
+        try:
+            if comment == ACL_LEFT_COMMENT and not folders.get(user):
+                outcome["problems"].append(
+                    f"{user} is kept as a system account: an earlier removal left its ACL entries on the folder of its "
+                    f"share, which is no longer listed; {_by_hand(user, '<the folder>')}"
+                )
+                continue
+            left = _release_entries(user, folders.get(user, []))
+            if left is None:
+                if _remove_account(samba, user):
+                    outcome["removed"].append(user)
+                continue
+            outcome["problems"].append(_keep_without_samba(samba, user, left))
+        except (BrokerError, OSError) as exc:
+            outcome["problems"].append(f"{user}: {getattr(exc, 'message', exc)}")
+    return outcome
+
+
 def close_shares(samba: Samba) -> dict[str, Any]:
     with _locked(samba):
         has_file = samba.shares_conf.is_file()
         has_include = samba.smb_conf.is_file() and samba.include_line in samba.smb_conf.read_text().splitlines()
-        if not has_file and not has_include:
-            return {"closed": False, "shares": [], "reload_error": None}
-
-        shares = sorted(_our_sections(samba)) if has_file else []
-        if has_include:
-            snapshot = _snapshot(samba)
-            _write_smb_conf(samba, snapshot, _without_include(samba, snapshot.smb_conf))
-        samba.shares_conf.unlink(missing_ok=True)
-
+        sections = _our_sections(samba) if has_file else {}
         reload_error = None
-        if samba.which("smbcontrol") is not None and smbd_running(samba):
-            try:
-                _reload(samba)
-            except BrokerError as exc:
-                reload_error = exc.message
-    return {"closed": True, "shares": shares, "reload_error": reload_error}
+        if has_file or has_include:
+            if has_include:
+                snapshot = _snapshot(samba)
+                _write_smb_conf(samba, snapshot, _without_include(samba, snapshot.smb_conf))
+            samba.shares_conf.unlink(missing_ok=True)
+            if samba.which("smbcontrol") is not None and smbd_running(samba):
+                try:
+                    _reload(samba)
+                except BrokerError as exc:
+                    reload_error = exc.message
+                for share in sorted(sections):
+                    _command(samba, ["smbcontrol", "smbd", "close-share", share], check=False)
+        folders: dict[str, list[str]] = {}
+        for values in sections.values():
+            if values.get("valid users") and values.get("path"):
+                folders.setdefault(values["valid users"], []).append(values["path"])
+        try:
+            accounts = _remove_our_accounts(samba, folders)
+        except (BrokerError, OSError) as exc:
+            accounts = {"removed": [], "kept": [], "problems": [f"the accounts could not be listed: {getattr(exc, 'message', exc)}"]}
+    return {"closed": has_file or has_include, "shares": sorted(sections), "reload_error": reload_error, "accounts": accounts}
 
 
 def close_from_command_line(samba: Samba) -> int:
@@ -606,13 +753,22 @@ def close_from_command_line(samba: Samba) -> int:
         print(f"shares_broker: the shares could not be closed: {getattr(exc, 'message', exc)}", file=sys.stderr)
         return CLOSE_FAILED
 
-    if not result["closed"]:
+    accounts = result["accounts"]
+    if result["closed"]:
+        print(f"Closed the AltaStor Backup shares ({', '.join(result['shares']) or 'none listed'}).")
+    else:
         print("No AltaStor Backup shares to close.")
-        return CLOSED
-    print(f"Closed the AltaStor Backup shares ({', '.join(result['shares']) or 'none listed'}); their accounts are kept.")
+    if accounts["removed"]:
+        print(f"Removed the accounts of AltaStor Backup: {', '.join(accounts['removed'])}.")
+    if accounts["kept"]:
+        print(f"Kept {', '.join(accounts['kept'])}: not made by AltaStor Backup.")
+    for problem in accounts["problems"]:
+        print(f"shares_broker: {problem}", file=sys.stderr)
     if result["reload_error"]:
         print(f"shares_broker: smbd did not reload its configuration ({result['reload_error']}); restart smbd to stop serving them", file=sys.stderr)
         return CLOSED_WITHOUT_RELOAD
+    if accounts["problems"]:
+        return ACCOUNTS_LEFT
     return CLOSED
 
 
@@ -630,7 +786,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--close-shares",
         action="store_true",
-        help="as root from the command line, without the socket: close every share of AltaStor Backup and keep their accounts",
+        help="as root from the command line, without the socket: close every share of AltaStor Backup and remove the abr-smb-* accounts it made",
     )
     options = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     os.umask(0o077)

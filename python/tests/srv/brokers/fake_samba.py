@@ -77,6 +77,9 @@ class FakeSystem:
             return self.answer(0 if self.running else 3)
         if tool == "testparm":
             return self._testparm(arguments)
+        if tool == "getent" and arguments == ["passwd"]:
+            listed = {"root": "root", "backup-admin": "Someone", **self.accounts}
+            return self.answer(0, "".join(f"{name}:x:999:65534:{comment}:/nonexistent:/usr/sbin/nologin\n" for name, comment in listed.items()))
         if tool == "getent":
             user = arguments[-1]
             if user not in self.accounts:
@@ -85,11 +88,16 @@ class FakeSystem:
         if tool == "useradd":
             self.accounts[arguments[-1]] = arguments[arguments.index("--comment") + 1]
             return self.answer()
+        if tool == "usermod":
+            self.accounts[arguments[-1]] = arguments[arguments.index("--comment") + 1]
+            return self.answer()
         if tool == "userdel":
             self.accounts.pop(arguments[-1], None)
             return self.answer()
         if tool == "smbpasswd":
             return self._smbpasswd(arguments, stdin)
+        if tool == "pdbedit" and arguments == ["-L"]:
+            return self.answer(0, "".join(f"{name}:999:\n" for name in self.samba_accounts))
         if tool == "pdbedit":
             user = arguments[-1]
             if user not in self.samba_accounts:
