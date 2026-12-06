@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -64,6 +65,7 @@ class UnmountedShareTests(unittest.TestCase):
         self.assertEqual(item["status"], "unavailable")
         self.assertEqual(item["storage"]["error"], UNMOUNTED)
         self.assertIsNone(item["capacity_bytes"])
+        self.assertIsNone(item["storage"]["volume_id"])
 
     def test_a_mounted_share_stays_available(self) -> None:
         self.unmounted.return_value = None
@@ -72,6 +74,10 @@ class UnmountedShareTests(unittest.TestCase):
 
         self.assertEqual(item["status"], "available")
         self.assertIsNotNone(item["capacity_bytes"])
+        # The volume it is on, for totals that count a shared disk once, and
+        # its backups apart from the volume's other data.
+        self.assertEqual(item["storage"]["volume_id"], str(os.stat(self.path).st_dev))
+        self.assertIsInstance(item["storage"]["backup_bytes"], int)
 
     def test_a_delete_is_refused_and_the_points_stay(self) -> None:
         with patch.object(abr_v41, "_delete_backup_artifacts_from_point") as remove, self.assertRaises(ApiError) as caught:

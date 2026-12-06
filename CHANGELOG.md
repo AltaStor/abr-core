@@ -115,6 +115,10 @@ All notable changes to this project are documented in this file.
   `abr repo share check` probes a protected share the same way, `abr repo share show` has a PROTECTED column, and a
   protected share is restored in its mode when the server starts.
   The ACLs are written through the kernel's extended attributes, so the `acl` package is not needed.
+- A repository's `storage` has `volume_id`, the device of the file system a local or SMB repository is on (null for S3
+  and for a folder that cannot be read), and `backup_bytes`, what its restore points take in the catalog (ABR-691).
+  `used_bytes` is the whole volume's, so two repositories on one disk each reported the disk: the web console counts a
+  volume once in its totals and shows `backup_bytes` apart.
 
 ### Changed
 

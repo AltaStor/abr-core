@@ -2434,6 +2434,12 @@ def normalize_repository_record(record: dict[str, Any]) -> dict[str, Any]:
         "available": False,
         "error": None,
         "permissions": None,
+        # What the backups in it take, from the catalog: used_bytes is the whole
+        # volume's, which repositories on one disk share.
+        "backup_bytes": catalog["used_bytes"],
+        # Which volume it is on, so that repositories on one disk are counted
+        # once in totals; None for S3 and for a folder that cannot be read.
+        "volume_id": None,
     }
     warnings: list[str] = []
     if repo_type == "s3":
@@ -2459,13 +2465,23 @@ def normalize_repository_record(record: dict[str, Any]) -> dict[str, Any]:
                         "used_bytes": int(usage.used),
                         "free_bytes": int(usage.free),
                         "available": True,
+                        "volume_id": str(os.stat(path_value).st_dev),
                     }
                 )
             except OSError as exc:
                 storage["error"] = str(exc)
             unmounted = unmounted_share_message(item) if storage["available"] or item_is_managed_mount(item) else None
             if unmounted:
-                storage.update({"available": False, "error": unmounted, "capacity_bytes": None, "used_bytes": None, "free_bytes": None})
+                storage.update(
+                    {
+                        "available": False,
+                        "error": unmounted,
+                        "capacity_bytes": None,
+                        "used_bytes": None,
+                        "free_bytes": None,
+                        "volume_id": None,
+                    }
+                )
         else:
             storage["error"] = "Repository path is empty"
         if not storage["available"]:
