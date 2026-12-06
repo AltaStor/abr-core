@@ -14,6 +14,8 @@ All notable changes to this project are documented in this file.
   into VMs) go to the Administrator, Backup Administrator and Restore Operator roles.
   A session is seen only by its owner and administrators; every download is audited with the restore point and the
   first paths, and the session log keeps every path.
+  A session serves one request at a time: `file_browse.busy` names the download, search or count that holds it, with
+  the bytes of a download's archive made so far, and `abr restore files sessions` shows it in BUSY.
   Needs nbdkit, `python3-guestfs` and nbdkit-abr-plugin on the backup server; see `doc/FileLevelRestore.md`.
 - Proxmox VE backup and recovery: full and incremental backups of the VMs of a Proxmox VE 9 cluster, taken by vzdump
   through AltaStor's backup provider, with incrementals from the dirty bitmaps PVE keeps for the disks of a running VM;

@@ -1129,7 +1129,7 @@ abr restore files open --restore-point <copy point id> --repo offsite-copy
 
 abr restore files sessions 
 
-Description: List your open sessions; administrators see every user's. --ended lists ended ones too. 
+Description: List your open sessions; administrators see every user's. --ended lists ended ones too. BUSY shows what holds a session: a download with the bytes of its archive made so far, a search (find) or a count (size); requests wait for a search or a count and are refused during a download (409 flr_session_busy). 
 
 abr restore files sessions [--ended] [--output json] 
 

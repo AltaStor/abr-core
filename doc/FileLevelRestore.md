@@ -44,6 +44,13 @@ While a session is open, it reads its restore point's chain as a restore does: r
 it is refused, and an SMB repository's share is neither moved nor unmounted. The session serves one request at a
 time; while a download runs, other requests answer `409 flr_session_busy`.
 
+`file_browse.busy` in the session says what holds it: `null` when it takes requests at once, else the download,
+search or count that runs, with `request` (`download`, `find` or `size`), `started_at` and `user`. A download adds
+`filename`, `format`, `items` and `bytes`, the bytes of the archive made so far; a search or a count adds its time
+limit in `seconds`. Requests wait for a search or a count, and are refused during a download, whose `409` carries
+`busy` in its details. A client may poll the session for it: reading the session does not count as a request for
+its idle time. `busy` is in the answers under `/api/v1/restore/files` only.
+
 Settings in `defaults.env`:
 
 | Setting | Default | |

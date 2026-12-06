@@ -49,6 +49,7 @@ class FakeWorker:
     instances: list[FakeWorker] = []
     fail_open: str | None = None
     hold_open: threading.Event | None = None
+    hold_archive: threading.Event | None = None
 
     def __init__(self, session_id: str, on_event) -> None:
         self.session_id = session_id
@@ -58,6 +59,7 @@ class FakeWorker:
         self.end_message = ""
         self.disks: list[dict] = []
         self.archived: list[tuple] = []
+        self.archiving = False
 
     @classmethod
     def start(cls, session_id: str, settings=None, on_event=None) -> FakeWorker:
@@ -93,13 +95,20 @@ class FakeWorker:
     def list(self, volume: str, path: str, *, cursor=None, limit=1000) -> dict:
         if path == "/missing":
             raise FlrWorkerError("not_found", f"{volume}:/missing: No such file or directory")
-        if path == "/busy":
+        if path == "/busy" or self.archiving:
             raise FlrWorkerError("busy", "An archive is being written in this session")
         return {"volume": volume, "path": path, "entries": [], "total": 0, "next_cursor": None}
 
     def archive(self, items, archive_format, sink, *, compression="deflate") -> dict:
         self.archived.append((items, archive_format))
-        sink(b"archive")
+        if self.hold_archive is not None:
+            self.archiving = True
+            sink(b"arch")
+            self.hold_archive.wait(5)
+            self.archiving = False
+            sink(b"ive")
+        else:
+            sink(b"archive")
         return {"format": archive_format, "files": 2, "data_bytes": 7, "seconds": 0.1, "skipped": [],
                 "skipped_count": 0, "errors": [{"path": "C/pagefile.sys", "message": "Input/output error"}],
                 "error_count": 1}
@@ -129,6 +138,7 @@ class SessionsFixture(unittest.TestCase):
         flr_sessions.LIVE.clear()
         self.addCleanup(flr_sessions.LIVE.clear)
         FakeWorker.instances, FakeWorker.fail_open, FakeWorker.hold_open = [], None, None
+        FakeWorker.hold_archive = None
         for patcher in (
             patch.dict("os.environ", LIMITS),
             patch.object(flr_sessions, "FlrWorker", FakeWorker),
@@ -164,6 +174,9 @@ class SessionsFixture(unittest.TestCase):
 
     def messages(self, session_id: str) -> list[str]:
         return [entry["message"] for entry in TASKS[session_id]["logs"]]
+
+    def busy(self, session_id: str, user=OWNER) -> dict | None:
+        return flr_sessions.get_session(session_id, user)["file_browse"]["busy"]
 
 
 class OpenTests(SessionsFixture):
@@ -294,6 +307,69 @@ class AccessTests(SessionsFixture):
         self.assertTrue(any("could not read 1: C/pagefile.sys" in message for message in messages))
         flr_sessions.archive(session["id"], OWNER, [{"volume": "v2", "path": "/etc"}], received.extend)
         self.assertEqual(FakeWorker.instances[0].archived[-1][1], "tar")
+
+
+class BusyTests(SessionsFixture):
+    def test_a_running_download_shows_in_the_session_and_refuses_other_requests(self) -> None:
+        FakeWorker.hold_archive = threading.Event()
+        session = self.open()
+        self.wait_state(session["id"], "ready")
+        self.assertIsNone(self.busy(session["id"]))
+        received = bytearray()
+        download = threading.Thread(
+            target=flr_sessions.archive,
+            args=(session["id"], OWNER, [{"volume": "v2", "path": "/etc"}], received.extend),
+            kwargs={"filename": "sql-01-20261202-010000.tar"},
+        )
+        download.start()
+        deadline = time.monotonic() + 5
+        while not (self.busy(session["id"]) or {}).get("bytes") and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        busy = self.busy(session["id"])
+        self.assertEqual(
+            {key: busy[key] for key in ("request", "filename", "format", "items", "bytes", "user")},
+            {"request": "download", "filename": "sql-01-20261202-010000.tar", "format": "tar", "items": 1,
+             "bytes": 4, "user": {"id": "u-ann", "name": "ann"}},
+        )
+        self.assertTrue(busy["started_at"])
+        self.assertEqual(self.busy(session["id"], ADMIN)["request"], "download")
+        self.assertEqual(flr_sessions.list_sessions(OWNER)[0]["file_browse"]["busy"]["request"], "download")
+
+        with self.assertRaises(ApiError) as caught:
+            flr_sessions.list_folder(session["id"], OWNER, "v2", "/")
+        self.assertEqual((caught.exception.status_code, caught.exception.code), (409, "flr_session_busy"))
+        self.assertIn("busy with a download of sql-01-20261202-010000.tar by ann", caught.exception.message)
+        self.assertEqual(caught.exception.details["busy"]["request"], "download")
+
+        FakeWorker.hold_archive.set()
+        download.join(5)
+        self.assertEqual(bytes(received), b"archive")
+        self.assertIsNone(self.busy(session["id"]))
+        # The busy state lives in the server process: the catalog's record never holds it.
+        self.assertNotIn("busy", TASKS[session["id"]]["result"]["file_browse"])
+
+    def test_a_search_and_a_count_show_with_their_time_limits(self) -> None:
+        session = self.open()
+        self.wait_state(session["id"], "ready")
+        worker = FakeWorker.instances[0]
+        seen = []
+        worker.find = lambda *args, **limits: seen.append(self.busy(session["id"])) or {}
+        worker.size = lambda items, **limits: seen.append(self.busy(session["id"])) or {}
+
+        flr_sessions.find(session["id"], OWNER, "v2", "/", "*.conf", seconds=None)
+        flr_sessions.size(session["id"], OWNER, [{"volume": "v2", "path": "/etc"}], seconds=10)
+
+        self.assertEqual([(busy["request"], busy["seconds"]) for busy in seen], [("find", 60), ("size", 10)])
+        self.assertIsNone(self.busy(session["id"]))
+
+    def test_a_busy_worker_without_a_download_keeps_its_own_words(self) -> None:
+        session = self.open()
+        self.wait_state(session["id"], "ready")
+        with self.assertRaises(ApiError) as caught:
+            flr_sessions.list_folder(session["id"], OWNER, "v2", "/busy")
+        self.assertEqual(caught.exception.message, "An archive is being written in this session")
+        self.assertNotIn("busy", caught.exception.details)
 
 
 class EndTests(SessionsFixture):

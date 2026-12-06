@@ -313,12 +313,22 @@ class RestoreFileCommands:
     # ---- sessions ------------------------------------------------------------------------------------------------
 
     @staticmethod
-    def _session_row(session: Mapping[str, Any]) -> dict[str, Any]:
+    def _busy_text(busy: Any) -> str:
+        """What holds a session, in a few words: a download with the bytes made so far, a search or a count."""
+        if not isinstance(busy, dict):
+            return ""
+        if busy.get("request") == "download":
+            return f"download {human_size(busy.get('bytes') or 0)}"
+        return str(busy.get("request") or "")
+
+    @classmethod
+    def _session_row(cls, session: Mapping[str, Any]) -> dict[str, Any]:
         browse = session.get("file_browse") if isinstance(session.get("file_browse"), dict) else {}
         owner = browse.get("owner") if isinstance(browse.get("owner"), dict) else {}
         return {
             "id": session.get("id"),
             "state": browse.get("state") or session.get("state"),
+            "busy": cls._busy_text(browse.get("busy")),
             "vm_name": session.get("vm_name"),
             "restore_point_id": session.get("restore_point_id"),
             "owner": owner.get("name"),
@@ -329,6 +339,7 @@ class RestoreFileCommands:
     SESSION_COLUMNS = [
         ("id", "SESSION ID"),
         ("state", "STATE"),
+        ("busy", "BUSY"),
         ("vm_name", "VM"),
         ("restore_point_id", "POINT ID"),
         ("owner", "OWNER"),

@@ -234,6 +234,7 @@ class ArchiveStream:
                 self._put,
                 archive_format=self.link.archive_format,
                 compression=self.link.compression,
+                filename=self.link.filename,
             )
             self._put(_END, final=True)
         except BaseException as exc:  # noqa: BLE001 - the reader raises it

@@ -157,6 +157,24 @@ class SessionAccessTests(FileRestoreApiCase):
         gone = self.client.get(f"{API}/sessions/{session_id}/entries", params={"volume": "v2"}, headers=self.remy)
         self.assertEqual((gone.status_code, gone.json()["error"]["code"]), (410, "flr_session_ended"))
 
+    def test_the_session_says_what_holds_it_and_a_refused_request_names_it(self) -> None:
+        session_id = self.open_ready()
+        session = self.client.get(f"{API}/sessions/{session_id}", headers=self.remy).json()
+        self.assertIsNone(session["file_browse"]["busy"])
+        running = {"request": "download", "started_at": "2026-12-06T18:00:00Z",
+                   "user": {"id": "u-remy", "name": "remy"}, "filename": "sql-01.tar", "format": "tar", "items": 2,
+                   "bytes": 1048576}
+        flr_sessions.LIVE[session_id].busy[0] = running
+
+        session = self.client.get(f"{API}/sessions/{session_id}", headers=self.remy).json()
+        self.assertEqual(session["file_browse"]["busy"], running)
+        refused = self.client.get(f"{API}/sessions/{session_id}/entries", params={"volume": "v2", "path": "/busy"},
+                                  headers=self.remy)
+        self.assertEqual(refused.status_code, 409, refused.text)
+        error = refused.json()["error"]
+        self.assertEqual((error["code"], error["details"]["busy"]), ("flr_session_busy", running))
+        self.assertIn("busy with a download of sql-01.tar by remy", error["message"])
+
     def test_find_and_size_pass_their_bounds_to_the_worker(self) -> None:
         session_id = self.open_ready()
         found = self.client.post(f"{API}/sessions/{session_id}/find", headers=self.remy, json={

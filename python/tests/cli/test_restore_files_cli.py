@@ -207,6 +207,16 @@ class CommandTests(CliCase):
         self.assertIn("/nginx/nginx.conf", out)
         self.assertIn("the time limit", err)
 
+    def test_sessions_show_what_holds_each_one(self) -> None:
+        client = FakeApiClient()
+        downloading = session()
+        downloading["file_browse"]["busy"] = {"request": "download", "filename": "web-01.tar", "bytes": 3 << 20}
+        client.get = lambda path, params=None, timeout=None, refresh=False: {"items": [downloading, session()]}
+        code, out, _ = self.run_cli(["restore", "files", "sessions"], client)
+        self.assertEqual(code, 0)
+        self.assertIn("BUSY", out)
+        self.assertIn("download 3.0 MB", out)
+
     def test_close_deletes_the_session(self) -> None:
         client = FakeApiClient()
         code, out, _ = self.run_cli(["restore", "files", "close", "--session", "s-1"], client)

@@ -1825,6 +1825,17 @@ class FileVolumeDTO(_LenientModel):
     notes: DocStrArray = Field(default=None, description="What was done to read it, for example a replayed NTFS log")
 
 
+class FileBusyDTO(_LenientModel):
+    request: DocStr = Field(default=None, description="What holds the session: download, find or size")
+    started_at: DocStr = Field(default=None, description="When it started, UTC")
+    user: _Ref | DocObject = Field(default=None, description="Who started it")
+    seconds: DocInt = Field(default=None, description="find and size: their time limit, after which they stop")
+    filename: DocStr = Field(default=None, description="download: the name the archive is offered under")
+    format: DocStr = Field(default=None, description="download: tar or zip")
+    items: DocInt = Field(default=None, description="download: the number of items selected")
+    bytes: DocInt = Field(default=None, description="download: bytes of the archive made so far")
+
+
 class FileBrowseStateDTO(_LenientModel):
     state: DocStr = Field(default=None, description="starting, ready, closing, ended or failed")
     stage: DocStr = Field(default=None, description="While starting: disks, launch, inspect or mount")
@@ -1836,6 +1847,7 @@ class FileBrowseStateDTO(_LenientModel):
     ready_seconds: DocNum = Field(default=None, description="Seconds the session took to open")
     idle_minutes: DocInt = Field(default=None, description="The session closes after this many minutes without a request")
     lifetime_hours: DocInt = Field(default=None, description="The session closes after this many hours in any case")
+    busy: FileBusyDTO | DocObject = Field(default=None, description="null when the session takes requests at once; else the download, search or count that holds it, while other requests wait for a search or a count and are refused with 409 flr_session_busy during a download")
 
 
 class FileSessionDTO(SessionDTO):

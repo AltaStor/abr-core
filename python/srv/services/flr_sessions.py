@@ -22,6 +22,7 @@ ended and their workers' folders removed. The decryption key of a point reaches 
 from __future__ import annotations
 
 import contextlib
+import itertools
 import logging
 import shutil
 import subprocess
@@ -107,6 +108,8 @@ class LiveSession:
     state: str = "starting"
     worker: FlrWorker | None = None
     commands: int = 0
+    # The downloads, searches and counts that run or wait, oldest first: the worker runs them in this order.
+    busy: dict[int, dict[str, Any]] = field(default_factory=dict)
     ending: bool = False
     ended: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -116,6 +119,9 @@ LIVE: dict[str, LiveSession] = {}
 LIVE_LOCK = threading.Lock()
 _GUESTFS_FOUND: set[str] = set()
 _REAPER: dict[str, Any] = {}
+_BUSY_IDS = itertools.count(1)
+# The worker's time limit of a search or a count that names none, which the busy state reports.
+COMMAND_SECONDS = 60
 
 
 # ---- the record ----------------------------------------------------------------------------------------------------
@@ -526,7 +532,11 @@ def _record(session_id: str, user: Mapping[str, Any]) -> dict[str, Any]:
 def _view(task: Mapping[str, Any]) -> dict[str, Any]:
     from python.srv.services import abr_v41
 
-    return abr_v41.session_to_dto(dict(task), include_logs=False)
+    dto = abr_v41.session_to_dto(dict(task), include_logs=False)
+    if isinstance(dto.get("file_browse"), dict):
+        # What holds the session lives in this process only: it is never written to the catalog.
+        dto["file_browse"] = {**dto["file_browse"], "busy": _busy_of(LIVE.get(str(task.get("id") or "")))}
+    return dto
 
 
 def get_session(session_id: str, user: Mapping[str, Any]) -> dict[str, Any]:
@@ -567,13 +577,42 @@ def ready_record(session_id: str, user: Mapping[str, Any]) -> dict[str, Any]:
     return dict(TASKS.get(session_id) or {})
 
 
+def _busy_of(live: LiveSession | None) -> dict[str, Any] | None:
+    """What holds the session now: the oldest of its downloads, searches and counts, or None when it takes requests
+    at once."""
+    if live is None:
+        return None
+    with live.lock:
+        running = next(iter(live.busy.values()), None)
+        return dict(running) if running else None
+
+
+def _busy_refusal(session_id: str, live: LiveSession, message: str) -> ApiError:
+    """The 409 of a request that came while a download runs, naming the download."""
+    running = _busy_of(live)
+    if running and running.get("request") == "download":
+        who = (running.get("user") or {}).get("name")
+        message = (
+            f"The session is busy with a download of {running.get('filename') or 'an archive'}"
+            f"{f' by {who}' if who else ''}, started {running.get('started_at')}: try again when it ends"
+        )
+    return api_error(409, "flr_session_busy", message, session_id=session_id, **({"busy": running} if running else {}))
+
+
 @contextlib.contextmanager
-def _using(session_id: str, user: Mapping[str, Any]) -> Iterator[FlrWorker]:
-    """The session's worker for one request; the session does not idle out while a request runs."""
+def _using(
+    session_id: str, user: Mapping[str, Any], busy: dict[str, Any] | None = None
+) -> Iterator[FlrWorker]:
+    """The session's worker for one request; the session does not idle out while a request runs. A request that
+    holds the session for long gives busy, which the session shows while it runs."""
     live = _live(session_id, user)
+    key = next(_BUSY_IDS)
     with live.lock:
         live.commands += 1
         live.used_at = time.monotonic()
+        if busy is not None:
+            busy.update(started_at=utc_now(), user={"id": user.get("user_id"), "name": user.get("user_name")})
+            live.busy[key] = busy
     try:
         assert live.worker is not None
         yield live.worker
@@ -581,12 +620,15 @@ def _using(session_id: str, user: Mapping[str, Any]) -> Iterator[FlrWorker]:
         if exc.code in ENDED_CODES:
             raise api_error(410, "flr_session_ended", f"The session has ended: {exc.message}",
                             session_id=session_id) from None
+        if exc.code == "busy":
+            raise _busy_refusal(session_id, live, exc.message) from None
         status, code = WORKER_ERRORS.get(exc.code, (502, "flr_failed"))
         raise api_error(status, code, exc.message, session_id=session_id) from None
     finally:
         with live.lock:
             live.commands -= 1
             live.used_at = time.monotonic()
+            live.busy.pop(key, None)
 
 
 # ---- what a session does -------------------------------------------------------------------------------------------
@@ -612,12 +654,14 @@ def entry(session_id: str, user: Mapping[str, Any], volume: str, path: str) -> d
 def find(
     session_id: str, user: Mapping[str, Any], volume: str, path: str, pattern: str, **limits: Any
 ) -> dict[str, Any]:
-    with _using(session_id, user) as worker:
+    busy = {"request": "find", "seconds": limits.get("seconds") or COMMAND_SECONDS}
+    with _using(session_id, user, busy) as worker:
         return worker.find(volume, path, pattern, **{key: value for key, value in limits.items() if value is not None})
 
 
 def size(session_id: str, user: Mapping[str, Any], items: list[Mapping[str, str]], **limits: Any) -> dict[str, Any]:
-    with _using(session_id, user) as worker:
+    busy = {"request": "size", "seconds": limits.get("seconds") or COMMAND_SECONDS}
+    with _using(session_id, user, busy) as worker:
         return worker.size(items, **{key: value for key, value in limits.items() if value is not None})
 
 
@@ -641,14 +685,23 @@ def archive(
     *,
     archive_format: str | None = None,
     compression: str = "deflate",
+    filename: str | None = None,
 ) -> dict[str, Any]:
-    """Streams a tar or zip of the selection to sink. The session's log names who downloaded what, every path."""
+    """Streams a tar or zip of the selection to sink. The session's log names who downloaded what, every path, and
+    the session shows the download while it runs, with the bytes of the archive made so far."""
     archive_format = archive_format or default_format(session_id, items)
     who = user.get("user_name") or user.get("user_id")
-    with _using(session_id, user) as worker:
+    busy = {"request": "download", "filename": filename, "format": archive_format, "items": len(items), "bytes": 0}
+
+    def counted(chunk: bytes) -> Any:
+        taken = sink(chunk)
+        busy["bytes"] += len(chunk)
+        return taken
+
+    with _using(session_id, user, busy) as worker:
         _update(session_id, log=f"{who} downloads {len(items)} item(s) as {archive_format}: {_selection_text(items)}")
         try:
-            result = worker.archive(items, archive_format, sink, compression=compression)
+            result = worker.archive(items, archive_format, counted, compression=compression)
         except FlrWorkerError as exc:
             _update(session_id, log=f"The download as {archive_format} did not finish: {exc.message}", level="warn")
             raise
