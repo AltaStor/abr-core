@@ -491,9 +491,20 @@ class SystemLogEntryDTO(_LenientModel):
 
 
 class VerifyCheckDTO(_LenientModel):
-    name: DocStr = None
-    status: DocStr = None
-    message: DocStr = None
+    name: DocStr = Field(
+        default=None,
+        description=(
+            "The check, for example exists, is_directory, readable, writable, permissions and filesystem_probe for a "
+            "folder; share_mount, whether an smb repository's folder is its share; share_account, whether a Hyper-V host "
+            "opens the share with the account; session_lock, with a host account, whether a probe session can be "
+            "written by the host account and then locked against it; dns, endpoint_reachable and bucket for S3"
+        ),
+    )
+    status: DocStr = Field(default=None, description="ok, warning (the check passed with a caveat, said in message), failed or skipped")
+    message: DocStr = Field(default=None, description="What the check found, when it says more than its status")
+    share: DocStr = Field(default=None, description="share_mount: the share the repository names, \\\\server\\share")
+    path: DocStr = Field(default=None, description="share_mount: the folder of this appliance that should be that share")
+    found: DocStr = Field(default=None, description="share_mount, when it failed: what the folder is instead")
 
 
 class LastVerifyDTO(_LenientModel):
@@ -521,40 +532,175 @@ class ApiErrorDTO(_LenientModel):
     error: ApiErrorBodyDTO
 
 
+def _refusal(summary: str, code: str, message: str, details: dict | None = None) -> dict:
+    error = {"code": code, "message": message, **({"details": details} if details else {})}
+    return {"summary": summary, "value": {"error": error}}
+
+
+_SMB_MOUNT_REFUSED = (
+    "Refused; error.code says why. validation_error: a field has the wrong type or form (error.details.issues names "
+    "each). invalid_repository: the repository cannot be made as asked, for example an SMB address not written "
+    "\\\\server\\share or //server/share, or a share this server mounts itself given without username and password. "
+    "share_mount_failed: this server could not mount the SMB share (smb without path); the message carries mount.cifs's "
+    "error: 13 the account or password is refused, 2 the share or the folder in it does not exist, 113 no address of "
+    "the server answers, 111 the server refuses the connection on its SMB port."
+)
+
+_SMB_MOUNT_EXAMPLES = {
+    "share_mount_failed": _refusal(
+        "a wrong account (mount error 13)",
+        "share_mount_failed",
+        "The share of repository \\\\files01\\backups could not be mounted: //files01/backups could not be mounted: mount "
+        "error 13 (Permission denied): the user name or password is wrong, or the account may not open this share",
+    ),
+    "invalid_repository": _refusal(
+        "a malformed address", "invalid_repository", "SMB shares must be written \\\\server\\share or //server/share",
+    ),
+    "validation_error": _refusal(
+        "a field of the wrong type",
+        "validation_error",
+        "Request validation failed",
+        {"issues": [{"location": ["body", "verify_tls"], "message": "Input should be a valid boolean", "type": "bool_parsing"}]},
+    ),
+}
+
+_NOT_THE_SHARE = (
+    "/mnt/backups is not the share \\\\files01\\backups: it is a folder on this appliance's own ext4 filesystem at /, so "
+    "the Hyper-V hosts would write to the share and this appliance to its own disk. Mount the share at /mnt/backups "
+    "first (for example mount -t cifs //files01/backups /mnt/backups), then add the repository"
+)
+
+
+class RepositoryErrorDetailsDTO(_LenientModel):
+    checks: list[VerifyCheckDTO] | None = Field(
+        default=None,
+        description=(
+            "repository_validation_failed: each check the repository went through, in the order they ran; the one that "
+            "refused it has status failed"
+        ),
+    )
+    issues: DocObjectArray = Field(default=None, description="validation_error: each field that was refused")
+
+
+class RepositoryErrorBodyDTO(ApiErrorBodyDTO):
+    details: RepositoryErrorDetailsDTO | None = Field(default=None, description="More about the refusal, when there is more")
+
+
+class RepositoryErrorDTO(_LenientModel):
+    error: RepositoryErrorBodyDTO
+
+
+REPOSITORY_REFUSALS = {
+    422: {
+        "model": RepositoryErrorDTO,
+        "description": _SMB_MOUNT_REFUSED + (
+            " repository_validation_failed: the repository failed its checks, for example a folder that does not exist "
+            "or cannot be written, an smb folder that is not its share (share_mount), an account a Hyper-V host refuses "
+            "(share_account), sessions the host account cannot lock (session_lock), or an S3 bucket that cannot be "
+            "reached; the message says what failed, and error.details.checks lists each check with its name, status "
+            "(ok, warning, failed or skipped) and message."
+        ),
+        "content": {"application/json": {"examples": {
+            **_SMB_MOUNT_EXAMPLES,
+            "repository_validation_failed": _refusal(
+                "an smb folder that is not its share",
+                "repository_validation_failed",
+                _NOT_THE_SHARE,
+                {"checks": [
+                    {"name": "exists", "status": "ok"},
+                    {"name": "is_directory", "status": "ok"},
+                    {"name": "readable", "status": "ok"},
+                    {"name": "writable", "status": "ok"},
+                    {"name": "permissions", "status": "ok", "message": "mode 0775 altastor:altastor"},
+                    {"name": "filesystem_probe", "status": "ok"},
+                    {
+                        "name": "share_mount",
+                        "status": "failed",
+                        "message": _NOT_THE_SHARE,
+                        "share": "\\\\files01\\backups",
+                        "path": "/mnt/backups",
+                        "found": "it is a folder on this appliance's own ext4 filesystem at /",
+                    },
+                ]},
+            ),
+        }}},
+    },
+}
+
 SMB_MOUNT_REFUSALS = {
+    200: {
+        "description": (
+            "The share was checked. status is success, or error when the share or the folder failed a check: such a "
+            "share is not refused with repository_validation_failed as POST /api/v1/repositories refuses it, the answer "
+            "says it in message and lists the checks the same way"
+        ),
+    },
+    422: {
+        "model": ApiErrorDTO,
+        "description": _SMB_MOUNT_REFUSED,
+        "content": {"application/json": {"examples": _SMB_MOUNT_EXAMPLES}},
+    },
+}
+
+
+SHARE_PROTECTION_REFUSALS = {
+    404: {
+        "model": ApiErrorDTO,
+        "description": "repository_not_found: no repository has this id; error.details.record_id repeats it.",
+        "content": {"application/json": {"examples": {"repository_not_found": _refusal(
+            "an unknown repository id", "repository_not_found", "Repository not found", {"record_id": "1f6b2c84-0000-4c1e-9d55-7a1f3e2b9c10"},
+        )}}},
+    },
+    409: {
+        "model": ApiErrorDTO,
+        "description": (
+            "Refused; error.code says why. repository_not_shared: the repository is not "
+            "shared by this server, for true and false alike; share it first (POST /api/v1/repositories/{repository_id}/share). "
+            "repository_share_busy: sessions use the repository (a backup into it, a restore, copy or synthetic full from "
+            "it), for true and false alike; error.details.sessions lists their ids; try again when they finish. "
+            "repository_share_not_protected: true only; the folder cannot be protected: its file system does not keep "
+            "POSIX ACLs (ext4 and XFS do, ZFS with acltype=posixacl), something in it does not belong to this server's "
+            "account, or a folder above it of another owner lets other accounts nothing; the message names the folder "
+            "and what to do. repository_share_check_failed: true only; the check of the protected share after the move "
+            "failed, the message says why. smbclient_missing: true only; smbclient is not installed, so the share cannot "
+            "be checked. repository_share_refused: the shares broker refused to change the mode of the Samba share."
+        ),
+        "content": {"application/json": {"examples": {
+            "repository_not_shared": _refusal(
+                "a repository that is not shared", "repository_not_shared", "local-repo-1 is not shared; share it first",
+            ),
+            "repository_share_busy": _refusal(
+                "a backup is running into the repository",
+                "repository_share_busy",
+                "local-repo-1 cannot be protected while 1 session(s) use it; try again when they finish",
+                {"sessions": ["971b7bfe-e042-4de7-a3d2-f375e7f46ad1"]},
+            ),
+            "repository_share_not_protected": _refusal(
+                "a file system without POSIX ACLs",
+                "repository_share_not_protected",
+                "local-repo-1 cannot be protected: the file system of /mnt/usb/backups/.abr-acl-check-k2j3x9qa does not "
+                "keep POSIX ACLs (ext4 and XFS do, ZFS with acltype=posixacl), so its sessions cannot be locked",
+            ),
+            "repository_share_check_failed": _refusal(
+                "the check after the move failed",
+                "repository_share_check_failed",
+                "Samba (smbd) on this server does not answer at 192.168.14.105, so \\\\192.168.14.105\\abr-ypl3xj7p$ cannot be "
+                "reached (smbclient //192.168.14.105/abr-ypl3xj7p$ failed: do_connect: Connection to 192.168.14.105 failed "
+                "(Error NT_STATUS_CONNECTION_REFUSED)). local-repo-1 is left unprotected",
+            ),
+        }}},
+    },
     422: {
         "model": ApiErrorDTO,
         "description": (
-            "Refused; error.code says why. validation_error: a field has the wrong type or form (error.details.issues "
-            "names each). invalid_repository: the repository cannot be made as asked, for example an SMB address not "
-            "written \\\\server\\share or //server/share, or a share this server mounts itself given without username "
-            "and password. share_mount_failed: this server could not mount the SMB share (smb without path); the message "
-            "carries mount.cifs's error: 13 the account or password is refused, 2 the share or the folder in it does not "
-            "exist, 113 no address of the server answers, 111 the server refuses the connection on its SMB port."
+            "validation_error: the body is missing or protected is not true or false; error.details.issues names each field."
         ),
-        "content": {
-            "application/json": {
-                "examples": {
-                    "share_mount_failed": {
-                        "summary": "a wrong account (mount error 13)",
-                        "value": {"error": {"code": "share_mount_failed", "message": (
-                            "The share of repository \\\\files01\\backups could not be mounted: //files01/backups could not be "
-                            "mounted: mount error 13 (Permission denied): the user name or password is wrong, or the account may not open this share"
-                        )}},
-                    },
-                    "invalid_repository": {
-                        "summary": "a malformed address",
-                        "value": {"error": {"code": "invalid_repository", "message": "SMB shares must be written \\\\server\\share or //server/share"}},
-                    },
-                    "validation_error": {
-                        "summary": "a field of the wrong type",
-                        "value": {"error": {"code": "validation_error", "message": "Request validation failed", "details": {
-                            "issues": [{"location": ["body", "verify_tls"], "message": "Input should be a valid boolean", "type": "bool_parsing"}],
-                        }}},
-                    },
-                },
-            },
-        },
+        "content": {"application/json": {"examples": {"validation_error": _refusal(
+            "protected is not a boolean",
+            "validation_error",
+            "Request validation failed",
+            {"issues": [{"location": ["body", "protected"], "message": "Input should be a valid boolean", "type": "bool_type"}]},
+        )}}},
     },
 }
 

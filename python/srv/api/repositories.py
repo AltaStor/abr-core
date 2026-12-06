@@ -9,6 +9,8 @@ from python.srv.services import abr_v41, default_repository, repository_shares
 
 from ._routing import build_router, register
 from .schemas import (
+    REPOSITORY_REFUSALS,
+    SHARE_PROTECTION_REFUSALS,
     SMB_MOUNT_REFUSALS,
     CreateRepositoryRequest,
     RemovedResult,
@@ -124,14 +126,14 @@ def apply_repository_immutability(repository_id: str) -> RepositoryImmutabilityA
 
 
 register(router, [
-    ("", create_repository, ["POST"], "repository.create", SMB_MOUNT_REFUSALS),
+    ("", create_repository, ["POST"], "repository.create", REPOSITORY_REFUSALS),
     ("/test-s3", test_s3_connection, ["POST"], "repository.create"),
     ("/test-smb", test_smb_connection, ["POST"], "repository.create", SMB_MOUNT_REFUSALS),
     ("/test-immutability", test_s3_immutability, ["POST"], "repository.create"),
     ("", list_repositories, ["GET"], "repository.view"),
     ("/shares", list_repository_shares, ["GET"], "repository.view"),
     ("/{repository_id}", get_repository, ["GET"], "repository.view"),
-    ("/{repository_id}", patch_repository, ["PATCH"], "repository.edit", SMB_MOUNT_REFUSALS),
+    ("/{repository_id}", patch_repository, ["PATCH"], "repository.edit", REPOSITORY_REFUSALS),
     ("/{repository_id}", delete_repository, ["DELETE"], "repository.delete"),
     ("/{repository_id}/rescan", rescan_repository, ["POST"], "repository.rescan"),
     ("/{repository_id}/verify", verify_repository, ["POST"], "repository.verify"),
@@ -140,5 +142,5 @@ register(router, [
     ("/{repository_id}/share", share_repository, ["POST"], "repository.edit"),
     ("/{repository_id}/share", unshare_repository, ["DELETE"], "repository.edit"),
     ("/{repository_id}/share/check", check_repository_share, ["POST"], "repository.verify"),
-    ("/{repository_id}/share/protection", protect_repository_share, ["PUT"], "repository.edit"),
+    ("/{repository_id}/share/protection", protect_repository_share, ["PUT"], "repository.edit", SHARE_PROTECTION_REFUSALS),
 ])

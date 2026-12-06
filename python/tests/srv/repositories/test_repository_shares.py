@@ -1260,6 +1260,41 @@ class ShareApiTests(RbacApiCase):
             },
         )
 
+    def test_every_refusal_of_protection_is_one_its_api_description_lists(self) -> None:
+        documented = self.client.app.openapi()["paths"]["/api/v1/repositories/{repository_id}/share/protection"]["put"]["responses"]
+        headers = self.headers(rbac.ADMINISTRATOR)
+
+        def put(repository_id: str, body: object) -> tuple[int, dict]:
+            response = self.client.put(f"/api/v1/repositories/{repository_id}/share/protection", json=body, headers=headers)
+            return response.status_code, response.json()["error"]
+
+        answers = [put("missing", {"protected": True})]
+        answers += [put(self.repository["id"], {"protected": protected}) for protected in (True, False)]
+        answers += [put(self.repository["id"], {"protected": "maybe"}), put(self.repository["id"], None)]
+        self.assertEqual(self.client.post(self.url(), headers=headers).status_code, 200)
+        TASKS["t-1"] = {"id": "t-1", "status": "running", "parameters": {"repository_id": self.repository["id"]}}
+        self.addCleanup(TASKS.pop, "t-1", None)
+        answers += [put(self.repository["id"], {"protected": protected}) for protected in (True, False)]
+
+        self.assertEqual(
+            [(status, error["code"]) for status, error in answers],
+            [
+                (404, "repository_not_found"),
+                (409, "repository_not_shared"),
+                (409, "repository_not_shared"),
+                (422, "validation_error"),
+                (422, "validation_error"),
+                (409, "repository_share_busy"),
+                (409, "repository_share_busy"),
+            ],
+        )
+        for status, error in answers:
+            with self.subTest(code=error["code"]):
+                answer = documented[str(status)]
+                self.assertIn(error["code"], answer["description"])
+                self.assertIn(error["code"], answer["content"]["application/json"]["examples"])
+        self.assertEqual(answers[-1][1]["details"], {"sessions": ["t-1"]})
+
 
 if __name__ == "__main__":
     unittest.main()

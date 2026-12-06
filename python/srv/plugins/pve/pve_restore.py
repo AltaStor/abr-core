@@ -49,7 +49,9 @@ from ..vcenter.vcenter_restore import _resolve_point_chain
 from .pve import (
     PveError,
     PveNode,
+    guest_config_identity_uid,
     guest_config_smbios_uuid,
+    identity_uid,
     parse_property_string,
     smbios_uuid,
     vm_disks,
@@ -1040,6 +1042,15 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                     current = cluster.vm_config(node, source_vmid)
                     original_config = saved_config(current) or None
                     current_name = str(current.get("name") or located.get("name") or "")
+                    backup_uid = guest_config_identity_uid(guest_config)
+                    current_uid = identity_uid(current.get("meta"))
+                    if backup_uid and current_uid and backup_uid != current_uid:
+                        raise PveRestoreError(
+                            f"In-place recovery replaces VM {source_vmid}, which now holds another VM: PVE identifies "
+                            f"it as uid {current_uid}, while the backed-up {source_name} had uid {backup_uid}, so PVE "
+                            f"would not restore over it. VM {source_vmid} is left as it is; restore the backup as a new "
+                            "VM"
+                        )
                     shell_left = failed_restore_shell(current, guest_config_smbios_uuid(guest_config))
                     if shell_left:
                         original_config = earlier_saved_config(str(task.get("hypervisor_id") or ""), source_vmid)

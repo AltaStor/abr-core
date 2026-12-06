@@ -385,6 +385,30 @@ class NodeTests(unittest.TestCase):
             [nic["external_id"] for nic in inventory["network_adapters"]], ["9002:net0", "9002:net1", "9004:net0"]
         )
 
+    def test_a_vm_is_named_by_its_configuration_not_by_the_status_pvestatd_last_sent(self):
+        fake = _cluster()
+        stale = next(item for item in fake.routes[("GET", "/cluster/resources")]["data"] if item.get("vmid") == 9002)
+        stale["name"] = "VM 9002"
+
+        vms = self.node(fake).get_inventory()["virtual_machines"]
+
+        self.assertEqual([vm["name"] for vm in vms], ["uefi-vm", "mig-vm"])
+
+    def test_restore_metadata_is_named_by_the_configuration_too(self):
+        fake = _cluster()
+        next(item for item in fake.routes[("GET", "/cluster/resources")]["data"] if item.get("vmid") == 9002)["name"] = "VM 9002"
+
+        self.assertEqual(self.node(fake).get_vm_restore_metadata("9002")["name"], "uefi-vm")
+
+    def test_a_vm_whose_configuration_cannot_be_read_keeps_the_name_the_cluster_gives(self):
+        fake = _cluster(node2_online=False)
+        next(item for item in fake.routes[("GET", "/cluster/resources")]["data"] if item.get("vmid") == 9004)["name"] = "mig-vm-2"
+
+        with self.assertLogs("python.srv.plugins.pve.pve", "WARNING"):
+            vms = self.node(fake).get_inventory()["virtual_machines"]
+
+        self.assertEqual(vms[1]["name"], "mig-vm-2")
+
     def test_a_vm_on_a_node_that_is_down_is_listed_without_its_disks(self):
         with self.assertLogs("python.srv.plugins.pve.pve", "WARNING"):
             inventory = self.node(_cluster(node2_online=False)).get_inventory()
