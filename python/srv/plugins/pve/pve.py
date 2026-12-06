@@ -326,6 +326,24 @@ def guest_config_smbios_uuid(text: Any) -> str:
     return ""
 
 
+_IDENTITY_UID = re.compile(r"(?:^|,)\s*uid=([a-z2-7]{20})(?:,|$)")
+
+
+def identity_uid(meta: Any) -> str:
+    match = _IDENTITY_UID.search(str(meta or "").strip())
+    return match.group(1) if match else ""
+
+
+def guest_config_identity_uid(text: Any) -> str:
+    for line in str(text or "").splitlines():
+        if line.startswith("["):
+            break
+        key, _, value = line.partition(":")
+        if key.strip() == "meta":
+            return identity_uid(value)
+    return ""
+
+
 class PveNode(Hypervisor):
     PLATFORM = PLATFORM
 

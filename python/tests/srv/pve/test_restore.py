@@ -14,7 +14,7 @@ from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES,
 from python.srv.core.task_executor import TaskStopRequested
 from python.tests.srv.pve.fake_helper import FakeHelper
 from python.srv.plugins.pve import pve_restore
-from python.srv.plugins.pve.pve import PveAccess, restore_metadata, vm_name_problem
+from python.srv.plugins.pve.pve import PveAccess, guest_config_identity_uid, identity_uid, restore_metadata, vm_name_problem
 from python.srv.plugins.pve.pve_api import PveApiError
 from python.srv.plugins.pve.node_helper import NodeHelperError
 from python.srv.plugins.pve.ssh import CommandResult
@@ -259,6 +259,31 @@ class VmNameTests(unittest.TestCase):
             self.assertIsNone(vm_name_problem(name), name)
         for name in ("web_restored", "web restored", "-web", "web-", "web..x", "x" * 64, ""):
             self.assertIn("cannot name a Proxmox VE VM", vm_name_problem(name) or "", name)
+
+
+BACKUP_UID = "4ymsntvfpi2zle62prnl"
+OTHER_UID = "dzm3akxoouxsomeir7fx"
+
+
+class GuestIdentityTests(unittest.TestCase):
+    def test_the_uid_is_read_from_meta_wherever_it_stands(self):
+        for meta in (
+            f"creation-qemu=11.1.3,ctime=1796588230,rtime=1796588230411,uid={BACKUP_UID}",
+            f"uid={BACKUP_UID},rtime=1",
+            f"uid={BACKUP_UID}",
+        ):
+            self.assertEqual(identity_uid(meta), BACKUP_UID, meta)
+
+    def test_a_meta_without_a_valid_uid_has_none(self):
+        for meta in (None, "", "creation-qemu=9.0.2,ctime=1733", "uid=SHORT", f"uid={BACKUP_UID}x", "uid=0123456789abcdefghij"):
+            self.assertEqual(identity_uid(meta), "", meta)
+
+    def test_the_backup_uid_comes_from_the_top_section_of_the_guest_config(self):
+        config = f"memory: 2048\nmeta: ctime=1,uid={BACKUP_UID}\n\n[snap1]\nmeta: uid={OTHER_UID}\n"
+
+        self.assertEqual(guest_config_identity_uid(config), BACKUP_UID)
+        self.assertEqual(guest_config_identity_uid(f"[snap1]\nmeta: uid={OTHER_UID}\n"), "")
+        self.assertEqual(guest_config_identity_uid(GUEST_CONFIG), "")
 
 
 class RunFileTests(unittest.TestCase):
@@ -1083,6 +1108,63 @@ class SessionTests(unittest.TestCase):
             self.assertNotIn("now named", str(exc))
         self.assertEqual(len(cluster.api.started), 1)
         self.assertTrue(any("has no name and no disks, as a failed in-place restore leaves it" in str(update.get("message")) for update in self.progress))
+
+    def with_backup_uid(self, uid: str | None) -> None:
+        path = Path(BACKUPS["point-c"]["artifact"]["manifest_path"])
+        manifest = json.loads(path.read_text())
+        meta = f"meta: creation-qemu=11.1.3,ctime=1796588230,uid={uid}\n" if uid else ""
+        manifest["vm_config"]["guest_config"] = meta + GUEST_CONFIG
+        path.write_text(json.dumps(manifest))
+
+    def test_an_in_place_restore_over_another_guest_on_the_vmid_is_refused_before_the_vm_is_stopped(self):
+        self.with_backup_uid(BACKUP_UID)
+        cluster = FakeCluster()
+        cluster.config["meta"] = f"creation-qemu=11.1.3,ctime=1796588310,rtime=1796588310149,uid={OTHER_UID}"
+
+        with self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+
+        message = str(caught.exception)
+        self.assertIn("In-place recovery replaces VM 9002, which now holds another VM", message)
+        self.assertIn(f"uid {OTHER_UID}, while the backed-up web had uid {BACKUP_UID}", message)
+        self.assertIn("so PVE would not restore over it. VM 9002 is left as it is; restore the backup as a new VM", message)
+        self.assertEqual(cluster.api.started, [])
+        self.assertEqual(cluster.state, "running")
+        self.assertEqual(cluster.puts, [])
+
+    def test_another_guest_with_another_name_is_named_as_another_guest(self):
+        self.with_backup_uid(BACKUP_UID)
+        cluster = FakeCluster()
+        cluster.config.update(name="db", meta=f"uid={OTHER_UID}")
+
+        with self.assertRaisesRegex(PveRestoreError, "which now holds another VM"):
+            self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+        self.assertEqual(cluster.api.started, [])
+
+    def test_the_same_guest_or_a_side_without_a_uid_is_restored_over(self):
+        for backup_uid, current_meta in (
+            (BACKUP_UID, f"creation-qemu=11.1.3,ctime=1796588230,rtime=1796588230411,uid={BACKUP_UID}"),
+            (BACKUP_UID, f"uid={BACKUP_UID}"),
+            (BACKUP_UID, "creation-qemu=9.0.2,ctime=1733"),
+            (None, f"uid={OTHER_UID}"),
+        ):
+            with self.subTest(backup_uid=backup_uid, current_meta=current_meta):
+                self.with_backup_uid(backup_uid)
+                cluster = FakeCluster()
+                cluster.config["meta"] = current_meta
+
+                self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+
+                self.assertTrue(any(path.endswith("/qemu") for path, _params in cluster.api.started))
+
+    def test_a_restore_to_a_new_vm_does_not_look_at_identities(self):
+        self.with_backup_uid(BACKUP_UID)
+        cluster = FakeCluster()
+        cluster.config["meta"] = f"uid={OTHER_UID}"
+
+        self.run_session(cluster)
+
+        self.assertTrue(any(path.endswith("/qemu") for path, _params in cluster.api.started))
 
     def test_an_in_place_restore_over_a_vm_with_another_name_is_refused(self):
         cluster = FakeCluster()
