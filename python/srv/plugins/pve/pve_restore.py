@@ -647,7 +647,7 @@ def what_is_left(cluster: PveNode, node: str, vmid: str, why: str) -> str:
                 f"/nodes/{quote(node, safe='')}/storage/{quote(storage, safe='')}/content", vmid=vmid
             )
             or []
-            if item.get("volid")
+            if item.get("volid") and str(item.get("vmid") or "") == str(vmid)
         )
     except PveApiError:
         return by_hand

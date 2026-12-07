@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -415,7 +416,14 @@ class _LeftApi:
         if path.endswith("/qemu"):
             return [{"vmid": vmid} for vmid in self.vms]
         storage = path.split("/storage/")[1].split("/")[0]
-        return [{"volid": volid} for volid in self.volumes.get(storage, []) if f"-{params['vmid']}-" in volid]
+        found = []
+        for volid in self.volumes.get(storage, []):
+            owner = re.search(r":(?:[^/]*/)?(?:vm|base)-(\d+)-", volid)
+            if owner is None:
+                found.append({"volid": volid, "content": "import"})
+            elif owner.group(1) == str(params["vmid"]):
+                found.append({"volid": volid, "vmid": int(owner.group(1)), "content": "images"})
+        return found
 
 
 class _LeftCluster:
@@ -442,6 +450,19 @@ class WhatIsLeftTests(unittest.TestCase):
 
         self.assertIn("is gone, but its volumes lvm:vm-104-disk-0, zfs:vm-104-disk-1 are left; remove them by hand", text)
         self.assertNotIn("vm-105", text)
+
+    def test_an_import_image_on_the_storage_is_not_named_as_a_volume_of_the_vm(self):
+        cluster = _LeftCluster(volumes={"lvm": ["lvm:vm-104-disk-0"], "zfs": ["zfs:import/debian13.qcow2", "zfs:iso/debian.iso"]})
+
+        text = pve_restore.what_is_left(cluster, "n1", "104", self.WHY)
+
+        self.assertIn("is gone, but its volumes lvm:vm-104-disk-0 are left", text)
+        self.assertNotIn("import/", text)
+        self.assertNotIn("iso/", text)
+
+        text = pve_restore.what_is_left(_LeftCluster(volumes={"zfs": ["zfs:import/debian13.qcow2"]}), "n1", "104", self.WHY)
+
+        self.assertEqual(text, "PVE had already removed VM 104 the restore created on node n1; nothing of it is left")
 
     def test_a_vm_still_there_is_left_to_remove_by_hand_as_before(self):
         text = pve_restore.what_is_left(_LeftCluster(vms=[104]), "n1", "104", "VM is locked (create)")
