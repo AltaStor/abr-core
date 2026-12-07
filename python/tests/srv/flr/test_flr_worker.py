@@ -626,11 +626,12 @@ class ClientTests(unittest.TestCase):
                                     "secrets": {"key": "secret"}})
 
     def test_settings_come_from_the_environment(self) -> None:
-        environment = {"ALTASTOR_FLR_APPLIANCE_MEMORY_MIB": "768", "ALTASTOR_FLR_DIR": "/x/flr",
-                       "ALTASTOR_FLR_CACHE_CHUNKS": "nonsense"}
+        environment = {"ALTASTOR_FLR_GUESTFS_MEMORY_MIB": "768", "ALTASTOR_FLR_DIR": "/x/flr",
+                       "ALTASTOR_FLR_GUESTFS_CACHE_DIR": "/x/cache", "ALTASTOR_FLR_CACHE_CHUNKS": "nonsense"}
         with patch.dict("os.environ", environment), self.assertLogs(flr_worker.logger, "WARNING"):
             settings = WorkerSettings.from_environment()
-        self.assertEqual((settings.memsize_mib, settings.base_dir, settings.cache_chunks), (768, "/x/flr", 64))
+        self.assertEqual((settings.memsize_mib, settings.base_dir, settings.cache_dir, settings.cache_chunks),
+                         (768, "/x/flr", "/x/cache", 64))
 
     def test_a_session_name_must_be_a_plain_folder_name(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
