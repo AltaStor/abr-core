@@ -130,6 +130,15 @@ class RestoreCommands:
         start.add_argument("--repo", help="Repository that must hold the restore point, by name; a check only, never needed")
         start.add_argument("--repo-id", help="Repository that must hold the restore point, by ID; a check only, never needed")
         start.add_argument("--power-on", action="store_true", help="Power on after restore")
+        start.add_argument(
+            "--preserve-mac",
+            dest="preserve_mac",
+            action="store_true",
+            help=(
+                "Give the restored VM's adapters the MAC addresses the restore point records (VMware restore points "
+                "that record them only). Off by default: the source VM may still be on the same network"
+            ),
+        )
         add_secret_argument(
             start,
             "--encryption-key",

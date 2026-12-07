@@ -14,6 +14,7 @@ import subprocess
 import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
+from typing import ClassVar
 
 try:
     from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, RESOURCES_BY_HV, TASKS
@@ -79,6 +80,7 @@ class FakeVCenterNode:
     snapshots_removed: list[str] = []
     attachments: list[dict[str, object]] = []
     created_vms: list[dict[str, object]] = []
+    shell_options: ClassVar[list[dict[str, object]]] = []
     created_managed_disks: list[dict[str, object]] = []
     detached_disks: list[dict[str, object]] = []
     deleted_managed_disks: list[str] = []
@@ -328,7 +330,10 @@ class FakeVCenterNode:
         disk_layout: list[dict[str, object]] | None = None,
         disk_placements: list[dict[str, object]] | None = None,
         create_disks: bool = True,
+        keep_mac_addresses: bool = False,
+        add_tpm: bool = True,
     ) -> dict[str, object]:
+        self.shell_options.append({"keep_mac_addresses": keep_mac_addresses, "add_tpm": add_tpm})
         disk_paths = [
             str(disk.get("path") or "") or f"[{datastore_name}] {vm_name}/{disk['file_name']}"
             for disk in (disk_layout or [])
@@ -469,6 +474,7 @@ class TaskExecutorTests(unittest.TestCase):
         FakeVCenterNode.snapshots_removed.clear()
         FakeVCenterNode.attachments.clear()
         FakeVCenterNode.created_vms.clear()
+        FakeVCenterNode.shell_options.clear()
         FakeVCenterNode.created_managed_disks.clear()
         FakeVCenterNode.detached_disks.clear()
         FakeVCenterNode.deleted_managed_disks.clear()
@@ -4406,6 +4412,63 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(command[command.index("--name") + 1], "01-demo-vm.vmdk")
         self._assert_abr_mode_file(command)
         self.assertIn("demo-vm-restored", command[command.index("--vmdk") + 1])
+        self.assertEqual(FakeVCenterNode.shell_options, [{"keep_mac_addresses": False, "add_tpm": True}])
+
+    def test_mac_addresses_are_kept_only_on_request(self) -> None:
+        HYPERVISORS["hv-vc"] = {
+            "id": "hv-vc",
+            "kind": "vcenter",
+            "metadata": {"host": "vc.local", "port": 443, "verify_ssl": False, "credentials": {"username": "administrator", "password": "secret"}},
+        }
+        RESOURCES_BY_HV["hv-vc"] = {}
+        fake_module = types.SimpleNamespace(VCenterNode=FakeVCenterNode)
+        cases = (
+            ({"preserve_mac_addresses": True}, {"keep_mac_addresses": True, "add_tpm": True}),
+            ({}, {"keep_mac_addresses": False, "add_tpm": True}),
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pathlib.Path(temp_dir, "01-demo-vm.vmdk").write_text("fake-vmdk", encoding="utf-8")
+            manifest_path = pathlib.Path(temp_dir) / "manifest.json"
+            disk = {
+                "index": 1,
+                "disk_label": "Hard disk 1",
+                "datastore_path": "[datastore1] demo-vm/demo-vm.vmdk",
+                "abr_path": temp_dir,
+                "abr_backup_name": "01-demo-vm.vmdk",
+                "storage_mode": "local",
+                "store_mode": "full",
+                "source_disk_type_code": 5,
+                "source_disk_type_name": "vmfs_flat",
+            }
+            vm_config = {"guest_id": "ubuntu64Guest", "firmware": "efi", "num_cpu": 2, "memory_mb": 4096, "tpm_enabled": True, "network_adapters": []}
+            manifest_path.write_text(json.dumps({"vm_name": "demo-vm", "vm_config": vm_config, "disks": [disk]}), encoding="utf-8")
+            self._register_backup_point("point-vm-1", manifest_path)
+            for index, (extra, expected) in enumerate(cases):
+                with self.subTest(extra=extra):
+                    FakeVCenterNode.shell_options.clear()
+                    task = {
+                        "id": f"task-vcenter-restore-mac-{index}",
+                        "status": "queued",
+                        "task_type": "restore",
+                        "hypervisor_id": "hv-vc",
+                        "resource_type": "virtual_machine",
+                        "resource_external_id": "vm-uuid-1",
+                        "parameters": {
+                            "manifest_path": str(manifest_path),
+                            "point_id": "point-vm-1",
+                            "target_vm_name": f"demo-vm-restored-{index}",
+                            "target_host_name": "esx-dst.local",
+                            "target_datastore_name": "datastore2",
+                            "tool_path": EXISTING_TOOL_PATH,
+                            **extra,
+                        },
+                    }
+                    with (
+                        patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}),
+                        patch("python.srv.plugins.vcenter.vcenter_restore.run_capped", return_value=FakeCompletedProcess(returncode=0, stdout="ok")),
+                    ):
+                        result = run_task(task)
+                    self.assertEqual(FakeVCenterNode.shell_options, [expected], result)
 
     def test_a_restore_stopped_while_the_vm_is_being_made_still_destroys_it(self) -> None:
         HYPERVISORS["hv-vc"] = {

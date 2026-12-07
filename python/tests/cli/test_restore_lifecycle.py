@@ -462,6 +462,13 @@ class RestoreStartInPlaceTests(unittest.TestCase):
         payload = self.service.build_start_payload(args)
         self.assertEqual(payload, {"point_id": "rp-1", "restore_mode": "in_place", "power_on": False, "force": True, "repo": "copy-repo"})
 
+    def test_preserve_mac_is_sent_only_when_given(self) -> None:
+        payload = self.service.build_start_payload(self._args(in_place=True, force=True, preserve_mac=True))
+        self.assertEqual(payload, {"point_id": "rp-1", "restore_mode": "in_place", "power_on": False, "preserve_mac_addresses": True, "force": True})
+
+        payload = self.service.build_start_payload(self._args(in_place=True, force=True))
+        self.assertNotIn("preserve_mac_addresses", payload)
+
 
 class RestoreCommandTests(unittest.TestCase):
     @patch("python.cli.api.client.requests.request")

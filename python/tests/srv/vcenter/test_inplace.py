@@ -483,6 +483,23 @@ class SwitchTests(unittest.TestCase):
         self.assertTrue(self.saved and self.saved[-1]["committed"])
         self.assertEqual(self.reports[0][1], "Turning off app-01 to replace its disks")
 
+    def test_a_vtpm_is_added_after_the_switch_and_its_failure_undoes_nothing(self) -> None:
+        plan = plan_for(self.node, self.vm, staging_holds=True)
+        calls: list[bool] = []
+
+        def fail_tpm(node: Any, vm_id: str, name: str, wanted: dict) -> tuple[list[str], list[str]]:
+            calls.append(bool(self.saved and self.saved[-1].get("committed")))
+            return [], ["The source VM had a vTPM, app-01 has none: adding one failed (reset by peer)"]
+
+        with patch.object(vcenter_inplace, "add_missing_tpm", side_effect=fail_tpm):
+            outcome = vcenter_inplace.switch(self.node, plan, {**WANTED, "tpm_enabled": True}, "p1", self.report, lambda saved: self.saved.append(dict(saved)))
+
+        self.assertEqual(calls, [True])
+        self.assertEqual(outcome["notes"], ["The source VM had a vTPM, app-01 has none: adding one failed (reset by peer)"])
+        self.assertEqual(paths(self.vm), ["[ds1] app-01/a-r1a2b3c4d.vmdk"])
+        self.assertEqual((self.vm.reverted, self.node.deleted), ([], ["[ds1] app-01/a.vmdk"]))
+        self.assertNotIn("undone", plan)
+
     def test_user_snapshots_keep_their_disks_and_only_unused_old_files_go(self) -> None:
         self.vm = original(disk(2000, 1000, 0, "[ds1] app-01/a-000001.vmdk", parent="[ds1] app-01/a.vmdk"))
         self.vm.hold("before-upgrade", {"[ds1] app-01/a.vmdk"})
@@ -797,7 +814,7 @@ class CompletedAfterInterruptionTests(unittest.TestCase):
         ):
             outcome = vcenter_restore._settle_leftover(node, TASKS["task-cut"])
 
-        settle.assert_called_once_with(node, "vm-104", "app-01", {"num_cpu": 2}, "p1")
+        settle.assert_called_once_with(node, "vm-104", "app-01", {"num_cpu": 2, "keep_mac_addresses": False}, "p1")
         self.assertEqual(node.powered_on, ["app-01"])
         self.assertIn("app-01 set back to restore point p1: 2 vCPU (was 4); VM app-01 keeps its efi firmware", outcome or "")
         self.assertIn("app-01 was powered on", outcome or "")

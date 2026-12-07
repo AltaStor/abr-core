@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import http.client
 import logging
 import re
 import threading
@@ -21,13 +22,23 @@ from .vcenter import (
 )
 from .vcenter_backup import VCenterBackupError
 from .vcenter_disk_types import describe_disk_placement, disk_controller_display_name
+from .vcenter_hardware import (
+    TPM_ADDED,
+    has_tpm,
+    manual_mac_problem,
+    new_tpm_spec,
+    nic_model_label,
+    normalized_mac,
+    plan_cores_per_socket,
+    tpm_obstacle,
+)
 
 logger = logging.getLogger(__name__)
 
 RESTORED_SUFFIX = re.compile(r"-r[0-9a-f]{8}$")
 DISK_FILE_NAME_LIMIT = 106
-HARDWARE_KEYS = ("num_cpu", "memory_mb")
-HARDWARE_TEXT = {"num_cpu": "vCPU", "memory_mb": "MB memory"}
+HARDWARE_KEYS = ("num_cpu", "memory_mb", "cores_per_socket")
+HARDWARE_TEXT = {"num_cpu": "vCPU", "memory_mb": "MB memory", "cores_per_socket": "cores per socket"}
 RECOVERY_LOCK = threading.Lock()
 DELETE_RETRY_SECONDS = 10
 RECOVERY_PATIENCE_SECONDS = 180
@@ -599,6 +610,8 @@ def switch(
     plan["committed"] = True
     save(plan)
     report(86, f"{name} now uses the restored disks and snapshot {plan['guard_snapshot']} is removed; removing the disk files nothing uses any more", "info")
+    tpm_messages, tpm_notes = add_missing_tpm(node, plan["vm_id"], name, wanted)
+    messages, notes = [*messages, *tpm_messages], [*notes, *tpm_notes]
     problems, kept = finish(node, plan)
     return {
         "problems": problems,
@@ -626,12 +639,19 @@ def _pairs(wanted: list[dict[str, Any]], current: list[dict[str, Any]]) -> dict[
 
 
 def settle_config(node: Any, vm_id: str, name: str, wanted: dict[str, Any], point_id: str) -> tuple[list[str], list[str]]:
-    from .vcenter_replica import apply_config, networks, read_config
+    from .vcenter_replica import (
+        _vm,
+        apply_config,
+        networks,
+        planned_models,
+        read_config,
+    )
 
     state = {"vm_id": vm_id, "name": name}
     current = read_config(node, state)
     messages: list[str] = []
     warnings: list[str] = []
+    wanted = _with_planned_cores(wanted, warnings)
     hardware = {
         key: int(wanted[key])
         for key in HARDWARE_KEYS
@@ -644,6 +664,16 @@ def settle_config(node: Any, vm_id: str, name: str, wanted: dict[str, Any], poin
     paired = _pairs(wanted_adapters, current_adapters)
     by_id = {adapter["id"]: adapter for adapter in current_adapters}
     change, add = [], []
+    unpaired = [adapter for position, adapter in enumerate(wanted_adapters) if by_id.get(paired.get(position, "")) is None]
+    vm = _vm(node, state) if unpaired else None
+    models, model_notes = planned_models(vm, unpaired) if unpaired else ([], [])
+    used_macs = {
+        normalized_mac(getattr(device, "macAddress", None))
+        for device in (vm.config.hardware.device if vm is not None else [])
+        if isinstance(device, vim.vm.device.VirtualEthernetCard)
+    }
+    warnings.extend(model_notes)
+    planned = dict(zip((id(adapter) for adapter in unpaired), models, strict=True))
     for position, adapter in enumerate(wanted_adapters):
         label = str(adapter.get("label") or f"Network adapter {position + 1}")
         source = str(adapter.get("network") or "")
@@ -653,8 +683,19 @@ def settle_config(node: Any, vm_id: str, name: str, wanted: dict[str, Any], poin
         desired = {"label": label, "network": network, "source_network": source, "connected": bool(network) and adapter.get("connected", True) is not False}
         have = by_id.get(paired.get(position, ""))
         if have is None:
-            add.append(desired)
-            messages.append(f"{label} added on {network or 'no network'}{'' if desired['connected'] else ', disconnected'}")
+            mac = normalized_mac(adapter.get("mac")) if wanted.get("keep_mac_addresses") else None
+            if mac and manual_mac_problem(mac):
+                warnings.append(f"{label} gets a new MAC address: {manual_mac_problem(mac)}")
+                mac = None
+            if mac and mac in used_macs:
+                warnings.append(f"{label} gets a new MAC address: another adapter of {name} already has {mac}")
+                mac = None
+            add.append({**desired, "model": planned[id(adapter)], "manual_mac": mac})
+            model = f" as {nic_model_label(planned[id(adapter)])}" if adapter.get("model") else ""
+            messages.append(
+                f"{label} added{model} on {network or 'no network'}{f', MAC address {mac}' if mac else ''}"
+                f"{'' if desired['connected'] else ', disconnected'}"
+            )
             continue
         if (network and have.get("network") != network) or bool(have.get("connected")) != desired["connected"]:
             change.append({"id": have["id"], **desired})
@@ -665,7 +706,9 @@ def settle_config(node: Any, vm_id: str, name: str, wanted: dict[str, Any], poin
     remove = [adapter["id"] for adapter in current_adapters if adapter["id"] not in paired.values()]
     messages.extend(f"{by_id[adapter_id]['label']} on {by_id[adapter_id].get('network') or 'no network'} removed: restore point {point_id} has no such adapter" for adapter_id in remove)
     if hardware:
-        messages.insert(0, ", ".join(f"{value} {HARDWARE_TEXT[key]} (was {current.get(key)})" for key, value in hardware.items()))
+        messages.insert(
+            0, ", ".join(f"{value} {HARDWARE_TEXT[key]} (was {current.get(key) if current.get(key) is not None else 'unknown'})" for key, value in hardware.items())
+        )
     if hardware or change or add or remove:
         apply_config(node, state, hardware, remove=remove, change=change, add=add)
     messages.extend(_set_firmware(node, vm_id, current, wanted))
@@ -678,6 +721,33 @@ def settle_config(node: Any, vm_id: str, name: str, wanted: dict[str, Any], poin
         if missing:
             warnings.append(f"VM {name} does not boot from {', '.join(missing)} as in restore point {point_id}: it has no such device")
     return messages, warnings
+
+
+def _with_planned_cores(wanted: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
+    if wanted.get("auto_cores_per_socket") or wanted.get("cores_per_socket") is None:
+        return {key: value for key, value in wanted.items() if key != "cores_per_socket"}
+    cores, note = plan_cores_per_socket(wanted.get("num_cpu"), wanted.get("cores_per_socket"))
+    if note:
+        warnings.append(note[0].upper() + note[1:])
+    return {**wanted, "cores_per_socket": cores}
+
+
+def add_missing_tpm(node: Any, vm_id: str, name: str, wanted: dict[str, Any]) -> tuple[list[str], list[str]]:
+    if not wanted.get("tpm_enabled"):
+        return [], []
+    try:
+        vm = node._get_vm_by_moref(vm_id)
+        if vm is None or has_tpm(vm.config.hardware.device):
+            return [], []
+        content = node.si.RetrieveContent()
+        obstacle = tpm_obstacle(content, vm.runtime.host.parent, vm.config.firmware, node.get_service_type() == "VirtualCenter")
+        if obstacle:
+            return [], [f"The source VM had a vTPM, {name} has none and gets none: {obstacle}"]
+        node._wait_for_task(vm.ReconfigVM_Task(spec=vim.vm.ConfigSpec(deviceChange=[new_tpm_spec()])))
+    except (*VSPHERE_FAILURES, OSError, AttributeError, http.client.HTTPException) as exc:
+        logger.warning("Adding a vTPM to %s failed: %s", name, exc)
+        return [], [f"The source VM had a vTPM, {name} has none: adding one failed ({exc})"]
+    return ["a vTPM added"], [TPM_ADDED]
 
 
 def _set_firmware(node: Any, vm_id: str, current: dict[str, Any], wanted: dict[str, Any]) -> list[str]:

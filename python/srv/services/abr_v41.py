@@ -10519,19 +10519,42 @@ def _source_network_fallbacks(manifest_vm_config: dict[str, Any], discovered_nic
         manifest_adapter = manifest_adapters[index] if index < len(manifest_adapters) and isinstance(manifest_adapters[index], dict) else {}
         discovered = discovered_nics[index] if index < len(discovered_nics) else None
         payload = discovered.get("payload") if isinstance(discovered, dict) and isinstance(discovered.get("payload"), dict) else {}
+        recorded_mac = str(manifest_adapter.get("mac_address") or manifest_adapter.get("mac") or "").strip()
+        inventory_mac = str(payload.get("mac") or "").strip()
         adapters.append(
             {
                 "id": _source_nic_id(manifest_vm_config.get("instance_uuid") or manifest_vm_config.get("name"), index + 1, manifest_adapter, discovered),
                 "label": str(manifest_adapter.get("label") or (discovered or {}).get("name") or f"Network adapter {index + 1}"),
                 "source_network": str(manifest_adapter.get("network") or payload.get("network") or "").strip() or None,
-                "mac_address": str(
-                    manifest_adapter.get("mac_address") or manifest_adapter.get("mac") or payload.get("mac") or ""
-                ).strip()
-                or None,
+                "mac_address": recorded_mac or inventory_mac or None,
+                "mac_address_source": "restore_point" if recorded_mac else "inventory" if inventory_mac else None,
+                "model": str(manifest_adapter.get("model") or "").strip() or None,
                 "connected": bool(manifest_adapter.get("connected", payload.get("connected", True))),
             }
         )
     return adapters
+
+
+def _preserve_mac_problem(point: dict[str, Any], manifest: dict[str, Any]) -> str | None:
+    point_id = str(point.get("id") or "")
+    if _point_inventory_type(point) != "vsphere":
+        return f"Keeping the MAC addresses is not supported for {_point_platform_label(point)} restore points yet"
+    vm_config = manifest.get("vm_config") if isinstance(manifest.get("vm_config"), dict) else {}
+    adapters = [adapter for adapter in vm_config.get("network_adapters") or [] if isinstance(adapter, dict)]
+    if not adapters:
+        return f"Restore point {point_id} records no network adapters, so there are no MAC addresses to keep"
+    without = [str(adapter.get("label") or f"Network adapter {index}") for index, adapter in enumerate(adapters, start=1) if not str(adapter.get("mac") or "").strip()]
+    if without and any("model" in adapter for adapter in adapters):
+        return (
+            f"Restore point {point_id} records no MAC address for {', '.join(without)} (the VM had not been powered on "
+            "with it), so it cannot keep them; restore it without keeping the MAC addresses"
+        )
+    if without:
+        return (
+            f"Restore point {point_id} was made before MAC addresses were recorded in backups, so it cannot keep "
+            "them; restore it without keeping the MAC addresses"
+        )
+    return None
 
 
 def _build_restore_source_vm(point: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
@@ -10622,6 +10645,8 @@ def _build_restore_source_vm(point: dict[str, Any], manifest: dict[str, Any]) ->
         "guest_os": str(manifest_vm_config.get("guest_os") or vm_payload.get("guest_os") or "").strip() or None,
         "firmware": firmware,
         "cpu_count": _safe_int(manifest_vm_config.get("num_cpu")) or _safe_int(vm_payload.get("num_cpu")) or _safe_int(vm_payload.get("vcpus")),
+        "cores_per_socket": _safe_int(manifest_vm_config.get("cores_per_socket")),
+        "tpm_enabled": manifest_vm_config.get("tpm_enabled") if isinstance(manifest_vm_config.get("tpm_enabled"), bool) else None,
         "memory_mb": _safe_int(manifest_vm_config.get("memory_mb")) or _safe_int(vm_payload.get("memory_mb")),
         "original_host": host_name,
         "original_datastore": original_datastore,
@@ -10918,6 +10943,7 @@ def get_restore_context(restore_point_id: str) -> dict[str, Any]:
     # original and rename the replacement into place) — it only makes sense
     # when that original placement is actually known.
     supports_in_place_restore = bool(source_vm.get("original_host")) and bool(source_vm.get("original_datastore"))
+    preserve_mac_problem = _preserve_mac_problem(point, manifest)
 
     return {
         "restore_point": {
@@ -10964,7 +10990,8 @@ def get_restore_context(restore_point_id: str) -> dict[str, Any]:
             "supports_in_place_restore": supports_in_place_restore,
             "supports_network_mapping": bool(source_vm.get("nics")),
             "supports_datastore_mapping": len(source_datastore_names) > 1,
-            "supports_preserve_mac": False,
+            "supports_preserve_mac": preserve_mac_problem is None,
+            "preserve_mac_unavailable_reason": preserve_mac_problem,
             "supports_power_on_after_restore": True,
             "supports_folder_selection": False,
             "supports_resource_pool_selection": False,
@@ -12222,12 +12249,12 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
         "restore_option_unsupported",
         "Resource pool selection is not currently supported by this backend",
     )
-    _ensure(
-        not bool(request.get("preserve_mac_addresses")),
-        422,
-        "restore_option_unsupported",
-        "Preserving MAC addresses is not currently supported by this backend",
-    )
+    preserve_mac_addresses = bool(request.get("preserve_mac_addresses"))
+    if preserve_mac_addresses:
+        mac_problem = capabilities.get("preserve_mac_unavailable_reason") or (
+            None if capabilities.get("supports_preserve_mac") else "Keeping the MAC addresses is not supported for this restore point"
+        )
+        _ensure(mac_problem is None, 422, "restore_option_unsupported", str(mac_problem), point_id=point_id, option="preserve_mac_addresses")
 
     repo = None
     if request.get("repository_id") or request.get("repository_name"):
@@ -12509,7 +12536,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
             "force": force,
             "power_on": power_on,
             "connect_nics": connect_nics,
-            "preserve_mac_addresses": False,
+            "preserve_mac_addresses": preserve_mac_addresses,
             "firmware": requested_firmware,
             **({"disk_type": disk_provisioning} if disk_provisioning else {}),
             **({"encryption_key": encryption_key} if encryption_key else {}),

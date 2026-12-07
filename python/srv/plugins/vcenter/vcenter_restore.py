@@ -59,6 +59,7 @@ from .vcenter_disk_types import (
     disk_type_name_from_code,
     normalize_disk_type_selection,
 )
+from .vcenter_hardware import nic_model_label
 
 
 _PLACEHOLDER_DISK_UUIDS = {"n/a", "none", "null", "unknown"}
@@ -223,7 +224,10 @@ def _complete_after_interruption(node: Any, parameters: dict[str, Any], result: 
     parts = []
     try:
         vm_config = _load_manifest(str(parameters.get("manifest_path") or "")).get("vm_config") or {}
-        changes, notes = vcenter_inplace.settle_config(node, vm_id, vm_name, dict(vm_config), point_id)
+        wanted = {**vm_config, "keep_mac_addresses": bool(parameters.get("preserve_mac_addresses"))}
+        changes, notes = vcenter_inplace.settle_config(node, vm_id, vm_name, wanted, point_id)
+        tpm_changes, tpm_notes = vcenter_inplace.add_missing_tpm(node, vm_id, vm_name, wanted)
+        changes, notes = [*changes, *tpm_changes], [*notes, *tpm_notes]
         parts.append(f"{vm_name} set back to restore point {point_id}: {'; '.join(changes)}" if changes else f"{vm_name} already matched restore point {point_id}")
         parts.extend(notes)
     except Exception as exc:
@@ -834,6 +838,54 @@ def _report_disk_placements(
         _emit_progress(progress_callback, "prepare", 5, message, worker_mode="vcenter-abr-vmdk-tool")
 
 
+UNRECORDED_HARDWARE = {
+    "model": ("the network adapter models (they are restored as VMXNET3)", "the network adapter models (an added adapter is VMXNET3)"),
+    "mac": ("the MAC addresses (the adapters get new ones)", "the MAC addresses (an added adapter gets a new one)"),
+    "cores_per_socket": ("the cores per socket (the VM gets the target's default; on vSphere 8 it chooses them itself)", "the cores per socket (the VM keeps its own)"),
+    "tpm_enabled": ("whether the VM had a vTPM (it is restored without one)", "whether the VM had a vTPM (the VM keeps what it has)"),
+}
+
+
+def _unrecorded_hardware(vm_config: dict[str, Any], in_place: bool) -> list[str]:
+    adapters = [adapter for adapter in vm_config.get("network_adapters") or [] if isinstance(adapter, dict)]
+    missing = [key for key in ("model", "mac") if adapters and not any(key in adapter for adapter in adapters)]
+    missing += [key for key in ("cores_per_socket", "tpm_enabled") if key not in vm_config]
+    return [UNRECORDED_HARDWARE[key][1 if in_place else 0] for key in missing]
+
+
+def _report_hardware(
+    progress_callback: ProgressCallback, vm_config: dict[str, Any], created_vm: dict[str, Any], *, in_place: bool = False
+) -> list[str]:
+    warnings = []
+    missing = _unrecorded_hardware(vm_config, in_place)
+    if missing:
+        message = f"The restore point does not record {'; '.join(missing)}: it was made before they were recorded"
+        logger.info("%s", message)
+        _emit_progress(progress_callback, "prepare", 5, message, worker_mode="vcenter-abr-vmdk-tool")
+    if in_place:
+        return warnings
+    cores = created_vm.get("cores_per_socket")
+    if cores and vm_config.get("cores_per_socket"):
+        message = f"{vm_config.get('num_cpu')} vCPU at {cores} cores per socket, as it was backed up"
+        logger.info("%s", message)
+        _emit_progress(progress_callback, "prepare", 5, message, worker_mode="vcenter-abr-vmdk-tool")
+    for note in created_vm.get("hardware_notes") or []:
+        message = str(note.get("message") or "")
+        if not message:
+            continue
+        logger.warning("%s", message)
+        warnings.append(message)
+        _emit_progress(
+            progress_callback,
+            "prepare",
+            5,
+            message,
+            worker_mode="vcenter-abr-vmdk-tool",
+            warning={"code": str(note.get("code") or "restore_hardware"), "message": message},
+        )
+    return warnings
+
+
 def _report_boot_order(progress_callback: ProgressCallback, report: list[dict[str, Any]]) -> None:
     restored = [str(item.get("device")) for item in report if item.get("restored")]
     messages = [f"Boot order restored: {', '.join(restored)}"] if restored else []
@@ -871,9 +923,12 @@ def _report_network_adapters(
             )
             logger.warning("%s", message)
         else:
-            message = f"{label} restored on network {network}"
+            model = f" as {nic_model_label(adapter.get('model'))}" if adapter.get("model") else ""
+            message = f"{label} restored{model} on network {network}"
             if source_network and source_network != network:
                 message += f" (mapped from source network {source_network})"
+            if adapter.get("mac"):
+                message += f", MAC address {adapter.get('mac')} kept"
             if not adapter.get("connected", True):
                 message += ", disconnected"
             logger.info("%s", message)
@@ -1193,6 +1248,8 @@ def run_vcenter_restore(
                     ),
                     disk_layout=disk_layout,
                     disk_placements=disk_placements,
+                    keep_mac_addresses=bool(parameters.get("preserve_mac_addresses")) and not replica_marker,
+                    add_tpm=not (is_in_place or replica_marker),
                     **({"create_disks": False} if over_soap else {}),
                 )
             except Exception as exc:
@@ -1227,6 +1284,7 @@ def run_vcenter_restore(
                 restored_network_adapters = _report_network_adapters(
                     progress_callback, created_vm.get("network_adapters"), target_host_name
                 )
+                _report_hardware(progress_callback, vm_config, created_vm, in_place=is_in_place)
                 boot_order_report: list[dict[str, Any]] | None = None
                 thumbprint = node.get_thumbprint()
                 created_disk_paths = created_vm.get("disk_paths", [])
@@ -1521,7 +1579,7 @@ def run_vcenter_restore(
                     outcome = vcenter_inplace.switch(
                         node,
                         swap_plan,
-                        vm_config,
+                        {**vm_config, "keep_mac_addresses": bool(parameters.get("preserve_mac_addresses"))},
                         selected_point_id,
                         lambda progress, message, level: _note_after_swap(
                             progress_callback, "finalize", progress, message, worker_mode="vcenter-abr-vmdk-tool", log_level=level

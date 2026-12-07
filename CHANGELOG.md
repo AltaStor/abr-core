@@ -119,6 +119,14 @@ All notable changes to this project are documented in this file.
   and for a folder that cannot be read), and `backup_bytes`, what its restore points take in the catalog (ABR-691).
   `used_bytes` is the whole volume's, so two repositories on one disk each reported the disk: the web console counts a
   volume once in its totals and shows `backup_bytes` apart.
+- vSphere backups record each network adapter's model, MAC address and address type, the VM's cores per socket and
+  whether it has a vTPM.
+  A restore as a new VM recreates the adapter models (VMXNET3 where the target cannot have one), the cores per socket
+  and, with a default key provider in vCenter, a new, empty vTPM; an in-place restore sets the cores per socket, gives
+  the adapters it adds their model and adds a missing vTPM, and replicas get the models and cores per socket.
+  `abr restore start --preserve-mac` (`preserve_mac_addresses` in the API) keeps the recorded MAC addresses, for
+  VMware restore points that record them; `GET /restore/context` shows the models, the MAC source, `cores_per_socket`,
+  `tpm_enabled` and whether the option is available.
 
 ### Changed
 

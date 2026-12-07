@@ -24,6 +24,7 @@ from .vcenter_backup import (
     _format_vm_spec,
     _unexpected_data_mover_end,
 )
+from .vcenter_hardware import guest_nic_models, has_tpm, new_nic, plan_nic_model
 from .vcenter_restore import (
     _abr_restore_runs,
     _build_abr_restore_command,
@@ -450,7 +451,7 @@ def remove_folder(node: VCenterNode, host: str, folder: str) -> None:
         logger.warning("Could not remove the empty folder %s: %s", folder, exc)
 
 
-HARDWARE_KEYS = ("num_cpu", "memory_mb")
+HARDWARE_KEYS = ("num_cpu", "memory_mb", "cores_per_socket")
 
 
 def _adapters(vm: Any) -> list[dict[str, Any]]:
@@ -478,6 +479,8 @@ def read_config(node: VCenterNode, state: dict[str, Any]) -> dict[str, Any]:
     secure_boot = getattr(getattr(config, "bootOptions", None), "efiSecureBootEnabled", None)
     return {
         "num_cpu": int(getattr(config.hardware, "numCPU", 0) or 0),
+        "cores_per_socket": int(getattr(config.hardware, "numCoresPerSocket", 0) or 0) or None,
+        "tpm_enabled": has_tpm(getattr(config.hardware, "device", None)),
         "memory_mb": int(getattr(config.hardware, "memoryMB", 0) or 0),
         "firmware": _normalize_vm_firmware(getattr(config, "firmware", None)),
         "secure_boot_enabled": bool(secure_boot) if secure_boot is not None else None,
@@ -518,6 +521,13 @@ def _connectable(connected: bool) -> Any:
     return vim.vm.device.VirtualDevice.ConnectInfo(startConnected=connected, connected=False, allowGuestControl=True)
 
 
+def planned_models(vm: Any, add: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    guest_id = str(getattr(vm.config, "guestId", "") or "")
+    offered = guest_nic_models(getattr(vm, "environmentBrowser", None), guest_id) if any(item.get("model") for item in add) else None
+    planned = [plan_nic_model(item, offered, guest_id) for item in add]
+    return [model for model, _note in planned], [note for _model, note in planned if note]
+
+
 @_reauthenticated
 def apply_config(
     node: VCenterNode,
@@ -537,6 +547,8 @@ def apply_config(
         spec.numCPUs = int(hardware["num_cpu"])
     if "memory_mb" in hardware:
         spec.memoryMB = int(hardware["memory_mb"])
+    if hardware.get("cores_per_socket"):
+        spec.numCoresPerSocket = int(hardware["cores_per_socket"])
     operations = vim.vm.device.VirtualDeviceSpec.Operation
     changes = []
     for key in remove:
@@ -548,10 +560,17 @@ def apply_config(
             device.backing = _backing(node, datacenter, host, item)
         device.connectable = _connectable(item["connected"])
         changes.append(vim.vm.device.VirtualDeviceSpec(operation=operations.edit, device=device))
-    for position, item in enumerate(add, start=1):
-        nic = vim.vm.device.VirtualVmxnet3()
+    models, notes = planned_models(vm, add)
+    for note in notes:
+        logger.warning("%s", note)
+    for position, (item, model) in enumerate(zip(add, models, strict=True), start=1):
+        nic = new_nic(model)
         nic.key = -100 - position
-        nic.addressType = "generated"
+        if item.get("manual_mac"):
+            nic.addressType = "manual"
+            nic.macAddress = str(item["manual_mac"])
+        else:
+            nic.addressType = "generated"
         nic.wakeOnLanEnabled = True
         nic.backing = _backing(node, datacenter, host, item)
         nic.connectable = _connectable(item["connected"])
@@ -584,6 +603,8 @@ def unsynced(current: dict[str, Any], wanted: dict[str, Any]) -> list[str]:
     now_secure, then_secure = current.get("secure_boot_enabled"), wanted.get("secure_boot_enabled")
     if now_secure is not None and then_secure is not None and bool(now_secure) != bool(then_secure):
         kept.append(f"Secure Boot is {'on' if now_secure else 'off'} (the source VM: {'on' if then_secure else 'off'})")
+    if wanted.get("tpm_enabled") and not current.get("tpm_enabled"):
+        kept.append("it has no vTPM (the source VM has one)")
     if wanted.get("boot_order") and _first_boot(current) != _first_boot(wanted):
         kept.append(f"it boots first from {_first_boot(current)} (the source VM: {_first_boot(wanted)})")
     return kept

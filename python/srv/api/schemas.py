@@ -1116,7 +1116,14 @@ S3_VERIFY_TLS = "false accepts the endpoint's certificate without checking it; n
 CREATE_BUCKET = "true creates the bucket when it does not exist yet; false, null or omitted: the bucket must already exist"
 INSECURE = "true accepts the server's certificate without checking it; false checks it"
 POWER_ON = "true powers the restored VM on; false, null or omitted leaves it off"
-PRESERVE_MAC = "true is refused (not supported yet); false, null or omitted gives the restored VM new MAC addresses"
+PRESERVE_MAC = (
+    "true gives each adapter of a VM restored as a new VM, and each adapter an in-place restore adds, the MAC address the "
+    "restore point records, as a manual address (an address ESXi does not power a VM on with gets a new one, with a "
+    "warning); "
+    "accepted for VMware restore points that record MAC addresses and refused with 422 restore_option_unsupported "
+    "for older points and for Hyper-V and Proxmox VE (GET /restore/context says whether it is available and why "
+    "not); false, null or omitted gives the restored VM new MAC addresses"
+)
 PRESERVE_FIRMWARE = "true keeps the source VM's firmware (BIOS or EFI); false lets the target decide; null or omitted: the restore context's default"
 CONNECT_NICS = "true, null or omitted connects the restored VM's network adapters at power-on; false leaves them disconnected"
 RESTORE_POINT_ID = "ID of the restore point to restore, as GET /restore/points lists it; restore_point_id and point_id are the same field"
@@ -1720,9 +1727,20 @@ class RestoreSourceVmDTO(_LenientModel):
     guest_os: DocStr = None
     firmware: DocStr = None
     cpu_count: DocInt = None
+    cores_per_socket: DocInt = Field(default=None, description="Cores per socket the restore point records; null for a point made before they were recorded")
+    tpm_enabled: DocBool = Field(default=None, description="Whether the source VM had a vTPM, as the restore point records it; null for a point that does not record it")
     memory_mb: DocInt = None
     disks: DocObjectArray = None
-    nics: DocObjectArray = None
+    nics: DocObjectArray = Field(
+        default=None,
+        description=(
+            "The source VM's network adapters: id, label, source_network, connected, model (on VMware vmxnet3, e1000e, e1000, "
+            "vmxnet2, vmxnet, pcnet32, sriov or vmxnet3vrdma; the adapter model Proxmox VE records; null when the point "
+            "does not record it), mac_address and "
+            "mac_address_source (restore_point when the point records it, inventory when it comes from the VM in the "
+            "inventory, as for points made before MAC addresses were recorded)"
+        ),
+    )
     folder: DocStr = None
     original_host: DocStr = None
     original_datastore: DocStr = None
@@ -1761,7 +1779,8 @@ class RestoreCapabilitiesDTO(_LenientModel):
     supports_disk_provisioning: DocBool = None
     supports_folder_selection: DocBool = None
     supports_resource_pool_selection: DocBool = None
-    supports_preserve_mac: DocBool = None
+    supports_preserve_mac: DocBool = Field(default=None, description="Whether preserve_mac_addresses can be true for this restore point")
+    preserve_mac_unavailable_reason: DocStr = Field(default=None, description="Why preserve_mac_addresses cannot be true for this restore point; null when it can")
     supports_power_on_after_restore: DocBool = None
     supports_connect_nics: DocBool = None
 

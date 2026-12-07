@@ -27,6 +27,20 @@ from .vcenter_disk_types import (
     disk_controller_display_name,
     hostagent_disk_type_from_code,
 )
+from .vcenter_hardware import (
+    MAC_ADDRESS_TYPES,
+    TPM_ADDED,
+    guest_nic_models,
+    has_tpm,
+    manual_mac_problem,
+    new_nic,
+    new_tpm_spec,
+    nic_model,
+    normalized_mac,
+    plan_cores_per_socket,
+    plan_nic_model,
+    tpm_obstacle,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -770,9 +784,14 @@ class VCenterNode(Hypervisor):
         nic_spec = vim.vm.device.VirtualDeviceSpec()
         nic_spec.operation = vim.vm.device.VirtualDeviceSpec.Operation.add
 
-        nic = vim.vm.device.VirtualVmxnet3()
+        nic = new_nic(str(adapter.get("create_model") or "vmxnet3"))
         nic.key = -1
-        nic.addressType = "generated"
+        manual_mac = adapter.get("manual_mac")
+        if manual_mac:
+            nic.addressType = "manual"
+            nic.macAddress = str(manual_mac)
+        else:
+            nic.addressType = "generated"
         nic.wakeOnLanEnabled = True
         nic.deviceInfo = vim.Description()
         nic.deviceInfo.label = str(adapter.get("label") or network_name)
@@ -1237,11 +1256,15 @@ class VCenterNode(Hypervisor):
         for device in config.hardware.device:
             if isinstance(device, vim.vm.device.VirtualEthernetCard):
                 network_name = _nic_network_name(vm, device)
+                address_type = str(getattr(device, "addressType", "") or "").strip().lower()
                 adapters.append(
                     {
                         "label": getattr(device.deviceInfo, "label", "Network adapter"),
                         "network": str(network_name) if network_name is not None else "",
                         "connected": bool(getattr(device.connectable, "startConnected", True)),
+                        "mac": normalized_mac(getattr(device, "macAddress", None)),
+                        "address_type": address_type if address_type in MAC_ADDRESS_TYPES else None,
+                        "model": nic_model(device),
                     }
                 )
                 continue
@@ -1257,6 +1280,8 @@ class VCenterNode(Hypervisor):
         boot_options = getattr(config, "bootOptions", None)
         raw_secure_boot = getattr(boot_options, "efiSecureBootEnabled", None)
         secure_boot_enabled = bool(raw_secure_boot) if raw_secure_boot is not None else None
+        hardware = config.hardware
+        auto_cores = getattr(hardware, "autoCoresPerSocket", None)
 
         return {
             "name": summary.config.name,
@@ -1267,6 +1292,9 @@ class VCenterNode(Hypervisor):
             "scsi_controller_type": scsi_controller_type,
             "guest_os": summary.config.guestFullName,
             "num_cpu": summary.config.numCpu,
+            "cores_per_socket": int(getattr(hardware, "numCoresPerSocket", 0) or 0) or None,
+            **({"auto_cores_per_socket": bool(auto_cores)} if auto_cores is not None else {}),
+            "tpm_enabled": has_tpm(hardware.device),
             "memory_mb": summary.config.memorySizeMB,
             "power_state": str(summary.runtime.powerState),
             "source_host": getattr(host, "name", None),
@@ -1446,6 +1474,8 @@ class VCenterNode(Hypervisor):
         disk_layout: List[Dict[str, Any]] | None = None,
         disk_placements: list[dict[str, Any]] | None = None,
         create_disks: bool = True,
+        keep_mac_addresses: bool = False,
+        add_tpm: bool = True,
     ) -> Dict[str, Any]:
         host = self._get_host(host_name)
         if host is None:
@@ -1512,10 +1542,26 @@ class VCenterNode(Hypervisor):
         # whose network is missing on the host is left out of the VM, and
         # before this list existed that only showed up as a server-log warning.
         restored_adapters: list[dict[str, Any]] = []
-        for adapter in config_metadata.get("network_adapters", []):
-            if not isinstance(adapter, dict):
-                continue
-            nic_spec = self._build_nic_spec(datacenter, host, adapter)
+        hardware_notes: list[dict[str, str]] = []
+        guest_id = str(config_metadata.get("guest_id") or "otherGuest64")
+        adapters = [adapter for adapter in config_metadata.get("network_adapters", []) if isinstance(adapter, dict)]
+        offered = (
+            guest_nic_models(getattr(compute_resource, "environmentBrowser", None), guest_id)
+            if any(adapter.get("model") for adapter in adapters)
+            else None
+        )
+        for adapter in adapters:
+            model, model_note = plan_nic_model(adapter, offered, guest_id)
+            if model_note:
+                hardware_notes.append({"code": "nic_model_not_kept", "message": model_note})
+            mac = normalized_mac(adapter.get("mac")) if keep_mac_addresses else None
+            mac_problem = manual_mac_problem(mac) if mac else None
+            if mac_problem:
+                hardware_notes.append(
+                    {"code": "mac_address_not_kept", "message": f"{adapter.get('label') or 'Network adapter'} gets a new MAC address: {mac_problem}"}
+                )
+                mac = None
+            nic_spec = self._build_nic_spec(datacenter, host, {**adapter, "create_model": model, "manual_mac": mac})
             if nic_spec is not None:
                 device_changes.append(nic_spec)
             restored_adapters.append(
@@ -1525,6 +1571,8 @@ class VCenterNode(Hypervisor):
                     "source_network": adapter.get("source_network"),
                     "connected": bool(adapter.get("connected", True)),
                     "attached": nic_spec is not None,
+                    "model": model if adapter.get("model") else None,
+                    "mac": mac,
                 }
             )
 
@@ -1621,6 +1669,22 @@ class VCenterNode(Hypervisor):
             annotation=annotation,
         )
         config_spec.firmware = requested_firmware
+        if not config_metadata.get("auto_cores_per_socket"):
+            cores_per_socket, cores_note = plan_cores_per_socket(config_spec.numCPUs, config_metadata.get("cores_per_socket"))
+            if cores_per_socket:
+                config_spec.numCoresPerSocket = cores_per_socket
+            if cores_note:
+                hardware_notes.append({"code": "cores_per_socket_not_kept", "message": cores_note})
+        tpm_added = False
+        if config_metadata.get("tpm_enabled") and add_tpm:
+            obstacle = tpm_obstacle(
+                self.si.RetrieveContent(), compute_resource, requested_firmware, self.get_service_type() == "VirtualCenter"
+            )
+            if obstacle:
+                hardware_notes.append({"code": "vtpm_not_restored", "message": f"The source VM had a vTPM, the restored VM has none: {obstacle}"})
+            else:
+                config_spec.deviceChange = [*device_changes, new_tpm_spec()]
+                tpm_added = True
 
         # Secure Boot only applies to EFI firmware; vCenter rejects/ignores it
         # on a BIOS VM, so a source value of True on a non-EFI restore target
@@ -1643,17 +1707,21 @@ class VCenterNode(Hypervisor):
             requested_secure_boot,
         )
 
-        task = datacenter.vmFolder.CreateVM_Task(config=config_spec, pool=resource_pool, host=host)
         try:
-            vm = self._wait_for_task(task)
+            vm = self._wait_for_task(datacenter.vmFolder.CreateVM_Task(config=config_spec, pool=resource_pool, host=host))
         except RuntimeError as exc:
-            message = (
-                f"Could not create VM '{vm_name}' with the disk controllers it was backed up with "
-                f"({', '.join(disk_controllers)}): {exc}"
-                if disk_placements
-                else str(exc)
+            if not tpm_added or self._get_vm(vm_name) is not None:
+                raise self._shell_failure(exc, vm_name, host_name, annotation, disk_placements, disk_controllers) from exc
+            logger.warning("vCenter did not create VM '%s' with a vTPM (%s); creating it without one", vm_name, exc)
+            config_spec.deviceChange = device_changes
+            tpm_added = False
+            hardware_notes.append(
+                {"code": "vtpm_not_restored", "message": f"The source VM had a vTPM, the restored VM has none: vCenter did not create the VM with one ({exc})"}
             )
-            raise VmCreationFailed(message, vm_name=vm_name, host_name=host_name, annotation=annotation) from exc
+            try:
+                vm = self._wait_for_task(datacenter.vmFolder.CreateVM_Task(config=config_spec, pool=resource_pool, host=host))
+            except RuntimeError as retry_exc:
+                raise self._shell_failure(retry_exc, vm_name, host_name, annotation, disk_placements, disk_controllers) from retry_exc
         if vm is None:
             raise VmCreationFailed(
                 f"vCenter reported VM '{vm_name}' as created on {host_name} but did not return the VM",
@@ -1704,7 +1772,21 @@ class VCenterNode(Hypervisor):
             "requested_secure_boot": bool(requested_secure_boot) if requested_secure_boot is not None else None,
             "network_adapters": restored_adapters,
             "planned_disks": planned_disks,
+            "cores_per_socket": int(getattr(config_spec, "numCoresPerSocket", 0) or 0) or None,
+            "tpm_added": tpm_added,
+            "hardware_notes": [*hardware_notes, *([{"code": "vtpm_new", "message": TPM_ADDED}] if tpm_added else [])],
         }
+
+    @staticmethod
+    def _shell_failure(
+        exc: Exception, vm_name: str, host_name: str, annotation: str, disk_placements: Any, disk_controllers: list[str]
+    ) -> VmCreationFailed:
+        message = (
+            f"Could not create VM '{vm_name}' with the disk controllers it was backed up with ({', '.join(disk_controllers)}): {exc}"
+            if disk_placements
+            else str(exc)
+        )
+        return VmCreationFailed(message, vm_name=vm_name, host_name=host_name, annotation=annotation)
 
     def _vm_holding_access_lock(self, vm_name: str, vm_moref: str | None) -> Optional[Any]:
         if vm_moref:

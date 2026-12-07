@@ -19,6 +19,7 @@ DYNAMIC_MEMORY_KEYS = frozenset({"memory_minimum_mb", "memory_maximum_mb", "memo
 HARDWARE_TEXT = {
     "num_cpu": "vCPU",
     "memory_mb": "MB memory",
+    "cores_per_socket": "cores per socket",
     "dynamic_memory": "dynamic memory",
     "memory_minimum_mb": "MB minimum memory",
     "memory_maximum_mb": "MB maximum memory",
@@ -131,6 +132,7 @@ def plan_adapters(
             "connected": bool(network) and adapter.get("connected", True) is not False,
             "vlan_id": _vlan(adapter),
             "legacy": bool(adapter.get("legacy")),
+            "model": adapter.get("model"),
         }
         replica_id = paired.get(key)
         if replica_id and replica_id not in used:
@@ -208,6 +210,8 @@ def settle_replica(
     replica = replica_of(load_job(job_id))
     name = state["name"]
     wanted = point_config(point)
+    if wanted.get("auto_cores_per_socket"):
+        wanted.pop("cores_per_socket", None)
     current = platform.read_config(node, state)
     wanted_adapters = source_adapters(wanted)
     current_adapters = list(current.get("network_adapters") or [])
