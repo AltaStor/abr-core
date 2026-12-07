@@ -344,18 +344,34 @@ When the package is removed, its `prerm` closes every share before the files
 go: `cd /opt/altastor-backup && python3 -B -m python.srv.brokers.shares_broker --close-shares`,
 as root and without the socket or a running server. It removes
 `samba-shares.conf` and the `include` line and reloads Samba (without starting
-a stopped smbd), and keeps the `abr-smb-*` accounts. It exits 0 when the shares
-are closed or there were none, 1 when it is not run as root or cannot change
-the files, and 2 when the shares are closed but smbd did not reload, so smbd
-still serves them until it restarts.
+a stopped smbd), closes the connections of clients to them, and removes the
+`abr-smb-*` accounts AltaStor Backup made, from the system and from Samba's
+passdb, including ones left by earlier versions; an `abr-smb-*` system account
+it did not make is kept. Before an account goes, its POSIX ACL entries on the
+folder of its share and everything in it, and on the folders above it, are
+taken off, so no entry is left for a user id a later account may get. When they
+cannot be (an I/O error or a folder that cannot be listed, for example), only
+its Samba account is removed; the system account is kept and marked "AltaStor
+Backup SMB share, ACL entries left", and the message gives the `setfacl` and
+`userdel` commands that finish it. A marked account whose share is no longer
+listed is kept again on the next run, since its folder is not known; one whose
+share was restored is released and removed. It exits 0 when the shares are
+closed or there were none, 1 when it is not run as root or cannot change the
+files, 2 when the shares are closed but smbd did not reload, so smbd still
+serves them until it restarts (also when an account is left), and 3 when an
+account could not be removed, which it names. It runs while the server may
+still be up, so a backup into a protected share that opens a session during
+the run can leave an entry behind; stopping the server before it avoids that.
 
 The catalog keeps the shared repositories, with their share, account and
 encrypted password, and `/var/lib/altastor-backup/credentials.key` survives
 remove and purge. When the server starts and finds a share the catalog records
 but `samba-shares.conf` does not have (after the package was installed again,
 or the section was removed by hand), it asks the broker to put it back with the
-same name, account and password, making the account again when Samba lost it;
-the log says so. A share whose password the key cannot decrypt is not restored:
+same name, account and password, making the account again when the system or
+Samba no longer has it; the log says so. A protected share gets its ACL entries
+for the account again, as `abr repo share protect on` gives them; when they
+cannot be given, the log says so and names that command. A share whose password the key cannot decrypt is not restored:
 that repository becomes local again and its account is removed. When the
 broker is away or refuses (smbd stopped, folder gone), the repository is left
 as it is and the next start tries again. A shares file the server cannot read

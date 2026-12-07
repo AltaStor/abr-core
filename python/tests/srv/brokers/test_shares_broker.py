@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import os
 import pwd
@@ -15,6 +16,7 @@ from unittest.mock import patch
 
 from python.srv.brokers import shares_broker
 from python.srv.brokers.broker_core import FAILED, INVALID_REQUEST, REFUSED, BrokerError
+from python.srv.services import posix_acl
 from python.tests.srv.brokers.fake_samba import SMB_CONF_TEXT, current_user, make_system
 
 SHARE = "abr-k3j9x2qa$"
@@ -633,7 +635,7 @@ class CloseSharesTests(_BrokerCase):
             code = shares_broker.close_from_command_line(self.samba)
         return code, out.getvalue(), err.getvalue()
 
-    def test_closing_removes_the_shares_file_and_the_include_and_keeps_the_accounts(self) -> None:
+    def test_closing_removes_the_shares_file_the_include_and_their_accounts(self) -> None:
         self.add()
         self.add(OTHER_SHARE, OTHER_USER, self.second)
         reloads = self.tools_run().count("smbcontrol")
@@ -642,11 +644,184 @@ class CloseSharesTests(_BrokerCase):
 
         self.assertEqual(code, shares_broker.CLOSED)
         self.assertIn(", ".join(sorted([SHARE, OTHER_SHARE])), out)
+        self.assertIn(f"Removed the accounts of AltaStor Backup: {', '.join(sorted([USER, OTHER_USER]))}.", out)
         self.assertEqual(self.system.smb_conf.read_text(), SMB_CONF_TEXT)
         self.assertFalse(self.system.shares_conf.exists())
-        self.assertEqual(sorted(self.system.accounts), sorted([USER, OTHER_USER]))
-        self.assertEqual(sorted(self.system.samba_accounts), sorted([USER, OTHER_USER]))
-        self.assertEqual(self.tools_run().count("smbcontrol"), reloads + 1)
+        self.assertEqual((self.system.accounts, self.system.samba_accounts), ({}, {}))
+        closing = [argv[1:] for argv, _ in self.system.calls if argv[0] == "smbcontrol"][reloads:]
+        self.assertEqual(closing, [["smbd", "reload-config"], ["smbd", "close-share", SHARE], ["smbd", "close-share", OTHER_SHARE]])
+
+    def test_an_abr_smb_account_someone_else_made_is_kept_with_its_samba_account(self) -> None:
+        self.add()
+        foreign = "abr-smb-zz99zz99"
+        self.system.accounts[foreign] = "Someone else"
+        self.system.samba_accounts[foreign] = "theirs"
+
+        code, out, _err = self.close()
+
+        self.assertEqual(code, shares_broker.CLOSED)
+        self.assertIn(f"Kept {foreign}: not made by AltaStor Backup.", out)
+        self.assertEqual(self.system.accounts, {foreign: "Someone else"})
+        self.assertEqual(self.system.samba_accounts, {foreign: "theirs"})
+
+    def test_accounts_left_by_earlier_versions_go_even_with_no_share_to_close(self) -> None:
+        older, samba_only = "abr-smb-0ld0ld01", "abr-smb-0nly5mb1"
+        self.system.accounts[older] = "AltaStor Backup Hyper-V share"
+        self.system.samba_accounts[older] = "old"
+        self.system.samba_accounts[samba_only] = "left"
+
+        code, out, _err = self.close()
+
+        self.assertEqual(code, shares_broker.CLOSED)
+        self.assertIn("No AltaStor Backup shares to close.", out)
+        self.assertIn(f"Removed the accounts of AltaStor Backup: {older}, {samba_only}.", out)
+        self.assertEqual((self.system.accounts, self.system.samba_accounts), ({}, {}))
+
+    def test_other_accounts_are_never_listed_for_removal(self) -> None:
+        self.add()
+
+        self.close()
+
+        removed = [argv for argv, _ in self.system.calls if argv[0] in ("userdel", "pdbedit", "smbpasswd") and ("-x" in argv or argv[0] == "userdel")]
+        self.assertTrue(removed)
+        self.assertTrue(all(shares_broker.USER_PATTERN.fullmatch(argv[-1]) for argv in removed), removed)
+
+    def test_an_account_that_cannot_be_removed_has_its_own_exit_code(self) -> None:
+        self.add()
+        self.system.failing = {"pdbedit", "smbpasswd"}
+
+        code, _out, err = self.close()
+
+        self.assertEqual(code, shares_broker.ACCOUNTS_LEFT)
+        self.assertIn(f"the Samba account {USER} could not be removed", err)
+        self.assertFalse(self.system.shares_conf.exists())
+
+    def as_nobody(self) -> int:
+        nobody = pwd.getpwnam("nobody")
+        real = pwd.getpwnam
+
+        def getpwnam(name: str):
+            return nobody if shares_broker.USER_PATTERN.fullmatch(name) and name in self.system.accounts else real(name)
+
+        lookup = patch.object(pwd, "getpwnam", side_effect=getpwnam)
+        lookup.start()
+        self.addCleanup(lookup.stop)
+        return nobody.pw_uid
+
+    def protected_folder(self) -> tuple[int, Path]:
+        try:
+            posix_acl.check_support(self.folder)
+        except posix_acl.PosixAclError:
+            self.skipTest("the file system of the temporary folder does not keep POSIX ACLs")
+        self.add(protected="yes")
+        uid = self.as_nobody()
+        session = self.folder / "web" / "task-1"
+        session.mkdir(parents=True)
+        (session / "disk0.abrd").write_bytes(b"x")
+        passage = posix_acl.grant_passage(self.folder, USER)
+        posix_acl.protect_tree(self.folder, USER)
+        self.assertTrue(passage)
+        return uid, session
+
+    def entries(self, uid: int, *paths: Path) -> list[str]:
+        found = []
+        for path in paths:
+            default = posix_acl.default_acl(path) if path.is_dir() else None
+            if posix_acl.access_acl(path).get(posix_acl.USER, uid) or (default and default.get(posix_acl.USER, uid)):
+                found.append(str(path))
+        return found
+
+    def test_a_protected_share_loses_its_acl_entries_before_its_account_goes(self) -> None:
+        uid, session = self.protected_folder()
+        items = [self.folder, session.parent, session, session / "disk0.abrd", *self.folder.parents]
+
+        code, out, err = self.close()
+
+        self.assertEqual(code, shares_broker.CLOSED, err)
+        self.assertIn(f"Removed the accounts of AltaStor Backup: {USER}.", out)
+        self.assertEqual(self.entries(uid, *items), [])
+        self.assertNotIn(USER, self.system.accounts)
+        self.assertNotIn(USER, self.system.samba_accounts)
+
+    def test_an_account_whose_acl_entries_stay_keeps_its_system_account_without_samba(self) -> None:
+        self.add(protected="yes")
+        self.as_nobody()
+        broken = OSError(errno.EIO, "Input/output error", str(self.folder))
+
+        with patch.object(shares_broker, "_drop_acl_entries", side_effect=broken):
+            code, _out, err = self.close()
+
+        self.assertEqual(code, shares_broker.ACCOUNTS_LEFT)
+        self.assertIn(USER, self.system.accounts)
+        self.assertNotIn(USER, self.system.samba_accounts)
+        self.assertIn(f"{USER} is kept as a system account without Samba access", err)
+        self.assertIn(f"setfacl -R -x u:{USER},d:u:{USER} {self.folder}", err)
+        self.assertIn(f"userdel {USER}", err)
+        self.assertFalse(self.system.shares_conf.exists())
+
+    def test_a_kept_account_is_marked_and_kept_again_once_its_folder_is_no_longer_listed(self) -> None:
+        self.add(protected="yes")
+        self.as_nobody()
+        with patch.object(shares_broker, "_drop_acl_entries", side_effect=OSError(errno.EIO, "Input/output error", str(self.folder))):
+            self.close()
+        self.assertEqual(self.system.accounts[USER], shares_broker.ACL_LEFT_COMMENT)
+
+        code, _out, err = self.close()
+
+        self.assertEqual(code, shares_broker.ACCOUNTS_LEFT)
+        self.assertIn(USER, self.system.accounts)
+        self.assertIn(f"{USER} is kept as a system account: an earlier removal left its ACL entries", err)
+        self.assertIn(f"userdel {USER}", err)
+
+    def test_a_marked_account_whose_share_is_back_is_released_and_removed(self) -> None:
+        self.system.accounts[USER] = shares_broker.ACL_LEFT_COMMENT
+        self.add(protected="yes")
+        self.as_nobody()
+
+        code, out, err = self.close()
+
+        self.assertEqual(code, shares_broker.CLOSED, err)
+        self.assertIn(USER, out)
+        self.assertNotIn(USER, self.system.accounts)
+
+    def test_a_folder_that_cannot_be_listed_keeps_the_account(self) -> None:
+        self.add(protected="yes")
+        self.as_nobody()
+        locked = self.folder / "web"
+        locked.mkdir()
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        if os.access(locked, os.R_OK):
+            self.skipTest("running as root, every folder can be listed")
+
+        code, _out, err = self.close()
+
+        self.assertEqual(code, shares_broker.ACCOUNTS_LEFT)
+        self.assertIn(USER, self.system.accounts)
+        self.assertNotIn(USER, self.system.samba_accounts)
+        self.assertIn(f"{locked}: Permission denied", err)
+
+    def test_a_file_system_without_acls_has_nothing_to_release(self) -> None:
+        self.add()
+        self.as_nobody()
+        unsupported = OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+        with patch.object(shares_broker.os, "getxattr", side_effect=unsupported):
+            code, _out, err = self.close()
+
+        self.assertEqual(code, shares_broker.CLOSED, err)
+        self.assertNotIn(USER, self.system.accounts)
+
+    def test_a_share_whose_folder_is_gone_still_has_its_account_removed(self) -> None:
+        self.add(protected="yes")
+        self.as_nobody()
+        self.folder.rmdir()
+
+        code, out, err = self.close()
+
+        self.assertEqual(code, shares_broker.CLOSED, err)
+        self.assertIn(f"Removed the accounts of AltaStor Backup: {USER}.", out)
+        self.assertNotIn(USER, self.system.accounts)
 
     def test_nothing_to_close_succeeds_and_changes_nothing(self) -> None:
         code, out, _err = self.close()
@@ -672,7 +847,7 @@ class CloseSharesTests(_BrokerCase):
 
         code, _out, _err = self.close()
 
-        closing = [argv for argv, _ in self.system.calls[before:]]
+        closing = [argv for argv, _ in self.system.calls[before:] if argv[0] in ("systemctl", "smbcontrol")]
         self.assertEqual(code, shares_broker.CLOSED)
         self.assertFalse(self.system.shares_conf.exists())
         self.assertEqual([argv[0] for argv in closing], ["systemctl"])

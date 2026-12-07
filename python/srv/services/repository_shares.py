@@ -453,7 +453,34 @@ def _restore_share(record: dict[str, Any]) -> str:
         logger.warning("%s; it is tried again when the server starts next time.", exc.message)
         return "kept"
     logger.info("Restored the share %s of %s for account %s: Samba no longer had it.", network_path(record), _name(record), user)
+    if is_protected(record):
+        _protect_restored(record, user)
     return "restored"
+
+
+def _protect_restored(record: dict[str, Any], user: str) -> None:
+    folder = Path(_folder(record))
+    try:
+        _remember_passage(record, posix_acl.grant_passage(folder, user))
+        changed = posix_acl.protect_tree(folder, user)
+    except posix_acl.PosixAclError as exc:
+        logger.warning(
+            "The share of %s is restored in the protected mode, but %s could not be given its ACL entries, so the hosts "
+            "cannot use it: %s. Give them with abr repo share protect on.",
+            _name(record),
+            user,
+            exc,
+        )
+        return
+    logger.info("The restored share of %s is protected again: %d items limited to Read for %s.", _name(record), changed, user)
+
+
+def _remember_passage(record: dict[str, Any], given: list[str]) -> None:
+    current = REPOSITORIES.get(str(record.get("id") or "")) or record
+    metadata = _metadata(current)
+    passage = sorted({*(metadata.get(PASSAGE_MARK) or []), *given})
+    if passage != metadata.get(PASSAGE_MARK):
+        persist_repository({**current, "metadata": {**metadata, PASSAGE_MARK: passage}, "updated_at": utc_now()})
 
 
 def restore_shares() -> dict[str, list[str]]:

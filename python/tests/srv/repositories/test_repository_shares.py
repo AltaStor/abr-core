@@ -245,6 +245,60 @@ class RestoreTests(_SharesCase):
     def configure(self, share: str) -> None:
         self.conf.write_text(f"[{share}]\n    path = {os.path.realpath(self.folder)}\n    valid users = {self.metadata['username']}\n")
 
+    def protect_stored(self) -> None:
+        record = self.stored()
+        repository_shares.persist_repository({**record, "metadata": {**record["metadata"], "share_protected": True, "share_passage": ["/srv"]}})
+
+    def test_a_protected_share_is_restored_with_the_acl_entries_of_its_account(self) -> None:
+        self.protect_stored()
+        folder = os.path.realpath(self.folder)
+
+        with patch.object(posix_acl, "grant_passage", return_value=["/home"]) as passage, \
+                patch.object(posix_acl, "protect_tree", return_value=3) as tree, \
+                self.assertLogs("python.srv", level=logging.INFO) as logs:
+            outcome = repository_shares.restore_shares()
+
+        self.assertEqual(outcome["restored"], ["Local-Repo-1"])
+        self.assertEqual(self.broker.calls[0][1]["protected"], "yes")
+        passage.assert_called_once_with(Path(folder), self.metadata["username"])
+        tree.assert_called_once_with(Path(folder), self.metadata["username"])
+        self.assertEqual(self.stored()["metadata"]["share_passage"], ["/home", "/srv"])
+        self.assertTrue(self.stored()["metadata"]["share_protected"])
+        self.assertIn("is protected again: 3 items limited to Read", "\n".join(logs.output))
+
+    def test_a_protected_share_whose_acl_entries_cannot_be_given_is_restored_with_a_warning(self) -> None:
+        self.protect_stored()
+        refused = posix_acl.PosixAclError("the share account may not pass through /data")
+
+        with patch.object(posix_acl, "grant_passage", side_effect=refused), patch.object(posix_acl, "protect_tree") as tree, \
+                self.assertLogs("python.srv", level=logging.WARNING) as logs:
+            outcome = repository_shares.restore_shares()
+
+        self.assertEqual(outcome["restored"], ["Local-Repo-1"])
+        tree.assert_not_called()
+        self.assertIn("cannot use it: the share account may not pass through /data", "\n".join(logs.output))
+        self.assertIn("abr repo share protect on", "\n".join(logs.output))
+        self.assertEqual(self.stored()["metadata"]["share_passage"], ["/srv"])
+
+    def test_the_folders_given_passage_are_kept_even_when_the_tree_then_fails(self) -> None:
+        self.protect_stored()
+        broken = posix_acl.PosixAclError("cannot change the ACL of /data/repo1/web: Input/output error")
+
+        with patch.object(posix_acl, "grant_passage", return_value=["/home"]), \
+                patch.object(posix_acl, "protect_tree", side_effect=broken), \
+                self.assertLogs("python.srv", level=logging.WARNING) as logs:
+            repository_shares.restore_shares()
+
+        self.assertEqual(self.stored()["metadata"]["share_passage"], ["/home", "/srv"])
+        self.assertIn("Input/output error", "\n".join(logs.output))
+
+    def test_an_unprotected_share_is_restored_without_acl_entries(self) -> None:
+        with patch.object(posix_acl, "grant_passage") as passage, patch.object(posix_acl, "protect_tree") as tree:
+            repository_shares.restore_shares()
+
+        passage.assert_not_called()
+        tree.assert_not_called()
+
     def test_a_share_samba_no_longer_has_is_restored_with_the_stored_names_and_password(self) -> None:
         with self.assertLogs("python.srv", level=logging.INFO) as logs:
             outcome = repository_shares.restore_shares()
@@ -1101,20 +1155,21 @@ class EndToEndTests(_Catalog):
         self.assertEqual(list(sections), [self.stored()["metadata"]["share"]])
         self.assertNotIn("abr-smb-orphan01", self.system.accounts)
 
-    def test_a_closed_share_comes_back_through_the_real_broker_with_the_same_account(self) -> None:
+    def test_a_closed_share_comes_back_through_the_real_broker_with_the_same_account_and_password(self) -> None:
         repository_shares.share_repository(self.stored())
         metadata = self.stored()["metadata"]
         with patch.object(shares_broker.os, "geteuid", return_value=0), redirect_stdout(io.StringIO()):
             self.assertEqual(shares_broker.close_from_command_line(self.system.samba()), shares_broker.CLOSED)
         self.assertEqual(self.system.smb_conf.read_text(), SMB_CONF_TEXT)
-        useradds = [argv for argv, _ in self.system.calls if argv[0] == "useradd"]
+        self.assertNotIn(metadata["username"], self.system.accounts)
+        self.assertNotIn(metadata["username"], self.system.samba_accounts)
 
         outcome = repository_shares.restore_shares()
 
         self.assertEqual(outcome["restored"], ["Local-Repo-1"])
         self.assertIn(metadata["share"], shares_broker.parse_sections(self.system.shares_conf.read_text()))
         self.assertEqual(self.system.smb_conf.read_text(), SMB_CONF_TEXT + f"include = {self.system.shares_conf}\n")
-        self.assertEqual([argv for argv, _ in self.system.calls if argv[0] == "useradd"], useradds)
+        self.assertEqual(self.system.accounts[metadata["username"]], shares_broker.ACCOUNT_COMMENT)
         self.assertEqual(self.system.samba_accounts[metadata["username"]], credential_encryption.decrypt_secret(metadata["password"]))
 
     def test_an_account_samba_lost_is_made_again_with_the_stored_password(self) -> None:
