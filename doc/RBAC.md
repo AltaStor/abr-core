@@ -105,6 +105,15 @@ other role is allowed exactly what it lists.
 | `backup.import` | configure | ✓ | ✓ | – | – | – |
 | `restore.view` | read | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `restore.start` | operate | ✓ | ✓ | – | ✓ | – |
+| `restore.files_browse` | read | ✓ | ✓ | – | ✓ | – |
+| `restore.files_download` | operate | ✓ | ✓ | – | ✓ | – |
+| `restore.files_restore` | operate | ✓ | ✓ | – | ✓ | – |
+
+The file-level restore functions go to the roles that restore VMs, since they show the content of the same
+restore points. `restore.files_browse` opens a restore point's file systems, lists, searches and closes;
+`restore.files_download` downloads files and folders; `restore.files_restore` is reserved for restores into a VM,
+which come later. A file-level restore session is seen and used only by its owner and administrators. See
+[FileLevelRestore.md](./FileLevelRestore.md).
 
 The automated test `python/tests/srv/rbac/test_permission_matrix.py` holds the
 same matrix written out, so any change to a role has to be made in both places.
@@ -179,6 +188,12 @@ These refusals answer `403 permission_denied` with `reason`
 3. Only then does the operation read or change anything. A denied request
    changes nothing.
 
+One route takes a one-time link in place of the session token: a file-level restore download
+(`GET /api/v1/restore/files/downloads/{token}`), so that a browser can open it. The link names the user who asked
+for it, and step 2 is made for that user as the request arrives: a user who was disabled, or whose role no longer
+allows `restore.files_download`, is refused with the same `403`. A request that does send a session token is
+authorized by it, and the link must be that user's.
+
 A denied request answers `403` with one error shape on every route:
 
 ```json
@@ -244,7 +259,7 @@ was allowed, denied, or failed, from every interface. Each record holds:
 | `interface` | `web`, `cli` or `api`; `command` names the CLI command |
 | `status`, `error` | The HTTP status, and the error code and message when not allowed |
 | `parameters` | The request, for functions that change something |
-| `details` | For a user change, what changed: `{"changes": {"role": {"from": "auditor", "to": "custom-1a2b3c4d"}}, "roles": {"from": {"id", "name", "built_in"}, "to": {...}}}`; for a new user, its `role`; for a role change, `{"changes": {"name": {...}, "permissions": {"granted": [...], "revoked": [...]}}}`; for a new role, its `allowed_functions` and, for a clone, `cloned_from` |
+| `details` | For a file-level restore request, the volume and path, the search pattern, or a download's `step` (`link` or `download`), restore point, format, `paths_count` and first ten `paths`. For a user change, what changed: `{"changes": {"role": {"from": "auditor", "to": "custom-1a2b3c4d"}}, "roles": {"from": {"id", "name", "built_in"}, "to": {...}}}`; for a new user, its `role`; for a role change, `{"changes": {"name": {...}, "permissions": {"granted": [...], "revoked": [...]}}}`; for a new role, its `allowed_functions` and, for a clone, `cloned_from` |
 
 Passwords, tokens, secret and access keys, encryption keys, passphrases and
 other credentials are masked (`********`) before a record is written: by key
@@ -253,7 +268,9 @@ name in the parameters, and in any text that reads like one (`password=...`,
 
 Reads that a client repeats on its own are not recorded: the Web UI's
 background refresh and the CLI's progress polling send `X-ABR-Refresh: 1`. Such
-a read is still recorded when it is denied, and every action is recorded. The
+a read is still recorded when it is denied, and every action is recorded. Only a
+GET is taken for a refresh: a POST, such as opening a file-level restore session,
+is recorded whatever its headers say. The
 Web UI's keep-alive (`auth.touch_session`) is not recorded either.
 
 Records are stored in the catalog's `audit` collection (in memory when the

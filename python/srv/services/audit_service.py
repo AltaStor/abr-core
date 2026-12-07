@@ -150,6 +150,9 @@ def _target_from_body(function_id: str, body: dict[str, Any], response: dict[str
         point = body.get("restore_point_id") or body.get("point_id") or body.get("backup_id") or body.get("backup")
         name = body.get("target_vm_name") or body.get("name")
         return {"type": "restore_point", "id": str(point) if point else None, "name": str(name) if name else None}
+    if function_id == "restore.files_browse" and (body.get("restore_point_id") or body.get("point_id")):
+        point = body.get("restore_point_id") or body.get("point_id")
+        return {"type": "restore_point", "id": str(point), "name": None}
     if action == "create" or function_id == "backup.import":
         item_id = response.get("id")
         name = response.get("name") or body.get("name")
@@ -306,9 +309,11 @@ def record_request(
     status: int,
     response_body: bytes | None,
     exc: BaseException | None,
+    method: str | None = None,
 ) -> dict[str, Any] | None:
     """The audit record of one API request, from what the request handler saw.
-    Requests without a signed-in user are not recorded, except sign-ins."""
+    Requests without a signed-in user are not recorded, except sign-ins.
+    Only a read can be a background refresh: a POST is recorded whatever its headers say."""
     function = rbac.FUNCTIONS_BY_ID.get(function_id)
     if function is None:
         return None
@@ -340,7 +345,8 @@ def record_request(
         result = DENIED
     else:
         result = FAILED
-    if result == ALLOWED and function.category == rbac.READ and is_background_refresh(headers):
+    refresh = is_background_refresh(headers) and (method or "GET").upper() in ("GET", "HEAD")
+    if result == ALLOWED and function.category == rbac.READ and refresh:
         return None
     if result == ALLOWED and function_id in KEEP_ALIVE_FUNCTIONS:
         return None

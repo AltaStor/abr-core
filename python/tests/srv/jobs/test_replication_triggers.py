@@ -298,6 +298,21 @@ class ChainGuardTests(_Triggers):
         self.assertEqual(report["removed"], [])
         self.assertIn("restore session res-1 is reading this chain", report["skipped_reason"])
 
+    def test_retention_skips_a_chain_an_open_file_level_restore_session_reads(self) -> None:
+        TASKS["flr-1"] = {"id": "flr-1", "task_type": "file_browse", "status": "running",
+                          "parameters": {"point_id": "rp-2"}, "created_at": _ago(2)}
+        source = abr_v41.normalize_job_record(JOBS[SOURCE_JOB_ID])
+        report = abr_v41.new_retention_report(source, "vm-1", self.repository["id"])
+
+        failures = abr_v41.apply_retention_to_chain(source, vm_id="vm-1", repository_id=self.repository["id"], report=report)
+
+        self.assertEqual((failures, report["removed"]), ([], []))
+        self.assertIn(
+            "file-level restore session flr-1 is reading this chain; its expired restore points go once that session "
+            "is closed",
+            report["skipped_reason"],
+        )
+
     def test_a_chain_a_restore_reads_cannot_be_deleted(self) -> None:
         self._restore_session("queued", point_id="rp-2")
         chain = str(abr_v41.normalize_backup_point(dict(abr_v41.BACKUPS["rp-1"]))["chain_id"])
@@ -312,7 +327,7 @@ class ChainGuardTests(_Triggers):
         self._restore_session("running", point_id="rp-other", session_id="res-2")
         chain = str(abr_v41.normalize_backup_point(dict(abr_v41.BACKUPS["rp-1"]))["chain_id"])
 
-        self.assertEqual(abr_v41._restores_reading(abr_v41.grouped_backup_points()[chain]), [])
+        self.assertEqual(abr_v41._sessions_reading_chain(abr_v41.grouped_backup_points()[chain]), [])
 
     def test_a_finished_replication_no_longer_holds_the_chain(self) -> None:
         self._replication_session("completed")

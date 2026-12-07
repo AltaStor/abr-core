@@ -39,6 +39,8 @@ Important notes:
   in `abr job create`.
 - Old sessions and audit records are removed by the limits `abr settings history show|set`
   shows and changes.
+- `abr restore files` browses a restore point's files and downloads them without
+  restoring the VM; see [FileLevelRestore.md](./FileLevelRestore.md).
 - `abr job start --full` is the canonical full-backup flag.
   `--force-full` remains accepted as a compatibility alias.
 

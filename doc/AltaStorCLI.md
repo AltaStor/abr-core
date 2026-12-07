@@ -1109,6 +1109,79 @@ Syntax: abr restore start --restore-point <copy point id> (--in-place --force | 
 Example: abr restore start --restore-point 6b0f2c1e-8d4a-4c55-9a1e-3f7d2b9c8e10 --new-name sql-01-dr --target-inventory DR-Inventory --datastore DR-SSD --power-on 
 --repo, if given, only checks that the restore point is in that repository; the ID of a source point with the copy's repository is refused, since the copy has an ID of its own. 
 
+FILE-LEVEL RESTORE COMMANDS 
+
+Browse the files of a restore point and download them, without restoring the VM. A session opens one restore point; it is yours, and only you and administrators see it. It closes after 30 minutes without a request, after 8 hours in any case, or with abr restore files close. While it is open, retention keeps its restore point's chain. See FileLevelRestore.md. 
+
+Paths name a volume of the session as the guest does: /etc/hosts on a Linux system, C:/Users or C:\Users on a Windows drive. A volume the guest does not mount is named by its ID in the session: v3:/data. abr restore files volumes lists them. 
+
+abr restore files open 
+
+Description: Open a restore point's file systems. The session answers at once and is ready when its volumes are known; --wait follows it until then and lists them. Needs restore.files_browse (Administrator, Backup Administrator, Restore Operator). 
+
+abr restore files open --restore-point <id> [--repo <name> | --repo-id <id>] [--encryption-key] [--wait] 
+
+Examples: 
+abr restore files open --restore-point 2a4da747-11f8-4be5-9ad8-5e4be6428b33 --wait 
+abr restore files open --restore-point <copy point id> --repo offsite-copy 
+
+--repo, --repo-id: read the point from a backup copy's repository. --encryption-key: the key of an encrypted point whose key the server does not hold; a wrong key is refused before the session opens. A session that does not open exits with code 4 and its reason. Too many open sessions answer 409 flr_session_limit (4 per server, 2 per user by default). 
+
+abr restore files sessions 
+
+Description: List your open sessions; administrators see every user's. --ended lists ended ones too. BUSY shows what holds a session: a download with the bytes of its archive made so far, a search (find) or a count (size); requests wait for a search or a count and are refused during a download (409 flr_session_busy). 
+
+abr restore files sessions [--ended] [--output json] 
+
+abr restore files volumes 
+
+Description: List the operating systems and volumes a session found: where the guest mounts each volume or its drive letter, its type and size, and why a volume cannot be read (LUKS or BitLocker encrypted, ReFS, Storage Spaces). 
+
+abr restore files volumes --session <id> [--output json] 
+
+abr restore files ls 
+
+Description: List a folder, a page of up to --limit entries (1000) sorted by name, with type, size, time, mode, owner and link target. When there are more, the next page's --cursor is printed on stderr; --all follows every page. Without a path: the root of the guest's system volume. 
+
+abr restore files ls --session <id> [<path>] [--limit <n>] [--cursor <name>] [--all] [--output json] 
+
+Examples: 
+abr restore files ls --session <id> /etc 
+abr restore files ls --session <id> C:/Users --all 
+
+abr restore files find 
+
+Description: Search below a folder by name: a glob such as *.conf, or a name, which matches the names that contain it, case-insensitively unless --case-sensitive. The search stops at --limit matches (1000, up to 10000) or after --seconds (60, up to 600) and says so on stderr. There is no file index: a search reads the folders. 
+
+abr restore files find --session <id> <pattern> [--in <path>] [--case-sensitive] [--limit <n>] [--seconds <n>] [--output json] 
+
+Example: abr restore files find --session <id> "*.conf" --in /etc 
+
+abr restore files size 
+
+Description: Count the files, folders and bytes of files and folders, to know a download's size first. 
+
+abr restore files size --session <id> <path>... [--seconds <n>] [--output json] 
+
+abr restore files get 
+
+Description: Download files and folders as one archive, made while it is sent. tar keeps owners, modes, times, extended attributes and ACLs; zip keeps times and leaves out links, devices and pipes. Without --format, Windows drives come as zip and the rest as tar. Needs restore.files_download. 
+
+abr restore files get --session <id> <path>... [--file <file> | --extract <folder>] [--format tar|zip] [--store] [--force] 
+
+Examples: 
+abr restore files get --session <id> /etc/nginx /home/web --file web.tar 
+abr restore files get --session <id> C:/Users/ann/Documents --extract ./restored 
+abr restore files get --session <id> /var/www --file - | tar -tv 
+
+--file: write the archive to this file, - for standard output; without --file or --extract, to the name the server offers (VM name and the point's time) in the current folder. An existing file is replaced only with --force. The file is written under a temporary name and appears only when the download is complete. --extract: unpack into the folder as the archive arrives (a zip is kept in the folder until it is unpacked). It leaves out, and names on stderr, links that point outside the folder and devices, and does not set owners: to keep owners, write a tar file and unpack it with tar as root. --store: zip without compression. A download that breaks off exits with code 4 (download_broke_off) and leaves no file. The session serves no other request while a download runs. 
+
+abr restore files close 
+
+Description: Close a session: its worker stops and the restore point's chain is free for retention again. 
+
+abr restore files close --session <id> 
+
 SYSTEM COMMANDS 
 
 Inspect health and version state. 

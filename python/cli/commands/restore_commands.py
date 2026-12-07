@@ -13,6 +13,7 @@ from ..models.views import human_size
 from ..parsing.secret_arguments import ENCRYPTION_KEY_ENV_VAR, add_secret_argument
 from ..progress_watch import session_watch_succeeded, watch_session
 from .base import CommandDependencies
+from .restore_file_commands import RestoreFileCommands
 
 
 class RestoreCommands:
@@ -170,6 +171,8 @@ class RestoreCommands:
             ),
         )
         start.set_defaults(handler=self.start)
+
+        RestoreFileCommands().register(commands)
 
     @staticmethod
     def _point_columns(items: Any = None) -> list[tuple[str, str]]:

@@ -18,7 +18,13 @@ router = APIRouter(
 )
 
 
-SESSION_TYPE_LABELS = {"backup": "Backup", "restore": "Restore", "verify": "Verify", "delete": "Delete"}
+SESSION_TYPE_LABELS = {
+    "backup": "Backup",
+    "restore": "Restore",
+    "verify": "Verify",
+    "delete": "Delete",
+    "file_browse": "File-level restore",
+}
 RECENT_BACKUPS_WINDOW = timedelta(hours=24)
 BYTES_PER_TB = 10**12
 

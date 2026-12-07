@@ -66,6 +66,7 @@ class AuditedRoute(APIRoute):
                     status=response.status_code if response is not None else _error_status(error),
                     response_body=getattr(response, "body", None),
                     exc=error,
+                    method=request.method,
                 )
 
         return audited_handler
@@ -76,10 +77,14 @@ def build_router(prefix: str, tag: str, *, protected: bool = True) -> APIRouter:
     return APIRouter(prefix=f"/api/v1{prefix}", tags=[tag], dependencies=dependencies, route_class=AuditedRoute)
 
 
-def register(router: APIRouter, routes: Sequence[RouteSpec]) -> None:
+def register(
+    router: APIRouter, routes: Sequence[RouteSpec], *, authorizer: Callable[[str], Callable] = authorize
+) -> None:
+    """Adds the routes, each authorized for its function before it runs: by the session token, or by what
+    authorizer checks instead, such as a one-time link."""
     for path, handler, methods, function_id, *documented in routes:
         function = rbac.FUNCTIONS_BY_ID[function_id]
-        dependencies = [] if function_id in rbac.PUBLIC_FUNCTIONS else [Depends(authorize(function_id))]
+        dependencies = [] if function_id in rbac.PUBLIC_FUNCTIONS else [Depends(authorizer(function_id))]
         router.add_api_route(
             path,
             handler,

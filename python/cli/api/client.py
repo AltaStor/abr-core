@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -82,16 +84,7 @@ class AltaStorApiClient:
                     server_major, server_minor, CLIENT_API_MAJOR, CLIENT_API_MINOR,
                 )
 
-    def _request(
-        self,
-        method: str,
-        path: str,
-        *,
-        json: Any = None,
-        params: dict[str, Any] | None = None,
-        timeout: int | None = None,
-        refresh: bool = False,
-    ) -> Any:
+    def _headers(self, *, refresh: bool = False) -> dict[str, str]:
         headers: dict[str, str] = {
             "X-Client-Type": "cli",
             API_VERSION_HEADER: f"{CLIENT_API_MAJOR}.{CLIENT_API_MINOR}",
@@ -104,11 +97,23 @@ class AltaStorApiClient:
             headers["X-ABR-Command"] = self.command
         if refresh:
             headers["X-ABR-Refresh"] = "1"
+        return headers
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: Any = None,
+        params: dict[str, Any] | None = None,
+        timeout: int | None = None,
+        refresh: bool = False,
+    ) -> Any:
         request_kwargs: dict[str, Any] = {
             "json": json,
             "params": params,
             "timeout": timeout or self.timeout,
-            "headers": headers,
+            "headers": self._headers(refresh=refresh),
             "verify": self.verify,
         }
 
@@ -122,6 +127,27 @@ class AltaStorApiClient:
         if not response.content:
             return None
         return response.json()
+
+    @contextmanager
+    def stream(self, path: str, *, timeout: int | None = None) -> Iterator[requests.Response]:
+        """GETs path and yields the response before its body is read, for a download to read as it arrives. An
+        error answer raises as any other request's does."""
+        response = requests.get(
+            f"{self.base_url}/{path.lstrip('/')}",
+            headers=self._headers(),
+            timeout=timeout or self.timeout,
+            verify=self.verify,
+            stream=True,
+        )
+        try:
+            self._check_api_version(response)
+            if response.status_code >= 400:
+                response.content  # noqa: B018 - read the error body before the response closes
+            response.raise_for_status()
+            response.raw.decode_content = True
+            yield response
+        finally:
+            response.close()
 
     def get(
         self, path: str, params: dict[str, Any] | None = None, timeout: int | None = None, *, refresh: bool = False

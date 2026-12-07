@@ -973,7 +973,7 @@ class CatalogManifestDTO(_LenientModel):
 class SessionDTO(_LenientModel):
     id: str
     state: str
-    type: str | None = Field(default=None, description="backup, backup-copy (a session of a backup copy job), restore, verify, delete or replication")
+    type: str | None = Field(default=None, description="backup, backup-copy (a session of a backup copy job), restore, verify, delete, replication or file_browse (a file-level restore session)")
     transport: DocStr = Field(default=None, description="vSphere sessions: vddk or soap, the transport the session reads or writes disks over; it keeps the one it started with")
     api_source: DocStr = Field(default=None, description="vSphere sessions: where transport came from, job (set for the job), hypervisor (set for the inventory) or global (the server-wide default)")
     vddk_library: DocStr = Field(default=None, description="VDDK sessions: the VDDK library file the session uses")
@@ -1002,6 +1002,7 @@ class SessionDTO(_LenientModel):
     failure_kind: DocStr = None
     verify: SessionVerifyDTO | DocObject = None
     replication: DocObject = Field(default=None, description="Replication sessions only: mode (create, incremental, rebuild or up_to_date; null until the run ends), the source job, the restore point the replica was brought to and the incrementals applied, the target environment and host, the replica VM and the attempts made")
+    file_browse: DocObject = Field(default=None, description="File-level restore sessions only: the session's own state (starting, ready, closing, ended or failed), its owner, the operating systems and volumes found, and its idle and lifetime limits; GET /restore/files/sessions/{id} documents it")
     logs: DocObjectArray = None
 
 
@@ -1791,6 +1792,176 @@ class RestoreContextDTO(_LenientModel):
     targets: RestoreTargetsDTO | DocObject = None
     defaults: RestoreDefaultsDTO | DocObject = None
     capabilities: RestoreCapabilitiesDTO | DocObject = None
+
+
+FLR_VOLUME = "ID of a volume of the session (v1, v2 ...), as GET /restore/files/sessions/{id} lists them"
+FLR_PATH = "Path from the volume's root, with forward slashes: / is the root, /etc/hosts a file in it"
+
+
+class FileSystemOsDTO(_LenientModel):
+    id: DocStr = Field(default=None, description="os1, os2 ...: what volumes refer to in os")
+    type: DocStr = Field(default=None, description="linux, windows or another type that inspection names")
+    distro: DocStr = None
+    product: DocStr = None
+    version: DocStr = None
+    hostname: DocStr = None
+    arch: DocStr = None
+
+
+class FileVolumeDTO(_LenientModel):
+    id: str = Field(description="The volume's ID in this session: v1, v2 ...")
+    device: DocStr = Field(default=None, description="The device in the restore point, as the guest's disks hold it: /dev/sda1, /dev/vg0/root")
+    type: DocStr = Field(default=None, description="File system or volume type: ext4, xfs, btrfs, ntfs, vfat, exfat, crypto_luks, bitlocker ...")
+    label: DocStr = None
+    uuid: DocStr = None
+    size: DocInt = Field(default=None, description="Size of the volume in bytes")
+    used: DocIntOrNull = Field(default=None, description="Bytes in use, when the file system tells; null otherwise")
+    state: DocStr = Field(default=None, description="mounted (it can be read), locked (encrypted), unsupported, incomplete (a part of it is missing) or unreadable")
+    reason: DocStr = Field(default=None, description="Why a volume that is not mounted cannot be read")
+    mountpoint: DocStr = Field(default=None, description="Linux volumes the operating system mounts: where, for example / or /home")
+    drive: DocStr = Field(default=None, description="Windows volumes with a drive letter: the letter, for example C")
+    subvolume: DocStr = Field(default=None, description="btrfs: the subvolume this volume shows")
+    os: DocStr = Field(default=None, description="The operating system the volume belongs to, by its id in os")
+    notes: DocStrArray = Field(default=None, description="What was done to read it, for example a replayed NTFS log")
+
+
+class FileBusyDTO(_LenientModel):
+    request: DocStr = Field(default=None, description="What holds the session: download, find or size")
+    started_at: DocStr = Field(default=None, description="When it started, UTC")
+    user: _Ref | DocObject = Field(default=None, description="Who started it")
+    seconds: DocInt = Field(default=None, description="find and size: their time limit, after which they stop")
+    filename: DocStr = Field(default=None, description="download: the name the archive is offered under")
+    format: DocStr = Field(default=None, description="download: tar or zip")
+    items: DocInt = Field(default=None, description="download: the number of items selected")
+    bytes: DocInt = Field(default=None, description="download: bytes of the archive made so far")
+
+
+class FileBrowseStateDTO(_LenientModel):
+    state: DocStr = Field(default=None, description="starting, ready, closing, ended or failed")
+    stage: DocStr = Field(default=None, description="While starting: disks, launch, inspect or mount")
+    owner: _Ref | DocObject = Field(default=None, description="The user who opened the session")
+    point_created_at: DocStr = Field(default=None, description="When the restore point was taken")
+    os: list[FileSystemOsDTO] | DocArray = Field(default=None, description="Operating systems found, once ready")
+    volumes: list[FileVolumeDTO] | DocArray = Field(default=None, description="Volumes found, once ready, readable or not")
+    kvm: DocBool = Field(default=None, description="true when the session's appliance runs with hardware virtualization; false when it is emulated (TCG), which is slower")
+    ready_seconds: DocNum = Field(default=None, description="Seconds the session took to open")
+    idle_minutes: DocInt = Field(default=None, description="The session closes after this many minutes without a request")
+    lifetime_hours: DocInt = Field(default=None, description="The session closes after this many hours in any case")
+    busy: FileBusyDTO | DocObject = Field(default=None, description="null when the session takes requests at once; else the download, search or count that holds it, while other requests wait for a search or a count and are refused with 409 flr_session_busy during a download")
+
+
+class FileSessionDTO(SessionDTO):
+    file_browse: FileBrowseStateDTO | DocObject = None
+
+
+class FileSessionList(_LenientModel):
+    items: list[FileSessionDTO]
+
+
+class OpenFileSessionRequest(_LenientModel):
+    restore_point_id: LaxStr | None = Field(default=None, description="ID of the restore point to open, as GET /restore/points lists it; restore_point_id and point_id are the same field")
+    point_id: LaxStr | None = Field(default=None, description="ID of the restore point to open; restore_point_id and point_id are the same field")
+    repository_id: LaxStr | None = Field(default=None, description="Read the point from this repository, a backup copy's, by ID, not its name; null or omitted: where the point is")
+    repository: LaxStr | None = Field(default=None, description="Read the point from this repository, a backup copy's, by name, not its ID (case-insensitive)")
+    encryption_key: LaxStr | None = Field(default=None, description="Decryption key of an encrypted point whose key the server does not hold; a wrong key is refused before the session opens")
+
+
+class FileEntryDTO(_LenientModel):
+    name: DocStr = None
+    type: DocStr = Field(default=None, description="file, folder, link, block, char, fifo, socket, or unknown for an entry that cannot be read")
+    size: DocInt = Field(default=None, description="Size in bytes")
+    mode: DocInt = Field(default=None, description="Permission bits, 0 to 0o7777")
+    uid: DocInt = None
+    gid: DocInt = None
+    mtime_ns: DocInt = Field(default=None, description="Modified, in nanoseconds since 1970-01-01 UTC")
+    atime_ns: DocInt = Field(default=None, description="Accessed, in nanoseconds since 1970-01-01 UTC")
+    ctime_ns: DocInt = Field(default=None, description="Changed, in nanoseconds since 1970-01-01 UTC")
+    link: DocStr = Field(default=None, description="Links only: the target, as the guest sees it")
+    unreadable_name: DocBool = Field(default=None, description="true for a name that is not UTF-8: it is shown with replacement characters, cannot be opened alone, and its folder's download still carries it")
+
+
+class FileListingDTO(_LenientModel):
+    volume: DocStr = None
+    path: DocStr = None
+    total: DocInt = Field(default=None, description="Entries in the whole folder")
+    entries: list[FileEntryDTO] | DocArray = Field(default=None, description="This page of the folder, sorted by name")
+    next_cursor: DocStrOrNull = Field(default=None, description="Pass as cursor for the next page; null on the last page")
+
+
+class FileAttributeDTO(_LenientModel):
+    name: DocStr = None
+    size: DocInt = None
+    value: DocStr = Field(default=None, description="Base64 of the value, for values up to 4 KiB")
+
+
+class FileDetailsDTO(FileEntryDTO):
+    volume: DocStr = None
+    path: DocStr = None
+    nlink: DocInt = None
+    inode: DocInt = None
+    xattrs: list[FileAttributeDTO] | DocArray = Field(default=None, description="Extended attributes, where the file system has them; NTFS alternate data streams show here as user. attributes")
+    acl: DocObject = Field(default=None, description="POSIX ACLs in their text form: access and, for folders, default")
+    entries: DocInt = Field(default=None, description="Folders only: the number of entries")
+
+
+class FindFilesRequest(_LenientModel):
+    volume: LaxStr | None = Field(default=None, description=FLR_VOLUME)
+    path: LaxStr | None = Field(default=None, description=f"Search below this folder; null or omitted: the root. {FLR_PATH}")
+    pattern: LaxStr | None = Field(default=None, description="A name or a glob such as *.conf, without slashes: a name without wildcards finds the names that contain it")
+    case_sensitive: LaxBool | None = Field(default=None, description="true matches letters case-sensitively; false, null or omitted ignores case")
+    limit: LaxInt = Field(default=None, description="At most this many matches, 1 to 10,000; null or omitted: 1,000")
+    seconds: LaxInt = Field(default=None, description="Stop after this many seconds, 1 to 600; null or omitted: 60")
+
+
+class FileMatchDTO(FileEntryDTO):
+    path: DocStr = None
+
+
+class FindFilesResult(_LenientModel):
+    volume: DocStr = None
+    path: DocStr = None
+    matches: list[FileMatchDTO] | DocArray = None
+    truncated: DocStrOrNull = Field(default=None, description="null when the search went through every folder; results or time when it stopped at the limit")
+    folders: DocInt = Field(default=None, description="Folders searched")
+    unreadable: DocInt = Field(default=None, description="Folders and names that could not be read")
+    seconds: DocNum = None
+
+
+class FileSelectionItem(_LenientModel):
+    volume: LaxStr | None = Field(default=None, description=FLR_VOLUME)
+    path: LaxStr | None = Field(default=None, description=f"A file or a folder, with everything in it. {FLR_PATH}")
+
+
+class FileSelectionRequest(_LenientModel):
+    items: list[FileSelectionItem] | DocObjectArray = Field(default=None, description="The files and folders, 1 to 10,000, from one volume or several")
+    seconds: LaxInt = Field(default=None, description="Stop counting after this many seconds, 1 to 600; null or omitted: 60")
+
+
+class FileSelectionSizeDTO(_LenientModel):
+    files: DocInt = None
+    folders: DocInt = None
+    links: DocInt = None
+    others: DocInt = Field(default=None, description="Devices, pipes and sockets")
+    bytes: DocInt = Field(default=None, description="Bytes of data in the files")
+    unreadable: DocInt = None
+    complete: DocBool = Field(default=None, description="false when counting stopped at its time limit: the numbers are then too low")
+    seconds: DocNum = None
+
+
+class FileDownloadRequest(_LenientModel):
+    items: list[FileSelectionItem] | DocObjectArray = Field(default=None, description="The files and folders, 1 to 10,000, from one volume or several")
+    format: LaxStr | None = Field(default=None, description="tar (pax, with owners, modes, times, extended attributes and ACLs) or zip (with times); null or omitted: zip when every item is on a Windows drive, tar otherwise")
+    compression: LaxStr | None = Field(default=None, description="zip only: deflate, or store for files that do not compress; null or omitted: deflate")
+
+
+class FileDownloadLinkDTO(_LenientModel):
+    token: str = Field(description="The one-time token; the link holds it")
+    url: str = Field(description="GET this path to download: once, without the session token, before expires_at")
+    expires_at: str
+    format: str
+    compression: str
+    filename: str = Field(description="The name the download is offered under")
+    items: int = Field(description="The number of items selected")
 
 
 class SystemVersionDTO(_LenientModel):
