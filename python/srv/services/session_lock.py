@@ -171,15 +171,22 @@ def protection_view(record: dict[str, Any]) -> dict[str, Any] | None:
     host_name, _ = host_account(record) if not _is_own_share(record) else core_account(record)
     if host_name:
         counts = session_counts(str(record.get("id") or ""))
+        outside = outside_count(str(record.get("id") or ""))
+        failed = counts["failed"] - outside
         message = (
             f"Backup sessions are locked after each backup: the hosts open the share as {host_name}, which keeps "
             "only Read on the backups written before"
         )
-        if counts["pending"] or counts["failed"]:
+        if counts["pending"] or failed:
             message += (
-                f". {counts['pending'] + counts['failed']} of {sum(counts.values())} sessions are not locked yet"
-                + (f", {counts['failed']} after a failed attempt" if counts["failed"] else "")
+                f". {counts['pending'] + failed} of {sum(counts.values())} sessions are not locked yet"
+                + (f", {failed} after a failed attempt" if failed else "")
                 + "; this server locks them in the background"
+            )
+        if outside:
+            message += (
+                f". {outside} imported {'session lies' if outside == 1 else 'sessions lie'} outside the repository's "
+                f"folder and {'is' if outside == 1 else 'are'} not locked"
             )
         return {"enabled": True, "hosts_account": host_name, "sessions": counts, "message": message}
     core_name, _ = core_account(record)
@@ -203,6 +210,7 @@ def protection_view(record: dict[str, Any]) -> dict[str, Any] | None:
 
 LOCKED = "locked"
 FAILED = "failed"
+OUTSIDE = "outside_repository"
 
 
 class SessionLockError(Exception):
@@ -316,6 +324,10 @@ def lock_task_session(
     """Lock a finished session against the host account, and say how it went; None outside lock mode."""
     if not in_lock_mode(repository):
         return None
+    outside = outside_problem(repository, session)
+    if outside:
+        LOGGER.info("Not locking session %s of repository %s: %s", session, repository.get("name"), outside)
+        return {"state": FAILED, "error": outside, "reason": OUTSIDE, "failed_at": utc_now()}
     try:
         if _is_own_share(repository):
             report = posix_acl.lock_session(session, _share_account(repository))
@@ -345,6 +357,22 @@ def lock_task_session(
         report.seconds,
     )
     return {"state": LOCKED, "locked_at": utc_now(), "items": report.items, "seconds": round(report.seconds, 2)}
+
+
+def outside_problem(repository: dict[str, Any], session: Path) -> str | None:
+    root = str(repository.get("path") or "").strip()
+    if not root:
+        return None
+    folder = Path(root).expanduser().resolve()
+    try:
+        Path(session).resolve().relative_to(folder)
+    except ValueError:
+        return (
+            f"its folder {session} is outside the repository's folder {folder}, where abr backup import left it, so "
+            "it is not locked: the lock would change files outside the repository. Copy the chain into the "
+            "repository's folder and import it from there to have it locked"
+        )
+    return None
 
 
 def _folders_above(
@@ -426,6 +454,18 @@ def lock_message(state: dict[str, Any] | None) -> str | None:
 # ---- the background pass ---------------------------------------------------------------------------------------------
 
 
+def _state(point: dict[str, Any]) -> dict[str, Any]:
+    return point.get("session_lock") if isinstance(point.get("session_lock"), dict) else {}
+
+
+def outside_count(repository_id: str) -> int:
+    return sum(
+        1
+        for point in catalog_records(BACKUPS)
+        if str(point.get("repository_id") or "") == repository_id and _state(point).get("reason") == OUTSIDE
+    )
+
+
 def session_counts(repository_id: str) -> dict[str, int]:
     """How many sessions of a repository's restore points are locked, waiting for their first lock, and failed."""
     counts = {"locked": 0, "pending": 0, "failed": 0}
@@ -479,6 +519,8 @@ def lock_pending_sessions(*, repository_id: str | None = None) -> dict[str, int]
             session = _point_session(point)
             if session is None or not session.is_dir():
                 counts["missing"] += 1
+                continue
+            if _state(point).get("reason") == OUTSIDE and outside_problem(repository, session):
                 continue
             state = lock_task_session(repository, session, checked=checked)
             if state is None:

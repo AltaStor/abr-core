@@ -468,6 +468,64 @@ class CatalogTests(_SessionCase):
         self.assertEqual(BACKUPS["new"]["session_lock"]["error"], "refused")
         self.assertEqual([point["id"] for point in session_lock.pending_points("repo-1")], ["new"])
 
+    def test_an_imported_session_outside_the_repository_is_not_locked_and_says_why(self) -> None:
+        elsewhere = Path(tempfile.mkdtemp(prefix="abr-session-lock-elsewhere-"))
+        self.addCleanup(shutil.rmtree, elsewhere, ignore_errors=True)
+        imported = elsewhere / "web" / "task-9"
+        imported.mkdir(parents=True)
+        self._point("imported", imported)
+        self._point("new", self.session)
+        report = LockReport(2, 2, 1, 8, 0.2)
+        with patch.object(smb_acl, "lock_session", return_value=report) as locked, self.assertLogs(
+            "python.srv.services.session_lock", "INFO"
+        ):
+            counts = session_lock.lock_pending_sessions()
+
+        self.assertEqual([call.args[1] for call in locked.call_args_list], [self.session])
+        self.assertEqual(counts, {"locked": 1, "failed": 1, "missing": 0})
+        state = BACKUPS["imported"]["session_lock"]
+        self.assertEqual((state["state"], state["reason"]), ("failed", "outside_repository"))
+        self.assertIn(f"its folder {imported} is outside the repository's folder {self.root.resolve()}", state["error"])
+        self.assertIn("Copy the chain into the repository's folder and import it from there", state["error"])
+
+        with patch.object(smb_acl, "lock_session") as locked:
+            again = session_lock.lock_pending_sessions()
+
+        locked.assert_not_called()
+        self.assertEqual(again, {"locked": 0, "failed": 0, "missing": 0})
+        self.assertIs(BACKUPS["imported"]["session_lock"], state)
+        view = session_lock.protection_view(self.repository)
+        self.assertEqual(view["sessions"], {"locked": 1, "pending": 0, "failed": 1})
+        self.assertTrue(view["message"].endswith(
+            "only Read on the backups written before. 1 imported session lies outside the repository's folder and is "
+            "not locked"
+        ))
+
+    def test_an_imported_session_in_the_repository_folder_is_locked(self) -> None:
+        self._point("imported", self.session)
+        with patch.object(smb_acl, "lock_session", return_value=LockReport(2, 2, 1, 8, 0.2)) as locked:
+            session_lock.lock_pending_sessions()
+
+        locked.assert_called_once()
+        self.assertEqual(BACKUPS["imported"]["session_lock"]["state"], "locked")
+
+    def test_a_folder_of_this_server_outside_its_share_is_never_changed(self) -> None:
+        own = {
+            "id": "repo-own",
+            "name": "Local-Repo-1",
+            "path": str(self.root / "web"),
+            "metadata": {"support_hyperv": True, "share": "abr-k3j9x2qa$", "username": "abr-smb-p4m8z1wt", "share_protected": True},
+        }
+        other = self.root / "other-repo" / "task-1"
+        other.mkdir(parents=True)
+        with patch.object(posix_acl, "lock_session") as locked:
+            state = session_lock.lock_task_session(own, other)
+            inside = session_lock.lock_task_session(own, self.session)
+
+        self.assertEqual(state["reason"], "outside_repository")
+        self.assertEqual([call.args[0] for call in locked.call_args_list], [self.session])
+        self.assertNotIn("reason", inside)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -199,6 +199,11 @@ Sessions the server writes itself (VMware backups, backup copies, synthetic full
 hypervisors. The server wakes the background pass as soon as such a session, or one `abr backup import` takes in, is
 recorded; the pass locks it and records it as locked.
 
+`abr backup import` registers a chain where it lies. A session whose folder is outside the repository's folder, such
+as one of another repository, is not locked: the lock would change files the repository's hosts never reach. Its
+restore point is recorded `failed` with that reason, the background pass leaves it alone, and `abr repo info` counts
+it apart. Copy the chain into the repository's folder and import it from there to have it locked.
+
 `abr backup info` shows the SESSION LOCK of each restore point: `locked`, or `failed` with the reason. A lock that
 fails keeps the backup, and the session ends with the warning `session_lock_failed`. The server tries every session
 that is not locked again when it starts and every `ALTASTOR_SESSION_LOCK_RETRY_MINUTES` (15); the same pass locks the

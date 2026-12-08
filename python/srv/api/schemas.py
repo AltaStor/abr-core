@@ -767,7 +767,8 @@ class RepositorySessionLockDTO(_LenientModel):
         default=None,
         description=(
             "With enabled: how many sessions of the repository's restore points are locked, pending (not locked yet, "
-            "such as those written before the host account was given) and failed (a lock that is tried again)"
+            "such as those written before the host account was given) and failed (a lock that is tried again, or a "
+            "session imported outside the repository's folder, which is not locked)"
         ),
     )
     message: DocStr = Field(
@@ -904,7 +905,8 @@ class RestorePointDTO(_LenientModel):
             "SMB repositories with a host account: state locked, with locked_at, items and seconds, when the hosts "
             "can no longer change the session's files; or failed, with error and failed_at, until a later pass locks "
             "it. Null for other repositories and for sessions written before the repository got its host account, "
-            "which the server locks in the background"
+            "which the server locks in the background. A session imported outside the repository's folder is failed "
+            "with reason outside_repository and is not tried again"
         ),
     )
     consistency: DocStr = None

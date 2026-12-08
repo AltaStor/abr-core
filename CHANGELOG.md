@@ -97,6 +97,8 @@ All notable changes to this project are documented in this file.
   A lock that fails keeps the backup with a warning (`session_lock_failed`); the server tries again when it starts and
   every `ALTASTOR_SESSION_LOCK_RETRY_MINUTES` (15), and the same pass locks the sessions a repository held before it
   got its host account, and those this server wrote itself.
+  A session `abr backup import` takes in where it lies, outside the repository's folder, is left as it is and recorded
+  as not locked, with the reason.
   `abr backup info` shows a SESSION LOCK column, and `abr repo info` how many sessions are locked, pending and failed.
   When the hosts cannot write into an open session, the error names the cause the server finds by writing into it as
   the host account: a password the file server refuses, a share the account may not open, or a session that is not
@@ -121,7 +123,8 @@ All notable changes to this project are documented in this file.
   running backup.
   The server opens each Hyper-V and Proxmox VE session for the account and locks it once the manifest is written,
   leaving folders 2750 and files 0640 and others nothing, as it leaves the sessions it writes itself (VMware backups,
-  backup copies, synthetic fulls); failed locks are tried again by the same background pass.
+  backup copies, synthetic fulls); failed locks are tried again by the same background pass, and an imported session
+  outside the repository's folder is left as it is.
   protect on locks the sessions already there, lets the account pass through folders above the repository that the
   service user owns (`/var/lib/altastor-backup` for the Initial Repo), proves the share with a probe session and puts
   the share back when the probe fails; it needs a file system with POSIX ACLs.
