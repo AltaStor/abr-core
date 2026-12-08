@@ -106,6 +106,28 @@ class SessionTests(_AclCase):
         for name in ("disk0.abrd", "disk0.abri", "sub/part.bin"):
             self.assertEqual((_mode(self.session / name), self.share_rights(self.session / name)), (0o640, READ))
 
+    def test_a_session_this_server_wrote_itself_ends_up_with_the_same_modes(self) -> None:
+        for name, mode in (("disk0.abrd", 0o640), ("disk0.abri", 0o640), ("manifest.json", 0o644), ("manifest.abrm", 0o664)):
+            (self.session / name).write_bytes(b"x")
+            os.chmod(self.session / name, mode)
+
+        posix_acl.lock_session(self.session, SHARE)
+
+        self.assertEqual(_mode(self.session), 0o2750)
+        self.assertEqual(posix_acl.access_acl(self.session).get(posix_acl.OTHER).perm, 0)
+        self.assertEqual(posix_acl.default_acl(self.session).get(posix_acl.OTHER).perm, 0)
+        for name in ("disk0.abrd", "disk0.abri", "manifest.json", "manifest.abrm"):
+            self.assertEqual((_mode(self.session / name), self.share_rights(self.session / name)), (0o640, READ), name)
+        self.assertEqual(posix_acl.lock_session(self.session, SHARE).changed, 0)
+
+    def test_a_file_others_may_read_fails_the_read_back_by_name(self) -> None:
+        (self.session / "manifest.json").write_bytes(b"x")
+        os.chmod(self.session / "manifest.json", 0o644)
+        with patch.object(posix_acl, "_set_read", return_value=False), self.assertRaises(PosixAclError) as raised:
+            posix_acl.lock_session(self.session, SHARE)
+
+        self.assertIn("manifest.json: its mode 0644 lets the group write or others in", str(raised.exception))
+
     def test_a_second_lock_changes_nothing(self) -> None:
         posix_acl.open_session(self.session, SHARE)
         self.write_as_samba(self.session / "disk0.abrd")

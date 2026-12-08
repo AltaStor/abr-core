@@ -120,7 +120,8 @@ All notable changes to this project are documented in this file.
   and inherit acls, and POSIX ACLs limit the account to Read on every backup and to writing into the session of a
   running backup.
   The server opens each Hyper-V and Proxmox VE session for the account and locks it once the manifest is written,
-  leaving folders 2750 and files 0640; failed locks are tried again by the same background pass.
+  leaving folders 2750 and files 0640 and others nothing, as it leaves the sessions it writes itself (VMware backups,
+  backup copies, synthetic fulls); failed locks are tried again by the same background pass.
   protect on locks the sessions already there, lets the account pass through folders above the repository that the
   service user owns (`/var/lib/altastor-backup` for the Initial Repo), proves the share with a probe session and puts
   the share back when the probe fails; it needs a file system with POSIX ACLs.

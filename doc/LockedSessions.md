@@ -154,7 +154,8 @@ belongs to the service account, and POSIX ACLs decide what the share account may
   Such a folder of another owner is refused with the `setfacl` command that opens it.
 - For each Hyper-V or Proxmox VE backup the server makes the session folder setgid 2770, with ACL entries that let the
   share account write into it and into what it makes there. Once the manifest is written it limits the account to
-  Read on every item, which leaves folders 2750 and files 0640, as the server's own tools want them.
+  Read on every item and others to nothing, which leaves folders 2750 and files 0640, as the server's own tools want
+  them. A session the server writes itself (a VMware backup, a backup copy, a synthetic full) is locked the same way.
 
 `protect on` first checks that the file system keeps POSIX ACLs, and after the move runs the share check below; a
 share that fails it is put back as it was. `protect off` moves the share back and takes every entry of the share
