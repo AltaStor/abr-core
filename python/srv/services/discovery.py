@@ -441,7 +441,7 @@ def build_hyperv_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
 
 def build_pve_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
     from ..core.mongo_db_wrapper import update_hypervisor_fields
-    from ..plugins.pve.inventory import refresh_access
+    from ..plugins.pve.inventory import check_node_access, refresh_access
     from ..plugins.pve.pve import PveNode
 
     started = time.monotonic()
@@ -459,6 +459,7 @@ def build_pve_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
             hosts = node.list_hosts()
             inventory = node.get_inventory()
             cluster_name = node.cluster_name
+            check_node_access(node)
     except Exception as exc:
         discovery_logger.warning(
             "Proxmox VE discovery of inventory %s failed after %.1fs: %s",

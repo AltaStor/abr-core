@@ -87,6 +87,12 @@ file system. A node that joined is given the package before its first backup or 
 the node helper is moved onto it by the rescan: its key, which can still run any command, writes the helper and gives
 itself the helper as its forced command.
 
+After listing the VMs the rescan reaches the node helper with AltaStor's key on every node the cluster reports online,
+as `abr inventory test` does. When a node refuses the key or cannot be reached over SSH, the rescan fails with
+`inventory_rescan_failed`, as for a refused API token, names each such node and its error, and leaves the inventory
+`unavailable` with that reason; for a refused key it says to set the cluster up again with
+`abr inventory edit --password`, which puts the key back.
+
 ## The node helper
 
 AltaStor's SSH key runs one program on the nodes, `abr-node-helper` (from the abr-pve-backup package), as the key's

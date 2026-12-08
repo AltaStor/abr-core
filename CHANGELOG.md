@@ -46,6 +46,8 @@ All notable changes to this project are documented in this file.
   `abr inventory edit --password` sets the cluster up again with the same key, `abr inventory rescan` reads the nodes
   that joined and renewed certificates without the password, and `abr inventory remove` takes the token and key back
   and reports what it could not take back as `warnings`.
+  A rescan also checks the key on every online node and fails, naming the nodes, when one refuses it or cannot be
+  reached, as it does for a refused API token.
   The key runs only the helper's commands, and a run's secrets, the repository's keys and the encryption key, reach the
   run's task over an SSH channel the backup server keeps open, never through a file or a command line on the node.
   The SSH key and the token are encrypted at rest and masked in the API.

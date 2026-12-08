@@ -11,9 +11,9 @@ from python.srv.core import mongo_db_wrapper
 from python.srv.core.mongo_db_wrapper import HYPERVISORS, RESOURCES_BY_HV
 from python.srv.plugins import build_hypervisor_plugin
 from python.srv.plugins.pve import inventory as pve_inventory
-from python.srv.plugins.pve.pve import PveNode
+from python.srv.plugins.pve.pve import PveError, PveNode
 from python.srv.plugins.pve.setup import PveSetupError
-from python.srv.plugins.pve.ssh import SshAuthError, SshError
+from python.srv.plugins.pve.ssh import SshAuthError, SshError, SshUnreachableError
 from python.srv.services import abr_v41, discovery, inventory_management
 
 PAYLOAD = {
@@ -339,11 +339,38 @@ class AccessRefreshTests(unittest.TestCase):
                 pve_inventory.refresh_access(self.record())
 
 
+class FakeHelper:
+    def __init__(self, failure: BaseException | None) -> None:
+        self.failure = failure
+
+    def version(self):
+        if self.failure is not None:
+            raise self.failure
+        return {"helper": "1.0"}
+
+
+class FakeShell:
+    def __init__(self, failure: BaseException | None) -> None:
+        self.helper = FakeHelper(failure)
+
+
 class FakeNode:
     cluster_name = "cluster1"
 
-    def __init__(self, config_read: bool = True) -> None:
+    def __init__(self, config_read: bool = True, online: dict | None = None, failures: dict | None = None) -> None:
         self.config_read = config_read
+        self.online = online if online is not None else {"node1": True}
+        self.failures = failures or {}
+        self.asked: list[str] = []
+
+    def cluster_status(self):
+        return [{"type": "cluster", "name": "cluster1"}] + [
+            {"type": "node", "name": name, "online": int(up)} for name, up in self.online.items()
+        ]
+
+    def shell(self, name):
+        self.asked.append(name)
+        return FakeShell(self.failures.get(name))
 
     def __enter__(self):
         return self
@@ -462,6 +489,37 @@ class DiscoveryTests(unittest.TestCase):
                 found = self.resources(FakeNode())
         self.assertIn(("virtual_machine", "9002"), found)
         self.assertIn("could not read its nodes and certificates over SSH: unreachable", logged.output[0])
+
+    def test_a_node_that_refuses_the_key_fails_the_discovery_naming_it_and_the_fix(self):
+        node = FakeNode(
+            online={"node1": True, "node2": True},
+            failures={"node2": SshAuthError("root@pve2.example.com:22 refused AltaStor's SSH key: Authentication failed")},
+        )
+        with self.assertRaises(PveError) as raised, self.assertLogs("python.srv.services.discovery", "WARNING"):
+            self.resources(node)
+
+        self.assertEqual(
+            str(raised.exception),
+            "SSH to the cluster's nodes fails, so no backup or restore can run on them: node2: root@pve2.example.com:22 "
+            "refused AltaStor's SSH key: Authentication failed. Set the cluster up again with abr inventory edit "
+            "--password and root's password",
+        )
+        self.assertEqual(node.asked, ["node1", "node2"])
+
+    def test_a_node_ssh_cannot_reach_fails_the_discovery_without_asking_for_the_password(self):
+        node = FakeNode(failures={"node1": SshUnreachableError("SSH to pve1.example.com:22 cannot be reached: timed out")})
+        with self.assertRaises(PveError) as raised, self.assertLogs("python.srv.services.discovery", "WARNING"):
+            self.resources(node)
+
+        self.assertTrue(str(raised.exception).endswith("node1: SSH to pve1.example.com:22 cannot be reached: timed out"))
+
+    def test_a_node_the_cluster_reports_offline_is_not_asked(self):
+        node = FakeNode(online={"node1": True, "node2": False}, failures={"node2": SshAuthError("refused")})
+
+        found = self.resources(node)
+
+        self.assertIn(("virtual_machine", "9002"), found)
+        self.assertEqual(node.asked, ["node1"])
 
     def test_the_inventory_provider_rescans_through_this_discovery(self):
         provider = inventory_management.InventoryProviderRegistry.resolve({"type": "proxmox-ve"})
