@@ -208,6 +208,11 @@ Only the current state of the disks is backed up: no PVE snapshots of the VM and
 | Unused volumes (`unused0`, ...) | Left out | PVE drops them from the restored configuration |
 | PCI and USB devices (`hostpci`, `usb`) | Kept in the configuration | A VM on another node needs the same devices or mappings there to start |
 
+`GET /api/v1/inventories/vms/tree` tells these disks apart before a job runs: a Proxmox VE VM node carries `proxmox`,
+with `template` and, per disk, `name`, `storage`, `path` (the volume, or the device path of a physical disk), `format`,
+`capacity_bytes`, `backup` (false for a disk marked `backup=0`) and `passthrough`. The web console marks such VMs in
+the Inventory and the job form.
+
 ## What a restore point holds
 
 Per VM (`vm_config` in the manifest): the guest configuration PVE handed to the backup, with its `#qmdump#map` lines,

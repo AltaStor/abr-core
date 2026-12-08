@@ -1432,6 +1432,40 @@ def _inventory_is_hyperv(inventory_id: Any) -> bool:
     return isinstance(record, dict) and inventory_type_from_record(record) == "hyper-v"
 
 
+def _inventory_is_proxmox(inventory_id: Any) -> bool:
+    record = HYPERVISORS.get(str(inventory_id or ""))
+    return isinstance(record, dict) and inventory_type_from_record(record) == "proxmox-ve"
+
+
+def _proxmox_vm_details(payload: dict[str, Any], disks: list[dict[str, Any]]) -> dict[str, Any]:
+    """What a backup of a Proxmox VE VM takes and leaves (ABR-741): whether the VM is a template, and each disk with
+    whether vzdump backs it up (a disk marked backup=0 is left out) and whether it is a physical disk passed through by
+    its path, which a backup takes like a disk but an in-place restore leaves as it is (``pve_restore.is_passthrough``)."""
+    return {
+        "template": bool(payload.get("template")),
+        "disks": [
+            {
+                "name": disk["name"],
+                "storage": _nullable_str(disk.get("storage")),
+                "path": _nullable_str(disk.get("datastore_path")),
+                "format": _nullable_str(disk.get("format")),
+                "capacity_bytes": _capacity_bytes_from_disk_entry(disk),
+                "backup": disk.get("backup") is not False,
+                "passthrough": str(disk.get("datastore_path") or "").startswith("/"),
+            }
+            for disk in sorted(disks, key=lambda disk: _pve_drive_order(str(disk.get("name") or "")))
+        ],
+    }
+
+
+def _pve_drive_order(name: str) -> tuple[int, str, int]:
+    """scsi0, scsi1, ..., virtio0, sata0, ide0 and efidisk0/tpmstate0 last, as PVE lists them."""
+    match = re.match(r"^([a-z]+?)(\d+)$", name)
+    bus, number = (match.group(1), int(match.group(2))) if match else (name, 0)
+    rank = {"scsi": 0, "virtio": 1, "sata": 2, "ide": 3}.get(bus, 4)
+    return rank, bus, number
+
+
 HYPERV_QUIESCE_STATE = "hyperv_quiesce_failure"
 
 
@@ -1601,6 +1635,7 @@ def list_inventory_vm_tree() -> list[dict[str, Any]]:
                 continue
             disk_capacity_by_vm[disk_vm_id] = disk_capacity_by_vm.get(disk_vm_id, 0) + capacity
         hyperv_parts = _hyperv_vm_parts(resources) if _inventory_is_hyperv(inventory_id) else None
+        proxmox_disks = _hyperv_vm_parts(resources)[0] if _inventory_is_proxmox(inventory_id) else None
 
         inventory_node = _ensure_inventory_vm_tree_child(
             root,
@@ -1733,6 +1768,8 @@ def list_inventory_vm_tree() -> list[dict[str, Any]]:
             )
             if hyperv_parts is not None:
                 vm_node["hyperv"] = _hyperv_vm_details(payload, *(part.get(vm_id, []) for part in hyperv_parts))
+            if proxmox_disks is not None:
+                vm_node["proxmox"] = _proxmox_vm_details(payload, proxmox_disks.get(vm_id, []))
             parent.setdefault("children", []).append(vm_node)
 
     nodes = [_finalize_inventory_vm_tree_node(node) for node in root["children"]]

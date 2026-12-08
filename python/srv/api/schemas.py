@@ -245,6 +245,21 @@ class HyperVVmDetailsDTO(_LenientModel):
     network_adapters: list[HyperVNetworkAdapterDTO] | DocArray = None
 
 
+class ProxmoxDiskDTO(_LenientModel):
+    name: DocStr = None
+    storage: DocStr = None
+    path: DocStr = None
+    format: DocStr = None
+    capacity_bytes: DocInt = None
+    backup: bool | None = None
+    passthrough: bool | None = None
+
+
+class ProxmoxVmDetailsDTO(_LenientModel):
+    template: bool | None = None
+    disks: list[ProxmoxDiskDTO] | DocArray = None
+
+
 class InventoryTreeNodeDTO(_LenientModel):
     id: DocStr = None
     kind: DocStr = None
@@ -269,6 +284,7 @@ class InventoryTreeNodeDTO(_LenientModel):
     vm_count: DocInt = None
     health: DocStr = None
     hyperv: HyperVVmDetailsDTO | DocObject = None
+    proxmox: ProxmoxVmDetailsDTO | DocObject = None
     children: list[InventoryTreeNodeDTO] | DocArray = None
 
 

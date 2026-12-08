@@ -189,6 +189,10 @@ All notable changes to this project are documented in this file.
   the server can no longer read, or whose repository folder refuses the service's writes (permission denied, operation
   not permitted, read-only) is no longer retried (`failure_kind` `refused`). Its run ends at once, and the message names
   such a VM "not retried" and says to fix the cause and run the job again.
+- `GET /inventories/vms/tree` did not tell a Proxmox VE VM with a disk marked `backup=0`, a physical disk passed through
+  by its path, or a template from an ordinary one, so neither the console nor a script could say what a job would leave
+  out (ABR-741). A Proxmox VE VM node now carries `proxmox`: `template`, and per disk its storage, volume or device path,
+  format, size, `backup` (false for a disk vzdump leaves out) and `passthrough`.
 
 ## v26.11 (2026-11-27)
 
