@@ -135,6 +135,16 @@ def normalized_key(line: str) -> str:
     return f"{parts[0]} {parts[1]}"
 
 
+def give_up_when_unanswered(sock: socket.socket, seconds: float) -> None:
+    option = getattr(socket, "TCP_USER_TIMEOUT", None)
+    if option is not None:
+        sock.setsockopt(socket.IPPROTO_TCP, option, int(seconds * 1000))
+
+
+def broken_because(exc: BaseException) -> str:
+    return str(exc).strip() or "the node closed the connection or stopped answering"
+
+
 def quote_command(command: str | Sequence[str]) -> str:
     return command if isinstance(command, str) else " ".join(shlex.quote(str(part)) for part in command)
 
@@ -197,6 +207,7 @@ class NodeShell:
             raise SshUnreachableError(f"SSH to {self.address}:{self.port} cannot be reached: {exc}") from exc
         # Every command is a few small packets each way; without this each waits for the peer's delayed ACK.
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        give_up_when_unanswered(sock, self._timeout)
         transport = paramiko.Transport(sock, disabled_algorithms={"keys": self._disabled_host_key_algorithms()})
         try:
             try:
@@ -293,7 +304,7 @@ class NodeShell:
             status = channel.recv_exit_status()
         except (paramiko.SSHException, OSError, EOFError) as exc:
             raise SshUnreachableError(
-                f"The SSH connection to {self.address} broke while running {text}: {exc}"
+                f"The SSH connection to {self.address} broke while running {text}: {broken_because(exc)}"
             ) from exc
         finally:
             channel.close()
@@ -309,7 +320,9 @@ class NodeShell:
             channel.exec_command(command)
         except (paramiko.SSHException, OSError, EOFError) as exc:
             channel.close()
-            raise SshUnreachableError(f"The SSH connection to {self.address} broke while starting {command}: {exc}") from exc
+            raise SshUnreachableError(
+                f"The SSH connection to {self.address} broke while starting {command}: {broken_because(exc)}"
+            ) from exc
         return channel
 
     @property

@@ -29,6 +29,8 @@ All notable changes to this project are documented in this file.
   the package it has and is refused without one.
   The backup server reaches the nodes through the PVE API on TCP 8006 and over SSH on TCP 22, and the nodes reach the
   repository themselves: S3 with an access key of its own, SMB, or a local repository shared over SMB.
+  A node that stops answering over SSH for 15 seconds fails the backup, restore or rescan, naming its address, instead
+  of holding it until the node answers again.
   A session keeps the UPID of its PVE task and follows the task again after a server restart, also one the server was
   starting when it stopped.
   See `doc/ProxmoxBackup.md`.
