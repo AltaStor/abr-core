@@ -644,10 +644,10 @@ def what_is_left(cluster: PveNode, node: str, vmid: str, why: str) -> str:
             str(item.get("volid"))
             for storage in cluster.image_storages(node)
             for item in cluster.api.get(
-                f"/nodes/{quote(node, safe='')}/storage/{quote(storage, safe='')}/content", vmid=vmid
+                f"/nodes/{quote(node, safe='')}/storage/{quote(storage, safe='')}/content", content="images", vmid=vmid
             )
             or []
-            if item.get("volid") and str(item.get("vmid") or "") == str(vmid)
+            if item.get("volid") and item.get("content") == "images" and str(item.get("vmid") or "") == str(vmid)
         )
     except PveApiError:
         return by_hand

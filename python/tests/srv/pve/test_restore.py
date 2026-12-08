@@ -409,6 +409,7 @@ class FakeShell:
 class _LeftApi:
     def __init__(self, vms, volumes, broken=False):
         self.vms, self.volumes, self.broken = vms, volumes, broken
+        self.asked = []
 
     def get(self, path, **params):
         if self.broken:
@@ -416,10 +417,15 @@ class _LeftApi:
         if path.endswith("/qemu"):
             return [{"vmid": vmid} for vmid in self.vms]
         storage = path.split("/storage/")[1].split("/")[0]
+        self.asked.append(params)
         found = []
         for volid in self.volumes.get(storage, []):
+            backup = re.search(r":backup/vzdump-qemu-(\d+)-", volid)
             owner = re.search(r":(?:[^/]*/)?(?:vm|base)-(\d+)-", volid)
-            if owner is None:
+            if backup is not None:
+                if backup.group(1) == str(params["vmid"]):
+                    found.append({"volid": volid, "vmid": int(backup.group(1)), "content": "backup", "subtype": "qemu"})
+            elif owner is None:
                 found.append({"volid": volid, "content": "import"})
             elif owner.group(1) == str(params["vmid"]):
                 found.append({"volid": volid, "vmid": int(owner.group(1)), "content": "images"})
@@ -463,6 +469,22 @@ class WhatIsLeftTests(unittest.TestCase):
         text = pve_restore.what_is_left(_LeftCluster(volumes={"zfs": ["zfs:import/debian13.qcow2"]}), "n1", "104", self.WHY)
 
         self.assertEqual(text, "PVE had already removed VM 104 the restore created on node n1; nothing of it is left")
+
+    def test_a_vzdump_archive_of_the_vmid_is_not_named_as_a_volume_of_the_vm(self):
+        archive = "zfs:backup/vzdump-qemu-104-2026_12_08-14_04_01.vma.zst"
+        cluster = _LeftCluster(volumes={"zfs": [archive]})
+
+        text = pve_restore.what_is_left(cluster, "n1", "104", self.WHY)
+
+        self.assertEqual(text, "PVE had already removed VM 104 the restore created on node n1; nothing of it is left")
+        self.assertTrue(all(params.get("content") == "images" for params in cluster.api.asked))
+
+        cluster = _LeftCluster(volumes={"lvm": ["lvm:vm-104-disk-0"], "zfs": [archive, "zfs:vm-104-disk-1"]})
+
+        text = pve_restore.what_is_left(cluster, "n1", "104", self.WHY)
+
+        self.assertIn("is gone, but its volumes lvm:vm-104-disk-0, zfs:vm-104-disk-1 are left; remove them by hand", text)
+        self.assertNotIn("vzdump", text)
 
     def test_a_vm_still_there_is_left_to_remove_by_hand_as_before(self):
         text = pve_restore.what_is_left(_LeftCluster(vms=[104]), "n1", "104", "VM is locked (create)")
