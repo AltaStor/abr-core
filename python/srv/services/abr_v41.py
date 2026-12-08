@@ -7377,6 +7377,15 @@ def new_retention_report(job: dict[str, Any], vm_id: str, repository_id: str | N
     }
 
 
+def _store_gfs_marks(point: dict[str, Any]) -> None:
+    marks = {"gfs_marks": point.get("gfs_marks"), "gfs_protected": point.get("gfs_protected")}
+    with CATALOG_LOCK:
+        current = BACKUPS.get(str(point.get("id") or ""))
+        if current is None or all(current.get(key) == value for key, value in marks.items()):
+            return
+        persist_backup({**current, **marks})
+
+
 def apply_retention_to_chain(
     job: dict[str, Any],
     *,
@@ -7454,7 +7463,7 @@ def apply_retention_to_chain(
 
     def keep(point: dict[str, Any]) -> None:
         if not dry_run:
-            persist_backup(point)
+            _store_gfs_marks(point)
 
     to_delete: list[dict[str, Any]] = []
     for segment in _segment_points(points):
@@ -7560,6 +7569,7 @@ def apply_retention_to_chain(
                     }
                 )
                 report["failed"].append(point_id)
+                _unmark_for_deletion(point)
                 keep(point)
                 blocked = True
         for point in segment:
@@ -9413,6 +9423,20 @@ def _mark_for_deletion(point_ids: list[str]) -> str | None:
         except (TypeError, ValueError):
             continue
     return max(lock_dates).isoformat() if lock_dates else None
+
+
+def _unmark_for_deletion(point: dict[str, Any]) -> None:
+    with CATALOG_LOCK:
+        current = BACKUPS.get(str(point.get("id") or ""))
+        if current is None or current.get("status") != POINT_DELETING:
+            return
+        persist_backup(
+            {
+                **current,
+                "status": point.get("status") or "available",
+                "deletion_requested_at": point.get("deletion_requested_at"),
+            }
+        )
 
 
 def _deleting_point_message(point: dict[str, Any]) -> str:
