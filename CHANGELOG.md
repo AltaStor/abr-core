@@ -174,6 +174,10 @@ All notable changes to this project are documented in this file.
   vCenter disk that was resized or had no CBT baseline, merged that disk's backups from before its full one, which a
   merge refuses.
   Each disk's chain now starts at its newest full backup, and a backup copy stores such a disk whole.
+- A synthetic full of a chain in which a disk was added to or removed from the VM, such as a Proxmox VE VM given a new
+  disk between two incrementals, was refused (`chain_cannot_be_merged`) until the next active full, scheduled ones
+  included. It now holds the disks of the newest restore point, each merged from its own newest full, and leaves out a
+  disk the VM no longer has; a backup copy of such a chain no longer copies the removed disk either.
 - A Proxmox VE restore whose PVE task was killed outright left its kernel NBD device attached to an nbdkit that was
   gone, and the new VM locked `create`, which the session asked to remove by hand.
   The node helper now releases the devices of such a run and unlocks its VM, which the session then removes, and a

@@ -62,6 +62,7 @@ from python.srv.services.synthetic_full import (
     _source_manifest,
     _write_synthetic_manifest,
     build_disk_merges,
+    disks_of_newest,
 )
 
 logger = logging.getLogger(__name__)
@@ -728,7 +729,7 @@ def _copy_once(
         if unmounted:
             raise BackupCopyValidationError(unmounted)
 
-    merges = build_disk_merges(points)
+    merges = disks_of_newest(points, build_disk_merges(points))
     for merge in merges:
         merge["kind"] = kind
         first_identity = merge["identity"]

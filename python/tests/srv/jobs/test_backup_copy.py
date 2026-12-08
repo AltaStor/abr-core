@@ -993,6 +993,60 @@ class CopyRunsToTheEndTests(_Catalog):
         self.assertEqual(self._left_in_the_destination(), [])
 
 
+class CopiedDiskSetTests(_Catalog):
+    def setUp(self) -> None:
+        super().setUp()
+        self.copied = self.enterContext(
+            patch.object(
+                backup_copy, "copy_disk_tool_chain", return_value={"raw_data_size": 10, "stored_data_size": 4, "merged_from": 1}
+            )
+        )
+        self.enterContext(patch.object(backup_copy, "_source_manifest", return_value={"format_version": 1, "vm_config": {}}))
+        self.enterContext(patch("python.srv.services.synthetic_full.run_disk_tool"))
+        self.enterContext(patch("python.srv.services.synthetic_full.apply_repository_immutability"))
+
+    def _disks(self, point_id: str, *names: str, full: tuple[str, ...] = ()) -> dict:
+        return {
+            "artifact": {
+                "disks": [
+                    {
+                        "index": index,
+                        "abr_backup_name": name,
+                        "abr_path": f"/r/{point_id}",
+                        "store_mode": "full" if name in full else "incremental",
+                    }
+                    for index, name in enumerate(names)
+                ]
+            }
+        }
+
+    def _copy(self) -> dict:
+        self.copy = self._copy_job(retry_count=0)
+        task = backup_copy.create_copy_sessions(JOBS[self.copy["id"]], trigger="manual", include_idle=True)[0]
+        return backup_copy.run_backup_copy(task)
+
+    def test_a_disk_removed_from_the_vm_within_the_chain_is_not_copied(self) -> None:
+        self._point("f1", "ActiveFull", **self._disks("f1", "disk-0.vmdk", "disk-1.vmdk", full=("disk-0.vmdk", "disk-1.vmdk")))
+        self._point("i1", "Incremental", **self._disks("i1", "disk-0.vmdk"))
+
+        result = self._copy()
+
+        self.assertEqual([disk["abr_backup_name"] for disk in result["disks"]], ["disk-0.vmdk"])
+        self.assertEqual([call.kwargs["source_names"] for call in self.copied.call_args_list], [["f1/disk-0.vmdk", "i1/disk-0.vmdk"]])
+
+    def test_a_disk_added_within_the_chain_is_copied_from_its_own_full(self) -> None:
+        self._point("f1", "ActiveFull", **self._disks("f1", "disk-0.vmdk", full=("disk-0.vmdk",)))
+        self._point("i1", "Incremental", **self._disks("i1", "disk-0.vmdk", "disk-1.vmdk", full=("disk-1.vmdk",)))
+
+        result = self._copy()
+
+        self.assertEqual([disk["abr_backup_name"] for disk in result["disks"]], ["disk-0.vmdk", "disk-1.vmdk"])
+        self.assertEqual(
+            [call.kwargs["source_names"] for call in self.copied.call_args_list],
+            [["f1/disk-0.vmdk", "i1/disk-0.vmdk"], ["disk-1.vmdk"]],
+        )
+
+
 class CopyRetryTests(_Catalog):
     def setUp(self) -> None:
         super().setUp()
