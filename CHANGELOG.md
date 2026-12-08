@@ -193,6 +193,11 @@ All notable changes to this project are documented in this file.
   by its path, or a template from an ordinary one, so neither the console nor a script could say what a job would leave
   out (ABR-741). A Proxmox VE VM node now carries `proxmox`: `template`, and per disk its storage, volume or device path,
   format, size, `backup` (false for a disk vzdump leaves out) and `passthrough`.
+- A certificate that could not be parsed was refused with the cryptography library's own words in the message ("error
+  parsing asn1 value: ParseError { kind: UnexpectedTag ... }", or a link to its FAQ), which the console showed under the
+  Certificate field. `certificate_invalid` now says that the text between the BEGIN CERTIFICATE and END CERTIFICATE
+  lines is not a valid certificate and to paste the file whole and unchanged; the library's reason goes to the server
+  log.
 
 ## v26.11 (2026-11-27)
 

@@ -529,6 +529,26 @@ class InstallCertificateTests(_TlsDirTestCase):
                 "-----BEGIN CERTIFICATE-----\nnope\n-----END CERTIFICATE-----", _key_pem(pki.leaf_key)
             )
 
+    def test_an_unparsable_certificate_is_refused_in_plain_words(self) -> None:
+        pki = _Pki()
+        # Not a certificate, not base64, cut short.
+        for body in ("AAAA", "nope!", "MIIB"):
+            with (
+                self.subTest(body=body),
+                self.assertLogs(tls_certificate_service.logger, "INFO") as logs,
+                self.assertRaises(ApiError) as raised,
+            ):
+                tls_certificate_service.install_certificate(
+                    f"-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----", _key_pem(pki.leaf_key)
+                )
+            error = raised.exception
+            self.assertEqual(error.code, "certificate_invalid")
+            self.assertIn("is not a valid certificate", error.message)
+            for library_words in ("asn1", "ParseError", "cryptography.io", "InvalidData"):
+                self.assertNotIn(library_words, error.message)
+            # The library's own reason stays in the log for support.
+            self.assertTrue(any("could not be parsed:" in line and "TLS certificate text" in line for line in logs.output))
+
     def test_a_failed_reload_restores_the_previous_certificate(self) -> None:
         pki = _Pki()
         before = (self.cert_path.read_bytes(), self.key_path.read_bytes())

@@ -319,8 +319,15 @@ def _parse_chain(certificate_pem: Any) -> list[x509.Certificate]:
     try:
         chain = x509.load_pem_x509_certificates(text.encode("utf-8"))
     except ValueError as exc:
+        # The library's own words ("error parsing asn1 value: ParseError {...}",
+        # a link to its FAQ) mean nothing to the person pasting: they go to the
+        # log for support, the answer says what to do.
+        logger.info("The TLS certificate text could not be parsed: %s", exc)
         raise _invalid(
-            "certificate_invalid", f"The certificate could not be parsed: {exc}", field="certificate"
+            "certificate_invalid",
+            "The certificate could not be parsed: the text between its BEGIN CERTIFICATE and END CERTIFICATE "
+            "lines is not a valid certificate. Paste the certificate file whole and unchanged.",
+            field="certificate",
         ) from exc
     if len(chain) > MAX_CHAIN_CERTIFICATES:
         raise _invalid(
