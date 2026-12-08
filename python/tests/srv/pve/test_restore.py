@@ -570,6 +570,7 @@ class FakeCluster:
         self.next_ids = ["120", "121", "122"]
         self.taken: list[str] = []
         self.storages = {"local-lvm": {"storage": "local-lvm", "active": 1}, "local-zfs": {"active": 1}}
+        self.node_bridges = ["vmbr0", "vmbr1"]
         self.state = "running"
         self.config = dict(CONFIG)
         self.config_after_start: dict | None = None
@@ -603,7 +604,7 @@ class FakeCluster:
         return self.storages
 
     def bridges(self, node):
-        return ["vmbr0", "vmbr1"]
+        return list(self.node_bridges)
 
     def locate_vm(self, vmid):
         return dict(self.located)
@@ -1214,6 +1215,31 @@ class SessionTests(unittest.TestCase):
         cluster.config["name"] = "db"
         with self.assertRaisesRegex(PveRestoreError, "now named db, not web"):
             self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+        self.assertEqual(cluster.api.started, [])
+
+    def test_an_in_place_restore_onto_a_bridge_the_node_lacks_is_refused_before_the_vm_is_turned_off(self):
+        cluster = FakeCluster()
+        cluster.node_bridges = ["vmbr0", "vmbr5"]
+
+        with self.assertRaises(PveRestoreError) as raised:
+            self.run_session(cluster, {"restore_mode": "in_place", "force": True, "power_on": True})
+
+        self.assertEqual(
+            str(raised.exception),
+            f"Network adapter net1 would land on bridge vmbr1, which node {NODE} does not have; add the bridge to the "
+            "node, or restore the VM as a new VM and map the adapter to one of vmbr0, vmbr5",
+        )
+        self.assertEqual(cluster.api.started, [])
+        self.assertEqual(cluster.puts, [])
+        self.assertEqual(cluster.state, "running")
+
+    def test_an_in_place_restore_ignores_a_mapping_and_checks_the_bridges_the_vm_was_backed_up_with(self):
+        cluster = FakeCluster()
+        cluster.node_bridges = ["vmbr0", "vmbr9"]
+
+        with self.assertRaisesRegex(PveRestoreError, "land on bridge vmbr1, which node"):
+            self.run_session(cluster, {"restore_mode": "in_place", "force": True, "network_map": {"vmbr1": "vmbr9"}})
+
         self.assertEqual(cluster.api.started, [])
 
     def test_what_pve_cannot_take_is_refused_before_anything_changes(self):

@@ -255,17 +255,18 @@ one fails its CRC32C check the session says the backup data is damaged, names th
 point, and gives PVE's own message after it.
 
 **In place** (`abr restore start --in-place --force`) restores over the VM itself, keeping its VMID, MAC addresses and
-SMBIOS uuid, with each disk on the storage the VM keeps it on now. The VM is turned off first. It is refused while the
-VM is protected or locked, and when the VM with the backup's VMID is no longer named as it was at the backup, unless
-it is the empty shell a failed in-place restore leaves (no name and no disks, and nothing else than its memory, or the
-backup's SMBIOS uuid). PVE removes the VM's drives and replaces its whole configuration (name, CPU, memory, network,
-options, hardware) with an empty one before it writes the restored ones. The server saves the configuration before the
-restore, and when PVE's restore task fails it puts it back, all but the drives and the boot order, each setting it can:
-the session says what was put back, names whatever was not with its value and PVE's reason (a setting only root may set,
-or one the inventory's token has no privilege for: `abr inventory edit --password` gives it the missing ones), and calls
-the VM "VM <VMID>, formerly <name>" when the name could not be put back. A VM PVE left locked is named with
-`qm unlock <VMID>`. Restoring it again from an intact point brings the drives and the boot order back, also over a shell
-an earlier failure left.
+SMBIOS uuid, with each disk on the storage the VM keeps it on now. The VM is turned off first. It is refused, with the
+VM left as it is, when the node lacks a bridge one of the VM's network adapters was backed up on (the restored VM could
+not start), while the VM is protected or locked, and when the VM with the backup's VMID is no longer named as it was at
+the backup, unless it is the empty shell a failed in-place restore leaves (no name and no disks, and nothing else than
+its memory, or the backup's SMBIOS uuid). PVE removes the VM's drives and replaces its whole configuration (name, CPU,
+memory, network, options, hardware) with an empty one before it writes the restored ones. The server saves the
+configuration before the restore, and when PVE's restore task fails it puts it back, all but the drives and the boot
+order, each setting it can: the session says what was put back, names whatever was not with its value and PVE's reason
+(a setting only root may set, or one the inventory's token has no privilege for: `abr inventory edit --password` gives
+it the missing ones), and calls the VM "VM <VMID>, formerly <name>" when the name could not be put back. A VM PVE left
+locked is named with `qm unlock <VMID>`. Restoring it again from an intact point brings the drives and the boot order
+back, also over a shell an earlier failure left.
 
 `--power-on` starts the VM after the restore; a VM that does not start is restored all the same, with a warning. A
 restore's task is followed by its UPID too, so a restore survives a restart of the backup server. Two restores of one
@@ -367,7 +368,7 @@ task takes them, and then in the processes that use them.
 | `NBD device(s) ... on node ... are still attached` | A restore task was killed and the node helper could not release its device: run the `nbd-client -d` command the message gives, as root on the node. Until then LVM commands on the node may hang on the device |
 | `cannot name a Proxmox VE VM` | Choose a name of letters, digits and hyphens, in parts separated by dots |
 | `Storage ... does not hold VM disks on node ...` | Restore to a storage that holds VM disks on that node and is enabled there |
-| `would land on bridge ..., which node ... does not have` | Map the adapter to a bridge of the target node with `--network-map` or `--nic-network` |
+| `would land on bridge ..., which node ... does not have` | Map the adapter to a bridge of the target node with `--network-map` or `--nic-network`; an in-place restore takes no mapping, so add the bridge to the node or restore the VM as a new VM |
 | `VM ... is not the VM this job backed up: its SMBIOS UUID is ...` | The job's VM was deleted and another created under its VMID; back the new VM up with a job of its own and remove it from this job |
 | `In-place recovery replaces VM ..., which is now named ...` | The VMID belongs to another VM now; restore as a new VM, or rename the VM back if it is the same one |
 | `the backup data is damaged: backup ... fails its CRC32C check` | The restore point's backup data is damaged on the repository; run `abr backup verify --id <chain>` to mark the damaged points, and restore from an earlier intact point |

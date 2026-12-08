@@ -74,7 +74,8 @@ All notable changes to this project are documented in this file.
   refused when the restore is requested (`invalid_restore`), and a restore to a new VM that fails or is stopped removes
   it.
   An in-place restore turns the VM off and restores over it, each disk on the storage it is on now, and is refused
-  while the VM is protected or locked, or when it is no longer named as at the backup.
+  while the VM is protected or locked, or when it is no longer named as at the backup; it is refused before the VM is
+  turned off when the node lacks a bridge of the VM's adapters, since the restored VM could not start.
   A physical disk, which no storage holds, is left as it is in place and written to a volume of a new VM, with a
   warning.
 - SMB repositories take a second account for the hypervisors: `abr repo add` and `abr repo edit` with `--host-user`
