@@ -1143,6 +1143,39 @@ class UnchangedReasonTests(unittest.TestCase):
                 self.assertEqual(found, expected)
 
 
+LOCK_FAILED = {"state": "failed", "error": "Cannot take ownership of scsi0.abrd: NT_STATUS_ACCESS_DENIED", "failed_at": "now"}
+
+
+class LockWarningTests(SessionTests):
+    def warnings(self):
+        return [update["warning"] for update in self.progress if isinstance(update.get("warning"), dict)]
+
+    def cluster(self, state="running"):
+        cluster = FakeCluster(
+            _result({"scsi0": ("new", "new", "full"), "efidisk0": ("new", "new", "full"), "tpmstate0": ("new", "new", "full")})
+        )
+        cluster.log = [FREEZE, THAW, *cluster.log]
+        cluster.state = state
+        return cluster
+
+    def test_a_lock_that_fails_warns_once_with_its_code_and_the_vm_name(self):
+        with patch.object(pve_backup.session_lock, "lock_task_session", return_value=dict(LOCK_FAILED)):
+            outcome = self.run_session(self.cluster())
+
+        self.assertEqual(self.warnings(), [{"code": "session_lock_failed", "message": outcome["warnings"][0], "vm_name": "web"}])
+        self.assertEqual(len(outcome["warnings"]), 1)
+        self.assertIn("could not be locked against the hosts: Cannot take ownership", outcome["warnings"][0])
+        self.assertEqual(outcome["session_lock"]["state"], "failed")
+
+    def test_a_lock_that_works_adds_no_warning(self):
+        locked = {"state": "locked", "items": 5, "seconds": 0.1, "locked_at": "now"}
+        with patch.object(pve_backup.session_lock, "lock_task_session", return_value=locked):
+            outcome = self.run_session(self.cluster())
+
+        self.assertEqual((self.warnings(), outcome["warnings"]), ([], []))
+        self.assertTrue(any("Locked the session against the hosts" in str(update.get("message")) for update in self.progress))
+
+
 class StoppedVmTests(SessionTests):
     def setUp(self):
         super().setUp()
@@ -1198,6 +1231,16 @@ class StoppedVmTests(SessionTests):
             ("task-0", BASE_UPID, "task-0"),
         )
         self.assertEqual(manifest["vm_config"]["guest_config"], "name: web\n")
+
+    def test_a_point_without_changes_whose_lock_fails_warns_once_with_its_code(self):
+        self.previous = _stopped_previous()
+        with patch.object(pve_backup.session_lock, "lock_task_session", return_value=dict(LOCK_FAILED)):
+            outcome = self.run_session(self.stopped_cluster(), {"resolved_backup_type": "Incremental"})
+
+        coded = [update["warning"] for update in self.progress if isinstance(update.get("warning"), dict)]
+        self.assertEqual([(w["code"], w["vm_name"]) for w in coded], [("session_lock_failed", "web")])
+        self.assertEqual(len(outcome["warnings"]), 1)
+        self.assertTrue(outcome["unchanged"])
 
     def test_an_encrypted_chain_gets_its_key_for_the_empty_incrementals(self):
         self.previous = _stopped_previous()

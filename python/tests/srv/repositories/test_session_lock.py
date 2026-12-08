@@ -248,18 +248,23 @@ class LockTests(_SessionCase):
             state = hyperv_backup._lock_session(
                 self.repository, self.session, hyperv_warnings, events.append, "web"
             )
-            pve_warnings: list[str] = []
-            pve_backup._lock_session(self.repository, self.session, pve_warnings, lambda *args, **kwargs: None)
+            pve_events: list[tuple] = []
+            pve_backup._lock_session(
+                self.repository, self.session, lambda *args, **kwargs: pve_events.append((args, kwargs)), "web"
+            )
 
         self.assertIs(state, failed)
-        self.assertEqual(hyperv_warnings, pve_warnings)
         self.assertIn("could not be locked against the hosts: refused", hyperv_warnings[0])
         self.assertEqual(events[0]["warning"]["code"], "session_lock_failed")
+        (args, kwargs), = pve_events
+        self.assertEqual(args[2], hyperv_warnings[0])
+        self.assertEqual(kwargs["log_level"], "warn")
+        self.assertEqual(kwargs["warning"], events[0]["warning"])
 
     def test_outside_lock_mode_nothing_is_locked_or_said(self) -> None:
         warnings: list[str] = []
         with patch.object(smb_acl, "lock_session") as locked:
-            state = pve_backup._lock_session({"type": "s3"}, self.session, warnings, lambda *args, **kwargs: None)
+            state = pve_backup._lock_session({"type": "s3"}, self.session, lambda *args, **kwargs: warnings.append(args), "web")
 
         self.assertIsNone(state)
         self.assertEqual(warnings, [])
