@@ -114,6 +114,7 @@ class RetryDecisionTests(unittest.TestCase):
             "the last attempt": _failed("a", "job-1", attempt=4),
             "a stopped session": _failed("b", "job-1", status="stopped"),
             "a refusal before it ran": _failed("c", "job-1", result={"failure_kind": "validation", "finished_at": FINISHED.isoformat()}),
+            "a refused sign-in or repository": _failed("h", "job-1", result={"failure_kind": "refused", "finished_at": FINISHED.isoformat()}),
             "one already retried": _failed("d", "job-1", retried_by="e"),
             "a copy job session": _failed("f", "job-1", parameters={"copy_job": True}),
             "a session of a job that is gone": _failed("g", "job-gone"),
@@ -204,6 +205,98 @@ class RetryDecisionTests(unittest.TestCase):
         self.assertIn("db-01: failed after 4 attempts - the host did not answer", args[2])
         self.assertIn("3 more time(s), 10 minute(s) apart, and this message comes after the last attempt", args[2])
         self.assertEqual(kwargs["details"]["vms"][0]["attempts"], 4)
+
+
+class RefusedFailureTests(unittest.TestCase):
+    """ABR-705: a failure another attempt cannot fix is not retried, so its run ends and mails at once."""
+
+    def setUp(self) -> None:
+        for store in (JOBS, TASKS):
+            store.clear()
+        self.addCleanup(lambda: [store.clear() for store in (JOBS, TASKS)])
+        JOBS["job-1"] = {
+            "id": "job-1",
+            "name": "Nightly",
+            "job_type": "backup",
+            "retry_count": 3,
+            "retry_interval_minutes": 10,
+            "last_run": {"id": "run-1", "trigger": "manual", "started_at": "2026-11-23T11:50:00+00:00", "session_ids": ["t1"]},
+        }
+
+    def test_a_refused_sign_in_is_told_from_other_failures(self) -> None:
+        from pyVmomi import vim
+
+        from python.srv.core.credential_encryption import StoredCredentialUnreadable
+        from python.srv.plugins.hyperv.hyperv import HyperVAuthError, HyperVUnreachableError
+        from python.srv.plugins.pve.pve_api import PveApiError, PveAuthError
+
+        def wrapped(inner: BaseException) -> BaseException:
+            try:
+                try:
+                    raise inner
+                except BaseException as exc:
+                    raise RuntimeError("backup of db-01 failed") from exc
+            except RuntimeError as outer:
+                return outer
+
+        refused = {
+            "vCenter": vim.fault.InvalidLogin(msg="Cannot complete login due to an incorrect user name or password."),
+            "Hyper-V": HyperVAuthError("hv-01", "admin"),
+            "Proxmox VE": PveAuthError("GET /nodes: authentication failure", status=401, path="/nodes"),
+            "an unreadable stored password": StoredCredentialUnreadable("the credential key changed"),
+            "a wrapped vCenter refusal": wrapped(vim.fault.InvalidLogin(msg="no")),
+        }
+        for label, exc in refused.items():
+            with self.subTest(label):
+                self.assertTrue(backup_retries.refused_failure(exc))
+        for label, exc in {
+            "a host that did not answer": RuntimeError("the host did not answer"),
+            "an unreachable Hyper-V host": HyperVUnreachableError("hv-01", [5985]),
+            "another PVE error": PveApiError("GET /nodes: busy", status=500, path="/nodes"),
+            "a vCenter fault that may pass": vim.fault.NotAuthenticated(msg="session expired"),
+        }.items():
+            with self.subTest(label):
+                self.assertFalse(backup_retries.refused_failure(exc))
+
+    def test_a_repository_that_refuses_writes_is_not_retried(self) -> None:
+        from python.srv.core import task_pool
+        from python.srv.core.mongo_db_wrapper import REPOSITORIES
+
+        REPOSITORIES["r1"] = {"id": "r1", "name": "local", "type": "local", "path": "/srv/repo"}
+        self.addCleanup(REPOSITORIES.pop, "r1", None)
+        task = {"parameters": {"repository_id": "r1"}}
+        for errno_text, kind in (
+            ("[Errno 1] Operation not permitted: '/srv/repo/job/vm'", "refused"),
+            ("[Errno 13] Permission denied: '/srv/repo/job/vm'", "refused"),
+            ("[Errno 30] Read-only file system: '/srv/repo/job/vm'", "refused"),
+            ("[Errno 28] No space left on device: '/srv/repo/job/vm'", "runtime"),
+            ("[Errno 1] Operation not permitted: '/elsewhere/file'", "runtime"),
+        ):
+            with self.subTest(errno_text):
+                result = {"message": errno_text, "failure_kind": "runtime"}
+                task_pool._keep_unfinished_run_facts(result, {}, task)
+                self.assertEqual(result["failure_kind"], kind)
+
+    def test_a_run_refused_before_any_backup_mails_at_once(self) -> None:
+        from python.srv.services import notification_detectors
+
+        sent: list[tuple] = []
+        notification_detectors._notified_runs.clear()
+        self.addCleanup(notification_detectors._notified_runs.clear)
+        refusal = "(vim.fault.InvalidLogin) Cannot complete login due to an incorrect user name or password."
+        task = _failed("t1", "job-1", result={"message": refusal, "failure_kind": "refused", "finished_at": FINISHED.isoformat()})
+
+        self.assertIsNone(backup_retries.retry_due_at(task))
+        with patch.object(notification_detectors, "notify", lambda *args, **kwargs: sent.append((args, kwargs))), \
+                patch.object(notification_detectors, "_check_repository_space"):
+            notification_detectors.task_finished(task)
+
+        [(args, kwargs)] = sent
+        self.assertEqual(args[0], "job.failed")
+        self.assertIn("db-01: failed, not retried - " + refusal, args[2])
+        self.assertIn("Fix the cause, then run the job again", args[2])
+        self.assertNotIn("more time(s)", args[2])
+        self.assertTrue(kwargs["details"]["vms"][0]["not_retried"])
 
 
 class CliRetryOptionTests(unittest.TestCase):

@@ -65,7 +65,7 @@ def run_task(
         logger.error("Task '%s' rejected: status is '%s', not 'queued'.", task_id, task.get("status"))
         raise TaskExecutionError("Only queued tasks can be executed")
 
-    from python.srv.services import replication_service
+    from python.srv.services import backup_retries, replication_service
     from python.srv.services.backup_copy import (
         BackupCopyValidationError,
         is_backup_copy_task,
@@ -137,6 +137,8 @@ def run_task(
                 "failure_kind": (
                     "validation"
                     if isinstance(exc, (SyntheticFullValidationError, BackupCopyValidationError, replication_service.ReplicationValidationError))
+                    else backup_retries.REFUSED
+                    if backup_retries.refused_failure(exc)
                     else "runtime"
                 ),
                 "traceback": traceback.format_exc(),

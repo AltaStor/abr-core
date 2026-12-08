@@ -34,14 +34,29 @@ def _repository_of(path: str, parameters: dict[str, Any]) -> dict[str, Any] | No
     return None
 
 
-def describe_repository_failure(message: str, parameters: dict[str, Any]) -> tuple[str, str] | None:
+# The repository's folder refuses the service's writes: that stays so until someone changes the folder or the mount,
+# so a backup that failed on it is not retried (ABR-705).
+REFUSED_CODES = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
+
+
+def _repository_failure(message: str, parameters: dict[str, Any]) -> tuple[int, str, dict[str, Any]] | None:
     match = _OS_ERROR.match(str(message or "").strip())
     if not match:
         return None
-    code, reason, path = int(match.group(1)), match.group(2), match.group(3)
-    repository = _repository_of(path, parameters)
-    if repository is None:
+    repository = _repository_of(match.group(3), parameters)
+    return None if repository is None else (int(match.group(1)), match.group(2), repository)
+
+
+def repository_refused(message: str, parameters: dict[str, Any]) -> bool:
+    found = _repository_failure(message, parameters)
+    return found is not None and found[0] in REFUSED_CODES
+
+
+def describe_repository_failure(message: str, parameters: dict[str, Any]) -> tuple[str, str] | None:
+    found = _repository_failure(message, parameters)
+    if found is None:
         return None
+    code, reason, repository = found
     name = str(repository.get("name") or parameters.get("repository_name") or "")
     folder = str(repository.get("path") or "")
     check = f"check the repository with abr repo verify --name {name}"

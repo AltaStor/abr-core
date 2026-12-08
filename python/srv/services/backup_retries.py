@@ -23,7 +23,11 @@ LOGGER = logging.getLogger(__name__)
 
 DEFAULT_RETRY_COUNT = 3
 DEFAULT_RETRY_INTERVAL_MINUTES = 10
-NOT_RETRIED_FAILURES = frozenset({"validation"})
+REFUSED = "refused"
+NOT_RETRIED_FAILURES = frozenset({"validation", REFUSED})
+# A sign-in the hypervisor refused, or a password the server can no longer read, fails every attempt the same way until
+# someone changes it, and retrying a wrong password can lock the account (ABR-705).
+_REFUSED_SIGN_IN = frozenset({"InvalidLogin", "HyperVAuthError", "PveAuthError", "StoredCredentialUnreadable"})
 _LOCK = threading.Lock()
 
 
@@ -52,6 +56,23 @@ def settings_from_request(payload: dict[str, Any], current: dict[str, Any], *, c
 def retry_view(job: dict[str, Any]) -> dict[str, int]:
     count, interval = retry_settings(job)
     return {"count": count, "interval_minutes": interval}
+
+
+def refused_failure(exc: BaseException) -> bool:
+    """Whether a backup failed on something a retry cannot fix: the hypervisor refused the sign-in (ABR-705)."""
+    seen: set[int] = set()
+    item: BaseException | None = exc
+    while item is not None and id(item) not in seen:
+        seen.add(id(item))
+        if {cls.__name__.rsplit(".", 1)[-1] for cls in type(item).__mro__} & _REFUSED_SIGN_IN:
+            return True
+        item = item.__cause__ or item.__context__
+    return False
+
+
+def not_retried(task: dict[str, Any]) -> bool:
+    result = task.get("result") if isinstance(task.get("result"), dict) else {}
+    return str(result.get("failure_kind") or "") in NOT_RETRIED_FAILURES
 
 
 def attempt_of(task: dict[str, Any]) -> int:
@@ -100,8 +121,7 @@ def retry_due_at(task: dict[str, Any]) -> datetime | None:
     job = _backup_job_of(task)
     if job is None or str(task.get("status") or "") != "failed" or task.get("retried_by"):
         return None
-    result = task.get("result") if isinstance(task.get("result"), dict) else {}
-    if str(result.get("failure_kind") or "") in NOT_RETRIED_FAILURES:
+    if not_retried(task):
         return None
     count, interval = retry_settings(job)
     if attempt_of(task) > count:

@@ -86,6 +86,14 @@ def _attempts(vm: dict[str, Any]) -> int:
     return max((backup_retries.attempt_of(task) for task in sessions if isinstance(task, dict)), default=1)
 
 
+def _not_retried(vm: dict[str, Any]) -> bool:
+    """A failed VM whose last session failed on something a retry cannot fix, so it was not retried (ABR-705)."""
+    from . import backup_retries
+
+    last = TASKS.get(str((vm.get("session_ids") or [""])[-1]))
+    return vm.get("result") == "failed" and isinstance(last, dict) and backup_retries.not_retried(last)
+
+
 def _backup_finished(task: dict[str, Any]) -> None:
     from . import abr_v41, backup_retries
 
@@ -127,20 +135,31 @@ def _backup_finished(task: dict[str, Any]) -> None:
     ]
     # A run is over, and this message sent, only once a failed VM's automatic retries are done (the job's retry
     # setting, 3 attempts more 10 minutes apart by default), so the message says how often each VM was tried.
+    # A VM refused before its backup (the hypervisor refused the sign-in, the repository refuses writes) is not
+    # retried, so a run that only has such failures ends, and mails, at once.
     attempts = {id(vm): _attempts(vm) for vm in summary["vms"]}
+    not_retried = {id(vm): _not_retried(vm) for vm in summary["vms"]}
     for vm in summary["vms"]:
         line = f"  {vm.get('vm_name') or vm.get('vm_id')}: {vm['result']}"
         if attempts[id(vm)] > 1:
             line += f" after {attempts[id(vm)]} attempts"
+        if not_retried[id(vm)]:
+            line += ", not retried"
         if vm.get("message"):
             line += f" - {vm['message']}"
         lines.append(line)
     retry_count, retry_interval = backup_retries.retry_settings(job)
-    if summary["failed"] and retry_count:
+    if any(vm["result"] == "failed" and not not_retried[id(vm)] for vm in summary["vms"]) and retry_count:
         lines += [
             "",
             f"The job tries a failed VM {retry_count} more time(s), {retry_interval} minute(s) apart, and this message "
             "comes after the last attempt.",
+        ]
+    if any(not_retried.values()):
+        lines += [
+            "",
+            "A VM marked \"not retried\" failed before its backup started on something another attempt cannot fix "
+            "(the hypervisor refused the sign-in, or the repository refuses writes). Fix the cause, then run the job again.",
         ]
     lines += ["", f"Job ID: {job.get('id')}, run ID: {run_id}. Session logs: abr session list --job \"{name}\""]
     notify(
@@ -168,6 +187,7 @@ def _backup_finished(task: dict[str, Any]) -> None:
                     "result": vm["result"],
                     "message": vm.get("message"),
                     "attempts": attempts[id(vm)],
+                    "not_retried": not_retried[id(vm)],
                 }
                 for vm in summary["vms"]
             ],

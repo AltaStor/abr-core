@@ -12,8 +12,8 @@ from pymongo.errors import ConnectionFailure
 
 from ..db import db_manager
 from .mongo_db_wrapper import TASKS, TASK_LOCK, claim_task, load_queued_tasks, persist_task
-from .repository_failure import describe_repository_failure
-from ..services import backup_copy, notification_detectors, replication_service
+from .repository_failure import describe_repository_failure, repository_refused
+from ..services import backup_copy, backup_retries, notification_detectors, replication_service
 from ..services.backup_catalog import discard_unregistered_output, register_backup_from_completed_task
 from .task_executor import TaskStopRequested, run_task
 from .utils import utc_now
@@ -77,7 +77,10 @@ def _keep_unfinished_run_facts(result: dict[str, object], previous_result: dict[
         if not result.get(field) and previous_result.get(field):
             result[field] = previous_result[field]
     parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
-    described = describe_repository_failure(str(result.get("message") or ""), parameters)
+    message = str(result.get("message") or "")
+    if repository_refused(message, parameters) and result.get("failure_kind") in (None, "runtime"):
+        result["failure_kind"] = backup_retries.REFUSED
+    described = describe_repository_failure(message, parameters)
     if described is not None:
         result["message"], result["detail"] = described
 

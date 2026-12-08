@@ -182,6 +182,13 @@ All notable changes to this project are documented in this file.
   failure, after the last attempt (3 more, 10 minutes apart, by default), and said nothing of the attempts, so it looked
   lost (ABR-705). It still comes once, after the last attempt, so a VM a retry backs up sends no failure; it now says
   how many attempts each VM had and that the job retries, and `doc/Notifications.md` says when it comes.
+- A backup that failed before it started on something another attempt cannot fix was retried all the same, so a run
+  refused for every VM sent its "Backup job failed" message only after the last retry, half an hour later, and a wrong
+  password was tried four times (ABR-705, reopened). A VM whose hypervisor refused AltaStor's sign-in (vCenter's
+  InvalidLogin, a Hyper-V host that rejects the credentials, a PVE API token refused with 401), whose stored password
+  the server can no longer read, or whose repository folder refuses the service's writes (permission denied, operation
+  not permitted, read-only) is no longer retried (`failure_kind` `refused`). Its run ends at once, and the message names
+  such a VM "not retried" and says to fix the cause and run the job again.
 
 ## v26.11 (2026-11-27)
 
