@@ -87,6 +87,9 @@ class SddlTests(unittest.TestCase):
             SecurityDescriptor.parse(NOISE)
 
 
+DENY = f"(D;;0xd0156;;;{HOST})"
+
+
 class OpenAndLockTests(unittest.TestCase):
     def test_opening_puts_the_host_modify_entry_first_and_asks_for_inheritance(self) -> None:
         result = opened(SecurityDescriptor.parse(SAMBA_SESSION), HOST)
@@ -94,24 +97,50 @@ class OpenAndLockTests(unittest.TestCase):
         self.assertEqual(result.dacl_sddl(), "D:ARAI" + SAMBA_OPENED.split("D:AI", 1)[1])
         self.assertEqual(opened(result, HOST).aces, result.aces)
 
-    def test_locking_the_session_folder_drops_the_opening_entry_and_keeps_inherited_read(self) -> None:
+    def test_locking_the_session_folder_denies_write_drops_the_opening_entry_and_keeps_read(self) -> None:
         result = locked(SecurityDescriptor.parse(SAMBA_OPENED), HOST, session_folder=True)
 
-        self.assertEqual(result.dacl_sddl(), SAMBA_SESSION.split(GROUP, 1)[1])
+        self.assertEqual(result.dacl_sddl(), "D:AI" + DENY + SAMBA_SESSION.split("D:AI", 1)[1])
 
-    def test_locking_a_file_limits_the_host_to_read_and_drops_the_copy(self) -> None:
+    def test_locking_a_file_denies_the_host_write_limits_it_to_read_and_drops_the_copy(self) -> None:
         result = locked(SecurityDescriptor.parse(SAMBA_HOST_FILE), HOST, session_folder=False)
 
-        self.assertEqual(result.dacl_sddl(), f"D:AI(A;ID;0x1200a9;;;{HOST})(A;ID;FA;;;{CORE})")
+        self.assertEqual(result.dacl_sddl(), f"D:AI{DENY}(A;ID;0x1200a9;;;{HOST})(A;ID;FA;;;{CORE})")
 
-    def test_generic_rights_of_the_host_are_limited_too(self) -> None:
+    def test_generic_rights_of_the_host_are_limited_and_its_own_deny_entries_kept(self) -> None:
         result = locked(SecurityDescriptor.parse(f"D:(A;ID;GA;;;{HOST})(D;;FA;;;{HOST})"), HOST, session_folder=False)
 
-        self.assertEqual(result.dacl_sddl(), f"D:(A;ID;0x1200a9;;;{HOST})(D;;FA;;;{HOST})")
+        self.assertEqual(result.dacl_sddl(), f"D:{DENY}(A;ID;0x1200a9;;;{HOST})(D;;FA;;;{HOST})")
 
-    def test_a_locked_item_needs_no_write(self) -> None:
-        self.assertIsNone(locked(SecurityDescriptor.parse(SAMBA_SESSION), HOST, session_folder=True))
-        self.assertIsNone(locked(SecurityDescriptor.parse(WINDOWS_ROOT), HOST, session_folder=False))
+    def test_a_locked_item_needs_no_second_write(self) -> None:
+        for text in (SAMBA_SESSION, SAMBA_HOST_FILE, WINDOWS_ROOT):
+            with self.subTest(text=text[:40]):
+                once = locked(SecurityDescriptor.parse(text), HOST, session_folder=False)
+                self.assertIsNone(locked(once, HOST, session_folder=False))
+
+    def test_the_deny_entry_as_the_file_server_prints_it_needs_no_second_write(self) -> None:
+        printed = (
+            f"O:{CORE}D:AI(D;;DCLCRPDTCRSDWDWO;;;{HOST})(A;ID;0x1301bf;;;WD)(A;ID;0x1200a9;;;{HOST})(A;ID;FA;;;{CORE})"
+        )
+
+        self.assertIsNone(locked(SecurityDescriptor.parse(printed), HOST, session_folder=False))
+        self.assertEqual(lock_problems(SecurityDescriptor.parse(printed), HOST, CORE), [])
+
+    def test_an_inherit_only_deny_does_not_count_as_the_lock(self) -> None:
+        text = f"O:{CORE}D:(D;OICIIO;0xd0156;;;{HOST})(A;;0x1301bf;;;WD)"
+
+        self.assertIn(
+            "no entry ahead of the others denies the host account write, as a group entry may give it",
+            lock_problems(SecurityDescriptor.parse(text), HOST, CORE),
+        )
+        self.assertEqual(locked(SecurityDescriptor.parse(text), HOST, session_folder=False).aces[0].text(), DENY)
+
+    def test_entries_of_groups_and_of_other_accounts_are_left_as_they_are(self) -> None:
+        text = f"D:AI(A;ID;0x1301bf;;;WD)(A;ID;FA;;;{GROUP})(A;ID;FA;;;BA)(A;ID;FA;;;{CORE})(XA;ID;FA;;;AU)"
+
+        result = locked(SecurityDescriptor.parse(text), HOST, session_folder=False)
+
+        self.assertEqual(result.dacl_sddl(), "D:AI" + DENY + text.split("D:AI", 1)[1])
 
     def test_lock_problems_name_what_still_lets_the_host_change_an_item(self) -> None:
         problems = lock_problems(SecurityDescriptor.parse(SAMBA_HOST_FILE), HOST, CORE)
@@ -120,10 +149,24 @@ class OpenAndLockTests(unittest.TestCase):
             problems,
             [
                 f"the host account still has (A;ID;0x1301bf;;;{HOST})",
+                "no entry ahead of the others denies the host account write, as a group entry may give it",
                 f"it is owned by {HOST}, not by the repository's account",
             ],
         )
-        self.assertEqual(lock_problems(SecurityDescriptor.parse(SAMBA_SESSION), HOST, CORE), [])
+        locked_session = locked(SecurityDescriptor.parse(SAMBA_SESSION), HOST, session_folder=True)
+        locked_text = f"O:{CORE}" + locked_session.dacl_sddl()
+        self.assertEqual(lock_problems(SecurityDescriptor.parse(locked_text), HOST, CORE), [])
+
+    def test_a_deny_behind_an_entry_that_gives_write_is_a_problem(self) -> None:
+        for first in ("(A;;0x1301bf;;;WD)", "(XA;;FA;;;AU)", f"(A;;FA;;;{GROUP})"):
+            with self.subTest(first=first):
+                text = f"O:{CORE}D:{first}{DENY}(A;;0x1200a9;;;{HOST})"
+                self.assertEqual(
+                    lock_problems(SecurityDescriptor.parse(text), HOST, CORE),
+                    ["no entry ahead of the others denies the host account write, as a group entry may give it"],
+                )
+        reading = f"O:{CORE}D:(A;;0x1200a9;;;WD){DENY}(A;;0x1200a9;;;{HOST})"
+        self.assertEqual(lock_problems(SecurityDescriptor.parse(reading), HOST, CORE), [])
 
 
 class _FileServer:
@@ -315,6 +358,95 @@ class SmbcaclsTests(unittest.TestCase):
             return_value=subprocess.CompletedProcess([], 0, "result was NT_STATUS_NONE_MAPPED\n", ""),
         ), Smbcacls(self.access, timeout=5) as acl, self.assertRaisesRegex(SmbAclError, "NT_STATUS_NONE_MAPPED"):
             acl.lookup_sid("CORP\\nobody")
+
+
+class HostWriteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="abr-host-write-"))
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.root)], check=False))
+        self.session = self.root / "job" / "vm" / "session"
+        self.session.mkdir(parents=True)
+        self.core = ShareAccess("nas", "Backups", ("repo",), self.root, "abr-core", "CORP", "c")
+        self.host = ShareAccess("nas", "Backups", ("repo",), self.root, "abr-hosts", "CORP", "h")
+        self.commands: list[tuple[str, str]] = []
+
+    def check(self, answers, *, delete=None, checked=None) -> list[str]:
+        def smbclient(acl, commands, what):
+            self.commands.append((acl.access.username, commands))
+            if acl.access.username == "abr-core":
+                return delete
+            folder = commands.split('"')[3].rsplit("\\", 1)[0]
+            return answers.get(folder)
+
+        with (
+            Smbcacls(self.core) as core,
+            Smbcacls(self.host) as host,
+            patch.object(smb_acl, "smbclient", side_effect=smbclient),
+        ):
+            return smb_acl.host_write_problems(core, host, self.session, "CORP\\abr-hosts", checked)
+
+    def test_every_folder_up_to_the_repository_is_tried_and_a_refusal_everywhere_is_no_problem(self) -> None:
+        denied = smb_acl.ProbeRefusal("write", "NT_STATUS_ACCESS_DENIED")
+
+        problems = self.check({"repo\\job\\vm": denied, "repo\\job": denied, "repo": denied})
+
+        self.assertEqual(problems, [])
+        tried = [commands.split('"')[3].rsplit("\\", 1)[0] for _user, commands in self.commands]
+        self.assertEqual(tried, ["repo\\job\\vm", "repo\\job", "repo"])
+
+    def test_a_folder_the_host_writes_into_is_named_and_the_core_deletes_the_file(self) -> None:
+        denied = smb_acl.ProbeRefusal("write", "NT_STATUS_ACCESS_DENIED")
+
+        problems = self.check({"repo\\job\\vm": denied, "repo\\job": denied, "repo": None})
+
+        self.assertEqual(problems, ["it can write into \\\\nas\\Backups\\repo"])
+        written = self.commands[2][1].split('"')[3]
+        self.assertEqual(self.commands[3], ("abr-core", f'del "{written}"'))
+
+    def test_a_server_that_cannot_be_reached_is_no_pass(self) -> None:
+        with self.assertRaisesRegex(SmbAclError, "could not be checked on .*NT_STATUS_IO_TIMEOUT"):
+            self.check({"repo\\job\\vm": smb_acl.ProbeRefusal("write", "NT_STATUS_IO_TIMEOUT")})
+
+    def test_a_refused_logon_or_share_is_no_pass_and_is_not_tried_again_in_the_pass(self) -> None:
+        for refusal in (
+            smb_acl.ProbeRefusal("logon", "NT_STATUS_LOGON_FAILURE"),
+            smb_acl.ProbeRefusal("share", "NT_STATUS_ACCESS_DENIED"),
+        ):
+            with self.subTest(stage=refusal.stage):
+                self.commands.clear()
+                checked: dict[str, str] = {}
+                with self.assertRaisesRegex(SmbAclError, f"could not be checked .*{refusal.status}"):
+                    self.check({"repo\\job\\vm": refusal}, checked=checked)
+                with self.assertRaisesRegex(SmbAclError, refusal.status):
+                    self.check({}, checked=checked)
+                self.assertEqual(len(self.commands), 1)
+
+    def test_another_failure_of_one_folder_does_not_stop_the_rest_of_the_pass(self) -> None:
+        checked: dict[str, str] = {}
+        with self.assertRaisesRegex(SmbAclError, "NT_STATUS_IO_TIMEOUT"):
+            self.check({"repo\\job\\vm": smb_acl.ProbeRefusal("write", "NT_STATUS_IO_TIMEOUT")}, checked=checked)
+        denied = smb_acl.ProbeRefusal("write", "NT_STATUS_ACCESS_DENIED")
+
+        answers = {"repo\\job\\vm": denied, "repo\\job": denied, "repo": denied}
+        self.assertEqual(self.check(answers, checked=checked), [])
+
+    def test_a_pass_tries_each_folder_once_for_its_sessions(self) -> None:
+        denied = smb_acl.ProbeRefusal("write", "NT_STATUS_ACCESS_DENIED")
+        answers = {"repo\\job\\vm": denied, "repo\\job": denied, "repo": None}
+        checked: dict[str, str] = {}
+
+        first = self.check(answers, checked=checked)
+        second = self.check(answers, checked=checked)
+
+        self.assertEqual(first, second)
+        self.assertEqual(len([user for user, _ in self.commands if user == "abr-hosts"]), 3)
+
+    def test_a_check_file_the_core_cannot_delete_is_named(self) -> None:
+        denied = smb_acl.ProbeRefusal("write", "NT_STATUS_ACCESS_DENIED")
+
+        problems = self.check({"repo\\job\\vm": denied, "repo\\job": denied, "repo": None}, delete=denied)
+
+        self.assertIn("can write into \\\\nas\\Backups\\repo (its check file abr-write-probe-", problems[0])
 
 
 if __name__ == "__main__":

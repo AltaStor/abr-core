@@ -184,8 +184,15 @@ must then read it and be refused an overwrite, a delete, a rename, a new file an
 For a repository on another server, right after the server makes the session folder it adds one ACL entry that gives
 the host account Modify on the folder and everything made in it, sending the DACL alone. Once the manifest is written,
 it walks the session, limits every entry of the host account on each item to Read & execute, takes ownership of each
-item as the repository account, and reads everything back. A lock costs four calls an item, 150 to 200 ms an item on
-Samba 4.22 and Windows Server 2025; a session holds two files a disk and the manifest files.
+item as the repository account, and reads everything back. Each item also gets an entry, ahead of all others, that
+denies the host account every right to change it: an entry of a group the host account is in, such as Everyone or
+Authenticated Users, would otherwise give it write on the session, whenever an administrator adds it to the
+repository's folder. Entries of other accounts and groups stay as they are. The read-back refuses an item without that
+entry ahead of every entry that gives write. Then the host account tries to write a file into each folder above the
+session, up to the repository's folder: a group entry there would let it rename or delete the folders the backup is
+found by, so the lock is recorded as failed, naming the folder, until the group gets no more than Read & execute
+there. A lock costs four calls an item and one a folder above it, 150 to 200 ms an item on Samba 4.22 and Windows
+Server 2025; a session holds two files a disk and the manifest files.
 
 Sessions the server writes itself (VMware backups, backup copies, synthetic fulls) are never opened for the
 hypervisors. The server wakes the background pass as soon as such a session, or one `abr backup import` takes in, is

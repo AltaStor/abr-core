@@ -87,9 +87,11 @@ All notable changes to this project are documented in this file.
 - Locked backup sessions in SMB repositories with a host account: the backup server makes each session folder of a
   Hyper-V or Proxmox VE backup, opens it for the host account while the hosts write the backup, and locks it once the
   manifest is written.
-  The lock limits the host account to Read & execute on every folder and file of the session and makes the
-  repository's account their owner, so a compromised hypervisor can no longer change, delete or rename a finished
-  backup, while restores and incrementals read as before.
+  The lock limits the host account to Read & execute on every folder and file of the session, denies it every right to
+  change them ahead of any group entry such as Everyone, and makes the repository's account their owner, so a
+  compromised hypervisor can no longer change, delete or rename a finished backup, while restores and incrementals read
+  as before.
+  A lock also fails when the host account can still write into a folder above the session, naming it.
   The work is done with smbcacls and rpcclient of the `smbclient` package, as the repository's account, sending the
   DACL alone.
   A lock that fails keeps the backup with a warning (`session_lock_failed`); the server tries again when it starts and

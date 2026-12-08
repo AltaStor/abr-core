@@ -50,6 +50,9 @@ class _SessionCase(unittest.TestCase):
         lookup = patch.object(smb_acl.Smbcacls, "lookup_sid", side_effect=lambda account: sids[account])
         self.lookup = lookup.start()
         self.addCleanup(lookup.stop)
+        above = patch.object(smb_acl, "host_write_problems", return_value=[])
+        self.above = above.start()
+        self.addCleanup(above.stop)
 
 
 class OpenTests(_SessionCase):
@@ -167,6 +170,56 @@ class LockTests(_SessionCase):
         self.assertEqual((state["state"], state["items"], state["seconds"]), ("locked", 4, 0.84))
         self.assertIsNone(session_lock.lock_warning(state))
         self.assertEqual(session_lock.lock_message(state), "Locked the session against the hosts: 4 items in 0.84 s")
+
+    def test_the_folders_above_are_checked_as_the_host_account_after_the_lock(self) -> None:
+        with patch.object(smb_acl, "lock_session", return_value=LockReport(4, 4, 3, 16, 0.84)):
+            state = session_lock.lock_task_session(self.repository, self.session)
+
+        core, host, session, host_name, checked = self.above.call_args.args
+        self.assertIsNone(checked)
+        self.assertEqual((core.access.username, host.access.username), ("abr-core", "abr-hosts"))
+        self.assertEqual((session, host_name, state["state"]), (self.session, "CORP\\abr-hosts", "locked"))
+
+    def test_a_host_that_can_write_above_the_session_fails_the_lock_with_the_fix(self) -> None:
+        self.above.return_value = ["it can write into \\\\nas.example.test\\AbrBackups\\web"]
+        with patch.object(smb_acl, "lock_session", return_value=LockReport(4, 4, 3, 16, 0.84)):
+            state = session_lock.lock_task_session(self.repository, self.session)
+
+        self.assertEqual(state["state"], "failed")
+        self.assertIn("the host account CORP\\abr-hosts could still rename or delete the folders", state["error"])
+        self.assertIn("give them no more than Read & execute on the repository's folder", state["error"])
+        self.assertIn("This server tries again every 15 minutes", session_lock.lock_warning(state))
+
+    def test_a_host_password_the_server_cannot_read_still_locks_but_fails_the_check_above(self) -> None:
+        repository = _repository(self.root, host_password="abr-enc:v1:unreadable")
+        with patch.object(smb_acl, "lock_session", return_value=LockReport(4, 4, 3, 16, 0.84)) as locked:
+            state = session_lock.lock_task_session(repository, self.session)
+
+        locked.assert_called_once()
+        self.assertEqual(state["state"], "failed")
+        self.assertIn(
+            "its files are, but the folders above it could not be checked as the host account: the password of the "
+            "host account CORP\\abr-hosts cannot be read",
+            state["error"],
+        )
+
+    def test_the_background_pass_checks_each_folder_above_once_for_a_repository(self) -> None:
+        second = self.root / "web" / "task-2"
+        second.mkdir()
+        points = [{"id": "p1", "session": self.session}, {"id": "p2", "session": second}]
+        seen = []
+        self.above.side_effect = lambda core, host, session, name, checked: seen.append(id(checked)) or []
+        with (
+            patch.object(session_lock, "catalog_records", return_value=[self.repository]),
+            patch.object(session_lock, "pending_points", return_value=points),
+            patch.object(session_lock, "_point_session", side_effect=lambda point: point["session"]),
+            patch.object(session_lock, "_record"),
+            patch.object(smb_acl, "lock_session", return_value=LockReport(4, 4, 3, 16, 0.84)),
+        ):
+            counts = session_lock.lock_pending_sessions()
+
+        self.assertEqual(counts["locked"], 2)
+        self.assertEqual(len(set(seen)), 1)
 
     def test_a_lock_that_fails_keeps_the_backup_and_says_it_is_tried_again(self) -> None:
         with patch.object(smb_acl, "lock_session", side_effect=SmbAclError("The session is not locked: x")):

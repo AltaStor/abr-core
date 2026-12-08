@@ -236,6 +236,17 @@ def _acl(repository: dict[str, Any]) -> smb_acl.Smbcacls:
     return smb_acl.Smbcacls(access)
 
 
+def _host_access(repository: dict[str, Any]) -> tuple[str, smb_acl.ShareAccess]:
+    host_name, stored = host_account(repository)
+    password = decrypt_secret(stored)
+    if not isinstance(password, str) or not password or is_encrypted(password):
+        raise SessionLockError(f"the password of the host account {host_name} cannot be read with the credential key")
+    try:
+        return host_name, smb_acl.ShareAccess.of(repository, account=host_name, password=password)
+    except smb_acl.SmbAclError as exc:
+        raise SessionLockError(str(exc)) from exc
+
+
 _SIDS: dict[tuple[str, str], tuple[str, float]] = {}
 _SIDS_LOCK = threading.Lock()
 SID_KEEP_SECONDS = 600
@@ -299,7 +310,9 @@ def open_task_session(repository: dict[str, Any] | None, session: Path) -> None:
         ) from exc
 
 
-def lock_task_session(repository: dict[str, Any] | None, session: Path) -> dict[str, Any] | None:
+def lock_task_session(
+    repository: dict[str, Any] | None, session: Path, *, checked: dict[str, str] | None = None
+) -> dict[str, Any] | None:
     """Lock a finished session against the host account, and say how it went; None outside lock mode."""
     if not in_lock_mode(repository):
         return None
@@ -311,6 +324,15 @@ def lock_task_session(repository: dict[str, Any] | None, session: Path) -> dict[
                 host_sid = _account_sid(acl, repository, "host")
                 core_sid = _account_sid(acl, repository, "core")
                 report = smb_acl.lock_session(acl, session, host_sid, core_sid)
+                above = _folders_above(repository, acl, session, checked)
+            if above:
+                host_name = host_account(repository)[0]
+                raise SessionLockError(
+                    f"its files are, but the host account {host_name} could still rename or delete the folders the "
+                    f"backup is found by: {'; '.join(above)}. An entry of the account or of a group it is "
+                    "in (Everyone, Authenticated Users or a domain group) gives it write there: give them no more "
+                    "than Read & execute on the repository's folder"
+                )
     except (smb_acl.SmbAclError, posix_acl.PosixAclError, SessionLockError) as exc:
         LOGGER.warning("Could not lock session %s of repository %s: %s", session, repository.get("name"), exc)
         return {"state": FAILED, "error": str(exc), "failed_at": utc_now()}
@@ -323,6 +345,19 @@ def lock_task_session(repository: dict[str, Any] | None, session: Path) -> dict[
         report.seconds,
     )
     return {"state": LOCKED, "locked_at": utc_now(), "items": report.items, "seconds": round(report.seconds, 2)}
+
+
+def _folders_above(
+    repository: dict[str, Any], acl: smb_acl.Smbcacls, session: Path, checked: dict[str, str] | None
+) -> list[str]:
+    try:
+        host_name, host_access = _host_access(repository)
+        with smb_acl.Smbcacls(host_access) as as_host:
+            return smb_acl.host_write_problems(acl, as_host, session, host_name, checked)
+    except (smb_acl.SmbAclError, SessionLockError) as exc:
+        raise SessionLockError(
+            "its files are, but the folders above it could not be checked as the host account: " + str(exc)
+        ) from exc
 
 
 def host_access_problem(repository: dict[str, Any] | None, session: Path) -> str | None:
@@ -439,12 +474,13 @@ def lock_pending_sessions(*, repository_id: str | None = None) -> dict[str, int]
     for repository in [dict(record) for record in catalog_records(REPOSITORIES)]:
         if not in_lock_mode(repository) or (repository_id and str(repository.get("id")) != repository_id):
             continue
+        checked: dict[str, str] = {}
         for point in pending_points(str(repository.get("id") or "")):
             session = _point_session(point)
             if session is None or not session.is_dir():
                 counts["missing"] += 1
                 continue
-            state = lock_task_session(repository, session)
+            state = lock_task_session(repository, session, checked=checked)
             if state is None:
                 continue
             _record(str(point.get("id")), state)
@@ -512,14 +548,8 @@ def check_share(repository: dict[str, Any]) -> dict[str, Any] | None:
     its fix, and a passed one carries the accounts' SIDs."""
     if not in_lock_mode(repository) or _is_own_share(repository):
         return None
-    host_name, stored = host_account(repository)
-    password = decrypt_secret(stored)
     try:
-        if not isinstance(password, str) or not password or is_encrypted(password):
-            raise SessionLockError(
-                f"the password of the host account {host_name} cannot be read with the credential key"
-            )
-        host_access = smb_acl.ShareAccess.of(repository, account=host_name, password=password)
+        host_name, host_access = _host_access(repository)
         with _acl(repository) as core, smb_acl.Smbcacls(host_access) as host:
             report = smb_acl.probe_share(core, host, host_name=host_name, core_name=core_account(repository)[0])
     except (smb_acl.SmbAclError, SessionLockError) as exc:
