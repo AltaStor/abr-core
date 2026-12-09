@@ -98,9 +98,12 @@ abr repo add --name NAS --type smb --address '\\files01\AbrBackups' \
 ```
 
 Both passwords are stored encrypted and never shown; without the variables the command asks for them. An existing
-repository gets its host account with `abr repo edit --name NAS --host-user 'CORP\abr-hosts'`, and the sessions it
-holds already are then locked in the background. `abr repo edit --name NAS --no-host-user` removes the host account:
-the hypervisors use the repository's account again, new sessions are not locked, and the locked ones stay locked.
+repository gets its host account with `abr repo edit --name NAS --host-user 'CORP\abr-hosts'`, and the sessions it holds
+already are then locked in the background. `abr repo edit --name NAS --no-host-user` removes the host account: the
+hypervisors use the repository's account again, new sessions are not locked, and the restore points no longer show a
+lock state: the sessions keep the ACL entries that limit the former host account, but the hosts no longer use it, so
+nothing protects them. A host account given again, the same or another, locks every session again for it in the
+background.
 
 ### The repository check
 
@@ -157,11 +160,12 @@ belongs to the service account, and POSIX ACLs decide what the share account may
   Read on every item and others to nothing, which leaves folders 2750 and files 0640, as the server's own tools want
   them. A session the server writes itself (a VMware backup, a backup copy, a synthetic full) is locked the same way.
 
-`protect on` first checks that the file system keeps POSIX ACLs, and after the move runs the share check below; a
-share that fails it is put back as it was. `protect off` moves the share back and takes every entry of the share
-account off the folders, with a warning that the account may change and delete every backup again. Both are refused
-while a session uses the repository. `abr repo share show` has a PROTECTED column, `abr repo share del` takes the
-account's entries off before the account goes, and the server puts a protected share back in its mode when it starts.
+`protect on` first checks that the file system keeps POSIX ACLs, and after the move runs the share check below; a share
+that fails it is put back as it was. `protect off` moves the share back and takes every entry of the share account off
+the folders, with a warning that the account may change and delete every backup again, and the restore points no longer
+show a lock state until `protect on` locks the sessions again. Both are refused while a session uses the repository.
+`abr repo share show` has a PROTECTED column, `abr repo share del` takes the account's entries off before the account
+goes, and the server puts a protected share back in its mode when it starts.
 
 ### The share check
 

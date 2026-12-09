@@ -168,6 +168,9 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Removing a repository's host account (`abr repo edit --no-host-user`), `abr repo share protect off` and
+  `abr repo share del` left its restore points shown as locked; they no longer show a lock state, and a host account
+  given again locks every session again for it.
 - `abr restore files size --seconds 0` left the limit out of the request and counted with the default one; it is now
   refused as `find --seconds 0` is.
 - `abr restore files get --file` onto an existing file without `--force` used up one of the user's download links

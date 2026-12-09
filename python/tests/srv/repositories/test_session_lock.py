@@ -13,6 +13,7 @@ from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES, TASKS
 from python.srv.plugins.hyperv import hyperv_backup
 from python.srv.plugins.pve import pve_backup
 from python.srv.services import backup_catalog, posix_acl, session_lock, smb_acl
+from python.srv.services.api_errors import ApiError
 from python.srv.services.smb_acl import LockReport, SmbAclError
 
 HOST_SID = "S-1-5-21-1-2-3-1009"
@@ -396,6 +397,23 @@ class CatalogTests(_SessionCase):
         point = backup_catalog.register_backup_from_completed_task(task)
 
         self.assertEqual(point["session_lock"], state)
+
+    def test_a_catalog_that_refuses_the_write_leaves_the_lock_states_and_says_so(self) -> None:
+        state = {"state": "locked", "locked_at": "2026-12-03T10:00:00+00:00", "items": 4, "seconds": 0.8}
+        self._point("p-1", self.session, state)
+        self._point("p-2", self.session, state)
+        refused = ApiError(503, "catalog_unavailable", "The catalog is unavailable.")
+
+        with (
+            patch.object(session_lock, "persist_backup", side_effect=refused) as persist,
+            self.assertLogs(session_lock.LOGGER, "WARNING") as logged,
+        ):
+            forgotten = session_lock.forget_locks("repo-1")
+
+        self.assertEqual(forgotten, 0)
+        persist.assert_called_once()
+        self.assertEqual(BACKUPS["p-1"]["session_lock"], state)
+        self.assertIn("2 restore points are still recorded as locked", logged.output[0])
 
     def _task(self, task_id: str, repository_id: str = "repo-1", **result: object) -> dict:
         return {

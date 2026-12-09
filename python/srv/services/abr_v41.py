@@ -3449,7 +3449,10 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
     except BaseException:
         repository_mounts.revert_change(record, updated)
         raise
-    if session_lock.in_lock_mode(updated) and not session_lock.in_lock_mode(record):
+    account_changed = session_lock.lock_account(updated) != session_lock.lock_account(record)
+    if account_changed:
+        session_lock.forget_locks(record_id)
+    if session_lock.in_lock_mode(updated) and account_changed:
         # The sessions the repository holds already are locked in the background, as later failed locks are.
         session_lock.request_lock_pass()
     edited = normalize_repository_record(updated)

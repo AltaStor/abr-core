@@ -411,6 +411,7 @@ def _clear_share(record: dict[str, Any]) -> dict[str, Any]:
     metadata.pop(PASSAGE_MARK, None)
     updated.update({"type": "local", "metadata": metadata, "updated_at": utc_now()})
     persist_repository(updated)
+    _forget_locks(updated)
     return updated
 
 
@@ -666,7 +667,14 @@ def _release_folder(record: dict[str, Any], *, keep_going: bool) -> dict[str, An
     updated["updated_at"] = utc_now()
     if str(record.get("id") or "") in REPOSITORIES:
         persist_repository(updated)
+        _forget_locks(updated)
     return updated
+
+
+def _forget_locks(record: dict[str, Any]) -> None:
+    from python.srv.services import session_lock
+
+    session_lock.forget_locks(str(record.get("id") or ""))
 
 
 def list_shares() -> dict[str, Any]:

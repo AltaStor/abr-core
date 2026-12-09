@@ -225,6 +225,42 @@ def in_lock_mode(repository: dict[str, Any] | None) -> bool:
     return has_host_account(repository)
 
 
+def lock_account(repository: dict[str, Any] | None) -> str:
+    if not in_lock_mode(repository):
+        return ""
+    name = core_account(repository)[0] if _is_own_share(repository) else host_account(repository)[0]
+    return str(name or "").strip().casefold()
+
+
+def forget_locks(repository_id: str) -> int:
+    points = [
+        str(point.get("id") or "")
+        for point in catalog_records(BACKUPS)
+        if str(point.get("repository_id") or "") == repository_id and point.get("session_lock")
+    ]
+    forgotten = 0
+    for point_id in points:
+        try:
+            with CATALOG_LOCK:
+                current = BACKUPS.get(point_id)
+                if current is None or not current.get("session_lock"):
+                    continue
+                persist_backup({**current, "session_lock": None})
+        except ApiError as exc:
+            LOGGER.warning(
+                "Repository %s: %d restore points are still recorded as locked: %s",
+                repository_id,
+                len(points) - forgotten,
+                exc.message,
+            )
+            break
+        forgotten += 1
+
+    if forgotten:
+        LOGGER.info("Repository %s: %d restore points no longer recorded as locked", repository_id, forgotten)
+    return forgotten
+
+
 def _share_account(repository: dict[str, Any]) -> str:
     return str(_metadata(repository).get("username") or "")
 

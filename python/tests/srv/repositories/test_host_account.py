@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from python.srv.core.mongo_db_wrapper import REPOSITORIES
+from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
 from python.srv.core.share_accounts import hosts_account
 from python.srv.core.storage_tool import SECRET_MASK
 from python.srv.plugins.hyperv import hyperv
@@ -190,6 +190,45 @@ class EditTests(_SmbRepositoryCase):
         self.assertFalse(edited["session_lock"]["enabled"])
         self.assertIsNone(self.metadata(self.repository)["host_username"])
         self.assertIsNone(self.metadata(self.repository)["host_password"])
+
+    def locked_points(self) -> dict:
+        locked = {"state": "locked", "locked_at": "2026-12-09T10:00:00+00:00", "items": 7, "seconds": 1.1}
+        BACKUPS.clear()
+        self.addCleanup(BACKUPS.clear)
+        BACKUPS["p-1"] = {"id": "p-1", "repository_id": self.repository["id"], "session_lock": dict(locked)}
+        BACKUPS["p-2"] = {"id": "p-2", "repository_id": self.repository["id"], "session_lock": {"state": "failed", "error": "x"}}
+        BACKUPS["p-other"] = {"id": "p-other", "repository_id": "elsewhere", "session_lock": dict(locked)}
+        return locked
+
+    def test_removing_the_host_account_forgets_that_the_sessions_were_locked(self) -> None:
+        self.edit(dict(HOST))
+        locked = self.locked_points()
+
+        with patch.object(session_lock, "request_lock_pass") as requested:
+            self.edit({"host_username": ""})
+
+        self.assertIsNone(BACKUPS["p-1"]["session_lock"])
+        self.assertIsNone(BACKUPS["p-2"]["session_lock"])
+        self.assertEqual(BACKUPS["p-other"]["session_lock"], locked)
+        requested.assert_not_called()
+
+    def test_another_host_account_locks_every_session_again_for_itself(self) -> None:
+        self.edit(dict(HOST))
+        self.locked_points()
+
+        with patch.object(session_lock, "request_lock_pass") as requested:
+            self.edit({"host_username": "CORP\\other-hosts", "host_password": "other"})
+
+        self.assertIsNone(BACKUPS["p-1"]["session_lock"])
+        requested.assert_called_once_with()
+
+    def test_a_new_host_password_keeps_the_lock_states(self) -> None:
+        self.edit(dict(HOST))
+        locked = self.locked_points()
+
+        self.edit({"host_password": "renewed"})
+
+        self.assertEqual(BACKUPS["p-1"]["session_lock"], locked)
 
     def test_removing_a_host_account_there_is_not_is_no_edit(self) -> None:
         error = self.refused(self.edit, {"host_username": ""})
