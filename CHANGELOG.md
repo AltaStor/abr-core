@@ -168,6 +168,8 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `abr restore files get --file` onto an existing file without `--force` used up one of the user's download links
+  before it refused; it now refuses before it asks for a link.
 - A Proxmox VE rescan kept a VM's former CPU count and memory in `abr inventory list-vms` when they were changed just
   before it, since PVE's cluster status lags by a few seconds; they now come from the VM's configuration.
 - A Proxmox VE or Hyper-V synthetic full was written under `<job id>/<vm id>` while the rest of its chain lies in the

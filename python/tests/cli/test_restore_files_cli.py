@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tarfile
 import tempfile
 import unittest
@@ -259,6 +260,30 @@ class DownloadTests(CliCase):
         self.run_cli(["restore", "files", "get", "--session", "s-1", "/etc", "--file", str(target), "--force"],
                      FakeApiClient())
         self.assertEqual(target.read_bytes(), b"archive")
+
+    def test_an_existing_file_without_force_is_refused_before_a_link_is_asked_for(self) -> None:
+        target = self.folder / "web.tar"
+        target.write_bytes(b"keep")
+        client = FakeApiClient()
+
+        with self.assertRaises(CliStructuredError) as refused:
+            self.run_cli(["restore", "files", "get", "--session", "s-1", "/etc", "--file", str(target)], client)
+
+        self.assertEqual(refused.exception.exit_code, 2)
+        self.assertFalse([call for call in client.calls if call[0] == "POST"])
+        self.assertEqual(target.read_bytes(), b"keep")
+
+    def test_a_download_to_the_offered_name_still_asks_for_its_link_first(self) -> None:
+        client = FakeApiClient()
+        here = os.getcwd()
+        os.chdir(self.folder)
+        self.addCleanup(os.chdir, here)
+
+        code, _out, _err = self.run_cli(["restore", "files", "get", "--session", "s-1", "/etc"], client)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len([call for call in client.calls if call[0] == "POST"]), 1)
+        self.assertEqual((self.folder / "web-01-20261202-010000.tar").read_bytes(), b"archive")
 
     def test_a_download_that_breaks_off_leaves_no_file(self) -> None:
         client = FakeApiClient()
