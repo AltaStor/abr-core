@@ -73,6 +73,38 @@ def _chain() -> list[dict[str, object]]:
     ]
 
 
+def _pve(task_id: str, drive: str, store_mode: str) -> dict[str, object]:
+    return {
+        "index": int(drive[-1]),
+        "disk_label": drive,
+        "drive": drive,
+        "abr_path": f"lab/web01/{task_id}",
+        "abr_backup_name": drive,
+        "store_mode": store_mode,
+        "change_id": f"{drive}/{task_id}",
+    }
+
+
+def _added_disk_chain() -> list[dict[str, object]]:
+    return [
+        _point("p1", "ActiveFull", "2026-01-01T00:00:00Z", [_pve("task-a", "scsi0", "full"), _pve("task-a", "scsi1", "full")]),
+        _point("p2", "Incremental", "2026-01-02T00:00:00Z",
+               [_pve("task-b", "scsi0", "incremental"), _pve("task-b", "scsi2", "full"), _pve("task-b", "scsi1", "incremental")]),
+        _point("p3", "Incremental", "2026-01-03T00:00:00Z",
+               [_pve("task-c", "scsi0", "incremental"), _pve("task-c", "scsi1", "incremental"), _pve("task-c", "scsi2", "incremental")]),
+    ]
+
+
+def _removed_disk_chain() -> list[dict[str, object]]:
+    return [
+        _point("p1", "ActiveFull", "2026-01-01T00:00:00Z",
+               [_pve("task-a", "scsi0", "full"), _pve("task-a", "scsi1", "full"), _pve("task-a", "scsi2", "full")]),
+        _point("p2", "Incremental", "2026-01-02T00:00:00Z",
+               [_pve("task-b", "scsi0", "incremental"), _pve("task-b", "scsi1", "incremental"), _pve("task-b", "scsi2", "incremental")]),
+        _point("p3", "Incremental", "2026-01-03T00:00:00Z", [_pve("task-c", "scsi0", "incremental"), _pve("task-c", "scsi1", "incremental")]),
+    ]
+
+
 class SyntheticFullDetectionTests(unittest.TestCase):
     def test_task_is_recognised_by_flag_or_resolved_type(self) -> None:
         self.assertTrue(is_synthetic_full_task({"parameters": {"synthetic_full": True}}))
@@ -109,12 +141,71 @@ class SyntheticFullValidationTests(unittest.TestCase):
             validate_chain(_chain()[:1])
         self.assertIn("no incrementals", str(error.exception))
 
-    def test_chain_describing_different_disks_is_rejected(self) -> None:
+    def test_a_disk_missing_from_a_point_it_chains_through_is_rejected_by_name(self) -> None:
         chain = _chain()
         chain[1]["artifact"]["disks"] = [_disk("task-b", name="09-other.vmdk")]
         with self.assertRaises(SyntheticFullValidationError) as error:
             validate_chain(chain)
-        self.assertIn("different disks", str(error.exception))
+        self.assertEqual(
+            str(error.exception),
+            "Disk Hard disk 1 of restore point p3 is missing from restore point p2 and no later backup of it holds the "
+            "whole disk, so its chain cannot be merged; the next active full starts it again",
+        )
+
+    def test_a_disk_added_within_the_chain_starts_from_its_own_full(self) -> None:
+        validate_chain(_added_disk_chain())
+
+    def test_a_disk_removed_within_the_chain_is_left_out(self) -> None:
+        validate_chain(_removed_disk_chain())
+
+    def test_a_disk_added_without_a_backup_of_the_whole_disk_is_rejected(self) -> None:
+        chain = _added_disk_chain()
+        del chain[1]["artifact"]["disks"][1]["store_mode"]
+        with self.assertRaisesRegex(SyntheticFullValidationError, "Disk scsi2 of restore point p3 is missing from restore point p1"):
+            validate_chain(chain)
+
+    def test_a_disk_back_after_a_gap_needs_a_backup_of_the_whole_disk(self) -> None:
+        chain = [
+            _point("p1", "ActiveFull", "2026-01-01T00:00:00Z", [_pve("task-a", "scsi0", "full"), _pve("task-a", "scsi1", "full")]),
+            _point("p2", "Incremental", "2026-01-02T00:00:00Z", [_pve("task-b", "scsi0", "incremental")]),
+            _point("p3", "Incremental", "2026-01-03T00:00:00Z", [_pve("task-c", "scsi0", "incremental"), _pve("task-c", "scsi1", "incremental")]),
+        ]
+        with self.assertRaisesRegex(SyntheticFullValidationError, "Disk scsi1 of restore point p3 is missing from restore point p2"):
+            validate_chain(chain)
+
+        chain[2]["artifact"]["disks"][1]["store_mode"] = "full"
+        validate_chain(chain)
+
+    def test_another_disk_that_took_a_removed_disks_name_is_not_merged_onto_its_full(self) -> None:
+        def disk(task_id: str, index: int, uuid: str, mode: str) -> dict[str, object]:
+            return {**_pve(task_id, f"scsi{index}", mode), "abr_backup_name": f"0{index}-web.vmdk", "uuid": uuid}
+
+        chain = [
+            _point("p1", "ActiveFull", "2026-01-01T00:00:00Z",
+                   [disk("task-a", 1, "uuid-1", "full"), disk("task-a", 2, "uuid-2", "full"), disk("task-a", 3, "uuid-3", "full")]),
+            _point("p2", "Incremental", "2026-01-02T00:00:00Z",
+                   [disk("task-b", 1, "uuid-1", "incremental"), disk("task-b", 2, "uuid-3", "incremental")]),
+        ]
+        with self.assertRaisesRegex(SyntheticFullValidationError, "is another disk than the one restore point p1 holds"):
+            validate_chain(chain)
+
+        chain[1]["artifact"]["disks"][1]["store_mode"] = "full"
+        validate_chain(chain)
+
+    def test_placeholder_uuids_do_not_tell_disks_apart(self) -> None:
+        chain = _added_disk_chain()
+        chain[0]["artifact"]["disks"][0]["uuid"] = "n/a"
+        chain[2]["artifact"]["disks"][0]["uuid"] = "uuid-0"
+        validate_chain(chain)
+
+    def test_disks_told_apart_only_by_position_still_need_the_same_disks(self) -> None:
+        chain = _chain()
+        for point in chain:
+            for disk in point["artifact"]["disks"]:
+                disk["abr_backup_name"] = ""
+        chain[2]["artifact"]["disks"].append({**chain[2]["artifact"]["disks"][0], "index": 1, "store_mode": "full"})
+        with self.assertRaisesRegex(SyntheticFullValidationError, "p3 describes different disks"):
+            validate_chain(chain)
 
     def test_point_without_artifacts_is_rejected(self) -> None:
         chain = _chain()
@@ -1374,6 +1465,65 @@ class SyntheticFullChangeIdTests(unittest.TestCase):
             BACKUPS[str(point["id"])] = point
 
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
+    def test_a_proxmox_ve_synthetic_full_lands_in_the_folder_of_its_chain(self, copy_mock) -> None:
+        copy_mock.return_value = {"raw_data_size": 1024, "stored_data_size": 512, "merged_from": 2}
+        JOBS[JOB_ID]["storage_layout"] = "by_id"
+        self._load([
+            _point("p1", "ActiveFull", "2026-01-01T00:00:00Z", [_pve("task-a", "scsi0", "full")]),
+            _point("p2", "Incremental", "2026-01-02T00:00:00Z", [_pve("task-b", "scsi0", "incremental")]),
+        ])
+        task = {**self._task(), "hypervisor_kind": "proxmox-ve"}
+
+        result = synthetic_full.run_synthetic_full(task)
+
+        self.assertEqual(result["storage_layout"], "by_name")
+        self.assertEqual(Path(result["backup_root"]).parent, Path(self._root).resolve() / "web01")
+
+    @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
+    def test_a_hyper_v_synthetic_full_lands_in_the_folder_of_its_chain(self, copy_mock) -> None:
+        copy_mock.return_value = {"raw_data_size": 1024, "stored_data_size": 512, "merged_from": 2}
+        JOBS[JOB_ID]["storage_layout"] = "by_id"
+        self._load([
+            _point("p1", "ActiveFull", "2026-01-01T00:00:00Z", [_disk("task-a")]),
+            _point("p2", "Incremental", "2026-01-02T00:00:00Z", [_disk("task-b")]),
+        ])
+        task = {**self._task(), "hypervisor_kind": "hyper-v"}
+
+        result = synthetic_full.run_synthetic_full(task)
+
+        self.assertEqual(result["storage_layout"], "by_name")
+        self.assertEqual(Path(result["backup_root"]).parent, Path(self._root).resolve() / "web01")
+
+    @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
+    def test_a_backup_copy_synthetic_full_of_a_proxmox_ve_chain_stays_under_the_copy_job_and_vm(self, copy_mock) -> None:
+        copy_mock.return_value = {"raw_data_size": 1024, "stored_data_size": 512, "merged_from": 2}
+        JOBS[JOB_ID].update({"job_type": "backup-copy", "storage_layout": "by_id"})
+        self._load([
+            _point("p1", "ActiveFull", "2026-01-01T00:00:00Z", [_pve("task-a", "scsi0", "full")]),
+            _point("p2", "Incremental", "2026-01-02T00:00:00Z", [_pve("task-b", "scsi0", "incremental")]),
+        ])
+        task = {**self._task(), "hypervisor_kind": "proxmox-ve"}
+
+        result = synthetic_full.run_synthetic_full(task)
+
+        self.assertEqual(result["storage_layout"], "by_id")
+        self.assertEqual(Path(result["backup_root"]).parent, Path(self._root).resolve() / JOB_ID / VM_ID)
+
+    @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
+    def test_a_vsphere_synthetic_full_still_starts_its_chain_under_the_job_and_vm(self, copy_mock) -> None:
+        copy_mock.return_value = {"raw_data_size": 1024, "stored_data_size": 512, "merged_from": 2}
+        self._load([
+            _point("p1", "ActiveFull", "2026-01-01T00:00:00Z", [_disk("task-a")]),
+            _point("p2", "Incremental", "2026-01-02T00:00:00Z", [_disk("task-b")]),
+        ])
+        task = {**self._task(), "hypervisor_kind": "vcenter"}
+
+        result = synthetic_full.run_synthetic_full(task)
+
+        self.assertEqual(result["storage_layout"], "by_id")
+        self.assertEqual(Path(result["backup_root"]).parent, Path(self._root).resolve() / JOB_ID / VM_ID)
+
+    @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
     def test_the_merge_carries_the_newest_change_id(self, copy_mock) -> None:
         copy_mock.return_value = {"raw_data_size": 1024, "stored_data_size": 512, "merged_from": 3}
         self._load([
@@ -1405,6 +1555,36 @@ class SyntheticFullChangeIdTests(unittest.TestCase):
 
         carried = {disk["abr_backup_name"]: disk["change_id"] for disk in result["disks"]}
         self.assertEqual(carried, {"01-disk.vmdk": "a/2", "02-disk.vmdk": "b/2"})
+
+    @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
+    def test_a_disk_added_within_the_chain_is_merged_from_its_own_full_in_the_newest_order(self, copy_mock) -> None:
+        copy_mock.return_value = {"raw_data_size": 1024, "stored_data_size": 512, "merged_from": 2}
+        self._load(_added_disk_chain())
+
+        result = synthetic_full.run_synthetic_full(self._task())
+
+        self.assertEqual([disk["drive"] for disk in result["disks"]], ["scsi0", "scsi1", "scsi2"])
+        layers = [call.kwargs["source_names"] for call in copy_mock.call_args_list]
+        self.assertEqual(
+            layers,
+            [
+                ["task-a/scsi0", "task-b/scsi0", "task-c/scsi0"],
+                ["task-a/scsi1", "task-b/scsi1", "task-c/scsi1"],
+                ["task-b/scsi2", "task-c/scsi2"],
+            ],
+        )
+        self.assertEqual({disk["drive"]: disk["change_id"] for disk in result["disks"]},
+                         {"scsi0": "scsi0/task-c", "scsi1": "scsi1/task-c", "scsi2": "scsi2/task-c"})
+
+    @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
+    def test_a_disk_removed_within_the_chain_is_not_in_the_synthetic_full(self, copy_mock) -> None:
+        copy_mock.return_value = {"raw_data_size": 1024, "stored_data_size": 512, "merged_from": 3}
+        self._load(_removed_disk_chain())
+
+        result = synthetic_full.run_synthetic_full(self._task())
+
+        self.assertEqual([disk["drive"] for disk in result["disks"]], ["scsi0", "scsi1"])
+        self.assertEqual(copy_mock.call_count, 2)
 
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
     def test_a_chain_whose_newest_point_has_no_change_id_carries_none(self, copy_mock) -> None:

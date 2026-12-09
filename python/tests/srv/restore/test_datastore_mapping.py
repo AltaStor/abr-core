@@ -127,6 +127,38 @@ class RestoreDatastoreCapacityTests(unittest.TestCase):
         self.assertIsNotNone(error.exception.details["required_bytes"])
 
 
+class InPlaceCapacityTests(unittest.TestCase):
+    def test_an_in_place_restore_that_keeps_the_original_needs_room_for_a_second_copy(self) -> None:
+        roomy = _datastore("ssd-fast", free_bytes=15 * 1024**3)
+
+        with self.assertRaises(ApiError) as error:
+            abr_v41._ensure_restore_target_capacity([_disk("disk-1", "ssd-fast")], roomy, "in_place", None)
+
+        self.assertEqual(error.exception.details["required_bytes"], 20 * 1024**3)
+        self.assertIn("needs room for a full second copy", error.exception.message)
+
+    def test_an_in_place_restore_that_removes_the_original_first_needs_room_for_the_disks_once(self) -> None:
+        roomy = _datastore("local-lvm", free_bytes=15 * 1024**3)
+
+        abr_v41._ensure_restore_target_capacity(
+            [_disk("disk-1", "local-lvm")], roomy, "in_place", None, original_removed_first=True
+        )
+
+    def test_less_room_than_the_disks_still_refuses_an_in_place_restore_that_removes_the_original_first(self) -> None:
+        small = _datastore("local-lvm", free_bytes=8 * 1024**3)
+
+        with self.assertRaises(ApiError) as error:
+            abr_v41._ensure_restore_target_capacity(
+                [_disk("disk-1", "local-lvm")], small, "in_place", None, original_removed_first=True
+            )
+
+        self.assertEqual(error.exception.code, "insufficient_datastore_space")
+        self.assertEqual(error.exception.details["required_bytes"], 10 * 1024**3)
+        self.assertIn("10.00 GiB required, 8.00 GiB free", error.exception.message)
+        self.assertIn("Proxmox VE removes the VM's disks before it writes the restored ones", error.exception.message)
+        self.assertNotIn("second copy", error.exception.message)
+
+
 class RestoreMappingConflictTests(unittest.TestCase):
     def test_a_datastore_mapped_twice_to_the_same_target_is_accepted(self) -> None:
         self.assertEqual(abr_v41._parse_restore_datastore_map(["ssd=sata", "ssd=sata"]), {"ssd": "sata"})

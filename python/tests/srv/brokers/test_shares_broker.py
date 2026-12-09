@@ -708,7 +708,7 @@ class CloseSharesTests(_BrokerCase):
         self.addCleanup(lookup.stop)
         return nobody.pw_uid
 
-    def protected_folder(self) -> tuple[int, Path]:
+    def protected_folder(self, *, group_writes: bool = False) -> tuple[int, Path]:
         try:
             posix_acl.check_support(self.folder)
         except posix_acl.PosixAclError:
@@ -718,6 +718,9 @@ class CloseSharesTests(_BrokerCase):
         session = self.folder / "web" / "task-1"
         session.mkdir(parents=True)
         (session / "disk0.abrd").write_bytes(b"x")
+        if group_writes:
+            for item, mode in ((session.parent, 0o770), (session, 0o770), (session / "disk0.abrd", 0o660)):
+                os.chmod(item, mode)
         passage = posix_acl.grant_passage(self.folder, USER)
         posix_acl.protect_tree(self.folder, USER)
         self.assertTrue(passage)
@@ -742,6 +745,15 @@ class CloseSharesTests(_BrokerCase):
         self.assertEqual(self.entries(uid, *items), [])
         self.assertNotIn(USER, self.system.accounts)
         self.assertNotIn(USER, self.system.samba_accounts)
+
+    def test_closing_a_protected_share_keeps_the_group_to_what_the_lock_left_it(self) -> None:
+        _uid, session = self.protected_folder(group_writes=True)
+
+        code, _out, err = self.close()
+
+        self.assertEqual(code, shares_broker.CLOSED, err)
+        modes = [stat.S_IMODE(os.lstat(item).st_mode) & 0o777 for item in (session.parent, session, session / "disk0.abrd")]
+        self.assertEqual(modes, [0o750, 0o750, 0o640])
 
     def test_an_account_whose_acl_entries_stay_keeps_its_system_account_without_samba(self) -> None:
         self.add(protected="yes")

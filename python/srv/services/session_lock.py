@@ -171,15 +171,22 @@ def protection_view(record: dict[str, Any]) -> dict[str, Any] | None:
     host_name, _ = host_account(record) if not _is_own_share(record) else core_account(record)
     if host_name:
         counts = session_counts(str(record.get("id") or ""))
+        outside = outside_count(str(record.get("id") or ""))
+        failed = counts["failed"] - outside
         message = (
             f"Backup sessions are locked after each backup: the hosts open the share as {host_name}, which keeps "
             "only Read on the backups written before"
         )
-        if counts["pending"] or counts["failed"]:
+        if counts["pending"] or failed:
             message += (
-                f". {counts['pending'] + counts['failed']} of {sum(counts.values())} sessions are not locked yet"
-                + (f", {counts['failed']} after a failed attempt" if counts["failed"] else "")
+                f". {counts['pending'] + failed} of {sum(counts.values())} sessions are not locked yet"
+                + (f", {failed} after a failed attempt" if failed else "")
                 + "; this server locks them in the background"
+            )
+        if outside:
+            message += (
+                f". {outside} imported {'session lies' if outside == 1 else 'sessions lie'} outside the repository's "
+                f"folder and {'is' if outside == 1 else 'are'} not locked"
             )
         return {"enabled": True, "hosts_account": host_name, "sessions": counts, "message": message}
     core_name, _ = core_account(record)
@@ -203,6 +210,7 @@ def protection_view(record: dict[str, Any]) -> dict[str, Any] | None:
 
 LOCKED = "locked"
 FAILED = "failed"
+OUTSIDE = "outside_repository"
 
 
 class SessionLockError(Exception):
@@ -215,6 +223,42 @@ def in_lock_mode(repository: dict[str, Any] | None) -> bool:
     if _is_own_share(repository):
         return _is_protected_share(repository)
     return has_host_account(repository)
+
+
+def lock_account(repository: dict[str, Any] | None) -> str:
+    if not in_lock_mode(repository):
+        return ""
+    name = core_account(repository)[0] if _is_own_share(repository) else host_account(repository)[0]
+    return str(name or "").strip().casefold()
+
+
+def forget_locks(repository_id: str) -> int:
+    points = [
+        str(point.get("id") or "")
+        for point in catalog_records(BACKUPS)
+        if str(point.get("repository_id") or "") == repository_id and point.get("session_lock")
+    ]
+    forgotten = 0
+    for point_id in points:
+        try:
+            with CATALOG_LOCK:
+                current = BACKUPS.get(point_id)
+                if current is None or not current.get("session_lock"):
+                    continue
+                persist_backup({**current, "session_lock": None})
+        except ApiError as exc:
+            LOGGER.warning(
+                "Repository %s: %d restore points are still recorded as locked: %s",
+                repository_id,
+                len(points) - forgotten,
+                exc.message,
+            )
+            break
+        forgotten += 1
+
+    if forgotten:
+        LOGGER.info("Repository %s: %d restore points no longer recorded as locked", repository_id, forgotten)
+    return forgotten
 
 
 def _share_account(repository: dict[str, Any]) -> str:
@@ -234,6 +278,17 @@ def _acl(repository: dict[str, Any]) -> smb_acl.Smbcacls:
     except smb_acl.SmbAclError as exc:
         raise SessionLockError(str(exc)) from exc
     return smb_acl.Smbcacls(access)
+
+
+def _host_access(repository: dict[str, Any]) -> tuple[str, smb_acl.ShareAccess]:
+    host_name, stored = host_account(repository)
+    password = decrypt_secret(stored)
+    if not isinstance(password, str) or not password or is_encrypted(password):
+        raise SessionLockError(f"the password of the host account {host_name} cannot be read with the credential key")
+    try:
+        return host_name, smb_acl.ShareAccess.of(repository, account=host_name, password=password)
+    except smb_acl.SmbAclError as exc:
+        raise SessionLockError(str(exc)) from exc
 
 
 _SIDS: dict[tuple[str, str], tuple[str, float]] = {}
@@ -299,10 +354,16 @@ def open_task_session(repository: dict[str, Any] | None, session: Path) -> None:
         ) from exc
 
 
-def lock_task_session(repository: dict[str, Any] | None, session: Path) -> dict[str, Any] | None:
+def lock_task_session(
+    repository: dict[str, Any] | None, session: Path, *, checked: dict[str, str] | None = None
+) -> dict[str, Any] | None:
     """Lock a finished session against the host account, and say how it went; None outside lock mode."""
     if not in_lock_mode(repository):
         return None
+    outside = outside_problem(repository, session)
+    if outside:
+        LOGGER.info("Not locking session %s of repository %s: %s", session, repository.get("name"), outside)
+        return {"state": FAILED, "error": outside, "reason": OUTSIDE, "failed_at": utc_now()}
     try:
         if _is_own_share(repository):
             report = posix_acl.lock_session(session, _share_account(repository))
@@ -311,6 +372,15 @@ def lock_task_session(repository: dict[str, Any] | None, session: Path) -> dict[
                 host_sid = _account_sid(acl, repository, "host")
                 core_sid = _account_sid(acl, repository, "core")
                 report = smb_acl.lock_session(acl, session, host_sid, core_sid)
+                above = _folders_above(repository, acl, session, checked)
+            if above:
+                host_name = host_account(repository)[0]
+                raise SessionLockError(
+                    f"its files are, but the host account {host_name} could still rename or delete the folders the "
+                    f"backup is found by: {'; '.join(above)}. An entry of the account or of a group it is "
+                    "in (Everyone, Authenticated Users or a domain group) gives it write there: give them no more "
+                    "than Read & execute on the repository's folder"
+                )
     except (smb_acl.SmbAclError, posix_acl.PosixAclError, SessionLockError) as exc:
         LOGGER.warning("Could not lock session %s of repository %s: %s", session, repository.get("name"), exc)
         return {"state": FAILED, "error": str(exc), "failed_at": utc_now()}
@@ -323,6 +393,35 @@ def lock_task_session(repository: dict[str, Any] | None, session: Path) -> dict[
         report.seconds,
     )
     return {"state": LOCKED, "locked_at": utc_now(), "items": report.items, "seconds": round(report.seconds, 2)}
+
+
+def outside_problem(repository: dict[str, Any], session: Path) -> str | None:
+    root = str(repository.get("path") or "").strip()
+    if not root:
+        return None
+    folder = Path(root).expanduser().resolve()
+    try:
+        Path(session).resolve().relative_to(folder)
+    except ValueError:
+        return (
+            f"its folder {session} is outside the repository's folder {folder}, where abr backup import left it, so "
+            "it is not locked: the lock would change files outside the repository. Copy the chain into the "
+            "repository's folder and import it from there to have it locked"
+        )
+    return None
+
+
+def _folders_above(
+    repository: dict[str, Any], acl: smb_acl.Smbcacls, session: Path, checked: dict[str, str] | None
+) -> list[str]:
+    try:
+        host_name, host_access = _host_access(repository)
+        with smb_acl.Smbcacls(host_access) as as_host:
+            return smb_acl.host_write_problems(acl, as_host, session, host_name, checked)
+    except (smb_acl.SmbAclError, SessionLockError) as exc:
+        raise SessionLockError(
+            "its files are, but the folders above it could not be checked as the host account: " + str(exc)
+        ) from exc
 
 
 def host_access_problem(repository: dict[str, Any] | None, session: Path) -> str | None:
@@ -391,6 +490,18 @@ def lock_message(state: dict[str, Any] | None) -> str | None:
 # ---- the background pass ---------------------------------------------------------------------------------------------
 
 
+def _state(point: dict[str, Any]) -> dict[str, Any]:
+    return point.get("session_lock") if isinstance(point.get("session_lock"), dict) else {}
+
+
+def outside_count(repository_id: str) -> int:
+    return sum(
+        1
+        for point in catalog_records(BACKUPS)
+        if str(point.get("repository_id") or "") == repository_id and _state(point).get("reason") == OUTSIDE
+    )
+
+
 def session_counts(repository_id: str) -> dict[str, int]:
     """How many sessions of a repository's restore points are locked, waiting for their first lock, and failed."""
     counts = {"locked": 0, "pending": 0, "failed": 0}
@@ -439,12 +550,15 @@ def lock_pending_sessions(*, repository_id: str | None = None) -> dict[str, int]
     for repository in [dict(record) for record in catalog_records(REPOSITORIES)]:
         if not in_lock_mode(repository) or (repository_id and str(repository.get("id")) != repository_id):
             continue
+        checked: dict[str, str] = {}
         for point in pending_points(str(repository.get("id") or "")):
             session = _point_session(point)
             if session is None or not session.is_dir():
                 counts["missing"] += 1
                 continue
-            state = lock_task_session(repository, session)
+            if _state(point).get("reason") == OUTSIDE and outside_problem(repository, session):
+                continue
+            state = lock_task_session(repository, session, checked=checked)
             if state is None:
                 continue
             _record(str(point.get("id")), state)
@@ -512,14 +626,8 @@ def check_share(repository: dict[str, Any]) -> dict[str, Any] | None:
     its fix, and a passed one carries the accounts' SIDs."""
     if not in_lock_mode(repository) or _is_own_share(repository):
         return None
-    host_name, stored = host_account(repository)
-    password = decrypt_secret(stored)
     try:
-        if not isinstance(password, str) or not password or is_encrypted(password):
-            raise SessionLockError(
-                f"the password of the host account {host_name} cannot be read with the credential key"
-            )
-        host_access = smb_acl.ShareAccess.of(repository, account=host_name, password=password)
+        host_name, host_access = _host_access(repository)
         with _acl(repository) as core, smb_acl.Smbcacls(host_access) as host:
             report = smb_acl.probe_share(core, host, host_name=host_name, core_name=core_account(repository)[0])
     except (smb_acl.SmbAclError, SessionLockError) as exc:

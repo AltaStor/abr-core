@@ -29,6 +29,8 @@ All notable changes to this project are documented in this file.
   the package it has and is refused without one.
   The backup server reaches the nodes through the PVE API on TCP 8006 and over SSH on TCP 22, and the nodes reach the
   repository themselves: S3 with an access key of its own, SMB, or a local repository shared over SMB.
+  A node that stops answering over SSH for 15 seconds fails the backup, restore or rescan, naming its address, instead
+  of holding it until the node answers again.
   A session keeps the UPID of its PVE task and follows the task again after a server restart, also one the server was
   starting when it stopped.
   See `doc/ProxmoxBackup.md`.
@@ -44,6 +46,8 @@ All notable changes to this project are documented in this file.
   `abr inventory edit --password` sets the cluster up again with the same key, `abr inventory rescan` reads the nodes
   that joined and renewed certificates without the password, and `abr inventory remove` takes the token and key back
   and reports what it could not take back as `warnings`.
+  A rescan also checks the key on every online node and fails, naming the nodes, when one refuses it or cannot be
+  reached, as it does for a refused API token.
   The key runs only the helper's commands, and a run's secrets, the repository's keys and the encryption key, reach the
   run's task over an SSH channel the backup server keeps open, never through a file or a command line on the node.
   The SSH key and the token are encrypted at rest and masked in the API.
@@ -72,7 +76,8 @@ All notable changes to this project are documented in this file.
   refused when the restore is requested (`invalid_restore`), and a restore to a new VM that fails or is stopped removes
   it.
   An in-place restore turns the VM off and restores over it, each disk on the storage it is on now, and is refused
-  while the VM is protected or locked, or when it is no longer named as at the backup.
+  while the VM is protected or locked, or when it is no longer named as at the backup; it is refused before the VM is
+  turned off when the node lacks a bridge of the VM's adapters, since the restored VM could not start.
   A physical disk, which no storage holds, is left as it is in place and written to a volume of a new VM, with a
   warning.
 - SMB repositories take a second account for the hypervisors: `abr repo add` and `abr repo edit` with `--host-user`
@@ -87,14 +92,18 @@ All notable changes to this project are documented in this file.
 - Locked backup sessions in SMB repositories with a host account: the backup server makes each session folder of a
   Hyper-V or Proxmox VE backup, opens it for the host account while the hosts write the backup, and locks it once the
   manifest is written.
-  The lock limits the host account to Read & execute on every folder and file of the session and makes the
-  repository's account their owner, so a compromised hypervisor can no longer change, delete or rename a finished
-  backup, while restores and incrementals read as before.
+  The lock limits the host account to Read & execute on every folder and file of the session, denies it every right to
+  change them ahead of any group entry such as Everyone, and makes the repository's account their owner, so a
+  compromised hypervisor can no longer change, delete or rename a finished backup, while restores and incrementals read
+  as before.
+  A lock also fails when the host account can still write into a folder above the session, naming it.
   The work is done with smbcacls and rpcclient of the `smbclient` package, as the repository's account, sending the
   DACL alone.
   A lock that fails keeps the backup with a warning (`session_lock_failed`); the server tries again when it starts and
   every `ALTASTOR_SESSION_LOCK_RETRY_MINUTES` (15), and the same pass locks the sessions a repository held before it
   got its host account, and those this server wrote itself.
+  A session `abr backup import` takes in where it lies, outside the repository's folder, is left as it is and recorded
+  as not locked, with the reason.
   `abr backup info` shows a SESSION LOCK column, and `abr repo info` how many sessions are locked, pending and failed.
   When the hosts cannot write into an open session, the error names the cause the server finds by writing into it as
   the host account: a password the file server refuses, a share the account may not open, or a session that is not
@@ -118,7 +127,9 @@ All notable changes to this project are documented in this file.
   and inherit acls, and POSIX ACLs limit the account to Read on every backup and to writing into the session of a
   running backup.
   The server opens each Hyper-V and Proxmox VE session for the account and locks it once the manifest is written,
-  leaving folders 2750 and files 0640; failed locks are tried again by the same background pass.
+  leaving folders 2750 and files 0640 and others nothing, as it leaves the sessions it writes itself (VMware backups,
+  backup copies, synthetic fulls); failed locks are tried again by the same background pass, and an imported session
+  outside the repository's folder is left as it is.
   protect on locks the sessions already there, lets the account pass through folders above the repository that the
   service user owns (`/var/lib/altastor-backup` for the Initial Repo), proves the share with a probe session and puts
   the share back when the probe fails; it needs a file system with POSIX ACLs.
@@ -157,6 +168,21 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `abr repo share protect off`, `abr repo share del` and removing the package left the sessions written while the
+  share was protected 770 and their files 660, so verify and restore refused them; they are now left 0750 and 0640.
+- Removing a repository's host account (`abr repo edit --no-host-user`), `abr repo share protect off` and
+  `abr repo share del` left its restore points shown as locked; they no longer show a lock state, and a host account
+  given again locks every session again for it.
+- `abr restore files size --seconds 0` left the limit out of the request and counted with the default one; it is now
+  refused as `find --seconds 0` is.
+- `abr restore files get --file` onto an existing file without `--force` used up one of the user's download links
+  before it refused; it now refuses before it asks for a link.
+- A Proxmox VE rescan kept a VM's former CPU count and memory in `abr inventory list-vms` when they were changed just
+  before it, since PVE's cluster status lags by a few seconds; they now come from the VM's configuration.
+- A Proxmox VE or Hyper-V synthetic full was written under `<job id>/<vm id>` while the rest of its chain lies in the
+  VM's folder; it now goes into the folder of its chain.
+- A Proxmox VE in-place restore asked for twice its disks' size free on their storage, as if the VM kept its disks
+  during the restore; PVE removes them first, so the restore now needs room for them once.
 - Retention could delete the expired restore points of a chain a restore was reading, and the restore lost its data
   midway.
   Retention now skips a chain while a restore session is queued or running for one of its points, and says so in its
@@ -165,6 +191,10 @@ All notable changes to this project are documented in this file.
   vCenter disk that was resized or had no CBT baseline, merged that disk's backups from before its full one, which a
   merge refuses.
   Each disk's chain now starts at its newest full backup, and a backup copy stores such a disk whole.
+- A synthetic full of a chain in which a disk was added to or removed from the VM, such as a Proxmox VE VM given a new
+  disk between two incrementals, was refused (`chain_cannot_be_merged`) until the next active full, scheduled ones
+  included. It now holds the disks of the newest restore point, each merged from its own newest full, and leaves out a
+  disk the VM no longer has; a backup copy of such a chain no longer copies the removed disk either.
 - A Proxmox VE restore whose PVE task was killed outright left its kernel NBD device attached to an nbdkit that was
   gone, and the new VM locked `create`, which the session asked to remove by hand.
   The node helper now releases the devices of such a run and unlocks its VM, which the session then removes, and a

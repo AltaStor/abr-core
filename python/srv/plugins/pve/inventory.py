@@ -179,6 +179,27 @@ def test_connection(record: Mapping[str, Any]) -> dict[str, Any]:
     return identity
 
 
+def check_node_access(node: PveNode) -> None:
+    online = sorted(
+        str(item.get("name")) for item in node.cluster_status() if item.get("type") == "node" and item.get("online")
+    )
+    failures: list[tuple[str, BaseException]] = []
+    for name in online:
+        try:
+            node.shell(name).helper.version()
+        except (SshError, PveError) as exc:
+            failures.append((name, exc))
+    if not failures:
+        return
+    detail = "; ".join(f"{name}: {exc}" for name, exc in failures)
+    fix = (
+        ". Set the cluster up again with abr inventory edit --password and root's password"
+        if any(isinstance(exc, SshAuthError) for _name, exc in failures)
+        else ""
+    )
+    raise PveError(f"SSH to the cluster's nodes fails, so no backup or restore can run on them: {detail}{fix}")
+
+
 def refresh_access(record: dict[str, Any]) -> list[str]:
     """Brings the inventory's nodes and API certificates up to date, read over SSH from the first node AltaStor has
     pinned that answers: a node that joined gets its address and host keys, a node that left goes, and renewed

@@ -37,6 +37,7 @@ from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, RESOURC
 from ...core.server_defaults import env_int
 from ...core.share_accounts import hosts_account, missing_hosts_account
 from ...core.storage_tool import (
+    STORAGE_LAYOUT_BY_NAME,
     StorageToolError,
     apply_repository_immutability,
     describe_bytes,
@@ -91,6 +92,7 @@ logger = logging.getLogger(__name__)
 
 WORKER_MODE = "pve-abr-nbd-tool"
 HYPERVISOR_KIND = "proxmox-ve"
+STORAGE_LAYOUT = STORAGE_LAYOUT_BY_NAME
 RUN_FOLDER = "/run/abr"
 LOCK_WAIT_SECONDS = 5.0
 TPM_KEY = "tpmstate0"
@@ -902,7 +904,12 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
     if repository is None:
         raise PveBackupError("The repository of this job is no longer registered")
     destination_root, task_root, abr_path = _resolve_backup_storage_layout(
-        task=task, vm_name=vm_name, parameters=parameters, repository=repository, vm_external_id=vmid
+        task=task,
+        vm_name=vm_name,
+        parameters=parameters,
+        repository=repository,
+        vm_external_id=vmid,
+        layout=STORAGE_LAYOUT,
     )
     abr_path = str(abr_path)
     _make_task_root(repository, task_root)
@@ -1304,7 +1311,7 @@ def _register(
     _write_manifest(
         manifest_path, manifest, repository, abr_path, task_root, destination_root, written, str(task.get("id"))
     )
-    reported["session_lock"] = _lock_session(repository, task_root, warnings, emit)
+    reported["session_lock"] = _lock_session(repository, task_root, emit, vm_name)
     return reported
 
 
@@ -1510,7 +1517,7 @@ def _unchanged_session(
     _write_manifest(
         manifest_path, manifest, repository, abr_path, task_root, destination_root, written, str(task.get("id"))
     )
-    reported["session_lock"] = _lock_session(repository, task_root, warnings, emit)
+    reported["session_lock"] = _lock_session(repository, task_root, emit, vm_name)
     duration = time.time() - start_time
     summary = (
         f"Proxmox VE backup of {vm_name} completed: VM not run since its previous backup, restore point without "
@@ -1682,14 +1689,19 @@ def _start(
 
 
 def _lock_session(
-    repository: dict[str, Any], task_root: Path, warnings: list[str], emit: Callable[..., None]
+    repository: dict[str, Any], task_root: Path, emit: Callable[..., None], vm_name: str
 ) -> dict[str, Any] | None:
     """Lock a written session against the host account; a lock that fails keeps the backup with a warning."""
     state = session_lock.lock_task_session(repository, task_root)
     warning = session_lock.lock_warning(state)
     if warning:
-        warnings.append(warning)
-        emit("finalize", 96, warning, log_level="warn")
+        emit(
+            "finalize",
+            96,
+            warning,
+            log_level="warn",
+            warning={"code": "session_lock_failed", "message": warning, "vm_name": vm_name},
+        )
     elif session_lock.lock_message(state):
         emit("finalize", 96, str(session_lock.lock_message(state)))
     return state

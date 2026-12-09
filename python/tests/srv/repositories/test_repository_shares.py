@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 from python.srv.brokers import broker_core, shares_broker
 from python.srv.core import broker_client, credential_encryption, mongo_db_wrapper
-from python.srv.core.mongo_db_wrapper import HYPERVISORS, JOBS, REPOSITORIES, TASKS
+from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, TASKS
 from python.srv.plugins.hyperv import vhdx_tool
 from python.srv.services import abr_v41, posix_acl, rbac, repository_shares, session_lock, share_mount
 from python.srv.services.api_errors import ApiError
@@ -601,6 +601,30 @@ class ProtectTests(_SharesCase):
         self.assertFalse(result["protected"])
         self.assertIsNone(self.share_entry(self.folder))
         self.assertIn("are no longer protected", result["warnings"][0])
+
+    def test_moving_out_of_the_protected_mode_forgets_that_the_sessions_were_locked(self) -> None:
+        self.protect()
+        repository_id = str(self.stored()["id"])
+        locked = {"state": "locked", "locked_at": "2026-12-09T10:00:00+00:00", "items": 3, "seconds": 0.1}
+        BACKUPS["p-1"] = {"id": "p-1", "repository_id": repository_id, "session_lock": dict(locked)}
+        BACKUPS["p-other"] = {"id": "p-other", "repository_id": "elsewhere", "session_lock": dict(locked)}
+        self.addCleanup(BACKUPS.clear)
+
+        self.protect(False)
+
+        self.assertIsNone(BACKUPS["p-1"]["session_lock"])
+        self.assertEqual(BACKUPS["p-other"]["session_lock"], locked)
+
+    def test_removing_a_protected_share_forgets_that_the_sessions_were_locked(self) -> None:
+        self.protect()
+        repository_id = str(self.stored()["id"])
+        locked = {"state": "locked", "locked_at": "2026-12-09T10:00:00+00:00", "items": 3, "seconds": 0.1}
+        BACKUPS["p-1"] = {"id": "p-1", "repository_id": repository_id, "session_lock": dict(locked)}
+        self.addCleanup(BACKUPS.clear)
+
+        self.unshare()
+
+        self.assertIsNone(BACKUPS["p-1"]["session_lock"])
 
     def test_protection_waits_for_the_sessions_that_use_the_repository(self) -> None:
         TASKS["t-1"] = {"id": "t-1", "status": "running", "parameters": {"repository_id": self.repository["id"]}}

@@ -87,6 +87,12 @@ file system. A node that joined is given the package before its first backup or 
 the node helper is moved onto it by the rescan: its key, which can still run any command, writes the helper and gives
 itself the helper as its forced command.
 
+After listing the VMs the rescan reaches the node helper with AltaStor's key on every node the cluster reports online,
+as `abr inventory test` does. When a node refuses the key or cannot be reached over SSH, the rescan fails with
+`inventory_rescan_failed`, as for a refused API token, names each such node and its error, and leaves the inventory
+`unavailable` with that reason; for a refused key it says to set the cluster up again with
+`abr inventory edit --password`, which puts the key back.
+
 ## The node helper
 
 AltaStor's SSH key runs one program on the nodes, `abr-node-helper` (from the abr-pve-backup package), as the key's
@@ -172,7 +178,12 @@ one disk can be backed up in full within an incremental session:
 - a disk added or resized since the previous backup starts a new bitmap.
 
 Each disk's chain starts at its own newest full backup, so a synthetic full merges each disk from there, and a restore
-reads each disk from there.
+reads each disk from there. A synthetic full holds the disks of the newest restore point: a disk added since the chain's
+full is merged from the incremental that backed it up in full, and a disk removed from the VM is left out, as it is from
+a backup copy of the chain. A disk that is missing from a restore point between its full and the newest one is refused
+by name (`chain_cannot_be_merged`) until a backup of the whole disk starts it again. A chain lies in one folder of the
+repository, named after the VM (after a rename, the folder of its newest restore point), and its synthetic fulls are
+written there too.
 
 **Stopped VMs.** vzdump reads a stopped VM's disks in full every time. A stopped VM that has not run since its previous
 backup gets a restore point without changes instead: an empty incremental of each disk, written by the backup server,
@@ -255,17 +266,19 @@ one fails its CRC32C check the session says the backup data is damaged, names th
 point, and gives PVE's own message after it.
 
 **In place** (`abr restore start --in-place --force`) restores over the VM itself, keeping its VMID, MAC addresses and
-SMBIOS uuid, with each disk on the storage the VM keeps it on now. The VM is turned off first. It is refused while the
-VM is protected or locked, and when the VM with the backup's VMID is no longer named as it was at the backup, unless
-it is the empty shell a failed in-place restore leaves (no name and no disks, and nothing else than its memory, or the
-backup's SMBIOS uuid). PVE removes the VM's drives and replaces its whole configuration (name, CPU, memory, network,
-options, hardware) with an empty one before it writes the restored ones. The server saves the configuration before the
-restore, and when PVE's restore task fails it puts it back, all but the drives and the boot order, each setting it can:
-the session says what was put back, names whatever was not with its value and PVE's reason (a setting only root may set,
-or one the inventory's token has no privilege for: `abr inventory edit --password` gives it the missing ones), and calls
-the VM "VM <VMID>, formerly <name>" when the name could not be put back. A VM PVE left locked is named with
-`qm unlock <VMID>`. Restoring it again from an intact point brings the drives and the boot order back, also over a shell
-an earlier failure left.
+SMBIOS uuid, with each disk on the storage the VM keeps it on now. Each storage needs free room for the VM's disks on it
+once, since PVE removes them before it writes the restored ones. The VM is turned off first. It is refused, with the VM
+left as it is, when the node lacks a bridge one of the VM's network adapters was backed up on (the restored VM could not
+start), while the VM is protected or locked, and when the VM with the backup's VMID is no longer named as it was at the
+backup, unless it is the empty shell a failed in-place restore leaves (no name and no disks, and nothing else than its
+memory, or the backup's SMBIOS uuid). PVE removes the VM's drives and replaces its whole configuration (name, CPU,
+memory, network, options, hardware) with an empty one before it writes the restored ones. The server saves the
+configuration before the restore, and when PVE's restore task fails it puts it back, all but the drives and the boot
+order, each setting it can: the session says what was put back, names whatever was not with its value and PVE's reason
+(a setting only root may set, or one the inventory's token has no privilege for: `abr inventory edit --password` gives
+it the missing ones), and calls the VM "VM <VMID>, formerly <name>" when the name could not be put back. A VM PVE left
+locked is named with `qm unlock <VMID>`. Restoring it again from an intact point brings the drives and the boot order
+back, also over a shell an earlier failure left.
 
 `--power-on` starts the VM after the restore; a VM that does not start is restored all the same, with a warning. A
 restore's task is followed by its UPID too, so a restore survives a restart of the backup server. Two restores of one
@@ -357,6 +370,7 @@ task takes them, and then in the processes that use them.
 | `The PVE API refused AltaStor's API token` | The token was removed or replaced in PVE: set the cluster up again with `abr inventory edit --password` |
 | `... has no AltaStor node helper in /etc/pve/priv/abr-node-helper` | The cluster was set up before the backup server used the helper: run `abr inventory rescan`, or set the cluster up again with `abr inventory edit --password` |
 | `The node helper on ... could not keep the secrets of ...` | See `journalctl -t abr-node-helper` on that node; `/run/abr` must be writable, and the run file must be there |
+| `The SSH connection to <address> broke while running ...: the node closed the connection or stopped answering` | The node at that address did not answer over SSH for 15 seconds, or closed the connection: check the node and the network between it and the backup server on TCP 22, then run the session again |
 | `presented SSH host key ..., which is not one of its own host keys` | The node's SSH host key changed outside the cluster's records; check the node, then set the cluster up again |
 | `PVE no longer had the dirty bitmap of ...` | Expected after the VM was restarted or stopped, or migrated with its disks moved to another storage: those disks were backed up in full |
 | `lvcreate ... vm-<vmid>-fleece-0 ... already exists`, after `Block device drive-...-fleecing is in use` in the PVE task log | A vzdump task of the VM was killed outright (SIGKILL, out of memory) and left its fleecing images attached to the VM, which PVE's own clean-up does not detach for a backup provider. Unlock the VM (`qm unlock <vmid>`) and stop and start it; the next backup removes the images |
@@ -366,7 +380,7 @@ task takes them, and then in the processes that use them.
 | `NBD device(s) ... on node ... are still attached` | A restore task was killed and the node helper could not release its device: run the `nbd-client -d` command the message gives, as root on the node. Until then LVM commands on the node may hang on the device |
 | `cannot name a Proxmox VE VM` | Choose a name of letters, digits and hyphens, in parts separated by dots |
 | `Storage ... does not hold VM disks on node ...` | Restore to a storage that holds VM disks on that node and is enabled there |
-| `would land on bridge ..., which node ... does not have` | Map the adapter to a bridge of the target node with `--network-map` or `--nic-network` |
+| `would land on bridge ..., which node ... does not have` | Map the adapter to a bridge of the target node with `--network-map` or `--nic-network`; an in-place restore takes no mapping, so add the bridge to the node or restore the VM as a new VM |
 | `VM ... is not the VM this job backed up: its SMBIOS UUID is ...` | The job's VM was deleted and another created under its VMID; back the new VM up with a job of its own and remove it from this job |
 | `In-place recovery replaces VM ..., which is now named ...` | The VMID belongs to another VM now; restore as a new VM, or rename the VM back if it is the same one |
 | `the backup data is damaged: backup ... fails its CRC32C check` | The restore point's backup data is damaged on the repository; run `abr backup verify --id <chain>` to mark the damaged points, and restore from an earlier intact point |

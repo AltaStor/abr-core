@@ -527,7 +527,7 @@ class RestoreFileCommands:
     def size(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
         items = self._selection(self._volumes_of(self._session(deps, args.session)), args.paths)
-        body: dict[str, Any] = {"items": items, **({"seconds": args.seconds} if args.seconds else {})}
+        body: dict[str, Any] = {"items": items, **({"seconds": args.seconds} if args.seconds is not None else {})}
         counted = deps.context.api_client.post(f"{API}/sessions/{args.session}/size", json=body, timeout=SEARCH_TIMEOUT)
         if deps.context.output == "json":
             deps.context.print_output(counted)
@@ -545,6 +545,8 @@ class RestoreFileCommands:
             body["format"] = args.format
         if args.store:
             body["compression"] = "store"
+        if args.file and args.file != "-" and not args.extract:
+            self._refuse_existing(Path(args.file), force=bool(args.force))
         link = deps.context.api_client.post(f"{API}/sessions/{args.session}/downloads", json=body)
         if args.extract:
             result = self._extract(deps, link, Path(args.extract))
@@ -562,6 +564,11 @@ class RestoreFileCommands:
             exit_code=INVALID_STATE,
         )
 
+    @staticmethod
+    def _refuse_existing(target: Path, *, force: bool) -> None:
+        if target.exists() and not force:
+            raise _usage(f"{target} exists: give --force to replace it, or another --file", file=str(target))
+
     def _write(self, deps: CommandDependencies, link: Mapping[str, Any], file: str, *, force: bool) -> dict[str, Any]:
         written = 0
         if file == "-":
@@ -576,8 +583,7 @@ class RestoreFileCommands:
             sink.flush()
             return {"file": "-", "bytes": written, "format": link["format"]}
         target = Path(file)
-        if target.exists() and not force:
-            raise _usage(f"{target} exists: give --force to replace it, or another --file", file=str(target))
+        self._refuse_existing(target, force=force)
         partial = target.with_name(f".{target.name}.part")
         try:
             with deps.context.api_client.stream(link["url"], timeout=DOWNLOAD_TIMEOUT) as response, open(partial, "wb") as out:

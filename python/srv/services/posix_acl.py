@@ -205,8 +205,7 @@ def _items(top: Path) -> list[tuple[Path, bool]]:
 
 
 def _limited(acl: Acl, uid: int, perm: int) -> Acl:
-    """The ACL with the account's entry and the mask both set to perm, so no entry of the group class gets more."""
-    return acl.setting(USER, perm, uid).setting(MASK, perm)
+    return acl.setting(USER, perm, uid).setting(MASK, perm).setting(OTHER, 0)
 
 
 def _default_of(item: Path, access: Acl) -> Acl:
@@ -215,8 +214,7 @@ def _default_of(item: Path, access: Acl) -> Acl:
     return default_acl(item) or Acl(base)
 
 
-def _set_read(item: Path, folder: bool, uid: int) -> bool:
-    """Give the account Read on an item, Read & execute on a folder and on what is made in it, and nothing more."""
+def _set_read(item: Path, folder: bool, uid: int, *, setgid: bool = False) -> bool:
     changed = False
     access = access_acl(item)
     limited = _limited(access, uid, RX if folder else R)
@@ -229,7 +227,20 @@ def _set_read(item: Path, folder: bool, uid: int) -> bool:
         if limited_default != default_acl(item):
             _write(item, DEFAULT, limited_default)
             changed = True
+        if setgid:
+            changed |= _set_group_id(item)
     return changed
+
+
+def _set_group_id(folder: Path) -> bool:
+    try:
+        mode = stat.S_IMODE(os.lstat(folder).st_mode)
+        if mode & stat.S_ISGID:
+            return False
+        os.chmod(folder, mode | stat.S_ISGID)
+    except OSError as exc:
+        raise _failure(exc, folder, "change the mode of") from exc
+    return True
 
 
 # ---- sessions --------------------------------------------------------------------------------------------------------
@@ -295,7 +306,7 @@ def lock_problems(items: Iterable[tuple[Path, bool]], uid: int) -> list[str]:
             problems.append(f"{item}: what is made in it would let the share account write ({default.text()})")
         if status.st_uid != own:
             problems.append(f"{item}: it belongs to {_user_name(status.st_uid)}, not to {_user_name(own)}")
-        if folder and stat.S_IMODE(status.st_mode) & 0o027:
+        if stat.S_IMODE(status.st_mode) & 0o027:
             problems.append(f"{item}: its mode {stat.S_IMODE(status.st_mode):04o} lets the group write or others in")
     return problems
 
@@ -310,7 +321,7 @@ def lock_session(session: Path, share_account: str) -> LockReport:
     items = _items(session)
     changed = 0
     for item, folder in items:
-        changed += _set_read(item, folder, uid)
+        changed += _set_read(item, folder, uid, setgid=True)
     problems = lock_problems(items, uid)
     if problems:
         shown = "; ".join(problems[:3]) + (f"; and {len(problems) - 3} more" if len(problems) > 3 else "")
@@ -365,9 +376,15 @@ def _release(item: Path, folder: bool, uid: int) -> bool:
 
 def _without_account(acl: Acl, uid: int, widest: int) -> Acl:
     released = acl.without(USER, uid)
-    if not released.named():
-        return released.without(MASK)
-    return released.setting(MASK, released.group_class() & widest)
+    if released.named():
+        return released.setting(MASK, released.group_class() & widest)
+
+    mask = released.get(MASK)
+    group = released.get(GROUP_OBJ)
+    released = released.without(MASK)
+    if group is None:
+        return released
+    return released.setting(GROUP_OBJ, group.perm & (mask.perm if mask else RWX) & widest)
 
 
 # ---- the folders above a repository ----------------------------------------------------------------------------------

@@ -98,9 +98,12 @@ abr repo add --name NAS --type smb --address '\\files01\AbrBackups' \
 ```
 
 Both passwords are stored encrypted and never shown; without the variables the command asks for them. An existing
-repository gets its host account with `abr repo edit --name NAS --host-user 'CORP\abr-hosts'`, and the sessions it
-holds already are then locked in the background. `abr repo edit --name NAS --no-host-user` removes the host account:
-the hypervisors use the repository's account again, new sessions are not locked, and the locked ones stay locked.
+repository gets its host account with `abr repo edit --name NAS --host-user 'CORP\abr-hosts'`, and the sessions it holds
+already are then locked in the background. `abr repo edit --name NAS --no-host-user` removes the host account: the
+hypervisors use the repository's account again, new sessions are not locked, and the restore points no longer show a
+lock state: the sessions keep the ACL entries that limit the former host account, but the hosts no longer use it, so
+nothing protects them. A host account given again, the same or another, locks every session again for it in the
+background.
 
 ### The repository check
 
@@ -154,13 +157,17 @@ belongs to the service account, and POSIX ACLs decide what the share account may
   Such a folder of another owner is refused with the `setfacl` command that opens it.
 - For each Hyper-V or Proxmox VE backup the server makes the session folder setgid 2770, with ACL entries that let the
   share account write into it and into what it makes there. Once the manifest is written it limits the account to
-  Read on every item, which leaves folders 2750 and files 0640, as the server's own tools want them.
+  Read on every item and others to nothing, which leaves folders 2750 and files 0640, as the server's own tools want
+  them. A session the server writes itself (a VMware backup, a backup copy, a synthetic full) is locked the same way.
 
-`protect on` first checks that the file system keeps POSIX ACLs, and after the move runs the share check below; a
-share that fails it is put back as it was. `protect off` moves the share back and takes every entry of the share
-account off the folders, with a warning that the account may change and delete every backup again. Both are refused
-while a session uses the repository. `abr repo share show` has a PROTECTED column, `abr repo share del` takes the
-account's entries off before the account goes, and the server puts a protected share back in its mode when it starts.
+`protect on` first checks that the file system keeps POSIX ACLs, and after the move runs the share check below; a share
+that fails it is put back as it was. `protect off` moves the share back and takes every entry of the share account off
+the folders, with a warning that the account may change and delete every backup again, and the restore points no longer
+show a lock state until `protect on` locks the sessions again. The folders are left no wider than 0750 and the files
+than 0640, so the backups written while the share was protected still verify and restore. Both are refused while a
+session uses the repository. `abr repo share show` has a PROTECTED column, `abr repo share del` and removing the package
+take the account's entries off before the account goes, leaving the same modes, and the server puts a protected share
+back in its mode when it starts.
 
 ### The share check
 
@@ -184,12 +191,24 @@ must then read it and be refused an overwrite, a delete, a rename, a new file an
 For a repository on another server, right after the server makes the session folder it adds one ACL entry that gives
 the host account Modify on the folder and everything made in it, sending the DACL alone. Once the manifest is written,
 it walks the session, limits every entry of the host account on each item to Read & execute, takes ownership of each
-item as the repository account, and reads everything back. A lock costs four calls an item, 150 to 200 ms an item on
-Samba 4.22 and Windows Server 2025; a session holds two files a disk and the manifest files.
+item as the repository account, and reads everything back. Each item also gets an entry, ahead of all others, that
+denies the host account every right to change it: an entry of a group the host account is in, such as Everyone or
+Authenticated Users, would otherwise give it write on the session, whenever an administrator adds it to the
+repository's folder. Entries of other accounts and groups stay as they are. The read-back refuses an item without that
+entry ahead of every entry that gives write. Then the host account tries to write a file into each folder above the
+session, up to the repository's folder: a group entry there would let it rename or delete the folders the backup is
+found by, so the lock is recorded as failed, naming the folder, until the group gets no more than Read & execute
+there. A lock costs four calls an item and one a folder above it, 150 to 200 ms an item on Samba 4.22 and Windows
+Server 2025; a session holds two files a disk and the manifest files.
 
 Sessions the server writes itself (VMware backups, backup copies, synthetic fulls) are never opened for the
 hypervisors. The server wakes the background pass as soon as such a session, or one `abr backup import` takes in, is
 recorded; the pass locks it and records it as locked.
+
+`abr backup import` registers a chain where it lies. A session whose folder is outside the repository's folder, such
+as one of another repository, is not locked: the lock would change files the repository's hosts never reach. Its
+restore point is recorded `failed` with that reason, the background pass leaves it alone, and `abr repo info` counts
+it apart. Copy the chain into the repository's folder and import it from there to have it locked.
 
 `abr backup info` shows the SESSION LOCK of each restore point: `locked`, or `failed` with the reason. A lock that
 fails keeps the backup, and the session ends with the warning `session_lock_failed`. The server tries every session

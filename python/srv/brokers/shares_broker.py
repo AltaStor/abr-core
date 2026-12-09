@@ -612,7 +612,12 @@ def _acl_entries(path: Path, name: str) -> list[tuple[int, int, int]] | None:
 def _without_user(entries: list[tuple[int, int, int]], uid: int, widest: int) -> list[tuple[int, int, int]]:
     kept = [entry for entry in entries if (entry[0], entry[2]) != (ACL_USER, uid)]
     if not any(tag in (ACL_USER, ACL_GROUP) for tag, _perm, _ident in kept):
-        return [entry for entry in kept if entry[0] != ACL_MASK]
+        mask = next((perm for tag, perm, _ident in kept if tag == ACL_MASK), 0o7)
+        return [
+            (tag, perm & mask & widest if tag == ACL_GROUP_OBJ else perm, ident)
+            for tag, perm, ident in kept
+            if tag != ACL_MASK
+        ]
     group_class = 0
     for tag, perm, _ident in kept:
         if tag in (ACL_USER, ACL_GROUP_OBJ, ACL_GROUP):

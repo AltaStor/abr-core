@@ -129,21 +129,63 @@ def validate_chain(points: list[dict[str, Any]]) -> None:
             "The chain holds only a full backup with no incrementals, so a synthetic full would copy it unchanged"
         )
 
-    identities = None
-    for point in points:
-        disks = _artifact_disks(point)
-        if not disks:
+    held = [_point_disks(point) for point in points]
+    if any(identity.startswith("index:") for disks in held for identity in disks):
+        for point, disks in zip(points[1:], held[1:]):
+            if set(disks) != set(held[0]):
+                raise SyntheticFullValidationError(
+                    f"Restore point {point.get('id')} describes different disks than the full backup it chains onto"
+                )
+        return
+    for identity, disk in held[-1].items():
+        position = len(points) - 1
+        while (
+            position > 0
+            and _same_disk(disk, held[position].get(identity))
+            and not starts_disk_chain(held[position][identity])
+        ):
+            position -= 1
+        earlier = held[position].get(identity)
+        if earlier is None:
             raise SyntheticFullValidationError(
-                f"Restore point {point.get('id')} records no backup artifacts to merge"
+                f"Disk {_disk_name(disk, identity)} of restore point {points[-1].get('id')} is missing from restore "
+                f"point {points[position].get('id')} and no later backup of it holds the whole disk, so its chain "
+                "cannot be merged; the next active full starts it again"
             )
-        current = {_disk_identity(disk, position) for position, disk in enumerate(disks)}
-        if identities is None:
-            identities = current
-            continue
-        if current != identities:
+        if not _same_disk(disk, earlier):
             raise SyntheticFullValidationError(
-                f"Restore point {point.get('id')} describes different disks than the full backup it chains onto"
+                f"Disk {_disk_name(disk, identity)} of restore point {points[-1].get('id')} is another disk than the "
+                f"one restore point {points[position].get('id')} holds under that name, and no later backup of it "
+                "holds the whole disk, so its chain cannot be merged; the next active full starts it again"
             )
+
+
+def _point_disks(point: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    disks = _artifact_disks(point)
+    if not disks:
+        raise SyntheticFullValidationError(f"Restore point {point.get('id')} records no backup artifacts to merge")
+    return {_disk_identity(disk, position): disk for position, disk in enumerate(disks)}
+
+
+def _disk_uuid(disk: dict[str, Any]) -> str:
+    value = str(disk.get("uuid") or "").strip().lower()
+    return "" if value in ("n/a", "none", "null", "unknown") else value
+
+
+def _same_disk(newest: dict[str, Any], earlier: dict[str, Any] | None) -> bool:
+    if earlier is None:
+        return False
+    first, second = _disk_uuid(newest), _disk_uuid(earlier)
+    return not (first and second and first != second)
+
+
+def _disk_name(disk: dict[str, Any], identity: str) -> str:
+    return str(disk.get("disk_label") or disk.get("drive") or disk.get("abr_backup_name") or identity)
+
+
+def disks_of_newest(points: list[dict[str, Any]], merges: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    order = {_disk_identity(disk, position): position for position, disk in enumerate(_artifact_disks(points[-1]))}
+    return sorted((merge for merge in merges if merge["identity"] in order), key=lambda merge: order[merge["identity"]])
 
 
 def starts_disk_chain(disk: dict[str, Any]) -> bool:
@@ -384,6 +426,24 @@ def _hypervisor_kind(task: dict[str, Any], manifest: dict[str, Any]) -> str:
     )
 
 
+def chain_storage_layout(task: dict[str, Any]) -> str:
+    from python.srv.core.mongo_db_wrapper import JOBS
+    from python.srv.plugins.hyperv import hyperv_backup
+    from python.srv.plugins.pve import pve_backup
+    from python.srv.plugins.vcenter.vcenter_backup import _job_storage_layout
+
+    by_kind = {
+        pve_backup.HYPERVISOR_KIND: pve_backup.STORAGE_LAYOUT,
+        hyperv_backup.HYPERVISOR_KIND: hyperv_backup.STORAGE_LAYOUT,
+    }
+    job = JOBS.get(str(task.get("job_id") or ""))
+    copies = isinstance(job, dict) and str(job.get("job_type") or "") == "backup-copy"
+    kind = _hypervisor_kind(task, {})
+    if not copies and kind in by_kind:
+        return by_kind[kind]
+    return _job_storage_layout(task, starts_new_chain=True)
+
+
 def _nothing_to_merge(job: dict[str, Any] | None, parameters: dict[str, Any], points: list[dict[str, Any]]) -> bool:
     return (
         isinstance(job, dict)
@@ -399,7 +459,6 @@ def run_synthetic_full(
 ) -> dict[str, Any]:
     from python.srv.plugins.vcenter.vcenter_backup import (
         _dir_size_bytes,
-        _job_storage_layout,
         _resolve_backup_storage_layout,
         _resolve_compression_level,
         _resolve_encryption_settings,
@@ -459,10 +518,10 @@ def run_synthetic_full(
             "vm_external_id": vm_id,
         }
     validate_chain(points)
-    merges = build_disk_merges(points)
+    merges = disks_of_newest(points, build_disk_merges(points))
 
     vm_name = str(points[-1].get("vm_name") or parameters.get("vm_name") or vm_id)
-    storage_layout = _job_storage_layout(task, starts_new_chain=True)
+    storage_layout = chain_storage_layout(task)
     destination_root, task_root, destination_path = _resolve_backup_storage_layout(
         task=task,
         vm_name=vm_name,

@@ -38,6 +38,7 @@ from typing import Any, Callable, NamedTuple
 
 from ...core.mongo_db_wrapper import HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV
 from ...core.storage_tool import (
+    STORAGE_LAYOUT_BY_NAME,
     StorageToolError,
     apply_repository_immutability,
     describe_bytes,
@@ -93,6 +94,7 @@ logger = logging.getLogger(__name__)
 
 WORKER_MODE = "hyperv-abr-vhdx-tool"
 HYPERVISOR_KIND = "hyper-v"
+STORAGE_LAYOUT = STORAGE_LAYOUT_BY_NAME
 
 ProgressCallback = Callable[[dict[str, object]], None] | None
 
@@ -674,7 +676,7 @@ def run_hyperv_backup(
     except vhdx_tool.VhdxToolError as exc:
         raise HyperVBackupError(str(exc)) from exc
     destination_root, task_root, abr_path = _resolve_backup_storage_layout(
-        task=task, vm_name=vm_name, parameters=parameters, repository=repository
+        task=task, vm_name=vm_name, parameters=parameters, repository=repository, layout=STORAGE_LAYOUT
     )
     _make_task_root(repository, task_root)
     _remove_left_session_data(task, repository, progress_callback)

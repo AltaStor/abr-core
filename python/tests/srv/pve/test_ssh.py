@@ -8,6 +8,7 @@ import hashlib
 import socket
 import stat
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -96,6 +97,30 @@ class NodeShellTests(unittest.TestCase):
             port = listener.getsockname()[1]
         with self.assertRaisesRegex(SshUnreachableError, f"SSH to 127.0.0.1:{port} cannot be reached"):
             NodeShell("127.0.0.1", port=port, password="x").connect()
+
+    @unittest.skipUnless(hasattr(socket, "TCP_USER_TIMEOUT"), "TCP_USER_TIMEOUT is Linux only")
+    def test_a_connection_whose_node_stops_answering_is_given_up_after_the_connect_timeout(self):
+        shell = self.shell(timeout=7)
+        shell.run("true")
+
+        sock = shell._transport.sock
+        self.assertEqual(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT), 7000)
+
+    def test_a_connection_given_up_while_the_node_takes_a_command_names_the_node_and_why(self):
+        shell = self.shell()
+        shell.run("true")
+        answer = threading.Event()
+        self.addCleanup(answer.set)
+        self.node.check_channel_exec_request = lambda channel, command: answer.wait(10) and False
+        threading.Timer(0.3, shell._transport.sock.shutdown, (socket.SHUT_RDWR,)).start()
+
+        with self.assertRaises(SshUnreachableError) as raised:
+            shell.run("true")
+
+        self.assertEqual(
+            str(raised.exception),
+            "The SSH connection to 127.0.0.1 broke while running true: the node closed the connection or stopped answering",
+        )
 
     # ---- commands ---------------------------------------------------------------------------------------------------
 

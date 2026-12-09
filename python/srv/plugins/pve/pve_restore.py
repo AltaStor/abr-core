@@ -644,10 +644,10 @@ def what_is_left(cluster: PveNode, node: str, vmid: str, why: str) -> str:
             str(item.get("volid"))
             for storage in cluster.image_storages(node)
             for item in cluster.api.get(
-                f"/nodes/{quote(node, safe='')}/storage/{quote(storage, safe='')}/content", vmid=vmid
+                f"/nodes/{quote(node, safe='')}/storage/{quote(storage, safe='')}/content", content="images", vmid=vmid
             )
             or []
-            if item.get("volid") and str(item.get("vmid") or "") == str(vmid)
+            if item.get("volid") and item.get("content") == "images" and str(item.get("vmid") or "") == str(vmid)
         )
     except PveApiError:
         return by_hand
@@ -878,13 +878,19 @@ def _check_nbd_devices(shell: NodeShell, node: str) -> None:
         )
 
 
-def _check_bridges(cluster: PveNode, node: str, adapters: list[dict[str, Any]]) -> None:
+def _check_bridges(cluster: PveNode, node: str, adapters: list[dict[str, Any]], *, in_place: bool = False) -> None:
     bridges = set(cluster.bridges(node))
+    known = ", ".join(sorted(bridges)) or "its bridges"
     for adapter in adapters:
         if adapter["target_network"] and adapter["target_network"] not in bridges:
+            fix = (
+                f"add the bridge to the node, or restore the VM as a new VM and map the adapter to one of {known}"
+                if in_place
+                else f"map it to one of {known}"
+            )
             raise PveRestoreError(
                 f"Network adapter {adapter['label']} would land on bridge {adapter['target_network']}, which node "
-                f"{node} does not have; map it to one of {', '.join(sorted(bridges)) or 'its bridges'}"
+                f"{node} does not have; {fix}"
             )
 
 
@@ -1074,6 +1080,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         raise PveRestoreError(f"{source_name} ({source_vmid}) is locked ({current['lock']}) by PVE")
                     target_vmid = source_vmid
                     storages = disk_targets(disks, parameters, current)
+                    _check_bridges(cluster, node, adapter_targets(vm_config, {}), in_place=True)
                 else:
                     node = str(parameters.get("target_host_name") or parameters.get("target_host") or "")
                     online = {

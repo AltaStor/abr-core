@@ -35,6 +35,7 @@ from ..core.share_accounts import account_parts
 READ_EXECUTE = 0x1200A9
 MODIFY = 0x1301BF
 FULL_CONTROL = 0x1F01FF
+WRITE_RIGHTS = FULL_CONTROL & ~READ_EXECUTE
 DACL_ONLY = "--set-security-info=4"
 SID_PATTERN = re.compile(r"S-1-\d+(?:-\d+)+")
 
@@ -162,13 +163,31 @@ def opened(descriptor: SecurityDescriptor, host_sid: str) -> SecurityDescriptor:
     return SecurityDescriptor(None, None, flags, [entry, *(ace for ace in descriptor.aces if ace != entry)])
 
 
+def locking_entry(host_sid: str) -> Ace:
+    return Ace("D", "", f"0x{WRITE_RIGHTS:x}", sid=host_sid)
+
+
+def _denies_write(ace: Ace, host_sid: str) -> bool:
+    flags = [ace.flags[index : index + 2] for index in range(0, len(ace.flags), 2)]
+    return ace.kind == "D" and ace.sid == host_sid and "IO" not in flags and ace.mask & WRITE_RIGHTS == WRITE_RIGHTS
+
+
+def _is_locking_entry(ace: Ace, host_sid: str) -> bool:
+    return ace.kind == "D" and ace.sid == host_sid and not ace.flags and ace.mask == WRITE_RIGHTS
+
+
 def locked(descriptor: SecurityDescriptor, host_sid: str, *, session_folder: bool) -> SecurityDescriptor | None:
-    """The DACL with every allow entry of the host limited to Read & execute, or None when it is so already.
+    """The DACL with an entry first that denies the host write, and every allow entry of the host limited to Read &
+    execute, or None when it is so already.
 
     On the session folder itself the host's own entries go, the one that opened it among them: what the folder
     inherits from the chain folder still lets the host read it."""
-    aces: list[Ace] = []
-    for ace in descriptor.aces:
+    current = descriptor.aces
+    first = current[0] if current and _is_locking_entry(current[0], host_sid) else locking_entry(host_sid)
+    aces: list[Ace] = [first]
+    for ace in current:
+        if _is_locking_entry(ace, host_sid):
+            continue
         if ace.allows(host_sid):
             if session_folder and not ace.inherited:
                 continue
@@ -179,7 +198,7 @@ def locked(descriptor: SecurityDescriptor, host_sid: str, *, session_folder: boo
                 ace = replace(ace, rights=f"0x{mask:x}")
         if ace not in aces:
             aces.append(ace)
-    if aces == descriptor.aces:
+    if aces == current:
         return None
     return SecurityDescriptor(None, None, list(descriptor.dacl_flags), aces)
 
@@ -191,6 +210,12 @@ def lock_problems(descriptor: SecurityDescriptor, host_sid: str, core_sid: str |
         for ace in descriptor.aces
         if ace.allows(host_sid) and ace.mask & ~READ_EXECUTE
     ]
+    first_write = next(
+        (index for index, ace in enumerate(descriptor.aces) if ace.kind != "D" and ace.mask & WRITE_RIGHTS), None
+    )
+    denied = next((index for index, ace in enumerate(descriptor.aces) if _denies_write(ace, host_sid)), None)
+    if denied is None or (first_write is not None and first_write < denied):
+        problems.append("no entry ahead of the others denies the host account write, as a group entry may give it")
     if core_sid and descriptor.owner != core_sid:
         problems.append(f"it is owned by {descriptor.owner or 'nobody'}, not by the repository's account")
     return problems
@@ -472,6 +497,43 @@ def write_probe(acl: Smbcacls, folder: Path) -> ProbeRefusal | None:
     name = f"abr-write-probe-{secrets.token_hex(4)}"
     remote = "\\".join(part for part in (acl.access.remote_path(folder), name) if part)
     return smbclient(acl, f'put "{source}" "{remote}"; del "{remote}"', f"The write probe into {acl.label(folder)}")
+
+
+def host_write_problems(
+    core: Smbcacls, host: Smbcacls, session: Path, host_name: str, checked: dict[str, str] | None = None
+) -> list[str]:
+    checked = {} if checked is None else checked
+    if checked.get(""):
+        raise SmbAclError(checked[""])
+    source = scratch_file(host)
+    root = host.access.root
+    problems: list[str] = []
+    folder = Path(session).resolve().parent
+    while True:
+        key = str(folder)
+        if key not in checked:
+            name = f"abr-write-probe-{secrets.token_hex(4)}"
+            label = host.label(folder)
+            remote = "\\".join(part for part in (host.access.remote_path(folder), name) if part)
+            refusal = smbclient(host, f'put "{source}" "{remote}"', f"The host account's write check on {label}")
+            if refusal is None:
+                left = smbclient(core, f'del "{remote}"', f"Deleting the write check from {label}")
+                checked[key] = f"it can write into {label}" + (
+                    f" (its check file {name} is left there: delete it)" if left is not None else ""
+                )
+            elif refusal.stage == "write" and refusal.status == "NT_STATUS_ACCESS_DENIED":
+                checked[key] = ""
+            else:
+                reason = f"the host account {host_name} could not be checked on {label} ({refusal.status})"
+                if refusal.stage in ("logon", "share"):
+                    checked[""] = reason
+                raise SmbAclError(reason)
+        if checked[key]:
+            problems.append(checked[key])
+        if folder == root or root not in folder.parents:
+            break
+        folder = folder.parent
+    return problems
 
 
 def is_open(descriptor: SecurityDescriptor, host_sid: str) -> bool:

@@ -187,16 +187,14 @@ def vm_network_adapters(vm_id: str, config: Mapping[str, Any]) -> list[dict[str,
 def restore_metadata(vm_id: str, name: str, node: str, config: Mapping[str, Any]) -> dict[str, Any]:
     """What a restore offers of a VM, in the terms the restore wizard uses for every platform, with its PVE config."""
     os_type = str(config.get("ostype") or "")
-    memory = parse_property_string(str(config.get("memory") or ""), "current").get("current", "")
-    cores = int(config.get("cores") or 1) * int(config.get("sockets") or 1)
     return {
         "vmid": str(vm_id),
         "name": name,
         "node": node,
         "source_host": node,
         "firmware": "efi" if config.get("bios") == "ovmf" else "bios",
-        "num_cpu": int(config.get("vcpus") or cores),
-        "memory_mb": int(memory) if memory.isdigit() else 512,
+        "num_cpu": config_cpu_count(config) or 1,
+        "memory_mb": config_memory_mb(config) or 512,
         "guest_os": GUEST_OS.get(os_type, os_type),
         "config": dict(config),
         "network_adapters": [
@@ -211,6 +209,25 @@ def restore_metadata(vm_id: str, name: str, node: str, config: Mapping[str, Any]
             for adapter in vm_network_adapters(str(vm_id), config)
         ],
     }
+
+
+def config_cpu_count(config: Mapping[str, Any]) -> int:
+    if not config:
+        return 0
+    try:
+        return int(config.get("vcpus") or 0) or int(config.get("cores") or 1) * int(config.get("sockets") or 1)
+    except (TypeError, ValueError):
+        return 0
+
+
+def config_memory_mb(config: Mapping[str, Any]) -> int:
+    if not config:
+        return 0
+    value = str(config.get("memory") or "").strip()
+    if not value:
+        return 512
+    current = parse_property_string(value, "current").get("current", "")
+    return int(current) if current.isdigit() else 0
 
 
 def agent_enabled(config: Mapping[str, Any]) -> bool:
@@ -558,8 +575,8 @@ class PveNode(Hypervisor):
             "vm_id": vm_id,
             "name": str(config.get("name") or item.get("name") or f"VM {vm_id}"),
             "power_state": str(item.get("status") or ""),
-            "num_cpu": int(item.get("maxcpu") or 0),
-            "memory_mb": int(item.get("maxmem") or 0) // (1 << 20),
+            "num_cpu": config_cpu_count(config) or int(item.get("maxcpu") or 0),
+            "memory_mb": config_memory_mb(config) or int(item.get("maxmem") or 0) // (1 << 20),
             "guest_os": GUEST_OS.get(os_type, os_type),
             "os_type": os_type,
             "ip_address": ip_address,
