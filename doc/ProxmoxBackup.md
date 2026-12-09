@@ -143,6 +143,8 @@ Before vzdump starts, the backup server checks the room on the fleecing storage.
 disks for the fleecing images on thick LVM, and on ZFS unless the storage is sparse, so a backup needs that much free
 there. On other storages the images grow only with what the guest overwrites during the backup: with less room than the
 VM's disks a backup starts with a warning, and below `ALTASTOR_PVE_FLEECING_MIN_FREE_MIB` it does not start.
+The run file names the fleecing storage, and before vzdump creates the images of the run, the provider removes the VM's
+images there that a killed vzdump left without recording them in the VM's config, which PVE itself never removes.
 
 One vzdump runs at a time on a node: PVE holds a lock per node, so the backups of a job that land on one node wait for
 each other. The task runs in PVE and does not depend on the backup server. Its UPID is kept with the session, so a
@@ -358,6 +360,7 @@ task takes them, and then in the processes that use them.
 | `presented SSH host key ..., which is not one of its own host keys` | The node's SSH host key changed outside the cluster's records; check the node, then set the cluster up again |
 | `PVE no longer had the dirty bitmap of ...` | Expected after the VM was restarted or stopped, or migrated with its disks moved to another storage: those disks were backed up in full |
 | `lvcreate ... vm-<vmid>-fleece-0 ... already exists`, after `Block device drive-...-fleecing is in use` in the PVE task log | A vzdump task of the VM was killed outright (SIGKILL, out of memory) and left its fleecing images attached to the VM, which PVE's own clean-up does not detach for a backup provider. Unlock the VM (`qm unlock <vmid>`) and stop and start it; the next backup removes the images |
+| `lvcreate ... vm-<vmid>-fleece-0 ... already exists`, without `is in use` in the PVE task log, or `left-over fleecing image ... was not removed` | A vzdump task of the VM was killed between allocating its fleecing images and recording them in the VM's config, so PVE never removes them; also left by a removed VM whose VMID came back. Each backup removes the VM's unrecorded images on its fleecing storage before vzdump starts; a node with abr-pve-backup before 1.0.13, an image the warning names, or images on a storage the job no longer uses need `pvesm free <storage>:vm-<vmid>-fleece-<n>` on the node, for each `vm-<vmid>-fleece-<n>` that `pvesm list <storage> --vmid <vmid>` shows and the VM's config does not name |
 | `Fleecing storage ... has ... free` | Free room on that storage, or give the job another one |
 | `All ... kernel NBD devices of node ... are in use` | Too many restores at once on that node, or other NBD users; run the restore when one has ended |
 | `NBD device(s) ... on node ... are still attached` | A restore task was killed and the node helper could not release its device: run the `nbd-client -d` command the message gives, as root on the node. Until then LVM commands on the node may hang on the device |

@@ -170,6 +170,12 @@ All notable changes to this project are documented in this file.
   The node helper now releases the devices of such a run and unlocks its VM, which the session then removes, and a
   device it cannot release is named with the command that does.
   Needs abr-pve-backup 1.0.9.
+- A Proxmox VE backup whose vzdump task was killed after it allocated its fleecing images and before it recorded them
+  in the VM's config made every later backup of the VM fail with `lvcreate ... vm-<vmid>-fleece-0 ... already exists`,
+  also after the documented unlock and restart, and so did the first backup of a new VM that got the same VMID
+  The run file now names the fleecing storage, and the provider frees the VM's images there that the VM's
+  config neither records nor uses before vzdump allocates its own.
+  Needs abr-pve-backup 1.0.13.
 - A Proxmox VE backup in progress gave no `processed_bytes` or `transferred_bytes` until it ended (ABR-694).
   Its session now says what it has read and stored so far, as a VMware or Hyper-V one does: a disk in a full backup
   counts its percent of its size, a disk that is done the bytes the provider reported for it, and what is stored is

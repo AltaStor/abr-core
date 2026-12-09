@@ -277,12 +277,18 @@ class RunFileTests(unittest.TestCase):
                 compression=5,
                 immutability={"mode": "governance", "retention_days": 7},
                 now=now,
+                fleecing_storage="local-lvm",
             )
         self.assertEqual((run["format"], run["version"], run["kind"], run["vmid"]), ("abr-pve-run", 1, "backup", 9002))
         self.assertEqual((run["created"], run["expires"]), ("2026-11-20T10:00:00Z", "2026-11-20T11:00:00Z"))
         self.assertEqual(
             run["options"],
-            {"compression": 5, "parallel_disks": 4, "immutability": {"mode": "governance", "retention_days": 7}},
+            {
+                "compression": 5,
+                "parallel_disks": 4,
+                "immutability": {"mode": "governance", "retention_days": 7},
+                "fleecing_storage": "local-lvm",
+            },
         )
         self.assertEqual(
             run["disks"],
@@ -700,6 +706,7 @@ class SessionTests(unittest.TestCase):
         run = cluster.shell_.written["/run/abr/backup-9002.json"]
         self.assertEqual(sorted(run["disks"]), ["drive-efidisk0", "drive-scsi0", "drive-tpmstate0-backup"])
         self.assertEqual((run["task_user"], run["repository"]["path"]), ("abr@pve!altastor-inv1", "pve/web/task-1"))
+        self.assertEqual(run["options"]["fleecing_storage"], "local-lvm")
         self.assertNotIn("secrets", run)
         self.assertEqual(cluster.shell_.offered, {"backup-9002": {"secret_key": "s3-secret"}})
         self.assertTrue(cluster.shell_.offers[0].closed)
@@ -1346,6 +1353,7 @@ class BandwidthTests(unittest.TestCase):
         self.assertEqual((limited["options"]["bwlimit"], limited["options"]["parallel_disks"]), (90, 1))
         self.assertEqual((tiny["options"]["bwlimit"], tiny["options"]["parallel_disks"]), (1, 1))
         self.assertNotIn("bwlimit", free["options"])
+        self.assertNotIn("fleecing_storage", free["options"])
         self.assertEqual(free["options"]["parallel_disks"], int(ENV.get("ALTASTOR_PVE_PARALLEL_DISKS", 4)))
 
     def test_the_job_option_takes_whole_mib_per_second_and_0_removes_it(self):

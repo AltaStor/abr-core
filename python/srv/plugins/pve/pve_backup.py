@@ -310,6 +310,7 @@ def build_run_file(
     now: datetime,
     bandwidth_limit: int | None = None,
     sizes: dict[str, int] | None = None,
+    fleecing_storage: str = "",
 ) -> dict[str, Any]:
     parallel = 1 if bandwidth_limit else env_int("ALTASTOR_PVE_PARALLEL_DISKS")
     options: dict[str, Any] = {"compression": int(compression), "parallel_disks": parallel}
@@ -317,6 +318,9 @@ def build_run_file(
         options["immutability"] = immutability
     if bandwidth_limit:
         options["bwlimit"] = max(int(bandwidth_limit), 1)
+    # The provider frees the fleecing images there that a killed vzdump left without recording them in the VM's config.
+    if fleecing_storage:
+        options["fleecing_storage"] = fleecing_storage
     stamp = "%Y-%m-%dT%H:%M:%SZ"
     return {
         "format": "abr-pve-run",
@@ -1619,6 +1623,7 @@ def _start(
         now=datetime.now(timezone.utc),
         bandwidth_limit=parameters.get("pve_bandwidth_limit"),
         sizes=exported_sizes(disks, previous if incremental else None, bitmaps),
+        fleecing_storage=fleecing,
     )
     # The secrets stay out of the run file: the node helper keeps them in memory and hands them to the task alone. A
     # run without any says so with an empty set.
