@@ -264,11 +264,12 @@ one fails its CRC32C check the session says the backup data is damaged, names th
 point, and gives PVE's own message after it.
 
 **In place** (`abr restore start --in-place --force`) restores over the VM itself, keeping its VMID, MAC addresses and
-SMBIOS uuid, with each disk on the storage the VM keeps it on now. The VM is turned off first. It is refused, with the
-VM left as it is, when the node lacks a bridge one of the VM's network adapters was backed up on (the restored VM could
-not start), while the VM is protected or locked, and when the VM with the backup's VMID is no longer named as it was at
-the backup, unless it is the empty shell a failed in-place restore leaves (no name and no disks, and nothing else than
-its memory, or the backup's SMBIOS uuid). PVE removes the VM's drives and replaces its whole configuration (name, CPU,
+SMBIOS uuid, with each disk on the storage the VM keeps it on now. Each storage needs free room for the VM's disks on it
+once, since PVE removes them before it writes the restored ones. The VM is turned off first. It is refused, with the VM
+left as it is, when the node lacks a bridge one of the VM's network adapters was backed up on (the restored VM could not
+start), while the VM is protected or locked, and when the VM with the backup's VMID is no longer named as it was at the
+backup, unless it is the empty shell a failed in-place restore leaves (no name and no disks, and nothing else than its
+memory, or the backup's SMBIOS uuid). PVE removes the VM's drives and replaces its whole configuration (name, CPU,
 memory, network, options, hardware) with an empty one before it writes the restored ones. The server saves the
 configuration before the restore, and when PVE's restore task fails it puts it back, all but the drives and the boot
 order, each setting it can: the session says what was put back, names whatever was not with its value and PVE's reason

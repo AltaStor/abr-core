@@ -11161,18 +11161,9 @@ def _ensure_restore_target_capacity(
     datastore: dict[str, Any],
     restore_mode: str,
     disk_provisioning: str | None = None,
+    *,
+    original_removed_first: bool = False,
 ) -> None:
-    """Hard-reject only when we KNOW the datastore can't fit the restore —
-    unknown capacity (a datastore whose free_bytes hasn't been reported, or a
-    source disk whose capacity wasn't recorded) is never enough evidence to
-    block, since thin-provisioned disks routinely use far less than their
-    declared capacity. In-place restore needs a full second copy of the VM's
-    disks to coexist with the still-live original until the swap completes,
-    so it's checked against 2x the required size rather than 1x — free_bytes
-    already excludes the original's own footprint, so this is a deliberate
-    safety margin (thin-disk growth during write, buffer before the original
-    is destroyed), not a strict minimum.
-    """
     requirements: list[int | None] = []
     thin_target = False
     host_measured = False
@@ -11188,7 +11179,8 @@ def _ensure_restore_target_capacity(
     required = (
         sum(requirements) if requirements and all(value is not None for value in requirements) else None
     )
-    required_total = None if required is None else required * (2 if restore_mode == "in_place" else 1)
+    second_copy = restore_mode == "in_place" and not original_removed_first
+    required_total = None if required is None else required * (2 if second_copy else 1)
     free_bytes = _safe_int(datastore.get("free_bytes"))
     _ensure(
         required_total is None or free_bytes is None or free_bytes >= required_total,
@@ -11208,6 +11200,9 @@ def _ensure_restore_target_capacity(
         + (
             " — an in-place restore needs room for a full second copy of the VM's disks "
             "while the original stays live during the swap"
+            if second_copy
+            else " — Proxmox VE removes the VM's disks before it writes the restored ones, so an in-place restore "
+            "needs room for them once"
             if restore_mode == "in_place"
             else ""
         ),
@@ -12501,7 +12496,13 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
             and _restore_disk_target_name(disk, position, disk_target_by_index, datastore_placement, target_datastore_name) == target_name
         ]
         if landing:
-            _ensure_restore_target_capacity(landing, target_datastore, restore_mode, disk_provisioning)
+            _ensure_restore_target_capacity(
+                landing,
+                target_datastore,
+                restore_mode,
+                disk_provisioning,
+                original_removed_first=str(target_inventory.get("kind") or "") == "proxmox-ve",
+            )
 
     if restore_mode == "in_place":
         target_vm_name = str(source_vm.get("name") or point.get("vm_name") or "").strip()
