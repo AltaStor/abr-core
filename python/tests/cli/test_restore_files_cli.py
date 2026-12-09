@@ -208,6 +208,20 @@ class CommandTests(CliCase):
         self.assertIn("/nginx/nginx.conf", out)
         self.assertIn("the time limit", err)
 
+    def test_size_sends_the_seconds_it_is_given_zero_included(self) -> None:
+        for seconds, sent in (("0", {"seconds": 0}), ("5", {"seconds": 5}), (None, {})):
+            with self.subTest(seconds=seconds):
+                client = FakeApiClient()
+                client.post = lambda path, json=None, params=None, timeout=None, client=client: (
+                    client.calls.append(("POST", path, json, timeout))
+                    or {"files": 1, "folders": 0, "links": 0, "others": 0, "bytes": 1, "unreadable": 0,
+                        "complete": True, "seconds": 0.1}
+                )
+                argv = ["restore", "files", "size", "--session", "s-1", "/etc"] + (["--seconds", seconds] if seconds else [])
+                self.run_cli(argv, client, "json")
+                post = next(call for call in client.calls if call[0] == "POST")
+                self.assertEqual({key: post[2][key] for key in ("seconds",) if key in post[2]}, sent)
+
     def test_sessions_show_what_holds_each_one(self) -> None:
         client = FakeApiClient()
         downloading = session()

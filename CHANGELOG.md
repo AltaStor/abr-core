@@ -168,6 +168,8 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `abr restore files size --seconds 0` left the limit out of the request and counted with the default one; it is now
+  refused as `find --seconds 0` is.
 - `abr restore files get --file` onto an existing file without `--force` used up one of the user's download links
   before it refused; it now refuses before it asks for a link.
 - A Proxmox VE rescan kept a VM's former CPU count and memory in `abr inventory list-vms` when they were changed just

@@ -527,7 +527,7 @@ class RestoreFileCommands:
     def size(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
         items = self._selection(self._volumes_of(self._session(deps, args.session)), args.paths)
-        body: dict[str, Any] = {"items": items, **({"seconds": args.seconds} if args.seconds else {})}
+        body: dict[str, Any] = {"items": items, **({"seconds": args.seconds} if args.seconds is not None else {})}
         counted = deps.context.api_client.post(f"{API}/sessions/{args.session}/size", json=body, timeout=SEARCH_TIMEOUT)
         if deps.context.output == "json":
             deps.context.print_output(counted)
