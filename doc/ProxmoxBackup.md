@@ -181,7 +181,9 @@ Each disk's chain starts at its own newest full backup, so a synthetic full merg
 reads each disk from there. A synthetic full holds the disks of the newest restore point: a disk added since the chain's
 full is merged from the incremental that backed it up in full, and a disk removed from the VM is left out, as it is from
 a backup copy of the chain. A disk that is missing from a restore point between its full and the newest one is refused
-by name (`chain_cannot_be_merged`) until a backup of the whole disk starts it again.
+by name (`chain_cannot_be_merged`) until a backup of the whole disk starts it again. A chain lies in one folder of the
+repository, named after the VM (after a rename, the folder of its newest restore point), and its synthetic fulls are
+written there too.
 
 **Stopped VMs.** vzdump reads a stopped VM's disks in full every time. A stopped VM that has not run since its previous
 backup gets a restore point without changes instead: an empty incremental of each disk, written by the backup server,

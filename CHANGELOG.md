@@ -168,6 +168,8 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A Proxmox VE or Hyper-V synthetic full was written under `<job id>/<vm id>` while the rest of its chain lies in the
+  VM's folder; it now goes into the folder of its chain.
 - A Proxmox VE in-place restore asked for twice its disks' size free on their storage, as if the VM kept its disks
   during the restore; PVE removes them first, so the restore now needs room for them once.
 - Retention could delete the expired restore points of a chain a restore was reading, and the restore lost its data

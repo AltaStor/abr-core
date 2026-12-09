@@ -37,6 +37,7 @@ from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, RESOURC
 from ...core.server_defaults import env_int
 from ...core.share_accounts import hosts_account, missing_hosts_account
 from ...core.storage_tool import (
+    STORAGE_LAYOUT_BY_NAME,
     StorageToolError,
     apply_repository_immutability,
     describe_bytes,
@@ -91,6 +92,7 @@ logger = logging.getLogger(__name__)
 
 WORKER_MODE = "pve-abr-nbd-tool"
 HYPERVISOR_KIND = "proxmox-ve"
+STORAGE_LAYOUT = STORAGE_LAYOUT_BY_NAME
 RUN_FOLDER = "/run/abr"
 LOCK_WAIT_SECONDS = 5.0
 TPM_KEY = "tpmstate0"
@@ -902,7 +904,12 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
     if repository is None:
         raise PveBackupError("The repository of this job is no longer registered")
     destination_root, task_root, abr_path = _resolve_backup_storage_layout(
-        task=task, vm_name=vm_name, parameters=parameters, repository=repository, vm_external_id=vmid
+        task=task,
+        vm_name=vm_name,
+        parameters=parameters,
+        repository=repository,
+        vm_external_id=vmid,
+        layout=STORAGE_LAYOUT,
     )
     abr_path = str(abr_path)
     _make_task_root(repository, task_root)

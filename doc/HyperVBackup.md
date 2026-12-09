@@ -173,7 +173,8 @@ A job's runs follow the usual schedule rules: the first backup is full, the
 following ones incremental, with active and synthetic full backups on their
 own schedules or on demand. A synthetic full merges the chain on the backup
 server (abr-vmdk-tool `copy`) and keeps the newest RCT ids, so the next
-incremental carries on from it.
+incremental carries on from it. The synthetic full is written into the folder of
+its chain in the repository, the folder named after the VM, as the backups are.
 
 An incremental becomes a full backup, with a warning in the session and the
 reason `IncrementalFallbackToFull`, when:
