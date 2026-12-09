@@ -394,6 +394,40 @@ class NodeTests(unittest.TestCase):
 
         self.assertEqual([vm["name"] for vm in vms], ["uefi-vm", "mig-vm"])
 
+    def test_cpu_count_and_memory_come_from_the_configuration_not_the_lagging_status(self):
+        fake = _cluster()
+        stale = next(item for item in fake.routes[("GET", "/cluster/resources")]["data"] if item.get("vmid") == 9002)
+        stale.update({"maxcpu": 2, "maxmem": 1024 << 20})
+        route = fake.routes[("GET", "/nodes/node1/qemu/9002/config")]
+        route["data"] = {**route["data"], "cores": 3, "sockets": 2, "memory": "1536"}
+
+        vm = next(vm for vm in self.node(fake).get_inventory()["virtual_machines"] if vm["vm_id"] == "9002")
+
+        self.assertEqual((vm["num_cpu"], vm["memory_mb"]), (6, 1536))
+
+    def test_memory_given_as_a_property_string_counts_its_current_size(self):
+        fake = _cluster()
+        route = fake.routes[("GET", "/nodes/node1/qemu/9002/config")]
+        route["data"] = {**route["data"], "memory": "current=2048"}
+
+        vm = next(vm for vm in self.node(fake).get_inventory()["virtual_machines"] if vm["vm_id"] == "9002")
+
+        self.assertEqual(vm["memory_mb"], 2048)
+
+    def test_a_vcpus_limit_is_the_cpu_count_and_a_missing_memory_is_pves_default(self):
+        fake = _cluster()
+        route = fake.routes[("GET", "/nodes/node1/qemu/9002/config")]
+        route["data"] = {**{key: value for key, value in route["data"].items() if key != "memory"}, "cores": 4, "vcpus": 2}
+
+        vm = next(vm for vm in self.node(fake).get_inventory()["virtual_machines"] if vm["vm_id"] == "9002")
+
+        self.assertEqual((vm["num_cpu"], vm["memory_mb"]), (2, 512))
+
+    def test_a_vm_whose_configuration_cannot_be_read_keeps_the_status_figures(self):
+        vm = next(vm for vm in self.node(_cluster(node2_online=False)).get_inventory()["virtual_machines"] if vm["vm_id"] == "9004")
+
+        self.assertEqual((vm["num_cpu"], vm["memory_mb"]), (1, 256))
+
     def test_restore_metadata_is_named_by_the_configuration_too(self):
         fake = _cluster()
         next(item for item in fake.routes[("GET", "/cluster/resources")]["data"] if item.get("vmid") == 9002)["name"] = "VM 9002"

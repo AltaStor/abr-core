@@ -168,6 +168,8 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A Proxmox VE rescan kept a VM's former CPU count and memory in `abr inventory list-vms` when they were changed just
+  before it, since PVE's cluster status lags by a few seconds; they now come from the VM's configuration.
 - A Proxmox VE or Hyper-V synthetic full was written under `<job id>/<vm id>` while the rest of its chain lies in the
   VM's folder; it now goes into the folder of its chain.
 - A Proxmox VE in-place restore asked for twice its disks' size free on their storage, as if the VM kept its disks
