@@ -168,6 +168,8 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `abr repo share protect off`, `abr repo share del` and removing the package left the sessions written while the
+  share was protected 770 and their files 660, so verify and restore refused them; they are now left 0750 and 0640.
 - Removing a repository's host account (`abr repo edit --no-host-user`), `abr repo share protect off` and
   `abr repo share del` left its restore points shown as locked; they no longer show a lock state, and a host account
   given again locks every session again for it.

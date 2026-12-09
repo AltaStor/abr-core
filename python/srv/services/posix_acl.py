@@ -376,9 +376,15 @@ def _release(item: Path, folder: bool, uid: int) -> bool:
 
 def _without_account(acl: Acl, uid: int, widest: int) -> Acl:
     released = acl.without(USER, uid)
-    if not released.named():
-        return released.without(MASK)
-    return released.setting(MASK, released.group_class() & widest)
+    if released.named():
+        return released.setting(MASK, released.group_class() & widest)
+
+    mask = released.get(MASK)
+    group = released.get(GROUP_OBJ)
+    released = released.without(MASK)
+    if group is None:
+        return released
+    return released.setting(GROUP_OBJ, group.perm & (mask.perm if mask else RWX) & widest)
 
 
 # ---- the folders above a repository ----------------------------------------------------------------------------------

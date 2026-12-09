@@ -16,9 +16,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from python.srv.services import posix_acl
-from python.srv.services.posix_acl import EXECUTE, READ, RWX, RX, USER, WRITE, PosixAclError, ProbeFailed
+from python.srv.services.posix_acl import EXECUTE, MASK, READ, RWX, RX, USER, WRITE, PosixAclError, ProbeFailed
 
 SHARE = "nobody"
+OTHER_UID = pwd.getpwnam("daemon").pw_uid
 
 
 def _uid() -> int:
@@ -196,6 +197,34 @@ class RepositoryFolderTests(_AclCase):
         for path in (self.root, self.chain, self.session, self.session / "disk0.abrd"):
             self.assertIsNone(posix_acl.access_acl(path).get(USER, _uid()))
         self.assertIsNone(posix_acl.default_acl(self.root))
+
+    def test_releasing_a_folder_keeps_the_group_to_what_the_lock_left_it(self) -> None:
+        os.chmod(self.chain, 0o770)
+        os.chmod(self.session, 0o770)
+        disk = self.session / "disk0.abrd"
+        self.write_as_samba(disk)
+        os.chmod(disk, 0o660)
+        posix_acl.protect_tree(self.root, SHARE)
+
+        posix_acl.release_tree(self.root, SHARE)
+
+        self.assertEqual(_mode(self.chain), 0o750)
+        self.assertEqual((_mode(self.session) & 0o777, _mode(disk)), (0o750, 0o640))
+        for path in (self.chain, self.session, disk):
+            self.assertIsNone(posix_acl.access_acl(path).get(MASK))
+
+    def test_releasing_keeps_the_entries_of_other_accounts_within_what_the_lock_left_them(self) -> None:
+        os.chmod(self.session, 0o770)
+        other = posix_acl.access_acl(self.session).setting(USER, RWX, OTHER_UID).setting(MASK, RWX)
+        os.setxattr(self.session, posix_acl.ACCESS, other.blob())
+        posix_acl.protect_tree(self.root, SHARE)
+
+        posix_acl.release_tree(self.root, SHARE)
+
+        released = posix_acl.access_acl(self.session)
+        self.assertEqual(released.get(USER, OTHER_UID).perm, RWX)
+        self.assertEqual(released.get(MASK).perm, RX)
+        self.assertIsNone(released.get(USER, _uid()))
 
     def test_a_file_system_without_acls_is_refused_by_name(self) -> None:
         refusal = OSError(errno.EOPNOTSUPP, "Operation not supported")
