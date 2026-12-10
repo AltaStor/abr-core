@@ -157,6 +157,41 @@ class RegistrationTests(unittest.TestCase):
         )
         self.assertEqual(self.set_up.calls[1]["previous"]["ssh_key"], "PRIVATE KEY")
 
+    def test_editing_with_the_password_fails_when_the_setup_cannot_reach_the_node_and_changes_nothing(self):
+        created = self.add()
+        before = json.loads(json.dumps(HYPERVISORS[created["id"]]))
+        for failure, reason in (
+            (SshUnreachableError("SSH to 192.0.2.17:22 failed: Error reading SSH protocol banner"), "unreachable"),
+            (PveSetupError("Node node2 at 192.0.2.18: SSH to 192.0.2.18:22 failed: Error reading SSH protocol banner"), "setup"),
+        ):
+            with self.subTest(reason=reason):
+                self.set_up.failure = failure
+                with self.assertRaises(abr_v41.ApiError) as raised:
+                    abr_v41.edit_inventory_record(created["id"], {"password": "root-secret", "description": "edited"})
+
+                self.assertEqual(
+                    (raised.exception.status_code, raised.exception.code, raised.exception.details["reason"]),
+                    (422, "inventory_unreachable", reason),
+                )
+                self.assertEqual(raised.exception.message, f"{failure}. Inventory PVE-Cluster is left as it was")
+                self.assertEqual(HYPERVISORS[created["id"]], before)
+
+    def test_editing_with_the_password_does_not_swallow_an_unexpected_setup_failure(self):
+        created = self.add()
+        self.set_up.failure = RuntimeError("unexpected")
+        with self.assertRaisesRegex(RuntimeError, "unexpected"):
+            abr_v41.edit_inventory_record(created["id"], {"password": "root-secret"})
+        self.assertEqual(HYPERVISORS[created["id"]]["metadata"]["token"], "token-1")
+
+    def test_editing_without_the_password_records_a_failed_check_as_the_status(self):
+        created = self.add()
+        refused = pve_inventory.PveRegistrationError("root@pve1.example.com:22 refused AltaStor's SSH key", reason="auth")
+        with patch.object(pve_inventory, "test_connection", side_effect=refused):
+            edited = abr_v41.edit_inventory_record(created["id"], {"port": 8007})
+
+        self.assertEqual((edited["status"], edited["status_error"]), ("unavailable", str(refused)))
+        self.assertEqual(HYPERVISORS[created["id"]]["metadata"]["port"], 8007)
+
     def test_editing_without_the_password_checks_the_token_and_key(self):
         created = self.add()
         with patch.object(

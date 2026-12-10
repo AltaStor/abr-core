@@ -8,6 +8,7 @@ import shlex
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from python.srv.plugins.pve import setup
@@ -38,7 +39,8 @@ from python.srv.plugins.pve.node_helper import (
     helper_version,
     version_key,
 )
-from python.srv.plugins.pve.ssh import NodeShell, generate_key_pair
+from python.srv.plugins.pve.pve_api import PveAuthError, PveUnreachableError
+from python.srv.plugins.pve.ssh import NodeShell, SshHandshakeError, SshUnreachableError, generate_key_pair
 from python.tests.srv.pve.fake_helper import helper_text, make_package
 from python.tests.srv.pve.fake_ssh import FakeSshNode, key_line
 
@@ -283,7 +285,11 @@ class SetupTests(unittest.TestCase):
         self.assertEqual([node["host_keys"] for node in pve["nodes"]], [[key_line(self.node.host_keys[0])]] * 2)
         self.assertEqual(len(pve["certificates"]), 1)
         self.assertEqual(
-            FakeApi.calls, [("/nodes/node1/storage/abr/status", "abr@pve!altastor-inv12345678", "secret-1")]
+            FakeApi.calls,
+            [
+                ("/version", "abr@pve!altastor-inv12345678", "-"),
+                ("/nodes/node1/storage/abr/status", "abr@pve!altastor-inv12345678", "secret-1"),
+            ],
         )
         self.assertEqual(list((self.root / "var/tmp").iterdir()), [])
         self.assertIn("Installing abr-pve-backup 0.2.0 on node node1", messages)
@@ -352,11 +358,118 @@ class SetupTests(unittest.TestCase):
 
     def test_a_failed_setup_again_keeps_what_worked_before(self):
         first, _ = self.set_up()
+        tokens = dict(self.cluster.tokens)
         self.cluster.installed = "0.1.0"
         self.cluster.apt_fails = True
         with self.assertRaises(PveSetupError):
             self.set_up(previous=first["pve"])
         self.assertIn("altastor-inventory:inv-1234-5678", self.cluster.authorized_keys())
+        self.assertEqual(self.cluster.tokens, tokens)
+
+    def dropping(self, drops: int, failure: type[SshUnreachableError] = SshHandshakeError, message: str = "Error reading SSH protocol banner"):
+        clock = [0.0]
+        waits: list[float] = []
+        connect = NodeShell.connect
+        left = [drops]
+
+        def connecting(shell):
+            if left[0] > 0:
+                left[0] -= 1
+                text = f"SSH to {shell.address}:{shell.port} failed: {message}"
+                raise failure(text, dropped=True) if failure is SshHandshakeError else failure(text)
+            connect(shell)
+
+        def sleeping(seconds):
+            waits.append(seconds)
+            clock[0] += seconds
+
+        self.enterContext(patch.object(NodeShell, "connect", connecting))
+        self.enterContext(patch.object(setup, "time", SimpleNamespace(sleep=sleeping, monotonic=lambda: clock[0])))
+        return waits
+
+    def test_a_node_that_drops_the_handshake_for_a_while_is_set_up_once_it_lets_the_server_in(self):
+        waits = self.dropping(3)
+
+        result, messages = self.set_up()
+
+        self.assertEqual((result["nodes"], waits), (["node1", "node2"], [5.0, 5.0, 5.0]))
+        self.assertIn(
+            f"SSH to 127.0.0.1:{self.node.port} failed: Error reading SSH protocol banner; trying again in 5 s, since "
+            "sshd holds back an address that failed to log in a few times for a while",
+            messages,
+        )
+
+    def test_a_node_that_keeps_dropping_the_handshake_fails_the_setup_after_the_retries_without_changes(self):
+        waits = self.dropping(100)
+
+        with self.assertRaisesRegex(SshHandshakeError, "Error reading SSH protocol banner"):
+            self.set_up()
+
+        self.assertEqual(waits, [5.0] * 9)
+        self.assertEqual((self.cluster.authorized_keys(), self.cluster.tokens), (ROOT_KEYS, {}))
+
+    def test_a_node_that_cannot_be_reached_is_not_tried_again(self):
+        waits = self.dropping(1, SshUnreachableError)
+
+        with self.assertRaises(SshUnreachableError):
+            self.set_up()
+
+        self.assertEqual(waits, [])
+
+    def test_a_handshake_that_fails_for_good_is_not_tried_again(self):
+        clock = [0.0]
+        waits: list[float] = []
+
+        def refusing(shell):
+            raise SshHandshakeError(f"SSH to {shell.address}:{shell.port} failed: Incompatible ssh peer (no acceptable host key)")
+
+        self.enterContext(patch.object(NodeShell, "connect", refusing))
+        self.enterContext(patch.object(setup, "time", SimpleNamespace(sleep=waits.append, monotonic=lambda: clock[0])))
+        with self.assertRaisesRegex(SshHandshakeError, "Incompatible ssh peer"):
+            self.set_up()
+
+        self.assertEqual(waits, [])
+
+    def test_an_api_that_cannot_be_reached_while_setting_up_again_keeps_the_token(self):
+        first, _ = self.set_up()
+        tokens = dict(self.cluster.tokens)
+
+        def unreachable(api, path):
+            raise PveUnreachableError(f"The PVE API cannot be reached for GET {path}: 127.0.0.1: connection refused", path=path)
+
+        with patch.object(FakeApi, "get", unreachable), self.assertRaisesRegex(
+            PveSetupError, "connection refused; the API token was not replaced"
+        ):
+            self.set_up(previous=first["pve"])
+
+        self.assertEqual(self.cluster.tokens, tokens)
+
+    def test_an_api_that_refuses_the_probe_is_an_api_that_answers(self):
+        def refused(api, path):
+            if path == "/version":
+                raise PveAuthError(f"GET {path}: invalid token value!", status=401, path=path)
+            FakeApi.calls.append((path, api.options["token_id"], api.options["token_secret"]))
+            return {"active": 1}
+
+        with patch.object(FakeApi, "get", refused):
+            result, _messages = self.set_up()
+
+        self.assertEqual(result["token"], "secret-1")
+
+    def test_a_node_that_cannot_be_reached_while_setting_up_again_keeps_the_token(self):
+        first, _ = self.set_up()
+        tokens = dict(self.cluster.tokens)
+        connect = NodeShell.connect
+
+        def connecting(shell):
+            if shell._private_key:
+                raise SshUnreachableError(f"SSH to {shell.address}:{shell.port} cannot be reached: timed out")
+            connect(shell)
+
+        with patch.object(NodeShell, "connect", connecting), self.assertRaisesRegex(PveSetupError, "Node node1 at 127.0.0.1"):
+            self.set_up(previous=first["pve"])
+
+        self.assertEqual(self.cluster.tokens, tokens)
 
     def test_a_storage_of_another_type_named_abr_is_refused(self):
         self.cluster.storages["abr"] = {"type": "dir", "content": "backup"}

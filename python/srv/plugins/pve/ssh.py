@@ -61,6 +61,16 @@ class SshUnreachableError(SshError):
     pass
 
 
+class SshHandshakeError(SshUnreachableError):
+    def __init__(self, message: str, *, dropped: bool = False) -> None:
+        super().__init__(message)
+        self.dropped = dropped
+
+
+def dropped_by_peer(exc: BaseException) -> bool:
+    return isinstance(exc, (EOFError, ConnectionResetError)) or "Error reading SSH protocol banner" in str(exc)
+
+
 class SshAuthError(SshError):
     pass
 
@@ -213,8 +223,15 @@ class NodeShell:
             try:
                 transport.start_client(timeout=self._timeout)
             except (paramiko.SSHException, OSError, EOFError) as exc:
-                raise SshUnreachableError(f"SSH to {self.address}:{self.port} failed: {exc}") from exc
-            presented = host_key_line(transport.get_remote_server_key())
+                raise SshHandshakeError(
+                    f"SSH to {self.address}:{self.port} failed: {exc}", dropped=dropped_by_peer(exc)
+                ) from exc
+            try:
+                presented = host_key_line(transport.get_remote_server_key())
+            except paramiko.SSHException as exc:
+                raise SshHandshakeError(
+                    f"SSH to {self.address}:{self.port} did not finish its handshake in {self._timeout:g} s"
+                ) from exc
             if self._pinned and presented not in self._pinned:
                 raise SshHostKeyError(
                     f"The SSH host key of {self.address} ({key_fingerprint(presented)}) is not the one AltaStor "

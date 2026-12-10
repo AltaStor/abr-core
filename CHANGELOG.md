@@ -192,6 +192,11 @@ All notable changes to this project are documented in this file.
 - `abr inventory remove` printed only the removed inventory and dropped the server's warnings, such as the API token
   and SSH key of a Proxmox VE inventory that no node of its cluster let AltaStor remove; it now prints each warning as
   a "Warning:" line on standard error, naming what to remove by hand.
+- `abr inventory edit --password` of a Proxmox VE inventory exited 0 when the setup could not reach a node, showing
+  only an unavailable status, and could leave the inventory with an API token the setup had already replaced; it now
+  fails with the node and its error and leaves the inventory as it was, replacing the token only after every online
+  node and the cluster's API have answered. A node whose sshd drops the connection for a while after failed logins
+  (OpenSSH 10 `PerSourcePenalties`) is tried again for about a minute, so the repair after a removed key goes through.
 - A restore to an inventory found unavailable was refused with "Target inventory is not reachable" alone; the refusal
   now gives the reason the inventory recorded, in its message and in `error.details.error`. For Proxmox VE that names
   the API token or the SSH key the cluster refused, with the fix: set the cluster up again with

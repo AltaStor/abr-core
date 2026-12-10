@@ -664,7 +664,14 @@ appliance does not trust the endpoint's certificate (422 inventory_unreachable,
 reason certificate, as inventory add refuses it), and the inventory is left as
 it was; keep it --insecure or give the endpoint a trusted certificate. Any other
 failure of the check saves the change and shows the inventory unavailable with
-the reason.
+the reason. A proxmox-ve inventory edited with --password is set up again; a
+setup that cannot finish (a node SSH cannot reach, a node that refuses root's
+password, an API that does not answer) fails the edit with 422
+inventory_unreachable, the node and its error, and leaves the inventory as it
+was: the API token is replaced only once the nodes and the API have answered. A
+node that drops the SSH connection before its banner, as OpenSSH 10 does for a
+while after a few failed logins from this appliance, is tried again for about a
+minute.
 
 Changing --protocol of a hyper-v inventory moves a standard port along with it
 (5986 for https, 5985 for http); a port of your own stays as it is.

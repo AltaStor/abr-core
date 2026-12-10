@@ -2062,7 +2062,7 @@ def _apply_inventory_identity(record: dict[str, Any], identity: Any) -> dict[str
     return _record_inventory_identity(record, identity)
 
 
-def _untrusted_certificate_error(record: dict[str, Any], exc: InventoryUnreachableError) -> ApiError:
+def _inventory_left_as_it_was(record: dict[str, Any], exc: InventoryUnreachableError) -> ApiError:
     metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
     host = str(metadata.get("host") or "")
     port = int(metadata.get("port", 443) or 443)
@@ -2079,11 +2079,14 @@ def _untrusted_certificate_error(record: dict[str, Any], exc: InventoryUnreachab
 def _recheck_inventory_connection(record: dict[str, Any], *, refuse_untrusted_certificate: bool = False) -> dict[str, Any]:
     updated = dict(record)
     checked_at = utc_now()
+    sets_up = inventory_type_from_record(updated) == "proxmox-ve" and bool(pve_inventory.root_password(updated))
     try:
         proof = _proof_of_connection(assert_inventory_registrable(updated))
     except (EsxHostInClusterError, InventoryUnreachableError) as exc:
+        if sets_up and isinstance(exc, InventoryUnreachableError):
+            raise _inventory_left_as_it_was(updated, exc) from exc
         if refuse_untrusted_certificate and getattr(exc, "reason", None) == "certificate":
-            raise _untrusted_certificate_error(updated, exc) from exc
+            raise _inventory_left_as_it_was(updated, exc) from exc
         updated["status"] = "unavailable"
         updated["status_error"] = str(exc)
         updated["status_checked_at"] = checked_at
@@ -2092,6 +2095,8 @@ def _recheck_inventory_connection(record: dict[str, Any], *, refuse_untrusted_ce
     except pve_inventory.PveAlreadyRegisteredError:
         raise
     except Exception as exc:
+        if sets_up:
+            raise
         LOGGER.warning(
             "Could not re-check inventory %s after an edit: %s", record.get("id"), exc
         )

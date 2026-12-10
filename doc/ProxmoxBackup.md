@@ -76,9 +76,13 @@ after its next setup. `VM.GuestAgent.Audit` lets a rescan ask the QEMU guest age
 for the VM's address (its first IPv4 address, else IPv6); an inventory set up without it shows no addresses until its
 next setup. A rescan also reads each node's CPU model.
 The setup can run again: `abr inventory edit --password` sets the cluster up anew with the same key, and says what it
-changed. A first setup that fails takes back what it made. Installing the package takes a while on a node that does not
-have it yet; `abr inventory add` and `abr inventory edit` wait for the whole setup, up to 15 minutes as
-`abr inventory rescan` does.
+changed. A first setup that fails takes back what it made. A setup again that cannot finish, for example because a node
+cannot be reached over SSH, fails the edit with `inventory_unreachable`, naming the node and the error, and leaves the
+inventory as it was: the API token is replaced only once every online node and the cluster's API have answered. A node
+whose sshd drops the connection before its SSH banner is tried again every 5 seconds for about a minute: OpenSSH 10
+holds back an address for a while after a few failed logins (`PerSourcePenalties`), as when the key was removed and
+the server kept trying it. Installing the package takes a while on a node that does not have it yet; `abr inventory add` and
+`abr inventory edit` wait for the whole setup, up to 15 minutes as `abr inventory rescan` does.
 
 `abr inventory rescan` reads the cluster's nodes and certificates over SSH from a node the inventory has pinned before
 it lists the VMs: a node that joined the cluster gets its address and host keys, a node that left is dropped, and a

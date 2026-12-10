@@ -18,6 +18,7 @@ from python.srv.plugins.pve.ssh import (
     NodeShell,
     SshAuthError,
     SshCommandError,
+    SshHandshakeError,
     SshHostKeyError,
     SshUnreachableError,
     generate_key_pair,
@@ -97,6 +98,32 @@ class NodeShellTests(unittest.TestCase):
             port = listener.getsockname()[1]
         with self.assertRaisesRegex(SshUnreachableError, f"SSH to 127.0.0.1:{port} cannot be reached"):
             NodeShell("127.0.0.1", port=port, password="x").connect()
+
+    def test_a_node_that_drops_the_connection_before_its_banner_fails_the_handshake(self):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            port = listener.getsockname()[1]
+            dropping = threading.Thread(target=lambda: listener.accept()[0].close(), daemon=True)
+            dropping.start()
+            with self.assertRaisesRegex(SshHandshakeError, f"SSH to 127.0.0.1:{port} failed: ") as raised:
+                NodeShell("127.0.0.1", port=port, password="x", timeout=5).connect()
+            dropping.join(5)
+        self.assertIsInstance(raised.exception, SshUnreachableError)
+        self.assertTrue(raised.exception.dropped)
+
+    def test_a_node_that_takes_the_connection_and_says_nothing_fails_the_handshake_after_the_timeout(self):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            port = listener.getsockname()[1]
+            held: list[socket.socket] = []
+            holding = threading.Thread(target=lambda: held.append(listener.accept()[0]), daemon=True)
+            holding.start()
+            try:
+                with self.assertRaisesRegex(SshHandshakeError, f"SSH to 127.0.0.1:{port} ") as raised:
+                    NodeShell("127.0.0.1", port=port, password="x", timeout=1).connect()
+            finally:
+                holding.join(5)
+                for sock in held:
+                    sock.close()
+        self.assertFalse(raised.exception.dropped)
 
     @unittest.skipUnless(hasattr(socket, "TCP_USER_TIMEOUT"), "TCP_USER_TIMEOUT is Linux only")
     def test_a_connection_whose_node_stops_answering_is_given_up_after_the_connect_timeout(self):
