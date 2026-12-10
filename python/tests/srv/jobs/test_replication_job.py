@@ -227,6 +227,21 @@ class ReplicationJobSettingsTests(unittest.TestCase):
 
         self.assertEqual(error.message, "Source VM platform (Hyper-V) does not match target environment platform (VMware).")
 
+    def test_a_proxmox_ve_source_is_refused_when_the_job_is_made_whatever_the_target(self) -> None:
+        self._backup_job("pve-job", [("9500", "app-01")])
+        self._point("rp-p", "pve-job", "9500", "app-01", "2026-11-01T01:00:00+00:00", kind="proxmox-ve")
+        HYPERVISORS["inv-pve"] = {"id": "inv-pve", "name": "pve-dr", "type": "proxmox-ve", "kind": "proxmox-ve", "status": "available"}
+        RESOURCES_BY_HV["inv-pve"] = {}
+        self._host("inv-pve", "pve-01", ["local-lvm"])
+
+        for target in ({}, {"target_inventory": "pve-dr", "target_host": "pve-01", "target_datastore": "local-lvm"}):
+            with self.subTest(target=target.get("target_inventory", "vmware")):
+                error = self._refused(self._create, source_job="pve-job", **target)
+
+                self.assertEqual((error.status_code, error.code), (422, "replication_platform_unsupported"))
+                self.assertEqual(error.message, "Replication keeps replicas on VMware and Hyper-V only; pve-job backs up a Proxmox VE VM")
+        self.assertNotIn("sql-dr", [job.get("name") for job in JOBS.values()])
+
     def test_a_replica_name_taken_on_the_target_is_refused(self) -> None:
         self._vm(self.target_inventory["id"], "vm-busy", "sql-01-replica")
 

@@ -333,15 +333,36 @@ def _start_point(source: dict[str, Any], vm_id: str, vm_name: str, settings: dic
     )
 
 
-def platform_mismatch(point: dict[str, Any], source: dict[str, Any], target_inventory: dict[str, Any]) -> str | None:
+REPLICA_PLATFORMS = ("vsphere", "hyper-v")
+
+
+def source_platform(point: dict[str, Any], source: dict[str, Any]) -> str:
     from python.srv.core.mongo_db_wrapper import HYPERVISORS
-    from python.srv.services.abr_v41 import _PLATFORM_LABELS, _point_inventory_type
+    from python.srv.services.abr_v41 import _point_inventory_type
     from python.srv.services.inventory_management import inventory_type_from_record
 
     source_type = _point_inventory_type(point)
     if not source_type:
         source_inventory = HYPERVISORS.get(str(source.get("inventory_id") or ""))
         source_type = inventory_type_from_record(source_inventory) if isinstance(source_inventory, dict) else ""
+    return source_type or ""
+
+
+def platform_unsupported(point: dict[str, Any], source: dict[str, Any]) -> str | None:
+    from python.srv.services.abr_v41 import _PLATFORM_LABELS
+
+    source_type = source_platform(point, source)
+    if not source_type or source_type in REPLICA_PLATFORMS:
+        return None
+    label = _PLATFORM_LABELS.get(source_type, source_type)
+    return f"Replication keeps replicas on VMware and Hyper-V only; {source.get('name')} backs up a {label} VM"
+
+
+def platform_mismatch(point: dict[str, Any], source: dict[str, Any], target_inventory: dict[str, Any]) -> str | None:
+    from python.srv.services.abr_v41 import _PLATFORM_LABELS
+    from python.srv.services.inventory_management import inventory_type_from_record
+
+    source_type = source_platform(point, source)
     target_type = inventory_type_from_record(target_inventory)
     if source_type and source_type == target_type:
         return None
@@ -400,6 +421,15 @@ def validate_replication_settings(job: dict[str, Any], settings: dict[str, Any],
     _ensure_ascii_text(settings["replica_name"], field="Replica name", code="invalid_job", max_length=MAX_NAME_LENGTH)
 
     point = _start_point(source, vm_id, vm_name, settings)
+    unsupported = platform_unsupported(point, source)
+    if unsupported:
+        raise api_error(
+            422,
+            "replication_platform_unsupported",
+            unsupported,
+            source_job=source.get("name"),
+            target_inventory=target_inventory.get("name"),
+        )
     mismatch = platform_mismatch(point, source, target_inventory)
     if mismatch:
         raise api_error(
