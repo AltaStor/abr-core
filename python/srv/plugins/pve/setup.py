@@ -34,6 +34,7 @@ from ...core.utils import utc_now
 from .node_helper import (
     FORCED_COMMAND,
     HELPER_PATH,
+    AptError,
     NodeHelperError,
     NodeHelperMissing,
     helper_from_package,
@@ -208,6 +209,40 @@ def ensure_helper(shell: NodeShell, package: Path | None) -> dict[str, Any]:
     return state
 
 
+# Where the package's dependencies come from, for the failures the node's repositories cause.
+_DEPENDENCIES = "Its dependencies (nbdkit, nbd-client, cifs-utils) come from the node's Debian repositories"
+
+
+def install_failure(node: str, version: str, exc: NodeHelperError) -> str:
+    """Why the package could not be installed on a node: what went wrong, by apt's kind of failure, and apt's own lines
+    that give the cause, such as each download that failed with its address and reason."""
+    failed = f"apt could not install {PACKAGE} {version} on node {node}"
+    if not isinstance(exc, AptError):
+        return f"{failed}: {exc}"
+    if exc.kind == "repositories":
+        return (
+            f"{failed}, since the node could not reach its package repositories: {exc}. {_DEPENDENCIES}, which the "
+            "node must reach, directly or through the proxy apt is set to use"
+        )
+    if exc.kind == "outdated":
+        return (
+            f"{failed}, since the node's package lists are older than its repositories: {exc}. Run apt-get update on "
+            "the node, then the session again"
+        )
+    if exc.kind == "lock":
+        # The node helper has apt wait 5 minutes for the lock.
+        return (
+            f"{failed}, since another process held dpkg's lock for 5 minutes: {exc}. Run the session again once that "
+            "process has ended"
+        )
+    if exc.kind == "missing":
+        return (
+            f"{failed}, since the node's package repositories do not offer what it depends on: {exc}. "
+            f"{_DEPENDENCIES}: the node needs Debian's main repository among its sources"
+        )
+    return f"{failed}: {exc}"
+
+
 def ensure_package(shell: NodeShell, node: str, package: Path | None, progress: Progress | None = None) -> str:
     """Installs the package through the node helper on a node that lacks it or has an older one, with apt so that its
     dependencies come from the node's Debian repositories; returns the version the node has."""
@@ -241,11 +276,7 @@ def ensure_package(shell: NodeShell, node: str, package: Path | None, progress: 
     try:
         now = shell.helper.install_package(package)
     except NodeHelperError as exc:
-        raise PveSetupError(
-            f"apt could not install {PACKAGE} {version} on node {node}: {exc}. "
-            "Its dependencies (nbdkit, nbd-client, cifs-utils) come from the node's Debian repositories, which the "
-            "node must reach"
-        ) from exc
+        raise PveSetupError(install_failure(node, version, exc)) from exc
     if now != version:
         raise PveSetupError(f"Node {node} has {PACKAGE} {now or 'not installed'} after installing {version}")
     return now

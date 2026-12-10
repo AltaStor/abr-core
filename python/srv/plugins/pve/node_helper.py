@@ -61,6 +61,58 @@ class NodeHelperUnsupported(NodeHelperError):
     """The node's helper is older than a command abr-core asked for."""
 
 
+class AptError(NodeHelperError):
+    """apt could not install the package. kind says why, as apt_failure tells it, and the message holds apt's lines
+    that give the cause."""
+
+    def __init__(self, kind: str, cause: str) -> None:
+        super().__init__(cause)
+        self.kind = kind
+
+
+# apt's advice after the lines that say what failed; it names no cause.
+_APT_ADVICE = (
+    "Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?",
+    "Unable to correct problems, you have held broken packages.",
+)
+# How many of apt's lines a cause keeps, such as the downloads that failed.
+_APT_CAUSE_LINES = 3
+
+
+def apt_failure(text: str) -> AptError | None:
+    """Why apt failed, from what it wrote, or None when it wrote no error. The kind is one of:
+
+    - repositories: the node could not download from its package repositories; the cause is each "Failed to fetch"
+      line, with the address and apt's reason;
+    - outdated: a repository answered 404 Not Found, as when the node's package lists are older than the repository;
+    - lock: another process held dpkg's lock longer than apt waited; the cause names the process;
+    - missing: the node's repositories do not offer a package it needs; the cause is apt's line per package;
+    - other: anything else, with dpkg's errors and every error apt gave.
+    """
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    errors = [line for line in lines if line.startswith("E:")]
+    if not errors:
+        return None
+    # apt ends a failed download with a colon, after which it gives no more detail.
+    fetches = [line.rstrip(":").rstrip() for line in errors if line.startswith("E: Failed to fetch ")]
+    # apt names the package on its first unmet dependency only, and lists the others below it.
+    unmet = [line.strip() for line in lines if re.match(r"\s+(?:\S+ : )?(?:Pre)?Depends: ", line)]
+    if fetches and all(re.search(r"\s404\s", line) for line in fetches):
+        kind, cause = "outdated", fetches
+    elif fetches or any(_APT_ADVICE[0] in line or "Temporary failure resolving" in line for line in errors):
+        kind, cause = "repositories", fetches
+    elif any("Could not get lock" in line or "Unable to acquire the dpkg frontend lock" in line for line in errors):
+        kind, cause = "lock", [line for line in errors if "Could not get lock" in line]
+    elif unmet or any("Unable to locate package" in line or "has no installation candidate" in line for line in errors):
+        kind, cause = "missing", [line for line in errors if not line.endswith(_APT_ADVICE)] + unmet
+    else:
+        kind, cause = "other", [line for line in lines if line.startswith("dpkg: error")]
+        cause += [line for line in errors if not line.endswith(_APT_ADVICE)]
+    cause = cause or [line for line in errors if not line.endswith(_APT_ADVICE)] or errors
+    more = len(cause) - _APT_CAUSE_LINES
+    return AptError(kind, "; ".join(cause[:_APT_CAUSE_LINES]) + (f"; and {more} more like these" if more > 0 else ""))
+
+
 def helper_from_package(package: Path) -> bytes:
     """The helper inside an abr-pve-backup package: a Debian package is an ar archive whose data.tar.xz holds it."""
     data = package.read_bytes()
@@ -226,12 +278,8 @@ class NodeHelper:
         """Installs the package with apt on the node, which takes its dependencies from the node's repositories."""
         result = self.call("install-package", input=package.read_bytes(), timeout=INSTALL_TIMEOUT_SECONDS, check=False)
         if result.status != 0:
-            # apt's own error says more than the helper's last line, which only gives apt's exit code.
-            lines = [line for line in result.error_text.splitlines() if line.strip() and not line.startswith("W:")]
-            errors = [line for line in lines if line.startswith("E:")]
-            if errors:
-                raise NodeHelperError(errors[-1])
-            raise self.failure("install-package", result)
+            # apt's own errors say more than the helper's last line, which only gives apt's exit code.
+            raise apt_failure(result.error_text) or self.failure("install-package", result)
         try:
             return str(json.loads(result.text).get("installed") or "")
         except (ValueError, AttributeError) as exc:

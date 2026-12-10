@@ -15,6 +15,7 @@ from python.srv.plugins.pve.setup import (
     PveSetupError,
     authorized_key_line,
     ensure_package,
+    install_failure,
     known_host_keys,
     package_architecture,
     package_path,
@@ -27,7 +28,16 @@ from python.srv.plugins.pve.setup import (
     with_authorized_key,
     without_authorized_key,
 )
-from python.srv.plugins.pve.node_helper import FORCED_COMMAND, HELPER_COMMAND, helper_from_package, helper_version, version_key
+from python.srv.plugins.pve.node_helper import (
+    FORCED_COMMAND,
+    HELPER_COMMAND,
+    AptError,
+    NodeHelperError,
+    apt_failure,
+    helper_from_package,
+    helper_version,
+    version_key,
+)
 from python.srv.plugins.pve.ssh import NodeShell, generate_key_pair
 from python.tests.srv.pve.fake_helper import helper_text, make_package
 from python.tests.srv.pve.fake_ssh import FakeSshNode, key_line
@@ -163,11 +173,13 @@ class FakeCluster:
             answer = {"installed": self.installed, "current": current}
         elif command == "install-package":
             if self.apt_fails:
-                # The helper passes apt's output on to standard error and adds its own line last.
-                return 1, b"", (
+                # The helper passes apt's output on to standard error and adds its own line last; apt_fails may be
+                # that output.
+                said = self.apt_fails if isinstance(self.apt_fails, bytes) else (
                     b"W: some warning\nE: Unable to locate package nbdkit\n"
-                    b"abr-node-helper: apt-get could not install abr-pve-backup 0.2.0 (exit code 100)\n"
                 )
+                said += b"abr-node-helper: apt-get could not install abr-pve-backup 0.2.0 (exit code 100)\n"
+                return 1, b"", said
             package = self.node.root / "var/tmp/received.deb"
             package.write_bytes(stdin)
             self.installed = helper_version(helper_from_package(package))
@@ -318,12 +330,25 @@ class SetupTests(unittest.TestCase):
         self.cluster.apt_fails = True
         with self.assertRaisesRegex(
             PveSetupError,
-            "apt could not install abr-pve-backup 0.2.0 on node node1: E: Unable to locate package nbdkit",
+            "apt could not install abr-pve-backup 0.2.0 on node node1, since the node's package repositories do not "
+            "offer what it depends on: E: Unable to locate package nbdkit",
         ):
             self.set_up()
         self.assertEqual(self.cluster.authorized_keys(), ROOT_KEYS)
         self.assertEqual(self.cluster.tokens, {})
         self.assertNotIn("abr", self.cluster.storages)
+
+    def test_a_node_that_cannot_reach_its_repositories_says_so_with_apts_cause(self):
+        self.cluster.apt_fails = APT_UNREACHABLE.encode()
+        with self.assertRaises(PveSetupError) as raised:
+            self.set_up()
+        self.assertIn(
+            "on node node1, since the node could not reach its package repositories: E: Failed to fetch "
+            "http://deb.debian.org/debian/pool/main/n/nbd/nbd-client_3.26.1-6.1_amd64.deb  Unable to connect to "
+            "127.0.0.1:9. Its dependencies",
+            str(raised.exception),
+        )
+        self.assertNotIn("Unable to fetch some archives", str(raised.exception))
 
     def test_a_failed_setup_again_keeps_what_worked_before(self):
         first, _ = self.set_up()
@@ -505,3 +530,135 @@ class LineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# What apt prints when an install fails, as the node helper passes it on, with apt's progress lines left out.
+APT_UNREACHABLE = """Need to get 69.5 kB/3,412 kB of archives.
+Err:1 http://deb.debian.org/debian trixie/main amd64 nbd-client amd64 1:3.26.1-6.1
+  Unable to connect to 127.0.0.1:9:
+E: Failed to fetch http://deb.debian.org/debian/pool/main/n/nbd/nbd-client_3.26.1-6.1_amd64.deb  Unable to connect to 127.0.0.1:9:
+E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?
+"""
+APT_OUTDATED = """Err:1 http://deb.debian.org/debian trixie/main amd64 nbd-client amd64 1:3.26.1-6
+  404  Not Found [IP: 151.101.2.132 80]
+E: Failed to fetch http://deb.debian.org/debian/pool/main/n/nbd/nbd-client_3.26.1-6_amd64.deb  404  Not Found [IP: 151.101.2.132 80]
+E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?
+"""
+APT_LOCKED = """E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 4321 (apt-get)
+N: Be aware that removing the lock file is not a solution and may break your system.
+E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), is another process using it?
+"""
+APT_UNMET = """Some packages could not be installed. This may mean that you have
+requested an impossible situation or if you are using the unstable
+distribution that some required packages have not yet been created
+or been moved out of Incoming.
+The following information may help to resolve the situation:
+
+The following packages have unmet dependencies:
+ abr-pve-backup : Depends: nbdkit but it is not installable
+                  Depends: nbd-client but it is not installable
+E: Unable to correct problems, you have held broken packages.
+"""
+APT_DPKG = """dpkg: error processing archive /var/tmp/abr-pve-backup-x.deb (--unpack):
+ cannot copy extracted data for './usr/lib/abr/abr-nbd-tool' to '/usr/lib/abr/abr-nbd-tool.dpkg-new': failed to write
+E: Sub-process /usr/bin/dpkg returned an error code (1)
+"""
+
+
+class AptFailureTests(unittest.TestCase):
+    def kind_and_cause(self, text: str) -> tuple[str, str]:
+        failure = apt_failure("W: some warning\n" + text)
+        assert failure is not None
+        return failure.kind, str(failure)
+
+    def test_a_download_that_fails_keeps_its_address_and_reason(self):
+        self.assertEqual(
+            self.kind_and_cause(APT_UNREACHABLE),
+            (
+                "repositories",
+                "E: Failed to fetch http://deb.debian.org/debian/pool/main/n/nbd/nbd-client_3.26.1-6.1_amd64.deb  "
+                "Unable to connect to 127.0.0.1:9",
+            ),
+        )
+
+    def test_many_failed_downloads_keep_three(self):
+        failed = "E: Failed to fetch http://deb.example/p{}.deb  Could not resolve 'deb.example'\n"
+        many = "".join(failed.format(n) for n in range(5))
+        advice = "E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?\n"
+        kind, cause = self.kind_and_cause(many + advice)
+        self.assertEqual(kind, "repositories")
+        self.assertEqual(cause.count("Failed to fetch"), 3)
+        self.assertTrue(cause.endswith("; and 2 more like these"))
+
+    def test_a_repository_without_the_file_means_outdated_package_lists(self):
+        kind, cause = self.kind_and_cause(APT_OUTDATED)
+        self.assertEqual(kind, "outdated")
+        self.assertIn("404  Not Found", cause)
+
+    def test_dpkgs_lock_names_the_process_that_holds_it(self):
+        self.assertEqual(
+            self.kind_and_cause(APT_LOCKED),
+            ("lock", "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 4321 (apt-get)"),
+        )
+
+    def test_packages_the_repositories_lack_are_named(self):
+        self.assertEqual(
+            self.kind_and_cause(APT_UNMET),
+            (
+                "missing",
+                "abr-pve-backup : Depends: nbdkit but it is not installable; Depends: nbd-client but it is not "
+                "installable",
+            ),
+        )
+        self.assertEqual(
+            self.kind_and_cause("E: Unable to locate package nbdkit\n"),
+            ("missing", "E: Unable to locate package nbdkit"),
+        )
+
+    def test_anything_else_keeps_dpkgs_errors_and_apts(self):
+        self.assertEqual(
+            self.kind_and_cause(APT_DPKG),
+            (
+                "other",
+                "dpkg: error processing archive /var/tmp/abr-pve-backup-x.deb (--unpack):; "
+                "E: Sub-process /usr/bin/dpkg returned an error code (1)",
+            ),
+        )
+
+    def test_no_error_from_apt_is_none(self):
+        self.assertIsNone(
+            apt_failure("W: some warning\nabr-node-helper: apt-get could not install x (exit code 100)\n")
+        )
+
+    def test_the_message_says_what_went_wrong_and_names_the_repositories_only_when_they_are_the_cause(self):
+        messages = {
+            kind: install_failure("node1", "0.2.0", apt_failure(text))
+            for kind, text in (
+                ("repositories", APT_UNREACHABLE),
+                ("outdated", APT_OUTDATED),
+                ("lock", APT_LOCKED),
+                ("missing", APT_UNMET),
+                ("other", APT_DPKG),
+            )
+        }
+        self.assertEqual(
+            messages["repositories"],
+            "apt could not install abr-pve-backup 0.2.0 on node node1, since the node could not reach its package "
+            "repositories: E: Failed to fetch http://deb.debian.org/debian/pool/main/n/nbd/"
+            "nbd-client_3.26.1-6.1_amd64.deb  Unable to connect to 127.0.0.1:9. Its dependencies (nbdkit, nbd-client, "
+            "cifs-utils) come from the node's Debian repositories, which the node must reach, directly or through the "
+            "proxy apt is set to use",
+        )
+        self.assertIn("since the node's package lists are older than its repositories", messages["outdated"])
+        self.assertIn("Run apt-get update on the node", messages["outdated"])
+        self.assertIn("since another process held dpkg's lock for 5 minutes: E: Could not get lock", messages["lock"])
+        self.assertIn("do not offer what it depends on: abr-pve-backup : Depends: nbdkit", messages["missing"])
+        for kind in ("lock", "other"):
+            self.assertNotIn("repositories", messages[kind])
+        self.assertEqual(
+            install_failure("node1", "0.2.0", NodeHelperError("The node helper on pve1 refused install-package: x")),
+            "apt could not install abr-pve-backup 0.2.0 on node node1: "
+            "The node helper on pve1 refused install-package: x",
+        )
+        self.assertIsInstance(apt_failure(APT_LOCKED), AptError)
+

@@ -174,6 +174,12 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A Proxmox VE backup or setup that could not install abr-pve-backup on a node reported only apt's last line, such as
+  "Unable to fetch some archives, maybe run apt-get update", and always added that the node must reach its Debian
+  repositories. It now says what went wrong: the node could not reach its package repositories, with each download
+  that failed, its address and apt's reason; its package lists are out of date; another process held dpkg's lock,
+  named; or its repositories do not offer a dependency, named. The repositories are mentioned only when they are the
+  cause, and any other failure keeps every error of apt and dpkg.
 - `doc/ProxmoxBackup.md` named no way to remove AltaStor from a Proxmox VE cluster. It now tells how to remove the
   inventory, the abr-pve-backup package, whose removal takes the "abr" storage out of the cluster's configuration with
   the last node that has the package (abr-pve-backup 1.0.17), and the user, the role and the node helper.

@@ -407,7 +407,11 @@ task takes them, and then in the processes that use them.
 | `unsupported type 'abr'` in the output of `pvesm` or `pvesh` on a node | The node has no abr-pve-backup package while the cluster has the abr storage: a backup on that node installs the package, or remove the package from every node, which removes the storage with the last of them |
 | `storage 'abr' does not exist` | The cluster has no abr storage, as after abr-pve-backup was removed from every node: set it up again with `abr inventory edit --password` |
 | `does not have the abr-pve-backup package, and this appliance has none` | Put the package on the appliance (`ALTASTOR_PVE_PACKAGE_PATH`), or install it on the node |
-| `apt could not install abr-pve-backup` | The node's Debian repositories, which provide nbdkit, nbd-client and cifs-utils |
+| `apt could not install abr-pve-backup ..., since the node could not reach its package repositories` | The node's network to its Debian repositories, or the proxy apt is set to use there: the message names each download that failed and apt's reason, such as `Unable to connect` or `Could not resolve` |
+| `apt could not install abr-pve-backup ..., since the node's package lists are older than its repositories` | Run `apt-get update` on the node, then the session again |
+| `apt could not install abr-pve-backup ..., since another process held dpkg's lock` | Another apt or dpkg command ran on the node for more than 5 minutes, such as an upgrade; the message names it. Run the session again once it has ended |
+| `apt could not install abr-pve-backup ..., since the node's package repositories do not offer what it depends on` | The node's apt sources: nbdkit, nbd-client and cifs-utils come from Debian's main repository |
+| `apt could not install abr-pve-backup` otherwise | The errors of apt and dpkg the message gives |
 | `Node ... is not one AltaStor knows in this cluster` | Run `abr inventory rescan`, which reads the nodes that joined from the cluster |
 | `The TLS certificate of the PVE API ... is not the one AltaStor trusts` | Run `abr inventory rescan`, which reads renewed certificates over SSH |
 | `The PVE API refused AltaStor's API token` | The token was removed or replaced in PVE: set the cluster up again with `abr inventory edit --password` |
