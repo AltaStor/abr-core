@@ -10463,6 +10463,26 @@ def _inventory_platform_label(inventory: dict[str, Any]) -> str:
     return _PLATFORM_LABELS.get(inventory_type_from_record(inventory), str(inventory.get("type") or "another platform"))
 
 
+def _target_inventory_unavailable(inventory: dict[str, Any]) -> ApiError:
+    name = inventory.get("name") or inventory.get("id")
+    recorded = inventory.get("status_error")
+    reason = str(recorded if recorded is not None else inventory.get("last_scan_error") or "").strip()
+    if not reason:
+        return api_error(
+            409,
+            "target_inventory_unavailable",
+            f'Target inventory {name} is not reachable; abr inventory rescan --name "{name}" checks it again and says why',
+            inventory_id=inventory.get("id"),
+        )
+    return api_error(
+        409,
+        "target_inventory_unavailable",
+        f"Target inventory {name} is not reachable: {reason}",
+        inventory_id=inventory.get("id"),
+        error=reason,
+    )
+
+
 def _restore_target_kind_matches(point: dict[str, Any], inventory: dict[str, Any]) -> bool:
     """A restore point goes back to the platform it came from: nothing here
     converts a VM between hypervisors. Points of unknown origin (imported,
@@ -12434,13 +12454,8 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
         f"inventory; '{target_inventory.get('name')}' is {_inventory_platform_label(target_inventory)}",
         inventory_id=target_inventory.get("id"),
     )
-    _ensure(
-        str(target_inventory.get("status") or "unknown").strip().lower() != "unavailable",
-        409,
-        "target_inventory_unavailable",
-        "Target inventory is not reachable",
-        inventory_id=target_inventory.get("id"),
-    )
+    if str(target_inventory.get("status") or "unknown").strip().lower() == "unavailable":
+        raise _target_inventory_unavailable(target_inventory)
     _ensure(
         bool(_inventory_host_records(str(target_inventory["id"]))),
         409,

@@ -192,6 +192,10 @@ All notable changes to this project are documented in this file.
 - `abr inventory remove` printed only the removed inventory and dropped the server's warnings, such as the API token
   and SSH key of a Proxmox VE inventory that no node of its cluster let AltaStor remove; it now prints each warning as
   a "Warning:" line on standard error, naming what to remove by hand.
+- A restore to an inventory found unavailable was refused with "Target inventory is not reachable" alone; the refusal
+  now gives the reason the inventory recorded, in its message and in `error.details.error`. For Proxmox VE that names
+  the API token or the SSH key the cluster refused, with the fix: set the cluster up again with
+  `abr inventory edit --password`. A refused token, and a refused key found by `abr inventory test`, did not say so.
 - Retention and the deletion of part of a backup chain left the job and VM folders they emptied in a local or SMB
   repository; they now remove them, as deleting a whole chain already did.
 - `abr repo share protect off`, `abr repo share del` and removing the package left the sessions written while the

@@ -12,6 +12,7 @@ from python.srv.core.mongo_db_wrapper import HYPERVISORS, RESOURCES_BY_HV
 from python.srv.plugins import build_hypervisor_plugin
 from python.srv.plugins.pve import inventory as pve_inventory
 from python.srv.plugins.pve.pve import PveError, PveNode
+from python.srv.plugins.pve.pve_api import PveAuthError
 from python.srv.plugins.pve.setup import PveSetupError
 from python.srv.plugins.pve.ssh import SshAuthError, SshError, SshUnreachableError
 from python.srv.services import abr_v41, discovery, inventory_management
@@ -354,14 +355,33 @@ class FakeShell:
         self.helper = FakeHelper(failure)
 
 
+TOKEN_REFUSED = (
+    "GET /cluster/resources: Authentication failed!. The PVE API refused AltaStor's API token: it was removed, "
+    "expired or replaced"
+)
+SET_UP_AGAIN = ". Set the cluster up again with abr inventory edit --password and root's password"
+
+
 class FakeNode:
     cluster_name = "cluster1"
 
-    def __init__(self, config_read: bool = True, online: dict | None = None, failures: dict | None = None) -> None:
+    def __init__(
+        self,
+        config_read: bool = True,
+        online: dict | None = None,
+        failures: dict | None = None,
+        api_failure: BaseException | None = None,
+    ) -> None:
         self.config_read = config_read
         self.online = online if online is not None else {"node1": True}
         self.failures = failures or {}
+        self.api_failure = api_failure
         self.asked: list[str] = []
+
+    def identity(self):
+        if self.api_failure is not None:
+            raise self.api_failure
+        return {"cluster": "cluster1", "computer": "node1"}
 
     def cluster_status(self):
         return [{"type": "cluster", "name": "cluster1"}] + [
@@ -379,6 +399,8 @@ class FakeNode:
         pass
 
     def list_hosts(self):
+        if self.api_failure is not None:
+            raise self.api_failure
         return [
             {
                 "name": "node1",
@@ -505,6 +527,28 @@ class DiscoveryTests(unittest.TestCase):
             "--password and root's password",
         )
         self.assertEqual(node.asked, ["node1", "node2"])
+
+    def test_a_token_the_api_refuses_fails_the_discovery_naming_it_and_the_fix(self):
+        node = FakeNode(api_failure=PveAuthError(TOKEN_REFUSED, status=401, path="/cluster/resources"))
+        with self.assertRaises(PveError) as raised, self.assertLogs("python.srv.services.discovery", "WARNING"):
+            self.resources(node)
+
+        self.assertEqual(str(raised.exception), TOKEN_REFUSED + SET_UP_AGAIN)
+
+    def test_a_token_the_api_refuses_fails_the_connection_test_naming_it_and_the_fix(self):
+        node = FakeNode(api_failure=PveAuthError(TOKEN_REFUSED, status=401, path="/cluster/status"))
+        with patch.object(PveNode, "from_record", return_value=node), self.assertRaises(pve_inventory.PveRegistrationError) as raised:
+            pve_inventory.test_connection(self.RECORD)
+
+        self.assertEqual((str(raised.exception), raised.exception.reason), (TOKEN_REFUSED + SET_UP_AGAIN, "auth"))
+
+    def test_a_node_that_refuses_the_key_fails_the_connection_test_naming_it_and_the_fix(self):
+        refused = "root@pve1.example.com:22 refused AltaStor's SSH key: Authentication failed"
+        node = FakeNode(failures={"node1": SshAuthError(refused)})
+        with patch.object(PveNode, "from_record", return_value=node), self.assertRaises(pve_inventory.PveRegistrationError) as raised:
+            pve_inventory.test_connection(self.RECORD)
+
+        self.assertEqual((str(raised.exception), raised.exception.reason), (refused + SET_UP_AGAIN, "auth"))
 
     def test_a_node_ssh_cannot_reach_fails_the_discovery_without_asking_for_the_password(self):
         node = FakeNode(failures={"node1": SshUnreachableError("SSH to pve1.example.com:22 cannot be reached: timed out")})

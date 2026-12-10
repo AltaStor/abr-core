@@ -160,6 +160,9 @@ def apply_setup(record: Mapping[str, Any], proof: Mapping[str, Any]) -> dict[str
     return updated
 
 
+SET_UP_AGAIN = ". Set the cluster up again with abr inventory edit --password and root's password"
+
+
 def test_connection(record: Mapping[str, Any]) -> dict[str, Any]:
     """Checks the API with the token and SSH with the key on every node that is up; returns the cluster's identity."""
     metadata = _metadata(record)
@@ -174,6 +177,8 @@ def test_connection(record: Mapping[str, Any]) -> dict[str, Any]:
             }
             for name in sorted(online):
                 node.shell(name).helper.version()
+    except (PveAuthError, SshAuthError) as exc:
+        raise PveRegistrationError(f"{exc}{SET_UP_AGAIN}", reason="auth") from exc
     except (SshError, PveApiError, PveError) as exc:
         raise _registration_error(exc, address) from exc
     return identity
@@ -192,11 +197,7 @@ def check_node_access(node: PveNode) -> None:
     if not failures:
         return
     detail = "; ".join(f"{name}: {exc}" for name, exc in failures)
-    fix = (
-        ". Set the cluster up again with abr inventory edit --password and root's password"
-        if any(isinstance(exc, SshAuthError) for _name, exc in failures)
-        else ""
-    )
+    fix = SET_UP_AGAIN if any(isinstance(exc, SshAuthError) for _name, exc in failures) else ""
     raise PveError(f"SSH to the cluster's nodes fails, so no backup or restore can run on them: {detail}{fix}")
 
 
