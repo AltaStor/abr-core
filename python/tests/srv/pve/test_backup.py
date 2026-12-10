@@ -1268,6 +1268,48 @@ class SessionTests(unittest.TestCase):
         )
 
 
+class LostShareTests(unittest.TestCase):
+    SHARE = "//192.0.2.5/abr-repo$"
+    CLOSED = (
+        "vzdump of VM 9002 on node n1 failed: backup of drive-scsi0 drive-scsi1 failed: writing "
+        "'/run/abr/mnt/job-1/9002/task-1/scsi0.abrd' failed when it was closed: {error}; Failed to close the data file "
+        "of backup 'scsi0'!"
+    )
+
+    def test_a_write_that_fails_on_the_mounted_share_names_the_node_the_share_and_the_disk(self):
+        for error in ("Resource temporarily unavailable", "Host is down", "Connection reset by peer", "Input/output error"):
+            with self.subTest(error=error):
+                message = self.CLOSED.format(error=error)
+
+                self.assertEqual(
+                    pve_backup.lost_share_message("n1", self.SHARE, message),
+                    f"n1 lost the repository share {self.SHARE} while writing scsi0: {message}",
+                )
+
+    def test_every_disk_written_when_the_share_went_is_named(self):
+        message = (
+            "writing 65536 bytes to '/run/abr/mnt/job-1/9002/task-1/scsi1.abrd' failed: Host is down; "
+            "writing '/run/abr/mnt/job-1/9002/task-1/scsi0.abrd' failed when it was closed: Host is down"
+        )
+
+        self.assertIn("while writing scsi0, scsi1: ", pve_backup.lost_share_message("n1", self.SHARE, message))
+
+    def test_a_read_that_fails_on_the_mounted_share_says_reading(self):
+        message = "reading 4096 bytes at 0 from '/run/abr/mnt/job-1/9002/task-0/scsi0.abrd' failed: Host is down"
+
+        self.assertEqual(
+            pve_backup.lost_share_message("n1", self.SHARE, message),
+            f"n1 lost the repository share {self.SHARE} while reading scsi0: {message}",
+        )
+
+    def test_a_full_share_a_mount_failure_and_an_s3_repository_keep_their_own_message(self):
+        full = self.CLOSED.format(error="No space left on device")
+        mount = "mounting //192.0.2.5/abr-repo$ failed: mount error(115): could not connect to 192.0.2.5"
+        for share, message in ((self.SHARE, full), (self.SHARE, mount), ("", self.CLOSED.format(error="Host is down"))):
+            with self.subTest(message=message[:40], share=share):
+                self.assertIsNone(pve_backup.lost_share_message("n1", share, message))
+
+
 BASE_UPID = "UPID:node1:00275893:0512A6E8:6B002DCA:vzdump:9002:abr@pve!altastor-inv1:"
 
 

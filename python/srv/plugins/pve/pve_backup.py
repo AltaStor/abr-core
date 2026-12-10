@@ -994,6 +994,24 @@ def _read_result(shell: NodeShell, vmid: str, run_id: str) -> dict[str, Any] | N
     return result if isinstance(result, dict) and str(result.get("run_id") or "") == run_id else None
 
 
+_SHARE_MOUNT = "/run/abr/mnt/"
+_SHARE_LOST = re.compile(
+    r"Resource temporarily unavailable|Host is down|Connection reset by peer|Input/output error|Connection timed out"
+    r"|No route to host|Network is unreachable|Stale file handle",
+    re.IGNORECASE,
+)
+_LOST_DRIVE = re.compile(r"/run/abr/mnt/[^']*/([A-Za-z]+\d+)\.abr[a-z]'")
+
+
+def lost_share_message(node: str, share: str, message: str) -> str | None:
+    if not share or _SHARE_MOUNT not in message or not _SHARE_LOST.search(message):
+        return None
+    drives = sorted(set(_LOST_DRIVE.findall(message)))
+    verb = "writing" if re.search(r"\bwriting\b|\bwrite\b", message, re.IGNORECASE) else "reading"
+    doing = f" while {verb} {', '.join(drives)}" if drives else ""
+    return f"{node} lost the repository share {share}{doing}: {message}"
+
+
 def _failure(vmid: str, node: str, status: dict[str, Any], result: dict[str, Any] | None, errors: list[str]) -> str:
     reason = str((result or {}).get("error") or "").strip() or task_error(status) or "unknown error"
     if task_killed(status) and not str((result or {}).get("error") or "").strip():
@@ -1295,6 +1313,7 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                     emit=emit,
                     quiesce=dict(run_state["quiesce"]) if isinstance(run_state.get("quiesce"), dict) else None,
                     power_state=str(run_state.get("power_state") or ""),
+                    share=str((run_repository.get("smb") or {}).get("share") or ""),
                 )
             finally:
                 _remove_run_files(shell, vmid)
@@ -1388,6 +1407,7 @@ def _register(
     emit: Callable[..., None],
     quiesce: dict[str, Any] | None = None,
     power_state: str = "",
+    share: str = "",
 ) -> dict[str, Any]:
     """Writes the manifest of a run that succeeded and returns what the session result reports of it.
 
@@ -1397,6 +1417,7 @@ def _register(
         if stopped():
             raise TaskStopRequested("Session stop requested")
         message = _failure(vmid, node, status, result, errors)
+        message = lost_share_message(node, share, message) or message
         # In lock mode a refused share often shows only as a mount or write error: find the cause as the host.
         problem = session_lock.host_access_problem(repository, task_root)
         raise PveBackupError(f"{message}. The cause: {problem}" if problem else message)
