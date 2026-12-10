@@ -79,7 +79,7 @@ class HyperVBackupCompletionTests(unittest.TestCase):
             stack.enter_context(patch.object(hyperv_backup, "_resolve_repository", return_value=repository))
             stack.enter_context(patch.object(hyperv_backup.vhdx_tool, "ensure_hyperv_repository"))
             stack.enter_context(patch.object(hyperv_backup.vhdx_tool, "storage_invocation", return_value=([], {})))
-            stack.enter_context(
+            self.layout = stack.enter_context(
                 patch.object(
                     hyperv_backup, "_resolve_backup_storage_layout", return_value=(destination_root, task_root, "et-vm/task-2")
                 )
@@ -122,6 +122,31 @@ class HyperVBackupCompletionTests(unittest.TestCase):
                         hyperv_backup.run_hyperv_backup(task)
                 result = raised.exception
         return result, task_root, destination_root, durable, discard, fsynced
+
+    def test_a_session_lies_under_the_job_and_the_vms_id_or_in_the_folder_of_its_parent(self) -> None:
+        from python.srv.core.mongo_db_wrapper import BACKUPS
+        from python.srv.plugins.vcenter import vcenter_backup
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        parent_session = root / "et-vm" / "task-1"
+        BACKUPS["point-1"] = {
+            "id": "point-1",
+            "job_id": "job-1",
+            "artifact": {"backup_root": str(parent_session), "manifest_path": str(parent_session / "manifest.json")},
+        }
+        self.addCleanup(BACKUPS.pop, "point-1", None)
+        previous = {"job_id": "job-1", "reference_point_id": "rp-old", "disks": [{"index": 1, "uuid": "disk-uuid", "change_id": "rct-1"}]}
+        for name, parameters, base, folder in (
+            ("a full", {"resolved_backup_type": "Full"}, None, root / "job-1" / "vm-1"),
+            ("an incremental", {"resolved_backup_type": "Incremental", "parent_point_id": "point-1"}, previous, root / "et-vm"),
+        ):
+            with self.subTest(name):
+                self._run(parameters, base)
+                kwargs = self.layout.call_args.kwargs
+
+                self.assertEqual(kwargs["vm_external_id"], "vm-1")
+                destination, task_root, _abr_path = vcenter_backup._resolve_backup_storage_layout(**kwargs)
+                self.assertEqual(task_root.relative_to(destination), folder.relative_to(root) / "task-2")
 
     def test_an_incremental_reports_the_restore_point_it_continued_from(self) -> None:
         previous = {"job_id": "job-1", "reference_point_id": "rp-old", "disks": [{"index": 1, "uuid": "disk-uuid", "change_id": "rct-1"}]}

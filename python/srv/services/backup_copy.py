@@ -687,16 +687,16 @@ def _copy_once(
     task: dict[str, Any],
     job: dict[str, Any],
     plan: dict[str, Any],
-    emit: Callable[[int, str], None],
+    emit: Callable[..., None],
 ) -> dict[str, Any]:
     from python.srv.core.task_executor import TaskStopRequested, cancel_requested
     from python.srv.plugins.vcenter.vcenter_backup import (
         _dir_size_bytes,
-        _job_storage_layout,
         _resolve_backup_storage_layout,
         _resolve_compression_level,
         _resolve_encryption_settings,
         _resolve_tool_timeout_seconds,
+        chain_layout,
         disk_entry_timeout_seconds,
     )
     from python.srv.services.abr_v41 import repository_actual_retention_days
@@ -754,15 +754,16 @@ def _copy_once(
     timeout_seconds = _resolve_tool_timeout_seconds(parameters)
 
     vm_name = str(target.get("vm_name") or parameters.get("vm_name") or vm_id)
-    storage_layout = _job_storage_layout(task, starts_new_chain=kind == "full")
     destination_root, task_root, destination_path = _resolve_backup_storage_layout(
         task=task,
         vm_name=vm_name,
         parameters=parameters,
         repository=repository,
         vm_external_id=vm_id,
-        layout=storage_layout,
+        parent=None if kind == "full" else plan.get("parent"),
     )
+    storage_layout = chain_layout(task, task_root)
+    emit(0, "", backup_root=str(task_root), log_entry=False)
 
     free_at_start = _free_bytes_at_start(repository)
     retention_days = None

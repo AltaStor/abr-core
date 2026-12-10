@@ -38,7 +38,6 @@ from typing import Any, Callable, NamedTuple
 
 from ...core.mongo_db_wrapper import HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV
 from ...core.storage_tool import (
-    STORAGE_LAYOUT_BY_NAME,
     StorageToolError,
     apply_repository_immutability,
     describe_bytes,
@@ -69,6 +68,7 @@ from ..vcenter.vcenter_backup import (
     _emit_progress,
     _record_backup_snapshot,
     _resolve_backup_storage_layout,
+    bound_parent_point,
     _resolve_compression_level,
     _resolve_encryption_settings,
     _resolve_immutability_plan,
@@ -94,7 +94,6 @@ logger = logging.getLogger(__name__)
 
 WORKER_MODE = "hyperv-abr-vhdx-tool"
 HYPERVISOR_KIND = "hyper-v"
-STORAGE_LAYOUT = STORAGE_LAYOUT_BY_NAME
 
 ProgressCallback = Callable[[dict[str, object]], None] | None
 
@@ -586,16 +585,10 @@ def _repository_label(repository: dict[str, Any], abr_path: str) -> str:
 
 
 def _previous_manifest(
-    *, parameters: dict[str, Any], destination_root: Path, vm_name: str, task_root: Path, vm_id: str
+    *, parameters: dict[str, Any], vm_name: str, vm_id: str
 ) -> tuple[Path | None, dict[str, Any] | None]:
     try:
-        return _resolve_parent_manifest(
-            parameters=parameters,
-            destination_root=destination_root,
-            vm_name=vm_name,
-            task_root=task_root,
-            vm_external_id=vm_id,
-        )
+        return _resolve_parent_manifest(parameters=parameters, vm_name=vm_name, vm_external_id=vm_id)
     except VCenterBackupError:
         return None, None
 
@@ -676,16 +669,19 @@ def run_hyperv_backup(
     except vhdx_tool.VhdxToolError as exc:
         raise HyperVBackupError(str(exc)) from exc
     destination_root, task_root, abr_path = _resolve_backup_storage_layout(
-        task=task, vm_name=vm_name, parameters=parameters, repository=repository, layout=STORAGE_LAYOUT
+        task=task,
+        vm_name=vm_name,
+        parameters=parameters,
+        repository=repository,
+        vm_external_id=vm_id,
+        parent=bound_parent_point(parameters) if incremental else None,
     )
     _make_task_root(repository, task_root)
     _remove_left_session_data(task, repository, progress_callback)
     storage_args, storage_env = vhdx_tool.storage_invocation(repository, abr_path=abr_path)
     repository_label = _repository_label(repository, str(abr_path))
     inventory_name = str(hypervisor.get("name") or task.get("hypervisor_id") or "")
-    previous_path, previous = _previous_manifest(
-        parameters=parameters, destination_root=destination_root, vm_name=vm_name, task_root=task_root, vm_id=vm_id
-    )
+    previous_path, previous = _previous_manifest(parameters=parameters, vm_name=vm_name, vm_id=vm_id)
     warnings: list[str] = []
 
     def _fall_back_to_full(code: str, message: str) -> None:

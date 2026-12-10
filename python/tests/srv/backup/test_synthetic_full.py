@@ -1465,34 +1465,24 @@ class SyntheticFullChangeIdTests(unittest.TestCase):
             BACKUPS[str(point["id"])] = point
 
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
-    def test_a_proxmox_ve_synthetic_full_lands_in_the_folder_of_its_chain(self, copy_mock) -> None:
+    def test_a_proxmox_ve_or_hyper_v_synthetic_full_starts_its_chain_under_the_job_and_vm(self, copy_mock) -> None:
         copy_mock.return_value = {"raw_data_size": 1024, "stored_data_size": 512, "merged_from": 2}
-        JOBS[JOB_ID]["storage_layout"] = "by_id"
-        self._load([
-            _point("p1", "ActiveFull", "2026-01-01T00:00:00Z", [_pve("task-a", "scsi0", "full")]),
-            _point("p2", "Incremental", "2026-01-02T00:00:00Z", [_pve("task-b", "scsi0", "incremental")]),
-        ])
-        task = {**self._task(), "hypervisor_kind": "proxmox-ve"}
+        for kind, disks in (
+            ("proxmox-ve", lambda task: [_pve(task, "scsi0", "full" if task == "task-a" else "incremental")]),
+            ("hyper-v", lambda task: [_disk(task)]),
+        ):
+            with self.subTest(kind=kind):
+                JOBS[JOB_ID]["storage_layout"] = "by_name"
+                self._load([
+                    _point("p1", "ActiveFull", "2026-01-01T00:00:00Z", disks("task-a")),
+                    _point("p2", "Incremental", "2026-01-02T00:00:00Z", disks("task-b")),
+                ])
+                task = {**self._task(), "hypervisor_kind": kind}
 
-        result = synthetic_full.run_synthetic_full(task)
+                result = synthetic_full.run_synthetic_full(task)
 
-        self.assertEqual(result["storage_layout"], "by_name")
-        self.assertEqual(Path(result["backup_root"]).parent, Path(self._root).resolve() / "web01")
-
-    @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
-    def test_a_hyper_v_synthetic_full_lands_in_the_folder_of_its_chain(self, copy_mock) -> None:
-        copy_mock.return_value = {"raw_data_size": 1024, "stored_data_size": 512, "merged_from": 2}
-        JOBS[JOB_ID]["storage_layout"] = "by_id"
-        self._load([
-            _point("p1", "ActiveFull", "2026-01-01T00:00:00Z", [_disk("task-a")]),
-            _point("p2", "Incremental", "2026-01-02T00:00:00Z", [_disk("task-b")]),
-        ])
-        task = {**self._task(), "hypervisor_kind": "hyper-v"}
-
-        result = synthetic_full.run_synthetic_full(task)
-
-        self.assertEqual(result["storage_layout"], "by_name")
-        self.assertEqual(Path(result["backup_root"]).parent, Path(self._root).resolve() / "web01")
+                self.assertEqual(result["storage_layout"], "by_id")
+                self.assertEqual(Path(result["backup_root"]).parent, Path(self._root).resolve() / JOB_ID / VM_ID)
 
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
     def test_a_backup_copy_synthetic_full_of_a_proxmox_ve_chain_stays_under_the_copy_job_and_vm(self, copy_mock) -> None:

@@ -41,7 +41,6 @@ from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, RESOURC
 from ...core.server_defaults import env_int
 from ...core.share_accounts import hosts_account, missing_hosts_account
 from ...core.storage_tool import (
-    STORAGE_LAYOUT_BY_NAME,
     StorageToolError,
     apply_repository_immutability,
     describe_bytes,
@@ -54,6 +53,7 @@ from ...core.storage_tool import (
     make_durable,
     run_disk_tool,
     run_disk_tool_json,
+    safe_path_component,
     write_file_durably,
 )
 from ...core.task_executor import TaskStopRequested, cancel_requested
@@ -80,11 +80,13 @@ from ..vcenter.vcenter_backup import (
     _compression_ratio,
     _dir_size_bytes,
     _emit_progress,
+    _point_chain_folder,
     _resolve_backup_storage_layout,
     _resolve_compression_level,
     _resolve_encryption_settings,
     _resolve_immutability_plan,
     _resolve_repository,
+    bound_parent_point,
 )
 from .pve import PveError, PveNode, guest_config_smbios_uuid, restore_metadata, smbios_uuid, vm_disks
 from .pve_api import PveApiError, Upid, task_error, task_killed, task_succeeded
@@ -96,7 +98,6 @@ logger = logging.getLogger(__name__)
 
 WORKER_MODE = "pve-abr-nbd-tool"
 HYPERVISOR_KIND = "proxmox-ve"
-STORAGE_LAYOUT = STORAGE_LAYOUT_BY_NAME
 RUN_FOLDER = "/run/abr"
 LOCK_WAIT_SECONDS = 5.0
 TPM_KEY = "tpmstate0"
@@ -997,6 +998,27 @@ def _find_unrecorded(
     return {**earlier_run, "upid": upid, "started_at": utc_now()}
 
 
+def _by_name_chain(repository: dict[str, Any], vm_name: str, vmid: str) -> Path:
+    newest: tuple[str, Path] | None = None
+    for point in catalog_records(BACKUPS):
+        if point.get("repository_id") != repository.get("id") or str(point.get("vm_id") or "") != vmid:
+            continue
+        folder = _point_chain_folder(point)
+        if folder is None or len(folder.parts) != 1:
+            continue
+        created = str(point.get("created_at") or "")
+        if newest is None or created > newest[0]:
+            newest = (created, folder)
+    return newest[1] if newest else Path(safe_path_component(vm_name, fallback="vm"))
+
+
+def _resumed_chain(task: dict[str, Any], repository: dict[str, Any], vm_name: str, vmid: str) -> Path:
+    from ...services.backup_catalog import _recorded_chain_folder
+
+    recorded = _recorded_chain_folder(task, repository)
+    return Path(*recorded) if recorded else _by_name_chain(repository, vm_name, vmid)
+
+
 def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = None) -> dict[str, Any]:
     start_time = time.time()
     hypervisor = _hypervisor(task)
@@ -1037,15 +1059,19 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
         parameters=parameters,
         repository=repository,
         vm_external_id=vmid,
-        layout=STORAGE_LAYOUT,
+        parent=bound_parent_point(parameters) if incremental else None,
+        chain=_resumed_chain(task, repository, vm_name, vmid) if resumed is not None or unrecorded else None,
     )
     abr_path = str(abr_path)
     _make_task_root(repository, task_root)
+    if progress_callback is not None:
+        try:
+            progress_callback({"updated_at": utc_now(), "log_entry": False, "backup_root": str(task_root)})
+        except TaskStopRequested:
+            pass
     if resumed is None and not unrecorded:
         _remove_left_session_data(task, repository, progress_callback)
-    previous_path, previous = _previous_manifest(
-        parameters=parameters, destination_root=destination_root, vm_name=vm_name, task_root=task_root, vm_id=vmid
-    )
+    previous_path, previous = _previous_manifest(parameters=parameters, vm_name=vm_name, vm_id=vmid)
     warnings: list[str] = []
     written: list[str] = []
     stop = {"requested": False}

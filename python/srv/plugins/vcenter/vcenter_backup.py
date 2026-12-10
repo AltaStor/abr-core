@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ...core.subprocess_util import DataPathStalled, ProcessCancelled, describe_process_end, run_capped
-from ...core.mongo_db_wrapper import HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV
+from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV
 from ...core.credential_encryption import is_encrypted, unreadable_encryption_key_message
 from ...core.server_defaults import env_int
 from ...core.task_executor import TaskStopRequested, cancel_requested
@@ -859,51 +859,51 @@ def _stop_message(stranded: list[str], abr_path: str | None, task_root: Path) ->
     )
 
 
-def _vm_backup_manifests(
-    destination_root: Path, vm_external_id: str, pattern: str = "*/*/manifest.json"
-) -> list[tuple[Path, dict[str, Any]]]:
-    found: list[tuple[Path, dict[str, Any]]] = []
-    if not vm_external_id:
-        return found
-    for manifest_path in destination_root.glob(pattern):
-        resolved_path = manifest_path.resolve()
-        try:
-            manifest = _load_manifest(resolved_path)
-        except VCenterBackupError:
-            continue
-        if str(manifest.get("operation") or "") != "vm-backup":
-            continue
-        if str(manifest.get("vm_external_id") or "") != vm_external_id:
-            continue
-        found.append((resolved_path, manifest))
-    return found
+def bound_parent_point(parameters: dict[str, Any]) -> dict[str, Any] | None:
+    point_id = str(parameters.get("parent_point_id") or "")
+    point = BACKUPS.get(point_id) if point_id else None
+    return point if isinstance(point, dict) else None
 
 
-def _vm_backup_folder(destination_root: Path, vm_name: str, vm_external_id: str | None) -> str:
-    existing = _vm_backup_manifests(destination_root, str(vm_external_id or ""))
-    if existing:
-        newest = max(existing, key=lambda item: _manifest_sort_key(item[0], item[1]))
-        return newest[0].parent.parent.name
-    return safe_path_component(vm_name, fallback="vm")
+def session_chain_folder(session: Path, job_id: Any) -> Path | None:
+    chain = session.parent
+    if not chain.name:
+        return None
+    job_folder = safe_path_component(job_id, fallback="job") if job_id else ""
+    if job_folder and chain.parent.name == job_folder:
+        return Path(job_folder) / chain.name
+    return Path(chain.name)
 
 
-def _job_storage_layout(task: dict[str, Any], *, starts_new_chain: bool) -> str:
-    job = JOBS.get(str(task.get("job_id") or ""))
-    if not isinstance(job, dict):
-        return STORAGE_LAYOUT_BY_NAME
-    if job.get("storage_layout") == STORAGE_LAYOUT_BY_ID or starts_new_chain:
-        return STORAGE_LAYOUT_BY_ID
-    return STORAGE_LAYOUT_BY_NAME
+def _point_chain_folder(point: dict[str, Any]) -> Path | None:
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    session = str(artifact.get("backup_root") or "").strip()
+    manifest_path = str(artifact.get("manifest_path") or "").strip()
+    if not session and manifest_path:
+        session = str(Path(manifest_path).parent)
+    if not session:
+        return None
+    return session_chain_folder(Path(session), point.get("job_id"))
 
 
 def _chain_folder(
-    task: dict[str, Any], destination_root: Path, vm_name: str, vm_external_id: str | None, layout: str
+    task: dict[str, Any], vm_name: str, vm_external_id: str | None, parent: dict[str, Any] | None
 ) -> Path:
-    if layout == STORAGE_LAYOUT_BY_ID and task.get("job_id"):
+    folder = _point_chain_folder(parent) if parent is not None else None
+    if folder is not None:
+        return folder
+    if task.get("job_id"):
         return Path(safe_path_component(task.get("job_id"), fallback="job")) / safe_path_component(
             vm_external_id or vm_name, fallback="vm"
         )
-    return Path(_vm_backup_folder(destination_root, vm_name, vm_external_id))
+    return Path(safe_path_component(vm_name, fallback="vm"))
+
+
+def chain_layout(task: dict[str, Any], task_root: Path) -> str:
+    job_id = task.get("job_id")
+    if job_id and task_root.parent.parent.name == safe_path_component(job_id, fallback="job"):
+        return STORAGE_LAYOUT_BY_ID
+    return STORAGE_LAYOUT_BY_NAME
 
 
 def _resolve_backup_storage_layout(
@@ -913,7 +913,8 @@ def _resolve_backup_storage_layout(
     parameters: dict[str, Any],
     repository: dict[str, Any] | None,
     vm_external_id: str | None = None,
-    layout: str = STORAGE_LAYOUT_BY_NAME,
+    parent: dict[str, Any] | None = None,
+    chain: Path | None = None,
 ) -> tuple[Path, Path, str | None]:
     configured_destination = parameters.get("destination_dir") or parameters.get("backup_root")
     ensure_share_mounted(repository)
@@ -923,7 +924,7 @@ def _resolve_backup_storage_layout(
             destination_root = Path(str(configured_destination)).expanduser().resolve()
         else:
             destination_root = repository_cache_root(_default_backup_root(), repository).resolve()
-        chain_folder = _chain_folder(task, destination_root, vm_name, vm_external_id, layout)
+        chain_folder = chain or _chain_folder(task, vm_name, vm_external_id, parent)
         task_root = destination_root / chain_folder / str(task["id"])
         abr_path = join_s3_prefix(
             extract_s3_config(repository).get("prefix"),
@@ -936,7 +937,7 @@ def _resolve_backup_storage_layout(
         destination_root = Path(str(configured_destination)).expanduser().resolve()
     else:
         destination_root = _resolve_repository_backup_root(task) or _default_backup_root()
-    chain_folder = _chain_folder(task, destination_root, vm_name, vm_external_id, layout)
+    chain_folder = chain or _chain_folder(task, vm_name, vm_external_id, parent)
     task_root = destination_root / chain_folder / str(task["id"])
     # Local repositories now use the .abr file backend; the abr path is the
     # per-task filesystem directory the FileBackupManager writes into, and
@@ -1235,90 +1236,43 @@ def _load_manifest(manifest_path: Path) -> dict[str, Any]:
     return payload
 
 
-def _manifest_sort_key(manifest_path: Path, manifest: dict[str, Any]) -> tuple[str, float]:
-    created_at = str(manifest.get("created_at") or "")
-    try:
-        mtime = manifest_path.stat().st_mtime
-    except OSError:
-        mtime = 0.0
-    return created_at, mtime
-
-
 def _resolve_parent_manifest(
     *,
     parameters: dict[str, Any],
-    destination_root: Path,
     vm_name: str,
-    task_root: Path,
     vm_external_id: str,
     differential: bool = False,
-    layout: str = STORAGE_LAYOUT_BY_NAME,
 ) -> tuple[Path, dict[str, Any]]:
+    from ...services.backup_catalog import _load_backup_manifest_payload
+
     explicit = parameters.get("parent_manifest_path")
     if explicit not in (None, ""):
         manifest_path = Path(str(explicit)).expanduser().resolve()
         return manifest_path, _load_manifest(manifest_path)
 
-    current_manifest = (task_root / "manifest.json").resolve()
-    if layout == STORAGE_LAYOUT_BY_ID:
-        search_root, pattern = task_root.parent, "*/manifest.json"
-    else:
-        search_root, pattern = destination_root, "*/*/manifest.json"
-    if "parent_task_id" in parameters:
-        return _job_parent_manifest(
-            parameters, _vm_backup_manifests(search_root, vm_external_id, pattern), vm_name, vm_external_id
-        )
-    candidates = [
-        (path, manifest)
-        for path, manifest in _vm_backup_manifests(search_root, vm_external_id, pattern)
-        if path != current_manifest
-        and (
-            not differential
-            or str(manifest.get("backup_mode") or "").strip().lower() in {"", "full"}
-        )
-    ]
-
-    if not candidates:
+    point = bound_parent_point(parameters)
+    walked: set[str] = set()
+    while differential and isinstance(point, dict) and not point.get("full_backup"):
+        walked.add(str(point.get("id") or ""))
+        upper = str(point.get("parent_point_id") or "")
+        point = BACKUPS.get(upper) if upper not in walked else None
+    if not isinstance(point, dict):
         kind = "Differential" if differential else "Incremental"
         parent = "full backup" if differential else "backup"
         raise VCenterBackupError(
-            f"{kind} backup of {vm_name} found no previous {parent} manifest of this VM in the repository to "
+            f"{kind} backup of {vm_name} found no previous {parent} manifest of this job's VM in the catalog to "
             "continue from. Run a full backup of the job (abr job start --full) to start a new chain."
         )
-
-    candidates.sort(key=lambda item: _manifest_sort_key(item[0], item[1]), reverse=True)
-    return candidates[0]
-
-
-def _job_parent_manifest(
-    parameters: dict[str, Any],
-    found: list[tuple[Path, dict[str, Any]]],
-    vm_name: str,
-    vm_external_id: str,
-) -> tuple[Path, dict[str, Any]]:
-    parent_task_id = str(parameters.get("parent_task_id") or "")
-    parent_point_id = str(parameters.get("parent_point_id") or "")
-    if parent_task_id:
-        for path, manifest in found:
-            if path.parent.name == parent_task_id:
-                return path, manifest
-        hint = str(parameters.get("parent_manifest_hint") or "")
-        if hint:
-            try:
-                manifest = _load_manifest(Path(hint).expanduser().resolve())
-            except VCenterBackupError:
-                manifest = {}
-            if str(manifest.get("vm_external_id") or "") == vm_external_id:
-                return Path(hint).expanduser().resolve(), manifest
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    manifest = _load_backup_manifest_payload(point, artifact)
+    if not manifest or str(manifest.get("vm_external_id") or "") != vm_external_id:
+        origin = point.get("origin") if isinstance(point.get("origin"), dict) else {}
         raise VCenterBackupError(
             f"Incremental backup of {vm_name} cannot read the manifest of its previous backup, restore point "
-            f"{parent_point_id or '?'} (session {parent_task_id}), so it has nothing of this job's own to continue "
-            "from. Run a full backup of the job (abr job start --full) to start a new chain."
+            f"{point.get('id') or '?'} (session {origin.get('task_id') or '?'}), so it has nothing of this job's own "
+            "to continue from. Run a full backup of the job (abr job start --full) to start a new chain."
         )
-    raise VCenterBackupError(
-        f"Incremental backup of {vm_name} found no previous backup manifest of this job to continue from. "
-        "Run a full backup of the job (abr job start --full) to start a new chain."
-    )
+    return Path(str(artifact.get("manifest_path"))).expanduser().resolve(), manifest
 
 
 _DIRECT_HOST_ACCESS_REFUSED = re.compile(r"not supported on remote objects", re.IGNORECASE)
@@ -1875,15 +1829,15 @@ def run_vcenter_backup(
     if incremental_fallback_metadata and query_changed_areas_only:
         raise VCenterBackupError("parameters.incremental_fallback_metadata cannot be combined with parameters.query_changed_areas_only")
 
-    storage_layout = _job_storage_layout(task, starts_new_chain=not changed_block_backup)
     destination_root, task_root, repository_abr_path = _resolve_backup_storage_layout(
         task=task,
         vm_name=vm_name,
         parameters=parameters,
         repository=repository,
         vm_external_id=vm_id,
-        layout=storage_layout,
+        parent=bound_parent_point(parameters) if changed_block_backup else None,
     )
+    storage_layout = chain_layout(task, task_root)
     ensure_private_directory(task_root)
     # Every repository now uses the .abr format. When no repository record is
     # configured, treat it as a local-file repo rooted at the task directory so
@@ -2288,12 +2242,9 @@ def run_vcenter_backup(
                 try:
                     parent_manifest_path, parent_manifest = _resolve_parent_manifest(
                         parameters=parameters,
-                        destination_root=destination_root,
                         vm_name=vm_name,
-                        task_root=task_root,
                         vm_external_id=str(vm_resource["external_id"]),
                         differential=differential,
-                        layout=storage_layout,
                     )
                 except VCenterBackupError as exc:
                     if not incremental_fallback_full or not _is_missing_parent_manifest_error(str(exc)):

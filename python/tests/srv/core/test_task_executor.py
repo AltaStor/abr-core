@@ -22,6 +22,7 @@ try:
     from python.srv.core.subprocess_util import ProcessCancelled
     from python.srv.core.task_executor import TaskStopRequested, run_task
     from python.srv.plugins.vcenter.vcenter_disk_types import VddkDiskType
+    from python.srv.services import backup_catalog
     from python.srv.plugins.vcenter.vcenter_backup import (
         _accumulate_tool_sizes,
         _compression_ratio,
@@ -38,6 +39,7 @@ except ModuleNotFoundError:
     from python.srv.core.subprocess_util import ProcessCancelled
     from python.srv.core.task_executor import TaskStopRequested, run_task
     from python.srv.plugins.vcenter.vcenter_disk_types import VddkDiskType
+    from python.srv.services import backup_catalog
     from python.srv.plugins.vcenter.vcenter_backup import (
         _accumulate_tool_sizes,
         _compression_ratio,
@@ -2754,6 +2756,20 @@ class TaskExecutorTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            BACKUPS["point-full"] = {
+                "id": "point-full",
+                "full_backup": True,
+                "artifact": {"manifest_path": str(full_task_root / "manifest.json"), "backup_root": str(full_task_root)},
+            }
+            BACKUPS["point-incremental"] = {
+                "id": "point-incremental",
+                "full_backup": False,
+                "parent_point_id": "point-full",
+                "artifact": {
+                    "manifest_path": str(incremental_task_root / "manifest.json"),
+                    "backup_root": str(incremental_task_root),
+                },
+            }
             task = {
                 "id": "task-vcenter-differential",
                 "status": "queued",
@@ -2763,6 +2779,7 @@ class TaskExecutorTests(unittest.TestCase):
                 "resource_external_id": "vm-uuid-1",
                 "parameters": {
                     "differential": True,
+                    "parent_point_id": "point-incremental",
                     "destination_dir": temp_dir,
                     "tool_path": EXISTING_TOOL_PATH,
                 },
@@ -3389,153 +3406,175 @@ class TaskExecutorTests(unittest.TestCase):
         )
         return manifest_path.resolve()
 
-    def test_the_parent_of_a_renamed_vm_is_found_under_its_old_name(self) -> None:
-        from python.srv.plugins.vcenter.vcenter_backup import _resolve_parent_manifest
+    @staticmethod
+    def _catalog_point(point_id: str, manifest_path: pathlib.Path, *, job_id: str | None = None, **extra) -> None:
+        BACKUPS[point_id] = {
+            "id": point_id,
+            "job_id": job_id,
+            "repository_id": "repo-1",
+            "full_backup": True,
+            "origin": {"task_id": manifest_path.parent.name},
+            "artifact": {"manifest_path": str(manifest_path), "backup_root": str(manifest_path.parent)},
+            **extra,
+        }
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = pathlib.Path(temp_dir)
-            full = self._write_vm_manifest(root, "demo-vm", "task-full", "vm-uuid-1", "2026-10-07T10:00:00+00:00")
-            self._write_vm_manifest(root, "other-vm", "task-other", "vm-uuid-2", "2026-10-07T12:00:00+00:00")
-            path, manifest = _resolve_parent_manifest(
-                parameters={},
-                destination_root=root,
-                vm_name="demo-vm-renamed",
-                task_root=root / "demo-vm-renamed" / "task-now",
-                vm_external_id="vm-uuid-1",
-            )
-        self.assertEqual(path, full)
-        self.assertEqual(manifest["vm_external_id"], "vm-uuid-1")
-
-    def test_the_newest_backup_of_the_vm_wins_whatever_folder_it_is_in(self) -> None:
-        from python.srv.plugins.vcenter.vcenter_backup import _resolve_parent_manifest
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = pathlib.Path(temp_dir)
-            self._write_vm_manifest(root, "demo-vm", "task-full", "vm-uuid-1", "2026-10-07T10:00:00+00:00")
-            newest = self._write_vm_manifest(root, "demo-vm-renamed", "task-inc", "vm-uuid-1", "2026-10-07T11:00:00+00:00")
-            path, _manifest = _resolve_parent_manifest(
-                parameters={},
-                destination_root=root,
-                vm_name="demo-vm",
-                task_root=root / "demo-vm" / "task-now",
-                vm_external_id="vm-uuid-1",
-            )
-        self.assertEqual(path, newest)
-
-    def test_an_incremental_continues_from_its_own_job_and_not_from_the_newest_backup_of_the_vm(self) -> None:
+    def test_an_incremental_reads_the_manifest_of_the_point_its_job_bound(self) -> None:
         from python.srv.plugins.vcenter.vcenter_backup import _resolve_parent_manifest
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = pathlib.Path(temp_dir)
             own = self._write_vm_manifest(root, "demo-vm", "task-x1", "vm-uuid-1", "2026-10-07T10:00:00+00:00")
             self._write_vm_manifest(root, "demo-vm", "task-y1", "vm-uuid-1", "2026-10-07T11:00:00+00:00")
+            self._write_vm_manifest(root / "job-y", "vm-uuid-1", "task-y2", "vm-uuid-1", "2026-10-07T12:00:00+00:00")
+            self._catalog_point("point-x1", own, job_id="job-x")
             path, manifest = _resolve_parent_manifest(
-                parameters={"parent_point_id": "point-x1", "parent_task_id": "task-x1"},
-                destination_root=root,
-                vm_name="demo-vm",
-                task_root=root / "demo-vm" / "task-x2",
-                vm_external_id="vm-uuid-1",
+                parameters={"parent_point_id": "point-x1"}, vm_name="demo-vm-renamed", vm_external_id="vm-uuid-1"
             )
         self.assertEqual(path, own)
         self.assertEqual(manifest["disks"][0]["change_id"], "change-task-x1")
 
-    def test_an_incremental_finds_its_own_parent_in_the_id_layout_too(self) -> None:
-        from python.srv.plugins.vcenter.vcenter_backup import STORAGE_LAYOUT_BY_ID, _resolve_parent_manifest
+    def test_the_parent_manifest_is_never_searched_for_in_the_repository(self) -> None:
+        from python.srv.plugins.vcenter.vcenter_backup import VCenterBackupError, _resolve_parent_manifest
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = pathlib.Path(temp_dir)
-            own = self._write_vm_manifest(root / "job-x", "vm-uuid-1", "task-x1", "vm-uuid-1", "2026-10-07T10:00:00+00:00")
-            path, _manifest = _resolve_parent_manifest(
-                parameters={"parent_point_id": "point-x1", "parent_task_id": "task-x1"},
-                destination_root=root,
-                vm_name="demo-vm",
-                task_root=root / "job-x" / "vm-uuid-1" / "task-x2",
-                vm_external_id="vm-uuid-1",
-                layout=STORAGE_LAYOUT_BY_ID,
-            )
+            own = self._write_vm_manifest(root, "demo-vm", "task-x1", "vm-uuid-1", "2026-10-07T10:00:00+00:00")
+            self._catalog_point("point-x1", own)
+            with patch.object(pathlib.Path, "glob", side_effect=AssertionError("globbed")), patch.object(
+                pathlib.Path, "rglob", side_effect=AssertionError("globbed")
+            ):
+                path, _manifest = _resolve_parent_manifest(
+                    parameters={"parent_point_id": "point-x1"}, vm_name="demo-vm", vm_external_id="vm-uuid-1"
+                )
+                with self.assertRaises(VCenterBackupError):
+                    _resolve_parent_manifest(parameters={}, vm_name="demo-vm", vm_external_id="vm-uuid-1")
         self.assertEqual(path, own)
 
-    def test_an_own_parent_outside_the_repository_folders_is_read_from_its_recorded_path(self) -> None:
-        from python.srv.plugins.vcenter.vcenter_backup import _resolve_parent_manifest
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = pathlib.Path(temp_dir)
-            recorded = self._write_vm_manifest(root / "old-location", "demo-vm", "task-x1", "vm-uuid-1", "2026-10-07T10:00:00+00:00")
-            self._write_vm_manifest(root / "repo", "demo-vm", "task-y1", "vm-uuid-1", "2026-10-07T11:00:00+00:00")
-            path, _manifest = _resolve_parent_manifest(
-                parameters={"parent_point_id": "point-x1", "parent_task_id": "task-x1", "parent_manifest_hint": str(recorded)},
-                destination_root=root / "repo",
-                vm_name="demo-vm",
-                task_root=root / "repo" / "demo-vm" / "task-x2",
-                vm_external_id="vm-uuid-1",
-            )
-        self.assertEqual(path, recorded)
-
-    def test_an_incremental_whose_own_parent_is_gone_refuses_instead_of_taking_another_jobs_backup(self) -> None:
+    def test_an_incremental_whose_parent_is_gone_refuses_instead_of_taking_another_backup(self) -> None:
         from python.srv.plugins.vcenter.vcenter_backup import (
             VCenterBackupError,
             _is_missing_parent_manifest_error,
             _resolve_parent_manifest,
         )
 
-        for parameters in (
-            {"parent_point_id": "point-x1", "parent_task_id": "task-x1", "parent_manifest_hint": "/nowhere/manifest.json"},
-            {"parent_point_id": None, "parent_task_id": None, "parent_manifest_hint": None},
-        ):
-            with self.subTest(parameters=parameters), tempfile.TemporaryDirectory() as temp_dir:
-                root = pathlib.Path(temp_dir)
-                self._write_vm_manifest(root, "demo-vm", "task-y1", "vm-uuid-1", "2026-10-07T11:00:00+00:00")
-                with self.assertRaises(VCenterBackupError) as ctx:
-                    _resolve_parent_manifest(
-                        parameters=parameters,
-                        destination_root=root,
-                        vm_name="demo-vm",
-                        task_root=root / "demo-vm" / "task-x2",
-                        vm_external_id="vm-uuid-1",
-                    )
-                self.assertTrue(_is_missing_parent_manifest_error(str(ctx.exception)))
-                self.assertIn("abr job start --full", str(ctx.exception))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            other = self._write_vm_manifest(root, "demo-vm", "task-y1", "vm-uuid-1", "2026-10-07T11:00:00+00:00")
+            foreign = self._write_vm_manifest(root, "other-vm", "task-z1", "vm-uuid-2", "2026-10-07T11:00:00+00:00")
+            self._catalog_point("point-gone-file", root / "demo-vm" / "task-x1" / "manifest.json")
+            self._catalog_point("point-other-vm", foreign)
+            for parameters in (
+                {"parent_point_id": "point-not-in-catalog"},
+                {"parent_point_id": "point-gone-file"},
+                {"parent_point_id": "point-other-vm"},
+                {"parent_point_id": None},
+                {},
+            ):
+                with self.subTest(parameters=parameters), patch.object(
+                    backup_catalog, "hydrate_manifest_via_disk_tool", return_value=False
+                ):
+                    with self.assertRaises(VCenterBackupError) as ctx:
+                        _resolve_parent_manifest(parameters=parameters, vm_name="demo-vm", vm_external_id="vm-uuid-1")
+                    message = str(ctx.exception)
+                    self.assertTrue(_is_missing_parent_manifest_error(message))
+                    self.assertIn("abr job start --full", message)
+                    self.assertIn("demo-vm", message)
+                    self.assertNotIn("parent_manifest_path", message)
+                    self.assertNotIn(str(other.parent.name), message)
 
-    def test_a_differential_after_a_rename_chains_onto_the_full_under_the_old_name(self) -> None:
+    def test_a_differential_chains_onto_the_full_of_its_parents_chain(self) -> None:
         from python.srv.plugins.vcenter.vcenter_backup import _resolve_parent_manifest
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = pathlib.Path(temp_dir)
-            full = self._write_vm_manifest(root, "demo-vm", "task-full", "vm-uuid-1", "2026-10-07T10:00:00+00:00", backup_mode="full")
-            self._write_vm_manifest(root, "demo-vm-renamed", "task-inc", "vm-uuid-1", "2026-10-07T11:00:00+00:00", backup_mode="incremental")
+            full = self._write_vm_manifest(root, "demo-vm", "task-full", "vm-uuid-1", "2026-10-07T10:00:00+00:00")
+            incremental = self._write_vm_manifest(root, "demo-vm", "task-inc", "vm-uuid-1", "2026-10-07T11:00:00+00:00")
+            self._catalog_point("point-full", full)
+            self._catalog_point("point-inc", incremental, full_backup=False, parent_point_id="point-full")
             path, _manifest = _resolve_parent_manifest(
-                parameters={},
-                destination_root=root,
-                vm_name="demo-vm-renamed",
-                task_root=root / "demo-vm-renamed" / "task-now",
-                vm_external_id="vm-uuid-1",
-                differential=True,
+                parameters={"parent_point_id": "point-inc"}, vm_name="demo-vm", vm_external_id="vm-uuid-1", differential=True
+            )
+            latest, _manifest = _resolve_parent_manifest(
+                parameters={"parent_point_id": "point-inc"}, vm_name="demo-vm", vm_external_id="vm-uuid-1"
             )
         self.assertEqual(path, full)
+        self.assertEqual(latest, incremental)
 
-    def test_no_earlier_backup_says_what_to_do_without_internal_parameters(self) -> None:
-        from python.srv.plugins.vcenter.vcenter_backup import (
-            VCenterBackupError,
-            _is_missing_parent_manifest_error,
-            _resolve_parent_manifest,
-        )
+    def test_a_session_without_a_parent_starts_its_chain_under_its_job_and_vm(self) -> None:
+        from python.srv.plugins.vcenter.vcenter_backup import _resolve_backup_storage_layout, chain_layout
 
         with tempfile.TemporaryDirectory() as temp_dir:
             root = pathlib.Path(temp_dir)
-            self._write_vm_manifest(root, "other-vm", "task-other", "vm-uuid-2", "2026-10-07T12:00:00+00:00")
-            with self.assertRaises(VCenterBackupError) as ctx:
-                _resolve_parent_manifest(
-                    parameters={},
-                    destination_root=root,
-                    vm_name="demo-vm",
-                    task_root=root / "demo-vm" / "task-now",
-                    vm_external_id="vm-uuid-1",
+            self._write_vm_manifest(root, "demo-vm", "task-old", "vm-uuid-1", "2026-10-07T10:00:00+00:00")
+            task = {"id": "task-1", "job_id": "job-1"}
+            destination, task_root, abr_path = _resolve_backup_storage_layout(
+                task=task, vm_name="demo vm", parameters={"destination_dir": temp_dir}, repository=None, vm_external_id="vm-uuid-1"
+            )
+            self.assertEqual(task_root, destination / "job-1" / "vm-uuid-1" / "task-1")
+            self.assertEqual(abr_path, str(task_root))
+            self.assertEqual(chain_layout(task, task_root), "by_id")
+            with patch("python.srv.plugins.vcenter.vcenter_backup.is_s3_repository", return_value=True), patch(
+                "python.srv.plugins.vcenter.vcenter_backup.extract_s3_config", return_value={"prefix": "tenant"}
+            ):
+                _root, _s3_root, s3_path = _resolve_backup_storage_layout(
+                    task=task, vm_name="demo vm", parameters={"destination_dir": temp_dir},
+                    repository={"id": "repo-s3", "type": "s3"}, vm_external_id="vm-uuid-1",
                 )
-        message = str(ctx.exception)
-        self.assertIn("demo-vm", message)
-        self.assertIn("abr job start --full", message)
-        self.assertNotIn("parent_manifest_path", message)
-        self.assertTrue(_is_missing_parent_manifest_error(message))
+            self.assertEqual(s3_path, "tenant/job-1/vm-uuid-1/task-1")
+
+    def test_a_backup_without_a_job_lies_in_the_folder_of_the_vms_name(self) -> None:
+        from python.srv.plugins.vcenter.vcenter_backup import _resolve_backup_storage_layout, chain_layout
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            self._write_vm_manifest(root, "demo-vm", "task-old", "vm-uuid-1", "2026-10-07T10:00:00+00:00")
+            task = {"id": "task-1"}
+            destination, task_root, _path = _resolve_backup_storage_layout(
+                task=task, vm_name="demo vm/renamed", parameters={"destination_dir": temp_dir}, repository=None,
+                vm_external_id="vm-uuid-1",
+            )
+        self.assertEqual(task_root, destination / "demo-vm-renamed" / "task-1")
+        self.assertEqual(chain_layout(task, task_root), "by_name")
+
+    def test_an_incremental_lies_in_the_folder_of_its_parent(self) -> None:
+        from python.srv.plugins.vcenter.vcenter_backup import _resolve_backup_storage_layout, chain_layout
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            by_name = self._write_vm_manifest(root, "demo-vm", "task-a", "vm-uuid-1", "2026-10-07T10:00:00+00:00")
+            by_id = self._write_vm_manifest(root / "job-1", "vm-uuid-1", "task-b", "vm-uuid-1", "2026-10-07T11:00:00+00:00")
+            unrecorded = {"id": "point-c", "job_id": "job-1", "artifact": {}}
+            task = {"id": "task-now", "job_id": "job-1"}
+            folders = {}
+            for label, parent in (
+                ("by name", {"id": "point-a", "job_id": "job-1", "artifact": {"backup_root": str(by_name.parent)}}),
+                ("by id", {"id": "point-b", "job_id": "job-1", "artifact": {"manifest_path": str(by_id)}}),
+                ("no paths", unrecorded),
+            ):
+                destination, task_root, _path = _resolve_backup_storage_layout(
+                    task=task, vm_name="demo-vm-renamed", parameters={"destination_dir": temp_dir}, repository=None,
+                    vm_external_id="vm-uuid-1", parent=parent,
+                )
+                folders[label] = (task_root.relative_to(destination).parts, chain_layout(task, task_root))
+        self.assertEqual(folders["by name"], (("demo-vm", "task-now"), "by_name"))
+        self.assertEqual(folders["by id"], (("job-1", "vm-uuid-1", "task-now"), "by_id"))
+        self.assertEqual(folders["no paths"], (("job-1", "vm-uuid-1", "task-now"), "by_id"))
+
+    def test_an_s3_incremental_keeps_the_prefix_of_its_parent_after_a_rename(self) -> None:
+        from python.srv.plugins.vcenter.vcenter_backup import _resolve_backup_storage_layout
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            parent = {"id": "point-a", "job_id": "job-1", "artifact": {"backup_root": f"{temp_dir}/demo-vm/task-full"}}
+            with patch("python.srv.plugins.vcenter.vcenter_backup.is_s3_repository", return_value=True), patch(
+                "python.srv.plugins.vcenter.vcenter_backup.extract_s3_config", return_value={"prefix": "tenant"}
+            ):
+                _root, task_root, abr_path = _resolve_backup_storage_layout(
+                    task={"id": "task-inc", "job_id": "job-1"}, vm_name="demo-vm-renamed",
+                    parameters={"destination_dir": temp_dir}, repository={"id": "repo-s3", "type": "s3"},
+                    vm_external_id="vm-uuid-1", parent=parent,
+                )
+        self.assertEqual(task_root.parent.name, "demo-vm")
+        self.assertEqual(abr_path, "tenant/demo-vm/task-inc")
 
     def test_an_incremental_after_a_rename_continues_the_chain(self) -> None:
         HYPERVISORS["hv-vc"] = {
@@ -3562,6 +3601,7 @@ class TaskExecutorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = pathlib.Path(temp_dir)
             full = self._write_vm_manifest(root, "demo-vm", "task-full", "vm-uuid-1", "2026-10-07T10:00:00+00:00", backup_mode="full")
+            self._catalog_point("point-full", full)
             task = {
                 "id": "task-after-rename",
                 "status": "queued",
@@ -3569,7 +3609,12 @@ class TaskExecutorTests(unittest.TestCase):
                 "hypervisor_id": "hv-vc",
                 "resource_type": "virtual_machine",
                 "resource_external_id": "vm-uuid-1",
-                "parameters": {"incremental": True, "destination_dir": temp_dir, "tool_path": EXISTING_TOOL_PATH},
+                "parameters": {
+                    "incremental": True,
+                    "parent_point_id": "point-full",
+                    "destination_dir": temp_dir,
+                    "tool_path": EXISTING_TOOL_PATH,
+                },
             }
 
             def fake_run(command: list[str], **kwargs) -> FakeCompletedProcess:
@@ -3587,87 +3632,6 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(pathlib.Path(result["result"]["manifest_path"]).parent.parent.name, "demo-vm")
         self.assertTrue(any("incremental" in command for command in recorded_commands))
 
-    def test_a_vm_keeps_writing_into_the_folder_of_its_newest_backup(self) -> None:
-        from python.srv.plugins.vcenter.vcenter_backup import _vm_backup_folder
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = pathlib.Path(temp_dir)
-            self._write_vm_manifest(root, "demo-vm", "task-full", "vm-uuid-1", "2026-10-07T10:00:00+00:00")
-            self._write_vm_manifest(root, "demo-vm-renamed", "task-forced-full", "vm-uuid-1", "2026-10-07T11:00:00+00:00")
-            self._write_vm_manifest(root, "other-vm", "task-other", "vm-uuid-2", "2026-10-07T12:00:00+00:00")
-            self.assertEqual(_vm_backup_folder(root, "demo-vm", "vm-uuid-1"), "demo-vm-renamed")
-            self.assertEqual(_vm_backup_folder(root, "new name/with:chars", "vm-uuid-3"), "new-name-with-chars")
-            self.assertEqual(_vm_backup_folder(root, "demo-vm", None), "demo-vm")
-            self.assertEqual(_vm_backup_folder(root / "missing", "demo-vm", "vm-uuid-1"), "demo-vm")
-
-    def test_a_full_after_a_rename_lands_beside_the_vms_earlier_backups(self) -> None:
-        HYPERVISORS["hv-vc"] = {
-            "id": "hv-vc",
-            "kind": "vcenter",
-            "metadata": {"host": "vc.local", "port": 443, "verify_ssl": False,
-                         "credentials": {"username": "administrator", "password": "secret"}},
-        }
-        RESOURCES_BY_HV["hv-vc"] = {
-            ("virtual_machine", "vm-uuid-1"): {
-                "resource_type": "virtual_machine", "external_id": "vm-uuid-1", "name": "demo-vm-renamed", "payload": {},
-            }
-        }
-        fake_module = types.SimpleNamespace(VCenterNode=FakeVCenterNode)
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = pathlib.Path(temp_dir)
-            self._write_vm_manifest(root, "demo-vm", "task-full", "vm-uuid-1", "2026-10-07T10:00:00+00:00", backup_mode="full")
-            task = {
-                "id": "task-full-after-rename",
-                "status": "queued",
-                "task_type": "backup",
-                "hypervisor_id": "hv-vc",
-                "resource_type": "virtual_machine",
-                "resource_external_id": "vm-uuid-1",
-                "parameters": {"destination_dir": temp_dir, "tool_path": EXISTING_TOOL_PATH},
-            }
-            with patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}):
-                with patch(
-                    "python.srv.plugins.vcenter.vcenter_backup.run_capped",
-                    side_effect=lambda command, **kwargs: FakeCompletedProcess(returncode=0, stdout="Done"),
-                ):
-                    result = run_task(task)
-            self.assertFalse((root / "demo-vm-renamed").exists())
-
-        self.assertEqual(result["status"], "completed", result["result"].get("message"))
-        self.assertEqual(pathlib.Path(result["result"]["backup_root"]), (root / "demo-vm" / "task-full-after-rename").resolve())
-
-    def test_an_s3_chain_keeps_its_prefix_after_a_rename(self) -> None:
-        from python.srv.plugins.vcenter.vcenter_backup import _resolve_backup_storage_layout
-
-        repository = {
-            "id": "repo-s3",
-            "type": "s3",
-            "metadata": {"s3": {"bucket": "b", "prefix": "tenant", "region": "us-east-1"}},
-        }
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = pathlib.Path(temp_dir)
-            self._write_vm_manifest(root, "demo-vm", "task-full", "vm-uuid-1", "2026-10-07T10:00:00+00:00")
-            with patch("python.srv.plugins.vcenter.vcenter_backup.is_s3_repository", return_value=True), patch(
-                "python.srv.plugins.vcenter.vcenter_backup.extract_s3_config", return_value={"prefix": "tenant"}
-            ):
-                _root, task_root, abr_path = _resolve_backup_storage_layout(
-                    task={"id": "task-inc"},
-                    vm_name="demo-vm-renamed",
-                    parameters={"destination_dir": temp_dir},
-                    repository=repository,
-                    vm_external_id="vm-uuid-1",
-                )
-                _root, plain_root, plain_path = _resolve_backup_storage_layout(
-                    task={"id": "task-inc"},
-                    vm_name="demo-vm-renamed",
-                    parameters={"destination_dir": temp_dir},
-                    repository=repository,
-                )
-        self.assertEqual(task_root.parent.name, "demo-vm")
-        self.assertEqual(abr_path, "tenant/demo-vm/task-inc")
-        self.assertEqual(plain_root.parent.name, "demo-vm-renamed")
-        self.assertEqual(plain_path, "tenant/demo-vm-renamed/task-inc")
-
     def _layout_hypervisor(self) -> None:
         HYPERVISORS["hv-vc"] = {
             "id": "hv-vc",
@@ -3681,7 +3645,9 @@ class TaskExecutorTests(unittest.TestCase):
             }
         }
 
-    def _run_layout_backup(self, temp_dir: str, task_id: str, *, job: dict | None, incremental: bool) -> dict:
+    def _run_layout_backup(
+        self, temp_dir: str, task_id: str, *, job: dict | None, incremental: bool, parent: str | None = None
+    ) -> dict:
         from python.srv.core.mongo_db_wrapper import JOBS
 
         self._layout_hypervisor()
@@ -3698,6 +3664,7 @@ class TaskExecutorTests(unittest.TestCase):
             "resource_external_id": "vm-uuid-1",
             "parameters": {
                 "incremental": incremental,
+                "parent_point_id": parent,
                 "resolved_backup_type": "Incremental" if incremental else "ActiveFull",
                 "destination_dir": temp_dir,
                 "tool_path": EXISTING_TOOL_PATH,
@@ -3710,70 +3677,6 @@ class TaskExecutorTests(unittest.TestCase):
                 side_effect=lambda command, **kwargs: FakeCompletedProcess(returncode=0, stdout="Done"),
             ):
                 return run_task(task)
-
-    def test_the_layout_follows_the_job_flag_or_a_new_chain(self) -> None:
-        from python.srv.core.mongo_db_wrapper import JOBS
-        from python.srv.plugins.vcenter.vcenter_backup import _job_storage_layout
-
-        JOBS["job-legacy"] = {"id": "job-legacy", "name": "Legacy"}
-        JOBS["job-by-id"] = {"id": "job-by-id", "name": "New", "storage_layout": "by_id"}
-        self.addCleanup(JOBS.pop, "job-legacy", None)
-        self.addCleanup(JOBS.pop, "job-by-id", None)
-        self.assertEqual(_job_storage_layout({"job_id": "job-by-id"}, starts_new_chain=False), "by_id")
-        self.assertEqual(_job_storage_layout({"job_id": "job-legacy"}, starts_new_chain=False), "by_name")
-        self.assertEqual(_job_storage_layout({"job_id": "job-legacy"}, starts_new_chain=True), "by_id")
-        self.assertEqual(_job_storage_layout({"job_id": "job-gone"}, starts_new_chain=True), "by_name")
-        self.assertEqual(_job_storage_layout({}, starts_new_chain=True), "by_name")
-
-    def test_the_id_layout_places_a_task_under_its_job_and_vm(self) -> None:
-        from python.srv.plugins.vcenter.vcenter_backup import _resolve_backup_storage_layout
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root, task_root, abr_path = _resolve_backup_storage_layout(
-                task={"id": "task-1", "job_id": "job-1"}, vm_name="demo vm", parameters={"destination_dir": temp_dir},
-                repository=None, vm_external_id="vm-uuid-1", layout="by_id",
-            )
-            self.assertEqual(task_root, root / "job-1" / "vm-uuid-1" / "task-1")
-            self.assertEqual(abr_path, str(task_root))
-            with patch("python.srv.plugins.vcenter.vcenter_backup.is_s3_repository", return_value=True), patch(
-                "python.srv.plugins.vcenter.vcenter_backup.extract_s3_config", return_value={"prefix": "tenant"}
-            ):
-                _root, s3_root, s3_path = _resolve_backup_storage_layout(
-                    task={"id": "task-1", "job_id": "job-1"}, vm_name="demo vm", parameters={"destination_dir": temp_dir},
-                    repository={"id": "repo-s3", "type": "s3"}, vm_external_id="vm-uuid-1", layout="by_id",
-                )
-            self.assertEqual(s3_path, "tenant/job-1/vm-uuid-1/task-1")
-            _root, no_job_root, _path = _resolve_backup_storage_layout(
-                task={"id": "task-1"}, vm_name="demo vm", parameters={"destination_dir": temp_dir},
-                repository=None, vm_external_id="vm-uuid-1", layout="by_id",
-            )
-            self.assertEqual(no_job_root.parent.name, "demo-vm")
-
-    def test_the_id_layout_looks_for_the_parent_only_in_its_own_chain_folder(self) -> None:
-        from python.srv.plugins.vcenter.vcenter_backup import VCenterBackupError, _resolve_parent_manifest
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = pathlib.Path(temp_dir)
-            self._write_vm_manifest(root, "demo-vm", "task-legacy", "vm-uuid-1", "2026-10-07T12:00:00+00:00")
-            (root / "job-1").mkdir()
-            own = self._write_vm_manifest(root / "job-1", "vm-uuid-1", "task-full", "vm-uuid-1", "2026-10-07T10:00:00+00:00", backup_mode="full")
-            self._write_vm_manifest(root / "job-1", "vm-uuid-1", "task-inc", "vm-uuid-1", "2026-10-07T11:00:00+00:00", backup_mode="incremental")
-            task_root = root / "job-1" / "vm-uuid-1" / "task-now"
-            newest, _ = _resolve_parent_manifest(
-                parameters={}, destination_root=root, vm_name="demo-vm", task_root=task_root,
-                vm_external_id="vm-uuid-1", layout="by_id",
-            )
-            full, _ = _resolve_parent_manifest(
-                parameters={}, destination_root=root, vm_name="demo-vm", task_root=task_root,
-                vm_external_id="vm-uuid-1", differential=True, layout="by_id",
-            )
-            with self.assertRaises(VCenterBackupError):
-                _resolve_parent_manifest(
-                    parameters={}, destination_root=root, vm_name="demo-vm",
-                    task_root=root / "job-2" / "vm-uuid-1" / "task-now", vm_external_id="vm-uuid-1", layout="by_id",
-                )
-        self.assertEqual(newest.parent.name, "task-inc")
-        self.assertEqual(full, own)
 
     def test_a_flagged_job_writes_its_full_by_id_and_records_who_it_belongs_to(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -3791,7 +3694,11 @@ class TaskExecutorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = pathlib.Path(temp_dir)
             parent = self._write_vm_manifest(root, "demo-vm", "task-full", "vm-uuid-1", "2026-10-07T10:00:00+00:00", backup_mode="full")
-            result = self._run_layout_backup(temp_dir, "task-legacy-inc", job={"id": "job-old", "name": "Old"}, incremental=True)
+            self._catalog_point("point-full", parent, job_id="job-old")
+            result = self._run_layout_backup(
+                temp_dir, "task-legacy-inc", job={"id": "job-old", "name": "Old", "storage_layout": "by_id"}, incremental=True,
+                parent="point-full",
+            )
             manifest = json.loads(pathlib.Path(result["result"]["manifest_path"]).read_text(encoding="utf-8"))
         self.assertEqual(result["status"], "completed", result["result"].get("message"))
         self.assertEqual(result["result"]["resolved_backup_type"], "Incremental")
@@ -3807,6 +3714,36 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed", result["result"].get("message"))
         self.assertEqual(result["result"]["storage_layout"], "by_id")
         self.assertEqual(pathlib.Path(result["result"]["backup_root"]).parent, root.resolve() / "job-old" / "vm-uuid-1")
+
+    def test_a_full_starts_its_chain_by_id_even_with_a_parent_bound_by_name(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            parent = self._write_vm_manifest(root, "demo-vm", "task-full", "vm-uuid-1", "2026-10-07T10:00:00+00:00", backup_mode="full")
+            self._catalog_point("point-full", parent, job_id="job-old")
+            result = self._run_layout_backup(
+                temp_dir, "task-forced-full", job={"id": "job-old", "name": "Old"}, incremental=False, parent="point-full"
+            )
+        self.assertEqual(result["status"], "completed", result["result"].get("message"))
+        self.assertEqual(pathlib.Path(result["result"]["backup_root"]).parent, root.resolve() / "job-old" / "vm-uuid-1")
+
+    def test_a_session_whose_bound_parent_is_gone_from_the_catalog_lies_under_its_job_and_vm(self) -> None:
+        from python.srv.plugins.vcenter.vcenter_backup import _resolve_backup_storage_layout, bound_parent_point
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            destination, task_root, _path = _resolve_backup_storage_layout(
+                task={"id": "task-orphan", "job_id": "job-1"}, vm_name="demo-vm",
+                parameters={"destination_dir": temp_dir}, repository=None, vm_external_id="vm-uuid-1",
+                parent=bound_parent_point({"parent_point_id": "point-deleted"}),
+            )
+        self.assertEqual(task_root.relative_to(destination).parts, ("job-1", "vm-uuid-1", "task-orphan"))
+
+    def test_two_jobs_of_one_vm_start_their_chains_in_two_folders(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            first = self._run_layout_backup(temp_dir, "task-a", job={"id": "job-a", "name": "A"}, incremental=False)
+            second = self._run_layout_backup(temp_dir, "task-b", job={"id": "job-b", "name": "B"}, incremental=False)
+            root = pathlib.Path(temp_dir).resolve()
+        self.assertEqual(pathlib.Path(first["result"]["backup_root"]).parent, root / "job-a" / "vm-uuid-1")
+        self.assertEqual(pathlib.Path(second["result"]["backup_root"]).parent, root / "job-b" / "vm-uuid-1")
 
     def test_vcenter_incremental_backup_can_query_changed_areas_without_utility_copy(self) -> None:
         HYPERVISORS["hv-vc"] = {

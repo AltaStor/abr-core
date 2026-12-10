@@ -152,6 +152,12 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Backups of Proxmox VE and Hyper-V jobs lie in `<job id>/<vm id>` of the repository, as those of vSphere jobs and
+  backup copies do, instead of in a folder named after the VM, so two jobs of one VM no longer share a folder.
+  Each planned full, active or synthetic, starts its chain there, and an incremental goes into the folder of the
+  restore point it continues, as the catalog records it, instead of searching the repository for the newest manifest.
+  Chains in a folder named after the VM are not moved: they continue there until their next planned full, and
+  retention removes them as usual.
 - Audit log: a POST is recorded whatever its headers say; only a GET with `X-ABR-Refresh: 1` counts as a client's own
   background refresh and is left out.
 - Hyper-V hosts no longer open a repository's share with the Hyper-V inventory's account, which is often a domain
@@ -168,6 +174,8 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Retention and the deletion of part of a backup chain left the job and VM folders they emptied in a local or SMB
+  repository; they now remove them, as deleting a whole chain already did.
 - `abr repo share protect off`, `abr repo share del` and removing the package left the sessions written while the
   share was protected 770 and their files 660, so verify and restore refused them; they are now left 0750 and 0640.
 - Removing a repository's host account (`abr repo edit --no-host-user`), `abr repo share protect off` and
@@ -179,8 +187,6 @@ All notable changes to this project are documented in this file.
   before it refused; it now refuses before it asks for a link.
 - A Proxmox VE rescan kept a VM's former CPU count and memory in `abr inventory list-vms` when they were changed just
   before it, since PVE's cluster status lags by a few seconds; they now come from the VM's configuration.
-- A Proxmox VE or Hyper-V synthetic full was written under `<job id>/<vm id>` while the rest of its chain lies in the
-  VM's folder; it now goes into the folder of its chain.
 - A Proxmox VE in-place restore asked for twice its disks' size free on their storage, as if the VM kept its disks
   during the restore; PVE removes them first, so the restore now needs room for them once.
 - Retention could delete the expired restore points of a chain a restore was reading, and the restore lost its data

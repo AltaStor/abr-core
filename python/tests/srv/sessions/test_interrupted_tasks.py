@@ -111,7 +111,7 @@ class SweepTestCase(unittest.TestCase):
             store.clear()
 
     def _output_dir(self, task_id: str) -> pathlib.Path:
-        folder = pathlib.Path(self._root) / "web01" / task_id
+        folder = pathlib.Path(self._root) / "job-1" / "vm-1" / task_id
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "01-disk.vmdk.abri").write_bytes(b"partial")
         return folder
@@ -221,8 +221,8 @@ class InterruptedTaskReconciliationTests(SweepTestCase):
 
         backup_catalog.fail_interrupted_tasks()
 
-        self.assertEqual(list_mock.call_args.args[1], "chains/web01/task-d")
-        self.assertEqual(remove_mock.call_args.args[1], "chains/web01/task-d")
+        self.assertEqual(list_mock.call_args.args[1], "chains/job-1/vm-1/task-d")
+        self.assertEqual(remove_mock.call_args.args[1], "chains/job-1/vm-1/task-d")
 
     @patch("python.srv.services.backup_catalog.remove_disk_tool_backup", side_effect=RuntimeError("object is locked"))
     @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value={"01-disk.vmdk", "02-disk.vmdk"})
@@ -633,19 +633,32 @@ class InterruptedOutputLocationTests(SweepTestCase):
             (REPOSITORIES[REPO_ID], str(pathlib.Path(self._root) / "web01" / "task-r1")),
         )
 
-    def test_a_task_that_recorded_no_folder_is_found_by_its_vm_name(self) -> None:
-        task = _task("task-r2", "running", vm_name="web01-renamed")
-        self.assertEqual(
-            backup_catalog._interrupted_task_output_location(task),
-            (REPOSITORIES[REPO_ID], str(pathlib.Path(self._root) / "web01-renamed" / "task-r2")),
-        )
+    def test_a_task_that_recorded_no_folder_is_found_where_it_would_have_written(self) -> None:
+        root = pathlib.Path(self._root)
+        BACKUPS["point-old"] = {
+            "id": "point-old",
+            "job_id": "job-1",
+            "artifact": {"backup_root": str(root / "web01" / "task-old"), "manifest_path": str(root / "web01" / "task-old" / "manifest.json")},
+        }
+        for name, parameters, job_id, folder in (
+            ("a new chain", {}, "job-1", root / "job-1" / "vm-1"),
+            ("an incremental of a chain by name", {"parent_point_id": "point-old"}, "job-1", root / "web01"),
+            ("a backup without a job", {}, None, root / "web01-renamed"),
+        ):
+            with self.subTest(name):
+                task = _task("task-r2", "running", vm_name="web01-renamed", **parameters)
+                task["job_id"] = job_id
+                self.assertEqual(
+                    backup_catalog._interrupted_task_output_location(task),
+                    (REPOSITORIES[REPO_ID], str(folder / "task-r2")),
+                )
 
     def test_a_recorded_folder_of_another_task_is_not_trusted(self) -> None:
         task = _task("task-r3", "running", vm_name="web01")
         task["result"] = {"backup_root": str(pathlib.Path(self._root) / "elsewhere" / "task-other")}
         self.assertEqual(
             backup_catalog._interrupted_task_output_location(task),
-            (REPOSITORIES[REPO_ID], str(pathlib.Path(self._root) / "web01" / "task-r3")),
+            (REPOSITORIES[REPO_ID], str(pathlib.Path(self._root) / "job-1" / "vm-1" / "task-r3")),
         )
 
     def test_an_id_layout_task_folder_is_found_under_its_job_and_vm(self) -> None:

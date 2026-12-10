@@ -630,7 +630,8 @@ def probe_share(core: Smbcacls, host: Smbcacls, *, host_name: str, core_name: st
     calls = core.calls + host.calls
     unc = core.access.unc
     probe = core.access.root / f"abr-lock-check-{secrets.token_hex(3)}"
-    chain, session = probe / "chain", probe / "chain" / "session"
+    chain = probe / "job" / "vm"
+    session = chain / "session"
     file, folder = session / "probe.abrd", session / "sub"
     data = scratch_file(host)
 
@@ -646,7 +647,11 @@ def probe_share(core: Smbcacls, host: Smbcacls, *, host_name: str, core_name: st
 
     host_sid = core.lookup_sid(host_name)
     core_sid = core.lookup_sid(core_name)
-    made = smbclient(core, f'mkdir "{remote(probe)}"; mkdir "{remote(chain)}"; mkdir "{remote(session)}"', "mkdir")
+    made = smbclient(
+        core,
+        f'mkdir "{remote(probe)}"; mkdir "{remote(chain.parent)}"; mkdir "{remote(chain)}"; mkdir "{remote(session)}"',
+        "mkdir",
+    )
     if made is not None:
         raise ProbeFailed(f"the repository's account {core_name} cannot make folders in {unc} ({made.status})")
     left: str | None = None
@@ -665,7 +670,7 @@ def probe_share(core: Smbcacls, host: Smbcacls, *, host_name: str, core_name: st
                 f"the host account {host_name} can write into the repository's folder {unc}: give it only Read & "
                 "execute there, inherited by everything below"
             )
-        if host_writes_into(chain):
+        if host_writes_into(chain.parent) or host_writes_into(chain):
             raise ProbeFailed(
                 f"the host account {host_name} can write into a folder the repository's account made: give it only "
                 f"Read & execute on {unc}, inherited by everything below"

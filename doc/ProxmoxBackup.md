@@ -182,8 +182,10 @@ reads each disk from there. A synthetic full holds the disks of the newest resto
 full is merged from the incremental that backed it up in full, and a disk removed from the VM is left out, as it is from
 a backup copy of the chain. A disk that is missing from a restore point between its full and the newest one is refused
 by name (`chain_cannot_be_merged`) until a backup of the whole disk starts it again. A chain lies in one folder of the
-repository, named after the VM (after a rename, the folder of its newest restore point), and its synthetic fulls are
-written there too.
+repository, `<job id>/<vm id>`: a planned full, active or synthetic, starts its chain there, and each incremental goes into
+the folder of the restore point it continues, as the catalog records it, also when it turns into a full during the run
+(`IncrementalFallbackToFull`). A chain an older server started in a folder named after the VM continues there until its
+next planned full.
 
 **Stopped VMs.** vzdump reads a stopped VM's disks in full every time. A stopped VM that has not run since its previous
 backup gets a restore point without changes instead: an empty incremental of each disk, written by the backup server,

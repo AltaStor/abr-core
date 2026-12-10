@@ -111,10 +111,10 @@ Before a host account is taken, the server proves on the share that sessions can
 accounts. It runs at `abr repo add`, at an `abr repo edit` that changes the share, an account or a password, in the
 SMB connection test of the web UI, and in `abr repo verify`:
 
-1. The repository account makes a folder `abr-lock-check-<hex>` in the repository's folder, with a chain folder and a
-   session in it, and opens the session for the host account.
+1. The repository account makes a folder `abr-lock-check-<hex>` in the repository's folder, with a job folder, a VM
+   folder and a session in it, as backups lie, and opens the session for the host account.
 2. The host account writes a file and a folder into the session. It must not be able to change the permissions of
-   its own file, nor write into the repository's folder or the chain folder.
+   its own file, nor write into the repository's folder, the job folder or the VM folder.
 3. The repository account locks the session. The host account must still read it, and be refused an overwrite, a
    delete, a rename, a new file, a permission change and a delete with backup intent.
 4. The repository account deletes the probe folder, also after a failed check.
@@ -172,10 +172,11 @@ back in its mode when it starts.
 ### The share check
 
 While a share is protected, `abr repo share check` (and `protect on`) runs a probe session instead of the plain write
-test: the server makes `abr-lock-check-<hex>` with a chain folder and a session, opens the session, writes a file and a
-folder into it through the share as the share account, checks that the account may not write into the repository's
-folder or the chain folder and that what it wrote belongs to the service account, locks the session, and the account
-must then read it and be refused an overwrite, a delete, a rename, a new file and the removal of a folder.
+test: the server makes `abr-lock-check-<hex>` with a job folder, a VM folder and a session, opens the session, writes a
+file and a folder into it through the share as the share account, checks that the account may not write into the
+repository's folder, the job folder or the VM folder and that what it wrote belongs to the service account, locks the
+session, and the account must then read it and be refused an overwrite, a delete, a rename, a new file and the removal
+of a folder.
 
 | The check says | Fix |
 | --- | --- |

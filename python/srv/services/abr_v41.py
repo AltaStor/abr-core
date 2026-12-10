@@ -7502,6 +7502,7 @@ def apply_retention_to_chain(
             keep(point)
         return failures
     delete_ids = {point["id"] for point in to_delete}
+    removed_points: list[dict[str, Any]] = []
     for segment in _segment_points(points):
         segment_to_delete = [point for point in segment if point["id"] in delete_ids]
         if not segment_to_delete:
@@ -7538,6 +7539,7 @@ def apply_retention_to_chain(
             _mark_for_deletion([point_id])
             if _delete_backup_artifacts_from_point(point):
                 delete_backup(point["id"])
+                removed_points.append(point)
                 _RETENTION_LOCK_REPORTED.discard(point_id)
                 report["removed"].append(point_id)
                 LOGGER.info(
@@ -7578,6 +7580,7 @@ def apply_retention_to_chain(
         for point in segment:
             if point["id"] not in delete_ids:
                 keep(point)
+    _remove_emptied_point_folders(removed_points)
     LOGGER.info(
         "Retention%s for job %s, %s VM %s (%s) in repository %s: %d restore point(s), %s %d, "
         "held by Object Lock %d, kept for their chain %d, failed %d",
@@ -9372,6 +9375,20 @@ def _remove_empty_chain_folders(folders: set[Path], repository: dict[str, Any]) 
             current = current.parent
 
 
+def _remove_emptied_point_folders(points: list[dict[str, Any]]) -> None:
+    folders: dict[str, set[Path]] = {}
+    for point in points:
+        artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+        backup_root = str(artifact.get("backup_root") or "").strip()
+        if backup_root:
+            folders.setdefault(str(point.get("repository_id") or ""), set()).add(Path(backup_root).resolve().parent)
+
+    for repository_id, chain_folders in folders.items():
+        repository = REPOSITORIES.get(repository_id)
+        if isinstance(repository, dict) and not is_s3_repository(repository):
+            _remove_empty_chain_folders(chain_folders, repository)
+
+
 def _discard_chain_leftovers(points: list[dict[str, Any]]) -> None:
     from python.srv.services.backup_catalog import (
         _interrupted_task_output_location,
@@ -9483,6 +9500,7 @@ def retry_pending_deletions(now: datetime | None = None) -> int:
             continue
         removed_here = 0
         held: list[str] = []
+        gone: list[dict[str, Any]] = []
         for segment in _segment_points(pending):
             for point in reversed(segment):
                 point_id = str(point.get("id") or "")
@@ -9502,7 +9520,9 @@ def retry_pending_deletions(now: datetime | None = None) -> int:
                     LOGGER.exception("Could not remove restore point %s, which is waiting for deletion", point_id)
                     held.append(point_id)
                     break
+                gone.append(point)
                 removed_here += 1
+        _remove_emptied_point_folders(gone)
         removed += removed_here
         if removed_here:
             LOGGER.info(
@@ -9759,6 +9779,7 @@ def delete_backup_chain(
             progress_callback({"progress": progress, "message": message})
 
     kept_for_chain: list[str] = []
+    deleted_points: list[dict[str, Any]] = []
     total_points = len(points)
     _emit(0, f"Deleting {total_points} restore point(s)")
     position = 0
@@ -9783,6 +9804,7 @@ def delete_backup_chain(
             _mark_for_deletion([point_id])
             if _delete_backup_artifacts_from_point(point):
                 delete_backup(point["id"])
+                deleted_points.append(point)
                 continue
             artifacts_removed = False
             if _point_repository_holds_immutable_backups(point):
@@ -9798,6 +9820,7 @@ def delete_backup_chain(
             _delete_local_point_cache(point)
             delete_backup(point["id"])
 
+    _remove_emptied_point_folders(deleted_points)
     if segment_id is None and len(points) == len(chains.get(backup_id) or []):
         _discard_chain_leftovers(points)
 

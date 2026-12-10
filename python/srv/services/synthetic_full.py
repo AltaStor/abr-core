@@ -426,24 +426,6 @@ def _hypervisor_kind(task: dict[str, Any], manifest: dict[str, Any]) -> str:
     )
 
 
-def chain_storage_layout(task: dict[str, Any]) -> str:
-    from python.srv.core.mongo_db_wrapper import JOBS
-    from python.srv.plugins.hyperv import hyperv_backup
-    from python.srv.plugins.pve import pve_backup
-    from python.srv.plugins.vcenter.vcenter_backup import _job_storage_layout
-
-    by_kind = {
-        pve_backup.HYPERVISOR_KIND: pve_backup.STORAGE_LAYOUT,
-        hyperv_backup.HYPERVISOR_KIND: hyperv_backup.STORAGE_LAYOUT,
-    }
-    job = JOBS.get(str(task.get("job_id") or ""))
-    copies = isinstance(job, dict) and str(job.get("job_type") or "") == "backup-copy"
-    kind = _hypervisor_kind(task, {})
-    if not copies and kind in by_kind:
-        return by_kind[kind]
-    return _job_storage_layout(task, starts_new_chain=True)
-
-
 def _nothing_to_merge(job: dict[str, Any] | None, parameters: dict[str, Any], points: list[dict[str, Any]]) -> bool:
     return (
         isinstance(job, dict)
@@ -463,6 +445,7 @@ def run_synthetic_full(
         _resolve_compression_level,
         _resolve_encryption_settings,
         _resolve_tool_timeout_seconds,
+        chain_layout,
         disk_entry_timeout_seconds,
     )
     from python.srv.services.abr_v41 import repository_actual_retention_days
@@ -521,15 +504,14 @@ def run_synthetic_full(
     merges = disks_of_newest(points, build_disk_merges(points))
 
     vm_name = str(points[-1].get("vm_name") or parameters.get("vm_name") or vm_id)
-    storage_layout = chain_storage_layout(task)
     destination_root, task_root, destination_path = _resolve_backup_storage_layout(
         task=task,
         vm_name=vm_name,
         parameters=parameters,
         repository=repository,
         vm_external_id=vm_id,
-        layout=storage_layout,
     )
+    storage_layout = chain_layout(task, task_root)
     free_at_start = _free_bytes_at_start(repository)
     source_paths = {merge["source_path"] for merge in merges}
     if repository_id == source_repository_id and destination_path is not None and destination_path in source_paths:

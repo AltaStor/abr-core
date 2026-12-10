@@ -458,7 +458,8 @@ def probe_share(root: Path, share_account: str, as_share: Callable[[str], str | 
     started = time.monotonic()
     own = _user_name(os.geteuid())
     probe = Path(root) / f"abr-lock-check-{secrets.token_hex(3)}"
-    chain, session = probe / "chain", probe / "chain" / "session"
+    chain = probe / "job" / "vm"
+    session = chain / "session"
     file, folder = session / "probe.abrd", session / "sub"
 
     def remote(item: Path) -> str:
@@ -473,7 +474,7 @@ def probe_share(root: Path, share_account: str, as_share: Callable[[str], str | 
             return as_share(f'put "{data}" "{name}"; del "{name}"') is None
 
         try:
-            for made in (probe, chain, session):
+            for made in (probe, chain.parent, chain, session):
                 made.mkdir()
                 os.chmod(made, 0o750)
             open_session(session, share_account)
@@ -488,7 +489,7 @@ def probe_share(root: Path, share_account: str, as_share: Callable[[str], str | 
                     f"the share account {share_account} can write into the repository's folder {root}: Samba still "
                     f"writes into the share as {own} (force user)"
                 )
-            if writes_into(chain):
+            if writes_into(chain.parent) or writes_into(chain):
                 raise ProbeFailed(
                     f"the share account {share_account} can write into a folder this server made: protect the share "
                     "again (abr repo share protect on), which gives it Read & execute there"

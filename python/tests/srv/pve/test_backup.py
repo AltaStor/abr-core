@@ -1260,6 +1260,63 @@ def _stopped_previous(**changes) -> dict:
     }
 
 
+class SessionFolderTests(SessionTests):
+    def setUp(self):
+        super().setUp()
+        self.layouts: list[dict] = []
+        self.enterContext(
+            patch.object(
+                pve_backup,
+                "_resolve_backup_storage_layout",
+                lambda **kw: self.layouts.append(kw) or (self.folder, self.task_root, "pve/web/task-1"),
+            )
+        )
+        self.addCleanup(BACKUPS.pop, "point-by-name", None)
+
+    def _cluster(self) -> FakeCluster:
+        cluster = FakeCluster(_result({"scsi0": ("new", "new", "full"), "efidisk0": ("new", "new", "full"), "tpmstate0": ("new", "new", "full")}))
+        cluster.shell_.files[RESULT_FILE] = json.dumps(cluster.result).encode()
+        return cluster
+
+    def test_a_new_session_records_its_folder_before_it_starts_vzdump(self):
+        self.run_session(self._cluster())
+
+        self.assertIsNone(self.layouts[0]["chain"])
+        recorded = next(index for index, item in enumerate(self.progress) if item.get("backup_root") == str(self.task_root))
+        starting = next(index for index, item in enumerate(self.progress) if isinstance(item.get("pve_run"), dict))
+        self.assertLess(recorded, starting)
+        self.assertFalse(self.progress[recorded]["log_entry"])
+
+    def test_a_resumed_session_keeps_the_folder_it_recorded(self):
+        earlier = {
+            "pve_run": {"upid": UPID, "node": "node1", "vmid": "9002", "run_id": "task-1", "log_lines": 120},
+            "backup_root": "/elsewhere/job-1/9002/task-1",
+        }
+
+        self.run_session(self._cluster(), parameters={"parent_point_id": "point-by-name"}, result=earlier)
+
+        self.assertEqual(self.layouts[0]["chain"], Path("job-1") / "9002")
+
+    def test_a_session_an_older_server_started_is_resumed_in_the_folder_it_chose_by_name(self):
+        earlier = {"pve_run": {"upid": UPID, "node": "node1", "vmid": "9002", "run_id": "task-1", "log_lines": 120}}
+        for name, points, folder in (
+            ("no earlier backup", {}, Path("web")),
+            (
+                "the newest by-name folder of the VM",
+                {"point-by-name": {"id": "point-by-name", "job_id": "job-0", "vm_id": "9002", "repository_id": "repo-s3",
+                                   "created_at": "2026-11-01T00:00:00Z", "artifact": {"backup_root": "/c/web-before-rename/task-0"}}},
+                Path("web-before-rename"),
+            ),
+        ):
+            with self.subTest(name):
+                BACKUPS.update(points)
+                self.layouts.clear()
+
+                self.run_session(self._cluster(), result=json.loads(json.dumps(earlier)))
+
+                self.assertEqual(self.layouts[0]["chain"], folder)
+
+
 class UnchangedReasonTests(unittest.TestCase):
     VZDUMP = {"upid": BASE_UPID, "type": "vzdump", "id": "9002"}
 

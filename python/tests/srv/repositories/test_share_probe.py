@@ -223,6 +223,7 @@ class ProbeShareTests(unittest.TestCase):
         self.assertEqual(share.refused_to_host, [
             "DACL write",  # its own file before the lock
             "put",  # the repository's folder
+            "put",  # the job folder
             "put",  # the chain folder
             "put",  # overwrite a locked file
             "del",

@@ -1047,6 +1047,41 @@ class CopiedDiskSetTests(_Catalog):
         )
 
 
+    def test_a_copy_starts_its_chain_under_the_copy_job_and_vm_and_an_incremental_follows_its_previous_copy(self) -> None:
+        destination = Path(REPOSITORIES["dst"]["path"]).resolve()
+        self._point("f1", "ActiveFull", **self._disks("f1", "disk-0.vmdk", full=("disk-0.vmdk",)))
+        first = self._copy()
+        chain = Path(first["backup_root"]).parent
+        self.assertEqual(chain, destination / self.copy["id"] / VM)
+
+        for name, folder in (("by id", chain), ("by name", destination / "sql-01")):
+            with self.subTest(name):
+                for queued in TASKS.values():
+                    queued["status"] = "completed"
+                BACKUPS.pop("c-prev", None)
+                session = folder / "task-prev"
+                self._point(
+                    "c-prev",
+                    "ActiveFull",
+                    job_id=self.copy["id"],
+                    repo="dst",
+                    copy_source={"job_id": "nightly", "repository_id": "src", "point_id": "f1"},
+                    artifact={
+                        "backup_root": str(session),
+                        "manifest_path": str(session / "manifest.json"),
+                        "disks": [{"index": 0, "abr_backup_name": "disk-0.vmdk", "abr_path": str(session), "store_mode": "full"}],
+                    },
+                )
+                self._point(f"i-{name}", "Incremental", **self._disks(f"i-{name}", "disk-0.vmdk"))
+                task = backup_copy.create_copy_sessions(JOBS[self.copy["id"]], trigger="manual", include_idle=True)[0]
+
+                result = backup_copy.run_backup_copy(task)
+
+                self.assertEqual(result["resolved_backup_type"], "Incremental")
+                self.assertEqual(Path(result["backup_root"]).parent, folder)
+                BACKUPS.pop(f"i-{name}")
+
+
 class CopyRetryTests(_Catalog):
     def setUp(self) -> None:
         super().setUp()

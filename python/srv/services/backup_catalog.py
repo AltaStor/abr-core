@@ -26,7 +26,6 @@ from python.srv.core.mongo_db_wrapper import (
     persist_task,
 )
 from python.srv.core.storage_tool import (
-    STORAGE_LAYOUT_BY_ID,
     extract_s3_config,
     hydrate_manifest_via_disk_tool,
     immutability_is_enabled,
@@ -35,7 +34,6 @@ from python.srv.core.storage_tool import (
     list_disk_tool_backups,
     remove_disk_tool_backup,
     repository_cache_root,
-    safe_path_component,
     with_smb_type,
 )
 from python.srv.core.utils import utc_now
@@ -288,21 +286,6 @@ def _report_clock_anomalies(task: dict[str, Any], chain_id: str, retention_days:
         _record_session_warning(task, message, component="catalog", **anomaly)
 
 
-def _adopt_id_layout(job: dict[str, Any] | None, result: dict[str, Any]) -> None:
-    if not isinstance(job, dict) or result.get("storage_layout") != STORAGE_LAYOUT_BY_ID:
-        return
-    if job.get("storage_layout") == STORAGE_LAYOUT_BY_ID:
-        return
-    stored = JOBS.get(str(job.get("id") or ""))
-    if not isinstance(stored, dict):
-        return
-    persist_job(normalize_job_record({**stored, "storage_layout": STORAGE_LAYOUT_BY_ID, "updated_at": utc_now()}))
-    logger.info(
-        "Job %s now keeps its backups in folders named by job and VM id; its earlier backups stay where they are.",
-        job.get("id"),
-    )
-
-
 def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] | None:
     if task.get("task_type") != "backup" or task.get("status") != "completed":
         return None
@@ -467,7 +450,6 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
         normalized_record["segment_id"] = normalized_record["id"]
     persist_backup(normalized_record)
     session_lock.request_lock_pass_for(normalized_record)
-    _adopt_id_layout(normalized_job, result)
     if generation.get("starts_new_generation") and generation.get("expires_at"):
         try:
             report = extend_segment_object_lock(
@@ -708,24 +690,35 @@ def backfill_backup_detail_fields() -> int:
 
 
 def _recorded_chain_folder(task: dict[str, Any], repository: dict[str, Any]) -> tuple[str, ...] | None:
+    from python.srv.plugins.vcenter.vcenter_backup import (
+        _default_backup_root,
+        session_chain_folder,
+    )
+
     result = task.get("result") if isinstance(task.get("result"), dict) else {}
     recorded = Path(str(result.get("backup_root") or "").strip() or ".")
     if recorded.name != str(task.get("id") or "") or not recorded.parent.name:
         return None
     if is_s3_repository(repository):
-        from python.srv.plugins.vcenter.vcenter_backup import _default_backup_root
-
         root = repository_cache_root(_default_backup_root(), repository)
     else:
         root = Path(str(repository.get("path") or "").strip() or ".")
     try:
         relative = recorded.parent.resolve().relative_to(root.resolve())
     except ValueError:
-        return (recorded.parent.name,)
-    return relative.parts if 1 <= len(relative.parts) <= 2 else (recorded.parent.name,)
+        relative = Path()
+    if 1 <= len(relative.parts) <= 2:
+        return relative.parts
+    folder = session_chain_folder(recorded, task.get("job_id"))
+    return folder.parts if folder is not None else None
 
 
 def _interrupted_task_output_location(task: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
+    from python.srv.plugins.vcenter.vcenter_backup import (
+        _chain_folder,
+        bound_parent_point,
+    )
+
     parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
     repository = REPOSITORIES.get(str(parameters.get("repository_id") or ""))
     if not isinstance(repository, dict):
@@ -733,15 +726,18 @@ def _interrupted_task_output_location(task: dict[str, Any]) -> tuple[dict[str, A
     task_id = str(task.get("id") or "")
     if not task_id:
         return None
+    vm_id = str(task.get("resource_external_id") or "")
     vm_name = str(parameters.get("vm_name") or "").strip()
     if not vm_name:
-        vm_id = str(task.get("resource_external_id") or "")
         for point in catalog_records(BACKUPS):
             if str(point.get("vm_id") or "") == vm_id and point.get("vm_name"):
                 vm_name = str(point.get("vm_name"))
                 break
-    vm_component = safe_path_component(vm_name or task.get("resource_external_id"), fallback="vm")
-    chain_parts = _recorded_chain_folder(task, repository) or (vm_component,)
+
+    chain_parts = (
+        _recorded_chain_folder(task, repository)
+        or _chain_folder(task, vm_name or vm_id, vm_id, bound_parent_point(parameters)).parts
+    )
     if is_s3_repository(repository):
         return repository, join_s3_prefix(extract_s3_config(repository).get("prefix"), *chain_parts, task_id)
     root = str(repository.get("path") or "").strip()
