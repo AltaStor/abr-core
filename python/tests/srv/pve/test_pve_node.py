@@ -227,6 +227,12 @@ def _cluster(node2_online: bool = True) -> FakePve:
         ("GET", "/nodes/node1/network"): {"data": [{"iface": "vmbr1"}, {"iface": "vmbr0"}]},
         ("GET", "/nodes/node2/network"): {"data": [{"iface": "vmbr0"}]},
         ("GET", "/nodes/node1/qemu/9002/config"): {"data": CONFIG_9002},
+        ("GET", "/nodes/node1/qemu/9002/status/current"): {"data": {"status": "running"}},
+        ("GET", "/nodes/node2/qemu/9004/status/current"): (
+            {"data": {"status": "running"}}
+            if node2_online
+            else httpx.Response(595, json={"data": None}, extensions={"reason_phrase": b"No route to host"})
+        ),
         ("GET", "/nodes/node2/qemu/9004/config"): (
             {
                 "data": {
@@ -404,6 +410,29 @@ class NodeTests(unittest.TestCase):
         vm = next(vm for vm in self.node(fake).get_inventory()["virtual_machines"] if vm["vm_id"] == "9002")
 
         self.assertEqual((vm["num_cpu"], vm["memory_mb"]), (6, 1536))
+
+    def test_the_power_state_is_the_one_the_vms_node_tells_not_the_lagging_status(self):
+        fake = _cluster()
+        route = fake.routes[("GET", "/nodes/node1/qemu/9002/config")]
+        route["data"] = {**route["data"], "agent": "1"}
+        fake.routes[("GET", "/nodes/node1/qemu/9002/status/current")] = {"data": {"status": "stopped"}}
+
+        vm = next(vm for vm in self.node(fake).get_inventory()["virtual_machines"] if vm["vm_id"] == "9002")
+
+        self.assertEqual((vm["power_state"], vm["ip_address"]), ("stopped", None))
+        self.assertNotIn("/api2/json/nodes/node1/qemu/9002/agent/network-get-interfaces", [r.url.path for r in fake.requests])
+
+    def test_a_vm_whose_state_cannot_be_read_keeps_the_state_the_cluster_gives(self):
+        fake = _cluster()
+        fake.routes[("GET", "/nodes/node1/qemu/9002/status/current")] = httpx.Response(
+            500, json={"data": None}, extensions={"reason_phrase": b"Internal error"}
+        )
+
+        with self.assertLogs("python.srv.plugins.pve.pve", "WARNING") as logs:
+            vm = next(vm for vm in self.node(fake).get_inventory()["virtual_machines"] if vm["vm_id"] == "9002")
+
+        self.assertEqual(vm["power_state"], "running")
+        self.assertIn("Could not read the state of VM 9002 on node node1", logs.output[0])
 
     def test_memory_given_as_a_property_string_counts_its_current_size(self):
         fake = _cluster()

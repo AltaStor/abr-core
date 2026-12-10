@@ -192,6 +192,9 @@ All notable changes to this project are documented in this file.
 - `abr inventory remove` printed only the removed inventory and dropped the server's warnings, such as the API token
   and SSH key of a Proxmox VE inventory that no node of its cluster let AltaStor remove; it now prints each warning as
   a "Warning:" line on standard error, naming what to remove by hand.
+- A Proxmox VE rescan right after a VM was stopped or started kept its former power state in
+  `abr inventory list-vms`, since PVE's cluster status lags by a few seconds; it now comes from the VM's own status,
+  as backups and restores read it, and the guest agent of a VM that no longer runs is not asked for its address.
 - `abr job create-replication` accepted a Proxmox VE backup job as the source, and every run of the job then failed
   "Replication to a proxmox-ve environment is not supported"; the job is now refused when it is made, as the Web UI
   refuses it.
