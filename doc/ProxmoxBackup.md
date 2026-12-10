@@ -107,6 +107,7 @@ shared `authorized_keys`, so every node has it, also before the package is insta
 | `put-run`, `get-result`, `remove-run` | Writes a run file to `/run/abr`, reads a result file, removes a run's files; only names of runs |
 | `clean-restore` | Releases what a restore's task left behind when it was killed: the NBD devices of the run, their nbdkit, and the lock `create` of the run's VM, once no task works on it |
 | `hand-secrets` | Keeps a run's secrets in memory and hands them once to the PVE task the run file names |
+| `check-repository` | Opens the repository a run will use, with its secrets, as the run would, and says whether the node reaches it and, when not, why |
 | `nbd-devices` | How many kernel NBD devices the node has and how many are in use |
 | `cluster-info` | The cluster's members, SSH host keys and API certificates from `/etc/pve`, and the node's public host keys |
 | `remove-token`, `remove-key` | Removes the inventory's API token and its own `authorized_keys` line |
@@ -138,16 +139,23 @@ remove by hand in `warnings`, and the CLI prints each as a "Warning:" line on st
 
 1. The backup server finds the VM's node and configuration through the API, checks the node has the package, and decides
    for each disk whether PVE should keep its dirty bitmap (an incremental) or start a new one (a full).
-2. It writes the run file `/run/abr/backup-<vmid>.json` through the node helper, readable by root only and valid for
+2. It has the node open the repository through the node helper, as the run will. It writes the run file
+   `/run/abr/backup-<vmid>.json` through the node helper, readable by root only and valid for
    `ALTASTOR_PVE_RUN_FILE_MINUTES`, has the helper offer the run's secrets to its task, and starts `vzdump` on the `abr`
    storage in snapshot mode with fleecing, on a storage for VM disks of the VM's own.
 3. The provider backs up `ALTASTOR_PVE_PARALLEL_DISKS` disks at a time, each with `abr-nbd-tool` into the session's
    folder of the repository, and writes a result file the backup server reads at the end.
 4. The backup server writes the manifest and registers the restore point; a failed or stopped run is discarded.
 
-Before vzdump starts, the backup server checks the room on the fleecing storage. PVE reserves the full size of the VM's
-disks for the fleecing images on thick LVM, and on ZFS unless the storage is sparse, so a backup needs that much free
-there. On other storages the images grow only with what the guest overwrites during the backup: with less room than the
+A repository the node cannot reach fails the session before vzdump starts, with the reason the node got, such as
+`Node pve1 cannot reach repository NAS: mounting //nas/backup failed: mount error(115): could not connect to
+192.0.2.7; Unable to find suitable address.`: the guest is not frozen, no fleecing image is made, and PVE records no
+failed backup task. The node opens an S3 bucket with the repository's keys and mounts an SMB share read-only with the
+hosts' account, without writing to either, and gives up after 90 seconds.
+
+Before vzdump starts, the backup server also checks the room on the fleecing storage. PVE reserves the full size of
+the VM's disks for the fleecing images on thick LVM, and on ZFS unless the storage is sparse, so a backup needs that
+much free there. On other storages the images grow only with what the guest overwrites during the backup: with less room than the
 VM's disks a backup starts with a warning, and below `ALTASTOR_PVE_FLEECING_MIN_FREE_MIB` it does not start.
 The run file names the fleecing storage, and before vzdump creates the images of the run, the provider removes the VM's
 images there that a killed vzdump left without recording them in the VM's config, which PVE itself never removes.
@@ -266,7 +274,9 @@ each disk, and the bridge and link state of each network adapter.
 
 Before anything is written the restore checks that the node is in the cluster and online, that it has a free kernel
 NBD device (the package gives each node 64, and a restore holds one while PVE copies a disk), that every target storage
-holds VM disks on that node and is active, and that every mapped bridge exists there. A restore that fails or is
+holds VM disks on that node and is active, and that every mapped bridge exists there. The node then opens the repository
+as the restore will, and a repository it cannot reach fails the session before an in-place restore stops the VM or a
+new VM is created. A restore that fails or is
 stopped removes the VM it had created; when PVE has removed that VM itself, the session says so, and it asks to remove
 by hand only what is really left on the node, the VM or the volumes it names. A restore task killed outright (the OOM
 killer, `kill -9`) runs none of the provider's cleanup and leaves the kernel NBD devices it read from attached and the
@@ -373,6 +383,7 @@ task takes them, and then in the processes that use them.
 | --- | --- |
 | `PVE VMs need an S3 or SMB repository` | Point the job at an S3 or SMB repository, or share the local repository over SMB (`abr repo share add`) |
 | `S3 repository ... has no access key of its own` | Give the repository an access key and secret key; the nodes cannot use the appliance's AWS profile |
+| `Node ... cannot reach repository ...` | The node could not open the repository, so the run did not start and the VM was left as it is; the rest of the message is what the node got, as the next two rows explain |
 | `S3 bucket ... is not accessible at endpoint ...: curlCode: 28` | The network between that node and the S3 endpoint: the node gave up after several attempts to connect |
 | `mounting //server/share failed` | The share's account and password, and that every node reaches the share on TCP 445 |
 | `does not have the abr-pve-backup package, and this appliance has none` | Put the package on the appliance (`ALTASTOR_PVE_PACKAGE_PATH`), or install it on the node |

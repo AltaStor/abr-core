@@ -1233,6 +1233,46 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(cluster.puts, [])
         self.assertEqual(cluster.state, "running")
 
+    def test_the_node_checks_the_repository_without_the_encryption_key(self):
+        cluster = FakeCluster()
+        self.run_session(cluster, {"encryption_key": "secret-key"})
+        repository, secrets = cluster.shell_.checked[0]
+        # The run file adds how nbdkit reads the chains, which the check does not need.
+        written = next(iter(cluster.shell_.written.values()))["repository"]
+        written["s3"] = {
+            key: value for key, value in written["s3"].items() if key not in ("read_threads", "read_ahead")
+        }
+        self.assertEqual(repository, written)
+        self.assertEqual(secrets, {"secret_key": "s3-secret"})
+        self.assertIn(f"Node {NODE} reaches repository S3", self.messages())
+
+    def test_an_in_place_restore_from_a_repository_the_node_cannot_reach_is_refused_before_the_vm_is_turned_off(self):
+        cluster = FakeCluster()
+        cluster.shell_.unreachable = "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000"
+
+        with self.assertRaises(PveRestoreError) as raised:
+            self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+
+        self.assertEqual(
+            str(raised.exception),
+            f"Node {NODE} cannot reach repository S3: S3 bucket 'backups' is not accessible at endpoint "
+            "http://s3.example.com:9000",
+        )
+        self.assertEqual(cluster.api.started, [])
+        self.assertEqual(cluster.puts, [])
+        self.assertEqual(cluster.state, "running")
+        self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
+
+    def test_a_restore_to_a_new_vm_from_a_repository_the_node_cannot_reach_creates_no_vm(self):
+        cluster = FakeCluster()
+        cluster.shell_.unreachable = "mounting //nas/backup failed: mount error(13): Permission denied"
+
+        with self.assertRaisesRegex(PveRestoreError, f"^Node {NODE} cannot reach repository S3: mounting //nas/backup"):
+            self.run_session(cluster)
+
+        self.assertEqual(cluster.api.started, [])
+        self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
+
     def test_an_in_place_restore_ignores_a_mapping_and_checks_the_bridges_the_vm_was_backed_up_with(self):
         cluster = FakeCluster()
         cluster.node_bridges = ["vmbr0", "vmbr9"]

@@ -7,9 +7,11 @@
    The backups of one chain may lie in the folders of several sessions.
 2. Prepare the guest configuration the backup recorded, from which PVE restores the VM: the new VM's name, the bridge
    of each network adapter and the storage of each disk.
-3. Write the run file /run/abr/restore-<vmid>-<ctime>.json on the target node over SSH, and start the restore with the
-   inventory's API token: as a new VM with new MAC addresses, or over the source VM, which is stopped first. The
-   provider serves each disk's chain with nbdkit, and PVE copies it to a new volume with qemu-img.
+3. Have the target node open the repository as the run will, so that one it cannot reach fails the restore before
+   the source VM is stopped or a new VM is created. Write the run file /run/abr/restore-<vmid>-<ctime>.json on the
+   node over SSH, and start the restore with the inventory's API token: as a new VM with new MAC addresses, or over the
+   source VM, which is stopped first. The provider serves each disk's chain with nbdkit, and PVE copies it to a new
+   volume with qemu-img.
 4. Follow the task. A restore to a new VM that fails leaves an empty VM behind, which is destroyed. A task killed
    outright, by the OOM killer or kill -9, also leaves the kernel NBD devices it read from and the VM locked "create",
    which the inventory's token cannot remove; the node helper releases both first.
@@ -60,7 +62,16 @@ from .pve import (
     volume_storage,
 )
 from .pve_api import PveApiError, Upid, task_error, task_succeeded
-from .pve_backup import RUN_FOLDER, STARTING, WORKER_MODE, drive_device, find_started_task, node_repository
+from .pve_backup import (
+    RUN_FOLDER,
+    STARTING,
+    WORKER_MODE,
+    drive_device,
+    find_started_task,
+    node_repository,
+    repository_name,
+    repository_problem,
+)
 from .setup import PveSetupError, ensure_package, package_path
 from .node_helper import SecretsOffer
 from .ssh import NodeShell, SshError
@@ -1157,6 +1168,16 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                     emit("prepare", 11, f"Node {node} has abr-pve-backup {version}")
                     _check_nbd_devices(shell, node)
                     run_repository, secrets = node_repository(repository, common_path, node_address)
+                    problem = repository_problem(
+                        shell,
+                        node,
+                        run_repository,
+                        secrets,
+                        repository_name(repository),
+                        lambda message, **extra: emit("prepare", 12, message, **extra),
+                    )
+                    if problem:
+                        raise PveRestoreError(problem)
                     if encryption_key:
                         secrets["key"] = encryption_key
                     restored_config = restore_guest_config(

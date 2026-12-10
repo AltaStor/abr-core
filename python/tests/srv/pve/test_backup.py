@@ -16,7 +16,7 @@ from python.tests.srv.pve.fake_helper import FakeHelper
 from python.srv.plugins.pve import pve_backup
 from python.srv.plugins.pve.pve import PveAccess
 from python.srv.plugins.pve.pve_api import PveApiError
-from python.srv.plugins.pve.node_helper import NodeHelperError
+from python.srv.plugins.pve.node_helper import NodeHelperError, NodeHelperUnsupported
 from python.srv.plugins.pve.pve_backup import (
     PveBackupError,
     TaskLog,
@@ -832,6 +832,53 @@ class SessionTests(unittest.TestCase):
             )
         )
         self.assertEqual(self.discarded, [])
+
+    def _full_cluster(self) -> FakeCluster:
+        return FakeCluster(
+            _result(
+                {
+                    "scsi0": ("new", "new", "full"),
+                    "efidisk0": ("new", "new", "full"),
+                    "tpmstate0": ("new", "new", "full"),
+                }
+            )
+        )
+
+    def test_the_node_checks_the_repository_with_its_secrets_before_the_run_file(self):
+        cluster = self._full_cluster()
+        with patch.object(pve_backup, "_resolve_encryption_settings", return_value=(1, "the-key")):
+            outcome = self.run_session(cluster)
+        repository, secrets = cluster.shell_.checked[0]
+        self.assertEqual(repository, cluster.shell_.written["/run/abr/backup-9002.json"]["repository"])
+        self.assertEqual(secrets, {"secret_key": "s3-secret"})
+        self.assertEqual(cluster.shell_.offered["backup-9002"], {"secret_key": "s3-secret", "key": "the-key"})
+        self.assertIn("Node node1 reaches repository S3", self.messages())
+        self.assertFalse(any("repository" in warning for warning in outcome["warnings"]))
+
+    def test_a_repository_the_node_cannot_reach_fails_the_session_before_vzdump(self):
+        cluster = self._full_cluster()
+        cluster.shell_.unreachable = "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000"
+        with self.assertRaises(PveBackupError) as raised:
+            self.run_session(cluster)
+        self.assertEqual(
+            str(raised.exception),
+            "Node node1 cannot reach repository S3: S3 bucket 'backups' is not accessible at endpoint "
+            "http://s3.example.com:9000",
+        )
+        self.assertEqual(cluster.api.started, [])
+        self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
+        self.assertEqual(len(self.discarded), 1)
+
+    def test_a_helper_too_old_to_check_lets_the_backup_go_on_with_a_warning(self):
+        cluster = self._full_cluster()
+        cluster.shell_.unreachable = NodeHelperUnsupported("The node helper on pve1 is too old to check a repository")
+        outcome = self.run_session(cluster)
+        self.assertEqual(len(cluster.api.started), 1)
+        self.assertIn(
+            "The node helper on pve1 is too old to check a repository; the run goes on without checking that node "
+            "node1 reaches repository S3",
+            outcome["warnings"],
+        )
 
     def test_an_incremental_keeps_the_bitmaps_and_the_tpm_state_is_full_within_it(self):
         self.previous = {

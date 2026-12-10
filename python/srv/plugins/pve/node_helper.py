@@ -6,9 +6,9 @@
 The setup writes the helper to /etc/pve/priv, PVE's cluster file system, so that every node has it at once, also nodes
 without the abr-pve-backup package and nodes that join the cluster later, and puts the key into root's shared
 authorized_keys with the helper as its forced command. Everything abr-core does on a node after the setup goes
-through it: run and result files, a run's secrets, the package, the cluster's members and certificates, and the
-removal of an inventory's token and key. The helper comes inside the abr-pve-backup package abr-core installs, and
-abr-core replaces the copy in /etc/pve when the package brings a newer one.
+through it: run and result files, a run's secrets, the check of its repository, the package, the cluster's members
+and certificates, and the removal of an inventory's token and key. The helper comes inside the abr-pve-backup package
+abr-core installs, and abr-core replaces the copy in /etc/pve when the package brings a newer one.
 
 A command reaches the helper the same way with the key and with the root password during the setup: as the command
 line `/usr/bin/perl -T /etc/pve/priv/abr-node-helper <command> <arguments>`. Under the key's forced command sshd runs
@@ -41,6 +41,8 @@ INSTALL_TIMEOUT_SECONDS = 900
 # A repair waits for a guest agent that still runs a freeze hook, and for QEMU to tear down a backup's snapshot access.
 CLEAN_BACKUP_TIMEOUT_SECONDS = 600
 READY_TIMEOUT_SECONDS = 30
+# The check of a repository gives up after 90 s on the node, and a stopped mount may take a few seconds more to end.
+CHECK_REPOSITORY_TIMEOUT_SECONDS = 150
 POLL_SECONDS = 0.05
 
 _VERSION = re.compile(rb"^our \$VERSION = '([0-9][A-Za-z0-9.+~-]*)';$", re.MULTILINE)
@@ -53,6 +55,10 @@ class NodeHelperError(SshError):
 
 class NodeHelperMissing(NodeHelperError):
     """The node has no helper in /etc/pve/priv: the cluster was set up before abr-core used it."""
+
+
+class NodeHelperUnsupported(NodeHelperError):
+    """The node's helper is older than a command abr-core asked for."""
 
 
 def helper_from_package(package: Path) -> bytes:
@@ -266,6 +272,24 @@ class NodeHelper:
         killed: the NBD devices of the run whose task is gone, with their nbdkit, and the lock "create" of its VM.
         The answer names the devices released and, by device, why one was kept, and the VM with its lock."""
         return self.answer("clean-restore", base)
+
+    def check_repository(self, repository: dict[str, Any], secrets: dict[str, str]) -> str | None:
+        """Whether this node reaches a repository, given as a run file names it, with the secrets the run uses there:
+        None when it does, and otherwise why not, in the words the run itself would use. The check opens the
+        repository as the run would and writes nothing to it."""
+        request = json.dumps({"repository": repository, "secrets": secrets}) + "\n"
+        result = self.call("check-repository", input=request, timeout=CHECK_REPOSITORY_TIMEOUT_SECONDS, check=False)
+        if result.status == 2 and "unknown command check-repository" in result.error_text:
+            raise NodeHelperUnsupported(f"The node helper on {self.address} is too old to check a repository")
+        if result.status != 0:
+            raise self.failure("check-repository", result)
+        try:
+            answer = json.loads(result.text)
+        except ValueError as exc:
+            raise NodeHelperError(f"The node helper on {self.address} answered {result.text[:200]!r}") from exc
+        if not isinstance(answer, dict) or not isinstance(answer.get("reachable"), bool):
+            raise NodeHelperError(f"The node helper on {self.address} answered {result.text[:200]!r}")
+        return None if answer["reachable"] else str(answer.get("reason") or "no reason given")
 
     def offer_secrets(self, base: str, secrets: dict[str, str]) -> SecretsOffer:
         """Has the helper keep a run's secrets for its task; returns once they are on offer."""

@@ -5,7 +5,8 @@
 
 1. Find the VM's node and configuration through the API, and make sure the node has the abr-pve-backup package.
 2. Decide for each disk whether PVE should keep its dirty bitmap ("use", an incremental) or start a new one ("new", a
-   full), and write the run file /run/abr/backup-<vmid>.json over SSH: the repository as the node reaches it, the
+   full). Have the node open the repository as the run will, so that one it cannot reach fails the run before vzdump
+   starts, and write the run file /run/abr/backup-<vmid>.json over SSH: the repository as the node reaches it, the
    backup name and bitmap of each disk, and the secrets.
 3. Start vzdump on the abr storage with the inventory's API token, and follow the task. The provider runs
    abr-nbd-tool for each disk, which writes the backups into this session's folder of the repository.
@@ -91,7 +92,7 @@ from ..vcenter.vcenter_backup import (
 from .pve import PveError, PveNode, guest_config_smbios_uuid, restore_metadata, smbios_uuid, vm_disks
 from .pve_api import PveApiError, Upid, task_error, task_killed, task_succeeded
 from .setup import PveSetupError, ensure_package, package_path
-from .node_helper import SecretsOffer
+from .node_helper import NodeHelperUnsupported, SecretsOffer
 from .ssh import NodeShell, SshError
 
 logger = logging.getLogger(__name__)
@@ -160,7 +161,7 @@ def node_repository(
     A local repository is a folder of the appliance alone; the nodes reach it only when the appliance shares it over
     SMB, as it does for Hyper-V hosts.
     """
-    name = str(repository.get("name") or repository.get("id") or "repository")
+    name = repository_name(repository)
     if is_s3_repository(repository):
         s3 = extract_s3_config(repository)
         if not s3.get("access_key") or not s3.get("secret_key"):
@@ -220,6 +221,37 @@ def node_repository(
     inside = PurePosixPath(*share.split("/")[1:], *relative.parts[:-1])
     folder = "" if str(inside) == "." else str(inside)
     return {"mode": "file", "folder": folder, "path": relative.name, "smb": smb}, secrets
+
+
+def repository_name(repository: dict[str, Any]) -> str:
+    return str(repository.get("name") or repository.get("id") or "repository")
+
+
+def repository_problem(
+    shell: NodeShell,
+    node: str,
+    run_repository: dict[str, Any],
+    secrets: dict[str, str],
+    name: str,
+    emit: Callable[..., None],
+) -> str | None:
+    """Has the node open the repository as its run will, before anything changes for the run, so that a repository the
+    node cannot reach fails the run before vzdump freezes the guest and makes its fleecing images, and before a restore
+    stops the VM it replaces or creates a new one. Returns why the node cannot reach it, or None.
+
+    The check gets only the secrets that open the repository, not the encryption key. A node helper too old to check
+    lets the run go on unchecked, with a warning; abr-core replaces such a helper before a run, so it is rare.
+    """
+    needed = {key: value for key, value in secrets.items() if key in ("secret_key", "smb_password")}
+    try:
+        reason = shell.helper.check_repository(run_repository, needed)
+    except NodeHelperUnsupported as exc:
+        emit(f"{exc}; the run goes on without checking that node {node} reaches repository {name}", log_level="warn")
+        return None
+    if reason:
+        return f"Node {node} cannot reach repository {name}: {reason}"
+    emit(f"Node {node} reaches repository {name}")
+    return None
 
 
 def immutability_option(repository: dict[str, Any]) -> dict[str, Any] | None:
@@ -1728,8 +1760,8 @@ def _start(
     emit: Callable[..., None],
     progress_callback: ProgressCallback,
 ) -> tuple[str, str, SecretsOffer | None]:
-    """Writes the run file, has the node helper offer the secrets, and starts vzdump; returns the task's UPID, the run
-    ID and the offer, which the caller closes when the task has ended."""
+    """Has the node check the repository, writes the run file, has the node helper offer the secrets, and starts vzdump;
+    returns the task's UPID, the run ID and the offer, which the caller closes when the task has ended."""
     task_id = str(task.get("id") or "")
     parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
     version = ensure_package(shell, node, package_path(), lambda message: emit("prepare", 9, message))
@@ -1782,6 +1814,16 @@ def _start(
         raise PveBackupError(refusal)
     if warning:
         emit("prepare", 13, warning, log_level="warn")
+    problem = repository_problem(
+        shell,
+        node,
+        run_repository,
+        secrets,
+        repository_name(repository),
+        lambda message, **extra: emit("prepare", 14, message, **extra),
+    )
+    if problem:
+        raise PveBackupError(problem)
     run = build_run_file(
         run_id=task_id,
         task_user=cluster.access.token_id,

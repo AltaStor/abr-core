@@ -174,6 +174,12 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A Proxmox VE backup into a repository its node could not reach, such as an SMB share or S3 endpoint blocked on the
+  node's network, started vzdump, froze the guest and made fleecing images before it failed, and left a failed backup
+  task in PVE; a restore stopped the VM it replaced, or created a new one, before it failed. The node now opens the
+  repository first, through the node helper's `check-repository` (abr-pve-backup 1.0.16), and the session fails before
+  anything changes, with the reason the node got, such as `Node pve1 cannot reach repository NAS: mounting
+  //nas/backup failed: mount error(115): ...`.
 - `abr inventory remove` printed only the removed inventory and dropped the server's warnings, such as the API token
   and SSH key of a Proxmox VE inventory that no node of its cluster let AltaStor remove; it now prints each warning as
   a "Warning:" line on standard error, naming what to remove by hand.

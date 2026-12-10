@@ -4,7 +4,8 @@
 """A fake abr-node-helper for the session tests, over the fake shell's own state: run files go to its written, result
 files come from its files, removals go to its removed, and offered secrets to its offered, with each offer in offers.
 Restores and backups to clean go to its cleaned, in the order of its removed, and the answer comes from its leftovers.
-Stops go to its stops; a stop_error makes them fail.
+Stops go to its stops; a stop_error makes them fail. Repository checks go to its checked, and its unreachable is the
+answer: None for a repository the node reaches, a reason, or an exception to raise.
 """
 
 from __future__ import annotations
@@ -65,6 +66,13 @@ class FakeHelper:
         if isinstance(answer, Exception):
             raise answer
         return answer or {"devices": {"released": [], "kept": {}}, "vm": None}
+
+    def check_repository(self, repository: dict, secrets: dict[str, str]) -> str | None:
+        self.shell.checked = [*getattr(self.shell, "checked", []), (repository, dict(secrets))]
+        answer = getattr(self.shell, "unreachable", None)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     def offer_secrets(self, base: str, secrets: dict[str, str]) -> FakeOffer:
         offer = FakeOffer()
