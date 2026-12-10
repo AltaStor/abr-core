@@ -671,7 +671,7 @@ Changing --protocol of a hyper-v inventory moves a standard port along with it
 
 abr inventory remove 
 
-Description: Remove an inventory source from management. 
+Description: Remove an inventory source from management. What the server could not clean up, such as the API token and SSH key of a Proxmox VE inventory on a cluster whose nodes did not answer, is printed as a "Warning:" line on standard error, naming what to remove by hand; the inventory is removed all the same. 
 
 abr inventory remove --name <name> [--id <id>] 
 

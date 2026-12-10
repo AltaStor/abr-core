@@ -174,6 +174,9 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `abr inventory remove` printed only the removed inventory and dropped the server's warnings, such as the API token
+  and SSH key of a Proxmox VE inventory that no node of its cluster let AltaStor remove; it now prints each warning as
+  a "Warning:" line on standard error, naming what to remove by hand.
 - Retention and the deletion of part of a backup chain left the job and VM folders they emptied in a local or SMB
   repository; they now remove them, as deleting a whole chain already did.
 - `abr repo share protect off`, `abr repo share del` and removing the package left the sessions written while the

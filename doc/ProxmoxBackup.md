@@ -132,7 +132,7 @@ through a crafted package. The key stays limited to the backup server's address.
 
 `abr inventory remove` takes the API token and the SSH key back from the first node that answers. The user, the role,
 the package and the storage stay, for other inventories and appliances. When no node answers, the result names what to
-remove by hand.
+remove by hand in `warnings`, and the CLI prints each as a "Warning:" line on standard error.
 
 ## How a backup runs
 

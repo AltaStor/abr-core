@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 
 from ..compact_help_formatter import CompactHelpFormatter
 from ..parsing.common_arguments import add_name_or_id_selector
@@ -281,7 +282,12 @@ class InventoryCommands:
 
     def remove(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
-        deps.context.print_output(deps.context.api_client.delete(f"api/v1/inventories/{self._resolve_id(deps, args)}"), [("id", "ID"), ("removed", "REMOVED")])
+        result = deps.context.api_client.delete(f"api/v1/inventories/{self._resolve_id(deps, args)}")
+        deps.context.print_output(result, [("id", "ID"), ("removed", "REMOVED")])
+        # What the server could not clean up, such as a Proxmox VE inventory's token and SSH key left on its cluster.
+        warnings = result.get("warnings") if isinstance(result, dict) else None
+        for warning in warnings if isinstance(warnings, list) else []:
+            print(f"Warning: {warning}", file=sys.stderr)
         return 0
 
     def rescan(self, args: argparse.Namespace) -> int:
