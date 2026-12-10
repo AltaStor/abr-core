@@ -28,6 +28,7 @@ from python.srv.plugins.pve.pve_api import (
     PveUnreachableError,
     Upid,
     task_error,
+    task_killed,
     task_succeeded,
 )
 from python.tests.srv.pve.fake_api import FakePve
@@ -233,6 +234,28 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(len(stops), 1)
         self.assertEqual(final["exitstatus"], "interrupted by signal")
         self.assertEqual(seen[-1], "TASK ERROR: interrupted by signal")
+
+    def test_a_callers_stop_is_called_on_each_look_until_it_is_done_and_sends_nothing_itself(self):
+        answers = iter([False, False, True])
+        calls: list[str] = []
+
+        def stop() -> bool:
+            calls.append("stop")
+            return next(answers)
+
+        final, _seen, stops, _sleeps = self.follow(
+            [("running", ["a"])] * 5 + [("job errors", ["a", "TASK ERROR: job errors"])],
+            should_stop=lambda: True,
+            stop=stop,
+        )
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(stops, [])
+        self.assertEqual(final["exitstatus"], "job errors")
+
+    def test_a_killed_task_ended_with_an_unexpected_status(self):
+        self.assertTrue(task_killed({"status": "stopped", "exitstatus": "unexpected status"}))
+        self.assertFalse(task_killed({"status": "stopped", "exitstatus": "job errors"}))
+        self.assertFalse(task_killed({"status": "running"}))
 
     def test_a_short_break_of_the_api_does_not_end_following(self):
         lost = httpx.ConnectError("refused")

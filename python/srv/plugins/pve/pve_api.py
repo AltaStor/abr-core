@@ -14,6 +14,10 @@ client checks the certificate against the system's CAs and the host name, as for
 Backups and restores run as PVE tasks. A task starts at once and returns its UPID; the client follows its status and
 log until it ends, and stops it on request. The task runs in a pvedaemon worker on the node and does not depend on the
 connection, so a lost connection only pauses following it.
+
+PVE stops a task with SIGTERM to its process group and SIGKILL 5 s later. A task that takes longer to clean up, or that
+takes the SIGTERM for a failed step and goes on, ends killed, with the status "unexpected status" and its clean-up
+left undone. A caller that can end a task another way passes its own stop to wait_task.
 """
 
 from __future__ import annotations
@@ -99,6 +103,11 @@ def task_succeeded(status: Mapping[str, Any]) -> bool:
     """A task that ended with OK, or with warnings only."""
     exit_status = str(status.get("exitstatus") or "")
     return status.get("status") == "stopped" and (exit_status == "OK" or exit_status.startswith("WARNINGS"))
+
+
+def task_killed(status: Mapping[str, Any]) -> bool:
+    """A task that ended without writing its status, as one that was killed: PVE says "unexpected status"."""
+    return status.get("status") == "stopped" and str(status.get("exitstatus") or "") == "unexpected status"
 
 
 def task_error(status: Mapping[str, Any]) -> str:
@@ -310,6 +319,13 @@ class PveApi:
     def stop_task(self, upid: str) -> None:
         self.delete(self._task_path(upid))
 
+    def stop_task_once(self, upid: str) -> None:
+        """Stops a task; one that ended meanwhile cannot be stopped, and its status says how it ended."""
+        try:
+            self.stop_task(upid)
+        except PveApiError as exc:
+            logger.warning("Could not stop PVE task %s: %s", upid, exc)
+
     def tasks(self, node: str, **filters: Any) -> list[dict[str, Any]]:
         """The node's task history, newest first: vmid, typefilter, userfilter, since, until, source, limit."""
         return [dict(item) for item in self.get(f"/nodes/{quote(node, safe='')}/tasks", **filters) or []]
@@ -321,6 +337,7 @@ class PveApi:
         on_log: Callable[[str], None] | None = None,
         on_poll: Callable[[], None] | None = None,
         should_stop: Callable[[], bool] | None = None,
+        stop: Callable[[], bool] | None = None,
         log_start: int = 0,
         poll_seconds: float = TASK_POLL_SECONDS,
         unreachable_grace: float = TASK_UNREACHABLE_GRACE_SECONDS,
@@ -330,11 +347,12 @@ class PveApi:
         """Follows a task until it ends and returns its last status.
 
         Every new log line goes to on_log, and on_poll is called after each look at a task that still runs. When
-        should_stop answers true the task is stopped once, and followed on until it has ended, so that its cleanup has
-        run. log_start skips the lines a caller has already seen, as when abr-core takes up a task again after a
-        restart.
+        should_stop answers true the task is stopped, and followed on until it has ended: by stop when given, which is
+        called after each look at the task until it answers that it is done, or else by stop_task, once. log_start
+        skips the lines a caller has already seen, as when abr-core takes up a task again after a restart.
         """
-        stop_sent = False
+        stopping = False
+        stop_done = False
         unreachable_since: float | None = None
         seen = log_start
         while True:
@@ -361,12 +379,12 @@ class PveApi:
                 return status
             if on_poll is not None:
                 on_poll()
-            if not stop_sent and should_stop is not None and should_stop():
-                logger.info("Stopping PVE task %s", upid)
-                try:
-                    self.stop_task(upid)
-                except PveApiError as exc:
-                    # A task that ended meanwhile cannot be stopped; its status says how it ended.
-                    logger.warning("Could not stop PVE task %s: %s", upid, exc)
-                stop_sent = True
+            if not stop_done and (stopping or (should_stop is not None and should_stop())):
+                stopping = True
+                if stop is not None:
+                    stop_done = bool(stop())
+                else:
+                    logger.info("Stopping PVE task %s", upid)
+                    self.stop_task_once(upid)
+                    stop_done = True
             sleep(poll_seconds)

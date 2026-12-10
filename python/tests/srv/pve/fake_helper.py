@@ -3,7 +3,8 @@
 
 """A fake abr-node-helper for the session tests, over the fake shell's own state: run files go to its written, result
 files come from its files, removals go to its removed, and offered secrets to its offered, with each offer in offers.
-Restores to clean go to its cleaned, in the order of its removed, and the answer comes from its leftovers.
+Restores and backups to clean go to its cleaned, in the order of its removed, and the answer comes from its leftovers.
+Stops go to its stops; a stop_error makes them fail.
 """
 
 from __future__ import annotations
@@ -41,6 +42,21 @@ class FakeHelper:
             if self.shell.files.pop(path, None) is not None:
                 removed.append(path)
         return removed
+
+    def stop_run(self, base: str, run_id: str) -> dict:
+        error = getattr(self.shell, "stop_error", None)
+        if error is not None:
+            raise error
+        self.shell.stops = [*getattr(self.shell, "stops", []), (base, run_id)]
+        return {"requested": True, "run_file": True}
+
+    def clean_backup(self, base: str, *, freeze: bool) -> dict:
+        self.shell.cleaned = [*getattr(self.shell, "cleaned", []), (base, freeze)]
+        self.shell.removed.append(f"clean-backup {base}")
+        answer = getattr(self.shell, "leftovers", None)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer or {"vmid": int(base.split("-")[1]), "lock": None, "done": [], "left": []}
 
     def clean_restore(self, base: str) -> dict:
         self.shell.cleaned = [*getattr(self.shell, "cleaned", []), base]

@@ -19,6 +19,10 @@ full backup.
 vzdump holds a lock per node, so abr-core starts one at a time on each node. The task runs in pvedaemon and does not
 depend on abr-core: its UPID is kept with the session, so a session the server lost by a restart follows the same task
 again when it runs once more.
+
+A stop goes to the provider, which fails the backup at its next step so that vzdump's own error path cleans up (see
+TaskStop). A task that ends killed all the same, by this stop's last resort or by anyone else, leaves its VM locked
+with its snapshot access and fleecing images, and the node helper repairs that before the session ends.
 """
 
 from __future__ import annotations
@@ -83,7 +87,7 @@ from ..vcenter.vcenter_backup import (
     _resolve_repository,
 )
 from .pve import PveError, PveNode, guest_config_smbios_uuid, restore_metadata, smbios_uuid, vm_disks
-from .pve_api import PveApiError, Upid, task_error, task_succeeded
+from .pve_api import PveApiError, Upid, task_error, task_killed, task_succeeded
 from .setup import PveSetupError, ensure_package, package_path
 from .node_helper import SecretsOffer
 from .ssh import NodeShell, SshError
@@ -816,6 +820,128 @@ def find_started_task(
     return str(candidates[-1]["upid"]) if any_of_vm and candidates else None
 
 
+# How long the provider may take to end a stopped backup before its task is stopped through PVE. It ends the backup at
+# its next step: within seconds while it reads the disks, once the guest's freeze is done when the stop comes during
+# one, and vzdump's clean-up takes up to a minute or two more.
+PROVIDER_STOP_SECONDS = 300.0
+# PVE lets a guest freeze take an hour, and vzdump goes on to the provider after it: a task still running this long
+# after the stop is stopped through PVE even during a freeze.
+FREEZE_STOP_SECONDS = 3900.0
+
+_GLOBAL_LOCK_WAIT = "trying to get global lock - waiting"
+_STARTED_ON_VM = "Starting Backup of VM"
+
+
+class TaskStop:
+    """Stops a backup's vzdump task so that vzdump cleans up after itself; wait_task calls it on each look at the task
+    until it is done.
+
+    PVE stops a task with SIGTERM to its process group and SIGKILL 5 s later. vzdump takes the SIGTERM for a failed step
+    in several places, the guest agent's freeze among them, and goes on until the SIGKILL ends it before its clean-up:
+    the VM keeps the lock backup, QEMU keeps the snapshot access and the fleecing images, and a guest whose freeze was
+    under way stays frozen. So the provider is asked instead, through the node helper's stop file, and fails the backup
+    at its next step; vzdump's own error path then runs. The task is stopped through PVE only when it has not started
+    on the VM yet, as when it waits for vzdump's global lock, when the provider cannot be asked, or when the provider
+    has not ended it in time, and never while the guest agent freezes the guest. What a kill leaves is repaired once
+    the task has ended (see clean_backup).
+    """
+
+    def __init__(
+        self,
+        api: Any,
+        shell: NodeShell,
+        upid: str,
+        vmid: str,
+        run_id: str,
+        emit: Callable[..., None],
+        progress: Callable[[], int] = lambda: 50,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.api = api
+        self.shell = shell
+        self.upid = upid
+        self.vmid = vmid
+        self.run_id = run_id
+        self.emit = emit
+        self.progress = progress
+        self.clock = clock
+        self.started = False
+        self.waiting_for_lock = False
+        self.freezing = False
+        self.thawing = False
+        self.asked_at: float | None = None
+        self.provider_asked = False
+        self.killed = False
+
+    def line(self, text: str) -> None:
+        """Follows the task log: whether vzdump has started on the VM, and whether the guest agent freezes it. The
+        thaw counts as part of the freeze until the line after it."""
+        if self.thawing:
+            self.freezing = self.thawing = False
+        if _GLOBAL_LOCK_WAIT in text:
+            self.waiting_for_lock = True
+        elif _STARTED_ON_VM in text:
+            self.started = True
+            self.waiting_for_lock = False
+        elif _FREEZE_ISSUED in text:
+            self.freezing = True
+        elif _THAW_ISSUED in text:
+            self.thawing = True
+
+    def __call__(self) -> bool:
+        now = self.clock()
+        if self.asked_at is None:
+            self.asked_at = now
+            self.provider_asked = self._ask_provider()
+        if self.waiting_for_lock and not self.started:
+            return self._kill("vzdump waits for its global lock and has not started on the VM yet")
+        if not self.provider_asked:
+            return False if self.freezing else self._kill("the provider could not be asked to stop")
+        waited = now - self.asked_at
+        if waited >= FREEZE_STOP_SECONDS or (waited >= PROVIDER_STOP_SECONDS and not self.freezing):
+            return self._kill(f"the provider had not ended the backup {int(waited)} s after it was asked to")
+        return False
+
+    def _ask_provider(self) -> bool:
+        try:
+            self.shell.helper.stop_run(run_base(self.vmid), self.run_id)
+        except (SshError, OSError) as exc:
+            logger.warning("Could not ask the provider on %s to stop run %s: %s", self.shell.address, self.run_id, exc)
+            return False
+        self.emit(
+            "transfer",
+            self.progress(),
+            "Asked the provider to stop the backup at its next step, so that vzdump cleans up",
+        )
+        return True
+
+    def _kill(self, why: str) -> bool:
+        self.emit("transfer", self.progress(), f"Stopping vzdump task {self.upid} through PVE: {why}")
+        self.api.stop_task_once(self.upid)
+        self.killed = True
+        return True
+
+
+def clean_backup(shell: NodeShell, node: str, vmid: str, freeze: bool, emit: Callable[..., None]) -> str:
+    """Has the node helper repair what a vzdump task that ended without its clean-up left on its VM: the lock backup,
+    the snapshot access and fleecing images, a VM started for the backup, and with freeze the guest's frozen file
+    systems. Returns what is still left, with the commands that clear it, or an empty text."""
+    try:
+        answer = shell.helper.clean_backup(run_base(vmid), freeze=freeze)
+    except (SshError, OSError) as exc:
+        logger.warning("Could not repair what the vzdump task left on VM %s on %s: %s", vmid, shell.address, exc)
+        return (
+            f"The vzdump task ended without its clean-up, and the node helper on {node} could not repair VM {vmid}: "
+            f"{exc}. On the node, thaw the guest with qm guest cmd {vmid} fsfreeze-thaw, free the VM's fleecing images "
+            f"vm-{vmid}-fleece-N with pvesm free, and remove the lock with qm unlock {vmid}"
+        )
+    done = [str(item) for item in answer.get("done") or []]
+    left = [str(item) for item in answer.get("left") or []]
+    if done:
+        emit("finalize", 89, f"The vzdump task ended without its clean-up; on node {node} AltaStor " + "; ".join(done))
+    return f"On node {node}, what the vzdump task left on VM {vmid} stays: " + "; ".join(left) if left else ""
+
+
 def _remove_run_files(shell: NodeShell, vmid: str) -> None:
     try:
         shell.helper.remove_run(run_base(vmid))
@@ -837,7 +963,9 @@ def _read_result(shell: NodeShell, vmid: str, run_id: str) -> dict[str, Any] | N
 
 def _failure(vmid: str, node: str, status: dict[str, Any], result: dict[str, Any] | None, errors: list[str]) -> str:
     reason = str((result or {}).get("error") or "").strip() or task_error(status) or "unknown error"
-    if result is not None and result.get("status") == "running":
+    if task_killed(status) and not str((result or {}).get("error") or "").strip():
+        reason = 'the task was killed before vzdump\'s clean-up ran (PVE reports "unexpected status")'
+    elif result is not None and result.get("status") == "running":
         reason = f"the provider ended without a result ({task_error(status) or 'the task ended'})"
     elif result is None and task_succeeded(status):
         reason = "the provider left no result file for this run"
@@ -921,6 +1049,7 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
     warnings: list[str] = []
     written: list[str] = []
     stop = {"requested": False}
+    left_on_node = ""
 
     def emit(stage: str, progress: int, message: str, **extra: object) -> None:
         try:
@@ -1040,8 +1169,12 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                 quiesce: dict[str, Any] = dict((resumed or {}).get("quiesce") or {})
                 if known:
                     run_state["quiesce"] = quiesce
+                task_stop = TaskStop(cluster.api, shell, upid, vmid, run_id, emit, log.progress)
+                # A task followed again after a restart has started on the VM: its early lines are behind.
+                task_stop.started = log_start > 0
 
                 def on_line(text: str) -> None:
+                    task_stop.line(text)
                     before = dict(quiesce)
                     freeze_failed = quiesce_line(quiesce, text)
                     if text.startswith(("ERROR:", "TASK ERROR:")) and not freeze_failed:
@@ -1054,12 +1187,17 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                         )
 
                 status = cluster.api.wait_task(
-                    upid, on_log=on_line, on_poll=log.tick, should_stop=stopped, log_start=log_start
+                    upid, on_log=on_line, on_poll=log.tick, should_stop=stopped, stop=task_stop, log_start=log_start
                 )
                 run_state.update(
                     {"finished_at": utc_now(), "vzdump_ok": task_succeeded(status), "log_lines": log.lines}
                 )
                 _record_run(progress_callback, run_state)
+                # Under the node's lock, before the run files go: the helper reads the storages from the run file. A
+                # task that never started on the VM did not lock it: a lock there is another backup's.
+                if (task_stop.killed or task_killed(status)) and task_stop.started:
+                    froze = quiesce.get("freeze") == "issued" or not known
+                    left_on_node = clean_backup(shell, node, vmid, froze, emit)
             finally:
                 if offer is not None:
                     offer.close()
@@ -1141,7 +1279,7 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
     except TaskStopRequested:
         logger.info("Proxmox VE backup session %s of VM %s stopped; discarding what it had written", task_id, vm_name)
         message = _stopped(progress_callback, repository, abr_path, written, task_root, destination_root)
-        raise TaskStopRequested(message) from None
+        raise TaskStopRequested(message + (f". {left_on_node}" if left_on_node else "")) from None
     except Exception as exc:
         logger.exception(
             "Proxmox VE backup session %s of VM %s (%s) failed after %.1fs",
@@ -1153,8 +1291,10 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
         _stranded, reason = _discard_session(repository, abr_path, written, task_root, destination_root)
         if reason:
             _record_left_data(progress_callback, repository, task_root, reason, warn=True)
+        if left_on_node and isinstance(exc, PveBackupError):
+            raise PveBackupError(f"{exc}. {left_on_node}") from exc
         if isinstance(exc, (PveError, PveApiError, SshError, PveSetupError)):
-            raise PveBackupError(str(exc)) from exc
+            raise PveBackupError(str(exc) + (f". {left_on_node}" if left_on_node else "")) from exc
         raise
 
 

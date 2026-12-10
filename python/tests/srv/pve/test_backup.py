@@ -16,9 +16,11 @@ from python.tests.srv.pve.fake_helper import FakeHelper
 from python.srv.plugins.pve import pve_backup
 from python.srv.plugins.pve.pve import PveAccess
 from python.srv.plugins.pve.pve_api import PveApiError
+from python.srv.plugins.pve.node_helper import NodeHelperError
 from python.srv.plugins.pve.pve_backup import (
     PveBackupError,
     TaskLog,
+    TaskStop,
     build_run_file,
     disk_bitmaps,
     exported_sizes,
@@ -586,7 +588,9 @@ class FakeApi:
             self.cluster.shell_.files[RESULT_FILE] = json.dumps(self.cluster.result).encode()
         return UPID
 
-    def wait_task(self, upid, *, on_log, should_stop, log_start=0, on_poll=None):
+    def wait_task(self, upid, *, on_log, should_stop, stop=None, log_start=0, on_poll=None):
+        """Passes the log on and, with a stop during the task, calls the caller's stop as wait_task does after a look at
+        the task, until it is done or the task ends with the cluster's status."""
         self.followed.append({"upid": upid, "log_start": log_start})
         for line in self.cluster.log:
             on_log(line)
@@ -594,7 +598,81 @@ class FakeApi:
                 on_poll()
         if self.cluster.stop_during_task:
             self.cluster.stopped_by_task = should_stop()
+            if self.cluster.stopped_by_task and stop is not None:
+                for _ in range(self.cluster.stop_polls):
+                    if stop():
+                        break
         return self.cluster.status
+
+    def stop_task_once(self, upid):
+        self.cluster.killed.append(upid)
+
+
+class TaskStopTests(unittest.TestCase):
+    """When a backup's task is stopped through PVE rather than through the provider."""
+
+    class Api:
+        def __init__(self) -> None:
+            self.stopped: list[str] = []
+
+        def stop_task_once(self, upid):
+            self.stopped.append(upid)
+
+    def setUp(self):
+        self.now = 0.0
+        self.api = self.Api()
+        self.shell = FakeShell()
+        self.messages: list[str] = []
+        self.stop = TaskStop(
+            self.api,
+            self.shell,
+            UPID,
+            "9002",
+            "task-1",
+            lambda stage, progress, message: self.messages.append(message),
+            clock=lambda: self.now,
+        )
+
+    def look(self, *lines: str, after: float = 0.0) -> bool:
+        self.now += after
+        for line in lines:
+            self.stop.line(line)
+        return self.stop()
+
+    def test_the_provider_is_asked_once_and_given_its_time(self):
+        self.assertFalse(self.look("INFO: Starting Backup of VM 9002 (qemu)"))
+        self.assertFalse(self.look(after=pve_backup.PROVIDER_STOP_SECONDS - 1))
+        self.assertEqual(self.shell.stops, [("backup-9002", "task-1")])
+        self.assertEqual(self.api.stopped, [])
+        self.assertTrue(self.look(after=1))
+        self.assertEqual(self.api.stopped, [UPID])
+        self.assertEqual(self.shell.stops, [("backup-9002", "task-1")])
+        self.assertIn("the provider had not ended the backup 300 s after it was asked to", self.messages[-1])
+
+    def test_no_kill_comes_while_the_guest_freezes_until_the_thaw_is_done(self):
+        self.look("INFO: Starting Backup of VM 9002 (qemu)", FREEZE)
+        self.assertFalse(self.look(after=pve_backup.PROVIDER_STOP_SECONDS + 10))
+        self.assertFalse(self.look(THAW, after=1))
+        self.assertTrue(self.look("INFO: resuming VM again", after=1))
+
+    def test_a_freeze_that_takes_longer_than_pve_allows_is_killed(self):
+        self.look("INFO: Starting Backup of VM 9002 (qemu)", FREEZE)
+        self.assertTrue(self.look(after=pve_backup.FREEZE_STOP_SECONDS))
+
+    def test_a_task_that_waits_for_vzdumps_global_lock_is_stopped_at_once(self):
+        self.assertTrue(
+            self.look("INFO: starting new backup job: vzdump 9002", "INFO: trying to get global lock - waiting...")
+        )
+        self.assertEqual(self.shell.stops, [("backup-9002", "task-1")])
+        self.assertEqual(self.api.stopped, [UPID])
+
+    def test_without_the_provider_the_task_is_stopped_through_pve_but_not_during_a_freeze(self):
+        self.shell.stop_error = NodeHelperError("refused stop-run: unknown command stop-run")
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING"):
+            self.assertFalse(self.look("INFO: Starting Backup of VM 9002 (qemu)", FREEZE))
+        self.assertFalse(self.look(THAW))
+        self.assertTrue(self.look("INFO: setting up snapshot-access for backup"))
+        self.assertIn("the provider could not be asked to stop", self.messages[-1])
 
 
 class FakeCluster:
@@ -613,6 +691,8 @@ class FakeCluster:
         self.status = status or {"status": "stopped", "exitstatus": "OK"}
         self.stop_during_task = False
         self.stopped_by_task = None
+        self.stop_polls = 1
+        self.killed: list[str] = []
         self.state = "running"
         self.firewall = "fw-1"
         self.tasks: list[dict] = []
@@ -856,6 +936,101 @@ class SessionTests(unittest.TestCase):
                 self.run_session(cluster)
         self.assertTrue(cluster.stopped_by_task)
         self.assertEqual(len(self.discarded), 1)
+
+    def test_a_stop_asks_the_provider_and_vzdumps_own_error_path_ends_the_task(self):
+        cluster = FakeCluster(
+            _result({"scsi0": ("new", "new", "full")}, status="error"),
+            {"status": "stopped", "exitstatus": "job errors"},
+        )
+        cluster.log = [
+            "INFO: Starting Backup of VM 9002 (qemu)",
+            FREEZE,
+            THAW,
+            "ERROR: Backup of VM 9002 failed - the backup was stopped from AltaStor",
+            "TASK ERROR: job errors",
+        ]
+        cluster.stop_during_task = True
+        with patch.object(pve_backup, "cancel_requested", return_value=True):
+            with self.assertRaisesRegex(TaskStopRequested, "^Session stopped; what it wrote was discarded$"):
+                self.run_session(cluster)
+        self.assertEqual(cluster.shell_.stops, [("backup-9002", "task-1")])
+        self.assertEqual(cluster.killed, [])
+        self.assertFalse(hasattr(cluster.shell_, "cleaned"))
+        self.assertIn("Asked the provider to stop the backup at its next step", self.messages())
+
+    def test_a_task_killed_all_the_same_is_repaired_and_the_stop_says_what_stays(self):
+        cluster = FakeCluster(None, {"status": "stopped", "exitstatus": "unexpected status"})
+        cluster.log = ["INFO: Starting Backup of VM 9002 (qemu)", FREEZE]
+        cluster.stop_during_task = True
+        cluster.shell_.stop_error = NodeHelperError("The node helper on pve1 refused stop-run: unknown command")
+        cluster.shell_.leftovers = {
+            "vmid": 9002,
+            "lock": "backup",
+            "done": ["freed the fleecing images local-lvm:vm-9002-fleece-0", "removed the lock backup of VM 9002"],
+            "left": ["the guest's file systems stay frozen: no agent; thaw them with qm guest cmd 9002 fsfreeze-thaw"],
+        }
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING"):
+            with patch.object(pve_backup, "cancel_requested", return_value=True):
+                with self.assertRaises(TaskStopRequested) as raised:
+                    self.run_session(cluster)
+        self.assertEqual(
+            str(raised.exception),
+            "Session stopped; what it wrote was discarded. On node node1, what the vzdump task left on VM 9002 stays: "
+            "the guest's file systems stay frozen: no agent; thaw them with qm guest cmd 9002 fsfreeze-thaw",
+        )
+        self.assertEqual(cluster.shell_.cleaned, [("backup-9002", True)])
+        removed = cluster.shell_.removed
+        last_removal = len(removed) - 1 - removed[::-1].index("/run/abr/backup-9002.json")
+        self.assertLess(removed.index("clean-backup backup-9002"), last_removal)
+        self.assertIn(
+            "The vzdump task ended without its clean-up; on node node1 AltaStor freed the fleecing images "
+            "local-lvm:vm-9002-fleece-0; removed the lock backup of VM 9002",
+            self.messages(),
+        )
+
+    def test_a_task_someone_else_killed_fails_the_session_with_what_stays(self):
+        cluster = FakeCluster(None, {"status": "stopped", "exitstatus": "unexpected status"})
+        cluster.log = ["INFO: Starting Backup of VM 9002 (qemu)"]
+        cluster.shell_.leftovers = {
+            "vmid": 9002,
+            "lock": "backup",
+            "done": [],
+            "left": ["VM 9002 keeps the lock backup ...; remove it with qm unlock 9002"],
+        }
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "ERROR"):
+            with self.assertRaisesRegex(
+                PveBackupError,
+                r"failed: the task was killed before vzdump's clean-up ran \(PVE reports \"unexpected status\"\)\. "
+                r"On node node1, what the vzdump task left on VM 9002 stays: VM 9002 keeps the lock backup \.\.\.; "
+                r"remove it with qm unlock 9002$",
+            ):
+                self.run_session(cluster)
+        self.assertEqual(cluster.shell_.cleaned, [("backup-9002", False)])
+
+    def test_a_helper_that_cannot_repair_leaves_the_commands_in_the_message(self):
+        cluster = FakeCluster(None, {"status": "stopped", "exitstatus": "unexpected status"})
+        cluster.log = ["INFO: Starting Backup of VM 9002 (qemu)"]
+        cluster.shell_.leftovers = NodeHelperError("The node helper on pve1 could not carry out clean-backup: boom")
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING"):
+            with self.assertRaisesRegex(
+                PveBackupError,
+                r"could not repair VM 9002: .*boom\. On the node, thaw the guest with qm guest cmd 9002 fsfreeze-thaw, "
+                r".*qm unlock 9002$",
+            ):
+                self.run_session(cluster)
+
+    def test_a_task_killed_before_it_started_on_the_vm_leaves_the_vms_lock_alone(self):
+        cluster = FakeCluster(None, {"status": "stopped", "exitstatus": "unexpected status"})
+        cluster.log = ["INFO: starting new backup job: vzdump 9002", "INFO: trying to get global lock - waiting..."]
+        cluster.stop_during_task = True
+        with patch.object(pve_backup, "cancel_requested", return_value=True):
+            with self.assertRaisesRegex(TaskStopRequested, "^Session stopped; what it wrote was discarded$"):
+                self.run_session(cluster)
+        self.assertEqual(cluster.killed, [UPID])
+        self.assertFalse(hasattr(cluster.shell_, "cleaned"))
+
+    def messages(self) -> str:
+        return "\n".join(str(item.get("message") or "") for item in self.progress)
 
     def test_a_run_that_ended_well_is_kept_when_the_stop_came_too_late(self):
         cluster = FakeCluster(

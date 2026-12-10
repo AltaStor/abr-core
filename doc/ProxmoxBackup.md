@@ -197,7 +197,17 @@ limit the disks are read one at a time, each at the whole limit, and the session
 disk at a time"); a VM's EFI disk and TPM state do not take a share of it. 0 removes the limit, and the disks are read up
 to `ALTASTOR_PVE_PARALLEL_DISKS` at a time again.
 
-A stop from AltaStor stops the PVE task, and the provider lets the running tools discard what they wrote before it ends.
+A stop from AltaStor goes to the provider, which fails the backup at its next step: at once while it reads the disks,
+and right after the thaw when the guest agent freezes the guest. vzdump's own error path then thaws the guest, removes
+the snapshot access and the fleecing images, and unlocks the VM, and the session ends stopped. A stop of the PVE task
+would not do: PVE sends SIGKILL 5 s after SIGTERM, and vzdump takes the SIGTERM during a freeze for a failed freeze and
+goes on until the SIGKILL ends it before its clean-up. The backup server stops the task through PVE only while vzdump
+still waits for its global lock, when the node helper cannot pass the stop on, or when the provider has not ended the
+task 5 minutes after the stop, and never while the guest freezes. A vzdump task that ends killed all the same, by that
+last resort, by `kill -9` or by a stop from the PVE web interface, leaves the VM locked `backup` with its snapshot
+access and fleecing images, and a guest it froze may stay frozen; the node helper repairs that before the session ends
+(needs abr-pve-backup 1.0.14), the session log says what it did, and the session names what stays with the command
+that clears it.
 
 ## What a backup takes
 
@@ -373,7 +383,9 @@ task takes them, and then in the processes that use them.
 | `The SSH connection to <address> broke while running ...: the node closed the connection or stopped answering` | The node at that address did not answer over SSH for 15 seconds, or closed the connection: check the node and the network between it and the backup server on TCP 22, then run the session again |
 | `presented SSH host key ..., which is not one of its own host keys` | The node's SSH host key changed outside the cluster's records; check the node, then set the cluster up again |
 | `PVE no longer had the dirty bitmap of ...` | Expected after the VM was restarted or stopped, or migrated with its disks moved to another storage: those disks were backed up in full |
-| `lvcreate ... vm-<vmid>-fleece-0 ... already exists`, after `Block device drive-...-fleecing is in use` in the PVE task log | A vzdump task of the VM was killed outright (SIGKILL, out of memory) and left its fleecing images attached to the VM, which PVE's own clean-up does not detach for a backup provider. Unlock the VM (`qm unlock <vmid>`) and stop and start it; the next backup removes the images |
+| `lvcreate ... vm-<vmid>-fleece-0 ... already exists`, after `Block device drive-...-fleecing is in use` in the PVE task log | A vzdump task of the VM was killed outright (SIGKILL, out of memory) and left its fleecing images attached to the VM, which PVE's own clean-up does not detach for a backup provider. The backup server repairs that after the killed task with abr-pve-backup 1.0.14; on an older node, or when the session names what stays, unlock the VM (`qm unlock <vmid>`) and stop and start it; the next backup removes the images |
+| `VM is locked (backup)` | A vzdump task of the VM was killed before its clean-up ran, by a stop from the PVE web interface, `kill -9` or the OOM killer, on a node with abr-pve-backup before 1.0.14 or where the session named what stays. On the node: `qm guest cmd <vmid> fsfreeze-status`, and `qm guest cmd <vmid> fsfreeze-thaw` when it says `frozen`; then `qm unlock <vmid>`, and stop and start the VM, which frees its fleecing images at the next backup |
+| `what the vzdump task left on VM ... stays` | The node helper could not repair all a killed vzdump task left; each item names the command that clears it |
 | `lvcreate ... vm-<vmid>-fleece-0 ... already exists`, without `is in use` in the PVE task log, or `left-over fleecing image ... was not removed` | A vzdump task of the VM was killed between allocating its fleecing images and recording them in the VM's config, so PVE never removes them; also left by a removed VM whose VMID came back. Each backup removes the VM's unrecorded images on its fleecing storage before vzdump starts; a node with abr-pve-backup before 1.0.13, an image the warning names, or images on a storage the job no longer uses need `pvesm free <storage>:vm-<vmid>-fleece-<n>` on the node, for each `vm-<vmid>-fleece-<n>` that `pvesm list <storage> --vmid <vmid>` shows and the VM's config does not name |
 | `Fleecing storage ... has ... free` | Free room on that storage, or give the job another one |
 | `All ... kernel NBD devices of node ... are in use` | Too many restores at once on that node, or other NBD users; run the restore when one has ended |

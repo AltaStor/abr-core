@@ -206,6 +206,18 @@ All notable changes to this project are documented in this file.
   The run file now names the fleecing storage, and the provider frees the VM's images there that the VM's
   config neither records nor uses before vzdump allocates its own.
   Needs abr-pve-backup 1.0.13.
+- A Proxmox VE backup stopped from AltaStor left its VM locked `backup` with its fleecing images, and the guest's file
+  systems frozen when the stop came during the guest agent's freeze, so that every later backup of the VM failed with
+  "VM is locked (backup)" (ABR-769). PVE stops a task with SIGTERM and SIGKILL 5 s later, and vzdump takes the SIGTERM
+  during a freeze for a failed freeze and goes on until the SIGKILL ends it before its clean-up.
+  A stop now goes to the provider through the node helper, and the provider fails the backup at its next step, so that
+  vzdump's own error path thaws the guest, removes the snapshot access and the fleecing images and unlocks the VM.
+  The PVE task is stopped only while vzdump waits for its global lock, when the helper cannot pass the stop on, or when
+  the provider has not ended the task 5 minutes after the stop, and never while the guest freezes.
+  After a vzdump task that ended killed all the same, also by `kill -9` or a stop from the PVE web interface, the node
+  helper repairs what it left on the VM: snapshot access, fleecing images, frozen guest, a VM started for the backup,
+  and the lock; the session log says what it did, and the session names what stays with the command that clears it.
+  Needs abr-pve-backup 1.0.14.
 - A Proxmox VE backup in progress gave no `processed_bytes` or `transferred_bytes` until it ended (ABR-694).
   Its session now says what it has read and stored so far, as a VMware or Hyper-V one does: a disk in a full backup
   counts its percent of its size, a disk that is done the bytes the provider reported for it, and what is stored is

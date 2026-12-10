@@ -38,6 +38,8 @@ FORCED_COMMAND = " ".join(HELPER_COMMAND)
 PACKAGE_MEMBER = "usr/lib/abr/abr-node-helper"
 
 INSTALL_TIMEOUT_SECONDS = 900
+# A repair waits for a guest agent that still runs a freeze hook, and for QEMU to tear down a backup's snapshot access.
+CLEAN_BACKUP_TIMEOUT_SECONDS = 600
 READY_TIMEOUT_SECONDS = 30
 POLL_SECONDS = 0.05
 
@@ -245,6 +247,19 @@ class NodeHelper:
 
     def remove_run(self, base: str) -> list[str]:
         return [str(name) for name in self.answer("remove-run", base).get("removed") or []]
+
+    def stop_run(self, base: str, run_id: str) -> dict[str, Any]:
+        """Asks the provider to stop a backup run: it fails the backup at its next step, so that vzdump cleans up after
+        itself. The answer says whether the run file is still there."""
+        return self.answer("stop-run", base, run_id)
+
+    def clean_backup(self, base: str, *, freeze: bool) -> dict[str, Any]:
+        """Repairs what a backup's task left on its VM when it ended without vzdump's clean-up, as when it was killed:
+        the lock "backup", the snapshot access and fleecing images in QEMU and on the storage, a VM started for the
+        backup, and with freeze the guest's frozen file systems. The answer names the VM, its lock before the repair,
+        what was done and what stays, each with the command that clears it."""
+        flag = ["freeze"] if freeze else []
+        return self.answer("clean-backup", base, *flag, timeout=CLEAN_BACKUP_TIMEOUT_SECONDS)
 
     def clean_restore(self, base: str) -> dict[str, Any]:
         """Releases what a restore's task left behind when it ended without the provider's cleanup, as when it was
