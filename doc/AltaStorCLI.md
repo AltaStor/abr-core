@@ -671,7 +671,9 @@ inventory_unreachable, the node and its error, and leaves the inventory as it
 was: the API token is replaced only once the nodes and the API have answered. A
 node that drops the SSH connection before its banner, as OpenSSH 10 does for a
 while after a few failed logins from this appliance, is tried again for about a
-minute.
+minute. For a proxmox-ve inventory the refusal's details name the service that
+failed, ssh or api, and its port (details.service, details.port), as abr
+inventory add does.
 
 Changing --protocol of a hyper-v inventory moves a standard port along with it
 (5986 for https, 5985 for http); a port of your own stays as it is.

@@ -41,9 +41,21 @@ class PveRegistrationError(RuntimeError):
     """Why a cluster cannot be registered or reached; reason is auth, host_key, certificate, permission, unreachable
     or setup."""
 
-    def __init__(self, message: str, *, reason: str) -> None:
+    def __init__(self, message: str, *, reason: str, service: str | None = None, port: int | None = None) -> None:
         super().__init__(message)
         self.reason = reason
+        self.service = service
+        self.port = port
+
+
+def failed_access(exc: BaseException | None) -> tuple[str | None, int | None]:
+    while exc is not None:
+        if isinstance(exc, SshError):
+            return "ssh", exc.port
+        if isinstance(exc, PveApiError):
+            return "api", None
+        exc = exc.__cause__
+    return None, None
 
 
 def _metadata(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -88,23 +100,26 @@ def assert_cluster_is_new(record: Mapping[str, Any], cluster: str | None, nodes:
 
 
 def _registration_error(exc: BaseException, address: str) -> PveRegistrationError:
+    service, port = failed_access(exc)
     if isinstance(exc, SshAuthError):
-        return PveRegistrationError(f"{exc}. Give the root password of the node at {address}", reason="auth")
-    if isinstance(exc, SshHostKeyError):
-        return PveRegistrationError(str(exc), reason="host_key")
-    if isinstance(exc, (SshUnreachableError, PveUnreachableError)):
-        return PveRegistrationError(str(exc), reason="unreachable")
-    if isinstance(exc, PveCertificateError):
-        return PveRegistrationError(str(exc), reason="certificate")
-    if isinstance(exc, PveAuthError):
-        return PveRegistrationError(str(exc), reason="auth")
-    if isinstance(exc, PvePermissionError):
-        return PveRegistrationError(
+        message, reason = f"{exc}. Give the root password of the node at {address}", "auth"
+    elif isinstance(exc, SshHostKeyError):
+        message, reason = str(exc), "host_key"
+    elif isinstance(exc, (SshUnreachableError, PveUnreachableError)):
+        message, reason = str(exc), "unreachable"
+    elif isinstance(exc, PveCertificateError):
+        message, reason = str(exc), "certificate"
+    elif isinstance(exc, PveAuthError):
+        message, reason = str(exc), "auth"
+    elif isinstance(exc, PvePermissionError):
+        message = (
             f"{exc}. AltaStor's PVE user lacks a privilege; run inventory edit with the root password to set its role "
-            "up again",
-            reason="permission",
+            "up again"
         )
-    return PveRegistrationError(str(exc), reason="setup")
+        reason = "permission"
+    else:
+        message, reason = str(exc), "setup"
+    return PveRegistrationError(message, reason=reason, service=service, port=port)
 
 
 def register(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -178,7 +193,8 @@ def test_connection(record: Mapping[str, Any]) -> dict[str, Any]:
             for name in sorted(online):
                 node.shell(name).helper.version()
     except (PveAuthError, SshAuthError) as exc:
-        raise PveRegistrationError(f"{exc}{SET_UP_AGAIN}", reason="auth") from exc
+        service, port = failed_access(exc)
+        raise PveRegistrationError(f"{exc}{SET_UP_AGAIN}", reason="auth", service=service, port=port) from exc
     except (SshError, PveApiError, PveError) as exc:
         raise _registration_error(exc, address) from exc
     return identity

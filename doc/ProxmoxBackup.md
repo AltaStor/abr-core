@@ -81,8 +81,10 @@ cannot be reached over SSH, fails the edit with `inventory_unreachable`, naming 
 inventory as it was: the API token is replaced only once every online node and the cluster's API have answered. A node
 whose sshd drops the connection before its SSH banner is tried again every 5 seconds for about a minute: OpenSSH 10
 holds back an address for a while after a few failed logins (`PerSourcePenalties`), as when the key was removed and
-the server kept trying it. Installing the package takes a while on a node that does not have it yet; `abr inventory add` and
-`abr inventory edit` wait for the whole setup, up to 15 minutes as `abr inventory rescan` does.
+the server kept trying it. A refused `abr inventory add` or `abr inventory edit` names in its details the service that
+failed, `ssh` or `api`, and its port (`details.service`, `details.port`). Installing the package takes a while on a node
+that does not have it yet; `abr inventory add` and `abr inventory edit` wait for the whole setup, up to 15 minutes as
+`abr inventory rescan` does.
 
 `abr inventory rescan` reads the cluster's nodes and certificates over SSH from a node the inventory has pinned before
 it lists the VMs: a node that joined the cluster gets its address and host keys, a node that left is dropped, and a

@@ -192,6 +192,9 @@ All notable changes to this project are documented in this file.
 - `abr inventory remove` printed only the removed inventory and dropped the server's warnings, such as the API token
   and SSH key of a Proxmox VE inventory that no node of its cluster let AltaStor remove; it now prints each warning as
   a "Warning:" line on standard error, naming what to remove by hand.
+- `abr inventory add` and `abr inventory edit --password` of a Proxmox VE inventory refused for a node whose SSH port
+  could not be reached answered with the API port in `details.port`; the details now give the service that failed,
+  `ssh` or `api`, and its own port.
 - A Proxmox VE rescan right after a VM was stopped or started kept its former power state in
   `abr inventory list-vms`, since PVE's cluster status lags by a few seconds; it now comes from the VM's own status,
   as backups and restores read it, and the guest agent of a VM that no longer runs is not asked for its address.

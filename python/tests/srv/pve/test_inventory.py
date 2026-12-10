@@ -12,9 +12,9 @@ from python.srv.core.mongo_db_wrapper import HYPERVISORS, RESOURCES_BY_HV
 from python.srv.plugins import build_hypervisor_plugin
 from python.srv.plugins.pve import inventory as pve_inventory
 from python.srv.plugins.pve.pve import PveError, PveNode
-from python.srv.plugins.pve.pve_api import PveAuthError
+from python.srv.plugins.pve.pve_api import PveAuthError, PveUnreachableError
 from python.srv.plugins.pve.setup import PveSetupError
-from python.srv.plugins.pve.ssh import SshAuthError, SshError, SshUnreachableError
+from python.srv.plugins.pve.ssh import SshAuthError, SshError, SshHostKeyError, SshUnreachableError
 from python.srv.services import abr_v41, discovery, inventory_management
 
 PAYLOAD = {
@@ -118,6 +118,50 @@ class RegistrationTests(unittest.TestCase):
             self.add()
         self.assertEqual(raised.exception.details["reason"], "setup")
         self.assertEqual(HYPERVISORS, {})
+
+    def test_a_refused_add_names_the_service_and_the_port_that_failed(self):
+        node_lost = PveSetupError("Node node2 at 192.0.2.18: SSH to 192.0.2.18:2222 cannot be reached: timed out")
+        node_lost.__cause__ = SshUnreachableError("SSH to 192.0.2.18:2222 cannot be reached: timed out", port=2222)
+        cases = (
+            (SshUnreachableError("SSH to pve1.example.com:22 cannot be reached: [Errno 111] Connection refused", port=22), "ssh", 22),
+            (PveUnreachableError("No node of the PVE cluster answers on port 8006 (pve1.example.com: timed out)"), "api", 8006),
+            (node_lost, "ssh", 2222),
+        )
+        for failure, service, port in cases:
+            with self.subTest(service=service, port=port):
+                self.set_up.failure = failure
+                with self.assertRaises(abr_v41.ApiError) as raised:
+                    self.add()
+
+                self.assertEqual(raised.exception.message, str(failure))
+                self.assertEqual(
+                    (raised.exception.details["service"], raised.exception.details["port"]), (service, port)
+                )
+                self.assertEqual(HYPERVISORS, {})
+
+    def test_an_ssh_failure_that_does_not_know_its_port_names_the_inventorys_ssh_port(self):
+        created = self.add()
+        HYPERVISORS[created["id"]]["metadata"]["pve"]["ssh_port"] = 2222
+        for failure in (
+            SshHostKeyError("The SSH host key of pve1.example.com (SHA256:x) is not the one AltaStor pinned for this node"),
+            PveSetupError("apt could not install abr-pve-backup"),
+        ):
+            if isinstance(failure, PveSetupError):
+                failure.__cause__ = SshError("apt-get install failed with exit status 100: E: broken")
+            with self.subTest(failure=type(failure).__name__):
+                self.set_up.failure = failure
+                with self.assertRaises(abr_v41.ApiError) as raised:
+                    abr_v41.edit_inventory_record(created["id"], {"password": "root-secret"})
+
+                self.assertEqual((raised.exception.details["service"], raised.exception.details["port"]), ("ssh", 2222))
+
+    def test_a_refused_edit_names_the_service_and_the_port_that_failed(self):
+        created = self.add()
+        self.set_up.failure = SshUnreachableError("SSH to pve1.example.com:22 cannot be reached: timed out", port=22)
+        with self.assertRaises(abr_v41.ApiError) as raised:
+            abr_v41.edit_inventory_record(created["id"], {"password": "root-secret"})
+
+        self.assertEqual((raised.exception.details["service"], raised.exception.details["port"]), ("ssh", 22))
 
     def test_a_cluster_registered_already_is_refused(self):
         first = self.add()

@@ -1998,8 +1998,8 @@ def create_inventory_record(payload: dict[str, Any]) -> dict[str, Any]:
             "inventory_unreachable",
             str(exc),
             address=address,
-            port=effective_port,
             reason=exc.reason,
+            **_failed_access(exc, record.get("metadata"), effective_port),
         ) from exc
     except pve_inventory.PveAlreadyRegisteredError as exc:
         raise _already_registered_error(exc) from exc
@@ -2073,7 +2073,21 @@ def _inventory_left_as_it_was(record: dict[str, Any], exc: InventoryUnreachableE
         if inventory_type_from_record(record) == "vsphere"
         else f"{exc}. Inventory {record.get('name')} is left as it was"
     )
-    return api_error(422, "inventory_unreachable", message, address=host, port=port, reason=exc.reason)
+    return api_error(
+        422,
+        "inventory_unreachable",
+        message,
+        address=host,
+        reason=exc.reason,
+        **_failed_access(exc, metadata, port),
+    )
+
+
+def _failed_access(exc: InventoryUnreachableError, metadata: Any, api_port: int) -> dict[str, Any]:
+    if exc.service != "ssh":
+        return {"port": exc.port or api_port, **({"service": exc.service} if exc.service else {})}
+    pve = (metadata or {}).get("pve") if isinstance(metadata, dict) else None
+    return {"port": exc.port or int((pve or {}).get("ssh_port") or 22), "service": "ssh"}
 
 
 def _recheck_inventory_connection(record: dict[str, Any], *, refuse_untrusted_certificate: bool = False) -> dict[str, Any]:

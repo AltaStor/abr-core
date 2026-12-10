@@ -54,7 +54,9 @@ HOST_KEY_ALGORITHMS = {
 
 
 class SshError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, port: int | None = None) -> None:
+        super().__init__(message)
+        self.port = port
 
 
 class SshUnreachableError(SshError):
@@ -62,8 +64,8 @@ class SshUnreachableError(SshError):
 
 
 class SshHandshakeError(SshUnreachableError):
-    def __init__(self, message: str, *, dropped: bool = False) -> None:
-        super().__init__(message)
+    def __init__(self, message: str, *, dropped: bool = False, port: int | None = None) -> None:
+        super().__init__(message, port=port)
         self.dropped = dropped
 
 
@@ -214,7 +216,7 @@ class NodeShell:
         try:
             sock = socket.create_connection((self.address, self.port), timeout=self._timeout)
         except OSError as exc:
-            raise SshUnreachableError(f"SSH to {self.address}:{self.port} cannot be reached: {exc}") from exc
+            raise SshUnreachableError(f"SSH to {self.address}:{self.port} cannot be reached: {exc}", port=self.port) from exc
         # Every command is a few small packets each way; without this each waits for the peer's delayed ACK.
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         give_up_when_unanswered(sock, self._timeout)
@@ -224,13 +226,14 @@ class NodeShell:
                 transport.start_client(timeout=self._timeout)
             except (paramiko.SSHException, OSError, EOFError) as exc:
                 raise SshHandshakeError(
-                    f"SSH to {self.address}:{self.port} failed: {exc}", dropped=dropped_by_peer(exc)
+                    f"SSH to {self.address}:{self.port} failed: {exc}", dropped=dropped_by_peer(exc), port=self.port
                 ) from exc
             try:
                 presented = host_key_line(transport.get_remote_server_key())
             except paramiko.SSHException as exc:
                 raise SshHandshakeError(
-                    f"SSH to {self.address}:{self.port} did not finish its handshake in {self._timeout:g} s"
+                    f"SSH to {self.address}:{self.port} did not finish its handshake in {self._timeout:g} s",
+                    port=self.port,
                 ) from exc
             if self._pinned and presented not in self._pinned:
                 raise SshHostKeyError(
@@ -246,9 +249,11 @@ class NodeShell:
                     transport.auth_password(self.user, self._password or "")
             except paramiko.AuthenticationException as exc:
                 how = "AltaStor's SSH key" if self._private_key else "this password"
-                raise SshAuthError(f"{self.target} refused {how}: {str(exc).rstrip('.')}") from exc
+                raise SshAuthError(f"{self.target} refused {how}: {str(exc).rstrip('.')}", port=self.port) from exc
             except (paramiko.SSHException, OSError, EOFError) as exc:
-                raise SshUnreachableError(f"SSH to {self.address}:{self.port} failed while logging in: {exc}") from exc
+                raise SshUnreachableError(
+                    f"SSH to {self.address}:{self.port} failed while logging in: {exc}", port=self.port
+                ) from exc
             transport.set_keepalive(KEEPALIVE_SECONDS)
         except BaseException:
             transport.close()
