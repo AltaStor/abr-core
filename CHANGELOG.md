@@ -174,6 +174,9 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `doc/ProxmoxBackup.md` named no way to remove AltaStor from a Proxmox VE cluster. It now tells how to remove the
+  inventory, the abr-pve-backup package, whose removal takes the "abr" storage out of the cluster's configuration with
+  the last node that has the package (abr-pve-backup 1.0.17), and the user, the role and the node helper.
 - A Proxmox VE backup into a repository its node could not reach, such as an SMB share or S3 endpoint blocked on the
   node's network, started vzdump, froze the guest and made fleecing images before it failed, and left a failed backup
   task in PVE; a restore stopped the VM it replaced, or created a new one, before it failed. The node now opens the
