@@ -192,6 +192,8 @@ All notable changes to this project are documented in this file.
 - `abr inventory remove` printed only the removed inventory and dropped the server's warnings, such as the API token
   and SSH key of a Proxmox VE inventory that no node of its cluster let AltaStor remove; it now prints each warning as
   a "Warning:" line on standard error, naming what to remove by hand.
+- A Proxmox VE restore to a storage that is not active on the node was refused as "does not have enough free space
+  ... 0.00 GiB free"; it is now refused as not active on that node, naming the storage.
 - `abr inventory add` and `abr inventory edit --password` of a Proxmox VE inventory refused for a node whose SSH port
   could not be reached answered with the API port in `details.port`; the details now give the service that failed,
   `ssh` or `api`, and its own port.

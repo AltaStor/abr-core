@@ -10872,11 +10872,14 @@ def _build_restore_target_datastores(inventory_id: str) -> list[dict[str, Any]]:
                     "free_bytes": None,
                     "capacity_bytes": None,
                     "host_ids": [],
+                    "inactive_host_ids": [],
                 },
             )
             if host_id not in entry["host_ids"]:
                 entry["host_ids"].append(host_id)
             capacity = capacity_by_name.get(name) if isinstance(capacity_by_name, dict) else None
+            if isinstance(capacity, dict) and capacity.get("active") is False and host_id not in entry["inactive_host_ids"]:
+                entry["inactive_host_ids"].append(host_id)
             if isinstance(capacity, dict):
                 if entry["capacity_bytes"] is None and capacity.get("capacity_bytes") is not None:
                     entry["capacity_bytes"] = _safe_int(capacity.get("capacity_bytes"))
@@ -11155,13 +11158,23 @@ def _resolve_restore_target_datastore(inventory_id: str, datastore_identifier: s
         datastore_id = str(datastore.get("id") or "")
         datastore_name = str(datastore.get("name") or "")
         if identifier == datastore_id or identifier.lower() == datastore_name.lower():
+            host_id = str(host.get("external_id") or host.get("name") or "")
             _ensure(
-                str(host.get("external_id") or host.get("name") or "") in set(datastore.get("host_ids") or []),
+                host_id in set(datastore.get("host_ids") or []),
                 404,
                 "datastore_not_found",
                 "Target datastore is not available on the selected host",
                 host=host.get("name"),
                 datastore=identifier,
+            )
+            _ensure(
+                host_id not in set(datastore.get("inactive_host_ids") or []),
+                409,
+                "datastore_inactive",
+                f"Storage {datastore_name} is not active on node {host.get('name')}: mount or enable it there, run abr "
+                "inventory rescan, or pick another storage",
+                host=host.get("name"),
+                datastore=datastore_name,
             )
             return datastore
     raise api_error(
