@@ -441,8 +441,9 @@ def build_hyperv_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
 
 def build_pve_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
     from ..core.mongo_db_wrapper import update_hypervisor_fields
-    from ..plugins.pve.inventory import check_node_access, refresh_access
-    from ..plugins.pve.pve import PveNode
+    from ..plugins.pve.inventory import SET_UP_AGAIN, check_node_access, refresh_access
+    from ..plugins.pve.pve import PveError, PveNode
+    from ..plugins.pve.pve_api import PveAuthError
 
     started = time.monotonic()
     discovery_logger.info("Proxmox VE discovery of inventory %s started", hv.get("name"))
@@ -467,6 +468,8 @@ def build_pve_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
             time.monotonic() - started,
             exc,
         )
+        if isinstance(exc, PveAuthError):
+            raise PveError(f"{exc}{SET_UP_AGAIN}") from exc
         raise
     discovery_logger.info(
         "Proxmox VE discovery of inventory %s found %s: %d node(s), %d VM(s), %d disk(s), %d network adapter(s) "

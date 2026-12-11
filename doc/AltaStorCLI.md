@@ -664,7 +664,16 @@ appliance does not trust the endpoint's certificate (422 inventory_unreachable,
 reason certificate, as inventory add refuses it), and the inventory is left as
 it was; keep it --insecure or give the endpoint a trusted certificate. Any other
 failure of the check saves the change and shows the inventory unavailable with
-the reason.
+the reason. A proxmox-ve inventory edited with --password is set up again; a
+setup that cannot finish (a node SSH cannot reach, a node that refuses root's
+password, an API that does not answer) fails the edit with 422
+inventory_unreachable, the node and its error, and leaves the inventory as it
+was: the API token is replaced only once the nodes and the API have answered. A
+node that drops the SSH connection before its banner, as OpenSSH 10 does for a
+while after a few failed logins from this appliance, is tried again for about a
+minute. For a proxmox-ve inventory the refusal's details name the service that
+failed, ssh or api, and its port (details.service, details.port), as abr
+inventory add does.
 
 Changing --protocol of a hyper-v inventory moves a standard port along with it
 (5986 for https, 5985 for http); a port of your own stays as it is.
@@ -792,7 +801,7 @@ Description: Create a replication job. It keeps a powered-off replica of one VM 
 abr job create-replication --name <name> (--source-job <name> | --source-job-id <id>) [--source-vm <vm>] (--target-inventory <name> | --target-inventory-id <id>) --target-host <host> --datastore <datastore> --replica-name <name> [--network-map "<source>=<target>" ...] [--restore-point <id>] [--run-after-source | --no-run-after-source] [--schedule <daily|weekly|monthly|periodic>] [--time <HH:MM>] [--days <mon,tue,...>] [--day-of-month <1..31>] [--every <15m|1h|6h|1d>] [--enabled | --disabled] [--description <text>] 
 
 Notes: 
-• The source must be a backup job (not a backup copy or replication job) that backs up exactly one VM and has a restore point of it that can be read. --source-vm names that VM when it should be given explicitly. The target must be the same platform as the source: VMware to VMware (vCenter or a standalone ESXi), Hyper-V to Hyper-V. On Hyper-V --datastore is the storage path of the replica's files (for example D:\Replicas), and the repository of the source must be one the Hyper-V host reaches (S3, or SMB with its share). 
+• The source must be a backup job (not a backup copy or replication job) that backs up exactly one VM and has a restore point of it that can be read. --source-vm names that VM when it should be given explicitly. The target must be the same platform as the source: VMware to VMware (vCenter or a standalone ESXi), Hyper-V to Hyper-V. Replicas are kept on VMware and Hyper-V only: a backup job of a Proxmox VE VM is refused as the source when the job is created or edited (422 replication_platform_unsupported). On Hyper-V --datastore is the storage path of the replica's files (for example D:\Replicas), and the repository of the source must be one the Hyper-V host reaches (S3, or SMB with its share). 
 • --replica-name is required, and no VM of that name may already be on the target. --network-map sends the source VM's adapters on a source network to a target network (VMware: port group; Hyper-V: virtual switch); a source network with no mapping goes to the target network of the same name. --restore-point picks the point the first run creates the replica from; without it the newest one. 
 • Replication jobs have no repository, retention, GFS, full schedules, compression or encryption of their own: those options are refused. An encrypted source is read with the source job's own keys. 
 • When it runs: on its --schedule; with --run-after-source, after each run of the source backup job that ends with success or warning and left a new restore point (a failed or stopped backup does not start it); and by hand with abr job start. Both may be set. A trigger that comes while the job is running starts no second run: it is kept as one pending run (shown as run_pending in abr job info) that starts when the current run ends, and that run serves every trigger that came meanwhile. A disabled job runs nothing and drops a pending run. 
@@ -1051,6 +1060,9 @@ A Proxmox VE restore point goes back to a Proxmox VE inventory. --target-host na
 • A new VM gets the cluster's next free VMID, new MAC addresses and a new SMBIOS uuid. Its name must suit PVE: letters, digits and hyphens, in parts separated by dots, up to 63 characters. A restore to a new VM that fails or is stopped removes the VM it had created.
 • An in-place restore turns the VM off and restores over it, keeping its VMID, MAC addresses and SMBIOS uuid, with each disk on the storage the VM keeps it on now. PVE removes the VM's disks before it writes the restored ones, so an in-place restore that fails leaves the VM without them; restore it again. It is refused while the VM is protected or locked, and when the VM with the backup's VMID is no longer named as it was at the backup. It is refused before the VM is turned off, leaving it as it is, when the node lacks a bridge one of the VM's adapters was backed up on, since the restored VM could not start; an in-place restore takes no bridge mapping, so add the bridge to the node, or restore the VM as a new VM and map the adapter with --network-map or --nic-network. It is also refused, before the VM is turned off, when that VMID now holds another VM: from PVE 9.3 on (pve-manager 9.2.33) each VM carries an identity (uid in its meta setting), and a VM whose uid differs from the uid of the backed-up VM is another VM, for example one that got the VMID after the backed-up one was removed; PVE would refuse to restore over it, so AltaStor leaves it as it is, running or not, and says to restore the backup as a new VM. A backup or a VM without such a uid (made before PVE 9.3) is not checked. The VM stays in the inventory under its name after the restore, so a second in-place restore is accepted without a rescan: the inventory names a Proxmox VE VM by its configuration, not by the cluster status, which PVE refreshes only every few seconds and which names a VM "VM <VMID>" while it is being restored.
 • The storage decides how a restored disk is provisioned, so a disk type is not applied.
+• A storage that the last rescan found not active on the target node (an unmounted mount point, a storage that cannot be reached) is refused with 409 datastore_inactive, naming the storage and the node, before its free space is counted; --datastore-map and --disk-datastore are checked the same way.
+
+Unavailable target: a target inventory that its last scan or check found unavailable refuses the restore (409 target_inventory_unavailable), and the message and error.details.error give the reason the inventory recorded, as abr inventory info shows it in status_error and last_scan_error. For Proxmox VE that names the API that refuses AltaStor's API token or the nodes that refuse its SSH key, with the fix: set the cluster up again with abr inventory edit --password and root's password. An inventory that recorded no reason is refused with a message that names abr inventory rescan.
 
 Targeted Restore Scenarios: 
  

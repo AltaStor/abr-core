@@ -12,8 +12,9 @@ from python.srv.core.mongo_db_wrapper import HYPERVISORS, RESOURCES_BY_HV
 from python.srv.plugins import build_hypervisor_plugin
 from python.srv.plugins.pve import inventory as pve_inventory
 from python.srv.plugins.pve.pve import PveError, PveNode
+from python.srv.plugins.pve.pve_api import PveAuthError, PveUnreachableError
 from python.srv.plugins.pve.setup import PveSetupError
-from python.srv.plugins.pve.ssh import SshAuthError, SshError, SshUnreachableError
+from python.srv.plugins.pve.ssh import SshAuthError, SshError, SshHostKeyError, SshUnreachableError
 from python.srv.services import abr_v41, discovery, inventory_management
 
 PAYLOAD = {
@@ -118,6 +119,50 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(raised.exception.details["reason"], "setup")
         self.assertEqual(HYPERVISORS, {})
 
+    def test_a_refused_add_names_the_service_and_the_port_that_failed(self):
+        node_lost = PveSetupError("Node node2 at 192.0.2.18: SSH to 192.0.2.18:2222 cannot be reached: timed out")
+        node_lost.__cause__ = SshUnreachableError("SSH to 192.0.2.18:2222 cannot be reached: timed out", port=2222)
+        cases = (
+            (SshUnreachableError("SSH to pve1.example.com:22 cannot be reached: [Errno 111] Connection refused", port=22), "ssh", 22),
+            (PveUnreachableError("No node of the PVE cluster answers on port 8006 (pve1.example.com: timed out)"), "api", 8006),
+            (node_lost, "ssh", 2222),
+        )
+        for failure, service, port in cases:
+            with self.subTest(service=service, port=port):
+                self.set_up.failure = failure
+                with self.assertRaises(abr_v41.ApiError) as raised:
+                    self.add()
+
+                self.assertEqual(raised.exception.message, str(failure))
+                self.assertEqual(
+                    (raised.exception.details["service"], raised.exception.details["port"]), (service, port)
+                )
+                self.assertEqual(HYPERVISORS, {})
+
+    def test_an_ssh_failure_that_does_not_know_its_port_names_the_inventorys_ssh_port(self):
+        created = self.add()
+        HYPERVISORS[created["id"]]["metadata"]["pve"]["ssh_port"] = 2222
+        for failure in (
+            SshHostKeyError("The SSH host key of pve1.example.com (SHA256:x) is not the one AltaStor pinned for this node"),
+            PveSetupError("apt could not install abr-pve-backup"),
+        ):
+            if isinstance(failure, PveSetupError):
+                failure.__cause__ = SshError("apt-get install failed with exit status 100: E: broken")
+            with self.subTest(failure=type(failure).__name__):
+                self.set_up.failure = failure
+                with self.assertRaises(abr_v41.ApiError) as raised:
+                    abr_v41.edit_inventory_record(created["id"], {"password": "root-secret"})
+
+                self.assertEqual((raised.exception.details["service"], raised.exception.details["port"]), ("ssh", 2222))
+
+    def test_a_refused_edit_names_the_service_and_the_port_that_failed(self):
+        created = self.add()
+        self.set_up.failure = SshUnreachableError("SSH to pve1.example.com:22 cannot be reached: timed out", port=22)
+        with self.assertRaises(abr_v41.ApiError) as raised:
+            abr_v41.edit_inventory_record(created["id"], {"password": "root-secret"})
+
+        self.assertEqual((raised.exception.details["service"], raised.exception.details["port"]), ("ssh", 22))
+
     def test_a_cluster_registered_already_is_refused(self):
         first = self.add()
         with self.assertRaises(abr_v41.ApiError) as raised:
@@ -155,6 +200,41 @@ class RegistrationTests(unittest.TestCase):
             (edited["status"], stored["token"], stored["credentials"]["password"]), ("available", "token-2", None)
         )
         self.assertEqual(self.set_up.calls[1]["previous"]["ssh_key"], "PRIVATE KEY")
+
+    def test_editing_with_the_password_fails_when_the_setup_cannot_reach_the_node_and_changes_nothing(self):
+        created = self.add()
+        before = json.loads(json.dumps(HYPERVISORS[created["id"]]))
+        for failure, reason in (
+            (SshUnreachableError("SSH to 192.0.2.17:22 failed: Error reading SSH protocol banner"), "unreachable"),
+            (PveSetupError("Node node2 at 192.0.2.18: SSH to 192.0.2.18:22 failed: Error reading SSH protocol banner"), "setup"),
+        ):
+            with self.subTest(reason=reason):
+                self.set_up.failure = failure
+                with self.assertRaises(abr_v41.ApiError) as raised:
+                    abr_v41.edit_inventory_record(created["id"], {"password": "root-secret", "description": "edited"})
+
+                self.assertEqual(
+                    (raised.exception.status_code, raised.exception.code, raised.exception.details["reason"]),
+                    (422, "inventory_unreachable", reason),
+                )
+                self.assertEqual(raised.exception.message, f"{failure}. Inventory PVE-Cluster is left as it was")
+                self.assertEqual(HYPERVISORS[created["id"]], before)
+
+    def test_editing_with_the_password_does_not_swallow_an_unexpected_setup_failure(self):
+        created = self.add()
+        self.set_up.failure = RuntimeError("unexpected")
+        with self.assertRaisesRegex(RuntimeError, "unexpected"):
+            abr_v41.edit_inventory_record(created["id"], {"password": "root-secret"})
+        self.assertEqual(HYPERVISORS[created["id"]]["metadata"]["token"], "token-1")
+
+    def test_editing_without_the_password_records_a_failed_check_as_the_status(self):
+        created = self.add()
+        refused = pve_inventory.PveRegistrationError("root@pve1.example.com:22 refused AltaStor's SSH key", reason="auth")
+        with patch.object(pve_inventory, "test_connection", side_effect=refused):
+            edited = abr_v41.edit_inventory_record(created["id"], {"port": 8007})
+
+        self.assertEqual((edited["status"], edited["status_error"]), ("unavailable", str(refused)))
+        self.assertEqual(HYPERVISORS[created["id"]]["metadata"]["port"], 8007)
 
     def test_editing_without_the_password_checks_the_token_and_key(self):
         created = self.add()
@@ -354,14 +434,33 @@ class FakeShell:
         self.helper = FakeHelper(failure)
 
 
+TOKEN_REFUSED = (
+    "GET /cluster/resources: Authentication failed!. The PVE API refused AltaStor's API token: it was removed, "
+    "expired or replaced"
+)
+SET_UP_AGAIN = ". Set the cluster up again with abr inventory edit --password and root's password"
+
+
 class FakeNode:
     cluster_name = "cluster1"
 
-    def __init__(self, config_read: bool = True, online: dict | None = None, failures: dict | None = None) -> None:
+    def __init__(
+        self,
+        config_read: bool = True,
+        online: dict | None = None,
+        failures: dict | None = None,
+        api_failure: BaseException | None = None,
+    ) -> None:
         self.config_read = config_read
         self.online = online if online is not None else {"node1": True}
         self.failures = failures or {}
+        self.api_failure = api_failure
         self.asked: list[str] = []
+
+    def identity(self):
+        if self.api_failure is not None:
+            raise self.api_failure
+        return {"cluster": "cluster1", "computer": "node1"}
 
     def cluster_status(self):
         return [{"type": "cluster", "name": "cluster1"}] + [
@@ -379,6 +478,8 @@ class FakeNode:
         pass
 
     def list_hosts(self):
+        if self.api_failure is not None:
+            raise self.api_failure
         return [
             {
                 "name": "node1",
@@ -505,6 +606,28 @@ class DiscoveryTests(unittest.TestCase):
             "--password and root's password",
         )
         self.assertEqual(node.asked, ["node1", "node2"])
+
+    def test_a_token_the_api_refuses_fails_the_discovery_naming_it_and_the_fix(self):
+        node = FakeNode(api_failure=PveAuthError(TOKEN_REFUSED, status=401, path="/cluster/resources"))
+        with self.assertRaises(PveError) as raised, self.assertLogs("python.srv.services.discovery", "WARNING"):
+            self.resources(node)
+
+        self.assertEqual(str(raised.exception), TOKEN_REFUSED + SET_UP_AGAIN)
+
+    def test_a_token_the_api_refuses_fails_the_connection_test_naming_it_and_the_fix(self):
+        node = FakeNode(api_failure=PveAuthError(TOKEN_REFUSED, status=401, path="/cluster/status"))
+        with patch.object(PveNode, "from_record", return_value=node), self.assertRaises(pve_inventory.PveRegistrationError) as raised:
+            pve_inventory.test_connection(self.RECORD)
+
+        self.assertEqual((str(raised.exception), raised.exception.reason), (TOKEN_REFUSED + SET_UP_AGAIN, "auth"))
+
+    def test_a_node_that_refuses_the_key_fails_the_connection_test_naming_it_and_the_fix(self):
+        refused = "root@pve1.example.com:22 refused AltaStor's SSH key: Authentication failed"
+        node = FakeNode(failures={"node1": SshAuthError(refused)})
+        with patch.object(PveNode, "from_record", return_value=node), self.assertRaises(pve_inventory.PveRegistrationError) as raised:
+            pve_inventory.test_connection(self.RECORD)
+
+        self.assertEqual((str(raised.exception), raised.exception.reason), (refused + SET_UP_AGAIN, "auth"))
 
     def test_a_node_ssh_cannot_reach_fails_the_discovery_without_asking_for_the_password(self):
         node = FakeNode(failures={"node1": SshUnreachableError("SSH to pve1.example.com:22 cannot be reached: timed out")})

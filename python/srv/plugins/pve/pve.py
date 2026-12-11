@@ -566,7 +566,11 @@ class PveNode(Hypervisor):
         return dict(self.api.get(f"/nodes/{quote(node, safe='')}/qemu/{quote(str(vm_id), safe='')}/config") or {})
 
     def _vm_record(
-        self, item: Mapping[str, Any], config: Mapping[str, Any] | None, ip_address: str | None = None
+        self,
+        item: Mapping[str, Any],
+        config: Mapping[str, Any] | None,
+        ip_address: str | None = None,
+        power_state: str | None = None,
     ) -> dict[str, Any]:
         vm_id = str(item.get("vmid") or "")
         config = config or {}
@@ -574,7 +578,7 @@ class PveNode(Hypervisor):
         return {
             "vm_id": vm_id,
             "name": str(config.get("name") or item.get("name") or f"VM {vm_id}"),
-            "power_state": str(item.get("status") or ""),
+            "power_state": power_state or str(item.get("status") or ""),
             "num_cpu": config_cpu_count(config) or int(item.get("maxcpu") or 0),
             "memory_mb": config_memory_mb(config) or int(item.get("maxmem") or 0) // (1 << 20),
             "guest_os": GUEST_OS.get(os_type, os_type),
@@ -596,24 +600,29 @@ class PveNode(Hypervisor):
             key=lambda item: int(item.get("vmid") or 0),
         )
 
-        def read(item: Mapping[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+        def read(item: Mapping[str, Any]) -> tuple[dict[str, Any] | None, str | None, str | None]:
             node, vm_id = str(item.get("node")), str(item.get("vmid"))
             try:
                 config = self.vm_config(node, vm_id)
             except PveApiError as exc:
                 # A VM on a node that is down keeps its configuration in /etc/pve, but the API reads it on that node.
                 logger.warning("Could not read the configuration of VM %s on node %s: %s", vm_id, node, exc)
-                return None, None
+                return None, None, None
+            try:
+                state = self.vm_state(node, vm_id) or None
+            except PveApiError as exc:
+                logger.warning("Could not read the state of VM %s on node %s: %s", vm_id, node, exc)
+                state = None
             # Only a running VM's agent can answer, and only one its configuration turns on.
-            running = item.get("status") == "running"
-            return config, self.guest_ip_address(node, vm_id) if running and agent_enabled(config) else None
+            running = (state or item.get("status")) == "running"
+            return config, self.guest_ip_address(node, vm_id) if running and agent_enabled(config) else None, state
 
         self._agent_refused = False
         with ThreadPoolExecutor(max_workers=CONFIG_READERS) as pool:
             read_vms = list(pool.map(read, vms))
         records: Dict[str, List[Dict[str, Any]]] = {"virtual_machines": [], "disks": [], "network_adapters": []}
-        for item, (config, ip_address) in zip(vms, read_vms):
-            record = self._vm_record(item, config, ip_address)
+        for item, (config, ip_address, state) in zip(vms, read_vms):
+            record = self._vm_record(item, config, ip_address, state)
             record["config_read"] = config is not None
             records["virtual_machines"].append(record)
             if config is not None:

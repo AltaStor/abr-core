@@ -1998,8 +1998,8 @@ def create_inventory_record(payload: dict[str, Any]) -> dict[str, Any]:
             "inventory_unreachable",
             str(exc),
             address=address,
-            port=effective_port,
             reason=exc.reason,
+            **_failed_access(exc, record.get("metadata"), effective_port),
         ) from exc
     except pve_inventory.PveAlreadyRegisteredError as exc:
         raise _already_registered_error(exc) from exc
@@ -2062,7 +2062,7 @@ def _apply_inventory_identity(record: dict[str, Any], identity: Any) -> dict[str
     return _record_inventory_identity(record, identity)
 
 
-def _untrusted_certificate_error(record: dict[str, Any], exc: InventoryUnreachableError) -> ApiError:
+def _inventory_left_as_it_was(record: dict[str, Any], exc: InventoryUnreachableError) -> ApiError:
     metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
     host = str(metadata.get("host") or "")
     port = int(metadata.get("port", 443) or 443)
@@ -2073,17 +2073,34 @@ def _untrusted_certificate_error(record: dict[str, Any], exc: InventoryUnreachab
         if inventory_type_from_record(record) == "vsphere"
         else f"{exc}. Inventory {record.get('name')} is left as it was"
     )
-    return api_error(422, "inventory_unreachable", message, address=host, port=port, reason=exc.reason)
+    return api_error(
+        422,
+        "inventory_unreachable",
+        message,
+        address=host,
+        reason=exc.reason,
+        **_failed_access(exc, metadata, port),
+    )
+
+
+def _failed_access(exc: InventoryUnreachableError, metadata: Any, api_port: int) -> dict[str, Any]:
+    if exc.service != "ssh":
+        return {"port": exc.port or api_port, **({"service": exc.service} if exc.service else {})}
+    pve = (metadata or {}).get("pve") if isinstance(metadata, dict) else None
+    return {"port": exc.port or int((pve or {}).get("ssh_port") or 22), "service": "ssh"}
 
 
 def _recheck_inventory_connection(record: dict[str, Any], *, refuse_untrusted_certificate: bool = False) -> dict[str, Any]:
     updated = dict(record)
     checked_at = utc_now()
+    sets_up = inventory_type_from_record(updated) == "proxmox-ve" and bool(pve_inventory.root_password(updated))
     try:
         proof = _proof_of_connection(assert_inventory_registrable(updated))
     except (EsxHostInClusterError, InventoryUnreachableError) as exc:
+        if sets_up and isinstance(exc, InventoryUnreachableError):
+            raise _inventory_left_as_it_was(updated, exc) from exc
         if refuse_untrusted_certificate and getattr(exc, "reason", None) == "certificate":
-            raise _untrusted_certificate_error(updated, exc) from exc
+            raise _inventory_left_as_it_was(updated, exc) from exc
         updated["status"] = "unavailable"
         updated["status_error"] = str(exc)
         updated["status_checked_at"] = checked_at
@@ -2092,6 +2109,8 @@ def _recheck_inventory_connection(record: dict[str, Any], *, refuse_untrusted_ce
     except pve_inventory.PveAlreadyRegisteredError:
         raise
     except Exception as exc:
+        if sets_up:
+            raise
         LOGGER.warning(
             "Could not re-check inventory %s after an edit: %s", record.get("id"), exc
         )
@@ -10463,6 +10482,26 @@ def _inventory_platform_label(inventory: dict[str, Any]) -> str:
     return _PLATFORM_LABELS.get(inventory_type_from_record(inventory), str(inventory.get("type") or "another platform"))
 
 
+def _target_inventory_unavailable(inventory: dict[str, Any]) -> ApiError:
+    name = inventory.get("name") or inventory.get("id")
+    recorded = inventory.get("status_error")
+    reason = str(recorded if recorded is not None else inventory.get("last_scan_error") or "").strip()
+    if not reason:
+        return api_error(
+            409,
+            "target_inventory_unavailable",
+            f'Target inventory {name} is not reachable; abr inventory rescan --name "{name}" checks it again and says why',
+            inventory_id=inventory.get("id"),
+        )
+    return api_error(
+        409,
+        "target_inventory_unavailable",
+        f"Target inventory {name} is not reachable: {reason}",
+        inventory_id=inventory.get("id"),
+        error=reason,
+    )
+
+
 def _restore_target_kind_matches(point: dict[str, Any], inventory: dict[str, Any]) -> bool:
     """A restore point goes back to the platform it came from: nothing here
     converts a VM between hypervisors. Points of unknown origin (imported,
@@ -10833,11 +10872,14 @@ def _build_restore_target_datastores(inventory_id: str) -> list[dict[str, Any]]:
                     "free_bytes": None,
                     "capacity_bytes": None,
                     "host_ids": [],
+                    "inactive_host_ids": [],
                 },
             )
             if host_id not in entry["host_ids"]:
                 entry["host_ids"].append(host_id)
             capacity = capacity_by_name.get(name) if isinstance(capacity_by_name, dict) else None
+            if isinstance(capacity, dict) and capacity.get("active") is False and host_id not in entry["inactive_host_ids"]:
+                entry["inactive_host_ids"].append(host_id)
             if isinstance(capacity, dict):
                 if entry["capacity_bytes"] is None and capacity.get("capacity_bytes") is not None:
                     entry["capacity_bytes"] = _safe_int(capacity.get("capacity_bytes"))
@@ -11116,13 +11158,23 @@ def _resolve_restore_target_datastore(inventory_id: str, datastore_identifier: s
         datastore_id = str(datastore.get("id") or "")
         datastore_name = str(datastore.get("name") or "")
         if identifier == datastore_id or identifier.lower() == datastore_name.lower():
+            host_id = str(host.get("external_id") or host.get("name") or "")
             _ensure(
-                str(host.get("external_id") or host.get("name") or "") in set(datastore.get("host_ids") or []),
+                host_id in set(datastore.get("host_ids") or []),
                 404,
                 "datastore_not_found",
                 "Target datastore is not available on the selected host",
                 host=host.get("name"),
                 datastore=identifier,
+            )
+            _ensure(
+                host_id not in set(datastore.get("inactive_host_ids") or []),
+                409,
+                "datastore_inactive",
+                f"Storage {datastore_name} is not active on node {host.get('name')}: mount or enable it there, run abr "
+                "inventory rescan, or pick another storage",
+                host=host.get("name"),
+                datastore=datastore_name,
             )
             return datastore
     raise api_error(
@@ -12434,13 +12486,8 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
         f"inventory; '{target_inventory.get('name')}' is {_inventory_platform_label(target_inventory)}",
         inventory_id=target_inventory.get("id"),
     )
-    _ensure(
-        str(target_inventory.get("status") or "unknown").strip().lower() != "unavailable",
-        409,
-        "target_inventory_unavailable",
-        "Target inventory is not reachable",
-        inventory_id=target_inventory.get("id"),
-    )
+    if str(target_inventory.get("status") or "unknown").strip().lower() == "unavailable":
+        raise _target_inventory_unavailable(target_inventory)
     _ensure(
         bool(_inventory_host_records(str(target_inventory["id"]))),
         409,

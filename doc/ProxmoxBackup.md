@@ -76,8 +76,14 @@ after its next setup. `VM.GuestAgent.Audit` lets a rescan ask the QEMU guest age
 for the VM's address (its first IPv4 address, else IPv6); an inventory set up without it shows no addresses until its
 next setup. A rescan also reads each node's CPU model.
 The setup can run again: `abr inventory edit --password` sets the cluster up anew with the same key, and says what it
-changed. A first setup that fails takes back what it made. Installing the package takes a while on a node that does not
-have it yet; `abr inventory add` and `abr inventory edit` wait for the whole setup, up to 15 minutes as
+changed. A first setup that fails takes back what it made. A setup again that cannot finish, for example because a node
+cannot be reached over SSH, fails the edit with `inventory_unreachable`, naming the node and the error, and leaves the
+inventory as it was: the API token is replaced only once every online node and the cluster's API have answered. A node
+whose sshd drops the connection before its SSH banner is tried again every 5 seconds for about a minute: OpenSSH 10
+holds back an address for a while after a few failed logins (`PerSourcePenalties`), as when the key was removed and
+the server kept trying it. A refused `abr inventory add` or `abr inventory edit` names in its details the service that
+failed, `ssh` or `api`, and its port (`details.service`, `details.port`). Installing the package takes a while on a node
+that does not have it yet; `abr inventory add` and `abr inventory edit` wait for the whole setup, up to 15 minutes as
 `abr inventory rescan` does.
 
 `abr inventory rescan` reads the cluster's nodes and certificates over SSH from a node the inventory has pinned before
@@ -415,6 +421,7 @@ task takes them, and then in the processes that use them.
 | `Node ... is not one AltaStor knows in this cluster` | Run `abr inventory rescan`, which reads the nodes that joined from the cluster |
 | `The TLS certificate of the PVE API ... is not the one AltaStor trusts` | Run `abr inventory rescan`, which reads renewed certificates over SSH |
 | `The PVE API refused AltaStor's API token` | The token was removed or replaced in PVE: set the cluster up again with `abr inventory edit --password` |
+| `<node> lost the repository share //<server>/<share> while writing scsi0: ...` | The node lost the SMB share while it wrote the backup (network, file server or share gone); the tool's own error follows. Check that the node reaches the file server on TCP 445 and run the backup again |
 | `... has no AltaStor node helper in /etc/pve/priv/abr-node-helper` | The cluster was set up before the backup server used the helper: run `abr inventory rescan`, or set the cluster up again with `abr inventory edit --password` |
 | `The node helper on ... could not keep the secrets of ...` | See `journalctl -t abr-node-helper` on that node; `/run/abr` must be writable, and the run file must be there |
 | `The SSH connection to <address> broke while running ...: the node closed the connection or stopped answering` | The node at that address did not answer over SSH for 15 seconds, or closed the connection: check the node and the network between it and the backup server on TCP 22, then run the session again |

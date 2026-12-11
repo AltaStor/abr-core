@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -46,6 +47,7 @@ from .ssh import DEFAULT_PORT as SSH_PORT
 from .ssh import (
     NodeShell,
     SshError,
+    SshHandshakeError,
     normalized_key,
     generate_key_pair,
     key_fingerprint,
@@ -53,6 +55,9 @@ from .ssh import (
 )
 
 logger = logging.getLogger(__name__)
+
+HANDSHAKE_RETRY_SECONDS = 45.0
+HANDSHAKE_RETRY_PAUSE_SECONDS = 5.0
 
 USER = "abr@pve"
 ROLE = "AltaStorBackup"
@@ -465,6 +470,25 @@ def _install_helper(shell: NodeShell, package: Path | None) -> str:
     return helper_version(text)
 
 
+def open_shell(address: str, *, progress: Progress | None = None, **options: Any) -> NodeShell:
+    deadline = time.monotonic() + HANDSHAKE_RETRY_SECONDS
+    while True:
+        shell = NodeShell(address, **options)
+        try:
+            shell.connect()
+        except SshHandshakeError as exc:
+            if not exc.dropped or time.monotonic() + HANDSHAKE_RETRY_PAUSE_SECONDS > deadline:
+                raise
+            _say(
+                progress,
+                f"{exc}; trying again in {HANDSHAKE_RETRY_PAUSE_SECONDS:.0f} s, since sshd holds back an address that "
+                "failed to log in a few times for a while",
+            )
+            time.sleep(HANDSHAKE_RETRY_PAUSE_SECONDS)
+            continue
+        return shell
+
+
 def set_up_cluster(
     *,
     inventory_id: str,
@@ -487,7 +511,7 @@ def set_up_cluster(
         if isinstance(node, dict) and address in (node.get("address"), node.get("name"))
         for key in node.get("host_keys") or []
     ]
-    with NodeShell(address, port=ssh_port, password=root_password, host_keys=first_pins or None) as first:
+    with open_shell(address, progress=progress, port=ssh_port, password=root_password, host_keys=first_pins or None) as first:
         major = pve_major_version(first.run(["pveversion"]).text)
         if major != SUPPORTED_MAJOR_VERSION:
             raise PveSetupError(
@@ -522,6 +546,15 @@ def set_up_cluster(
                 except (SshError, PveSetupError) as exc:
                     logger.warning("Could not take back the partial setup of %s: %s", address, exc)
             raise
+
+
+def _check_api_answers(addresses: list[str], *, port: int, token_id: str, certificates: list[str]) -> None:
+    try:
+        with PveApi(addresses, port=port, token_id=token_id, token_secret="-", trusted_certificates=certificates) as api:
+            api.get("/version")
+    except PveApiError as exc:
+        if exc.status is None:
+            raise PveSetupError(f"{exc}; the API token was not replaced") from exc
 
 
 def _set_up(
@@ -561,16 +594,15 @@ def _set_up(
     own_keys = first.run("cat /etc/ssh/ssh_host_*_key.pub", check=False).text
     nodes[0]["host_keys"] = _pinned_keys(address, own_keys, first.host_key, nodes[0]["host_keys"])
 
-    token_id, token_secret = _ensure_access(first, inventory_id, inventory_name)
-    _say(progress, f"Created API token {token_id} with role {ROLE} on /")
-
     versions: dict[str, str] = {}
     for node in nodes:
         if not node["online"]:
             warnings.append(f"Node {node['name']} is offline; AltaStor installs {PACKAGE} there when it is back")
             continue
         try:
-            with NodeShell(node["address"], port=ssh_port, private_key=ssh_key, host_keys=node["host_keys"]) as shell:
+            with open_shell(
+                node["address"], progress=progress, port=ssh_port, private_key=ssh_key, host_keys=node["host_keys"]
+            ) as shell:
                 if not node["local"]:
                     own_keys = str(shell.helper.cluster_info().get("host_keys") or "")
                     node["host_keys"] = _pinned_keys(node["address"], own_keys, shell.host_key, node["host_keys"])
@@ -581,6 +613,9 @@ def _set_up(
         _say(progress, f"Changed: {change}")
 
     addresses = [address] + [node["address"] for node in nodes if node["address"] and node["address"] != address]
+    _check_api_answers(addresses, port=api_port, token_id=f"{USER}!{token_name(inventory_id)}", certificates=certificates)
+    token_id, token_secret = _ensure_access(first, inventory_id, inventory_name)
+    _say(progress, f"Created API token {token_id} with role {ROLE} on /")
     try:
         with PveApi(
             addresses, port=api_port, token_id=token_id, token_secret=token_secret, trusted_certificates=certificates

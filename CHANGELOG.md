@@ -192,6 +192,29 @@ All notable changes to this project are documented in this file.
 - `abr inventory remove` printed only the removed inventory and dropped the server's warnings, such as the API token
   and SSH key of a Proxmox VE inventory that no node of its cluster let AltaStor remove; it now prints each warning as
   a "Warning:" line on standard error, naming what to remove by hand.
+- A Proxmox VE backup that lost its SMB repository while writing failed with "writing '/run/abr/mnt/...' failed when
+  it was closed: Resource temporarily unavailable", naming neither the share nor that it was lost; it now says that the
+  node lost the repository share, names the share and the disks, and keeps the tool's error after it.
+- A Proxmox VE restore to a storage that is not active on the node was refused as "does not have enough free space
+  ... 0.00 GiB free"; it is now refused as not active on that node, naming the storage.
+- `abr inventory add` and `abr inventory edit --password` of a Proxmox VE inventory refused for a node whose SSH port
+  could not be reached answered with the API port in `details.port`; the details now give the service that failed,
+  `ssh` or `api`, and its own port.
+- A Proxmox VE rescan right after a VM was stopped or started kept its former power state in
+  `abr inventory list-vms`, since PVE's cluster status lags by a few seconds; it now comes from the VM's own status,
+  as backups and restores read it, and the guest agent of a VM that no longer runs is not asked for its address.
+- `abr job create-replication` accepted a Proxmox VE backup job as the source, and every run of the job then failed
+  "Replication to a proxmox-ve environment is not supported"; the job is now refused when it is made, as the Web UI
+  refuses it.
+- `abr inventory edit --password` of a Proxmox VE inventory exited 0 when the setup could not reach a node, showing
+  only an unavailable status, and could leave the inventory with an API token the setup had already replaced; it now
+  fails with the node and its error and leaves the inventory as it was, replacing the token only after every online
+  node and the cluster's API have answered. A node whose sshd drops the connection for a while after failed logins
+  (OpenSSH 10 `PerSourcePenalties`) is tried again for about a minute, so the repair after a removed key goes through.
+- A restore to an inventory found unavailable was refused with "Target inventory is not reachable" alone; the refusal
+  now gives the reason the inventory recorded, in its message and in `error.details.error`. For Proxmox VE that names
+  the API token or the SSH key the cluster refused, with the fix: set the cluster up again with
+  `abr inventory edit --password`. A refused token, and a refused key found by `abr inventory test`, did not say so.
 - Retention and the deletion of part of a backup chain left the job and VM folders they emptied in a local or SMB
   repository; they now remove them, as deleting a whole chain already did.
 - `abr repo share protect off`, `abr repo share del` and removing the package left the sessions written while the
