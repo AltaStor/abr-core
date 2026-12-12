@@ -70,10 +70,11 @@ class FakeDiskTool:
 
     @contextlib.contextmanager
     def installed(self):
-        """The fake in place of the tool for the import, the manifest loader and the manifest writer."""
+        """The fake in place of the tool for the import, the rebuild, the manifest loader and the manifest writer."""
         # Looked up at each call, so a test can patch one of them on the fake
         with (
             patch("python.srv.services.abr_v41.list_repository_names", lambda *a, **kw: self.list_names(*a, **kw)),
+            patch("python.srv.services.catalog_rebuild.list_repository_names", lambda *a, **kw: self.list_names(*a, **kw)),
             patch("python.srv.services.session_manifests.load_metadata", lambda *a, **kw: self.load(*a, **kw)),
             patch("python.srv.services.session_manifests.save_metadata", lambda *a, **kw: self.save(*a, **kw)),
         ):

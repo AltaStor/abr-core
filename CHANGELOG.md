@@ -6,6 +6,19 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- `abr repo rebuild --name <name> [--dry-run] [--use-config-backup [--previous]] [--adopt-server <id>]` and
+  `abr repo rebuild --all` register the sessions of a repository the catalog does not hold, under the restore point,
+  job and session IDs their manifests name (IDs derived from the repository and the session for manifests of 26.11),
+  with chains built by job and VM and each link checked disk by disk and, for Proxmox VE, by SMBIOS UUID. Missing
+  jobs and inventories come back as disabled placeholders whose retention waits until an admin enables the job. With
+  the password of the repository's configuration backup, the points, sessions, jobs, inventories and keys it recorded
+  come back from it without reading their manifests, and only newer sessions are read. API
+  `POST /api/v1/repositories/{id}/rebuild`, permission `repository.rebuild`; the session type is `repository-rebuild`.
+- Restore points keep the useful part of their manifest in the catalog as `details`, with the same keys for vSphere,
+  Hyper-V and Proxmox VE (VM, backup, encryption, sizes, disks, platform), and record `server_id`, `job_type` and the
+  parent's session folder; the restore point API shows them with `session_id` and `recovered`. Points recorded before
+  get them from the catalog's copy of their manifest at startup or when the manifest is next read.
+
 - Configuration backups in the repositories: `abr system export --repo <name>` stores the encrypted catalog export in
   the root of a repository as `abr-config-backup`, through the disk tool, and keeps the copy it replaces as
   `abr-config-backup-previous`. `abr system import --repo <name> [--previous]` restores either, and
@@ -168,6 +181,10 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- `abr backup import` keeps the restore point ID, job ID and session ID each manifest names, as `abr repo rebuild`
+  does, and recreates a job or inventory the catalog lacks from the manifests, disabled; only a manifest without a job
+  ID still gives the job "Imported Backup". `abr repo rescan` suggests `abr repo rebuild` for the sessions the catalog
+  does not hold.
 - The manifest of a new session is written only by the disk tool, as `manifest.abrm`, with the manifest on the tool's
   standard input: the server writes no `manifest.json` and no temporary file into the session folder, in file and S3
   repositories alike. A copy is kept in the catalog database (collection `manifests`), which backups, copies, synthetic

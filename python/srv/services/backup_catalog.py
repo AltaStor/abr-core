@@ -36,7 +36,7 @@ from python.srv.core.storage_tool import (
     with_smb_type,
 )
 from python.srv.core.utils import utc_now
-from python.srv.services import session_lock
+from python.srv.services import point_details, session_lock, session_manifests
 from python.srv.services.abr_v41 import (
     _append_task_log,
     apply_retention_to_chain,
@@ -445,6 +445,11 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
     }
     if isinstance(result.get("copy_source"), dict):
         record["copy_source"] = dict(result["copy_source"])
+    # The catalog keeps what the session's manifest says of the point, in one shape for every hypervisor
+    manifest = session_manifests.stored_manifest(record["id"]) if chosen_id == record["id"] else None
+    record.update(point_details.record_fields(manifest or result))
+    if manifest and manifest.get("parent_session"):
+        record["artifact"]["parent_session"] = str(manifest["parent_session"])
     if isinstance(result.get("session_lock"), dict):
         record["session_lock"] = dict(result["session_lock"])
     if result.get("manifest_pending"):
@@ -570,6 +575,29 @@ def _load_backup_manifest_payload(record: dict[str, Any], artifact: dict[str, An
     from python.srv.services import session_manifests
 
     return session_manifests.point_manifest(record)
+
+
+def backfill_point_details() -> int:
+    """Restore points recorded before the catalog kept the details of their manifests get them from the catalog's
+    copy of the manifest. A point whose manifest the catalog does not hold gets them when it is next read."""
+    from python.srv.core.mongo_db_wrapper import get_database
+
+    lacking = [record for record in catalog_records(BACKUPS) if not isinstance(record.get("details"), dict)]
+    if not lacking:
+        return 0
+    db = get_database()
+    if db is not None:
+        held = set(db.find_ids(session_manifests.MANIFESTS_COLLECTION, {}))
+        lacking = [record for record in lacking if str(record.get("id") or "") in held]
+    updated = 0
+    for record in lacking:
+        manifest = session_manifests.stored_manifest(str(record.get("id") or ""))
+        fields = point_details.record_fields(manifest)
+        if not fields:
+            continue
+        persist_backup({**record, **fields})
+        updated += 1
+    return updated
 
 
 def backfill_backup_encryption_keys() -> int:

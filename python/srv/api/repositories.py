@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from fastapi import Body
 
-from python.srv.services import abr_v41, default_repository, repository_shares
+from python.srv.services import abr_v41, catalog_rebuild, default_repository, repository_shares
 
 from ._routing import build_router, register
 from .schemas import (
@@ -17,6 +17,8 @@ from .schemas import (
     RepositoryDTO,
     RepositoryImmutabilityApplyResult,
     RepositoryList,
+    RepositoryRebuildRequest,
+    RepositoryRebuildResult,
     RepositoryScanResult,
     RepositoryShareCheckResult,
     RepositoryShareDTO,
@@ -113,6 +115,12 @@ def rescan_repository(repository_id: str) -> RepositoryScanResult:
     return abr_v41.rescan_repository(repository_id)
 
 
+def rebuild_repository(
+    repository_id: str, payload: RepositoryRebuildRequest = Body(default_factory=RepositoryRebuildRequest)
+) -> RepositoryRebuildResult:
+    return catalog_rebuild.rebuild_request(repository_id, unset_excluded(payload))
+
+
 def verify_repository(repository_id: str) -> RepositoryVerifyResult:
     return abr_v41.verify_repository(repository_id)
 
@@ -136,6 +144,7 @@ register(router, [
     ("/{repository_id}", patch_repository, ["PATCH"], "repository.edit", REPOSITORY_REFUSALS),
     ("/{repository_id}", delete_repository, ["DELETE"], "repository.delete"),
     ("/{repository_id}/rescan", rescan_repository, ["POST"], "repository.rescan"),
+    ("/{repository_id}/rebuild", rebuild_repository, ["POST"], "repository.rebuild"),
     ("/{repository_id}/verify", verify_repository, ["POST"], "repository.verify"),
     ("/{repository_id}/verify-immutability", verify_repository_immutability, ["POST"], "repository.verify"),
     ("/{repository_id}/apply-immutability", apply_repository_immutability, ["POST"], "repository.apply_immutability"),

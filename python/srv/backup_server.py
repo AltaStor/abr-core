@@ -278,6 +278,12 @@ async def lifespan(_: FastAPI):
         except Exception:
             logger.exception("Backup detail backfill failed; continuing startup without it.")
         try:
+            detailed = backup_catalog.backfill_point_details()
+            if detailed:
+                logger.info("Took the details of %d restore point(s) from the catalog's copies of their manifests.", detailed)
+        except Exception:
+            logger.exception("Restore point details backfill failed; continuing startup without it.")
+        try:
             keyed = backup_catalog.backfill_backup_encryption_keys()
             if keyed:
                 logger.info("Backfilled the encryption key onto %d encrypted backup point(s).", keyed)

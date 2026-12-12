@@ -82,6 +82,7 @@ other role is allowed exactly what it lists.
 | `repository.edit` | configure | ✓ | ✓ | – | – | – |
 | `repository.delete` | destructive | ✓ | ✓ | – | – | – |
 | `repository.rescan` | operate | ✓ | ✓ | ✓ | – | – |
+| `repository.rebuild` | configure | ✓ | ✓ | – | – | – |
 | `repository.verify` | operate | ✓ | ✓ | ✓ | – | – |
 | `repository.apply_immutability` | configure | ✓ | ✓ | – | – | – |
 | `inventory.view` | read | ✓ | ✓ | ✓ | ✓ | ✓ |

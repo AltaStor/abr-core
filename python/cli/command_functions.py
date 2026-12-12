@@ -41,6 +41,7 @@ COMMAND_FUNCTIONS: dict[str, str] = {
     "repo edit": "repository.edit",
     "repo remove": "repository.delete",
     "repo rescan": "repository.rescan",
+    "repo rebuild": "repository.rebuild",
     "repo verify": "repository.verify",
     "repo verify-immutability": "repository.verify",
     "repo apply-immutability": "repository.apply_immutability",

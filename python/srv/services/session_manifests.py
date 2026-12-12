@@ -482,12 +482,24 @@ def _legacy_path(point: dict[str, Any], placement: dict[str, Any] | None = None)
 
 
 def _remember_recovered(point_id: str, manifest: dict[str, Any]) -> None:
-    """Keep a manifest recovered from the repository in the catalog, so the next read does not go to it again.
+    """Keep a manifest recovered from the repository in the catalog, so the next read does not go to it again, and
+    give its restore point the details of it when the point has none yet.
 
     A server without a catalog database, as in tests, keeps only the manifests its sessions wrote.
     """
     if get_database() is not None:
         store_manifest(point_id, manifest)
+    record = BACKUPS.get(point_id)
+    if isinstance(record, dict) and not isinstance(record.get("details"), dict):
+        from python.srv.core.mongo_db_wrapper import persist_backup
+        from python.srv.services import point_details
+
+        fields = point_details.record_fields(manifest)
+        if fields:
+            try:
+                persist_backup({**record, **fields})
+            except PyMongoError:
+                logger.warning("Could not keep the details of restore point %s", point_id, exc_info=True)
 
 
 def point_manifest(point: dict[str, Any]) -> dict[str, Any]:

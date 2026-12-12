@@ -177,7 +177,19 @@ abr system import --repo <name>       # or --previous for the copy before it
 
 Remove the setting again afterwards. The server keeps its old server ID, and
 after the import the repository record added to read the backup gives way to
-the restored record of the same location.
+the restored record of the same location. Then `abr repo rebuild --all` adds
+the sessions taken after the configuration backup.
+
+Without a configuration backup, or without its password, add the repositories
+and rebuild the catalog from them:
+
+```bash
+abr repo rebuild --all --dry-run
+abr repo rebuild --name <name> --adopt-server <server ID the dry run names>
+```
+
+Then complete the inventories with `abr inventory edit`, give the jobs their
+schedules, retention and keys, and enable them with `abr job edit --enabled`.
 
 ### Manifests
 
@@ -188,9 +200,76 @@ restores read the repository: `manifest.abrm`, or the `manifest.json` of a
 session written by 26.11 or earlier when it has no `manifest.abrm`. A
 repository that does not take a manifest when its session ends leaves the
 point marked `manifest_pending`; `abr repo verify` and `abr repo rescan` save
-it from the catalog's copy. Restore points taken after the newest export or
-configuration backup are registered again with `abr backup import`, which reads
-the sessions through the disk tool in file and S3 repositories alike.
+it from the catalog's copy.
+
+The catalog keeps the useful part of each manifest with its restore point, in
+the same shape for vSphere, Hyper-V and Proxmox VE: `details` with the VM (its
+UUID, guest OS, firmware, CPUs, memory, host, cluster and network adapters),
+the backup (type, consistency, change tracking, snapshot, transport), the
+encryption, the sizes and the disks (name, backup name, store mode, identity,
+controller, capacity, sector sizes, change ID), and what only one platform
+has under `platform`; the point also records `server_id`, `job_type` and its
+parent's session folder. `abr backup info --output json` and the API show them. Points
+recorded before get them from the catalog's copy of their manifest at the next
+start, or when their manifest is next read.
+
+### Rebuilding the catalog from a repository
+
+`abr repo rebuild` registers the sessions of a repository that the catalog
+does not hold, as after the loss of the database, the restore of an older
+configuration backup, or a repository moved from another server:
+
+```bash
+abr repo rebuild --name <name> --dry-run   # what it would register
+abr repo rebuild --name <name>
+abr repo rebuild --name <name> --use-config-backup   # with the repository's configuration backup
+abr repo rebuild --all
+```
+
+It lists the whole repository with one call of the disk tool and reads the
+manifests of the new sessions, a few at a time (`ALTASTOR_REBUILD_READ_THREADS`,
+4). It writes nothing into the repository, and a second run registers only what
+is still missing.
+
+- Every restore point keeps the ID, job ID and session ID its manifest names.
+  A session written by 26.11 or earlier, whose manifest names no point ID, gets
+  one derived from the repository and the session, the same in every run.
+- Chains are built by job and VM, not by folder. An incremental links to the
+  restore point its manifest names, else to the session it names as its parent,
+  else to the newest earlier session of its job and VM, and each link is
+  checked: the parent is older, holds every disk the session continues with the
+  same capacity, and for Proxmox VE was taken of the guest with the same SMBIOS
+  UUID. A session without a checked parent is registered with a broken chain.
+- A session with a disk backup missing is registered as missing, and the
+  incrementals on it with a broken chain. A folder without a manifest, or with
+  one the tool cannot read, is listed and not registered.
+- Each point gets its backup session back under its own ID, marked as
+  recovered, so session lists and reports show it.
+- A job or inventory the points refer to and the catalog lacks comes back as a
+  placeholder: the inventory without address and credentials, the job with the
+  name, VMs, compression and encryption of its sessions, no schedule, disabled.
+  Retention deletes none of its restore points, and it does not start, until an
+  admin enables it with `abr job edit --enabled`; that needs the inventory completed with
+  `abr inventory edit`, a full backup schedule, `--retention-days`, and the key
+  of an encrypted job.
+- With `--use-config-backup` the password of the repository's configuration
+  backup is asked for, or taken from `ABR_EXPORT_PASSWORD` (`--previous` opens
+  the copy before it). The restore points, sessions, jobs and inventories it
+  recorded for the session folders still in the repository then come back from
+  it as they were, with their keys, GFS marks and credentials, without reading
+  their manifests, and only the sessions taken after it are read. Jobs from it
+  come back disabled. Users, roles and server settings are restored by
+  `abr system import --repo` only.
+- Sessions written by another server are skipped. A server that holds no
+  restore points yet goes on as the server that wrote them: the one that wrote
+  the configuration backup, or the one `--adopt-server <server ID>` names.
+- The sessions may name another repository ID, such as the one the repository
+  had on the lost server; they are registered under the ID of the repository
+  record being rebuilt.
+
+`abr repo rescan` names the sessions the catalog does not hold and suggests the
+rebuild. `abr backup import --path` registers the sessions of one folder the
+same way, also those another server wrote.
 
 ## 2. Provision the replacement host
 

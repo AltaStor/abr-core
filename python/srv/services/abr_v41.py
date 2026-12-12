@@ -4741,11 +4741,11 @@ def rescan_repository(record_id: str) -> dict[str, Any]:
     unknown = sessions_not_in_catalog(repository)
     if unknown:
         _, where = _import_location(repository, "")
-        path_option = repository.get("path") if not is_s3_repository(repository) else '""'
         result["sessions_not_in_catalog"] = len(unknown)
         result["import_hint"] = (
             f"{len(unknown)} backup session folder(s) under {where} are not in the catalog; "
-            f'register them with: abr backup import --path {path_option} --repo "{payload["name"]}"'
+            f'register them under their own IDs with: abr repo rebuild --name "{payload["name"]}", after a look at '
+            "what it would do with --dry-run"
         )
     from python.srv.services import session_manifests
 
@@ -6431,8 +6431,56 @@ def _ensure_job_guest_consistency(job: dict[str, Any], requested: Any, stored: d
     )
 
 
+def recovered_job_unconfirmed(job: dict[str, Any] | None) -> bool:
+    """A job a rebuild or an import recreated from the manifests, whose settings no admin has confirmed yet: it
+    stays disabled and its retention deletes nothing until it is enabled."""
+    recovered = job.get("recovered") if isinstance(job, dict) else None
+    return isinstance(recovered, dict) and recovered.get("source") == "manifest" and not recovered.get("confirmed")
+
+
+def _confirm_recovered_job(updated: dict[str, Any], payload: dict[str, Any], was_enabled: bool) -> None:
+    """Enabling a job recreated from the manifests confirms its settings, once it has what a run needs."""
+    if not recovered_job_unconfirmed(updated):
+        return
+    recovered = dict(updated["recovered"])
+    if payload.get("retention_days") is not None:
+        recovered["retention_set"] = True
+    updated["recovered"] = recovered
+    if was_enabled or not _job_is_enabled(updated):
+        return
+    name = updated.get("name")
+    inventory = HYPERVISORS.get(str(updated.get("inventory_id") or ""))
+    _ensure(
+        isinstance(inventory, dict) and str(inventory.get("status") or "") != "placeholder",
+        409,
+        "recovered_job_not_ready",
+        f"Job {name} was recreated from the manifests of its sessions, and its inventory is not complete: give the "
+        "inventory its address and credentials with abr inventory edit first",
+        inventory_id=updated.get("inventory_id"),
+    )
+    _ensure(
+        bool(recovered.get("retention_set")),
+        409,
+        "recovered_job_not_ready",
+        f"Job {name} was recreated from the manifests of its sessions, so its retention is a default: give it with "
+        "--retention-days when enabling it, so that retention keeps what it should",
+    )
+    parameters = updated.get("task_parameters") if isinstance(updated.get("task_parameters"), dict) else {}
+    _ensure(
+        not parameters.get("encryption_enabled") or bool(str(parameters.get("encryption_key") or "").strip()),
+        409,
+        "recovered_job_not_ready",
+        f"Job {name} was recreated from the manifests of its sessions and encrypts its backups: give it its current "
+        "encryption key first",
+    )
+    recovered["confirmed"] = True
+    recovered["confirmed_at"] = utc_now()
+    updated["recovered"] = recovered
+
+
 def _finish_job_edit(updated: dict[str, Any], payload: dict[str, Any], changed: bool, was_enabled: bool) -> dict[str, Any]:
     _ensure(changed, 422, "invalid_job", "job edit requires at least one editable option")
+    _confirm_recovered_job(updated, payload, was_enabled)
     if "vsphere_transport" in (payload.get("task_parameters") or {}) or payload.get("inventory") or payload.get("inventory_id"):
         _ensure_job_transport(updated)
     updated["updated_at"] = utc_now()
@@ -7508,6 +7556,12 @@ def apply_retention_to_chain(
     if not points:
         return failures
     report["vm_name"] = points[-1].get("vm_name")
+    if recovered_job_unconfirmed(job):
+        report["skipped_reason"] = (
+            "the job was recreated from the manifests of its sessions and its retention is not confirmed yet; its "
+            "restore points are kept until an admin enables it"
+        )
+        return failures
     reading = replication_service.sessions_reading(str(job["id"]), vm_id)
     if reading:
         report["skipped_reason"] = (
@@ -8209,6 +8263,11 @@ def backup_chain_to_dto(points: list[dict[str, Any]]) -> dict[str, Any]:
             "consistency_reason": point.get("consistency_reason"),
             "skipped_disks": _restore_point_artifact(point).get("skipped_disks") or [],
             "copy_source": point.get("copy_source") if isinstance(point.get("copy_source"), dict) else None,
+            "session_id": (point.get("origin") or {}).get("task_id") if isinstance(point.get("origin"), dict) else None,
+            "session": _restore_point_artifact(point).get("session"),
+            "server_id": point.get("server_id"),
+            "recovered": point.get("recovered") if isinstance(point.get("recovered"), dict) else None,
+            "details": point.get("details") if isinstance(point.get("details"), dict) else None,
         }
         for point in points
     ]
@@ -10153,12 +10212,14 @@ def _imported_parent_point(
 def _import_session(
     repository: dict[str, Any], session: _ImportSession, found: dict[str, _ImportSession]
 ) -> dict[str, Any]:
-    # Imported at call time: backup_catalog imports this module, so a top-level import here would close the cycle.
-    from python.srv.services import session_manifests
-    from python.srv.services.backup_catalog import (
-        resolve_compression_ratio,
-        resolve_logical_size_bytes,
-    )
+    """Register one session folder as a restore point under the IDs its manifest names.
+
+    The point keeps the restore point ID, the job ID and the session ID of its manifest, or for a manifest of 26.11
+    and earlier an ID derived from the repository and the session, and a job or inventory the catalog lacks is
+    recreated from the manifest, disabled, as the rebuild does.
+    """
+    # Imported at call time: catalog_rebuild imports this module, so a top-level import here would close the cycle.
+    from python.srv.services import catalog_rebuild, session_manifests
 
     if session.manifest is None:
         raise api_error(422, "invalid_import", session.error or f"{session.label} cannot be read", path=session.label)
@@ -10172,73 +10233,48 @@ def _import_session(
             point_id=already["id"],
         )
     payload = session.manifest
-    vm_name = str(payload.get("vm_name") or payload.get("name") or PurePosixPath(session.relative or session.label).name)
-    vm_id = str(payload.get("vm_id") or payload.get("vm_external_id") or f"imported-{uuid4()}")
-    point_id = str(uuid4())
-    try:
-        compression_level = int(payload.get("compression_level"))
-    except (TypeError, ValueError):
-        compression_level = None
-    execution_type = str(payload.get("resolved_backup_type") or "").strip()
-    incremental = execution_type == "Incremental" or (
-        not execution_type and str(payload.get("backup_mode") or "").lower() == "incremental"
+    if not payload.get("vm_name") and not payload.get("name"):
+        payload = {**payload, "vm_name": PurePosixPath(session.relative or session.label).name}
+    vm_id = catalog_rebuild.manifest_vm_id(payload)
+    if not vm_id:
+        payload = {**payload, "vm_external_id": f"imported-{uuid4()}"}
+        vm_id = payload["vm_external_id"]
+    task_id = str(payload.get("task_id") or "") or PurePosixPath(session.abr_path.rstrip("/")).name
+    point_id, how = catalog_rebuild.recovered_point_id(payload, str(repository["id"]), task_id, set(BACKUPS))
+    incremental = catalog_rebuild.manifest_execution_type(payload) == "Incremental"
+    parent = None
+    if incremental:
+        named = BACKUPS.get(str(payload.get("parent_point_id") or ""))
+        if (
+            isinstance(named, dict)
+            and str(named.get("repository_id") or "") == str(repository["id"])
+            and str(named.get("vm_id") or "") == vm_id
+            and named.get("status") not in POINTS_LEAVING
+        ):
+            parent = normalize_backup_point(named)
+        else:
+            parent = _imported_parent_point(repository, session, vm_id, found)
+    recovered = {"by": "import", "at": utc_now(), "repository_id": repository["id"], "source": "manifest", "point_id_from": how}
+    point = catalog_rebuild.point_from_manifest(
+        payload,
+        repository=repository,
+        session_abr_path=session.abr_path,
+        point_id=point_id,
+        task_id=task_id,
+        parent=parent,
+        legacy_path=session.legacy_path,
+        recovered=recovered,
     )
-    parent = _imported_parent_point(repository, session, vm_id, found) if incremental else None
-    # The disk backups of a session lie in its folder, wherever the folder is now
-    disks = [
-        {**disk, "abr_path": session.abr_path, "repository_id": repository["id"]}
-        if isinstance(disk, dict) and disk.get("abr_path") and disk.get("abr_backup_name")
-        else disk
-        for disk in payload.get("disks", [])
-    ]
-    s3 = is_s3_repository(repository)
-    backup_root = "" if s3 else session.abr_path
-    relative = session_manifests.relative_session(repository, session.abr_path)
-    point = normalize_backup_point(
-        {
-            "id": point_id,
-            "job_id": None,
-            "job_name": "Imported Backup",
-            "vm_id": vm_id,
-            "vm_name": vm_name,
-            "hypervisor_kind": str(payload.get("hypervisor_kind") or "").strip().lower() or None,
-            "inventory_id": None,
-            "inventory_name": None,
-            "repository_id": repository["id"],
-            "repository_name": repository["name"],
-            "repository_type": repository["type"],
-            "execution_type": "Incremental" if parent else (execution_type if execution_type in {"ActiveFull", "SyntheticFull"} else "ActiveFull"),
-            "execution_reason": str(payload.get("resolved_backup_reason") or "") if parent or execution_type in {"ActiveFull", "SyntheticFull"} else "FirstRun",
-            "full_backup": parent is None,
-            "parent_point_id": parent["id"] if parent else None,
-            "segment_id": parent.get("segment_id") if parent else None,
-            "chain_id": parent.get("chain_id") if parent else None,
-            "compression_level": compression_level,
-            "encryption_enabled": bool(payload.get("encryption_enabled")),
-            "consistency": payload.get("consistency"),
-            "consistency_reason": payload.get("consistency_reason"),
-            "logical_size_bytes": resolve_logical_size_bytes(payload),
-            "compression_ratio": resolve_compression_ratio(payload),
-            "created_at": str(payload.get("created_at") or "") or utc_now(),
-            "artifact": {
-                "manifest_path": session.legacy_path,
-                "backup_root": backup_root,
-                "session": relative or None,
-                "disks": disks,
-            },
-            "placements": [
-                {
-                    "repository_id": repository["id"],
-                    "repository_name": repository["name"],
-                    "repository_type": repository["type"],
-                    "manifest_path": session.legacy_path,
-                    "backup_root": backup_root,
-                }
-            ],
-        }
-    )
+    if incremental and parent is not None:
+        # The incremental continues the chain its parent is in, also one imported before jobs were kept
+        point["chain_id"] = parent.get("chain_id") or point["chain_id"]
+    records = catalog_rebuild.recreate_missing_records([(point, payload)], repository, recovered)
+    for job in records["jobs"]:
+        point["job_name"] = job.get("name") or point.get("job_name")
     session_manifests.store_manifest(point["id"], payload)
     persist_backup(point)
+    if task_id and task_id not in TASKS:
+        persist_task(catalog_rebuild.recovered_task(point, payload, session.label, recovered))
     session_lock.request_lock_pass_for(point)
     return point
 
@@ -10575,6 +10611,12 @@ def restore_point_to_dto(point: dict[str, Any]) -> dict[str, Any]:
         "gfs_marks": point.get("gfs_marks"),
         "skipped_disks": _restore_point_artifact(point).get("skipped_disks") or [],
         "immutability_expires_at": point.get("immutability_expires_at"),
+        "session_id": (point.get("origin") or {}).get("task_id") if isinstance(point.get("origin"), dict) else None,
+        "session": _restore_point_artifact(point).get("session"),
+        "server_id": point.get("server_id"),
+        "job_type": point.get("job_type"),
+        "recovered": point.get("recovered") if isinstance(point.get("recovered"), dict) else None,
+        "details": point.get("details") if isinstance(point.get("details"), dict) else None,
     }
 
 
@@ -12234,6 +12276,13 @@ def start_job_record(
         422,
         "invalid_job",
         "A run is either an active full or a synthetic full, not both",
+    )
+    _ensure(
+        not recovered_job_unconfirmed(job),
+        409,
+        "recovered_job_not_ready",
+        f"Job {job.get('name')} was recreated from the manifests of its sessions: complete its inventory, give it its "
+        "retention and enable it with abr job edit --enabled before it runs",
     )
     target_repository = None
     if target_repository_id:

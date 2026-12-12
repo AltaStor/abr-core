@@ -116,6 +116,13 @@ FUNCTIONS: tuple[Function, ...] = (
     _f("repository.edit", "Change a repository", CONFIGURE),
     _f("repository.delete", "Remove a repository", DESTRUCTIVE),
     _f("repository.rescan", "Rescan a repository for backups", OPERATE),
+    _f(
+        "repository.rebuild",
+        "Rebuild the catalog's restore points, sessions, jobs and inventories from a repository's manifests and "
+        "configuration backup",
+        CONFIGURE,
+        starts_session=True,
+    ),
     _f("repository.verify", "Verify a repository and its immutability", OPERATE),
     _f("repository.apply_immutability", "Apply immutability to a repository's existing backups", CONFIGURE),
     _f("inventory.view", "List and view inventories and their VMs", READ),
@@ -233,6 +240,7 @@ _GRANTS: Mapping[str, frozenset[str]] = MappingProxyType({
         "repository.edit",
         "repository.delete",
         "repository.rescan",
+        "repository.rebuild",
         "repository.verify",
         "repository.apply_immutability",
         "inventory.view",

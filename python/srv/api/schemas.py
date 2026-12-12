@@ -923,6 +923,31 @@ class RestorePointDTO(_LenientModel):
     inventory_name: DocStr = None
     inventory: _Ref | DocObject = None
     repository: _Ref | DocObject = None
+    session_id: DocStr = Field(default=None, description="The backup session that wrote the restore point")
+    session: DocStr = Field(default=None, description="The session folder, relative to the repository")
+    server_id: DocStr = Field(default=None, description="The server that wrote the session, as its manifest names it")
+    job_type: DocStr = Field(default=None, description="The type of the job that wrote the session, as its manifest names it")
+    recovered: DocObject = Field(
+        default=None,
+        description=(
+            "Restore points registered from the repository instead of by their backup: by (rebuild or import), at, "
+            "source (manifest or config-backup) and, from a manifest, point_id_from: manifest when the manifest "
+            "named the point's ID, derived when it was derived from the repository and session IDs, new otherwise"
+        ),
+    )
+    details: DocObject = Field(
+        default=None,
+        description=(
+            "What the session's manifest says of the restore point, with the same keys for every hypervisor: "
+            "manifest_format, server_id, task_id, session, parent_session, job, inventory, repository, service_type, "
+            "vm (name, external_id, uuid, guest_os, firmware, num_cpu, memory_mb, host, cluster, network_adapters), "
+            "backup (type, reason, consistency, change_tracking, snapshot, transport, fallbacks), encryption "
+            "(enabled, algorithm, key_id), sizes, disks (name, label, index, backup_name, store_mode, uuid, drive, "
+            "datastore_path, controller, capacity_bytes, sector sizes, stored_bytes, logical_bytes, change_id), "
+            "skipped_disks, excluded_disks, copy_source, platform (what only the hypervisor has) and warnings. Null "
+            "for a point whose manifest the server has not read yet"
+        ),
+    )
 
 
 class BackupChainDTO(_LenientModel):
@@ -2226,6 +2251,64 @@ class InventoryTreeResponse(_LenientModel):
 
 class BackupTreeResponse(_LenientModel):
     nodes: list[BackupTreeNodeDTO] | DocArray = None
+
+
+class RepositoryRebuildRequest(_LenientModel):
+    dry_run: bool | None = Field(default=None, description="Say what the rebuild would register, and change nothing")
+    config_backup_password: LaxStr | None = Field(
+        default=None,
+        description=(
+            "The password of the repository's configuration backup. With it the restore points, sessions, jobs and "
+            "inventories the backup recorded for the sessions still in the repository come back from it, keys and "
+            "credentials included, and only newer sessions are read from their manifests"
+        ),
+    )
+    config_backup: LaxStr | None = Field(default=None, description="current (the default) or previous: which configuration backup to open")
+    adopt_server_id: LaxStr | None = Field(
+        default=None,
+        description=(
+            "A server without restore points goes on as this server, whose sessions it then takes as its own, as "
+            "when it replaces a lost server; with a configuration backup the server that wrote it is adopted anyway"
+        ),
+    )
+    wait: bool | None = Field(default=None, description="false answers at once with the session ID; the default waits for the report")
+
+
+class RepositoryRebuildResult(_LenientModel):
+    repository_id: DocStr = None
+    repository_name: DocStr = None
+    dry_run: DocBool = None
+    session_id: DocStr = Field(default=None, description="The rebuild session; none for a dry run")
+    result: DocStr = Field(default=None, description="running, when the request did not wait for the report")
+    sessions_found: DocInt = Field(default=None, description="Session folders the listing found")
+    already_registered: DocInt = Field(default=None, description="Of these, the ones the catalog holds already")
+    classes: DocObject = Field(
+        default=None,
+        description=(
+            "Sessions by class: complete, partial (registered as missing), orphan (no manifest, or a manifest without "
+            "disks), foreign (written by another server, skipped) and unreadable (a manifest the tool cannot read)"
+        ),
+    )
+    registered: DocObject = Field(
+        default=None,
+        description="Restore points registered: points, from_config_backup, from_manifests, missing and chain_broken",
+    )
+    manifests_read: DocInt = None
+    chains: DocInt = None
+    point_ids: DocObject = Field(default=None, description="How the points from manifests got their IDs: manifest, derived or new")
+    jobs: DocObjectArray = Field(default=None, description="Jobs recreated, each with its source: config-backup or manifest; all disabled")
+    inventories: DocObjectArray = Field(default=None, description="Inventories recreated, each with its source")
+    sessions_recovered: DocInt = None
+    encrypted_chains_without_keys: DocStrArray = None
+    fallback_links: DocObjectArray = Field(default=None, description="Incrementals linked to the newest earlier session of their job and VM, with why")
+    broken_links: DocObjectArray = Field(default=None, description="Incrementals no checked parent was found for; registered with a broken chain")
+    skipped: DocObjectArray = None
+    server: DocObject = Field(default=None, description="own, adopted and foreign: the server IDs of skipped sessions with their counts")
+    written_under_repository_ids: DocStrArray = Field(
+        default=None, description="Other repository IDs the manifests name; the points are registered under this repository's ID"
+    )
+    config_backup: DocObject = None
+    seconds: DocNum = None
 
 
 class RepositoryScanResult(_LenientModel):

@@ -4,23 +4,29 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from urllib.parse import urlparse
 
 from ..compact_help_formatter import CompactHelpFormatter
-from ..exit_codes import INVALID_STATE
+from ..errors import CliStructuredError
+from ..exit_codes import INVALID_STATE, INVALID_USAGE
 from ..parsing.common_arguments import add_name_or_id_selector
 from ..parsing.secret_arguments import (
     REPO_HOST_PASSWORD_ENV_VAR,
     REPO_PASSWORD_ENV_VAR,
     REPO_SECRET_KEY_ENV_VAR,
     add_secret_argument,
+    read_secret,
     resolve_secret,
 )
 from ..progress_watch import run_with_elapsed_indicator
 from .base import CommandDependencies
 
 IMMUTABILITY_MODES = ("none", "governance", "compliance")
+# The password of a configuration backup, as abr system import takes it
+CONFIG_PASSWORD_ENV_VAR = "ABR_EXPORT_PASSWORD"
+REBUILD_TIMEOUT_SECONDS = 86400
 DEFAULT_REPOSITORY_TIMEOUT_SECONDS = 300
 IMMUTABILITY_VALIDATION_TIMEOUT_SECONDS = 21600
 STORAGE_VALIDATION_TIMEOUT_SECONDS = 900
@@ -204,6 +210,89 @@ def _validate_edit_args(current: dict[str, object], args: argparse.Namespace) ->
         parsed = urlparse(endpoint_url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("s3 repositories require a valid --endpoint-url")
+
+
+def _read_config_password() -> str:
+    try:
+        return read_secret("Configuration backup password: ")
+    except EOFError as exc:
+        raise CliStructuredError(
+            code="invalid_argument",
+            message=f"No password provided; set {CONFIG_PASSWORD_ENV_VAR} or run interactively",
+            exit_code=INVALID_USAGE,
+        ) from exc
+
+
+def _print_rebuild_report(report: dict) -> None:
+    """The rebuild's report as lines a person reads: what came back, from where, and what needs a hand."""
+    name = report.get("repository_name")
+    if report.get("result") == "running":
+        print(f"Rebuilding repository {name} in session {report.get('session_id')}")
+        return
+    dry = bool(report.get("dry_run"))
+    registered = report.get("registered") or {}
+    classes = report.get("classes") or {}
+    verb = "Would register" if dry else "Registered"
+    print(
+        f"Repository {name}: {report.get('sessions_found', 0)} session folder(s), "
+        f"{report.get('already_registered', 0)} already in the catalog"
+    )
+    print(
+        f"{verb} {registered.get('points', 0)} restore point(s) in {report.get('chains', 0)} chain(s): "
+        f"{registered.get('from_config_backup', 0)} from the configuration backup, "
+        f"{registered.get('from_manifests', 0)} from {report.get('manifests_read', 0)} manifest(s) read"
+    )
+    if registered.get("missing") or registered.get("chain_broken"):
+        print(f"  {registered.get('missing', 0)} missing a disk backup, {registered.get('chain_broken', 0)} with a broken chain")
+    skipped = {key: value for key, value in classes.items() if key not in {"complete", "partial"} and value}
+    if skipped:
+        print("Skipped: " + ", ".join(f"{value} {key}" for key, value in skipped.items()))
+    config = report.get("config_backup") or {}
+    if config.get("used"):
+        print(
+            f"Configuration backup: the {config.get('copy')} one of {config.get('created_at')} by server "
+            f"{config.get('server_id')} gave {config.get('points', 0)} restore point(s)"
+        )
+    elif config.get("hint"):
+        print(f"Note: {config['hint']}; run again with --use-config-backup")
+    server = report.get("server") or {}
+    if server.get("adopted"):
+        print(f"This server {'would go' if dry else 'goes'} on as server {server['adopted']}, which wrote the sessions")
+    for server_id, count in (server.get("foreign") or {}).items():
+        print(
+            f"Note: {count} session(s) of server {server_id} were skipped; if this server replaces it and holds no "
+            f"restore points yet, run again with --adopt-server {server_id}"
+        )
+    for job in report.get("jobs") or []:
+        source = "the configuration backup" if job.get("source") == "config-backup" else "the manifests"
+        print(f"Job {job.get('name')} ({job.get('id')}) {'would come' if dry else 'came'} back from {source}, disabled")
+    for inventory in report.get("inventories") or []:
+        if inventory.get("source") == "config-backup":
+            print(f"Inventory {inventory.get('name')} ({inventory.get('id')}) came back from the configuration backup")
+        else:
+            print(
+                f"Inventory {inventory.get('name')} ({inventory.get('id')}, {inventory.get('kind')}) "
+                f"{'would be' if dry else 'is'} recreated without address and credentials: complete it with abr inventory edit"
+            )
+    for chain in report.get("encrypted_chains_without_keys") or []:
+        print(f"Encrypted backup {chain} has no key in the catalog")
+    for link in report.get("fallback_links") or []:
+        print(f"Linked {link.get('session')} to restore point {link.get('parent_point_id')} by time: {link.get('reason')}")
+    for link in report.get("broken_links") or []:
+        print(f"No parent for {link.get('session')}: {link.get('reason')}", file=sys.stderr)
+    for item in report.get("skipped") or []:
+        print(f"  {item.get('class')}: {item.get('session')}: {item.get('reason')}", file=sys.stderr)
+    if report.get("written_under_repository_ids"):
+        print(
+            "The sessions were written under repository ID(s) "
+            + ", ".join(report["written_under_repository_ids"])
+            + "; they are registered under this repository's ID"
+        )
+    if not dry and report.get("jobs"):
+        print(
+            "Complete the inventories, give the jobs a full backup schedule, retention and keys, then enable them with "
+            "abr job edit --enabled"
+        )
 
 
 def _print_repository_warnings(result: object) -> None:
@@ -457,6 +546,58 @@ class RepositoryCommands:
             parser = commands.add_parser(name, help=help_text, description=description, formatter_class=CompactHelpFormatter)
             add_name_or_id_selector(parser, name_help="Repository name", id_help="Repository ID")
             parser.set_defaults(handler=handler)
+
+        rebuild = commands.add_parser(
+            "rebuild",
+            help=(
+                "Register the sessions of a repository that the catalog does not hold, under the restore point, job and "
+                "session IDs their manifests name, and bring back the jobs and inventories they refer to."
+            ),
+            description=(
+                "Register the sessions of a repository that the catalog does not hold, as after the loss of the "
+                "catalog database. Each restore point keeps the ID, job ID and session ID its manifest names; a point "
+                "of 26.11 and earlier gets an ID derived from the repository and the session. Chains are built by job "
+                "and VM, and every link is checked disk by disk.\n\n"
+                "With --use-config-backup the password of the repository's configuration backup is asked for, or "
+                f"taken from {CONFIG_PASSWORD_ENV_VAR}: the restore points, sessions, jobs and inventories it recorded "
+                "for the sessions still in the repository then come back from it, keys and credentials included, and "
+                "only newer sessions are read from their manifests. Jobs that came back from it are disabled until you "
+                "enable them.\n\n"
+                "A job or inventory that neither the catalog nor the configuration backup holds is recreated from the "
+                "manifests: the inventory without address and credentials, the job without a schedule and disabled. "
+                "Its retention deletes nothing until you enable it with abr job edit --enabled, after giving the inventory "
+                "its address and credentials and the job its retention.\n\n"
+                "Sessions written by another server are skipped, unless this server holds no restore points yet and "
+                "goes on as that server: the one that wrote the configuration backup, or the one --adopt-server names. "
+                "The rebuild writes nothing into the repository, and a second run adds only what is still missing.\n\n"
+                "Examples:\n"
+                '  abr repo rebuild --name "SMB-Main" --dry-run\n'
+                '  abr repo rebuild --name "SMB-Main"\n'
+                '  abr repo rebuild --name "S3-Offsite" --use-config-backup\n'
+                "  abr repo rebuild --all --dry-run"
+            ),
+            formatter_class=CompactHelpFormatter,
+        )
+        add_name_or_id_selector(rebuild, name_help="Repository name", id_help="Repository ID")
+        rebuild.add_argument("--all", action="store_true", help="Rebuild every repository, one after another")
+        rebuild.add_argument("--dry-run", dest="dry_run", action="store_true", help="Say what would be registered, and change nothing")
+        rebuild.add_argument(
+            "--use-config-backup",
+            dest="use_config_backup",
+            action="store_true",
+            help=f"Take what the repository's configuration backup recorded; its password is asked for, or read from {CONFIG_PASSWORD_ENV_VAR}",
+        )
+        rebuild.add_argument(
+            "--previous",
+            action="store_true",
+            help="With --use-config-backup: the previous configuration backup instead of the current one",
+        )
+        rebuild.add_argument(
+            "--adopt-server",
+            dest="adopt_server_id",
+            help="A server without restore points goes on as this server ID, and takes its sessions as its own",
+        )
+        rebuild.set_defaults(handler=self.rebuild)
 
         edit = commands.add_parser(
             "edit",
@@ -845,6 +986,46 @@ class RepositoryCommands:
         if isinstance(result, dict) and result.get("import_hint"):
             print(f"Note: {result['import_hint']}", file=sys.stderr)
         return 0
+
+    def rebuild(self, args: argparse.Namespace) -> int:
+        deps = CommandDependencies(args)
+        if args.previous and not args.use_config_backup:
+            raise CliStructuredError(
+                code="invalid_argument", message="--previous goes with --use-config-backup", exit_code=INVALID_USAGE
+            )
+        if args.all and (getattr(args, "name", None) or getattr(args, "id", None)):
+            raise CliStructuredError(
+                code="invalid_argument", message="Name one repository with --name or --id, or all with --all", exit_code=INVALID_USAGE
+            )
+        if args.all:
+            repositories = [
+                (str(item.get("id")), str(item.get("name") or item.get("id")))
+                for item in deps.context.api_client.get("api/v1/repositories").get("items", [])
+            ]
+        else:
+            repository_id = self._resolve_id(deps, args)
+            repositories = [(repository_id, str(getattr(args, "name", None) or repository_id))]
+        payload: dict = {"dry_run": bool(args.dry_run)}
+        if args.use_config_backup:
+            payload["config_backup_password"] = os.environ.get(CONFIG_PASSWORD_ENV_VAR) or _read_config_password()
+            payload["config_backup"] = "previous" if args.previous else "current"
+        if args.adopt_server_id:
+            payload["adopt_server_id"] = args.adopt_server_id
+        status = 0
+        for repository_id, label in repositories:
+            result = run_with_elapsed_indicator(
+                lambda: deps.context.api_client.post(
+                    f"api/v1/repositories/{repository_id}/rebuild", json=payload, timeout=REBUILD_TIMEOUT_SECONDS
+                ),
+                label=f"{'Checking' if args.dry_run else 'Rebuilding'} repository {label}",
+            )
+            if deps.context.output != "table":
+                deps.context.print_output(result, [("repository_name", "REPOSITORY")])
+                continue
+            _print_rebuild_report(result)
+            if result.get("classes", {}).get("unreadable") or result.get("broken_links"):
+                status = INVALID_STATE
+        return status
 
     def verify(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)

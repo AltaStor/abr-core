@@ -193,7 +193,7 @@ class FolderImportTests(unittest.TestCase):
         result = abr_v41.rescan_repository("new")
 
         self.assertEqual(result["sessions_not_in_catalog"], 6)
-        self.assertIn(f'abr backup import --path {self.root} --repo "New"', result["import_hint"])
+        self.assertIn('abr repo rebuild --name "New"', result["import_hint"])
         self.assertEqual(result["catalog"]["restore_points"], 0)
 
         abr_v41.import_backup_request(path_value=str(self.root), repo_id="new")

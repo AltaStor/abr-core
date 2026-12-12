@@ -51,6 +51,7 @@ EXPECTED_MATRIX = {
     "repository.edit": "AB",
     "repository.delete": "AB",
     "repository.rescan": "ABO",
+    "repository.rebuild": "AB",
     "repository.verify": "ABO",
     "repository.apply_immutability": "AB",
     "inventory.view": "ABORU",
