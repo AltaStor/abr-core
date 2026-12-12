@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- The rebuild and `abr backup import` read all manifests of a repository with one run of the disk tool
+  (`meta_load --recursive`), and the rebuild takes from one `info --recursive` the exact size of the disks of older
+  sessions and, in an S3 repository with Object Lock, until when each point is held. With a disk tool without
+  `--recursive` they read one manifest a run, as before.
 - `abr repo rebuild --name <name> [--dry-run] [--use-config-backup [--previous]] [--adopt-server <id>]` and
   `abr repo rebuild --all` register the sessions of a repository the catalog does not hold, under the restore point,
   job and session IDs their manifests name (IDs derived from the repository and the session for manifests of 26.11),

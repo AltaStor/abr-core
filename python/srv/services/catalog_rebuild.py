@@ -35,7 +35,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from python.srv.core.disk_sizes import capacity_text, same_capacity
+from python.srv.core.disk_sizes import capacity_text, exact_capacity_bytes, same_capacity
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     HYPERVISORS,
@@ -51,8 +51,11 @@ from python.srv.core.secure_archive import ArchiveError, WrongPasswordError, dec
 from python.srv.core.storage_tool import (
     MANIFEST_BACKUP_NAME,
     StorageToolError,
+    disk_tool_reads_recursively,
     is_s3_repository,
     list_repository_names,
+    read_backup_info_tree,
+    read_storage_folder_info,
 )
 from python.srv.core.utils import utc_now
 from python.srv.services import config_backups, point_details, session_lock, session_manifests
@@ -71,6 +74,8 @@ IMPORTED_JOB_NAME = "Imported Backup"
 FULL_TYPES = frozenset({"ActiveFull", "SyntheticFull"})
 # What the report lists of each kind, at most; the counts are always whole
 REPORT_LIMIT = 500
+# One run of the tool reads every manifest, which pays when at least this share of them is wanted
+BULK_READ_SHARE = 0.1
 
 PLATFORM_NAMES = {"vcenter": "vSphere", "hyper-v": "Hyper-V", "proxmox-ve": "Proxmox VE"}
 
@@ -139,10 +144,17 @@ def found_sessions(abr_path: str, label: str, backups: list[str], metadata: list
     return sessions
 
 
-def read_manifest(repository: dict[str, Any], session: FoundSession) -> None:
-    """Read a session's manifest: manifest.abrm, or the manifest.json of a session written by 26.11 and earlier."""
+def read_manifest(
+    repository: dict[str, Any], session: FoundSession, blobs: dict[str, str | StorageToolError] | None = None
+) -> None:
+    """Read a session's manifest: manifest.abrm, or the manifest.json of a session written by 26.11 and earlier.
+
+    blobs are the manifest.abrm files read in one run of the tool, when they were.
+    """
     try:
-        session.manifest = session_manifests.load_repository_manifest(repository, session.abr_path)
+        session.manifest = session_manifests.load_repository_manifest(
+            repository, session.abr_path, fetched=session_manifests.fetched_manifest(blobs, session.relative)
+        )
     except session_manifests.ManifestNotFound:
         session.error = f"{session.label} holds disk backups but no manifest"
         return
@@ -168,8 +180,9 @@ def read_manifests(
     repository: dict[str, Any],
     sessions: list[FoundSession],
     progress: Callable[[int, int], None] | None = None,
+    blobs: dict[str, str | StorageToolError] | None = None,
 ) -> None:
-    """Read the manifests of many sessions, a few at a time, since each takes one call of the disk tool."""
+    """Read the manifests of many sessions, a few at a time, since without blobs each takes a call of the tool."""
     total = len(sessions)
     if not total:
         return
@@ -178,7 +191,7 @@ def read_manifests(
 
     def one(session: FoundSession) -> None:
         nonlocal done
-        read_manifest(repository, session)
+        read_manifest(repository, session, blobs)
         with lock:
             done += 1
             if progress is not None:
@@ -186,6 +199,29 @@ def read_manifests(
 
     with ThreadPoolExecutor(max_workers=min(read_threads(), total), thread_name_prefix="rebuild-read") as pool:
         list(pool.map(one, sessions))
+
+
+# ---- what the disk backups say of themselves -----------------------------------------------------------------------
+
+
+def _disk_backups(session: FoundSession) -> list[tuple[str, dict[str, Any]]]:
+    """The disks a session's manifest names a backup for, each with the name of that backup as the listing gives it."""
+    folder = f"{session.relative}/" if session.relative else ""
+    return [
+        (f"{folder}{disk['abr_backup_name']}", disk)
+        for disk in (session.manifest or {}).get("disks") or []
+        if isinstance(disk, dict) and disk.get("abr_backup_name")
+    ]
+
+
+def fill_disk_sizes(sessions: list[FoundSession], infos: dict[str, dict[str, Any]]) -> None:
+    """Give the disks of older sessions the exact size their backups hold, which their manifests only round."""
+    for session in sessions:
+        for name, disk in _disk_backups(session):
+            info = infos.get(name) or {}
+            size = int(info.get("sectors") or 0) * int(info.get("sector_size") or 0)
+            if size and not exact_capacity_bytes(disk):
+                disk["capacity_bytes"] = size
 
 
 # ---- restore points from manifests ---------------------------------------------------------------------------------
@@ -905,6 +941,7 @@ class Rebuild:
         from python.srv.services.abr_v41 import _import_location
 
         abr_path, label = _import_location(self.repository, "")
+        self.abr_path = abr_path
         try:
             backups, metadata = list_repository_names(self.repository, abr_path, recursive=True)
         except StorageToolError as exc:
@@ -916,6 +953,62 @@ class Rebuild:
             ) from exc
         root_metadata = [name for name in metadata if "/" not in name]
         return found_sessions(abr_path, label, backups, metadata), root_metadata
+
+    def _fetch_manifests(
+        self, wanted: list[FoundSession], found: list[FoundSession]
+    ) -> dict[str, str | StorageToolError] | None:
+        """The manifests read in one run of the tool, or None when the wanted ones are better read one by one."""
+        asked = sum(1 for session in wanted if session.has_manifest_object)
+        stored = sum(1 for session in found if session.has_manifest_object)
+        if asked < 2 or asked < stored * BULK_READ_SHARE:
+            return None
+        return session_manifests.fetch_repository_manifests(
+            self.repository,
+            self.abr_path,
+            on_progress=lambda percent: self.progress(10 + percent * 55 // 100, f"Read {percent}% of the manifests"),
+        )
+
+    def _locks_backups(self) -> bool:
+        """Whether the points to register may be held under Object Lock. A dry run registers none."""
+        if self.dry_run or not is_s3_repository(self.repository):
+            return False
+        try:
+            folder = read_storage_folder_info(self.repository)
+        except StorageToolError as exc:
+            logger.warning("Could not ask repository %s about Object Lock: %s", self.repository.get("name"), exc)
+            return False
+        return str(folder.get("immutability_supported") or "none") != "none"
+
+    def _backup_infos(self, sessions: list[FoundSession]) -> dict[str, dict[str, Any]]:
+        """What info says of the disk backups, from one run of the tool, by name: the exact sizes of older sessions
+        and until when S3 holds them. Empty when neither is needed or the tool cannot answer for all at once."""
+        sizes = any(not exact_capacity_bytes(disk) for session in sessions for _name, disk in _disk_backups(session))
+        if not sessions or not (sizes or self._locks_backups()) or not disk_tool_reads_recursively():
+            return {}
+        self.progress(70, "Reading the disk backups")
+        try:
+            return read_backup_info_tree(
+                self.repository,
+                self.abr_path,
+                on_progress=lambda percent: self.progress(70 + percent // 50, f"Read {percent}% of the disk backups"),
+            )
+        except StorageToolError as exc:
+            # The chains are then checked by the rounded sizes, and the points learn their locks when first asked
+            logger.warning("Could not read the disk backups of repository %s: %s", self.repository.get("name"), exc)
+            return {}
+
+    def _note_object_locks(self, registered: list[_Registered], infos: dict[str, dict[str, Any]]) -> None:
+        """Until when S3 holds each point's disk backups, so their removal waits as before the catalog was lost."""
+        for item in registered:
+            if item.source != SOURCE_MANIFEST:
+                continue
+            ends = [
+                str(infos[name]["retention_till"])
+                for name, _disk in _disk_backups(item.session)
+                if (infos.get(name) or {}).get("retention_till")
+            ]
+            if ends:
+                item.point["immutability_expires_at"] = min(ends).replace("Z", "+00:00")
 
     def _skip(self, session: FoundSession, kind: str, reason: str) -> None:
         self.report["classes"][kind] += 1
@@ -975,12 +1068,15 @@ class Rebuild:
 
         self.progress(10, f"Reading the manifests of {len(to_read)} session(s)")
         read = [session for session in to_read if session.has_manifest_object or session.disk_names]
+        blobs = self._fetch_manifests(read, list(sessions.values()))
+        start = 10 if blobs is None else 65
         read_manifests(
             self.repository,
             read,
             lambda done, total: self.progress(
-                10 + int(60 * done / max(1, total)), f"Read {done} of {total} manifest(s)"
+                start + int((70 - start) * done / max(1, total)), f"Read {done} of {total} manifest(s)"
             ),
+            blobs,
         )
         self.report["manifests_read"] = len(read)
 
@@ -1011,8 +1107,11 @@ class Rebuild:
             readable.append(session)
         self.report["written_under_repository_ids"] = sorted(written_under - {self.repository["id"]})
 
+        infos = self._backup_infos(readable)
+        fill_disk_sizes(readable, infos)
         self.progress(72, "Building the chains")
         self._register_from_manifests(readable, registered, taken)
+        self._note_object_locks(registered, infos)
         for item in registered:
             if item.source == SOURCE_CONFIG_BACKUP:
                 missing = self._missing_disks(item.point, item.session)

@@ -227,9 +227,13 @@ abr repo rebuild --all
 ```
 
 It lists the whole repository with one call of the disk tool and reads the
-manifests of the new sessions, a few at a time (`ALTASTOR_REBUILD_READ_THREADS`,
-4). It writes nothing into the repository, and a second run registers only what
-is still missing.
+manifests of the new sessions with another (`meta_load --recursive`). A third
+(`info --recursive`) gives the exact size of the disks of older sessions, whose
+manifests only round it, and in an S3 repository with Object Lock until when
+each point is held. When only a few sessions of a repository are new, or with a
+disk tool without `--recursive`, the manifests are read one a call, a few at a
+time (`ALTASTOR_REBUILD_READ_THREADS`, 4). The rebuild writes nothing into the
+repository, and a second run registers only what is still missing.
 
 - Every restore point keeps the ID, job ID and session ID its manifest names.
   A session written by 26.11 or earlier, whose manifest names no point ID, gets

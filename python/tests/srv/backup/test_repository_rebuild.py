@@ -168,6 +168,14 @@ class _Rebuild(unittest.TestCase):
             (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         return folder
 
+    def round_sizes(self, folder: Path) -> None:
+        """Leave a session's manifest with the size of its disks in GB alone, as older vSphere sessions have it."""
+        path = folder / "manifest.abrm"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        for disk in manifest["disks"]:
+            disk["capacity_gb"] = round(disk.pop("capacity_bytes") / (1 << 30), 2)
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+
     def rebuild(self, **options: Any) -> dict[str, Any]:
         return catalog_rebuild.rebuild_repository(REPOSITORIES["repo"], **options)
 
@@ -386,6 +394,75 @@ class RebuildFromManifestsTests(_Rebuild):
         self.assertEqual(report["encrypted_chains_without_keys"], [f"backup::{JOB_DAILY}::9500::repo"])
         self.assertEqual(BACKUPS["p-t1"]["encryption_key_id"], 0)
         self.assertTrue(JOBS[JOB_DAILY]["task_parameters"]["encryption_enabled"])
+
+
+class BulkReadTests(_Rebuild):
+    """meta_load --recursive and info --recursive, one run of the tool for all sessions."""
+
+    # A size in GB rounds to 3.0, and its bytes differ from 3 GB
+    SIZE = (3 << 30) + (1 << 20)
+
+    def chain(self) -> tuple[Path, Path]:
+        full = self.session(JOB_DAILY, "t1", "2026-12-01T01:00:00+00:00")
+        incremental = self.session(JOB_DAILY, "t2", "2026-12-02T01:00:00+00:00", parent=("p-t1", "t1"))
+        return full, incremental
+
+    def capacity(self, point_id: str) -> int:
+        return BACKUPS[point_id]["details"]["disks"][0]["capacity_bytes"]
+
+    def test_the_manifests_come_from_one_run_of_the_tool(self) -> None:
+        self.chain()
+
+        report = self.rebuild()
+
+        self.assertEqual(report["registered"]["points"], 2)
+        self.assertEqual((self.tool.trees, self.tool.loaded), ([("meta_load", str(self.root))], []))
+
+    def test_a_tool_without_recursive_reads_loads_each_manifest(self) -> None:
+        self.chain()
+        self.tool.recursive = False
+
+        report = self.rebuild()
+
+        self.assertEqual(report["registered"]["points"], 2)
+        self.assertEqual((self.tool.trees, len(self.tool.loaded)), ([], 2))
+
+    def test_disks_of_older_sessions_get_their_exact_size_from_their_backups(self) -> None:
+        for folder in self.chain():
+            self.round_sizes(folder)
+        for task_id in ("t1", "t2"):
+            self.tool.infos[f"{JOB_DAILY}/9500/{task_id}/scsi0"] = {"sectors": self.SIZE // 512, "sector_size": 512}
+
+        report = self.rebuild()
+
+        self.assertIn(("info", str(self.root)), self.tool.trees)
+        self.assertEqual((self.capacity("p-t1"), self.capacity("p-t2")), (self.SIZE, self.SIZE))
+        self.assertEqual(report["broken_links"], [])
+
+    def test_an_exact_size_links_to_a_parent_that_has_the_rounded_one(self) -> None:
+        full, _incremental = self.chain()
+        self.round_sizes(full)
+        self.tool.recursive = False
+
+        report = self.rebuild()
+
+        self.assertEqual(BACKUPS["p-t2"]["parent_point_id"], "p-t1")
+        self.assertEqual(report["broken_links"], [])
+
+    def test_points_in_a_locked_s3_repository_learn_until_when_they_are_held(self) -> None:
+        REPOSITORIES["repo"] = {"id": "repo", "name": "Main", "type": "s3", "s3": {"bucket": "abr"}}
+        self.tool.bucket_root = self.root
+        self.tool.object_lock = "compliance"
+        self.chain()
+        for task_id, until in (("t1", "2027-01-01T00:00:00Z"), ("t2", "2027-01-02T00:00:00Z")):
+            self.tool.infos[f"{JOB_DAILY}/9500/{task_id}/scsi0"] = {"retention_till": until}
+
+        self.rebuild()
+
+        self.assertEqual(
+            [point["immutability_expires_at"] for point in self.points()],
+            ["2027-01-01T00:00:00+00:00", "2027-01-02T00:00:00+00:00"],
+        )
 
 
 class RecoveredJobTests(_Rebuild):

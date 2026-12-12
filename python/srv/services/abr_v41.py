@@ -10104,11 +10104,15 @@ def _sessions_under(repository: dict[str, Any], abr_path: str, label: str) -> li
     return sessions
 
 
-def _read_import_manifest(repository: dict[str, Any], session: _ImportSession) -> None:
+def _read_import_manifest(
+    repository: dict[str, Any], session: _ImportSession, blobs: dict[str, str | StorageToolError] | None = None
+) -> None:
     from python.srv.services import session_manifests
 
     try:
-        session.manifest = session_manifests.load_repository_manifest(repository, session.abr_path)
+        session.manifest = session_manifests.load_repository_manifest(
+            repository, session.abr_path, fetched=session_manifests.fetched_manifest(blobs, session.relative)
+        )
     except session_manifests.ManifestNotFound:
         session.error = f"{session.label} holds disk backups but no manifest, so it cannot be imported"
         return
@@ -10285,6 +10289,8 @@ def import_backup_request(*, path_value: str, repo_name: str | None = None, repo
     A session folder imports that session and answers its chain. Any other folder, a repository root or a job's or
     VM's folder, imports every session under it, oldest first, so each incremental joins its full's chain.
     """
+    from python.srv.services import session_manifests
+
     repository = stored_repository(name=repo_name, record_id=repo_id)
     abr_path, label = _import_location(repository, path_value)
     _ensure(
@@ -10302,8 +10308,9 @@ def import_backup_request(*, path_value: str, repo_name: str | None = None, repo
         f"No backup session is found under {label}: a session is a folder that holds a manifest or a disk backup",
         path=label,
     )
+    blobs = session_manifests.fetch_repository_manifests(repository, abr_path) if len(sessions) > 1 else None
     for session in sessions:
-        _read_import_manifest(repository, session)
+        _read_import_manifest(repository, session, blobs)
     single = len(sessions) == 1 and sessions[0].relative == ""
     found = {session.abr_path: session for session in sessions}
     if single:

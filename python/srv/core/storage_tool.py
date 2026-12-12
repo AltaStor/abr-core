@@ -55,6 +55,8 @@ SOURCE_NAMES_OPTION = "--source-names"
 MANIFEST_BACKUP_NAME = "manifest"
 # Room for the names of some 200,000 sessions in one listing
 LISTING_CAPTURE_BYTES = 64 * 1024 * 1024
+# One run of the tool reads every name of a repository, so it gets far longer than a single read
+BULK_READ_TIMEOUT_SECONDS = 3600
 _ABSENT_DATA_OBJECT_EXTENSIONS = (".abrd", ".abri")
 _RETENTION_REFUSAL = re.compile(r"^(?:error:\s*)?putObjectRetention: '(?P<key>[^']*)': (?P<code>[A-Za-z]+):", re.IGNORECASE)
 _RETENTION_SUMMARY = re.compile(r"^(?:error:\s*)?failed to update the retention of backup ", re.IGNORECASE)
@@ -873,6 +875,97 @@ def list_repository_names(
     backups = [str(name) for name in document.get("backups") or [] if str(name)]
     metadata = [str(name) for name in document.get("metadata") or [] if str(name)]
     return backups, metadata
+
+
+def disk_tool_reads_recursively(tool_path: Path | None = None) -> bool:
+    """Whether meta_load and info take --recursive and answer for every name under a folder in one run."""
+    return _disk_tool_help_mentions(tool_path, "meta_load", "--recursive") and _disk_tool_help_mentions(
+        tool_path, "info", "--recursive"
+    )
+
+
+def _read_entries(
+    args: list[str],
+    *,
+    timeout: int,
+    on_progress: Callable[[int], None] | None,
+    tool_path: Path | None,
+) -> list[dict[str, Any]]:
+    """The entries of a --recursive command, which writes one JSON object a line into a file of the server's own."""
+    with tempfile.TemporaryDirectory(prefix="abr-entries-") as folder:
+        target = Path(folder) / "entries.jsonl"
+        command = [args[0], "--json", "--recursive", *args[1:], "--target", str(target)]
+        completed = run_disk_tool(
+            command,
+            tool_path=tool_path,
+            timeout=timeout,
+            on_progress=(lambda percent, _block: on_progress(percent)) if on_progress else None,
+            progress_poll_seconds=VERIFY_PROGRESS_POLL_SECONDS if on_progress else None,
+        )
+        document = parse_disk_tool_result(completed, command)
+        entries: list[dict[str, Any]] = []
+        try:
+            with target.open(encoding="utf-8", errors="replace") as lines:
+                for line in lines:
+                    entries.append(json.loads(line))
+        except (OSError, ValueError) as exc:
+            raise StorageToolError(f"the entries the backup tool wrote cannot be read: {exc}") from exc
+    if len(entries) != document.get("count") or not all(isinstance(entry, dict) for entry in entries):
+        raise StorageToolError(f"the backup tool wrote {len(entries)} of {document.get('count')} entries")
+    return entries
+
+
+def load_metadata_tree(
+    repository: dict[str, Any],
+    abr_path: str | None,
+    name: str,
+    *,
+    timeout: int = BULK_READ_TIMEOUT_SECONDS,
+    on_progress: Callable[[int], None] | None = None,
+    tool_path: Path | None = None,
+) -> dict[str, str | StorageToolError]:
+    """The metadata blobs called name in every folder under abr_path, read in one run of the tool.
+
+    Answers by folder, relative to abr_path, the text of the blob, or MetadataNotFound for one that is gone since the
+    listing, or StorageToolError for one that cannot be read.
+    """
+    blobs: dict[str, str | StorageToolError] = {}
+    for entry in _read_entries(
+        ["meta_load", "--name", name, *disk_tool_storage_args(repository, abr_path=abr_path)],
+        timeout=timeout,
+        on_progress=on_progress,
+        tool_path=tool_path,
+    ):
+        folder = str(entry.get("name") or "").rpartition("/")[0]
+        metadata = entry.get("metadata")
+        if entry.get("status") == "ok" and isinstance(metadata, str):
+            blobs[folder] = metadata
+        elif entry.get("status") == "not_found":
+            blobs[folder] = MetadataNotFound(f"no metadata called {name} is stored in {folder or 'the folder'}")
+        else:
+            blobs[folder] = StorageToolError(str(entry.get("error") or "it cannot be read"))
+    return blobs
+
+
+def read_backup_info_tree(
+    repository: dict[str, Any],
+    abr_path: str | None,
+    *,
+    timeout: int = BULK_READ_TIMEOUT_SECONDS,
+    on_progress: Callable[[int], None] | None = None,
+    tool_path: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """What info says of every backup under abr_path, by its name relative to abr_path, from one run of the tool.
+
+    A backup that cannot be read has the reason under error and no other field of its own.
+    """
+    entries = _read_entries(
+        ["info", *disk_tool_storage_args(repository, abr_path=abr_path)],
+        timeout=timeout,
+        on_progress=on_progress,
+        tool_path=tool_path,
+    )
+    return {str(entry.get("name") or ""): entry for entry in entries}
 
 
 def verify_disk_tool_backup(

@@ -18,7 +18,7 @@ import json
 import logging
 import threading
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from pymongo.errors import PyMongoError
@@ -29,9 +29,11 @@ from python.srv.core.storage_tool import (
     MetadataNotFound,
     StorageToolError,
     apply_repository_immutability,
+    disk_tool_reads_recursively,
     extract_s3_config,
     is_s3_repository,
     load_metadata,
+    load_metadata_tree,
     normalize_s3_prefix,
     save_metadata,
 )
@@ -447,20 +449,55 @@ def _legacy_manifest(path: Path) -> dict[str, Any]:
     return _parse(text, str(path))
 
 
+def fetch_repository_manifests(
+    repository: dict[str, Any], abr_path: str, *, on_progress: Callable[[int], None] | None = None
+) -> dict[str, str | StorageToolError] | None:
+    """The manifest.abrm of every session folder under abr_path from one run of the tool, by folder relative to it.
+
+    None when they have to be read one by one: with a tool that does not take meta_load --recursive, or when the run
+    failed as a whole.
+    """
+    if not disk_tool_reads_recursively():
+        return None
+    try:
+        return load_metadata_tree(repository, abr_path, MANIFEST_BACKUP_NAME, on_progress=on_progress)
+    except StorageToolError as exc:
+        logger.warning("Could not read the manifests under %s in one run, reading them one by one: %s", abr_path, exc)
+        return None
+
+
+def fetched_manifest(blobs: dict[str, str | StorageToolError] | None, folder: str) -> str | StorageToolError | None:
+    """What fetch_repository_manifests() answered for one session folder, as load_repository_manifest() takes it.
+
+    A folder it names no manifest for has no manifest.abrm.
+    """
+    if blobs is None:
+        return None
+    return blobs.get(folder, MetadataNotFound(f"no {MANIFEST_BACKUP_NAME}.abrm is stored in {folder or 'the folder'}"))
+
+
 def load_repository_manifest(
-    repository: dict[str, Any], abr_path: str, *, legacy_path: str = "", tool_path: Path | None = None
+    repository: dict[str, Any],
+    abr_path: str,
+    *,
+    legacy_path: str = "",
+    tool_path: Path | None = None,
+    fetched: str | StorageToolError | None = None,
 ) -> dict[str, Any]:
     """A session's manifest as the repository holds it.
 
     manifest.abrm through the tool first. Only when the tool reports that there is none, the manifest.json of a
     session written by 26.11 or earlier: legacy_path, or the one in the session folder of a file repository. That
-    file is read and never written.
+    file is read and never written. fetched is what the tool already answered for manifest.abrm, when it was read
+    along with those of other sessions.
     """
     try:
-        return _parse(
-            load_metadata(repository, abr_path, MANIFEST_BACKUP_NAME, tool_path=tool_path),
-            f"{abr_path}/{MANIFEST_BACKUP_NAME}.abrm",
-        )
+        if isinstance(fetched, StorageToolError):
+            raise fetched
+        text = fetched
+        if text is None:
+            text = load_metadata(repository, abr_path, MANIFEST_BACKUP_NAME, tool_path=tool_path)
+        return _parse(text, f"{abr_path}/{MANIFEST_BACKUP_NAME}.abrm")
     except MetadataNotFound:
         pass
     except StorageToolError as exc:

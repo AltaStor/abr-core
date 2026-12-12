@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 
-"""A stand-in for the disk tool's listing and metadata commands, on folders of this machine.
+"""A stand-in for the disk tool's listing, metadata and info commands, on folders of this machine.
 
 It answers list --recursive --metadata and meta_load the way the tool does: a name holds a backup when its .abri
-is there and metadata when its .abrm is there, and a missing blob is reported as not found. An S3 repository's
-bucket is a folder of its own here, and its key prefixes are paths under it.
+is there and metadata when its .abrm is there, and a missing blob is reported as not found. meta_load --recursive
+and info --recursive answer for every name under a folder, unless the fake stands for a tool without them.
+An S3 repository's bucket is a folder of its own here, and its key prefixes are paths under it.
 """
 
 from __future__ import annotations
@@ -19,11 +20,17 @@ from python.srv.core.storage_tool import MetadataNotFound, StorageToolError, is_
 
 
 class FakeDiskTool:
-    def __init__(self, bucket_root: Path | None = None) -> None:
+    def __init__(self, bucket_root: Path | None = None, *, recursive: bool = True) -> None:
         self.bucket_root = bucket_root
+        self.recursive = recursive
         self.listed: list[str] = []
         self.loaded: list[str] = []
         self.saved: dict[str, str] = {}
+        # The folders whose names one call read, by command
+        self.trees: list[tuple[str, str]] = []
+        # What info says of a backup, by its name under the folder asked for
+        self.infos: dict[str, dict[str, Any]] = {}
+        self.object_lock = "none"
 
     def folder(self, repository: dict[str, Any], abr_path: str | None) -> Path:
         if is_s3_repository(repository):
@@ -62,6 +69,26 @@ class FakeDiskTool:
         except OSError as exc:
             raise StorageToolError(f"failed to open file '{path}': {exc.strerror}") from exc
 
+    def load_tree(
+        self, repository: dict[str, Any], abr_path: str | None, name: str, **_kwargs: Any
+    ) -> dict[str, str | StorageToolError]:
+        base = self.folder(repository, abr_path)
+        self.trees.append(("meta_load", str(base)))
+        blobs: dict[str, str | StorageToolError] = {}
+        for path in sorted(base.rglob(f"{name}.abrm")):
+            folder = "/".join(path.parent.relative_to(base).parts)
+            try:
+                blobs[folder] = path.read_text(encoding="utf-8")
+            except OSError as exc:
+                blobs[folder] = StorageToolError(f"failed to open file '{path}': {exc.strerror}")
+        return blobs
+
+    def info_tree(self, repository: dict[str, Any], abr_path: str | None, **_kwargs: Any) -> dict[str, dict[str, Any]]:
+        base = self.folder(repository, abr_path)
+        self.trees.append(("info", str(base)))
+        names = [path.relative_to(base).with_suffix("").as_posix() for path in sorted(base.rglob("*.abri"))]
+        return {name: {"name": name, "status": "ok", **self.infos.get(name, {})} for name in names}
+
     def save(self, repository: dict[str, Any], abr_path: str | None, name: str, text: str, **_kwargs: Any) -> None:
         path = self.folder(repository, abr_path) / f"{name}.abrm"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -72,10 +99,17 @@ class FakeDiskTool:
     def installed(self):
         """The fake in place of the tool for the import, the rebuild, the manifest loader and the manifest writer."""
         # Looked up at each call, so a test can patch one of them on the fake
+        manifests = "python.srv.services.session_manifests"
+        rebuild = "python.srv.services.catalog_rebuild"
         with (
             patch("python.srv.services.abr_v41.list_repository_names", lambda *a, **kw: self.list_names(*a, **kw)),
             patch("python.srv.services.catalog_rebuild.list_repository_names", lambda *a, **kw: self.list_names(*a, **kw)),
             patch("python.srv.services.session_manifests.load_metadata", lambda *a, **kw: self.load(*a, **kw)),
             patch("python.srv.services.session_manifests.save_metadata", lambda *a, **kw: self.save(*a, **kw)),
+            patch(f"{manifests}.disk_tool_reads_recursively", lambda: self.recursive),
+            patch(f"{manifests}.load_metadata_tree", lambda *a, **kw: self.load_tree(*a, **kw)),
+            patch(f"{rebuild}.disk_tool_reads_recursively", lambda: self.recursive),
+            patch(f"{rebuild}.read_backup_info_tree", lambda *a, **kw: self.info_tree(*a, **kw)),
+            patch(f"{rebuild}.read_storage_folder_info", lambda *a, **kw: {"immutability_supported": self.object_lock}),
         ):
             yield self

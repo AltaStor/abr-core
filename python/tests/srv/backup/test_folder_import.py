@@ -80,6 +80,17 @@ class FolderImportTests(unittest.TestCase):
         self.assertEqual(len(result["backup_ids"]), 2)
         self.assertTrue(all(entry["result"] == "imported" and entry["restore_point_id"] and entry["backup_id"] for entry in result["sessions"]))
         self.assertEqual([Path(entry["path"]).name for entry in result["sessions"][:2]], ["z-full", "z-full"])
+        # One run of the tool looked for every manifest.abrm, and none of these sessions has one to load again
+        self.assertEqual((self.tool.trees, self.tool.loaded), ([("meta_load", str(self.root))], []))
+
+    def test_a_tool_that_reads_one_blob_a_run_imports_the_same_sessions(self) -> None:
+        self._two_vms()
+        self.tool.recursive = False
+
+        result = abr_v41.import_backup_request(path_value=str(self.root), repo_id="new")
+
+        self.assertEqual(result["imported"], 6)
+        self.assertEqual((self.tool.trees, len(self.tool.loaded)), ([], 6))
 
     def test_a_vm_folder_imports_that_vm_only(self) -> None:
         self._two_vms()

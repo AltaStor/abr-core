@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -80,6 +81,47 @@ class LoadingMetadataTests(unittest.TestCase):
         with patch.object(storage_tool, "run_disk_tool", return_value=completed) as run:
             self.assertEqual(storage_tool.load_metadata(LOCAL, "/srv/repo/t1", "manifest"), '{"a": 1}')
         self.assertEqual(run.call_args.args[0][:4], ["meta_load", "--json", "--name", "manifest"])
+
+
+class RecursiveReadTests(unittest.TestCase):
+    def tool_writes(self, entries: list[dict], count: int | None = None) -> Any:
+        """A run of the tool that writes entries into its --target file and reports them."""
+
+        def run(command: list[str], **_kwargs: Any) -> CompletedProcess:
+            target = Path(command[command.index("--target") + 1])
+            target.write_text("".join(f"{json.dumps(entry)}\n" for entry in entries), encoding="utf-8")
+            document = {"command": command[0], "status": "ok", "count": len(entries) if count is None else count}
+            return CompletedProcess(command, 0, f"100%\n{json.dumps(document)}", "")
+
+        return patch.object(storage_tool, "run_disk_tool", side_effect=run)
+
+    def test_each_folder_gets_its_blob_or_the_reason_it_has_none(self) -> None:
+        entries = [
+            {"name": "j/v/t1/manifest", "status": "ok", "metadata": '{"a": 1}'},
+            {"name": "j/v/t2/manifest", "status": "not_found"},
+            {"name": "manifest", "status": "error", "error": "Permission denied"},
+        ]
+        with self.tool_writes(entries) as run:
+            blobs = storage_tool.load_metadata_tree(LOCAL, "/srv/repo", "manifest")
+
+        self.assertEqual(blobs["j/v/t1"], '{"a": 1}')
+        self.assertIsInstance(blobs["j/v/t2"], MetadataNotFound)
+        self.assertNotIsInstance(blobs[""], MetadataNotFound)
+        self.assertEqual(str(blobs[""]), "Permission denied")
+        command = run.call_args.args[0]
+        self.assertEqual(command[:5], ["meta_load", "--json", "--recursive", "--name", "manifest"])
+        self.assertFalse(Path(command[command.index("--target") + 1]).exists())
+
+    def test_the_info_of_each_backup_is_given_by_its_name(self) -> None:
+        with self.tool_writes([{"name": "j/v/t1/scsi0", "status": "ok", "sectors": 8}]) as run:
+            infos = storage_tool.read_backup_info_tree(S3, "lab")
+
+        self.assertEqual(infos["j/v/t1/scsi0"]["sectors"], 8)
+        self.assertEqual(run.call_args.args[0][:3], ["info", "--json", "--recursive"])
+
+    def test_a_file_that_does_not_hold_every_entry_is_an_error(self) -> None:
+        with self.tool_writes([{"name": "a", "status": "ok"}], count=2), self.assertRaises(StorageToolError):
+            storage_tool.read_backup_info_tree(LOCAL, "/srv/repo")
 
 
 class ListingNamesTests(unittest.TestCase):
