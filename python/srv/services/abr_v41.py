@@ -21,7 +21,7 @@ import unicodedata
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, time, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from typing import Any, Callable, Iterable
 from urllib.parse import urlencode, urlparse
@@ -76,6 +76,7 @@ from python.srv.core.secure_archive import (
 )
 from python.srv.core.storage_tool import (
     IMMUTABILITY_MODES,
+    IMMUTABILITY_PROBE_FOLDER,
     IMMUTABILITY_RETENTION_SCOPES,
     MANIFEST_BACKUP_NAME,
     STORAGE_LAYOUT_BY_ID,
@@ -88,13 +89,13 @@ from python.srv.core.storage_tool import (
     disk_tool_supports_retention_till,
     condense_disk_tool_message,
     extract_s3_config,
-    hydrate_manifest_via_disk_tool,
     immutability_is_enabled,
     immutability_rank,
     is_abr_repository,
     is_file_repository,
     is_s3_repository,
     list_disk_tool_backups,
+    list_repository_names,
     SECRET_MASK,
     mask_credential_fields,
     normalize_immutability_config,
@@ -109,12 +110,12 @@ from python.srv.core.storage_tool import (
     s3_block_generation_days,
     s3_endpoint_connect_error,
     sanitize_s3_config,
-    session_data_folder,
     verify_disk_tool_backup,
 )
 from python.srv.core.share_accounts import missing_hosts_account
 from python.srv.core.time_zones import load_zone
 from python.srv.core.utils import utc_now
+from python.srv.services import config_backups
 from python.srv.services.inventory_management import (
     INVENTORY_KIND_BY_TYPE,
     EsxHostInClusterError,
@@ -303,7 +304,7 @@ EXECUTION_REASONS = (
     "VmConfigurationChanged",
     "DamagedChain",
 )
-JOB_TYPES = ("backup", "backup-copy", "replication")
+JOB_TYPES = ("backup", "backup-copy", "replication", "config-backup")
 BACKUP_KEEPING_JOB_TYPES = ("backup", "backup-copy")
 COPY_SHARED_KEYS = ("source_job", "source_job_id")
 COPY_JOB_FIELDS = (
@@ -1190,6 +1191,7 @@ def _jobs_referencing_repository_id(repository_id: str) -> list[dict[str, Any]]:
         {"id": job["id"], "name": job["name"]}
         for job in normalized_job_records()
         if str(job.get("repo_id") or "") == repository_id
+        or repository_id in ((job.get("config_backup") or {}).get("repository_ids") or [])
     ]
     linked_jobs.sort(key=lambda item: (str(item.get("name") or "").lower(), str(item.get("id") or "")))
     return linked_jobs
@@ -3010,6 +3012,12 @@ def resolve_repository(name: str | None = None, record_id: str | None = None) ->
     return normalize_repository_record(resolve_selector(catalog_records(REPOSITORIES), name=name, record_id=record_id, label="Repository"))
 
 
+def stored_repository(name: str | None = None, record_id: str | None = None) -> dict[str, Any]:
+    """A repository as the catalog stores it, with the credentials the disk tool needs, which the normalized record
+    leaves out."""
+    return dict(resolve_selector(catalog_records(REPOSITORIES), name=name, record_id=record_id, label="Repository"))
+
+
 def _default_repository_for_job() -> dict[str, Any]:
     for record in catalog_records(REPOSITORIES):
         metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
@@ -4732,11 +4740,19 @@ def rescan_repository(record_id: str) -> dict[str, Any]:
     }
     unknown = sessions_not_in_catalog(repository)
     if unknown:
+        _, where = _import_location(repository, "")
+        path_option = repository.get("path") if not is_s3_repository(repository) else '""'
         result["sessions_not_in_catalog"] = len(unknown)
         result["import_hint"] = (
-            f"{len(unknown)} backup session folder(s) under {repository.get('path')} are not in the catalog; "
-            f'register them with: abr backup import --path {repository.get("path")} --repo "{payload["name"]}"'
+            f"{len(unknown)} backup session folder(s) under {where} are not in the catalog; "
+            f'register them with: abr backup import --path {path_option} --repo "{payload["name"]}"'
         )
+    from python.srv.services import session_manifests
+
+    # Manifests the repository did not take when their sessions ended are saved from the catalog's copies
+    pending = session_manifests.save_pending_manifests(repository)
+    if pending["saved"] or pending["failed"]:
+        result["pending_manifests"] = pending
     return result
 
 
@@ -4932,6 +4948,8 @@ def normalize_job_record(record: dict[str, Any]) -> dict[str, Any]:
         item["copy_window"] = [rule for rule in item.get("copy_window") or [] if isinstance(rule, dict)]
     if item["job_type"] == replication_service.REPLICATION_JOB_TYPE:
         replication_service.normalize_replication_fields(item)
+    if item["job_type"] == config_backups.JOB_TYPE:
+        config_backups.normalize_config_backup_fields(item)
     raw_schedule = item.get("schedule") if isinstance(item.get("schedule"), dict) else None
     if raw_schedule is None and isinstance(metadata.get("schedule"), dict):
         raw_schedule = metadata.get("schedule")
@@ -5417,6 +5435,7 @@ def job_to_dto(job: dict[str, Any]) -> dict[str, Any]:
         "backup_copy": copy_job_view(normalized) if normalized["job_type"] == "backup-copy" else None,
         "retry": backup_retries.retry_view(normalized) if normalized["job_type"] == "backup" else None,
         "replication": replication_service.replication_view(normalized) if normalized["job_type"] == replication_service.REPLICATION_JOB_TYPE else None,
+        "config_backup": config_backups.config_backup_view(normalized) if normalized["job_type"] == config_backups.JOB_TYPE else None,
         "schedule": _schedule_dto(normalized.get("schedule")),
         "schedule_summary": normalized.get("schedule_summary"),
         "enabled": bool(normalized.get("enabled")),
@@ -5973,6 +5992,47 @@ def create_replication_job(payload: dict[str, Any]) -> dict[str, Any]:
     return job_to_dto(_persist_canonical_job(job))
 
 
+def create_config_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
+    """A job that exports the catalog into the root of its repositories on its schedule, keeping two copies."""
+    name = str(payload.get("name") or "")
+    raw_schedule = payload.get("schedule")
+    schedule = _schedule_from_request(raw_schedule) if raw_schedule not in (None, "") else None
+    schedule_runs = isinstance(schedule, dict) and bool(schedule.get("enabled", True))
+    job_enabled = bool(payload.get("enabled", True)) if not isinstance(schedule, dict) else schedule_runs
+    description = str(payload.get("description") or "").strip()
+    _ensure(bool(name.strip()), 422, "invalid_job", "Job name is required")
+    _ensure_ascii_name(name, field="Job name", code="invalid_job")
+    _ensure_description_text(description, field="Job description", code="invalid_job")
+    _ensure(
+        not any(str(existing.get("name") or "").lower() == name.lower() for existing in catalog_records(JOBS)),
+        409,
+        "job_name_exists",
+        "Job name already exists",
+        name=name,
+    )
+    now = utc_now()
+    job = {
+        "id": str(uuid4()),
+        "name": name,
+        "job_type": config_backups.JOB_TYPE,
+        "schedule": schedule,
+        "description": description,
+        "task_parameters": {},
+        "storage_layout": STORAGE_LAYOUT_BY_ID,
+        "enabled": job_enabled,
+        "status": "active" if job_enabled else "disabled",
+        "created_at": now,
+        "updated_at": now,
+        "next_incremental_run_at": (
+            schedule_next_run(schedule, after=_parse_dt(now)).isoformat() if schedule and schedule_runs else None
+        ),
+        "last_run_at": None,
+        "last_session_id": None,
+    }
+    config_backups.apply_config_backup_settings(job, payload, creating=True)
+    return job_to_dto(_persist_canonical_job(job))
+
+
 def create_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
     name = str(payload.get("name") or "")
     source_job = resolve_job(
@@ -6222,6 +6282,22 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         _ensure_description_text(description, field="Job description", code="invalid_job")
         updated["description"] = description
         changed = True
+    if updated["job_type"] == config_backups.JOB_TYPE:
+        foreign = sorted(
+            key
+            for key, value in payload.items()
+            if value is not None and key not in config_backups.EDITABLE_FIELDS
+        )
+        _ensure(
+            not foreign,
+            422,
+            "invalid_job",
+            f"{', '.join(foreign)} do not apply to config-backup job {updated.get('name')}: it takes a schedule, "
+            "its repositories and its password",
+        )
+        changed = config_backups.apply_config_backup_settings(updated, payload, creating=False) or changed
+        with CATALOG_LOCK:
+            return _finish_job_edit(updated, payload, changed, was_enabled)
     if any(key in payload and (key == "verify_schedule" or payload[key] is not None) for key in VERIFY_SETTING_KEYS):
         _ensure(
             updated["job_type"] in BACKUP_KEEPING_JOB_TYPES,
@@ -6533,12 +6609,9 @@ def _encryption_differs_from_point(job: dict[str, Any], point: dict[str, Any]) -
 
 
 def _point_manifest(point: dict[str, Any]) -> dict[str, Any]:
-    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-    try:
-        payload = json.loads(Path(str(artifact.get("manifest_path") or "")).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
+    from python.srv.services import session_manifests
+
+    return session_manifests.point_manifest(point)
 
 
 def _chain_base_mismatches(job_id: str, vm_id: str, repository_id: str | None) -> list[str]:
@@ -6790,11 +6863,12 @@ def bind_backup_parent(task: dict[str, Any]) -> dict[str, Any]:
             job_id, str(task.get("resource_external_id") or ""), str(job.get("repo_id") or "") or None
         )
     if previous is not None:
-        from python.srv.services.backup_catalog import _load_backup_manifest_payload
+        from python.srv.services import session_manifests
 
         origin = previous.get("origin") if isinstance(previous.get("origin"), dict) else {}
         artifact = previous.get("artifact") if isinstance(previous.get("artifact"), dict) else {}
-        _load_backup_manifest_payload(previous, artifact)
+        # The catalog keeps the parent's manifest from now on, recovered from the repository once if it lacks it
+        session_manifests.point_manifest(previous)
         binding = {
             "parent_point_id": str(previous.get("id") or "") or None,
             "parent_task_id": str(origin.get("task_id") or "") or None,
@@ -9887,101 +9961,218 @@ def delete_backup_chain(
     return result
 
 
-def _manifest_parent_path(payload: dict[str, Any]) -> str:
-    candidates = [payload.get("parent_manifest_path")]
-    candidates += [disk.get("parent_manifest_path") for disk in payload.get("disks") or [] if isinstance(disk, dict)]
-    return next((str(value).strip() for value in candidates if str(value or "").strip()), "")
+# ---- importing session folders --------------------------------------------------------------------------------------
+#
+# Sessions are found and read through the disk tool alone, in file and S3 repositories alike: list --recursive
+# --metadata names every backup and metadata object under a folder, and a session is a folder that holds a manifest
+# or a disk backup. Its manifest is manifest.abrm, or the manifest.json of a session written by 26.11 and earlier
+# when the tool reports that there is no manifest.abrm.
+
+# Folders that hold no backup session: the server's own metadata, and the probes of repository checks
+_NOT_SESSION_FOLDERS = (".abr-catalog", IMMUTABILITY_PROBE_FOLDER)
+_LOCK_PROBE_PREFIX = "abr-lock-check-"
 
 
-def _previous_session_folder(manifest_path: Path, created_at: str) -> Path | None:
-    earlier: list[tuple[str, Path]] = []
-    for sibling in manifest_path.parent.parent.iterdir():
-        candidate = sibling / "manifest.json"
-        if sibling == manifest_path.parent or not candidate.is_file():
+class _ImportSession:
+    """One session folder found under the import path, with its manifest once it is read."""
+
+    def __init__(self, relative: str, abr_path: str, label: str) -> None:
+        self.relative = relative
+        self.abr_path = abr_path
+        self.label = label
+        self.manifest: dict[str, Any] | None = None
+        self.legacy_path = ""
+        self.error = ""
+
+    @property
+    def created_at(self) -> str:
+        return str((self.manifest or {}).get("created_at") or "")
+
+
+def _import_location(repository: dict[str, Any], path_value: str) -> tuple[str, str]:
+    """Where to look for sessions: the folder the disk tool takes, and how to name it in messages.
+
+    A file repository takes a folder of this server, a path relative to the repository or an absolute one. An S3
+    repository takes a key prefix relative to the repository's own prefix; an empty path is the whole repository.
+    """
+    value = str(path_value or "").strip()
+    for name in ("manifest.json", f"{MANIFEST_BACKUP_NAME}.abrm"):
+        if value.rstrip("/").endswith(f"/{name}") or value == name:
+            value = value.rstrip("/")[: -len(name)].rstrip("/")
+    if is_s3_repository(repository):
+        relative = value.replace("\\", "/").strip("/")
+        prefix = normalize_s3_prefix(extract_s3_config(repository).get("prefix"))
+        if prefix and (relative == prefix or relative.startswith(f"{prefix}/")):
+            relative = relative[len(prefix) :].strip("/")
+        abr_path = "/".join(part for part in (prefix, relative) if part)
+        bucket = str(extract_s3_config(repository).get("bucket") or "")
+        return abr_path, f"s3://{bucket}/{abr_path}".rstrip("/")
+    root = str(repository.get("path") or "")
+    folder = Path(value).expanduser() if value else Path(root)
+    if not folder.is_absolute():
+        folder = Path(root) / folder
+    return str(folder), str(folder)
+
+
+def _is_session_folder_name(relative: str) -> bool:
+    parts = [part for part in relative.split("/") if part]
+    if any(part in _NOT_SESSION_FOLDERS for part in parts):
+        return False
+    return not any(part.startswith(_LOCK_PROBE_PREFIX) for part in parts)
+
+
+def _sessions_under(repository: dict[str, Any], abr_path: str, label: str) -> list[_ImportSession]:
+    """The session folders the disk tool lists under abr_path: those that hold a manifest or a disk backup."""
+    try:
+        backups, metadata = list_repository_names(repository, abr_path, recursive=True)
+    except StorageToolError as exc:
+        raise api_error(
+            422, "invalid_import", f"The sessions under {label} cannot be listed: {exc}", path=label
+        ) from exc
+    folders: set[str] = set()
+    for name in [*backups, *metadata]:
+        folder, _, leaf = name.rpartition("/")
+        if name in metadata and leaf != MANIFEST_BACKUP_NAME and name not in backups:
+            # Metadata of its own, such as diagnostics, a marker or a configuration backup, makes no session
             continue
-        try:
-            made = str(json.loads(candidate.read_text(encoding="utf-8")).get("created_at") or "")
-        except (OSError, ValueError):
+        if _is_session_folder_name(folder):
+            folders.add(folder)
+    sessions = []
+    for relative in sorted(folders):
+        session_path = f"{abr_path.rstrip('/')}/{relative}" if relative else abr_path
+        session_label = f"{label.rstrip('/')}/{relative}" if relative else label
+        sessions.append(_ImportSession(relative, session_path, session_label))
+    return sessions
+
+
+def _read_import_manifest(repository: dict[str, Any], session: _ImportSession) -> None:
+    from python.srv.services import session_manifests
+
+    try:
+        session.manifest = session_manifests.load_repository_manifest(repository, session.abr_path)
+    except session_manifests.ManifestNotFound:
+        session.error = f"{session.label} holds disk backups but no manifest, so it cannot be imported"
+        return
+    except session_manifests.ManifestUnreadable as exc:
+        session.error = str(exc)
+        return
+    if not is_s3_repository(repository) and not session.manifest.get("point_id"):
+        legacy = Path(session.abr_path) / "manifest.json"
+        if session.manifest.get("format_version") in (None, 1) and legacy.is_file():
+            session.legacy_path = str(legacy)
+
+
+def _same_folder(repository: dict[str, Any], first: str, second: str) -> bool:
+    if not first or not second:
+        return False
+    if is_s3_repository(repository):
+        return normalize_s3_prefix(first) == normalize_s3_prefix(second)
+    try:
+        return Path(first).resolve() == Path(second).resolve()
+    except OSError:
+        return first.rstrip("/") == second.rstrip("/")
+
+
+def _imported_point_at(repository: dict[str, Any], abr_path: str) -> dict[str, Any] | None:
+    from python.srv.services.session_manifests import point_storage_folder
+
+    for point in normalized_backup_points():
+        if str(point.get("repository_id") or "") != str(repository.get("id") or ""):
             continue
-        if made and made < created_at:
-            earlier.append((made, sibling))
-    return max(earlier)[1] if earlier else None
+        if point.get("status") in POINTS_LEAVING:
+            continue
+        if _same_folder(repository, point_storage_folder(point, repository), abr_path):
+            return point
+    return None
 
 
-def _imported_parent_point(payload: dict[str, Any], manifest_path: Path, repository: dict[str, Any], vm_id: str) -> dict[str, Any]:
-    recorded = _manifest_parent_path(payload)
-    parent_folder = (
-        manifest_path.parent.parent / Path(recorded).parent.name
-        if recorded
-        else _previous_session_folder(manifest_path, str(payload.get("created_at") or ""))
-    )
+def _manifest_parent_folder(repository: dict[str, Any], session: _ImportSession) -> str:
+    """The folder of the session an incremental names as its parent, where the import found it."""
+    manifest = session.manifest or {}
+    chain_folder = session.abr_path.rstrip("/").rpartition("/")[0]
+    parent_session = str(manifest.get("parent_session") or "").strip("/")
+    if parent_session:
+        own = str(manifest.get("session") or "").strip("/")
+        # A session written into the same tree names its parent relative to the same root
+        if own and session.abr_path.rstrip("/").endswith(own):
+            root = session.abr_path.rstrip("/")[: -len(own)].rstrip("/")
+            return f"{root}/{parent_session}" if root else parent_session
+        return f"{chain_folder}/{parent_session.rpartition('/')[2]}"
+    candidates = [manifest.get("parent_manifest_path")]
+    candidates += [disk.get("parent_manifest_path") for disk in manifest.get("disks") or [] if isinstance(disk, dict)]
+    recorded = next((str(value).strip() for value in candidates if str(value or "").strip()), "")
+    if recorded:
+        return f"{chain_folder}/{PurePosixPath(recorded.replace(chr(92), '/')).parent.name}"
+    return ""
+
+
+def _previous_session_in_chain(
+    repository: dict[str, Any], session: _ImportSession, found: dict[str, _ImportSession]
+) -> str:
+    """The newest earlier session next to an incremental, for a manifest that names no parent."""
+    chain_folder = session.abr_path.rstrip("/").rpartition("/")[0]
+    siblings = [item for item in found.values() if item.abr_path.rstrip("/").rpartition("/")[0] == chain_folder]
+    if len(siblings) <= 1:
+        siblings = _sessions_under(repository, chain_folder, chain_folder)
+        for sibling in siblings:
+            if sibling.abr_path != session.abr_path:
+                _read_import_manifest(repository, sibling)
+    earlier = [
+        (item.created_at, item.abr_path)
+        for item in siblings
+        if item.abr_path != session.abr_path and item.manifest and item.created_at and item.created_at < session.created_at
+    ]
+    return max(earlier)[1] if earlier else ""
+
+
+def _imported_parent_point(
+    repository: dict[str, Any], session: _ImportSession, vm_id: str, found: dict[str, _ImportSession]
+) -> dict[str, Any]:
+    parent_folder = _manifest_parent_folder(repository, session) or _previous_session_in_chain(repository, session, found)
     _ensure(
-        parent_folder is not None,
+        bool(parent_folder),
         422,
         "invalid_import",
-        f"{manifest_path.parent} is an incremental backup, and no backup it builds on is found next to it, so it cannot be imported",
-        path=str(manifest_path.parent),
+        f"{session.label} is an incremental backup, and no backup it builds on is found next to it, so it cannot be "
+        "imported",
+        path=session.label,
     )
-    wanted = str((parent_folder / "manifest.json").resolve())
-    for point in normalized_backup_points():
-        artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-        stored = str(artifact.get("manifest_path") or "")
-        if (
-            str(point.get("repository_id") or "") == str(repository.get("id") or "")
-            and str(point.get("vm_id") or "") == vm_id
-            and stored
-            and str(Path(stored).resolve()) == wanted
-            and point.get("status") not in POINTS_LEAVING
-        ):
-            return point
+    parent = _imported_point_at(repository, parent_folder)
+    if parent is not None and str(parent.get("vm_id") or "") == vm_id:
+        return parent
     raise api_error(
         409,
         "import_parent_missing",
-        f"{manifest_path.parent} is an incremental backup on {parent_folder}, which is not imported into repository "
+        f"{session.label} is an incremental backup on {parent_folder}, which is not imported into repository "
         f"{repository.get('name')}; import {parent_folder} first",
-        path=str(manifest_path.parent),
-        parent_path=str(parent_folder),
+        path=session.label,
+        parent_path=parent_folder,
     )
 
 
-def _refuse_imported_twice(manifest_path: Path, repository: dict[str, Any]) -> None:
-    wanted = str(manifest_path.resolve())
-    for point in normalized_backup_points():
-        artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-        stored = str(artifact.get("manifest_path") or "")
-        if (
-            stored
-            and str(point.get("repository_id") or "") == str(repository.get("id") or "")
-            and str(Path(stored).resolve()) == wanted
-            and point.get("status") != POINT_DELETING
-        ):
-            raise api_error(
-                409,
-                "import_already_done",
-                f"{manifest_path.parent} is already in repository {repository.get('name')} as restore point {point['id']}",
-                path=str(manifest_path.parent),
-                point_id=point["id"],
-            )
-
-
-def import_backup_chain(*, path_value: str, repo_name: str | None = None, repo_id: str | None = None) -> dict[str, Any]:
-    # Imported at call time: backup_catalog imports this module, so a top-level
-    # import here would close the cycle.
+def _import_session(
+    repository: dict[str, Any], session: _ImportSession, found: dict[str, _ImportSession]
+) -> dict[str, Any]:
+    # Imported at call time: backup_catalog imports this module, so a top-level import here would close the cycle.
+    from python.srv.services import session_manifests
     from python.srv.services.backup_catalog import (
         resolve_compression_ratio,
         resolve_logical_size_bytes,
     )
 
-    repository = resolve_repository(name=repo_name, record_id=repo_id)
-    path = Path(path_value).expanduser()
-    manifest_path = path / "manifest.json" if path.is_dir() else path
-    _ensure(manifest_path.exists(), 404, "import_path_not_found", "Import path not found", path=str(path))
-    try:
-        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise api_error(422, "invalid_import", "Import manifest must contain valid JSON", path=str(manifest_path)) from exc
-    _refuse_imported_twice(manifest_path, repository)
-    vm_name = str(payload.get("vm_name") or payload.get("name") or path.stem)
+    if session.manifest is None:
+        raise api_error(422, "invalid_import", session.error or f"{session.label} cannot be read", path=session.label)
+    already = _imported_point_at(repository, session.abr_path)
+    if already is not None:
+        raise api_error(
+            409,
+            "import_already_done",
+            f"{session.label} is already in repository {repository.get('name')} as restore point {already['id']}",
+            path=session.label,
+            point_id=already["id"],
+        )
+    payload = session.manifest
+    vm_name = str(payload.get("vm_name") or payload.get("name") or PurePosixPath(session.relative or session.label).name)
     vm_id = str(payload.get("vm_id") or payload.get("vm_external_id") or f"imported-{uuid4()}")
     point_id = str(uuid4())
     try:
@@ -9989,18 +10180,20 @@ def import_backup_chain(*, path_value: str, repo_name: str | None = None, repo_i
     except (TypeError, ValueError):
         compression_level = None
     execution_type = str(payload.get("resolved_backup_type") or "").strip()
-    incremental = execution_type == "Incremental" or (not execution_type and str(payload.get("backup_mode") or "").lower() == "incremental")
-    parent = _imported_parent_point(payload, manifest_path, repository, vm_id) if incremental else None
+    incremental = execution_type == "Incremental" or (
+        not execution_type and str(payload.get("backup_mode") or "").lower() == "incremental"
+    )
+    parent = _imported_parent_point(repository, session, vm_id, found) if incremental else None
+    # The disk backups of a session lie in its folder, wherever the folder is now
     disks = [
-        {
-            **disk,
-            "abr_path": session_data_folder(payload, str(manifest_path), str(disk.get("abr_path") or "")),
-            "repository_id": repository["id"],
-        }
-        if isinstance(disk, dict) and disk.get("abr_path")
+        {**disk, "abr_path": session.abr_path, "repository_id": repository["id"]}
+        if isinstance(disk, dict) and disk.get("abr_path") and disk.get("abr_backup_name")
         else disk
         for disk in payload.get("disks", [])
     ]
+    s3 = is_s3_repository(repository)
+    backup_root = "" if s3 else session.abr_path
+    relative = session_manifests.relative_session(repository, session.abr_path)
     point = normalize_backup_point(
         {
             "id": point_id,
@@ -10028,8 +10221,9 @@ def import_backup_chain(*, path_value: str, repo_name: str | None = None, repo_i
             "compression_ratio": resolve_compression_ratio(payload),
             "created_at": str(payload.get("created_at") or "") or utc_now(),
             "artifact": {
-                "manifest_path": str(manifest_path),
-                "backup_root": str(manifest_path.parent),
+                "manifest_path": session.legacy_path,
+                "backup_root": backup_root,
+                "session": relative or None,
                 "disks": disks,
             },
             "placements": [
@@ -10037,126 +10231,117 @@ def import_backup_chain(*, path_value: str, repo_name: str | None = None, repo_i
                     "repository_id": repository["id"],
                     "repository_name": repository["name"],
                     "repository_type": repository["type"],
-                    "manifest_path": str(manifest_path),
-                    "backup_root": str(manifest_path.parent),
+                    "manifest_path": session.legacy_path,
+                    "backup_root": backup_root,
                 }
             ],
         }
     )
+    session_manifests.store_manifest(point["id"], payload)
     persist_backup(point)
     session_lock.request_lock_pass_for(point)
-    return get_backup_chain(point["chain_id"])
-
-
-IMPORT_SEARCH_DEPTH = 5
-
-
-def backup_session_folders(root: Path) -> list[Path]:
-    found: list[Path] = []
-    base_depth = len(root.parts)
-    for top, dirs, files in os.walk(root, followlinks=False):
-        here = Path(top)
-        if "manifest.json" in files:
-            found.append(here)
-            dirs[:] = []
-        elif len(here.parts) - base_depth >= IMPORT_SEARCH_DEPTH:
-            dirs[:] = []
-    return found
-
-
-def _session_time(folder: Path) -> str:
-    try:
-        payload = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    return str(payload.get("created_at") or "") if isinstance(payload, dict) else ""
-
-
-def _point_manifest_paths(point: dict[str, Any]) -> set[str]:
-    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-    paths = {str(artifact.get("manifest_path") or "")}
-    paths.update(str(placement.get("manifest_path") or "") for placement in _restore_point_placements(point))
-    return {str(Path(path).resolve()) for path in paths if path}
-
-
-def _points_by_manifest(repository_id: str) -> dict[str, dict[str, Any]]:
-    found: dict[str, dict[str, Any]] = {}
-    for point in normalized_backup_points():
-        if str(point.get("repository_id") or "") != repository_id:
-            continue
-        for path in _point_manifest_paths(point):
-            found[path] = point
-    return found
+    return point
 
 
 def import_backup_request(*, path_value: str, repo_name: str | None = None, repo_id: str | None = None) -> dict[str, Any]:
-    path = Path(path_value).expanduser()
-    if not path.is_dir() or (path / "manifest.json").exists():
-        return import_backup_chain(path_value=path_value, repo_name=repo_name, repo_id=repo_id)
+    """Import the backup sessions of a folder this server did not write, in file and S3 repositories alike.
 
-    repository = resolve_repository(name=repo_name, record_id=repo_id)
-    folders = sorted(backup_session_folders(path), key=lambda folder: (_session_time(folder), str(folder)))
+    A session folder imports that session and answers its chain. Any other folder, a repository root or a job's or
+    VM's folder, imports every session under it, oldest first, so each incremental joins its full's chain.
+    """
+    repository = stored_repository(name=repo_name, record_id=repo_id)
+    abr_path, label = _import_location(repository, path_value)
     _ensure(
-        bool(folders),
+        is_s3_repository(repository) or Path(abr_path).exists(),
+        404,
+        "import_path_not_found",
+        "Import path not found",
+        path=label,
+    )
+    sessions = _sessions_under(repository, abr_path, label)
+    _ensure(
+        bool(sessions),
         422,
         "invalid_import",
-        f"No backup session is found under {path}: a session is a folder that holds a manifest.json, looked for "
-        f"up to {IMPORT_SEARCH_DEPTH} folder levels down",
-        path=str(path),
+        f"No backup session is found under {label}: a session is a folder that holds a manifest or a disk backup",
+        path=label,
     )
+    for session in sessions:
+        _read_import_manifest(repository, session)
+    single = len(sessions) == 1 and sessions[0].relative == ""
+    found = {session.abr_path: session for session in sessions}
+    if single:
+        point = _import_session(repository, sessions[0], found)
+        return get_backup_chain(point["chain_id"])
 
-    sessions: list[dict[str, Any]] = []
-    for folder in folders:
-        entry: dict[str, Any] = {"path": str(folder)}
+    ordered = sorted(sessions, key=lambda session: (session.created_at, session.label))
+    results: list[dict[str, Any]] = []
+    for session in ordered:
+        entry: dict[str, Any] = {"path": session.label}
         try:
-            import_backup_chain(path_value=str(folder), repo_id=str(repository["id"]))
-            entry["result"] = "imported"
+            point = _import_session(repository, session, found)
+            entry.update({"result": "imported", "restore_point_id": point.get("id"), "backup_id": point.get("chain_id")})
         except ApiError as exc:
             entry["result"] = "already_imported" if exc.code == "import_already_done" else "failed"
             entry["message"] = exc.message
-        except (OSError, ValueError) as exc:
-            entry["result"] = "failed"
-            entry["message"] = f"{folder / 'manifest.json'} cannot be read: {exc}"
-        sessions.append(entry)
+            known = _imported_point_at(repository, session.abr_path) if entry["result"] == "already_imported" else None
+            if known is not None:
+                entry.update({"restore_point_id": known.get("id"), "backup_id": known.get("chain_id")})
+        results.append(entry)
 
-    known = _points_by_manifest(str(repository["id"]))
-    for entry in sessions:
-        point = known.get(str((Path(entry["path"]) / "manifest.json").resolve()))
-        if point is not None and entry["result"] != "failed":
-            entry["restore_point_id"] = point.get("id")
-            entry["backup_id"] = point.get("chain_id")
-
-    counts = {result: sum(1 for entry in sessions if entry["result"] == result) for result in ("imported", "already_imported", "failed")}
+    counts = {result: sum(1 for entry in results if entry["result"] == result) for result in ("imported", "already_imported", "failed")}
     LOGGER.info(
         "Imported %d backup session(s) from %s into repository %s (%d already there, %d failed)",
         counts["imported"],
-        path,
+        label,
         repository.get("name"),
         counts["already_imported"],
         counts["failed"],
     )
     return {
-        "path": str(path),
+        "path": label,
         "repository_id": repository["id"],
         "repository_name": repository["name"],
-        "sessions_found": len(sessions),
+        "sessions_found": len(results),
         **counts,
-        "backup_ids": sorted({str(entry["backup_id"]) for entry in sessions if entry.get("backup_id")}),
-        "sessions": sessions,
+        "backup_ids": sorted({str(entry["backup_id"]) for entry in results if entry.get("backup_id")}),
+        "sessions": results,
     }
 
 
+def import_backup_chain(*, path_value: str, repo_name: str | None = None, repo_id: str | None = None) -> dict[str, Any]:
+    """Import one session folder and answer its chain."""
+    repository = stored_repository(name=repo_name, record_id=repo_id)
+    abr_path, label = _import_location(repository, path_value)
+    session = _ImportSession("", abr_path, label)
+    _read_import_manifest(repository, session)
+    if session.manifest is None and "holds disk backups but no manifest" in session.error:
+        raise api_error(404, "import_path_not_found", "Import path not found", path=label)
+    point = _import_session(repository, session, {session.abr_path: session})
+    return get_backup_chain(point["chain_id"])
+
+
 def sessions_not_in_catalog(repository: dict[str, Any]) -> list[str]:
-    if str(repository.get("type") or "").lower() not in {"local", "smb"}:
+    """The session folders of a repository the catalog does not hold, as the disk tool lists them."""
+    from python.srv.services.session_manifests import point_storage_folder
+
+    abr_path, label = _import_location(repository, "")
+    if not abr_path:
         return []
-    root = Path(str(repository.get("path") or ""))
-    if not str(repository.get("path") or "") or not root.is_dir():
+    try:
+        sessions = _sessions_under(repository, abr_path, label)
+    except ApiError as exc:
+        LOGGER.warning("Could not list the sessions of repository %s: %s", repository.get("name"), exc.message)
         return []
-    known = _points_by_manifest(str(repository.get("id") or ""))
+    known = [
+        point_storage_folder(point, repository)
+        for point in normalized_backup_points()
+        if str(point.get("repository_id") or "") == str(repository.get("id") or "")
+    ]
     return [
-        str(folder)
-        for folder in sorted(backup_session_folders(root))
-        if str((folder / "manifest.json").resolve()) not in known
+        session.label
+        for session in sessions
+        if session.relative and not any(_same_folder(repository, folder, session.abr_path) for folder in known)
     ]
 
 
@@ -10289,6 +10474,10 @@ def _select_restore_point_placement(point: dict[str, Any], repo: dict[str, Any] 
 
 
 def _resolve_restore_manifest_path(point: dict[str, Any], placement: dict[str, Any] | None) -> str:
+    """The manifest.json a restore point of 26.11 or earlier recorded, for the sessions without manifest.abrm.
+
+    Empty for a newer point: the restore reads its manifest.abrm through the disk tool.
+    """
     artifact = _restore_point_artifact(point)
     candidates = []
     if isinstance(placement, dict):
@@ -10298,12 +10487,7 @@ def _resolve_restore_manifest_path(point: dict[str, Any], placement: dict[str, A
         path_value = str(value or "").strip()
         if path_value:
             return path_value
-    raise api_error(
-        409,
-        "restore_point_manifest_missing",
-        "Selected restore point does not contain a manifest path",
-        point_id=point.get("id"),
-    )
+    return ""
 
 
 def _restore_point_is_available(point: dict[str, Any]) -> bool:
@@ -10563,39 +10747,15 @@ def _parse_datastore_path_parts(datastore_path: str | None) -> tuple[str | None,
 
 
 def _load_restore_manifest_record(point: dict[str, Any]) -> dict[str, Any]:
-    artifact = _restore_point_artifact(point)
-    manifest_path = str(artifact.get("manifest_path") or "").strip()
-    if not manifest_path:
-        return {}
+    from python.srv.services import session_manifests
 
-    path = Path(manifest_path).expanduser()
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        repository = REPOSITORIES.get(str(point.get("repository_id") or ""))
-        abr_path = next(
-            (
-                str(disk.get("abr_path") or "")
-                for disk in artifact.get("disks", [])
-                if isinstance(disk, dict) and disk.get("abr_path")
-            ),
-            "",
-        )
-        if isinstance(repository, dict) and abr_path and hydrate_manifest_via_disk_tool(repository, abr_path, path):
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                LOGGER.warning("Recovered restore manifest for point %s is not valid JSON", point.get("id"))
-                return {}
-        else:
-            LOGGER.debug("Restore manifest not found for point %s at %s; falling back to discovered metadata", point.get("id"), path)
-            return {}
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        LOGGER.warning("Unable to load restore manifest for point %s from %s", point.get("id"), path)
-        return {}
-    if not isinstance(payload, dict):
-        return {}
-    return payload
+        return session_manifests.restore_manifest(point)
+    except session_manifests.ManifestNotFound:
+        LOGGER.debug("No manifest of restore point %s is found; falling back to discovered metadata", point.get("id"))
+    except session_manifests.ManifestUnreadable as exc:
+        LOGGER.warning("Unable to load the restore manifest of point %s: %s", point.get("id"), exc)
+    return {}
 
 
 def _inventory_resources_by_type(inventory_id: str, resource_type: str) -> list[dict[str, Any]]:
@@ -12108,6 +12268,22 @@ def start_job_record(
             f"Replication job {job.get('name')} is already running (session {active[0]['id'] if active else ''})",
             session_id=active[0]["id"] if active else None,
         )
+    if job["job_type"] == config_backups.JOB_TYPE:
+        _ensure(
+            not (force_full or force_synthetic or target_repository_id),
+            422,
+            "invalid_job",
+            f"{job.get('name')} is a config-backup job: it exports the catalog, so there is no active or synthetic "
+            "full to start; abr job start runs it without options",
+        )
+        active = _active_sessions_for_job(str(job["id"]))
+        _ensure(
+            not active,
+            409,
+            "job_already_running",
+            f"Config-backup job {job.get('name')} is already running (session {active[0]['id'] if active else ''})",
+            session_id=active[0]["id"] if active else None,
+        )
     if force_synthetic and job["job_type"] not in ("backup-copy", replication_service.REPLICATION_JOB_TYPE):
         _ensure_chain_can_be_merged(job)
     if job["job_type"] == "backup-copy":
@@ -12134,6 +12310,8 @@ def start_job_record(
     run_started_at = utc_now()
     if job["job_type"] == replication_service.REPLICATION_JOB_TYPE:
         sessions.append(replication_service.create_replication_session(job, trigger="manual", run_id=run_id))
+    elif job["job_type"] == config_backups.JOB_TYPE:
+        sessions.append(config_backups.create_config_backup_session(job, trigger="manual", run_id=run_id))
     elif job["job_type"] == "backup-copy":
         sessions.extend(
             create_copy_sessions(
@@ -12986,8 +13164,7 @@ def configuration_without_secrets(configuration: dict[str, Any]) -> dict[str, An
     return shown
 
 
-def export_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
-    password = payload.get("password") if isinstance(payload, dict) else None
+def _ensure_export_password(password: Any) -> None:
     if not isinstance(password, str) or not password:
         raise api_error(422, "invalid_argument", "password is required")
     if len(password) < MIN_PASSWORD_LENGTH:
@@ -12998,6 +13175,13 @@ def export_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
             "It is the only thing protecting the credentials and server configuration in the archive.",
         )
 
+
+def catalog_snapshot_archive(password: Any) -> tuple[dict[str, Any], bytes]:
+    """The catalog and the server configuration, encrypted with the password, and what the archive holds."""
+    from python.srv.services import server_identity
+
+    _ensure_export_password(password)
+
     catalog = snapshot_catalog()
     configuration = snapshot_configuration()
     manifest = {
@@ -13005,23 +13189,66 @@ def export_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
         "product": PRODUCT_NAME,
         "product_version": product_version(),
         "exported_at": utc_now(),
+        "server_id": server_identity.server_id(),
         "counts": {table: len(records) for table, records in catalog.items() if table != "resources"},
         "configuration_keys": sorted(configuration.keys()),
     }
     archive = encrypt_payload(
-        {"manifest": manifest, "catalog": catalog, "configuration": configuration},
+        {
+            "manifest": manifest,
+            "catalog": catalog,
+            "configuration": configuration,
+            "server": server_identity.exported_identity(),
+        },
         password,
     )
+    return manifest, archive
 
+
+def _snapshot_repository(payload: dict[str, Any]) -> dict[str, Any] | None:
+    name = payload.get("repo") or payload.get("repository")
+    record_id = payload.get("repo_id") or payload.get("repository_id")
+    if not name and not record_id:
+        return None
+    return stored_repository(name=name, record_id=record_id)
+
+
+def export_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
+    """The encrypted catalog export: handed back, or with a repository stored as the configuration backup in its
+    root, where the copy it replaces is kept as the previous one."""
+    payload = payload if isinstance(payload, dict) else {}
+    password = payload.get("password")
+    repository = _snapshot_repository(payload)
+    if repository is not None:
+        _ensure_export_password(password)
+        written = config_backups.write_config_backup(repository, password)
+        manifest = written.pop("manifest")
+        return {"manifest": manifest, "config_backup": written}
+
+    manifest, archive = catalog_snapshot_archive(password)
     return {
         "manifest": manifest,
         "archive_base64": base64.b64encode(archive).decode("ascii"),
     }
 
 
+def list_catalog_snapshots(payload: dict[str, Any]) -> dict[str, Any]:
+    """The configuration backups a repository holds: the current and the previous one."""
+    repository = _snapshot_repository(payload if isinstance(payload, dict) else {})
+    _ensure(repository is not None, 422, "invalid_argument", "Name the repository with repo or repo_id")
+    return config_backups.list_config_backups(repository)
+
+
 def import_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
+    from python.srv.services import server_identity
+
     password = payload.get("password") if isinstance(payload, dict) else None
     archive_base64 = payload.get("archive_base64") if isinstance(payload, dict) else None
+    repository = _snapshot_repository(payload) if isinstance(payload, dict) and not archive_base64 else None
+    if repository is not None:
+        _ensure(isinstance(password, str) and bool(password), 422, "invalid_argument", "password is required")
+        which = str(payload.get("which") or "current").strip().lower()
+        return config_backups.restore_config_backup(repository, password, which)
     if (
         not isinstance(password, str)
         or not password
@@ -13065,6 +13292,10 @@ def import_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
     auth_service.ensure_import_keeps_an_administrator(catalog, replaced)
     replaced_users = sorted(str(user.get("name") or "") for user in replaced)
     counts = restore_catalog(catalog)
+    exported_server = export_payload.get("server") if isinstance(export_payload.get("server"), dict) else None
+    if exported_server:
+        # The server goes on as the one the catalog belongs to, so the manifests it wrote stay its own
+        server_identity.adopt_server_id(exported_server)
     return {
         "manifest": manifest,
         "restored": counts,
@@ -13074,15 +13305,13 @@ def import_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _imported_disk_folder(point: dict[str, Any], abr_path: str) -> str:
-    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-    manifest_path = str(artifact.get("manifest_path") or "")
-    if not manifest_path or not abr_path:
+    from python.srv.services import session_manifests
+
+    if not abr_path:
         return abr_path
-    try:
-        manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return abr_path
-    return session_data_folder(manifest, manifest_path, abr_path) if isinstance(manifest, dict) else abr_path
+    # The catalog's copy alone: a verify reads no manifest from the repository
+    manifest = session_manifests.stored_manifest(str(point.get("id") or ""))
+    return session_manifests.relocated_disk_folder(manifest, point, abr_path) if manifest else abr_path
 
 
 def _verify_disk_artifact(
@@ -13176,6 +13405,21 @@ def _repository_chain_points(repository_id: str) -> list[list[dict[str, Any]]]:
 
 
 def _verify_repository_backup_health(repository_id: str, *, whole_chains: bool = False) -> dict[str, Any]:
+    from python.srv.services import session_manifests
+
+    repository_record = REPOSITORIES.get(repository_id)
+    pending = (
+        session_manifests.save_pending_manifests(repository_record)
+        if isinstance(repository_record, dict)
+        else {"saved": [], "failed": []}
+    )
+    health = _verified_backup_health(repository_id, whole_chains=whole_chains)
+    if pending["saved"] or pending["failed"]:
+        health["pending_manifests"] = pending
+    return health
+
+
+def _verified_backup_health(repository_id: str, *, whole_chains: bool = False) -> dict[str, Any]:
     if whole_chains:
         chains = _repository_chain_points(repository_id)
         checked_points = [point for chain in chains for point in chain]

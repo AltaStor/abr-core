@@ -817,9 +817,21 @@ Examples:
 abr job create-replication --name "SQL-DR" --source-job "SQL-nightly" --target-inventory "vCenter-DR" --target-host "esx-dr-01" --datastore "ds-dr" --network-map "VM Network=DR Network" --replica-name "sql-01-replica" --run-after-source 
 abr job create-replication --name "App-DR" --source-job "App-HV" --target-inventory "HV-DR" --target-host "HV-DR-01" --datastore "D:\Replicas" --replica-name "app-01-replica" --schedule daily --time 03:00 
 
+abr job create-config-backup 
+
+Description: Create a config-backup job. Each run exports the catalog and the server configuration, as abr system export does, and stores the encrypted archive in the root of each of its repositories as the metadata object abr-config-backup, keeping the copy it replaces as abr-config-backup-previous: every repository holds the current and the previous configuration backup. abr system import --repo brings either back onto a server whose catalog is lost. 
+
+abr job create-config-backup --name <name> (--repo <name> | --repo-id <id>) [--repo <name> ...] [--schedule <daily|weekly|monthly|periodic>] [--time <HH:MM>] [--days <mon,tue,...>] [--day-of-month <1..31>] [--every <15m|1h|6h|1d>] [--enabled | --disabled] [--description <text>] 
+
+Examples: 
+abr job create-config-backup --name "Catalog" --repo "SMB-Main" --repo "S3-Offsite" --schedule daily --time 01:00 
+abr job create-config-backup --name "Catalog-hourly" --repo-id <repo-id> --schedule periodic --every 1h 
+
+The password the backups are encrypted with comes from ABR_EXPORT_PASSWORD, or is asked for twice, and must be at least 8 characters. The archive holds the credentials and encryption keys of the catalog, protected by this password only. The server keeps it encrypted with its credential key and never shows it; abr job edit --set-password gives it again. A run stores the backup in each repository: a repository that does not take it is named in the session's warnings while the others still get theirs, and the session fails only when none took it. abr job info shows the repositories and the outcome per repository of the last run; with --output json they are in config_backup. abr job start runs the job at once; it takes no --full or --synthetic. abr job edit takes --repo (which replaces the list), --set-password, the schedule, --enabled/--disabled and --description, and refuses the settings of backup jobs. A repository used by a config-backup job cannot be removed until the job no longer names it. API: POST /api/v1/jobs/config-backup with {"name", "repos" or "repo_ids", "password", "schedule"}. 
+
 abr job list 
 
-Description: Show all configured jobs, including inventory, repository, VM count, schedule summary, schedule state, and run timestamps when available. STATE is disabled for a disabled job, whatever schedules it has; for an enabled one it is enabled when it has a regular schedule and manual when it has none (a full schedule still starts it when due). LAST RESULT is how the job's last run went over all of its VMs: Success, Warning, Stopped or Failed, with the number of VMs affected, or Running while any VM is still being backed up. It is empty for a job that has not run since the server was upgraded to report it. TYPE is backup, backup-copy or replication; a backup copy job has no inventory of its own, and a replication job shows its target environment. 
+Description: Show all configured jobs, including inventory, repository, VM count, schedule summary, schedule state, and run timestamps when available. STATE is disabled for a disabled job, whatever schedules it has; for an enabled one it is enabled when it has a regular schedule and manual when it has none (a full schedule still starts it when due). LAST RESULT is how the job's last run went over all of its VMs: Success, Warning, Stopped or Failed, with the number of VMs affected, or Running while any VM is still being backed up. It is empty for a job that has not run since the server was upgraded to report it. TYPE is backup, backup-copy, replication or config-backup; a backup copy job has no inventory of its own, a replication job shows its target environment, and a config-backup job its first repository. 
 
 abr job list [--output json] 
 
@@ -994,8 +1006,11 @@ Examples:
 abr backup import --path /mnt/old-repo --repo "Recovered" 
 abr backup import --path /mnt/old-repo/<job id>/<vm id> --repo "Recovered" 
 abr backup import --path /mnt/old-repo/<job id>/<vm id>/<session> --repo "Recovered" 
+abr backup import --path "" --repo "S3-Recovered" 
 
---path is one session folder (or its manifest.json), or any folder above sessions: the repository's root, a job's folder or a VM's folder. For a folder above sessions, every session found under it (a folder holding a manifest.json, looked for up to 5 folder levels down, without following links) is imported as below, oldest first by the time its manifest records, so each incremental follows the session it builds on. A session already in the repository is left as it is (already_imported), and a session that cannot be imported is named with the reason (failed) while the others are still imported; run the command again after fixing it, and only what is missing is added. The table lists each session with its result and chain, followed by a count line; the command exits 4 when a session failed. --output json gives sessions_found, imported, already_imported, failed, backup_ids and sessions. A folder with no session under it is refused (422 invalid_import). API: POST /api/v1/backups/import with {"path", "repo"}; a session folder answers with the chain as before, a folder above sessions with the counts and the sessions. 
+The server finds the sessions and reads their manifests through the disk tools (list --recursive --metadata and meta_load), in file and S3 repositories alike, and opens no file of the repository itself. A session is a folder that holds a manifest or a disk backup; its manifest is manifest.abrm, or the manifest.json of a session written by 26.11 or earlier, read only when the tool reports that there is no manifest.abrm. A manifest.abrm that cannot be read fails that session and is never answered with manifest.json. The server's own metadata in the repository (configuration backups, the folders of repository checks) is not taken for a session. In a file repository --path is a folder, absolute or relative to the repository's folder; in an S3 repository it is a path under the repository's prefix, and "" is the whole repository. 
+
+--path is one session folder, or any folder above sessions: the repository's root, a job's folder or a VM's folder. For a folder above sessions, every session found under it is imported as below, oldest first by the time its manifest records, so each incremental follows the session it builds on. A session already in the repository is left as it is (already_imported), and a session that cannot be imported is named with the reason (failed) while the others are still imported; run the command again after fixing it, and only what is missing is added. The table lists each session with its result and chain, followed by a count line; the command exits 4 when a session failed. --output json gives sessions_found, imported, already_imported, failed, backup_ids and sessions. A folder with no session under it is refused (422 invalid_import). API: POST /api/v1/backups/import with {"path", "repo"}; a session folder answers with the chain as before, a folder above sessions with the counts and the sessions. 
 
 For one session: The import is catalog-only: the restore point refers to the files where they are, and they are read from that folder even when the session was written at another path, as after a repository folder was moved or copied to a new server. The point keeps the backup type and time its manifest records. An incremental joins the chain of the session it builds on, so a chain is imported full first, then each incremental in order; an incremental whose parent session is not imported yet is refused (409 import_parent_missing, naming the folder to import first). A session already in the repository is refused too (409 import_already_done, naming its restore point), so one folder never becomes two points. backup verify and abr repo verify check an imported chain in the folder it was imported from, at the path it was written to or at another one. In a repository whose sessions are locked (a protected share of this server, or an SMB repository with a host account), an imported session is locked only when its folder lies in the repository's folder; one imported where it lies elsewhere, such as in another repository, is left as it is and its restore point shows SESSION LOCK failed with that reason, which the background pass does not try again. Copy the chain into the repository's folder and import it from there to have it locked. 
 
@@ -1301,23 +1316,39 @@ Check the time first: a restore point removed on a wrong clock cannot be brought
 
 abr system export 
 
-Description: Create an encrypted portable snapshot of server`s state (backups, repositories, inventories, jobs, settings).
+Description: Create an encrypted portable snapshot of server`s state (backups, repositories, inventories, jobs, settings), in a file or in a repository.
 
-abr system export --file <path> 
+abr system export (--file <path> | --repo <name> | --repo-id <id>) 
 
-Example: 
+Examples: 
 abr system export --file /tmp/test.adrx
+abr system export --repo "SMB-Main"
+
+With --repo or --repo-id the server stores the archive in the root of the repository through the disk tool, as the metadata object abr-config-backup, and keeps the copy it replaces as abr-config-backup-previous, so the repository holds the current and the previous configuration backup. The object is JSON: the time, the server ID, the product version and the counts in plain text, and the archive encrypted as with --file. In an S3 repository with Object Lock both copies are held for the repository's retention, as its backups are; a copy the bucket does not lock fails the export (502 config_backup_not_locked), and the answer's object_lock says until when they are held. abr job create-config-backup does the same on a schedule. Two servers that write into one repository replace each other's configuration backups. API: POST /api/v1/system/catalog-snapshot with {"password", "repo"}; the answer holds config_backup instead of archive_base64.
 
 The passphrase comes from ABR_EXPORT_PASSWORD, or is asked for interactively, and must be at least 8 characters - the same minimum the product enforces for user passwords. It is the only thing protecting the credentials and server settings inside the archive, and it cannot be recovered. A shorter one is refused before anything is written. 
 
 abr system import 
 
-Description: Restore DB catalog + configuration from a previously exported system archive.
+Description: Restore DB catalog + configuration from a previously exported system archive, a file or the configuration backup of a repository.
 
-abr system import --file <path> 
+abr system import (--file <path> | --repo <name> | --repo-id <id> [--previous]) 
+
+Examples: 
+abr system import --file /tmp/test.adrx
+abr system import --repo "SMB-Main"
+abr system import --repo "SMB-Main" --previous
+
+With --repo or --repo-id it imports the repository's current configuration backup, or with --previous the one before it. On a server whose catalog was lost, add the repository first (abr repo add); after the import its record gives way to the restored record of the same location, unless restore points or jobs already use it. The import also gives the server the server ID of the catalog it restores. API: POST /api/v1/system/catalog-restore with {"password", "repo", "which"}.
+
+abr system config-backups 
+
+Description: List the configuration backups in the root of a repository, the current and the previous one: when and by which server each was written, its product version, size and what it holds. No password is needed. 
+
+abr system config-backups (--repo <name> | --repo-id <id>) 
 
 Example: 
-abr system import --file /tmp/test.adrx
+abr system config-backups --repo "SMB-Main"
 
 The server configuration in the archive is not applied: it is written next to the archive as <archive>-default.env, readable only by its owner (when that name is taken, <archive>-default-2.env and so on; an existing file is never overwritten), to review and merge into /etc/altastor-backup/server.conf by hand. Secret settings, such as the bootstrap admin password, are not exported and are left there as comments.
 

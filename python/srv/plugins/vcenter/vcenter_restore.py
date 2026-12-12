@@ -33,9 +33,9 @@ from ...core.storage_tool import (
     is_s3_repository,
     redact_disk_tool_command,
     run_disk_tool_process,
-    session_data_folder,
 )
 from ...core.utils import utc_now
+from ...services import session_manifests
 
 logger = logging.getLogger(__name__)
 from .vcenter_backup import (
@@ -223,7 +223,8 @@ def _complete_after_interruption(node: Any, parameters: dict[str, Any], result: 
     point_id = str(parameters.get("point_id") or "")
     parts = []
     try:
-        vm_config = _load_manifest(str(parameters.get("manifest_path") or "")).get("vm_config") or {}
+        point = _backup_point_by_id(str(parameters.get("point_id") or "")) if parameters.get("point_id") else None
+        vm_config = _load_session_manifest(parameters, point, None, "The interrupted restore").get("vm_config") or {}
         wanted = {**vm_config, "keep_mac_addresses": bool(parameters.get("preserve_mac_addresses"))}
         changes, notes = vcenter_inplace.settle_config(node, vm_id, vm_name, wanted, point_id)
         tpm_changes, tpm_notes = vcenter_inplace.add_missing_tpm(node, vm_id, vm_name, wanted)
@@ -408,6 +409,31 @@ def _load_manifest(path_value: str) -> dict[str, Any]:
     return payload
 
 
+def _load_point_manifest(point: dict[str, Any], *, repository: dict[str, Any] | None = None, legacy_path: str = "") -> dict[str, Any]:
+    """The manifest of a restore point as the repository it is restored from holds it."""
+    from ...services import session_manifests
+
+    placement = {"manifest_path": legacy_path} if legacy_path else None
+    try:
+        return session_manifests.restore_manifest(
+            point, placement=placement, repository=repository if repository and repository.get("id") else None
+        )
+    except (session_manifests.ManifestNotFound, session_manifests.ManifestUnreadable) as exc:
+        raise VCenterBackupError(f"The manifest of restore point {point.get('id')} cannot be read: {exc}") from exc
+
+
+def _load_session_manifest(
+    parameters: dict[str, Any], selected_point: dict[str, Any] | None, repository: dict[str, Any] | None, label: str
+) -> dict[str, Any]:
+    """The manifest a restore session works from: its restore point's, or a manifest.json named outright."""
+    legacy_path = str(parameters.get("manifest_path") or "").strip()
+    if selected_point is not None:
+        return _load_point_manifest(selected_point, repository=repository, legacy_path=legacy_path)
+    if legacy_path:
+        return _load_manifest(legacy_path)
+    raise VCenterBackupError(f"{label} names no restore point (parameters.point_id) to restore from")
+
+
 def _derive_manifest_datastore_name(disk_entries: list[dict[str, Any]]) -> str:
     for disk in disk_entries:
         datastore_path = str(disk.get("datastore_path") or "").strip()
@@ -519,15 +545,13 @@ def _resolve_point_chain(selected_point: dict[str, Any]) -> list[dict[str, Any]]
 
 
 def _manifest_path_for_point(point: dict[str, Any]) -> str:
+    """The manifest.json a restore point of 26.11 or earlier recorded, or nothing for a newer one."""
     artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-    manifest_path = str(artifact.get("manifest_path") or "").strip()
-    if not manifest_path:
-        raise VCenterBackupError(f"Restore point {point.get('id')} is missing manifest_path metadata")
-    return manifest_path
+    return str(artifact.get("manifest_path") or "").strip()
 
 
-def _load_manifest_for_point(point: dict[str, Any]) -> dict[str, Any]:
-    return _load_manifest(_manifest_path_for_point(point))
+def _load_manifest_for_point(point: dict[str, Any], repository: dict[str, Any] | None = None) -> dict[str, Any]:
+    return _load_point_manifest(point, repository=repository)
 
 
 def _resolve_chain_disk_entry(
@@ -585,7 +609,7 @@ def _resolve_abr_restore_layers(
     repository_type = str((repository or {}).get("type") or "").strip().lower()
     layers: list[dict[str, Any]] = []
     for point in _resolve_point_chain(selected_point):
-        manifest = _load_manifest_for_point(point)
+        manifest = _load_manifest_for_point(point, repository)
         disk_entry = _resolve_chain_disk_entry(
             manifest,
             selected_disk=selected_disk,
@@ -601,7 +625,7 @@ def _resolve_abr_restore_layers(
 
         abr_path = str(disk_entry.get("abr_path") or "").strip()
         if repository_type != "s3":
-            abr_path = session_data_folder(manifest, _manifest_path_for_point(point), abr_path)
+            abr_path = session_manifests.relocated_disk_folder(manifest, point, abr_path)
         abr_backup_name = str(disk_entry.get("abr_backup_name") or "").strip()
         if not abr_path or not abr_backup_name:
             raise VCenterBackupError(
@@ -1045,9 +1069,7 @@ def run_vcenter_restore(
         restore_mode = "in-place" if is_in_place else ("instant-vm" if is_instant_recovery else "new-vm")
 
         manifest_path_value = parameters.get("manifest_path")
-        if not manifest_path_value:
-            raise VCenterBackupError(f"{recovery_label} requires parameters.manifest_path")
-        manifest = _load_manifest(str(manifest_path_value))
+        manifest = _load_session_manifest(parameters, selected_point, repository, recovery_label)
         vm_config = manifest.get("vm_config", {})
         if not isinstance(vm_config, dict):
             raise VCenterBackupError("Backup manifest is missing vm_config")
@@ -1098,8 +1120,8 @@ def run_vcenter_restore(
 
         source_vm_name = str(manifest.get("vm_name") or resource.get("name") or "")
         logger.debug(
-            "Loaded VM restore manifest %s for VM %s with %d disk entries",
-            manifest_path_value,
+            "Loaded VM restore manifest of restore point %s for VM %s with %d disk entries",
+            selected_point_id or manifest_path_value,
             source_vm_name,
             len(disk_entries),
         )
@@ -1661,7 +1683,7 @@ def run_vcenter_restore(
             "target_datastore_name": target_datastore_name,
             "cache_datastore_name": parameters.get("cache_datastore_name") if is_instant_recovery else None,
             "reason": parameters.get("reason"),
-            "manifest_path": str(Path(str(manifest_path_value)).expanduser().resolve()),
+            "manifest_path": str(Path(str(manifest_path_value)).expanduser().resolve()) if manifest_path_value else None,
             "vm_config": vm_config,
             "source_firmware": source_firmware,
             "requested_firmware": requested_firmware,
@@ -1708,8 +1730,8 @@ def run_vcenter_restore(
     manifest_disk_entry: dict[str, Any] | None = None
     source_manifest_path = ""
     abr_layers: list[dict[str, Any]] = []
-    if manifest_path_value:
-        manifest = _load_manifest(str(manifest_path_value))
+    if manifest_path_value or selected_point is not None:
+        manifest = _load_session_manifest(parameters, selected_point, repository, "Disk restore")
         manifest_disk_entry = _resolve_manifest_disk_entry_for_resource(
             manifest,
             resource_payload=payload,
@@ -1724,12 +1746,12 @@ def run_vcenter_restore(
             disk_index=int(manifest_disk_entry.get("index") or 1),
             repository=repository,
         )
-        source_manifest_path = str(Path(str(manifest_path_value)).expanduser().resolve())
+        source_manifest_path = str(Path(str(manifest_path_value)).expanduser().resolve()) if manifest_path_value else ""
     else:
         # abr-vmdk-tool restores .abr backups only; there is no clone command
         # to push a bare VMDK at a datastore.
         raise VCenterBackupError(
-            "Disk restore requires parameters.manifest_path; restoring from a plain "
+            "Disk restore requires a restore point (parameters.point_id); restoring from a plain "
             "parameters.backup_path VMDK is no longer supported"
         )
 

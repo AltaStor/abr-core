@@ -446,6 +446,14 @@ def _sweep(now: datetime | None) -> dict[str, int]:
         removed["login_sessions"] = prune_login_sessions(moment)
     except Exception:
         logger.exception("Could not remove the expired login sessions")
+    try:
+        from python.srv.services import session_manifests
+
+        dropped = session_manifests.forget_manifests_without_points((moment - timedelta(days=1)).isoformat())
+        if dropped:
+            logger.info("Dropped the catalog's manifests of %d session(s) that left no restore point", dropped)
+    except Exception:
+        logger.exception("Could not drop the manifests of sessions that left no restore point")
     if removed["audit"]:
         _record_audit_sweep(removed, cutoff)
     _remember_sweep(moment, removed, cutoff)

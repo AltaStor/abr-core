@@ -31,12 +31,11 @@ place, points the VM back at its original disks.
 
 from __future__ import annotations
 
-import json
 import logging
 import threading
 import time
 from datetime import datetime, timezone
-from pathlib import Path, PureWindowsPath
+from pathlib import PureWindowsPath
 from typing import Any, Callable
 
 from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, catalog_records
@@ -100,24 +99,19 @@ def _gib(value: int | float | None) -> str:
 
 
 def _load_manifest(parameters: dict[str, Any]) -> dict[str, Any]:
-    from ...services.backup_catalog import _load_backup_manifest_payload
+    from ...services import session_manifests
 
     point_id = str(parameters.get("point_id") or "")
     point = BACKUPS.get(point_id) if point_id else None
     point = point if isinstance(point, dict) else {"id": point_id, "repository_id": parameters.get("repository_id")}
-    artifact = dict(point.get("artifact") or {}) if isinstance(point.get("artifact"), dict) else {}
-    if parameters.get("manifest_path"):
-        artifact["manifest_path"] = parameters["manifest_path"]
-    manifest = _load_backup_manifest_payload(point, artifact)
-    if not manifest:
-        manifest_path = str(parameters.get("manifest_path") or artifact.get("manifest_path") or "")
-        if manifest_path:
-            try:
-                manifest = json.loads(Path(manifest_path).expanduser().read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                manifest = {}
-    if not isinstance(manifest, dict) or not manifest:
-        raise HyperVRestoreError(f"The manifest of restore point {point_id} cannot be read")
+    placement = {
+        "repository_id": parameters.get("repository_id") or point.get("repository_id"),
+        "manifest_path": str(parameters.get("manifest_path") or ""),
+    }
+    try:
+        manifest = session_manifests.restore_manifest(point, placement=placement)
+    except (session_manifests.ManifestNotFound, session_manifests.ManifestUnreadable) as exc:
+        raise HyperVRestoreError(f"The manifest of restore point {point_id} cannot be read: {exc}") from exc
     if str(manifest.get("hypervisor_kind") or "") != HYPERVISOR_KIND:
         raise HyperVRestoreError(f"Restore point {point_id} was not written by a Hyper-V backup")
     return manifest
@@ -233,10 +227,10 @@ def source_allocated_bytes(disk: dict[str, Any], source_disks: list[dict[str, An
 
 def _layer_logical_bytes(layer: dict[str, Any]) -> int:
     """What one backup of the disk holds, from the manifest it was recorded in."""
-    try:
-        manifest = json.loads(Path(str(layer.get("manifest_path") or "")).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return 0
+    from ...services import session_manifests
+
+    point = BACKUPS.get(str(layer.get("point_id") or ""))
+    manifest = session_manifests.point_manifest(point) if isinstance(point, dict) else {}
     for entry in manifest.get("disks") or []:
         if isinstance(entry, dict) and entry.get("abr_backup_name") == layer.get("abr_backup_name"):
             return int(entry.get("logical_bytes") or 0)

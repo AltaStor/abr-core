@@ -6,6 +6,22 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- Configuration backups in the repositories: `abr system export --repo <name>` stores the encrypted catalog export in
+  the root of a repository as `abr-config-backup`, through the disk tool, and keeps the copy it replaces as
+  `abr-config-backup-previous`. `abr system import --repo <name> [--previous]` restores either, and
+  `abr system config-backups --repo <name>` lists them without the password. The object is JSON with the time, the
+  server ID, the product version and the counts in plain text, and the archive encrypted as before. In an S3
+  repository with Object Lock both copies are held for the repository's retention, as its backups are, and a copy the
+  bucket does not lock fails the backup (502 `config_backup_not_locked`).
+- Config-backup jobs: `abr job create-config-backup --name <name> --repo <name> [--repo ...] --schedule ...` exports the
+  catalog into each of its repositories on its schedule. Its password is kept encrypted with the credential key and
+  never shown; `abr job edit --set-password` gives it again. API `POST /api/v1/jobs/config-backup`.
+- `abr backup import` finds sessions with the disk tool's `list --recursive --metadata` and reads their manifests with
+  `meta_load`, so it works for S3 repositories as well; `abr repo rescan` counts the sessions S3 repositories hold that
+  the catalog does not know. It needs abr-disk-tools with `list --metadata`.
+- Manifests are written in format 2: they name the restore point, the session, the job, the inventory, the repository
+  and the server by ID and name, and the parent by restore point and by session folder relative to the repository,
+  instead of absolute `manifest.json` paths. The encryption key is never in them, only its number.
 - File-level restore: open a restore point of a vSphere, Hyper-V or Proxmox VE VM from any repository, browse and
   search its file systems, and download files and folders as tar or zip, without restoring the VM.
   The API is under `/api/v1/restore/files`, the CLI is `abr restore files open | sessions | volumes | ls | find | size |
@@ -152,6 +168,19 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- The manifest of a new session is written only by the disk tool, as `manifest.abrm`, with the manifest on the tool's
+  standard input: the server writes no `manifest.json` and no temporary file into the session folder, in file and S3
+  repositories alike. A copy is kept in the catalog database (collection `manifests`), which backups, copies, synthetic
+  fulls, verify and the Proxmox VE check of a replaced VM read. Restores read the repository: `manifest.abrm`, and the
+  `manifest.json` of a session of 26.11 or earlier only when the tool reports that there is none; a `manifest.abrm`
+  that cannot be read fails the restore instead of falling back. A manifest the repository does not take after three
+  tries leaves the point `manifest_pending`, and `abr repo verify` and `abr repo rescan` save it later.
+- vSphere no longer writes `<disk>.diagnostics.json` into the session folder after a failed incremental: what the disk
+  tool was given and answered goes to the server log.
+- The server does not start without its catalog database: it waits `ALTASTOR_DATABASE_WAIT_SECONDS` (120) for MongoDB
+  and exits with the reason. A server that had a catalog (`catalog-identity.json` next to the credentials key) refuses
+  a database that is missing, empty or of another server, unless `ALTASTOR_START_WITH_EMPTY_CATALOG=1` is set for one
+  start, to restore the catalog from a configuration backup.
 - Backups of Proxmox VE and Hyper-V jobs lie in `<job id>/<vm id>` of the repository, as those of vSphere jobs and
   backup copies do, instead of in a folder named after the VM, so two jobs of one VM no longer share a folder.
   Each planned full, active or synthetic, starts its chain there, and an incremental goes into the folder of the

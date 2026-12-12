@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
+"""A stand-in for the disk tool's listing and metadata commands, on folders of this machine.
+
+It answers list --recursive --metadata and meta_load the way the tool does: a name holds a backup when its .abri
+is there and metadata when its .abrm is there, and a missing blob is reported as not found. An S3 repository's
+bucket is a folder of its own here, and its key prefixes are paths under it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from python.srv.core.storage_tool import MetadataNotFound, StorageToolError, is_s3_repository
+
+
+class FakeDiskTool:
+    def __init__(self, bucket_root: Path | None = None) -> None:
+        self.bucket_root = bucket_root
+        self.listed: list[str] = []
+        self.loaded: list[str] = []
+        self.saved: dict[str, str] = {}
+
+    def folder(self, repository: dict[str, Any], abr_path: str | None) -> Path:
+        if is_s3_repository(repository):
+            if self.bucket_root is None:
+                raise StorageToolError("no bucket for this fake")
+            return self.bucket_root / str(abr_path or "").strip("/")
+        return Path(str(abr_path if abr_path is not None else repository.get("path") or ""))
+
+    def list_names(
+        self, repository: dict[str, Any], abr_path: str | None = None, *, recursive: bool = True, timeout: int = 0
+    ) -> tuple[list[str], list[str]]:
+        base = self.folder(repository, abr_path)
+        self.listed.append(str(base))
+        backups: list[str] = []
+        metadata: list[str] = []
+        if not base.is_dir():
+            return backups, metadata
+        files = base.rglob("*") if recursive else base.glob("*")
+        for path in sorted(files):
+            if path.is_symlink() or not path.is_file():
+                continue
+            name = path.relative_to(base).with_suffix("").as_posix()
+            if path.suffix == ".abri":
+                backups.append(name)
+            elif path.suffix == ".abrm":
+                metadata.append(name)
+        return backups, metadata
+
+    def load(self, repository: dict[str, Any], abr_path: str | None, name: str, **_kwargs: Any) -> str:
+        path = self.folder(repository, abr_path) / f"{name}.abrm"
+        self.loaded.append(str(path))
+        if not path.is_file():
+            raise MetadataNotFound(f"no metadata is stored under '{path.with_suffix('')}'")
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise StorageToolError(f"failed to open file '{path}': {exc.strerror}") from exc
+
+    def save(self, repository: dict[str, Any], abr_path: str | None, name: str, text: str, **_kwargs: Any) -> None:
+        path = self.folder(repository, abr_path) / f"{name}.abrm"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        self.saved[str(path)] = text
+
+    @contextlib.contextmanager
+    def installed(self):
+        """The fake in place of the tool for the import, the manifest loader and the manifest writer."""
+        # Looked up at each call, so a test can patch one of them on the fake
+        with (
+            patch("python.srv.services.abr_v41.list_repository_names", lambda *a, **kw: self.list_names(*a, **kw)),
+            patch("python.srv.services.session_manifests.load_metadata", lambda *a, **kw: self.load(*a, **kw)),
+            patch("python.srv.services.session_manifests.save_metadata", lambda *a, **kw: self.save(*a, **kw)),
+        ):
+            yield self

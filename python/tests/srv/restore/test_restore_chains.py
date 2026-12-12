@@ -282,7 +282,8 @@ class PointChainTests(CatalogTestCase):
         with self.assertRaises(RestoreChainError) as caught:
             disk_chains(point, S3_REPOSITORY)
 
-        self.assertEqual(str(caught.exception), "The manifest of restore point p1 cannot be read")
+        self.assertTrue(str(caught.exception).startswith("The manifest of restore point p1 cannot be read: "))
+        self.assertIn("is not valid JSON", str(caught.exception))
 
     def test_the_manifest_of_another_placement_is_read_when_given(self) -> None:
         point = self.point("p1", [pve_disk(1, "scsi0", "full", "t1")], full=True)

@@ -463,16 +463,15 @@ def _hypervisor(task: dict[str, Any]) -> dict[str, Any]:
     return hypervisor
 
 
-def _load_manifest(point: dict[str, Any], manifest_path: str = "") -> dict[str, Any]:
-    """A restore point's manifest, from this appliance or else from the repository."""
-    from ...services.backup_catalog import _load_backup_manifest_payload
+def _load_manifest(point: dict[str, Any], manifest_path: str = "", repository_id: str = "") -> dict[str, Any]:
+    """A restore point's manifest, as the repository it is restored from holds it."""
+    from ...services import session_manifests
 
-    artifact = dict(point.get("artifact") or {}) if isinstance(point.get("artifact"), dict) else {}
-    if manifest_path:
-        artifact["manifest_path"] = manifest_path
-    manifest = _load_backup_manifest_payload(point, artifact)
-    if not isinstance(manifest, dict) or not manifest:
-        raise PveRestoreError(f"The manifest of restore point {point.get('id')} cannot be read")
+    placement = {"repository_id": repository_id or point.get("repository_id"), "manifest_path": manifest_path}
+    try:
+        manifest = session_manifests.restore_manifest(point, placement=placement)
+    except (session_manifests.ManifestNotFound, session_manifests.ManifestUnreadable) as exc:
+        raise PveRestoreError(f"The manifest of restore point {point.get('id')} cannot be read: {exc}") from exc
     if str(manifest.get("hypervisor_kind") or "") != HYPERVISOR_KIND:
         raise PveRestoreError(f"Restore point {point.get('id')} was not written by a Proxmox VE backup")
     return manifest
@@ -946,7 +945,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
     point = BACKUPS.get(point_id) if point_id else None
     if not isinstance(point, dict):
         raise PveRestoreError(f"Restore point {point_id} is no longer in the catalog")
-    manifest = _load_manifest(point, str(parameters.get("manifest_path") or ""))
+    manifest = _load_manifest(point, str(parameters.get("manifest_path") or ""), str(parameters.get("repository_id") or ""))
     vm_config = manifest.get("vm_config") if isinstance(manifest.get("vm_config"), dict) else {}
     guest_config = str(vm_config.get("guest_config") or "")
     if not guest_config:

@@ -88,6 +88,7 @@ from .services import (
     notification_service,
     repository_mounts,
     repository_shares,
+    server_identity,
     session_lock,
     tls_certificate_service,
 )
@@ -242,6 +243,11 @@ async def lifespan(_: FastAPI):
     logger.info("BackupServer is starting up. Initializing resources...")
 
     try:
+        try:
+            server_identity.check_catalog_database()
+        except server_identity.CatalogDatabaseMissing as exc:
+            logger.critical("The server does not start: %s", exc)
+            raise
         HYPERVISORS.clear()
         HYPERVISORS.update(load_registered_hypervisors())
         JOBS.clear()

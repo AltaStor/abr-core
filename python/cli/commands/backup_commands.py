@@ -149,20 +149,25 @@ class BackupCommands:
             help="Import backups from a folder this server did not write.",
             description=(
                 "Import backups from a folder this server did not write, for example a repository folder kept "
-                "after the server was lost, into a repository. A session folder (the folder with a manifest.json) "
-                "imports that session. Any other folder, such as the repository's root or a job's or VM's folder, "
-                "imports every session found under it, oldest first, so each incremental joins its full's chain: "
-                "sessions already imported are left as they are, and a session that cannot be imported is named "
-                "with the reason while the others still are (exit code 4 then).\n\n"
+                "after the server was lost, into a repository. The server finds the sessions and reads their "
+                "manifests through the disk tools, in file and S3 repositories alike: a session is a folder that "
+                "holds a manifest (manifest.abrm, or the manifest.json of 26.11 and earlier) and its disk backups. "
+                "A session folder imports that session. Any other folder, such as the repository's root or a job's "
+                "or VM's folder, imports every session found under it, oldest first, so each incremental joins its "
+                "full's chain: sessions already imported are left as they are, and a session that cannot be "
+                "imported is named with the reason while the others still are (exit code 4 then). In a file "
+                "repository --path is a folder, absolute or relative to the repository; in an S3 repository it is "
+                "a path under the repository's prefix, and an empty one is the whole repository.\n\n"
                 "Examples:\n"
                 '  abr backup import --path /mnt/old-repo --repo "Recovered"\n'
                 '  abr backup import --path /mnt/old-repo/<job id>/<vm id> --repo "Recovered"\n'
                 '  abr backup import --path /mnt/old-repo/<job id>/<vm id>/<session> --repo "Recovered"\n'
+                '  abr backup import --path "" --repo "S3-Recovered"\n'
                 "  abr backup import --path /mnt/old-repo --repo-id <repo-id>"
             ),
             formatter_class=CompactHelpFormatter,
         )
-        import_parser.add_argument("--path", required=True, help="A session folder or its manifest.json, or a folder above sessions (a repository root, a job's or VM's folder)")
+        import_parser.add_argument("--path", required=True, help="A session folder, or a folder above sessions (a repository root, a job's or VM's folder); in an S3 repository a path under its prefix")
         repo = import_parser.add_mutually_exclusive_group(required=True)
         repo.add_argument("--repo", help="Target repository name")
         repo.add_argument("--repo-id", help="Target repository ID")

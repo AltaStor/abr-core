@@ -43,7 +43,6 @@ from ...core.server_defaults import env_int
 from ...core.share_accounts import hosts_account, missing_hosts_account
 from ...core.storage_tool import (
     StorageToolError,
-    apply_repository_immutability,
     describe_bytes,
     disk_tool_immutability_args,
     chain_source_names,
@@ -52,14 +51,12 @@ from ...core.storage_tool import (
     extract_s3_config,
     is_s3_repository,
     make_durable,
-    run_disk_tool,
     run_disk_tool_json,
     safe_path_component,
-    write_file_durably,
 )
 from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...core.utils import utc_now
-from ...services import session_lock
+from ...services import session_lock, session_manifests
 from ...services.backup_mode import (
     continues_chain_message,
     encryption_changed_since_last_backup,
@@ -772,12 +769,8 @@ _POINTS_GONE = {"deleting", "deleted"}
 
 
 def recorded_smbios_uuid(point: dict[str, Any]) -> str:
-    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-    try:
-        manifest = json.loads(Path(str(artifact.get("manifest_path") or "")).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    vm_config = manifest.get("vm_config") if isinstance(manifest, dict) and isinstance(manifest.get("vm_config"), dict) else {}
+    manifest = session_manifests.point_manifest(point)
+    vm_config = manifest.get("vm_config") if isinstance(manifest.get("vm_config"), dict) else {}
     return guest_config_smbios_uuid(vm_config.get("guest_config"))
 
 
@@ -1121,7 +1114,7 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
             pass
     if resumed is None and not unrecorded:
         _remove_left_session_data(task, repository, progress_callback)
-    previous_path, previous = _previous_manifest(parameters=parameters, vm_name=vm_name, vm_id=vmid)
+    previous_point, previous = _previous_manifest(parameters=parameters, vm_name=vm_name, vm_id=vmid)
     warnings: list[str] = []
     written: list[str] = []
     stop = {"requested": False}
@@ -1174,7 +1167,7 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                     config=config,
                     firewall_digest=firewall_digest,
                     previous=previous,
-                    previous_path=previous_path,
+                    previous_point=previous_point,
                     incremental=incremental,
                     repository=repository,
                     abr_path=abr_path,
@@ -1301,7 +1294,7 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                     task_root=task_root,
                     destination_root=destination_root,
                     previous=previous,
-                    previous_path=previous_path,
+                    previous_point=previous_point,
                     incremental=incremental,
                     resolved_backup_reason=resolved_backup_reason,
                     compression_level=compression_level,
@@ -1395,7 +1388,7 @@ def _register(
     task_root: Path,
     destination_root: Path,
     previous: dict[str, Any] | None,
-    previous_path: Path | None,
+    previous_point: dict[str, Any] | None,
     incremental: bool,
     resolved_backup_reason: str,
     compression_level: int,
@@ -1481,7 +1474,6 @@ def _register(
     )
     compression_ratio = _compression_ratio(total_read, total_stored)
     storage_mode = "s3" if is_s3_repository(repository) else "local"
-    manifest_path = task_root / "manifest.json"
     reported = {
         "hypervisor_kind": HYPERVISOR_KIND,
         "vm_name": vm_name,
@@ -1494,7 +1486,6 @@ def _register(
         "differential": False,
         "pve": pve_details,
         "backup_root": str(task_root),
-        "manifest_path": str(manifest_path),
         "repository_id": str(repository.get("id") or ""),
         "repository_type": storage_mode,
         "storage_mode": storage_mode,
@@ -1521,14 +1512,23 @@ def _register(
         "hypervisor_id": str(task.get("hypervisor_id") or ""),
         "job_id": str(task.get("job_id") or ""),
         "cbt_enabled": True,
-        "parent_manifest_path": str(previous_path) if incremental and previous_path else "",
         "snapshot_name": "",
         "snapshot_moref": "",
         "warnings": warnings,
         "created_at": utc_now(),
     }
-    _write_manifest(
-        manifest_path, manifest, repository, abr_path, task_root, destination_root, written, str(task.get("id"))
+    reported.update(
+        _write_manifest(
+            task,
+            manifest,
+            repository,
+            abr_path,
+            task_root,
+            destination_root,
+            written,
+            previous_point if incremental else None,
+            emit,
+        )
     )
     reported["session_lock"] = _lock_session(repository, task_root, emit, vm_name)
     return reported
@@ -1590,7 +1590,7 @@ def _unchanged_session(
     config: dict[str, Any],
     firewall_digest: str,
     previous: dict[str, Any] | None,
-    previous_path: Path | None,
+    previous_point: dict[str, Any] | None,
     incremental: bool,
     repository: dict[str, Any],
     abr_path: str,
@@ -1686,7 +1686,6 @@ def _unchanged_session(
     storage_mode = "s3" if is_s3_repository(repository) else "local"
     total_stored = sum(output["stored_bytes"] for output in outputs)
     pve_details = {**pve, "unchanged_since": str(previous.get("task_id") or "")}
-    manifest_path = task_root / "manifest.json"
     reported = {
         "hypervisor_kind": HYPERVISOR_KIND,
         "vm_name": vm_name,
@@ -1702,7 +1701,6 @@ def _unchanged_session(
         "consistency_reason": "vm_not_running",
         "pve": pve_details,
         "backup_root": str(task_root),
-        "manifest_path": str(manifest_path),
         "repository_id": str(repository.get("id") or ""),
         "repository_type": storage_mode,
         "storage_mode": storage_mode,
@@ -1727,14 +1725,15 @@ def _unchanged_session(
         "hypervisor_id": str(task.get("hypervisor_id") or ""),
         "job_id": str(task.get("job_id") or ""),
         "cbt_enabled": True,
-        "parent_manifest_path": str(previous_path or ""),
         "snapshot_name": "",
         "snapshot_moref": "",
         "warnings": warnings,
         "created_at": utc_now(),
     }
-    _write_manifest(
-        manifest_path, manifest, repository, abr_path, task_root, destination_root, written, str(task.get("id"))
+    reported.update(
+        _write_manifest(
+            task, manifest, repository, abr_path, task_root, destination_root, written, previous_point, emit
+        )
     )
     reported["session_lock"] = _lock_session(repository, task_root, emit, vm_name)
     duration = time.time() - start_time
@@ -1937,43 +1936,32 @@ def _lock_session(
 
 
 def _write_manifest(
-    manifest_path: Path,
+    task: dict[str, Any],
     manifest: dict[str, Any],
     repository: dict[str, Any],
     abr_path: str,
     task_root: Path,
     destination_root: Path,
     written: list[str],
-    task_id: str,
-) -> None:
-    try:
-        write_file_durably(manifest_path, json.dumps(manifest, indent=2, sort_keys=True))
-    except OSError as exc:
-        error = _out_of_space_error(repository, exc)
-        if error is None:
-            raise
-        raise error from exc
-    try:
-        run_disk_tool(
-            [
-                "meta_save",
-                "--name",
-                "manifest",
-                *disk_tool_storage_args(repository, abr_path=abr_path),
-                "--source",
-                str(manifest_path),
-            ],
-            timeout=60,
+    parent: dict[str, Any] | None,
+    emit: Callable[..., None],
+) -> dict[str, Any]:
+    """Stores the session's manifest through the disk tool and in the catalog, and flushes the session folder.
+
+    Answers what the session result reports of it: the restore point's ID, its session folder, and whether the
+    repository still owes the manifest.
+    """
+    point_id = session_manifests.new_point_id(task)
+    completed = session_manifests.complete_manifest(
+        manifest, task=task, repository=repository, abr_path=abr_path, point_id=point_id, parent=parent
+    )
+    state = session_manifests.write_session_manifest(repository, abr_path, completed, written)
+    if state.get("manifest_pending"):
+        message = (
+            f"The repository did not take the manifest of this session ({state.get('manifest_error')}); the server "
+            "keeps it and saves it again with repo verify or repo rescan"
         )
-        written.append("manifest")
-        apply_repository_immutability(repository, abr_path, "manifest", timeout=120)
-    except StorageToolError:
-        logger.warning(
-            "Could not mirror the manifest of session %s into the repository; the local copy at %s stays the reference",
-            task_id,
-            manifest_path,
-            exc_info=True,
-        )
+        emit("finalize", 92, message, log_level="warn", warning={"code": "manifest_pending", "message": message})
     try:
         make_durable(task_root, up_to=destination_root)
     except OSError as exc:
@@ -1984,3 +1972,4 @@ def _write_manifest(
             f"The backup was written but could not be flushed to stable storage in {task_root}: {exc}. It is not kept, "
             "so a crash cannot leave a restore point with empty files."
         ) from exc
+    return {"point_id": point_id, "session": completed.get("session") or "", **state}

@@ -6,7 +6,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 import errno
-import json
 import logging
 import re
 import time
@@ -19,19 +18,15 @@ from python.srv.core.storage_tool import (
     describe_bytes,
     filesystem_free_bytes,
     remove_disk_tool_backup,
-    apply_repository_immutability,
     chain_retention_till,
     chain_source_names,
     copy_disk_tool_chain,
-    disk_tool_storage_args,
     ensure_private_directory,
     remove_empty_parents,
     is_abr_repository,
     join_s3_prefix,
     make_durable,
-    run_disk_tool,
     s3_block_generation_days,
-    write_file_durably,
 )
 from python.srv.core.subprocess_util import ProcessCancelled
 from python.srv.services.share_mount import unmounted_share_message
@@ -363,55 +358,63 @@ def _ran_out_of_room_message(
 
 
 def _source_manifest(point: dict[str, Any]) -> dict[str, Any]:
-    from python.srv.services.backup_catalog import _load_backup_manifest_payload
+    from python.srv.services import session_manifests
 
-    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-    return _load_backup_manifest_payload(point, artifact)
+    return session_manifests.point_manifest(point)
 
 
 def _write_synthetic_manifest(
+    task: dict[str, Any],
     repository: dict[str, Any],
     task_root: Path,
     destination_path: str | None,
     payload: dict[str, Any],
     written: list[str],
+    parent: dict[str, Any] | None = None,
     retention_days: int | None = None,
     retention_till: str | None = None,
-) -> Path:
-    manifest_path = task_root / "manifest.json"
-    try:
-        ensure_private_directory(task_root)
-        write_file_durably(manifest_path, json.dumps(payload, indent=2, sort_keys=True))
-    except OSError as exc:
-        if exc.errno != errno.ENOSPC:
-            raise
-        raise SyntheticFullError(
-            _out_of_space_message(repository, _free_bytes_at_start(repository))
-        ) from exc
-    try:
-        run_disk_tool(
-            [
-                "meta_save",
-                "--name",
-                "manifest",
-                *disk_tool_storage_args(repository, abr_path=destination_path),
-                "--source",
-                str(manifest_path),
-            ],
-            timeout=60,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Store the manifest of a merged or copied session through the disk tool and in the catalog.
+
+    Answers the manifest as stored, and what the session reports of it: manifest_pending when the repository did
+    not take it.
+    """
+    from python.srv.core.storage_tool import is_s3_repository
+    from python.srv.services import session_manifests
+
+    if not is_s3_repository(repository):
+        try:
+            ensure_private_directory(task_root)
+        except OSError as exc:
+            if exc.errno != errno.ENOSPC:
+                raise
+            raise SyntheticFullError(
+                _out_of_space_message(repository, _free_bytes_at_start(repository))
+            ) from exc
+    manifest = session_manifests.complete_manifest(
+        payload,
+        task=task,
+        repository=repository,
+        abr_path=str(destination_path or ""),
+        point_id=session_manifests.new_point_id(task),
+        parent=parent,
+    )
+    state = session_manifests.write_session_manifest(
+        repository,
+        str(destination_path or ""),
+        manifest,
+        written,
+        retention_days=retention_days,
+        retention_till=retention_till,
+    )
+    if state.get("manifest_pending"):
+        logger.warning(
+            "The repository did not take the manifest of session %s (%s); the catalog keeps it until repo verify or "
+            "repo rescan saves it",
+            task.get("id"),
+            state.get("manifest_error"),
         )
-        written.append("manifest")
-        apply_repository_immutability(
-            repository,
-            destination_path,
-            "manifest",
-            retention_days=retention_days,
-            retention_till=retention_till,
-            timeout=120,
-        )
-    except StorageToolError:
-        logger.debug("Ignoring manifest metadata mirror failure for %s", manifest_path, exc_info=True)
-    return manifest_path
+    return manifest, state
 
 
 def _hypervisor_kind(task: dict[str, Any], manifest: dict[str, Any]) -> str:
@@ -698,7 +701,8 @@ def run_synthetic_full(
                 "created_at": utc_now(),
             }
         )
-        manifest_path = _write_synthetic_manifest(
+        manifest_payload, manifest_state = _write_synthetic_manifest(
+            task,
             repository,
             task_root,
             destination_path,
@@ -757,7 +761,9 @@ def run_synthetic_full(
         "source_repository_id": source_repository_id,
         "immutability_generation": generation,
         "backup_root": str(task_root),
-        "manifest_path": str(manifest_path),
+        "point_id": manifest_payload.get("point_id"),
+        "session": manifest_payload.get("session") or "",
+        **manifest_state,
         "vm_config": manifest_payload.get("vm_config"),
         "repository_id": repository_id,
         "repository_type": repository_type,

@@ -16,7 +16,7 @@ from .mongo_db_wrapper import CATALOG_LOCK, HYPERVISORS, JOBS, RESOURCES_BY_HV, 
 from .server_defaults import env_int
 from .time_zones import load_zone
 from .utils import utc_now
-from python.srv.services import audit_service, clock_guard, notification_detectors, replication_service
+from python.srv.services import audit_service, clock_guard, config_backups, notification_detectors, replication_service
 from python.srv.services.backup_copy import create_copy_sessions, has_no_source_left, missing_copy_sources, no_source_left_message
 from python.srv.services.abr_v41 import (
     execution_phases,
@@ -188,6 +188,9 @@ class JobScheduler:
             if str(job.get("job_type") or "") == replication_service.REPLICATION_JOB_TYPE:
                 self._dispatch_replication(job, now)
                 continue
+            if config_backups.is_config_backup_job(job):
+                self._dispatch_config_backup(job, now)
+                continue
             if not self._is_supported_backup_job(job):
                 continue
 
@@ -324,6 +327,42 @@ class JobScheduler:
             details={"schedule": due_slots[0][1]} if due_slots else None,
         )
         logger.info("Replication job '%s' started session '%s' (trigger %s).", job_id, task["id"], trigger)
+
+    def _dispatch_config_backup(self, job: dict[str, Any], now: datetime) -> None:
+        job_id = str(job["id"])
+        normalized_job = normalize_job_record(job)
+        if not normalized_job.get("enabled") or self._has_pending_task(job, now):
+            return
+        if not self._schedule_can_fire(normalized_job.get("schedule")):
+            return
+        due_slots = self._due_slots(normalized_job, job, now)
+        if not due_slots:
+            return
+        run_id = str(uuid4())
+        task = config_backups.create_config_backup_session(normalized_job, trigger="schedule", run_id=run_id)
+        with CATALOG_LOCK:
+            fresh = dict(JOBS.get(job_id) or job)
+            self._advance_due_slots(fresh, due_slots)
+            fresh.update(
+                {
+                    "last_task_id": task["id"],
+                    "last_session_id": task["id"],
+                    "last_run_at": task["created_at"],
+                    "last_scheduled_at": task["created_at"],
+                    "last_run": job_run_record(run_id, trigger="schedule", started_at=task["created_at"], session_ids=[task["id"]]),
+                    "updated_at": task["created_at"],
+                    "last_scheduler_error": None,
+                }
+            )
+            persist_job(fresh)
+        audit_service.record_server_start(
+            function_id="job.start",
+            target=audit_service.job_target(normalized_job),
+            trigger="schedule",
+            session_ids=[task["id"]],
+            details={"schedule": due_slots[0][1]},
+        )
+        logger.info("Config-backup job '%s' started session '%s'.", job_id, task["id"])
 
     EXECUTION_SLOTS = (
         ("active_full_schedule", "ActiveFull", "active_full_next_run_at"),

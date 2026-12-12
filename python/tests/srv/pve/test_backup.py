@@ -742,12 +742,10 @@ class SessionTests(unittest.TestCase):
             ("_resolve_backup_storage_layout", lambda **kw: (self.folder, self.task_root, "pve/web/task-1")),
             (
                 "_previous_manifest",
-                lambda **kw: (self.folder / "manifest.json" if self.previous else None, self.previous),
+                lambda **kw: ({"id": "point-previous", "repository_id": "repo-s3"} if self.previous else None, self.previous),
             ),
             ("ensure_package", lambda shell, node, package, progress: "0.1.0"),
             ("package_path", lambda: None),
-            ("run_disk_tool", lambda args, timeout: None),
-            ("apply_repository_immutability", lambda *args, **kw: None),
             ("make_durable", lambda *args, **kw: None),
             ("_discard_session", lambda *args: self.discarded.append(args) or ([], "")),
             (
@@ -757,6 +755,15 @@ class SessionTests(unittest.TestCase):
             ("last_vzdump_task", lambda *args: None),
         ):
             self.enterContext(patch.object(pve_backup, target, value))
+        # The manifest goes into the repository through the disk tool, which these tests stand in for
+        self.saved_manifests: list[tuple] = []
+        self.enterContext(
+            patch(
+                "python.srv.services.session_manifests.save_metadata",
+                lambda *args, **kw: self.saved_manifests.append(args),
+            )
+        )
+        self.enterContext(patch("python.srv.services.session_manifests.apply_repository_immutability", lambda *a, **kw: None))
         self.enterContext(patch.dict("os.environ", ENV))
 
     def run_session(self, cluster: FakeCluster, parameters: dict | None = None, result: dict | None = None) -> dict:
@@ -809,7 +816,7 @@ class SessionTests(unittest.TestCase):
         )
         self.assertEqual(outcome["pve_run"]["upid"], UPID)
         self.assertTrue(outcome["pve_run"]["vzdump_ok"])
-        manifest = json.loads((self.task_root / "manifest.json").read_text())
+        manifest = self._saved_manifest()
         self.assertEqual(
             (manifest["task_id"], manifest["vm_config"]["guest_config"], manifest["pve"]["archive"]),
             ("task-1", "name: web\n", "backup/9002/qemu-1795130093"),
@@ -1191,6 +1198,13 @@ class SessionTests(unittest.TestCase):
             self.run_session(cluster)
         self.assertEqual(cluster.api.started, [])
 
+    def _saved_manifest(self) -> dict:
+        # The manifest goes to the tool on its standard input: no manifest file is written into the session folder
+        self.assertFalse((self.task_root / "manifest.json").exists())
+        repository, abr_path, name, text = self.saved_manifests[-1][:4]
+        self.assertEqual((abr_path, name), ("pve/web/task-1", "manifest"))
+        return json.loads(text)
+
     def _point_of_vm(self, uuid: str) -> None:
         manifest = self.folder / "old-manifest.json"
         manifest.write_text(json.dumps({"vm_config": {"guest_config": f"name: web\nsmbios1: uuid={uuid}\n"}}))
@@ -1546,7 +1560,7 @@ class StoppedVmTests(SessionTests):
             [(disk["abr_path"], disk["store_mode"], disk["empty"], disk["stored_bytes"]) for disk in outcome["disks"]],
             [("pve/web/task-1", "incremental", True, 96)] * 2,
         )
-        manifest = json.loads((self.task_root / "manifest.json").read_text())
+        manifest = self._saved_manifest()
         self.assertEqual(
             (manifest["pve"]["task_id"], manifest["pve"]["upid"], manifest["pve"]["unchanged_since"]),
             ("task-0", BASE_UPID, "task-0"),
@@ -1890,7 +1904,7 @@ class ConsistencySessionTests(SessionTests):
 
     def test_the_manifest_carries_the_consistency_and_the_warning(self):
         manifests: list[dict] = []
-        with patch.object(pve_backup, "_write_manifest", lambda path, manifest, *args: manifests.append(manifest)):
+        with patch.object(pve_backup, "_write_manifest", lambda task, manifest, *args: manifests.append(manifest) or {}):
             self.run_session(self.cluster("INFO: skipping guest filesystem freeze - disabled in VM options"))
 
         self.assertEqual((manifests[0]["consistency"], manifests[0]["consistency_reason"]), ("crash", "agent_disabled"))

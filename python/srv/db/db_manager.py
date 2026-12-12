@@ -178,6 +178,7 @@ class Database:
             "hypervisors": "id",
             "resources": "resource_key",
             "system_state": "id",
+            "manifests": "id",
         }
         for collection, field in specs.items():
             self._db[collection].create_index([(field, ASCENDING)], unique=True, name=f"uq_{field}")
@@ -227,6 +228,14 @@ class Database:
             sessions.update_one({"_id": document["_id"]}, {"$set": {"token": digest(token)}})
             rehashed += 1
         return rehashed
+
+    @_retry()
+    def find_ids(self, collection: str, query: dict[str, Any], id_field: str = "id") -> list[str]:
+        return [
+            str(document[id_field])
+            for document in self._db[collection].find(query, {"_id": 0, id_field: 1})
+            if document.get(id_field)
+        ]
 
     @_retry()
     def insert(self, collection: str, document: dict[str, Any]) -> None:

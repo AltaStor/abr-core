@@ -14,6 +14,7 @@ from python.srv.core.storage_tool import session_data_folder
 from python.srv.plugins.vcenter import vcenter_restore
 from python.srv.services import abr_v41, session_lock
 from python.srv.services.api_errors import ApiError
+from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 
 VM = "vm-ext-1"
 
@@ -30,11 +31,13 @@ class MovedFolderImportTests(unittest.TestCase):
         self.new = Path(folder.name) / "new"
         self.new.mkdir()
         REPOSITORIES["new"] = {"id": "new", "name": "New", "type": "local", "path": str(self.new)}
+        self.enterContext(FakeDiskTool().installed())
 
     def _session(self, name: str, created_at: str, kind: str, parent: str | None = None, *, with_parent_path: bool = True) -> Path:
         written = self.old / "job-1" / VM / name
         session = self.new / "job-1" / VM / name
         session.mkdir(parents=True)
+        (session / "01-disk.vmdk.abri").write_bytes(b"index")
         disk = {"index": 1, "abr_path": str(written), "abr_backup_name": "01-disk.vmdk", "store_mode": "incremental" if parent else "full"}
         if parent and with_parent_path:
             disk["parent_manifest_path"] = str(self.old / "job-1" / VM / parent / "manifest.json")

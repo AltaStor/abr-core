@@ -12,6 +12,7 @@ from .schemas import (
     CreateBackupCopyJobRequest,
     CreateCopyJobRequest,
     CreateJobRequest,
+    CreateConfigBackupJobRequest,
     CreateReplicationJobRequest,
     JobDeletedResult,
     JobDTO,
@@ -45,6 +46,14 @@ def create_replication_job(
     payload: CreateReplicationJobRequest = Body(default_factory=CreateReplicationJobRequest),
 ) -> JobDTO:
     return abr_v41.create_replication_job(unset_excluded(payload))
+
+
+def create_config_backup_job(
+    payload: CreateConfigBackupJobRequest = Body(default_factory=CreateConfigBackupJobRequest),
+) -> JobDTO:
+    """A job that exports the catalog into the root of its repositories on its schedule, as abr system export
+    --repo does, keeping the current and the previous copy in each."""
+    return abr_v41.create_config_backup_job(unset_excluded(payload))
 
 
 def list_jobs() -> JobList:
@@ -92,6 +101,7 @@ register(router, [
     ("/copy", create_copy_job, ["POST"], "job.create"),
     ("/backup-copy", create_backup_copy_job, ["POST"], "job.create"),
     ("/replication", create_replication_job, ["POST"], "job.create"),
+    ("/config-backup", create_config_backup_job, ["POST"], "job.create"),
     ("", list_jobs, ["GET"], "job.view"),
     ("/{job_id}", get_job, ["GET"], "job.view"),
     ("/{job_id}", patch_job, ["PATCH"], "job.edit"),

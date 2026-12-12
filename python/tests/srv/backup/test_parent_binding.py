@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from python.srv.core import task_pool as tp_mod
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
-from python.srv.services import abr_v41, backup_catalog
+from python.srv.services import abr_v41, backup_catalog, session_manifests
 
 VM_ID = "vm-1"
 REPO_ID = "repo-1"
@@ -87,14 +87,12 @@ class BindBackupParentTests(_Catalog):
         self.assertEqual(parameters["parent_manifest_hint"], "/srv/backups/vm/task-x1/manifest.json")
         self.assertIn("restore point x1", task["logs"][-1]["message"])
 
-    def test_a_parent_manifest_missing_on_disk_is_fetched_back_before_the_backup_starts(self) -> None:
-        with patch.object(backup_catalog, "_load_backup_manifest_payload", return_value={}) as hydrate:
+    def test_the_catalog_gets_the_parent_manifest_before_the_backup_starts(self) -> None:
+        with patch.object(session_manifests, "point_manifest", return_value={}) as kept:
             abr_v41.bind_backup_parent(_task("job-x", "Incremental"))
 
-        hydrate.assert_called_once()
-        point, artifact = hydrate.call_args.args
-        self.assertEqual(point["id"], "x1")
-        self.assertEqual(artifact["manifest_path"], "/srv/backups/vm/task-x1/manifest.json")
+        kept.assert_called_once()
+        self.assertEqual(kept.call_args.args[0]["id"], "x1")
 
     def test_the_binding_follows_the_jobs_chain_as_it_grows(self) -> None:
         BACKUPS["x2"] = _point("x2", "job-x", "2026-10-09T12:00:00+00:00", full=False, parent="x1")

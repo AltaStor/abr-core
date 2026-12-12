@@ -130,6 +130,68 @@ older server stores them the way it expects. Restore points written after the
 export are not in it: their files stay in the repository, but the older
 server's catalog does not list them.
 
+### Configuration backups in the repositories
+
+The export can also go into a repository, where it survives the server:
+
+```bash
+abr system export --repo <name>
+```
+
+The server stores it in the root of the repository, through the disk tool, as
+`abr-config-backup`, and keeps the copy it replaces as
+`abr-config-backup-previous`. A config-backup job does this on a schedule, into
+one or more repositories:
+
+```bash
+abr job create-config-backup --name Catalog --repo <name> --repo <other> --schedule daily --time 01:00
+```
+
+In an S3 repository with Object Lock both copies are held for the
+repository's retention, so neither can be deleted or overwritten in place
+before it ends. The job keeps the password encrypted with the credentials key. `abr system
+config-backups --repo <name>` lists what a repository holds without the
+password.
+
+### The catalog database
+
+The server does not start without its catalog database. It waits up to
+`ALTASTOR_DATABASE_WAIT_SECONDS` (120) for MongoDB at startup and then exits
+with the reason. A server that had a catalog keeps its ID in
+`catalog-identity.json` next to the credentials key; when the database it finds
+is missing or empty, or holds the catalog of another server, it refuses to
+start instead of starting over with an empty catalog, which would forget every
+job, inventory and restore point.
+
+If MongoDB does not start or reports damage, stop the server, copy
+`/var/lib/mongodb` aside, run `mongod --repair` as the mongodb user and start
+again. If the database cannot be brought back, start the server once with an
+empty catalog and restore it from a configuration backup:
+
+```bash
+ALTASTOR_START_WITH_EMPTY_CATALOG=1   # in /etc/altastor-backup/server.conf, for one start
+systemctl restart altastor-backup
+abr repo add ...                      # the repository that holds the configuration backup
+abr system import --repo <name>       # or --previous for the copy before it
+```
+
+Remove the setting again afterwards. The server keeps its old server ID, and
+after the import the repository record added to read the backup gives way to
+the restored record of the same location.
+
+### Manifests
+
+Each backup session's manifest is stored in its session folder as
+`manifest.abrm`, written only by the disk tool, and a copy is kept in the
+catalog database. Backups, copies and synthetic fulls read the catalog's copy;
+restores read the repository: `manifest.abrm`, or the `manifest.json` of a
+session written by 26.11 or earlier when it has no `manifest.abrm`. A
+repository that does not take a manifest when its session ends leaves the
+point marked `manifest_pending`; `abr repo verify` and `abr repo rescan` save
+it from the catalog's copy. Restore points taken after the newest export or
+configuration backup are registered again with `abr backup import`, which reads
+the sessions through the disk tool in file and S3 repositories alike.
+
 ## 2. Provision the replacement host
 
 Install `abr` and a running server on the replacement host. Catalog is
@@ -139,6 +201,7 @@ empty at this point.
 
 ```bash
 abr system import --file <path>
+abr system import --repo <name>   # the configuration backup of a repository
 ```
 
 Prompts for the password from step 1.

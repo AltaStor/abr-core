@@ -558,6 +558,8 @@ def persist_backup(record: dict[str, Any]) -> None:
 
 
 def delete_backup(backup_id: str) -> bool:
+    from python.srv.services import session_manifests
+
     with CATALOG_LOCK:
         db = get_database()
         if db is not None:
@@ -565,7 +567,9 @@ def delete_backup(backup_id: str) -> bool:
         else:
             deleted = True
         BACKUPS.pop(backup_id, None)
-        return deleted
+    # The manifest stays in the repository with the session; the catalog's copy goes with the point
+    session_manifests.drop_manifest(backup_id)
+    return deleted
 
 
 def load_system_state(state_id: str) -> dict[str, Any] | None:

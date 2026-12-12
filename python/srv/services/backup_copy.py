@@ -922,12 +922,14 @@ def _copy_once(
             }
         )
 
-        manifest_path = _write_synthetic_manifest(
+        manifest_payload, manifest_state = _write_synthetic_manifest(
+            task,
             repository,
             task_root,
             destination_path,
             manifest_payload,
             written,
+            parent=parent or None,
             retention_days=retention_days,
             retention_till=retention_till,
         )
@@ -961,7 +963,9 @@ def _copy_once(
         "copied_restore_point_ids": copy_source["point_ids"],
         "immutability_generation": generation,
         "backup_root": str(task_root),
-        "manifest_path": str(manifest_path),
+        "point_id": manifest_payload.get("point_id"),
+        "session": manifest_payload.get("session") or "",
+        **manifest_state,
         "vm_config": manifest_payload.get("vm_config"),
         "repository_id": repository_id,
         "repository_type": repository_type,

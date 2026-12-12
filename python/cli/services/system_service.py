@@ -165,6 +165,18 @@ class SystemService:
 
         return {"file": str(destination), "manifest": result.get("manifest", {})}
 
+    def export_catalog_to_repository(self, *, repo: str | None, repo_id: str | None, password: str) -> dict[str, Any]:
+        body: dict[str, Any] = {"password": password}
+        body.update({"repo": repo} if repo else {"repo_id": repo_id})
+        return self.context.api_client.post("api/v1/system/catalog-snapshot", json=body)
+
+    def import_catalog_from_repository(
+        self, *, repo: str | None, repo_id: str | None, password: str, which: str = "current"
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"password": password, "which": which}
+        body.update({"repo": repo} if repo else {"repo_id": repo_id})
+        return self.context.api_client.post("api/v1/system/catalog-restore", json=body)
+
     def import_catalog(self, *, file: str, password: str) -> dict[str, Any]:
         archive_base64 = base64.b64encode(Path(file).read_bytes()).decode("ascii")
 

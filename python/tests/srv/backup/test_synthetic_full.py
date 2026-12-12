@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import pathlib
 import errno
 import shutil
@@ -17,7 +16,7 @@ from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.core.storage_tool import StorageToolError, retention_till_text
 from python.srv.core.subprocess_util import ProcessCancelled
 from python.srv.core.task_executor import TaskStopRequested
-from python.srv.services import abr_v41, synthetic_full
+from python.srv.services import abr_v41, session_manifests, synthetic_full
 from python.srv.services.synthetic_full import (
     SyntheticFullError,
     SyntheticFullValidationError,
@@ -333,8 +332,8 @@ class SyntheticFullRunTests(unittest.TestCase):
         )
         self._manifest_patch.start()
         self.addCleanup(self._manifest_patch.stop)
-        self._tool_patch = patch("python.srv.services.synthetic_full.run_disk_tool")
-        self._tool_patch.start()
+        self._tool_patch = patch("python.srv.services.session_manifests.save_metadata")
+        self.save_metadata = self._tool_patch.start()
         self.addCleanup(self._tool_patch.stop)
         REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "Local", "type": "local", "path": self._root}
         JOBS[JOB_ID] = {"id": JOB_ID, "name": "Nightly", "job_type": "backup", "repo_id": REPO_ID, "retention_days": 14}
@@ -411,7 +410,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         self.assertEqual(result["disks"][0]["disk_label"], "Hard disk 1")
         self.assertEqual(result["worker_mode"], "synthetic-full")
         self.assertEqual(updates[-1]["progress"], 100)
-        manifest = json.loads(open(result["manifest_path"], encoding="utf-8").read())
+        manifest = session_manifests.stored_manifest(result["point_id"])
         self.assertEqual(manifest["resolved_backup_type"], "SyntheticFull")
         self.assertFalse(manifest["incremental"])
         self.assertEqual(manifest["merged_restore_point_ids"], ["p1", "p2", "p3"])
@@ -428,7 +427,7 @@ class SyntheticFullRunTests(unittest.TestCase):
 
         self.assertEqual(result["consistency"], "crash_consistent")
         self.assertEqual(result["consistency_reason"], "tools_not_running")
-        manifest = json.loads(open(result["manifest_path"], encoding="utf-8").read())
+        manifest = session_manifests.stored_manifest(result["point_id"])
         self.assertEqual(manifest["consistency"], "crash_consistent")
 
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
@@ -439,7 +438,7 @@ class SyntheticFullRunTests(unittest.TestCase):
             result = synthetic_full.run_synthetic_full(self._task())
 
         flushed.assert_called_once()
-        self.assertEqual(Path(flushed.call_args.args[0]), Path(result["manifest_path"]).parent)
+        self.assertEqual(Path(flushed.call_args.args[0]), Path(result["backup_root"]))
 
     @patch("python.srv.services.synthetic_full._discard_partial_merge")
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
@@ -494,7 +493,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         result = synthetic_full.run_synthetic_full(self._task())
 
         self.assertEqual(
-            pathlib.Path(result["manifest_path"]).parent.parent,
+            pathlib.Path(result["backup_root"]).parent,
             pathlib.Path(self._root).resolve() / JOB_ID / VM_ID,
         )
         self.assertEqual(result["storage_layout"], "by_id")
@@ -508,7 +507,7 @@ class SyntheticFullRunTests(unittest.TestCase):
 
         self.assertEqual(result["storage_layout"], "by_id")
         self.assertEqual(
-            pathlib.Path(result["manifest_path"]).parent.parent,
+            pathlib.Path(result["backup_root"]).parent,
             pathlib.Path(self._root).resolve() / JOB_ID / VM_ID,
         )
         self.assertEqual(copy_mock.call_args.kwargs["source_abr_path"], "lab/web01")
@@ -522,7 +521,7 @@ class SyntheticFullRunTests(unittest.TestCase):
 
         result = synthetic_full.run_synthetic_full(self._task())
 
-        self.assertEqual(pathlib.Path(result["manifest_path"]).parent.parent.name, VM_ID)
+        self.assertEqual(pathlib.Path(result["backup_root"]).parent.name, VM_ID)
         self.assertFalse((pathlib.Path(self._root) / "web01-renamed").exists())
 
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
@@ -710,31 +709,19 @@ class SyntheticFullRunTests(unittest.TestCase):
 
     @patch("python.srv.services.synthetic_full.remove_disk_tool_backup")
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
-    def test_a_manifest_that_does_not_fit_discards_the_merge_and_its_folders(self, copy_mock, remove_mock) -> None:
+    def test_a_manifest_the_repository_does_not_take_keeps_the_merge_with_its_manifest_pending(self, copy_mock, remove_mock) -> None:
         self._merge_into_files(copy_mock, remove_mock)
+        refused = StorageToolError("Failed to write metadata: No space left on device")
 
-        def _full(path: Path, text: str) -> None:
-            path.with_name(f".{path.name}.tmp").write_text(text[:10])
-            raise OSError(errno.ENOSPC, "No space left on device")
+        with patch("python.srv.services.session_manifests.save_metadata", side_effect=refused) as save:
+            result = synthetic_full.run_synthetic_full(self._task())
 
-        with patch("python.srv.services.synthetic_full.write_file_durably", side_effect=_full):
-            with self.assertRaises(SyntheticFullError) as error:
-                synthetic_full.run_synthetic_full(self._task())
-
-        self.assertIn("ran out of space", str(error.exception))
-        self.assertEqual([call.args[2] for call in remove_mock.call_args_list], ["01-disk.vmdk"])
-        self.assertEqual(self._left_in_the_repository(), [])
-
-    @patch("python.srv.services.synthetic_full.remove_disk_tool_backup")
-    @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
-    def test_a_manifest_that_cannot_be_written_for_another_reason_discards_the_merge(self, copy_mock, remove_mock) -> None:
-        self._merge_into_files(copy_mock, remove_mock)
-
-        with patch("python.srv.services.synthetic_full.write_file_durably", side_effect=OSError(errno.EIO, "Input/output error")):
-            with self.assertRaises(OSError):
-                synthetic_full.run_synthetic_full(self._task())
-
-        self.assertEqual(self._left_in_the_repository(), [])
+        self.assertEqual(save.call_count, 3)
+        self.assertTrue(result["manifest_pending"])
+        self.assertIn("No space left", result["manifest_error"])
+        remove_mock.assert_not_called()
+        self.assertEqual(session_manifests.stored_manifest(result["point_id"])["point_id"], result["point_id"])
+        self.assertNotIn("manifest", " ".join(self._left_in_the_repository()))
 
     @patch("python.srv.services.synthetic_full.remove_disk_tool_backup")
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
@@ -781,8 +768,10 @@ class SyntheticFullRunTests(unittest.TestCase):
         result = synthetic_full.run_synthetic_full(self._task())
 
         remove_mock.assert_not_called()
-        task_root = Path(result["manifest_path"]).parent
-        self.assertEqual(sorted(path.name for path in task_root.iterdir()), ["01-disk.vmdk.abrd", "01-disk.vmdk.abri", "manifest.json"])
+        task_root = Path(result["backup_root"])
+        # The manifest goes to the disk tool on its standard input: the server writes no file of its own
+        self.assertEqual(sorted(path.name for path in task_root.iterdir()), ["01-disk.vmdk.abrd", "01-disk.vmdk.abri"])
+        self.assertEqual(self.save_metadata.call_args.args[2], "manifest")
 
     @patch("python.srv.services.synthetic_full.remove_disk_tool_backup")
     def test_a_merge_into_a_new_chain_that_fails_leaves_no_folder_behind(self, remove_mock) -> None:
@@ -964,7 +953,7 @@ class SyntheticFullRunTests(unittest.TestCase):
 
         self.assertEqual(error.exception.errno, errno.EACCES)
 
-    @patch("python.srv.services.synthetic_full.apply_repository_immutability")
+    @patch("python.srv.services.session_manifests.apply_repository_immutability")
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
     def test_the_manifest_is_locked_for_the_same_period_as_the_data(self, copy_mock, lock_mock) -> None:
         copy_mock.return_value = {"raw_data_size": 1, "stored_data_size": 1, "merged_from": 3}
@@ -979,7 +968,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         self.assertEqual(copy_mock.call_args.kwargs["retention_days"], 40)
         self.assertEqual(lock_mock.call_args.kwargs["retention_days"], 40)
 
-    @patch("python.srv.services.synthetic_full.apply_repository_immutability")
+    @patch("python.srv.services.session_manifests.apply_repository_immutability")
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
     def test_the_data_and_the_manifest_are_held_to_the_chain_date(self, copy_mock, lock_mock) -> None:
         copy_mock.return_value = {"raw_data_size": 1, "stored_data_size": 1, "merged_from": 3}
@@ -995,7 +984,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         self.assertEqual(copy_mock.call_args.kwargs["retention_till"], expected)
         self.assertEqual(lock_mock.call_args.kwargs["retention_till"], expected)
 
-    @patch("python.srv.services.synthetic_full.apply_repository_immutability")
+    @patch("python.srv.services.session_manifests.apply_repository_immutability")
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
     def test_the_minimum_scope_keeps_whole_days_for_a_synthetic_full(self, copy_mock, lock_mock) -> None:
         copy_mock.return_value = {"raw_data_size": 1, "stored_data_size": 1, "merged_from": 3}
@@ -1012,7 +1001,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         self.assertIsNone(lock_mock.call_args.kwargs["retention_till"])
         self.assertEqual(copy_mock.call_args.kwargs["retention_days"], 30)
 
-    @patch("python.srv.services.synthetic_full.apply_repository_immutability")
+    @patch("python.srv.services.session_manifests.apply_repository_immutability")
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
     def test_a_synthetic_full_opens_a_block_generation_of_its_own(self, copy_mock, lock_mock) -> None:
         copy_mock.return_value = {"raw_data_size": 1, "stored_data_size": 1, "merged_from": 3}
@@ -1029,7 +1018,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         self.assertEqual(generation["lock_days"], 40)
         self.assertTrue(generation["expires_at"])
 
-    @patch("python.srv.services.synthetic_full.apply_repository_immutability")
+    @patch("python.srv.services.session_manifests.apply_repository_immutability")
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
     def test_a_synthetic_full_lands_on_the_cycle_instant_not_its_own_clock(self, copy_mock, lock_mock) -> None:
         copy_mock.return_value = {"raw_data_size": 1, "stored_data_size": 1, "merged_from": 3}
@@ -1049,7 +1038,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         self.assertEqual((expires.hour, expires.minute, expires.second), (2, 0, 0))
         self.assertEqual(expires.microsecond, 0)
 
-    @patch("python.srv.services.synthetic_full.apply_repository_immutability")
+    @patch("python.srv.services.session_manifests.apply_repository_immutability")
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
     def test_a_synthetic_full_is_locked_for_the_job_retention_when_that_is_longer(self, copy_mock, lock_mock) -> None:
         copy_mock.return_value = {"raw_data_size": 1, "stored_data_size": 1, "merged_from": 3}
@@ -1064,7 +1053,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         self.assertEqual(copy_mock.call_args.kwargs["retention_days"], 24)
         self.assertEqual(lock_mock.call_args.kwargs["retention_days"], 24)
 
-    @patch("python.srv.services.synthetic_full.apply_repository_immutability")
+    @patch("python.srv.services.session_manifests.apply_repository_immutability")
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
     def test_a_synthetic_full_ignores_the_job_retention_under_minimum_scope(self, copy_mock, lock_mock) -> None:
         copy_mock.return_value = {"raw_data_size": 1, "stored_data_size": 1, "merged_from": 3}
@@ -1438,8 +1427,8 @@ class SyntheticFullChangeIdTests(unittest.TestCase):
         )
         self._manifest_patch.start()
         self.addCleanup(self._manifest_patch.stop)
-        self._tool_patch = patch("python.srv.services.synthetic_full.run_disk_tool")
-        self._tool_patch.start()
+        self._tool_patch = patch("python.srv.services.session_manifests.save_metadata")
+        self.save_metadata = self._tool_patch.start()
         self.addCleanup(self._tool_patch.stop)
         REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "Local", "type": "local", "path": self._root}
         JOBS[JOB_ID] = {"id": JOB_ID, "name": "Nightly", "job_type": "backup", "repo_id": REPO_ID, "retention_days": 14}

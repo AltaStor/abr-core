@@ -371,6 +371,7 @@ class JobDTO(_LenientModel):
             "of that VM in the same run, after interval_minutes; its first log line says which attempt it is. count 0: no retries"
         ),
     )
+    config_backup: DocObject = Field(default=None, description="Config-backup jobs only: the repositories the configuration backup goes into, whether the password is set (it is never shown), the names of the two copies kept, and the outcome per repository of the last run")
     replication: DocObject = Field(default=None, description="Replication jobs only: source job and VM, target environment, host, datastore, network map, replica name, run_after_source, the replica: its VM, the restore point it is at and the time of the last successful update, and run_pending with pending_trigger (what asked for the next run and since when) when a trigger arrived while a run was going")
     schedule: ScheduleDTO | DocObject = None
     schedule_summary: str | None = None
@@ -1448,6 +1449,10 @@ class CreateBackupCopyJobRequest(_LenientModel):
     task_parameters: Annotated[SkipValidation[TaskParametersRequest] | None, _checked_booleans(TaskParametersRequest)] = Field(default=None, description="Compression and encryption of the copies; encrypted sources need an encryption key here")
 
 
+CONFIG_BACKUP_REPOSITORIES = "The repositories the configuration backup goes into, by name (case-insensitive) or ID; at least one"
+CONFIG_BACKUP_PASSWORD = "The password the configuration backups are encrypted with, at least 8 characters; kept encrypted with the server's credential key and never shown"
+CONFIG_BACKUP_TARGET = "Store the export as the configuration backup in the root of this repository, abr-config-backup, keeping the copy it replaces as abr-config-backup-previous, instead of handing it back"
+CONFIG_BACKUP_SOURCE = "Import the configuration backup stored in the root of this repository"
 REPLICATION_SOURCE_JOB = "The backup job whose restore points update the replica, by name (case-insensitive); or source_job_id. It must back up exactly one VM"
 REPLICATION_SOURCE_VM = "The VM of the source job to replicate, by name or ID; null or omitted: its only VM"
 REPLICATION_TARGET_INVENTORY = "The environment the replica lives in, by name; or target_inventory_id. Same platform as the source: VMware to VMware, Hyper-V to Hyper-V"
@@ -1474,6 +1479,16 @@ class CreateReplicationJobRequest(_LenientModel):
     run_after_source: LaxBool | None = Field(default=None, description=REPLICATION_AFTER_SOURCE)
     restore_point_id: LaxStr | None = Field(default=None, description=REPLICATION_START_POINT)
     schedule: Annotated[SkipValidation[ScheduleRequest] | LaxStr | None, _checked_booleans(ScheduleRequest)] = Field(default=None, description="When the replica is updated; null or omitted: only manually or after the source backup")
+    enabled: LaxBool | None = Field(default=None, description="Used only when no schedule is given; with a schedule its own enabled decides. null or omitted: true")
+    description: LaxStr | None = None
+
+
+class CreateConfigBackupJobRequest(_LenientModel):
+    name: LaxStr | None = None
+    repos: list[LaxStr] | LaxStr | None = Field(default=None, description=CONFIG_BACKUP_REPOSITORIES)
+    repo_ids: list[LaxStr] | LaxStr | None = Field(default=None, description=CONFIG_BACKUP_REPOSITORIES)
+    password: LaxStr | None = Field(default=None, description=CONFIG_BACKUP_PASSWORD)
+    schedule: Annotated[SkipValidation[ScheduleRequest] | LaxStr | None, _checked_booleans(ScheduleRequest)] = Field(default=None, description="When the catalog is exported; null or omitted: only manually")
     enabled: LaxBool | None = Field(default=None, description="Used only when no schedule is given; with a schedule its own enabled decides. null or omitted: true")
     description: LaxStr | None = None
 
@@ -1525,6 +1540,9 @@ class UpdateJobRequest(_LenientModel):
     retry_count: RawInt | None = Field(default=None, description=JOB_RETRY_COUNT)
     retry_interval_minutes: RawInt | None = Field(default=None, description=JOB_RETRY_INTERVAL)
     copy_window: list[Any] | LaxStr | None = Field(default=None, description=COPY_WINDOW)
+    repos: list[LaxStr] | LaxStr | None = Field(default=None, description=f"Config-backup jobs only: {CONFIG_BACKUP_REPOSITORIES}; replaces the list")
+    repo_ids: list[LaxStr] | LaxStr | None = Field(default=None, description=f"Config-backup jobs only: {CONFIG_BACKUP_REPOSITORIES}; replaces the list")
+    password: LaxStr | None = Field(default=None, description=f"Config-backup jobs only: {CONFIG_BACKUP_PASSWORD}")
 
 
 class StartJobRequest(_LenientModel):
@@ -2376,17 +2394,23 @@ class SystemLogsDTO(_LenientModel):
 
 class CatalogSnapshotRequest(_LenientModel):
     password: LaxStr | None = None
+    repo: LaxStr | None = Field(default=None, description=f"{CONFIG_BACKUP_TARGET} by name")
+    repo_id: LaxStr | None = Field(default=None, description=f"{CONFIG_BACKUP_TARGET} by ID")
 
 
 class CatalogRestoreRequest(_LenientModel):
     password: LaxStr | None = None
     archive_base64: LaxStr | None = None
+    repo: LaxStr | None = Field(default=None, description=f"{CONFIG_BACKUP_SOURCE} by name, instead of archive_base64")
+    repo_id: LaxStr | None = Field(default=None, description=f"{CONFIG_BACKUP_SOURCE} by ID, instead of archive_base64")
+    which: LaxStr | None = Field(default=None, description="With repo or repo_id: current (the default) or previous")
 
 
 
 class CatalogSnapshotResult(_LenientModel):
     manifest: CatalogManifestDTO | DocObject = None
-    archive_base64: DocStr = None
+    archive_base64: DocStr = Field(default=None, description="Without a repository: the encrypted archive")
+    config_backup: DocObject = Field(default=None, description="With a repository: where the configuration backup went, its size, and whether the copy it replaced was kept as the previous one")
 
 
 class CatalogRestoreResult(_LenientModel):
@@ -2394,6 +2418,14 @@ class CatalogRestoreResult(_LenientModel):
     restored: DocObject = None
     replaced_users: DocStrArray = None
     configuration: DocObject = None
+    config_backup: DocObject = Field(default=None, description="With a repository: the copy that was restored, its time, server and counts")
+
+
+class ConfigBackupListResult(_LenientModel):
+    repository_id: DocStr = None
+    repository_name: DocStr = None
+    copies: DocArray = Field(default=None, description="The current and the previous configuration backup: time, server, product version, counts and size; or the error that kept one from being read")
+    missing: DocStrArray = Field(default=None, description="The copies the repository does not hold")
 
 
 

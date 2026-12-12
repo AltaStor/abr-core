@@ -594,6 +594,30 @@ class JobService:
             payload["description"] = description
         return payload
 
+    def create_config_backup_job_payload(self, args: Any) -> dict[str, Any]:
+        name = self._normalize_name(getattr(args, "name", None), label="Job name")
+        repos = [str(value).strip() for value in getattr(args, "repos", None) or [] if str(value or "").strip()]
+        repo_ids = [str(value).strip() for value in getattr(args, "repo_ids", None) or [] if str(value or "").strip()]
+        if not repos and not repo_ids:
+            raise ValueError("job create-config-backup requires at least one repository: --repo or --repo-id")
+        payload: dict[str, Any] = {"name": name}
+        if repos:
+            payload["repos"] = repos
+        if repo_ids:
+            payload["repo_ids"] = repo_ids
+        schedule_given = bool(getattr(args, "schedule", None)) or self._schedule_detail_fields_present(args)
+        schedule = self.build_schedule_payload(args) if schedule_given else None
+        if schedule is not None:
+            payload["schedule"] = schedule
+        else:
+            enabled_override = self._schedule_enabled_override(args)
+            if enabled_override is not None:
+                payload["enabled"] = enabled_override
+        description = self._coalesce_string(getattr(args, "description", None))
+        if description:
+            payload["description"] = description
+        return payload
+
     def create_backup_copy_job_payload(self, args: Any) -> dict[str, Any]:
         name = self._normalize_name(getattr(args, "name", None), label="Job name")
         repository_name = self._coalesce_string(getattr(args, "repository", None), getattr(args, "repo", None))

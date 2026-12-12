@@ -640,7 +640,8 @@ class AbrV41EngineTests(unittest.TestCase):
         with self.assertRaises(ApiError):
             abr_v41.restore_start({"point_id": "p1", "name": "Restored", "target_inventory": "missing", "force": True})
 
-    def test_restore_start_requires_manifest_path(self) -> None:
+    def test_restore_start_takes_a_point_without_a_manifest_path(self) -> None:
+        # A point of 26.12 records no manifest.json: the restore reads its manifest.abrm through the disk tool
         BACKUPS["p1"] = abr_v41.normalize_backup_point(
             {
                 "id": "p1",
@@ -657,7 +658,8 @@ class AbrV41EngineTests(unittest.TestCase):
         with self.assertRaises(ApiError) as ctx:
             abr_v41.restore_start({"point_id": "p1"})
 
-        self.assertEqual(ctx.exception.code, "restore_point_manifest_missing")
+        self.assertEqual(ctx.exception.code, "invalid_restore")
+        self.assertIn("target inventory", ctx.exception.message)
 
     def test_restore_point_catalog_filters_by_vm_backup_and_inventory(self) -> None:
         BACKUPS["rp-older"] = abr_v41.normalize_backup_point(

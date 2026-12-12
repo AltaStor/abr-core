@@ -131,15 +131,16 @@ def _manifest_path(point: dict[str, Any], given: str = "") -> str:
     return given or str(artifact.get("manifest_path") or "")
 
 
-def _load_manifest(point: dict[str, Any], manifest_path: str) -> dict[str, Any]:
-    from python.srv.services.backup_catalog import _load_backup_manifest_payload
+def _load_manifest(point: dict[str, Any], manifest_path: str, repository: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    from python.srv.services import session_manifests
 
-    artifact = dict(point.get("artifact") or {}) if isinstance(point.get("artifact"), dict) else {}
-    artifact["manifest_path"] = manifest_path
-    manifest = _load_backup_manifest_payload(point, artifact) if manifest_path else {}
-    if not isinstance(manifest, dict) or not manifest:
-        raise RestoreChainError(f"The manifest of restore point {point.get('id')} cannot be read")
-    return manifest
+    placement = {"manifest_path": manifest_path} if manifest_path else None
+    try:
+        return session_manifests.restore_manifest(
+            point, placement=placement, repository=dict(repository) if repository else None
+        )
+    except (session_manifests.ManifestNotFound, session_manifests.ManifestUnreadable) as exc:
+        raise RestoreChainError(f"The manifest of restore point {point.get('id')} cannot be read: {exc}") from exc
 
 
 # ---- disks ---------------------------------------------------------------------------------------------------------
@@ -211,8 +212,14 @@ def _layer(
     if not folder or not backup_name:
         raise RestoreChainError(f"Restore point {point_id} records no stored backup of disk {name}")
     if not is_s3_repository(dict(repository)):
-        # A session folder moved with its repository is where its manifest is now.
-        folder = session_data_folder(dict(manifest), manifest_path, folder)
+        # A session folder moved with its repository is where the catalog finds the point now.
+        from python.srv.services import session_manifests
+
+        folder = (
+            session_data_folder(dict(manifest), manifest_path, folder)
+            if manifest_path
+            else session_manifests.relocated_disk_folder(dict(manifest), dict(point), folder)
+        )
     return ChainLayer(point_id=point_id, folder=folder, name=backup_name, store_mode=store_mode)
 
 
@@ -225,7 +232,7 @@ def disk_chains(point: dict[str, Any], repository: Mapping[str, Any], *, manifes
     """
     points = restore_point_chain(point)
     paths = [_manifest_path(item, manifest_path if item is points[-1] else "") for item in points]
-    manifests = [_load_manifest(item, path) for item, path in zip(points, paths)]
+    manifests = [_load_manifest(item, path, repository) for item, path in zip(points, paths)]
     wanted_disks = _disk_entries(manifests[-1])
     if not wanted_disks:
         raise RestoreChainError(f"Restore point {point.get('id')} records no disks")

@@ -88,7 +88,7 @@ class HyperVBackupCompletionTests(unittest.TestCase):
                 patch.object(
                     hyperv_backup,
                     "_previous_manifest",
-                    return_value=(destination_root / "et-vm" / "task-1" / "manifest.json", previous) if previous else (None, None),
+                    return_value=({"id": "point-1", "repository_id": "repo-1"}, previous) if previous else (None, None),
                 )
             )
             stack.enter_context(patch.object(hyperv_backup, "_repository_label", return_value="repo"))
@@ -97,8 +97,8 @@ class HyperVBackupCompletionTests(unittest.TestCase):
             stack.enter_context(patch.object(hyperv_backup, "_remove_stranded_checkpoints"))
             stack.enter_context(patch.object(hyperv_backup, "_check_repository_access"))
             stack.enter_context(patch.object(hyperv_backup, "_back_up_disks", return_value=outputs))
-            stack.enter_context(patch.object(hyperv_backup, "run_disk_tool"))
-            stack.enter_context(patch.object(hyperv_backup, "apply_repository_immutability"))
+            self.save_metadata = stack.enter_context(patch("python.srv.services.session_manifests.save_metadata"))
+            stack.enter_context(patch("python.srv.services.session_manifests.apply_repository_immutability"))
             stack.enter_context(patch.object(hyperv_backup, "cancel_requested", return_value=False))
             stack.enter_context(patch.object(hyperv_backup, "open_node", return_value=contextlib.nullcontext(node)))
             discard = stack.enter_context(patch.object(hyperv_backup, "_discard_task_backups", return_value=[]))
@@ -122,6 +122,9 @@ class HyperVBackupCompletionTests(unittest.TestCase):
                         hyperv_backup.run_hyperv_backup(task)
                 result = raised.exception
         return result, task_root, destination_root, durable, discard, fsynced
+
+    def _saved_manifest(self) -> dict:
+        return json.loads(self.save_metadata.call_args.args[3])
 
     def test_a_session_lies_under_the_job_and_the_vms_id_or_in_the_folder_of_its_parent(self) -> None:
         from python.srv.core.mongo_db_wrapper import BACKUPS
@@ -154,7 +157,7 @@ class HyperVBackupCompletionTests(unittest.TestCase):
 
         result, task_root, _root, _durable, _discard, _fsynced = self._run(parameters, previous)
 
-        manifest = json.loads((task_root / "manifest.json").read_text(encoding="utf-8"))
+        manifest = self._saved_manifest()
         self.assertEqual((result["resolved_backup_type"], result["parent_point_id"]), ("Incremental", "point-1"))
         self.assertEqual(manifest["parent_point_id"], "point-1")
 
@@ -163,7 +166,7 @@ class HyperVBackupCompletionTests(unittest.TestCase):
 
         result, task_root, _root, _durable, _discard, _fsynced = self._run(parameters, None)
 
-        manifest = json.loads((task_root / "manifest.json").read_text(encoding="utf-8"))
+        manifest = self._saved_manifest()
         self.assertEqual((result["resolved_backup_type"], result["parent_point_id"]), ("ActiveFull", None))
         self.assertIsNone(manifest["parent_point_id"])
 
@@ -171,9 +174,11 @@ class HyperVBackupCompletionTests(unittest.TestCase):
         result, task_root, destination_root, durable, discard, fsynced = self._run({"resolved_backup_type": "ActiveFull"}, None)
 
         durable.assert_called_once_with(task_root, up_to=destination_root)
-        self.assertEqual(result["manifest_path"], str(task_root / "manifest.json"))
-        self.assertFalse(list(task_root.glob(".*.tmp")))
-        self.assertTrue({"manifest.json", "01-disk.vhdx", "task-2", "et-vm", "repo"} <= set(fsynced))
+        # The manifest goes to the disk tool on its standard input, before the session folder is flushed
+        self.assertNotIn("manifest_path", result)
+        self.assertEqual(self.save_metadata.call_args.args[1:3], ("et-vm/task-2", "manifest"))
+        self.assertFalse((task_root / "manifest.json").exists())
+        self.assertTrue({"01-disk.vhdx", "task-2", "et-vm", "repo"} <= set(fsynced))
         discard.assert_not_called()
 
     def test_a_backup_that_cannot_be_flushed_fails_and_is_discarded(self) -> None:
@@ -829,6 +834,7 @@ if __name__ == "__main__":
 
 class ConsistencyReasonTests(unittest.TestCase):
     _run = HyperVBackupCompletionTests._run
+    _saved_manifest = HyperVBackupCompletionTests._saved_manifest
 
     def _backup(self, parameters: dict, state: str, refuse_application: bool = False) -> tuple[dict, dict, list]:
         asked: list[str] = []
@@ -844,7 +850,7 @@ class ConsistencyReasonTests(unittest.TestCase):
             FakeNode, "create_recovery_checkpoint", checkpoint
         ):
             result, task_root, *_ = self._run(parameters, None)
-        manifest = json.loads((task_root / "manifest.json").read_text(encoding="utf-8"))
+        manifest = self._saved_manifest()
         return result, manifest, asked
 
     def _warnings(self, parameters: dict, state: str, refuse_application: bool = False) -> list[dict]:

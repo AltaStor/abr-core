@@ -20,6 +20,7 @@ from ._routing import build_router, register
 from .schemas import (
     CatalogRestoreRequest,
     CatalogRestoreResult,
+    ConfigBackupListResult,
     CatalogSnapshotRequest,
     CatalogSnapshotResult,
     HistorySettingsDTO,
@@ -110,6 +111,14 @@ def import_catalog_snapshot(
     payload: CatalogRestoreRequest = Body(default_factory=CatalogRestoreRequest),
 ) -> CatalogRestoreResult:
     return abr_v41.import_catalog_snapshot(unset_excluded(payload))
+
+
+def list_config_backups(
+    repo: str | None = Query(default=None, description="The repository by name"),
+    repo_id: str | None = Query(default=None, description="The repository by ID"),
+) -> ConfigBackupListResult:
+    """The configuration backups in the root of a repository, current and previous, without their archives."""
+    return abr_v41.list_catalog_snapshots({"repo": repo, "repo_id": repo_id})
 
 
 def get_support_bundle() -> SupportBundleResult:
@@ -231,6 +240,7 @@ register(router, [
     ("/logs", system_logs, ["GET"], "system.logs"),
     ("/catalog-snapshot", export_catalog_snapshot, ["POST"], "system.export"),
     ("/catalog-restore", import_catalog_snapshot, ["POST"], "system.import"),
+    ("/config-backups", list_config_backups, ["GET"], "system.export"),
     ("/support-bundle", get_support_bundle, ["POST"], "system.support_bundle"),
     ("/tls-certificate", get_tls_certificate, ["GET"], "tls.view"),
     ("/tls-certificate", install_tls_certificate, ["PUT"], "tls.edit"),

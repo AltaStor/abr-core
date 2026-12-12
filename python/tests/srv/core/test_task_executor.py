@@ -22,7 +22,8 @@ try:
     from python.srv.core.subprocess_util import ProcessCancelled
     from python.srv.core.task_executor import TaskStopRequested, run_task
     from python.srv.plugins.vcenter.vcenter_disk_types import VddkDiskType
-    from python.srv.services import backup_catalog
+    # Loads the server's modules before a test puts a fake vCenter module in their place
+    from python.srv.services import backup_catalog  # noqa: F401
     from python.srv.plugins.vcenter.vcenter_backup import (
         _accumulate_tool_sizes,
         _compression_ratio,
@@ -39,7 +40,8 @@ except ModuleNotFoundError:
     from python.srv.core.subprocess_util import ProcessCancelled
     from python.srv.core.task_executor import TaskStopRequested, run_task
     from python.srv.plugins.vcenter.vcenter_disk_types import VddkDiskType
-    from python.srv.services import backup_catalog
+    # Loads the server's modules before a test puts a fake vCenter module in their place
+    from python.srv.services import backup_catalog  # noqa: F401
     from python.srv.plugins.vcenter.vcenter_backup import (
         _accumulate_tool_sizes,
         _compression_ratio,
@@ -455,13 +457,20 @@ def abr_artifact_path(command: list[str]) -> pathlib.Path:
     return pathlib.Path(folder) / name
 
 
+def _written_manifest(result: dict) -> dict:
+    """The manifest a backup session wrote, as the catalog keeps it: no manifest.json is written."""
+    from python.srv.services import session_manifests
+
+    return session_manifests.stored_manifest(result["result"]["point_id"])
+
+
 class TaskExecutorTests(unittest.TestCase):
     def setUp(self) -> None:
         # The backup-completion manifest write mirrors itself into the abr
         # metadata store via `meta_save` (best-effort). Stub it out so
         # tests exercise the mock, not a real abr-vmdk-tool subprocess.
         run_disk_tool_patcher = patch(
-            "python.srv.plugins.vcenter.vcenter_backup.run_disk_tool",
+            "python.srv.services.session_manifests.save_metadata",
             return_value=None,
         )
         self.run_disk_tool_mock = run_disk_tool_patcher.start()
@@ -680,9 +689,7 @@ class TaskExecutorTests(unittest.TestCase):
             with patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}):
                 with patch("python.srv.plugins.vcenter.vcenter_backup.run_capped", side_effect=fake_run):
                     result = run_task(task, progress_callback=progress_updates.append)
-            manifest_payload = json.loads(
-                pathlib.Path(result["result"]["manifest_path"]).read_text(encoding="utf-8")
-            )
+            manifest_payload = _written_manifest(result)
 
         self.assertEqual(result["status"], "completed")
         payload = result["result"]
@@ -690,7 +697,9 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(payload["operation"], "backup")
         self.assertEqual(payload["vm_name"], "demo-vm")
         self.assertEqual(payload["disk_count"], 1)
-        self.assertTrue(payload["manifest_path"].endswith("manifest.json"))
+        # The manifest goes to the disk tool alone: no manifest.json path is recorded for the point
+        self.assertNotIn("manifest_path", payload)
+        self.assertEqual(payload["point_id"], manifest_payload["point_id"])
         self.assertEqual(payload["vm_config"]["guest_id"], "ubuntu64Guest")
         self.assertEqual(payload["vm_config"]["firmware"], "efi")
         self.assertEqual(payload["disks"][0]["disk_label"], "Hard disk 1")
@@ -726,11 +735,9 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(payload["disks"][0]["storage_mode"], "local")
 
         self.run_disk_tool_mock.assert_called_once()
-        save_meta_command = self.run_disk_tool_mock.call_args.args[0]
-        self.assertEqual(save_meta_command[0], "meta_save")
-        self.assertEqual(save_meta_command[save_meta_command.index("--name") + 1], "manifest")
-        self._assert_abr_mode_file(save_meta_command)
-        self.assertEqual(save_meta_command[-1], result["result"]["manifest_path"])
+        _repository, abr_path, name, text = self.run_disk_tool_mock.call_args.args[:4]
+        self.assertEqual((abr_path, name), (payload["disks"][0]["abr_path"], "manifest"))
+        self.assertEqual(json.loads(text), manifest_payload)
         # Default compression level (matches the abr-vmdk-tool --compression default).
         self.assertIn("--compression", command)
         self.assertEqual(command[command.index("--compression") + 1], "3")
@@ -1293,11 +1300,15 @@ class TaskExecutorTests(unittest.TestCase):
             with patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}):
                 with patch("python.srv.plugins.vcenter.vcenter_backup.run_capped", side_effect=fake_run):
                     result = run_task(task, progress_callback=lambda *_: None)
-            manifest_written = pathlib.Path(result["result"]["manifest_path"]).is_file()
+            manifest_written = self.run_disk_tool_mock.call_args.args[2] == "manifest"
 
+        # The repository did not take the manifest: three tries, then the point is kept with the catalog's copy and
+        # the manifest is saved again later
         self.assertEqual(result["status"], "completed")
         self.assertTrue(manifest_written)
-        self.run_disk_tool_mock.assert_called_once()
+        self.assertEqual(self.run_disk_tool_mock.call_count, 3)
+        self.assertTrue(result["result"]["manifest_pending"])
+        self.assertIn("bucket unreachable", result["result"]["manifest_error"])
 
     def test_vcenter_backup_task_fails_cleanly_when_vm_host_is_disconnected(self) -> None:
         FakeVCenterNode.host_connected = False
@@ -3030,16 +3041,19 @@ class TaskExecutorTests(unittest.TestCase):
                 patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}),
                 patch("python.srv.plugins.vcenter.vcenter_backup.run_capped", side_effect=fake_run),
                 patch("python.srv.plugins.vcenter.vcenter_backup.remove_disk_tool_backup") as remove,
+                self.assertLogs("python.srv.plugins.vcenter.vcenter_backup", level="ERROR") as logged,
             ):
                 result = run_task(task)
-                diagnostics = list(pathlib.Path(temp_dir).rglob("*.diagnostics.json"))
+                diagnostics = list(pathlib.Path(temp_dir).rglob("*.diagnostics*"))
 
         self.assertEqual(result["status"], "completed")
         payload = result["result"]
         self.assertEqual(payload["backup_mode"], "incremental-full-fallback")
         self.assertTrue(payload["incremental_full_fallback_used"])
         self.assertNotIn("store_mode", payload["disks"][0])
-        self.assertEqual(len(diagnostics), 1)
+        # What the failed run answered goes to the server log, not into the repository
+        self.assertEqual(diagnostics, [])
+        self.assertTrue(any("query changed areas failed" in line for line in logged.output), logged.output)
         self.assertEqual(len(recorded_commands), 2)
         self.assertEqual(recorded_commands[0][recorded_commands[0].index("--type") + 1], "incremental")
         self.assertEqual(recorded_commands[1][1], "backup")
@@ -3427,10 +3441,10 @@ class TaskExecutorTests(unittest.TestCase):
             self._write_vm_manifest(root, "demo-vm", "task-y1", "vm-uuid-1", "2026-10-07T11:00:00+00:00")
             self._write_vm_manifest(root / "job-y", "vm-uuid-1", "task-y2", "vm-uuid-1", "2026-10-07T12:00:00+00:00")
             self._catalog_point("point-x1", own, job_id="job-x")
-            path, manifest = _resolve_parent_manifest(
+            parent, manifest = _resolve_parent_manifest(
                 parameters={"parent_point_id": "point-x1"}, vm_name="demo-vm-renamed", vm_external_id="vm-uuid-1"
             )
-        self.assertEqual(path, own)
+        self.assertEqual(parent["id"], "point-x1")
         self.assertEqual(manifest["disks"][0]["change_id"], "change-task-x1")
 
     def test_the_parent_manifest_is_never_searched_for_in_the_repository(self) -> None:
@@ -3443,12 +3457,12 @@ class TaskExecutorTests(unittest.TestCase):
             with patch.object(pathlib.Path, "glob", side_effect=AssertionError("globbed")), patch.object(
                 pathlib.Path, "rglob", side_effect=AssertionError("globbed")
             ):
-                path, _manifest = _resolve_parent_manifest(
+                parent, _manifest = _resolve_parent_manifest(
                     parameters={"parent_point_id": "point-x1"}, vm_name="demo-vm", vm_external_id="vm-uuid-1"
                 )
                 with self.assertRaises(VCenterBackupError):
                     _resolve_parent_manifest(parameters={}, vm_name="demo-vm", vm_external_id="vm-uuid-1")
-        self.assertEqual(path, own)
+        self.assertEqual(parent["id"], "point-x1")
 
     def test_an_incremental_whose_parent_is_gone_refuses_instead_of_taking_another_backup(self) -> None:
         from python.srv.plugins.vcenter.vcenter_backup import (
@@ -3470,9 +3484,7 @@ class TaskExecutorTests(unittest.TestCase):
                 {"parent_point_id": None},
                 {},
             ):
-                with self.subTest(parameters=parameters), patch.object(
-                    backup_catalog, "hydrate_manifest_via_disk_tool", return_value=False
-                ):
+                with self.subTest(parameters=parameters):
                     with self.assertRaises(VCenterBackupError) as ctx:
                         _resolve_parent_manifest(parameters=parameters, vm_name="demo-vm", vm_external_id="vm-uuid-1")
                     message = str(ctx.exception)
@@ -3491,14 +3503,14 @@ class TaskExecutorTests(unittest.TestCase):
             incremental = self._write_vm_manifest(root, "demo-vm", "task-inc", "vm-uuid-1", "2026-10-07T11:00:00+00:00")
             self._catalog_point("point-full", full)
             self._catalog_point("point-inc", incremental, full_backup=False, parent_point_id="point-full")
-            path, _manifest = _resolve_parent_manifest(
+            base, _manifest = _resolve_parent_manifest(
                 parameters={"parent_point_id": "point-inc"}, vm_name="demo-vm", vm_external_id="vm-uuid-1", differential=True
             )
             latest, _manifest = _resolve_parent_manifest(
                 parameters={"parent_point_id": "point-inc"}, vm_name="demo-vm", vm_external_id="vm-uuid-1"
             )
-        self.assertEqual(path, full)
-        self.assertEqual(latest, incremental)
+        self.assertEqual(base["id"], "point-full")
+        self.assertEqual(latest["id"], "point-inc")
 
     def test_a_session_without_a_parent_starts_its_chain_under_its_job_and_vm(self) -> None:
         from python.srv.plugins.vcenter.vcenter_backup import _resolve_backup_storage_layout, chain_layout
@@ -3624,12 +3636,13 @@ class TaskExecutorTests(unittest.TestCase):
             with patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}):
                 with patch("python.srv.plugins.vcenter.vcenter_backup.run_capped", side_effect=fake_run):
                     result = run_task(task)
-            manifest = json.loads(pathlib.Path(result["result"]["manifest_path"]).read_text(encoding="utf-8"))
+            manifest = _written_manifest(result)
 
         self.assertEqual(result["status"], "completed", result["result"].get("message"))
         self.assertEqual(result["result"]["resolved_backup_type"], "Incremental")
-        self.assertEqual(manifest["disks"][0]["parent_manifest_path"], str(full))
-        self.assertEqual(pathlib.Path(result["result"]["manifest_path"]).parent.parent.name, "demo-vm")
+        self.assertNotIn("parent_manifest_path", manifest["disks"][0])
+        self.assertEqual(manifest["parent_point_id"], "point-full")
+        self.assertEqual(pathlib.Path(result["result"]["backup_root"]).parent.name, "demo-vm")
         self.assertTrue(any("incremental" in command for command in recorded_commands))
 
     def _layout_hypervisor(self) -> None:
@@ -3683,7 +3696,7 @@ class TaskExecutorTests(unittest.TestCase):
             result = self._run_layout_backup(
                 temp_dir, "task-new-job", job={"id": "job-1", "name": "Nightly", "storage_layout": "by_id"}, incremental=False
             )
-            manifest = json.loads(pathlib.Path(result["result"]["manifest_path"]).read_text(encoding="utf-8"))
+            manifest = _written_manifest(result)
             root = pathlib.Path(temp_dir).resolve()
         self.assertEqual(result["status"], "completed", result["result"].get("message"))
         self.assertEqual(pathlib.Path(result["result"]["backup_root"]), root / "job-1" / "vm-uuid-1" / "task-new-job")
@@ -3699,12 +3712,13 @@ class TaskExecutorTests(unittest.TestCase):
                 temp_dir, "task-legacy-inc", job={"id": "job-old", "name": "Old", "storage_layout": "by_id"}, incremental=True,
                 parent="point-full",
             )
-            manifest = json.loads(pathlib.Path(result["result"]["manifest_path"]).read_text(encoding="utf-8"))
+            manifest = _written_manifest(result)
         self.assertEqual(result["status"], "completed", result["result"].get("message"))
         self.assertEqual(result["result"]["resolved_backup_type"], "Incremental")
         self.assertEqual(result["result"]["storage_layout"], "by_name")
         self.assertEqual(pathlib.Path(result["result"]["backup_root"]).parent.name, "demo-vm")
-        self.assertEqual(manifest["disks"][0]["parent_manifest_path"], str(parent))
+        self.assertNotIn("parent_manifest_path", manifest["disks"][0])
+        self.assertEqual(manifest["parent_point_id"], "point-full")
 
     def test_an_existing_jobs_next_full_starts_its_chain_by_id(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -6825,9 +6839,7 @@ class TaskExecutorTests(unittest.TestCase):
                 ),
             ):
                 result = run_task(task)
-            manifest_payload = json.loads(
-                pathlib.Path(result["result"]["manifest_path"]).read_text(encoding="utf-8")
-            )
+            manifest_payload = _written_manifest(result)
 
         self.assertEqual(result["status"], "completed")
         disk = manifest_payload["disks"][0]
@@ -8178,9 +8190,8 @@ class TaskExecutorTests(unittest.TestCase):
                     side_effect=lambda command, **kwargs: FakeCompletedProcess(returncode=0, stdout="ok"),
                 ):
                     result = run_task(task, progress_callback=progress_updates.append)
-            manifest_path = (result.get("result") or {}).get("manifest_path")
-            if manifest_path:
-                manifest = json.loads(pathlib.Path(manifest_path).read_text(encoding="utf-8"))
+            if (result.get("result") or {}).get("point_id"):
+                manifest = _written_manifest(result)
         return result, [update["warning"] for update in progress_updates if isinstance(update.get("warning"), dict)], manifest
 
     def test_a_quiesced_backup_is_recorded_as_such_without_a_warning(self) -> None:
@@ -8370,7 +8381,7 @@ class TaskExecutorTests(unittest.TestCase):
                 with patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}):
                     with patch("python.srv.plugins.vcenter.vcenter_backup.run_capped", side_effect=fake_run):
                         result = run_task(task, progress_callback=progress_updates.append)
-            manifest = json.loads(pathlib.Path(result["result"]["manifest_path"]).read_text(encoding="utf-8"))
+            manifest = _written_manifest(result)
 
         self.assertEqual(result["status"], "completed")
         payload = result["result"]

@@ -4,15 +4,13 @@
 from __future__ import annotations
 
 import errno
-import json
 import unittest.mock
-from pathlib import Path
 from unittest.mock import patch
 
 from python.srv.core import storage_tool
 from python.srv.core.mongo_db_wrapper import JOBS, REPOSITORIES
 from python.srv.core.storage_tool import StorageToolError
-from python.srv.services import abr_v41, backup_copy, synthetic_full
+from python.srv.services import abr_v41, backup_copy, session_manifests, synthetic_full
 from python.srv.services.backup_copy import BackupCopyError
 from python.tests.srv.jobs.test_backup_copy import _Catalog
 
@@ -124,8 +122,8 @@ class _CopyRun(_Catalog):
         self.copy = self._copy_job(retry_count=0, **job)
         task = backup_copy.create_copy_sessions(JOBS[self.copy["id"]], trigger="manual", include_idle=True)[0]
         self.enterContext(patch.object(backup_copy, "_source_manifest", return_value=dict(PLAIN_MANIFEST)))
-        self.enterContext(patch("python.srv.services.synthetic_full.run_disk_tool"))
-        self.enterContext(patch("python.srv.services.synthetic_full.apply_repository_immutability"))
+        self.enterContext(patch("python.srv.services.session_manifests.save_metadata"))
+        self.enterContext(patch("python.srv.services.session_manifests.apply_repository_immutability"))
         self.enterContext(patch("python.srv.services.synthetic_full.remove_disk_tool_backup"))
         return task
 
@@ -268,7 +266,7 @@ class CopyManifestAlgorithmTests(_CopyRun):
         task = self.start(**job)
         with patch.object(backup_copy, "copy_disk_tool_chain", return_value={"raw_data_size": 10, "stored_data_size": 4, "merged_from": 1}):
             result = backup_copy.run_backup_copy(task)
-        return json.loads(Path(result["manifest_path"]).read_text()), result
+        return session_manifests.stored_manifest(result["point_id"]), result
 
     def test_an_encrypted_copy_of_a_plain_source_records_its_algorithm(self) -> None:
         manifest, result = self.run_copy(task_parameters={"encryption_enabled": True, "encryption_key": KEY})

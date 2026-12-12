@@ -30,6 +30,7 @@ from python.srv.api.auth_guard import require_session
 from python.srv.backup_server import MAX_CONCURRENT_BACKUPS, WORKER_COUNT, app
 from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV
 from python.srv.services import abr_v41
+from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 
 
 class BackupServerApiFlowTests(unittest.TestCase):
@@ -43,6 +44,8 @@ class BackupServerApiFlowTests(unittest.TestCase):
         self.client_cm = TestClient(app)
         self.client = self.client_cm.__enter__()
         self._repo_root = tempfile.mkdtemp(prefix="abr-test-repos-")
+        # The import finds sessions and reads manifests through the disk tool, which this stands in for
+        self.enterContext(FakeDiskTool().installed())
 
     def tearDown(self) -> None:
         self.client_cm.__exit__(None, None, None)
@@ -1069,6 +1072,7 @@ class BackupServerApiFlowTests(unittest.TestCase):
             session_dir.mkdir(parents=True)
             disk_path = session_dir / "01-vm-101.vmdk"
             (session_dir / "manifest.json").write_text(json.dumps({"vm_name": "vm-101"}), encoding="utf-8")
+            (session_dir / "01-disk.abri").write_bytes(b"index")
             disk_path.write_bytes(b"original backup payload")
 
             size_before = sum(f.stat().st_size for f in repo_a_path.rglob("*") if f.is_file())
@@ -1123,6 +1127,7 @@ class BackupServerApiFlowTests(unittest.TestCase):
                 ],
             }
             (session_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            (session_dir / "01-disk.abri").write_bytes(b"index")
 
             size_before = sum(f.stat().st_size for f in repo_a_path.rglob("*") if f.is_file())
             self.assertGreater(size_before, 0)
@@ -1237,6 +1242,7 @@ class BackupServerApiFlowTests(unittest.TestCase):
 
             disk_path = session_dir / "01-vm-201.vmdk"
             (session_dir / "manifest.json").write_text(json.dumps({"vm_name": "vm-201"}), encoding="utf-8")
+            (session_dir / "01-disk.abri").write_bytes(b"index")
             disk_path.write_bytes(b"real inner-repository backup payload")
 
             size_before = sum(f.stat().st_size for f in inner_path.rglob("*") if f.is_file())

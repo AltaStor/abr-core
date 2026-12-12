@@ -53,6 +53,8 @@ RETENTION_TILL_OPTION = "--retention-till"
 RETENTION_TILL_KEY = "immutability_retention_till"
 SOURCE_NAMES_OPTION = "--source-names"
 MANIFEST_BACKUP_NAME = "manifest"
+# Room for the names of some 200,000 sessions in one listing
+LISTING_CAPTURE_BYTES = 64 * 1024 * 1024
 _ABSENT_DATA_OBJECT_EXTENSIONS = (".abrd", ".abri")
 _RETENTION_REFUSAL = re.compile(r"^(?:error:\s*)?putObjectRetention: '(?P<key>[^']*)': (?P<code>[A-Za-z]+):", re.IGNORECASE)
 _RETENTION_SUMMARY = re.compile(r"^(?:error:\s*)?failed to update the retention of backup ", re.IGNORECASE)
@@ -752,6 +754,127 @@ def list_disk_tool_backups(
     }
 
 
+class MetadataNotFound(StorageToolError):
+    """The repository holds no metadata blob under the name, as the tool tells apart from one it cannot read."""
+
+
+def disk_tool_lists_metadata(tool_path: Path | None = None) -> bool:
+    """Whether the tool lists names that hold metadata and tells a missing blob from an unreadable one."""
+    return _disk_tool_help_mentions(tool_path, "list", "--metadata")
+
+
+def save_metadata(
+    repository: dict[str, Any],
+    abr_path: str | None,
+    name: str,
+    text: str,
+    *,
+    timeout: int = 60,
+    tool_path: Path | None = None,
+) -> None:
+    """Store text as the metadata blob name in the folder abr_path of a repository.
+
+    The text goes to the tool on standard input, after the secrets, so the server writes no file of its own into
+    the repository for it.
+    """
+    run_disk_tool(
+        ["meta_save", "--name", name, *disk_tool_storage_args(repository, abr_path=abr_path)],
+        tool_path=tool_path,
+        timeout=timeout,
+        input_text=text,
+    )
+
+
+def _not_found_answer(error: StorageToolError) -> bool:
+    try:
+        document = parse_disk_tool_json(str(getattr(error, "result_stdout", "") or ""))
+    except StorageToolError:
+        return False
+    return bool(document.get("not_found"))
+
+
+def load_metadata(
+    repository: dict[str, Any],
+    abr_path: str | None,
+    name: str,
+    *,
+    timeout: int = 60,
+    tool_path: Path | None = None,
+) -> str:
+    """The metadata blob name in the folder abr_path of a repository.
+
+    Raises MetadataNotFound when the repository holds no such blob, and StorageToolError when it cannot be read. A
+    tool too old to tell the two apart has every failure count as not found, as the server took it before.
+    """
+    command = ["meta_load", "--json", "--name", name, *disk_tool_storage_args(repository, abr_path=abr_path)]
+    try:
+        completed = run_disk_tool(command, tool_path=tool_path, timeout=timeout, quiet_failure=True)
+    except StorageToolError as exc:
+        if _not_found_answer(exc) or not disk_tool_lists_metadata(tool_path):
+            raise MetadataNotFound(str(exc)) from exc
+        raise
+    document = parse_disk_tool_result(completed, command)
+    metadata = document.get("metadata")
+    if not isinstance(metadata, str):
+        raise StorageToolError(f"the backup tool returned no metadata for {name}")
+    return metadata
+
+
+def load_metadata_to_file(
+    repository: dict[str, Any],
+    abr_path: str | None,
+    name: str,
+    target: Path,
+    *,
+    timeout: int = 300,
+) -> None:
+    """Write the metadata blob name into target, a file of the server's own, for a blob too large to pass back on
+    the tool's standard output."""
+    command = [
+        "meta_load",
+        "--json",
+        "--name",
+        name,
+        *disk_tool_storage_args(repository, abr_path=abr_path),
+        "--target",
+        str(target),
+    ]
+    try:
+        run_disk_tool(command, timeout=timeout, quiet_failure=True)
+    except StorageToolError as exc:
+        if _not_found_answer(exc):
+            raise MetadataNotFound(str(exc)) from exc
+        raise
+
+
+def list_repository_names(
+    repository: dict[str, Any],
+    abr_path: str | None = None,
+    *,
+    recursive: bool = True,
+    timeout: int = 600,
+) -> tuple[list[str], list[str]]:
+    """The names under abr_path that hold a backup, and those that hold metadata, as paths relative to it.
+
+    Needs a tool that lists metadata; an older one is refused, since a listing of backups alone misses every
+    manifest.
+    """
+    if not disk_tool_lists_metadata():
+        raise StorageToolError(
+            "the backup tool is too old to list the sessions of a repository: it does not take list --metadata. "
+            "Install the disk tools of this server version"
+        )
+    command = ["list", "--json", "--metadata", *disk_tool_storage_args(repository, abr_path=abr_path)]
+    if recursive:
+        command.insert(2, "--recursive")
+    # The listing of a large repository is far longer than the tail kept of a tool's output
+    completed = run_disk_tool(command, timeout=timeout, max_capture_bytes=LISTING_CAPTURE_BYTES)
+    document = parse_disk_tool_result(completed, command)
+    backups = [str(name) for name in document.get("backups") or [] if str(name)]
+    metadata = [str(name) for name in document.get("metadata") or [] if str(name)]
+    return backups, metadata
+
+
 def verify_disk_tool_backup(
     repository: dict[str, Any],
     abr_path: str | None,
@@ -994,11 +1117,17 @@ def _mask_stream(stream: Any, secrets: list[str]) -> Any:
     return stream
 
 
-def run_disk_tool_process(run: Callable[..., CompletedProcess], command: list[str], **kwargs: Any) -> CompletedProcess:
+def run_disk_tool_process(
+    run: Callable[..., CompletedProcess], command: list[str], *, input_text: str | None = None, **kwargs: Any
+) -> CompletedProcess:
     argv, pairs = split_disk_tool_secrets(list(command))
     secrets = [value for _, value in pairs]
+    # What a command reads after the secrets, such as the blob of meta_save, follows the empty line that ends them.
+    stdin_text = stdin_keys_text(pairs)
+    if input_text is not None:
+        stdin_text = (stdin_text or "") + input_text
     try:
-        completed = run(argv, stdin_text=stdin_keys_text(pairs), **kwargs)
+        completed = run(argv, stdin_text=stdin_text, **kwargs)
     except subprocess.TimeoutExpired as exc:
         raise subprocess.TimeoutExpired(
             argv, exc.timeout, output=_mask_stream(exc.output, secrets), stderr=_mask_stream(exc.stderr, secrets)
@@ -1468,6 +1597,8 @@ def run_disk_tool(
     progress_poll_seconds: float | None = None,
     should_cancel: Callable[[], bool] | None = None,
     quiet_failure: bool = False,
+    input_text: str | None = None,
+    max_capture_bytes: int | None = None,
 ) -> CompletedProcess:
     """Run abr-vmdk-tool; args start with the subcommand, e.g. ["list", ...]."""
     resolved_tool_path = (tool_path or default_disk_tool_path()).expanduser()
@@ -1485,9 +1616,12 @@ def run_disk_tool(
                 progress_options["progress_poll_seconds"] = progress_poll_seconds
         if should_cancel is not None:
             progress_options["should_cancel"] = should_cancel
+        if max_capture_bytes is not None:
+            progress_options["max_capture_bytes"] = max_capture_bytes
         completed = run_disk_tool_process(
             run_capped,
             [str(resolved_tool_path), *args],
+            input_text=input_text,
             check=False,
             capture_output=True,
             text=True,

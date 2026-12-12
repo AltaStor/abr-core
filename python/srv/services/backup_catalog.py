@@ -27,7 +27,6 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.core.storage_tool import (
     extract_s3_config,
-    hydrate_manifest_via_disk_tool,
     immutability_is_enabled,
     is_s3_repository,
     join_s3_prefix,
@@ -375,8 +374,10 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
             task.get("id"),
         )
     point_encryption_key = _resolve_point_encryption_key(task, normalized_job, result)
+    # The manifest the session wrote names the point, so the point takes the ID chosen for it
+    chosen_id = str(result.get("point_id") or "")
     record = {
-        "id": str(uuid4()),
+        "id": chosen_id if chosen_id and chosen_id not in BACKUPS else str(uuid4()),
         "status": "available",
         "backup_mode": result.get("backup_mode") or ("incremental" if result.get("incremental") else "full"),
         "size_bytes": _resolve_size_bytes(result),
@@ -434,6 +435,7 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
         "artifact": {
             "manifest_path": result.get("manifest_path"),
             "backup_root": result.get("backup_root"),
+            "session": result.get("session") or None,
             "disk_count": result.get("disk_count"),
             "disks": result.get("disks", []),
             "skipped_disks": result.get("skipped_disks", []),
@@ -445,6 +447,9 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
         record["copy_source"] = dict(result["copy_source"])
     if isinstance(result.get("session_lock"), dict):
         record["session_lock"] = dict(result["session_lock"])
+    if result.get("manifest_pending"):
+        record["manifest_pending"] = True
+        record["manifest_error"] = str(result.get("manifest_error") or "")
     normalized_record = normalize_backup_point(record)
     if not normalized_record.get("segment_id"):
         normalized_record["segment_id"] = normalized_record["id"]
@@ -560,35 +565,11 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
 _MANIFEST_READ_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError)
 
 
-def _load_backup_manifest_payload(record: dict[str, Any], artifact: dict[str, Any]) -> dict[str, Any]:
-    manifest_path = str(artifact.get("manifest_path") or "").strip()
-    if not manifest_path:
-        return {}
-    path = Path(manifest_path).expanduser()
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        repository = REPOSITORIES.get(str(record.get("repository_id") or ""))
-        abr_path = next(
-            (
-                str(disk.get("abr_path") or "")
-                for disk in artifact.get("disks", [])
-                if isinstance(disk, dict) and disk.get("abr_path")
-            ),
-            "",
-        )
-        if not (isinstance(repository, dict) and abr_path and hydrate_manifest_via_disk_tool(repository, abr_path, path)):
-            logger.debug("Manifest not found for backup %s at %s; leaving details unresolved", record.get("id"), path)
-            return {}
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except _MANIFEST_READ_ERRORS:
-            logger.warning("Recovered manifest for backup %s is not valid JSON", record.get("id"))
-            return {}
-    except _MANIFEST_READ_ERRORS:
-        logger.warning("Unable to read manifest for backup %s from %s", record.get("id"), path)
-        return {}
-    return payload if isinstance(payload, dict) else {}
+def _load_backup_manifest_payload(record: dict[str, Any], artifact: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The manifest of a restore point as the catalog keeps it, for the work of a running server."""
+    from python.srv.services import session_manifests
+
+    return session_manifests.point_manifest(record)
 
 
 def backfill_backup_encryption_keys() -> int:

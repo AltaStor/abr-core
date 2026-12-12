@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,8 +13,9 @@ from fastapi.testclient import TestClient
 from python.srv.api.auth_guard import require_session
 from python.srv.backup_server import app
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
-from python.srv.services import abr_v41
+from python.srv.services import abr_v41, session_manifests
 from python.srv.services.api_errors import ApiError
+from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 
 FULL = "2026-11-01T01:00:00+00:00"
 INC1 = "2026-11-02T01:00:00+00:00"
@@ -33,10 +33,14 @@ class FolderImportTests(unittest.TestCase):
         self.root = Path(folder.name) / "repo"
         self.root.mkdir()
         REPOSITORIES["new"] = {"id": "new", "name": "New", "type": "local", "path": str(self.root)}
+        self.tool = self.enterContext(FakeDiskTool().installed())
 
     def _session(self, vm: str, name: str, created_at: str, parent: str | None = None, *, under: Path | None = None) -> Path:
+        """A session of 26.11 and earlier: its disk backup and a manifest.json, no manifest.abrm."""
         session = (under or self.root / "job-1" / vm) / name
         session.mkdir(parents=True)
+        (session / "01-disk.vmdk.abri").write_bytes(b"index")
+        (session / "01-disk.vmdk.abrd").write_bytes(b"data")
         disk = {"index": 1, "abr_path": str(session), "abr_backup_name": "01-disk.vmdk", "store_mode": "incremental" if parent else "full"}
         if parent:
             disk["parent_manifest_path"] = str(session.parent / parent / "manifest.json")
@@ -102,6 +106,7 @@ class FolderImportTests(unittest.TestCase):
         orphan = self._session("vm-b", "s2", INC1, "gone")
         broken = self.root / "job-1" / "vm-c" / "s1"
         broken.mkdir(parents=True)
+        (broken / "01-disk.vmdk.abri").write_bytes(b"index")
         (broken / "manifest.json").write_text("{not json", encoding="utf-8")
 
         result = abr_v41.import_backup_request(path_value=str(self.root), repo_id="new")
@@ -131,6 +136,10 @@ class FolderImportTests(unittest.TestCase):
         with self.assertRaises(ApiError) as raised:
             abr_v41.import_backup_request(path_value=str(session / "manifest.json"), repo_id="new")
         self.assertEqual(raised.exception.code, "import_already_done")
+        # The sessions were found and read through the tool, and the manifest of a session of 26.11 from its
+        # manifest.json only because the tool found no manifest.abrm
+        self.assertTrue(self.tool.listed)
+        self.assertIn(str(session / "manifest.abrm"), self.tool.loaded)
 
     def test_a_missing_path_is_still_not_found(self) -> None:
         with self.assertRaises(ApiError) as raised:
@@ -138,17 +147,35 @@ class FolderImportTests(unittest.TestCase):
 
         self.assertEqual((raised.exception.status_code, raised.exception.code), (404, "import_path_not_found"))
 
-    def test_the_search_stops_five_levels_down_and_does_not_follow_links(self) -> None:
-        self._session("vm-a", "s1", FULL, under=self.root / "1" / "2" / "3" / "4")
-        self._session("vm-a", "s1", FULL, under=self.root / "1" / "2" / "3" / "4" / "5")
-        outside = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, outside, True)
-        self._session("vm-l", "s1", FULL, under=outside)
-        (self.root / "link").symlink_to(outside, target_is_directory=True)
+    def test_a_session_with_a_manifest_abrm_is_read_from_it_and_the_server_metadata_is_not_a_session(self) -> None:
+        session = self.root / "job-2" / "vm-n" / "t1"
+        session.mkdir(parents=True)
+        (session / "scsi0.abri").write_bytes(b"index")
+        manifest = {
+            "format_version": 2,
+            "point_id": "p-original",
+            "session": "job-2/vm-n/t1",
+            "vm_name": "vm-n",
+            "vm_external_id": "vm-n",
+            "created_at": FULL,
+            "resolved_backup_type": "ActiveFull",
+            "disks": [{"index": 1, "abr_path": "/another/server/job-2/vm-n/t1", "abr_backup_name": "scsi0", "store_mode": "full"}],
+        }
+        (session / "manifest.abrm").write_text(json.dumps(manifest), encoding="utf-8")
+        (session / "manifest.json").write_text("{not read while manifest.abrm is there", encoding="utf-8")
+        (self.root / "abr-config-backup.abrm").write_text("{}", encoding="utf-8")
+        probe = self.root / "abr-lock-check-0a1b" / "job" / "vm" / "session"
+        probe.mkdir(parents=True)
+        (probe / "probe.abri").write_bytes(b"index")
 
-        found = abr_v41.backup_session_folders(self.root)
+        result = abr_v41.import_backup_request(path_value=str(self.root), repo_id="new")
 
-        self.assertEqual(found, [self.root / "1" / "2" / "3" / "4" / "s1"])
+        self.assertEqual((result["sessions_found"], result["imported"]), (1, 1))
+        point = BACKUPS[result["sessions"][0]["restore_point_id"]]
+        self.assertEqual(point["artifact"]["session"], "job-2/vm-n/t1")
+        self.assertEqual(point["artifact"]["manifest_path"], "")
+        self.assertEqual(point["artifact"]["disks"][0]["abr_path"], str(session))
+        self.assertEqual(session_manifests.stored_manifest(point["id"])["point_id"], "p-original")
 
     def test_rescan_counts_the_sessions_the_catalog_does_not_know(self) -> None:
         self._two_vms()
@@ -174,8 +201,37 @@ class FolderImportTests(unittest.TestCase):
         self.assertNotIn("sessions_not_in_catalog", after)
         self.assertNotIn("import_hint", after)
 
-    def test_an_s3_repository_gets_no_folder_count(self) -> None:
-        self.assertEqual(abr_v41.sessions_not_in_catalog({"id": "s3", "type": "s3", "path": str(self.root)}), [])
+    def test_an_s3_repository_is_imported_and_counted_through_the_tool_as_well(self) -> None:
+        bucket = self.root / "bucket"
+        self.tool.bucket_root = bucket
+        REPOSITORIES["s3"] = {"id": "s3", "name": "S3", "type": "s3", "s3": {"bucket": "abr", "prefix": "lab"}}
+        for name, created_at, parent in (("t1", FULL, None), ("t2", INC1, "job-1/vm-s/t1")):
+            session = bucket / "lab" / "job-1" / "vm-s" / name
+            session.mkdir(parents=True)
+            (session / "scsi0.abri").write_bytes(b"index")
+            manifest = {
+                "format_version": 2,
+                "session": f"job-1/vm-s/{name}",
+                "parent_session": parent,
+                "vm_external_id": "vm-s",
+                "created_at": created_at,
+                "storage_mode": "s3",
+                "resolved_backup_type": "Incremental" if parent else "ActiveFull",
+                "disks": [{"index": 1, "abr_path": f"lab/job-1/vm-s/{name}", "abr_backup_name": "scsi0"}],
+            }
+            (session / "manifest.abrm").write_text(json.dumps(manifest), encoding="utf-8")
+
+        self.assertEqual(len(abr_v41.sessions_not_in_catalog(REPOSITORIES["s3"])), 2)
+        result = abr_v41.import_backup_request(path_value="", repo_id="s3")
+
+        self.assertEqual((result["sessions_found"], result["imported"], result["failed"]), (2, 2, 0))
+        full, incremental = sorted(
+            (point for point in BACKUPS.values() if point["repository_id"] == "s3"), key=lambda point: point["created_at"]
+        )
+        self.assertEqual(incremental["parent_point_id"], full["id"])
+        self.assertEqual(incremental["artifact"]["disks"][0]["abr_path"], "lab/job-1/vm-s/t2")
+        self.assertEqual(result["path"], "s3://abr/lab")
+        self.assertEqual(abr_v41.sessions_not_in_catalog(REPOSITORIES["s3"]), [])
 
 
 class FolderImportApiTests(unittest.TestCase):
@@ -198,6 +254,8 @@ class FolderImportApiTests(unittest.TestCase):
         app.dependency_overrides[require_session] = lambda: {"user_id": "u", "user_name": "admin", "role": "administrator"}
         self.addCleanup(app.dependency_overrides.pop, require_session, None)
         self.client = self.enterContext(TestClient(app))
+        self.enterContext(FakeDiskTool().installed())
+        (session / "01-disk.vmdk.abri").write_bytes(b"index")
         BACKUPS.clear()
         REPOSITORIES.clear()
         REPOSITORIES["new"] = {"id": "new", "name": "New", "type": "local", "path": str(self.root)}

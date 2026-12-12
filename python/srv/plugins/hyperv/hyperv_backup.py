@@ -28,7 +28,6 @@ backup's reference point stays, so the next incremental still has a position.
 from __future__ import annotations
 
 import errno
-import json
 import logging
 import re
 import shutil
@@ -39,10 +38,8 @@ from typing import Any, Callable, NamedTuple
 from ...core.mongo_db_wrapper import HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV
 from ...core.storage_tool import (
     StorageToolError,
-    apply_repository_immutability,
     describe_bytes,
     disk_tool_immutability_args,
-    disk_tool_storage_args,
     ensure_private_directory,
     extract_s3_config,
     filesystem_free_bytes,
@@ -50,14 +47,12 @@ from ...core.storage_tool import (
     make_durable,
     remove_disk_tool_backup,
     remove_empty_parents,
-    run_disk_tool,
-    write_file_durably,
 )
 from ...core.server_defaults import env_int
 from ...core.subprocess_util import ProcessCancelled
 from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...core.utils import utc_now
-from ...services import session_lock
+from ...services import session_lock, session_manifests
 from ...services.backup_mode import encryption_changed_since_last_backup, resolve_job_backup_mode
 from ..vcenter.vcenter_backup import (
     VCenterBackupError,
@@ -586,7 +581,7 @@ def _repository_label(repository: dict[str, Any], abr_path: str) -> str:
 
 def _previous_manifest(
     *, parameters: dict[str, Any], vm_name: str, vm_id: str
-) -> tuple[Path | None, dict[str, Any] | None]:
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     try:
         return _resolve_parent_manifest(parameters=parameters, vm_name=vm_name, vm_external_id=vm_id)
     except VCenterBackupError:
@@ -681,7 +676,7 @@ def run_hyperv_backup(
     storage_args, storage_env = vhdx_tool.storage_invocation(repository, abr_path=abr_path)
     repository_label = _repository_label(repository, str(abr_path))
     inventory_name = str(hypervisor.get("name") or task.get("hypervisor_id") or "")
-    previous_path, previous = _previous_manifest(parameters=parameters, vm_name=vm_name, vm_id=vm_id)
+    previous_point, previous = _previous_manifest(parameters=parameters, vm_name=vm_name, vm_id=vm_id)
     warnings: list[str] = []
 
     def _fall_back_to_full(code: str, message: str) -> None:
@@ -937,7 +932,6 @@ def run_hyperv_backup(
             base_point_id = (
                 str(parameters.get("parent_point_id") or "") or None if incremental and previous is not None else None
             )
-            manifest_path = task_root / "manifest.json"
             manifest_payload = {
                 "format_version": 1,
                 "operation": "vm-backup",
@@ -958,7 +952,6 @@ def run_hyperv_backup(
                 "incremental": incremental,
                 "differential": False,
                 "cbt_enabled": all(disk.get("change_id") for disk in disk_outputs),
-                "parent_manifest_path": str(previous_path) if incremental and previous_path else "",
                 "snapshot_name": hyperv_details["checkpoint_id"],
                 "snapshot_moref": "",
                 **hyperv_details,
@@ -976,35 +969,25 @@ def run_hyperv_backup(
                 "created_at": utc_now(),
             }
             resolved_backup_type = manifest_payload["resolved_backup_type"]
-            try:
-                write_file_durably(manifest_path, json.dumps(manifest_payload, indent=2, sort_keys=True))
-            except OSError as exc:
-                error = _out_of_space_error(repository, exc)
-                if error is None:
-                    raise
-                raise error from exc
-            try:
-                run_disk_tool(
-                    [
-                        "meta_save",
-                        "--name",
-                        "manifest",
-                        *disk_tool_storage_args(repository, abr_path=abr_path),
-                        "--source",
-                        str(manifest_path),
-                    ],
-                    timeout=60,
+            manifest_payload = session_manifests.complete_manifest(
+                manifest_payload,
+                task=task,
+                repository=repository,
+                abr_path=abr_path,
+                point_id=session_manifests.new_point_id(task),
+                parent=previous_point if incremental else None,
+            )
+            manifest_state = session_manifests.write_session_manifest(
+                repository, abr_path, manifest_payload, written_backup_names
+            )
+            if manifest_state.get("manifest_pending"):
+                pending = (
+                    f"{repository_label} did not take the manifest of this session "
+                    f"({manifest_state.get('manifest_error')}); the server keeps it and saves it again with repo "
+                    "verify or repo rescan"
                 )
-                written_backup_names.append("manifest")
-                apply_repository_immutability(repository, abr_path, "manifest", timeout=120)
-            except StorageToolError:
-                logger.warning(
-                    "Could not mirror the manifest of session %s into %s; the local copy at %s stays the reference",
-                    task_id,
-                    repository_label,
-                    manifest_path,
-                    exc_info=True,
-                )
+                warnings.append(pending)
+                logger.warning("Hyper-V backup session %s: %s", task_id, pending)
             try:
                 make_durable(task_root, up_to=destination_root)
             except OSError as exc:
@@ -1065,7 +1048,9 @@ def run_hyperv_backup(
             "stop_requested_after_completion": stop_requested_after_completion,
             **hyperv_details,
             "backup_root": str(task_root),
-            "manifest_path": str(manifest_path),
+            "point_id": manifest_payload.get("point_id"),
+            "session": manifest_payload.get("session") or "",
+            **manifest_state,
             "repository_id": str(repository.get("id") or ""),
             "repository_type": _storage_mode(repository),
             "storage_mode": _storage_mode(repository),

@@ -14,6 +14,9 @@ from ..parsing.secret_arguments import confirms, read_secret
 from .base import CommandDependencies
 
 PASSWORD_ENV_VAR = "ABR_EXPORT_PASSWORD"
+# The names of the configuration backups in the root of a repository, as the server stores them
+CONFIG_BACKUP_NAME = "abr-config-backup"
+PREVIOUS_CONFIG_BACKUP_NAME = "abr-config-backup-previous"
 CATALOG_TABLE_LABELS = {
     "hypervisors": "inventories",
 }
@@ -102,37 +105,69 @@ class SystemCommands:
 
         export = commands.add_parser(
             "export",
-            help="Export DB catalog + configuration to an encrypted archive",
+            help="Export DB catalog + configuration to an encrypted archive, a file or a repository",
             description=(
-                "Export the server's state (backups, repositories, inventories, jobs, settings) to a single AES-256-encrypted file. The server "
+                "Export the server's state (backups, repositories, inventories, jobs, settings) to a single AES-256-encrypted archive. The server "
                 f"performs the encryption; set {PASSWORD_ENV_VAR} to script this "
-                "non-interactively, or omit it to be prompted\n\n"
+                "non-interactively, or omit it to be prompted.\n\n"
+                "With --file the archive is written to a file of this machine. With --repo or --repo-id the server "
+                f"stores it in the root of the repository as {CONFIG_BACKUP_NAME}, keeping the copy it replaces as "
+                f"{PREVIOUS_CONFIG_BACKUP_NAME}, so the repository holds the current and the previous configuration "
+                "backup; abr job create-config-backup does the same on a schedule\n\n"
                 "Examples:\n"
-                "  abr system export --file /var/backups/altastor-export.enc"
+                "  abr system export --file /var/backups/altastor-export.enc\n"
+                '  abr system export --repo "SMB-Main"'
             ),
             formatter_class=CompactHelpFormatter,
         )
-        export.add_argument(
-            "--file",
-            required=True,
-            help="Path to write the encrypted export archive to",
-        )
+        export_target = export.add_mutually_exclusive_group(required=True)
+        export_target.add_argument("--file", help="Path to write the encrypted export archive to")
+        export_target.add_argument("--repo", help="Store the archive in the root of this repository, by name")
+        export_target.add_argument("--repo-id", dest="repo_id", help="The same, the repository by ID")
         export.set_defaults(handler=self.export)
 
         import_cmd = commands.add_parser(
             "import",
-            help="Import an encrypted archive created by 'abr system export'",
+            help="Import an encrypted archive created by 'abr system export', from a file or a repository",
             description=(
-                "Restore DB catalog + configuration onto this (normally freshly installed) server\n\n"
+                "Restore DB catalog + configuration onto this (normally freshly installed) server.\n\n"
+                "With --repo or --repo-id it imports the configuration backup stored in the root of the repository, "
+                "the current one or with --previous the one before it. On a server whose catalog was lost, add the "
+                "repository first (abr repo add); its record gives way to the restored record of the same location\n\n"
                 "Examples:\n"
-                "  abr system import --file /var/backups/altastor-export.enc"
+                "  abr system import --file /var/backups/altastor-export.enc\n"
+                '  abr system import --repo "SMB-Main"\n'
+                '  abr system import --repo "SMB-Main" --previous'
             ),
             formatter_class=CompactHelpFormatter,
         )
+        import_source = import_cmd.add_mutually_exclusive_group(required=True)
+        import_source.add_argument("--file", help="Path to the encrypted export archive")
+        import_source.add_argument("--repo", help="Import the configuration backup of this repository, by name")
+        import_source.add_argument("--repo-id", dest="repo_id", help="The same, the repository by ID")
         import_cmd.add_argument(
-            "--file", required=True, help="Path to the encrypted export archive"
+            "--previous",
+            action="store_true",
+            help="With --repo or --repo-id: the previous configuration backup instead of the current one",
         )
         import_cmd.set_defaults(handler=self.import_)
+
+        config_backups = commands.add_parser(
+            "config-backups",
+            help="List the configuration backups in the root of a repository",
+            description=(
+                f"List the configuration backups a repository holds, {CONFIG_BACKUP_NAME} and "
+                f"{PREVIOUS_CONFIG_BACKUP_NAME}: when and by which server each was written, and what it holds. "
+                "No password is needed\n\n"
+                "Examples:\n"
+                '  abr system config-backups --repo "SMB-Main"'
+            ),
+            formatter_class=CompactHelpFormatter,
+        )
+        config_backup_repo = config_backups.add_mutually_exclusive_group(required=True)
+        config_backup_repo.add_argument("--repo", help="Repository name")
+        config_backup_repo.add_argument("--repo-id", dest="repo_id", help="Repository ID")
+        config_backups.set_defaults(handler=self.config_backups)
 
         support_bundle = commands.add_parser(
             "get-support-bundle",
@@ -196,12 +231,29 @@ class SystemCommands:
         deps = CommandDependencies(args)
 
         password = os.environ.get(PASSWORD_ENV_VAR) or self._prompt_new_password()
-        result = deps.system.export_catalog(file=args.file, password=password)
+        if args.file:
+            result = deps.system.export_catalog(file=args.file, password=password)
+        else:
+            result = deps.system.export_catalog_to_repository(
+                repo=args.repo, repo_id=args.repo_id, password=password
+            )
 
         counts = result.get("manifest", {}).get("counts", {})
         configuration_keys = result.get("manifest", {}).get("configuration_keys", [])
 
-        print(f"Wrote encrypted export to {result['file']}")
+        if args.file:
+            print(f"Wrote encrypted export to {result['file']}")
+        else:
+            stored = result.get("config_backup") or {}
+            print(
+                f"Stored the configuration backup in repository {stored.get('repository_name')} as "
+                f"{stored.get('location')} ({human_size(stored.get('size_bytes'))})"
+            )
+            if stored.get("previous_kept"):
+                print(f"The copy it replaced is kept as {stored.get('previous_location')}")
+            lock = stored.get("object_lock") or {}
+            if lock:
+                print(f"Both are held under Object Lock ({lock.get('mode')}) until {lock.get('held_until')}")
         if counts:
             print("Included: " + _label_counts(counts))
 
@@ -220,15 +272,40 @@ class SystemCommands:
 
     def import_(self, args) -> int:
         deps = CommandDependencies(args)
+        if getattr(args, "previous", False) and args.file:
+            raise CliStructuredError(
+                code="invalid_argument",
+                message="--previous applies to a configuration backup of a repository (--repo or --repo-id)",
+                exit_code=INVALID_USAGE,
+            )
         password = os.environ.get(PASSWORD_ENV_VAR) or _read_password(
             "Export archive password: "
         )
 
-        try:
-            result = deps.system.import_catalog(file=args.file, password=password)
-        except FileNotFoundError:
-            print(f"No such file: {args.file}", file=sys.stderr)
-            return 1
+        if args.file:
+            try:
+                result = deps.system.import_catalog(file=args.file, password=password)
+            except FileNotFoundError:
+                print(f"No such file: {args.file}", file=sys.stderr)
+                return 1
+        else:
+            result = deps.system.import_catalog_from_repository(
+                repo=args.repo,
+                repo_id=args.repo_id,
+                password=password,
+                which="previous" if args.previous else "current",
+            )
+            restored_copy = result.get("config_backup") or {}
+            print(
+                f"Restoring the {restored_copy.get('copy')} configuration backup {restored_copy.get('location')}, "
+                f"written {restored_copy.get('created_at')} by server {restored_copy.get('server_id')} "
+                f"({restored_copy.get('product_version')})"
+            )
+            if restored_copy.get("read_through_repository_replaced_by"):
+                print(
+                    "The repository record added to read it gave way to the restored record of the same location, "
+                    f"{restored_copy.get('read_through_repository_replaced_by')}"
+                )
 
         restored = result.get("restored", {})
 
@@ -256,6 +333,41 @@ class SystemCommands:
         )
         return 0
 
+    def config_backups(self, args) -> int:
+        deps = CommandDependencies(args)
+        params = {"repo": args.repo} if args.repo else {"repo_id": args.repo_id}
+        payload = deps.context.api_client.get("api/v1/system/config-backups", params=params)
+        if deps.context.output != "table":
+            deps.context.print_output(payload)
+            return 0
+        copies = payload.get("copies") or []
+        if not copies:
+            print(f"Repository {payload.get('repository_name')} holds no configuration backup")
+            return 0
+        rows = [
+            {
+                "copy": item.get("copy"),
+                "created_at": item.get("created_at") or item.get("error"),
+                "server_id": item.get("server_id"),
+                "product_version": item.get("product_version"),
+                "size": human_size(item.get("size_bytes")) if item.get("size_bytes") else None,
+                "holds": _label_counts(item.get("counts") or {}) if item.get("counts") else None,
+            }
+            for item in copies
+        ]
+        deps.context.print_output(
+            {"items": rows},
+            [
+                ("copy", "COPY"),
+                ("created_at", "WRITTEN"),
+                ("server_id", "SERVER"),
+                ("product_version", "VERSION"),
+                ("size", "SIZE"),
+                ("holds", "HOLDS"),
+            ],
+        )
+        return 0
+
     def get_support_bundle(self, args) -> int:
         deps = CommandDependencies(args)
         result = deps.system.get_support_bundle(file=args.file)
@@ -280,23 +392,28 @@ class SystemCommands:
         return 0
 
     def _prompt_new_password(self) -> str:
-        while True:
-            password = _read_password("Set export password: ")
-            if len(password) < 8:
-                print("Password must be at least 8 characters", file=sys.stderr)
-                continue
+        return prompt_new_export_password()
 
-            try:
-                matched = confirms("Confirm export password: ", password)
-            except EOFError as exc:
-                raise CliStructuredError(
-                    code="invalid_argument",
-                    message=f"No password provided; set {PASSWORD_ENV_VAR} or run interactively",
-                    exit_code=INVALID_USAGE,
-                ) from exc
 
-            if not matched:
-                print("Passwords didn`t match", file=sys.stderr)
-                continue
+def prompt_new_export_password() -> str:
+    """Ask for a new password of an export or a configuration backup, twice."""
+    while True:
+        password = _read_password("Set export password: ")
+        if len(password) < 8:
+            print("Password must be at least 8 characters", file=sys.stderr)
+            continue
 
-            return password
+        try:
+            matched = confirms("Confirm export password: ", password)
+        except EOFError as exc:
+            raise CliStructuredError(
+                code="invalid_argument",
+                message=f"No password provided; set {PASSWORD_ENV_VAR} or run interactively",
+                exit_code=INVALID_USAGE,
+            ) from exc
+
+        if not matched:
+            print("Passwords didn`t match", file=sys.stderr)
+            continue
+
+        return password

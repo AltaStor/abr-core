@@ -20,6 +20,7 @@ from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, R
 from ...core.credential_encryption import is_encrypted, unreadable_encryption_key_message
 from ...core.server_defaults import env_int
 from ...core.task_executor import TaskStopRequested, cancel_requested
+from ...services import session_manifests
 from ...services.share_mount import ensure_share_mounted
 from .disk_transport import (
     SOAP,
@@ -33,9 +34,9 @@ from .disk_transport import (
     transport_problem,
 )
 from ...core.storage_tool import (
+    condense_disk_tool_message,
     OUT_OF_MEMORY_HINT,
     StorageToolError,
-    apply_repository_immutability,
     chain_retention_till,
     default_disk_tool_path,
     describe_bytes,
@@ -53,14 +54,12 @@ from ...core.storage_tool import (
     redact_disk_tool_command,
     remove_disk_tool_backup,
     repository_cache_root,
-    run_disk_tool,
     run_disk_tool_process,
     s3_block_generation_days,
     with_immutability_retention_days,
     safe_path_component,
     STORAGE_LAYOUT_BY_ID,
     STORAGE_LAYOUT_BY_NAME,
-    write_file_durably,
 )
 from ...core.utils import utc_now
 from ..hypervisor import QuiesceFailedError
@@ -1242,13 +1241,18 @@ def _resolve_parent_manifest(
     vm_name: str,
     vm_external_id: str,
     differential: bool = False,
-) -> tuple[Path, dict[str, Any]]:
-    from ...services.backup_catalog import _load_backup_manifest_payload
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """The restore point a changed-block backup continues, and its manifest as the catalog keeps it.
+
+    A session given the manifest.json of its parent outright, as a backup started by hand from older sessions is,
+    has no restore point to name.
+    """
+    from ...services import session_manifests
 
     explicit = parameters.get("parent_manifest_path")
     if explicit not in (None, ""):
         manifest_path = Path(str(explicit)).expanduser().resolve()
-        return manifest_path, _load_manifest(manifest_path)
+        return None, _load_manifest(manifest_path)
 
     point = bound_parent_point(parameters)
     walked: set[str] = set()
@@ -1263,8 +1267,7 @@ def _resolve_parent_manifest(
             f"{kind} backup of {vm_name} found no previous {parent} manifest of this job's VM in the catalog to "
             "continue from. Run a full backup of the job (abr job start --full) to start a new chain."
         )
-    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-    manifest = _load_backup_manifest_payload(point, artifact)
+    manifest = session_manifests.point_manifest(point)
     if not manifest or str(manifest.get("vm_external_id") or "") != vm_external_id:
         origin = point.get("origin") if isinstance(point.get("origin"), dict) else {}
         raise VCenterBackupError(
@@ -1272,7 +1275,7 @@ def _resolve_parent_manifest(
             f"{point.get('id') or '?'} (session {origin.get('task_id') or '?'}), so it has nothing of this job's own "
             "to continue from. Run a full backup of the job (abr job start --full) to start a new chain."
         )
-    return Path(str(artifact.get("manifest_path"))).expanduser().resolve(), manifest
+    return point, manifest
 
 
 _DIRECT_HOST_ACCESS_REFUSED = re.compile(r"not supported on remote objects", re.IGNORECASE)
@@ -2236,11 +2239,11 @@ def run_vcenter_backup(
                 for index, entry in enumerate(snapshot_change_ids, start=1)
             }
             use_changed_block_backup = changed_block_backup
-            parent_manifest_path: Path | None = None
+            parent_point: dict[str, Any] | None = None
             parent_manifest: dict[str, Any] | None = None
             if use_changed_block_backup:
                 try:
-                    parent_manifest_path, parent_manifest = _resolve_parent_manifest(
+                    parent_point, parent_manifest = _resolve_parent_manifest(
                         parameters=parameters,
                         vm_name=vm_name,
                         vm_external_id=str(vm_resource["external_id"]),
@@ -2499,7 +2502,6 @@ def run_vcenter_backup(
                         format_mode=utility_change_id_format,
                     )
                     disk_store_mode = "query-only" if query_changed_areas_only else "incremental"
-                    diagnostic_path: Path | None = None
                     fallback_error = ""
                     # stdout of the run that stored this disk. Every attempt
                     # overwrites it; _parse_tool_result ignores all but the
@@ -2708,42 +2710,31 @@ def run_vcenter_backup(
                                 ) from exc
                             disk_tool_stdout = completed.stdout or ""
                             if completed.returncode != 0:
-                                diagnostic_path = final_destination_path.with_suffix(
-                                    final_destination_path.suffix + ".diagnostics.json"
-                                )
-                                diagnostic_path.write_text(
-                                    json.dumps(
-                                        {
-                                            "task_id": task.get("id"),
-                                            "datastore_path": datastore_path,
-                                            "parent_path": str(parent_path),
-                                            "destination_path": str(final_destination_path),
-                                            "change_id": query_change_id,
-                                            "utility_change_id": utility_change_id,
-                                            "utility_change_id_format": utility_change_id_format,
-                                            "utility_datastore_path": utility_datastore_path,
-                                            "service_type": service_type,
-                                            "snapshot_moref": snapshot_moref,
-                                            "vm_moref": _format_vm_spec(vm_moref, service_type),
-                                            "disk_key": disk_key,
-                                            "changed_area_count": len(changed_areas),
-                                            "changed_bytes": changed_bytes,
-                                            "changed_areas": changed_areas,
-                                            "command": _redact_command_for_logging(command),
-                                            "returncode": completed.returncode,
-                                            "stdout": completed.stdout,
-                                            "stderr": completed.stderr,
-                                        },
-                                        indent=2,
-                                        sort_keys=True,
-                                    ),
-                                    encoding="utf-8",
-                                )
+                                # What the failed run was given and answered goes to the server log, never into
+                                # the repository
                                 logger.error(
-                                    "Incremental utility failed for task %s disk %s; wrote diagnostics to %s",
+                                    "Incremental utility failed for task %s disk %s (key %s, utility path %s, VM "
+                                    "%s, snapshot %s, change ID %s as %s %s, %d changed area(s) of %d byte(s)), "
+                                    "exit code %s: %s",
                                     task.get("id"),
                                     datastore_path,
-                                    diagnostic_path,
+                                    disk_key,
+                                    utility_datastore_path,
+                                    _format_vm_spec(vm_moref, service_type),
+                                    snapshot_moref,
+                                    query_change_id,
+                                    utility_change_id_format,
+                                    utility_change_id,
+                                    len(changed_areas),
+                                    changed_bytes,
+                                    completed.returncode,
+                                    condense_disk_tool_message(completed.stderr or completed.stdout) or "no output",
+                                )
+                                logger.debug(
+                                    "Failed incremental utility command of task %s disk %s: %s",
+                                    task.get("id"),
+                                    datastore_path,
+                                    " ".join(_redact_command_for_logging(command)),
                                 )
                                 if not incremental_fallback_full and not incremental_fallback_metadata:
                                     raise VCenterBackupError(
@@ -2843,7 +2834,6 @@ def run_vcenter_backup(
                             "incremental_fallback_full": incremental_fallback_full,
                             "incremental_fallback_metadata": incremental_fallback_metadata,
                             "fallback_error": fallback_error,
-                            "diagnostic_path": str(diagnostic_path) if diagnostic_path else "",
                             "disk_key": disk_key,
                             "snapshot_datastore_path": (
                                 str(change_entry.get("datastore_path") or "")
@@ -2854,7 +2844,7 @@ def run_vcenter_backup(
                             # .vmdk nor a single destination file to record.
                             "parent_path": "",
                             "destination_path": "",
-                            "parent_manifest_path": str(parent_manifest_path) if parent_manifest_path else "",
+                            "parent_session": session_manifests.point_session(parent_point) if parent_point else "",
                             "storage_mode": "s3" if repository_type == "s3" else "local",
                             "repository_type": repository_type or "local",
                             "repository_id": str(repository.get("id") or "") if isinstance(repository, dict) else "",
@@ -2883,9 +2873,6 @@ def run_vcenter_backup(
                     )
 
             if restart_as_full_reason:
-                diagnostics = {
-                    path.relative_to(task_root): path.read_bytes() for path in task_root.rglob("*.diagnostics.json")
-                }
                 stranded = _discard_task_backups(repository, repository_abr_path, written_backup_names, task_root)
                 if stranded:
                     raise VCenterBackupError(
@@ -2893,9 +2880,6 @@ def run_vcenter_backup(
                         f"this run had already stored could not be removed: {', '.join(stranded)}"
                     )
                 ensure_private_directory(task_root)
-                for relative_path, content in diagnostics.items():
-                    (task_root / relative_path).parent.mkdir(parents=True, exist_ok=True)
-                    (task_root / relative_path).write_bytes(content)
                 written_backup_names.clear()
                 disk_outputs.clear()
                 total_read_bytes = 0
@@ -3334,7 +3318,6 @@ def run_vcenter_backup(
                         transferred_bytes=total_transferred_bytes,
                     )
 
-            manifest_path = task_root / "manifest.json"
             # S3 repositories stream straight to the bucket, so there is no local
             # directory to measure -- fall back to the read-side estimate.
             if repository_type == "s3":
@@ -3450,24 +3433,24 @@ def run_vcenter_backup(
                 "compression_ratio": backup_compression_ratio,
                 "created_at": utc_now(),
             }
-            write_file_durably(manifest_path, json.dumps(manifest_payload, indent=2, sort_keys=True))
-            try:
-                run_disk_tool(
-                    [
-                        "meta_save",
-                        "--name",
-                        "manifest",
-                        *disk_tool_storage_args(repository, abr_path=repository_abr_path),
-                        "--source",
-                        str(manifest_path),
-                    ],
-                    tool_path=tool_path,
-                    timeout=60,
+            manifest_payload = session_manifests.complete_manifest(
+                manifest_payload,
+                task=task,
+                repository=repository,
+                abr_path=repository_abr_path,
+                point_id=session_manifests.new_point_id(task),
+                parent=parent_point if base_point_id else None,
+            )
+            manifest_state = session_manifests.write_session_manifest(
+                repository, repository_abr_path, manifest_payload, written_backup_names, tool_path=tool_path
+            )
+            if manifest_state.get("manifest_pending"):
+                logger.warning(
+                    "The repository did not take the manifest of session %s (%s); the catalog keeps it until repo "
+                    "verify or repo rescan saves it",
+                    task.get("id"),
+                    manifest_state.get("manifest_error"),
                 )
-                written_backup_names.append("manifest")
-                apply_repository_immutability(repository, repository_abr_path, "manifest", timeout=120)
-            except StorageToolError:
-                logger.debug("Ignoring manifest metadata mirror failure for %s", manifest_path, exc_info=True)
             try:
                 make_durable(task_root, up_to=destination_root)
             except OSError as exc:
@@ -3545,7 +3528,9 @@ def run_vcenter_backup(
             "snapshot_removed": True,
             "stop_requested_after_completion": stop_requested_after_completion,
             "backup_root": str(task_root),
-            "manifest_path": str(manifest_path),
+            "point_id": manifest_payload.get("point_id"),
+            "session": manifest_payload.get("session") or "",
+            **manifest_state,
             "repository_id": str(repository.get("id") or "") if isinstance(repository, dict) else "",
             "repository_type": repository_type or "local",
             "storage_mode": "s3" if repository_type == "s3" else "local",

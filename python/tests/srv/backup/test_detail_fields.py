@@ -21,6 +21,7 @@ except ModuleNotFoundError:
 
 from python.srv.backup_server import app
 from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, SESSIONS, USERS
+from python.srv.core.storage_tool import MetadataNotFound
 from python.srv.services import abr_v41, auth_service, backup_catalog
 
 BOOTSTRAP_ENV = {
@@ -351,16 +352,14 @@ class BackfillDetailFieldsTests(unittest.TestCase):
             },
         }
 
-        def _fake_hydrate(repository, abr_path, path, **kwargs):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"compression_level": 6, "encryption_enabled": True}), encoding="utf-8")
-            return True
-
-        with patch("python.srv.services.backup_catalog.hydrate_manifest_via_disk_tool", side_effect=_fake_hydrate) as hydrate_mock:
+        loaded = json.dumps({"compression_level": 6, "encryption_enabled": True})
+        with patch("python.srv.services.session_manifests.load_metadata", return_value=loaded) as load_mock:
             updated = backup_catalog.backfill_backup_detail_fields()
 
-        hydrate_mock.assert_called_once()
-        self.assertEqual(hydrate_mock.call_args.args[1], "vm-1/task-1")
+        # manifest.abrm is read through the tool from the session folder, and nothing is written there
+        load_mock.assert_called_once()
+        self.assertEqual(load_mock.call_args.args[1:3], (str(manifest_path.parent), "manifest"))
+        self.assertFalse(manifest_path.exists())
         self.assertEqual(updated, 1)
         self.assertEqual(BACKUPS["recoverable"]["compression_level"], 6)
         self.assertEqual(BACKUPS["recoverable"]["encryption_enabled"], True)
@@ -379,7 +378,9 @@ class BackfillDetailFieldsTests(unittest.TestCase):
             },
         }
 
-        with patch("python.srv.services.backup_catalog.hydrate_manifest_via_disk_tool", return_value=False):
+        with patch(
+            "python.srv.services.session_manifests.load_metadata", side_effect=MetadataNotFound("not there")
+        ):
             updated = backup_catalog.backfill_backup_detail_fields()
 
         self.assertEqual(updated, 1)

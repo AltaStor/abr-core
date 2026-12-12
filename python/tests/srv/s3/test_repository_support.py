@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import json
+
 import os
 import shutil
 import socket
@@ -884,20 +886,19 @@ class S3RepositorySupportTests(unittest.TestCase):
         self.assertEqual(run_disk_tool_mock.call_args.args[0][0], "list")
 
     @patch("python.srv.core.storage_tool.run_disk_tool")
-    def test_load_restore_manifest_record_recovers_via_meta_load_when_local_copy_is_missing(
+    def test_load_restore_manifest_record_reads_the_manifest_abrm_through_the_tool_and_writes_nothing(
         self, run_disk_tool_mock: object
     ) -> None:
         repository = abr_v41.create_repository_record(
             {"name": "LocalRepoHydrate", "type": "local", "path": self._local_repo_path("altastor-hydrate")}
         )
-        manifest_path = Path(repository["path"]) / "vm-1" / "task-1" / "manifest.json"
+        session = Path(repository["path"]) / "vm-1" / "task-1"
 
         def _fake_run_disk_tool(command, **kwargs):
-            self.assertEqual(command[0], "meta_load")
-            self.assertEqual(command[command.index("--target") + 1], str(manifest_path))
-            manifest_path.parent.mkdir(parents=True, exist_ok=True)
-            manifest_path.write_text('{"compression_level": 3}', encoding="utf-8")
-            return CompletedProcess(args=command, returncode=0, stdout="", stderr="")
+            self.assertEqual(command[:2], ["meta_load", "--json"])
+            self.assertEqual(command[command.index("--folder") + 1], str(session))
+            document = {"command": "meta_load", "status": "ok", "metadata": '{"compression_level": 3}'}
+            return CompletedProcess(args=command, returncode=0, stdout=json.dumps(document), stderr="")
 
         run_disk_tool_mock.side_effect = _fake_run_disk_tool
 
@@ -905,8 +906,8 @@ class S3RepositorySupportTests(unittest.TestCase):
             "id": "point-1",
             "repository_id": repository["id"],
             "artifact": {
-                "manifest_path": str(manifest_path),
-                "disks": [{"abr_path": "vm-1/task-1", "abr_backup_name": "01-disk.vmdk"}],
+                "backup_root": str(session),
+                "disks": [{"abr_path": str(session), "abr_backup_name": "01-disk.vmdk"}],
             },
         }
 
@@ -914,6 +915,7 @@ class S3RepositorySupportTests(unittest.TestCase):
 
         run_disk_tool_mock.assert_called_once()
         self.assertEqual(payload, {"compression_level": 3})
+        self.assertFalse((session / "manifest.json").exists())
 
     def test_load_restore_manifest_record_stays_empty_when_no_repository_is_known(self) -> None:
         point = {
