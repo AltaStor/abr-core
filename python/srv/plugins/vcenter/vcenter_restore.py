@@ -24,6 +24,7 @@ from .disk_transport import (
     transport_problem,
 )
 from ...core.storage_tool import (
+    StorageToolError,
     build_s3_location,
     chain_read_args,
     chain_source_names,
@@ -32,6 +33,7 @@ from ...core.storage_tool import (
     disk_tool_storage_args,
     extract_s3_config,
     is_s3_repository,
+    read_storage_backup_info,
     redact_disk_tool_command,
     run_disk_tool_process,
 )
@@ -375,6 +377,24 @@ def _disk_capacity_gb(disk_entry: dict[str, Any]) -> float:
     except (TypeError, ValueError):
         capacity_gb = 1.0
     return max(capacity_gb, 1.0)
+
+
+def _fill_exact_capacity(disk: dict[str, Any], layers: list[dict[str, Any]], repository: dict[str, Any] | None) -> None:
+    """Give a disk of an older record the size its backup holds, before a disk is created for it.
+
+    capacity_gb rounds the size, so a disk created from it can be too small for the backup.
+    """
+    if exact_capacity_bytes(disk) or not layers or repository is None:
+        return
+    layer = layers[-1]
+    try:
+        info = read_storage_backup_info(repository, str(layer["abr_path"]), str(layer["abr_backup_name"]))
+        size = int(info.get("sectors") or 0) * int(info.get("sector_size") or 0)
+    except (StorageToolError, TypeError, ValueError) as exc:
+        logger.warning("Could not read the size of %s, taking the rounded one of the record: %s", layer["source"], exc)
+        return
+    if size:
+        disk["capacity_bytes"] = size
 
 
 def _abr_backup_files_size_bytes(abr_path: str, abr_backup_name: str) -> int:
@@ -1228,12 +1248,13 @@ def run_vcenter_restore(
                     raise VCenterBackupError("Restore point requires an S3 repository selection")
                 if selected_point is None:
                     raise VCenterBackupError("Restore session is missing point_id for .abr restore")
-                _resolve_abr_restore_layers(
+                layers = _resolve_abr_restore_layers(
                     selected_point=selected_point,
                     selected_disk=disk,
                     disk_index=index,
                     repository=repository,
                 )
+                _fill_exact_capacity(disk, layers, repository)
                 disk_provisioning.append(
                     _resolve_disk_provisioning(
                         parameters=parameters,
@@ -1747,6 +1768,7 @@ def run_vcenter_restore(
             disk_index=int(manifest_disk_entry.get("index") or 1),
             repository=repository,
         )
+        _fill_exact_capacity(manifest_disk_entry, abr_layers, repository)
         source_manifest_path = str(Path(str(manifest_path_value)).expanduser().resolve()) if manifest_path_value else ""
     else:
         # abr-vmdk-tool restores .abr backups only; there is no clone command

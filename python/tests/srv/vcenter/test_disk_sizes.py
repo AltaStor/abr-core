@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from python.srv.core.storage_tool import StorageToolError
+from python.srv.plugins.vcenter import vcenter_restore
 from python.srv.plugins.vcenter.vcenter import _disk_size_bytes
 from python.srv.plugins.vcenter.vcenter_backup import _vm_config_changed_since_parent
 from python.srv.plugins.vcenter.vcenter_restore import _build_disk_layout, _disk_capacity_gb
@@ -34,6 +37,28 @@ class VSphereDiskSizeTests(unittest.TestCase):
         self.assertEqual(int(layout[0]["capacity_gb"] * 1024 * 1024), size // 1024)
         self.assertEqual(int(_disk_capacity_gb({"capacity_bytes": size + 512}) * 1024 * 1024), size // 1024 + 1)
         self.assertEqual(_disk_capacity_gb({"capacity_gb": 100.0}), 100.0)
+
+    def test_a_restore_of_an_older_record_takes_the_size_of_its_backup(self) -> None:
+        layers = [
+            {"abr_path": "/repo/full", "abr_backup_name": "disk", "source": "/repo/full/disk"},
+            {"abr_path": "/repo/inc", "abr_backup_name": "disk", "source": "/repo/inc/disk"},
+        ]
+        size = 100 * GIB + 4 * MIB
+        older = {"capacity_gb": 100.0}
+        exact = {"capacity_gb": 100.0, "capacity_bytes": size}
+        unreadable = {"capacity_gb": 100.0}
+        info = {"sectors": size // 512, "sector_size": 512}
+
+        with patch.object(vcenter_restore, "read_storage_backup_info", return_value=info) as read:
+            vcenter_restore._fill_exact_capacity(older, layers, {"type": "local"})
+            vcenter_restore._fill_exact_capacity(exact, layers, {"type": "local"})
+        with patch.object(vcenter_restore, "read_storage_backup_info", side_effect=StorageToolError("gone")):
+            vcenter_restore._fill_exact_capacity(unreadable, layers, {"type": "local"})
+
+        self.assertEqual(older["capacity_bytes"], size)
+        # The newest backup of the chain tells the size, and only a record without one is asked for
+        read.assert_called_once_with({"type": "local"}, "/repo/inc", "disk")
+        self.assertNotIn("capacity_bytes", unreadable)
 
     def test_a_disk_grown_by_less_than_the_rounding_is_a_change(self) -> None:
         parent = {"disks": [{"uuid": UUID, "capacity_gb": 40.0, "capacity_bytes": 40 * GIB}]}

@@ -227,7 +227,9 @@ All notable changes to this project are documented in this file.
 - vSphere inventories and manifests record `capacity_bytes`, the exact size of each disk, next to `capacity_gb`, as
   Hyper-V and Proxmox VE already do. A restore creates each disk at that size, not at the size rounded to two decimals
   of a GB, which could be up to 5 MB short, and a disk grown by less than the rounding now starts a new full backup.
-  Records without `capacity_bytes` are compared at the two decimals they have.
+  Records without `capacity_bytes` are compared at the two decimals they have, and restored at the size their disk
+  backups hold: a disk whose size rounded down could not be restored, its backup holding more sectors than the disk
+  created for it.
 - A Proxmox VE backup or setup that could not install abr-pve-backup on a node reported only apt's last line, such as
   "Unable to fetch some archives, maybe run apt-get update", and always added that the node must reach its Debian
   repositories. It now says what went wrong: the node could not reach its package repositories, with each download
