@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from ...core.disk_sizes import exact_capacity_bytes
 from ...core.subprocess_util import ProcessCancelled, run_capped
 from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, TASKS, catalog_records
 from ...core.task_executor import TaskStopRequested, cancel_requested
@@ -343,11 +344,6 @@ def _build_disk_layout(
     for index, disk in enumerate(disk_entries, start=1):
         source_path = str(disk.get("datastore_path") or disk.get("destination_path") or "")
         source_name = Path(source_path).name or f"disk-{index}.vmdk"
-        capacity_value = disk.get("capacity_gb")
-        try:
-            capacity_gb = float(capacity_value) if capacity_value not in (None, "") else 1.0
-        except (TypeError, ValueError):
-            capacity_gb = 1.0
         disk_provisioning = (
             provisioning[index - 1]
             if provisioning is not None and len(provisioning) >= index
@@ -356,7 +352,7 @@ def _build_disk_layout(
         layout.append(
             {
                 "label": str(disk.get("disk_label") or f"Hard disk {index}"),
-                "capacity_gb": max(capacity_gb, 1.0),
+                "capacity_gb": _disk_capacity_gb(disk),
                 "file_name": _build_disk_file_name(index, source_name),
                 "disk_uuid": disk.get("uuid"),
                 "datastore_name": _disk_target_datastore_name(disk, datastore_map, default_datastore_name, disk_targets, index),
@@ -368,6 +364,11 @@ def _build_disk_layout(
 
 
 def _disk_capacity_gb(disk_entry: dict[str, Any]) -> float:
+    """The size a disk is created with, at least 1 GB."""
+    exact = exact_capacity_bytes(disk_entry)
+    if exact:
+        # Disks are sized in KiB, so a size between two is rounded up
+        return max((exact + 1023) // 1024 / (1024 * 1024), 1.0)
     capacity_value = disk_entry.get("capacity_gb")
     try:
         capacity_gb = float(capacity_value) if capacity_value not in (None, "") else 1.0

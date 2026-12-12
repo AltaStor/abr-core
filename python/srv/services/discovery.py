@@ -233,6 +233,7 @@ def build_vcenter_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
                 "payload": {
                     "vm_id": disk["vm_id"],
                     "capacity_gb": disk["capacity_gb"],
+                    "capacity_bytes": disk.get("capacity_bytes"),
                     "datastore_path": disk["datastore_path"],
                     "uuid": disk["uuid"],
                     "source_disk_type_code": disk.get("source_disk_type_code"),
@@ -401,6 +402,7 @@ def build_hyperv_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
                 "payload": {
                     "vm_id": disk["vm_id"],
                     "capacity_gb": disk["capacity_gb"],
+                    "capacity_bytes": disk.get("capacity_bytes"),
                     "datastore_path": disk["datastore_path"],
                     "uuid": disk["uuid"],
                     "source_disk_type_code": disk.get("source_disk_type_code"),

@@ -35,6 +35,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from python.srv.core.disk_sizes import capacity_text, same_capacity
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     HYPERVISORS,
@@ -388,11 +389,6 @@ def _point_smbios(point: dict[str, Any], manifest: dict[str, Any] | None) -> str
     return point_details.smbios_uuid(stored) if stored else ""
 
 
-def _capacity(disk: dict[str, Any]) -> int:
-    details = point_details.disk_details(disk, 0)
-    return int(details.get("capacity_bytes") or 0)
-
-
 def link_problem(
     manifest: dict[str, Any],
     created_at: str,
@@ -418,9 +414,11 @@ def link_problem(
         name = point_details.disk_details(disk, position)["name"]
         if found is None:
             return f"restore point {parent.get('id')} holds no backup of disk {name}, which the session continues"
-        own, theirs = _capacity(disk), _capacity(found)
-        if own and theirs and own != theirs:
-            return f"disk {name} has {own} bytes in the session and {theirs} in restore point {parent.get('id')}"
+        if not same_capacity(disk, found):
+            return (
+                f"disk {name} has {capacity_text(disk)} in the session and {capacity_text(found)} in restore point "
+                f"{parent.get('id')}"
+            )
     if point_details.hypervisor_kind(manifest) == point_details.KIND_PVE:
         own_uuid = point_details.smbios_uuid(manifest)
         parent_uuid = _point_smbios(parent, parent_manifest)

@@ -9,6 +9,7 @@ import time
 from contextlib import nullcontext
 from typing import Any
 
+from python.srv.core.disk_sizes import matches_recorded_size
 from python.srv.core.mongo_db_wrapper import HYPERVISORS, JOBS, TASKS, catalog_records
 from python.srv.core.utils import utc_now
 from python.srv.plugins import build_hypervisor_plugin
@@ -340,7 +341,7 @@ def _plan(
     plan = []
     for position, (disk, key) in enumerate(zip(source, keys, strict=True), start=1):
         mine = known[key]
-        if mine.get("source_capacity_bytes") and disk_capacity(disk) != int(mine["source_capacity_bytes"]):
+        if mine.get("source_capacity_bytes") and not matches_recorded_size(disk, int(mine["source_capacity_bytes"])):
             return None
         try:
             tail = _layers_since(

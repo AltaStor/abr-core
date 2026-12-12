@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from python.srv.core.disk_sizes import capacity_bytes
+
 DETAILS_VERSION = 1
 
 # The kinds a manifest names its hypervisor with
@@ -245,14 +247,6 @@ def _transport(manifest: dict[str, Any], kind: str) -> str | None:
     return None
 
 
-def _capacity_bytes(disk: dict[str, Any]) -> int | None:
-    capacity = _int(disk.get("capacity_bytes") or disk.get("configured_bytes"))
-    if capacity:
-        return capacity
-    gigabytes = _float(disk.get("capacity_gb"))
-    return int(round(gigabytes * (1 << 30))) if gigabytes else None
-
-
 def _controller(disk: dict[str, Any]) -> dict[str, Any] | None:
     kind = _text(disk.get("controller_type"))
     bus = _int(disk.get("controller_bus") if disk.get("controller_bus") is not None else disk.get("controller_number"))
@@ -280,7 +274,7 @@ def disk_details(disk: dict[str, Any], position: int) -> dict[str, Any]:
         "storage": _text(disk.get("storage")),
         "format": _text(disk.get("format")),
         "controller": _controller(disk),
-        "capacity_bytes": _capacity_bytes(disk),
+        "capacity_bytes": capacity_bytes(disk) or None,
         "logical_sector_size": _int(disk.get("logical_sector_size")),
         "physical_sector_size": _int(disk.get("physical_sector_size")),
         "stored_bytes": _int(disk.get("stored_bytes")),

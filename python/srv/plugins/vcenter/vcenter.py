@@ -169,6 +169,14 @@ def _disk_controller_type_name(device: Any) -> str | None:
     return None
 
 
+def _disk_size_bytes(device: Any) -> int:
+    """The exact size of a virtual disk: capacityInBytes, which vSphere fills in, else capacityInKB."""
+    size = getattr(device, "capacityInBytes", None)
+    if isinstance(size, int) and size > 0:
+        return size
+    return int(getattr(device, "capacityInKB", 0) or 0) * 1024
+
+
 def _disk_placement(disk: Any, devices_by_key: dict[Any, Any]) -> dict[str, Any]:
     controller = devices_by_key.get(getattr(disk, "controllerKey", None))
     type_name = _disk_controller_type_name(controller)
@@ -856,6 +864,7 @@ class VCenterNode(Hypervisor):
             disks.append(
                 {
                     "disk_label": device.deviceInfo.label,
+                    "capacity_bytes": _disk_size_bytes(device),
                     "capacity_gb": round(device.capacityInKB / (1024 ** 2), 2),
                     "datastore_path": source_path,
                     "current_datastore_path": current_path,
@@ -1155,7 +1164,7 @@ class VCenterNode(Hypervisor):
                     "controller_key": getattr(device, "controllerKey", None),
                     "unit_number": getattr(device, "unitNumber", None),
                     "key": getattr(device, "key", None),
-                    "capacity_bytes": int(getattr(device, "capacityInKB", 0) or 0) * 1024,
+                    "capacity_bytes": _disk_size_bytes(device),
                 }
             )
         return change_ids
@@ -2636,6 +2645,7 @@ class VCenterNode(Hypervisor):
                             "external_id": f"{vm_uuid}-disk-{disk_index}-{disk_uuid or 'N/A'}",
                             "name": disk["disk_label"],
                             "capacity_gb": disk["capacity_gb"],
+                            "capacity_bytes": disk.get("capacity_bytes"),
                             "datastore_path": disk["datastore_path"],
                             "uuid": disk_uuid,
                             "source_disk_type_code": disk.get("source_disk_type_code"),

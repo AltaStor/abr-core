@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from ...core.disk_sizes import capacity_bytes, capacity_text, same_capacity
 from ...core.subprocess_util import DataPathStalled, ProcessCancelled, describe_process_end, run_capped
 from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV
 from ...core.credential_encryption import is_encrypted, unreadable_encryption_key_message
@@ -1512,6 +1513,15 @@ def _resolve_parent_disk_entry(
     return None
 
 
+def _disk_size(payload: dict[str, Any], disk: dict[str, Any]) -> dict[str, Any]:
+    """The size fields of a disk to back up, from its payload, else from the disk entry itself."""
+    size = {"capacity_gb": payload.get("capacity_gb") or disk.get("capacity_gb")}
+    exact = payload.get("capacity_bytes") or disk.get("capacity_bytes")
+    if exact:
+        size["capacity_bytes"] = exact
+    return size
+
+
 def _vm_config_changed_since_parent(
     disks: list[dict[str, Any]], parent_manifest: dict[str, Any]
 ) -> tuple[bool, str]:
@@ -1534,19 +1544,13 @@ def _vm_config_changed_since_parent(
         if parent_disk is None:
             return True, f"disk {datastore_path or uuid or index} was added to the VM since the parent backup"
 
-        parent_capacity_gb = parent_disk.get("capacity_gb")
-        current_capacity_gb = payload.get("capacity_gb") or disk.get("capacity_gb")
-        if parent_capacity_gb in (None, "") or current_capacity_gb in (None, ""):
-            continue
-        try:
-            if float(parent_capacity_gb) != float(current_capacity_gb):
-                return (
-                    True,
-                    f"disk {datastore_path or uuid or index} capacity changed from "
-                    f"{parent_capacity_gb}GB to {current_capacity_gb}GB since the parent backup",
-                )
-        except (TypeError, ValueError):
-            continue
+        current_size = _disk_size(payload, disk)
+        if not same_capacity(parent_disk, current_size):
+            return (
+                True,
+                f"disk {datastore_path or uuid or index} capacity changed from "
+                f"{capacity_text(parent_disk)} to {capacity_text(current_size)} since the parent backup",
+            )
 
     return False, ""
 
@@ -1710,6 +1714,7 @@ def _split_independent_disks(
                 "datastore_path": datastore_path or str(live_disk.get("datastore_path") or ""),
                 "uuid": uuid or live_disk.get("uuid"),
                 "capacity_gb": live_disk.get("capacity_gb"),
+                "capacity_bytes": live_disk.get("capacity_bytes"),
                 "disk_mode": disk_mode,
                 "reason": _INDEPENDENT_DISK_REASON,
             }
@@ -2036,6 +2041,7 @@ def run_vcenter_backup(
                             "datastore_path": disk.get("datastore_path"),
                             "uuid": disk.get("uuid"),
                             "capacity_gb": disk.get("capacity_gb"),
+                            "capacity_bytes": disk.get("capacity_bytes"),
                             "source_disk_type_code": disk.get("source_disk_type_code"),
                             "source_disk_type_name": disk.get("source_disk_type_name"),
                             "source_disk_eager_zeroed": disk.get("source_disk_eager_zeroed"),
@@ -2055,6 +2061,7 @@ def run_vcenter_backup(
                             "datastore_path": disk.get("datastore_path"),
                             "uuid": disk.get("uuid"),
                             "capacity_gb": disk.get("capacity_gb"),
+                            "capacity_bytes": disk.get("capacity_bytes"),
                             "source_disk_type_code": disk.get("source_disk_type_code"),
                             "source_disk_type_name": disk.get("source_disk_type_name"),
                             "source_disk_eager_zeroed": disk.get("source_disk_eager_zeroed"),
@@ -2137,6 +2144,9 @@ def run_vcenter_backup(
                                 task.get("id"),
                             )
                         updates["capacity_gb"] = live_capacity_gb
+                live_capacity_bytes = live_disk.get("capacity_bytes")
+                if live_capacity_bytes and payload.get("capacity_bytes") != live_capacity_bytes:
+                    updates["capacity_bytes"] = live_capacity_bytes
 
                 live_uuid = str(live_disk.get("uuid") or "").strip()
                 if live_uuid and live_uuid != uuid:
@@ -2367,15 +2377,8 @@ def run_vcenter_backup(
                     )
                     query_change_id = parent_change_id
                     missing_cbt_change_id = not query_change_id or new_disk_detected
-                    parent_capacity_gb = parent_disk.get("capacity_gb")
-                    current_capacity_gb = payload.get("capacity_gb") or disk.get("capacity_gb")
-                    capacity_changed = False
-
-                    if parent_capacity_gb not in (None, "") and current_capacity_gb not in (None, ""):
-                        try:
-                            capacity_changed = float(parent_capacity_gb) != float(current_capacity_gb)
-                        except (TypeError, ValueError):
-                            capacity_changed = False
+                    current_size = _disk_size(payload, disk)
+                    capacity_changed = not same_capacity(parent_disk, current_size)
 
                     if capacity_changed:
                         missing_cbt_change_id = True
@@ -2390,7 +2393,7 @@ def run_vcenter_backup(
                         if capacity_changed:
                             raise VCenterBackupError(
                                 f"Disk {datastore_path or uuid or index} capacity changed from "
-                                f"{parent_capacity_gb}GB to {current_capacity_gb}GB since the parent "
+                                f"{capacity_text(parent_disk)} to {capacity_text(current_size)} since the parent "
                                 "backup; a full copy is required to re-baseline before changed areas "
                                 "can be queried"
                             )
@@ -2461,11 +2464,7 @@ def run_vcenter_backup(
                     # utility-failure paths below, which fall back to storing the
                     # WHOLE disk and therefore need the full-capacity budget.
                     disk_capacity_gb = payload.get("capacity_gb") or disk.get("capacity_gb")
-                    full_disk_bytes = (
-                        int(disk_capacity_gb * 1024**3)
-                        if isinstance(disk_capacity_gb, (int, float))
-                        else 0
-                    )
+                    full_disk_bytes = capacity_bytes(_disk_size(payload, disk))
                     full_disk_timeout_seconds = _disk_timeout_seconds(tool_timeout_seconds, disk_capacity_gb)
                     disk_timeout_seconds = incremental_timeout_seconds(
                         vsphere_transport, tool_timeout_seconds, changed_bytes, full_disk_timeout_seconds
@@ -2525,13 +2524,13 @@ def run_vcenter_backup(
                                 )
                             elif capacity_changed:
                                 logger.warning(
-                                    "Disk %s capacity changed from %sGB to %sGB since the parent "
+                                    "Disk %s capacity changed from %s to %s since the parent "
                                     "backup (task %s, VM %s); the existing CBT baseline no longer "
                                     "describes this disk. Storing a full copy instead of a delta "
                                     "that could never be restored at the current size.",
                                     datastore_path,
-                                    parent_capacity_gb,
-                                    current_capacity_gb,
+                                    capacity_text(parent_disk),
+                                    capacity_text(current_size),
                                     task.get("id"),
                                     vm_name,
                                 )
@@ -2809,7 +2808,7 @@ def run_vcenter_backup(
                             "logical_bytes": disk_logical_bytes,
                             "stored_bytes": disk_stored_bytes,
                             "compression_ratio": _compression_ratio(disk_logical_bytes, disk_stored_bytes),
-                            "capacity_gb": payload.get("capacity_gb") or disk.get("capacity_gb"),
+                            **_disk_size(payload, disk),
                             "source_disk_type_code": (
                                 payload.get("source_disk_type_code")
                                 if payload.get("source_disk_type_code") is not None
@@ -2953,11 +2952,7 @@ def run_vcenter_backup(
                     # the transfer is done, so the interpolated figure never
                     # double-counts and never jumps to the total up front.
                     base_read_bytes = total_read_bytes
-                    disk_total_bytes = (
-                        int(disk_capacity_gb * 1024**3)
-                        if isinstance(disk_capacity_gb, (int, float))
-                        else 0
-                    )
+                    disk_total_bytes = capacity_bytes(_disk_size(payload, disk))
                     # A full backup moves the whole disk, so its budget scales
                     # with capacity -- a flat 900s killed a healthy 94GB transfer
                     # mid-flight.
@@ -3274,7 +3269,7 @@ def run_vcenter_backup(
                             "stored_bytes": disk_stored_bytes,
                             "compression_ratio": _compression_ratio(disk_logical_bytes, disk_stored_bytes),
                             "uuid": payload.get("uuid") or disk.get("uuid"),
-                            "capacity_gb": payload.get("capacity_gb") or disk.get("capacity_gb"),
+                            **_disk_size(payload, disk),
                             "source_disk_type_code": (
                                 payload.get("source_disk_type_code")
                                 if payload.get("source_disk_type_code") is not None

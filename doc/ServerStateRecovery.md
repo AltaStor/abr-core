@@ -240,6 +240,8 @@ is still missing.
   checked: the parent is older, holds every disk the session continues with the
   same capacity, and for Proxmox VE was taken of the guest with the same SMBIOS
   UUID. A session without a checked parent is registered with a broken chain.
+  The capacity is compared to the byte, and at the two decimals of a GB when a
+  record has no exact one.
 - A session with a disk backup missing is registered as missing, and the
   incrementals on it with a broken chain. A folder without a manifest, or with
   one the tool cannot read, is listed and not registered.
