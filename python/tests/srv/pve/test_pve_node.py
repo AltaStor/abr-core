@@ -422,6 +422,20 @@ class NodeTests(unittest.TestCase):
         self.assertEqual((vm["power_state"], vm["ip_address"]), ("stopped", None))
         self.assertNotIn("/api2/json/nodes/node1/qemu/9002/agent/network-get-interfaces", [r.url.path for r in fake.requests])
 
+    def test_a_template_is_the_one_the_configuration_marks_not_the_lagging_status(self):
+        fake = _cluster()
+        stale = next(item for item in fake.routes[("GET", "/cluster/resources")]["data"] if item.get("vmid") == 9002)
+        route = fake.routes[("GET", "/nodes/node1/qemu/9002/config")]
+        plain = dict(route["data"])
+        for listed, configured, expected in ((0, {"template": 1}, True), (1, {}, False)):
+            with self.subTest(listed=listed, configured=configured):
+                stale["template"] = listed
+                route["data"] = {**plain, **configured}
+
+                vm = next(vm for vm in self.node(fake).get_inventory()["virtual_machines"] if vm["vm_id"] == "9002")
+
+                self.assertIs(vm["template"], expected)
+
     def test_a_vm_whose_state_cannot_be_read_keeps_the_state_the_cluster_gives(self):
         fake = _cluster()
         fake.routes[("GET", "/nodes/node1/qemu/9002/status/current")] = httpx.Response(

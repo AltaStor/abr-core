@@ -573,6 +573,8 @@ class PveNode(Hypervisor):
         power_state: str | None = None,
     ) -> dict[str, Any]:
         vm_id = str(item.get("vmid") or "")
+        # The cluster's resource list lags by several seconds here too: a VM just made a template is not one in it yet.
+        template = (item if config is None else config).get("template")
         config = config or {}
         os_type = str(config.get("ostype") or "")
         return {
@@ -587,7 +589,7 @@ class PveNode(Hypervisor):
             "firmware": "efi" if config.get("bios") == "ovmf" else "bios",
             "machine": str(config.get("machine") or ""),
             "host": str(item.get("node") or ""),
-            "template": bool(item.get("template")),
+            "template": str(template or "0") != "0",
             "lock": str(item.get("lock") or config.get("lock") or ""),
             "ha_state": str(item.get("hastate") or ""),
             "tags": [tag for tag in re.split(r"[;, ]+", str(item.get("tags") or "")) if tag],
