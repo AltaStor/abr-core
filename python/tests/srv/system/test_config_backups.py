@@ -69,6 +69,13 @@ class _Catalog(unittest.TestCase):
 
 
 class ExportIntoARepositoryTests(_Catalog):
+    def test_the_export_narrows_a_repository_folder_the_tool_would_refuse(self) -> None:
+        (self.root / "r1").chmod(0o755)
+
+        abr_v41.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
+
+        self.assertEqual((self.root / "r1").stat().st_mode & 0o777, 0o750)
+
     def test_the_export_goes_into_the_repository_root_and_keeps_the_copy_it_replaces(self) -> None:
         first = abr_v41.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
         self.assertFalse(first["config_backup"]["previous_kept"])

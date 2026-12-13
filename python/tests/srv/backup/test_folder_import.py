@@ -7,12 +7,14 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from python.srv.api.auth_guard import require_session
 from python.srv.backup_server import app
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
+from python.srv.core.storage_tool import StorageToolError
 from python.srv.services import abr_v41, session_manifests
 from python.srv.services.api_errors import ApiError
 from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
@@ -211,6 +213,18 @@ class FolderImportTests(unittest.TestCase):
         after = abr_v41.rescan_repository("new")
         self.assertNotIn("sessions_not_in_catalog", after)
         self.assertNotIn("import_hint", after)
+
+    def test_rescan_says_why_it_could_not_list_the_sessions(self) -> None:
+        self._two_vms()
+        refusal = StorageToolError(f"Directory '{self.root}' has permissions 755, expected 750 or stricter!")
+
+        with patch.object(abr_v41, "list_repository_names", side_effect=refusal):
+            result = abr_v41.rescan_repository("new")
+
+        self.assertEqual(result["status"], "available")
+        self.assertNotIn("sessions_not_in_catalog", result)
+        self.assertIn("were not counted", result["warnings"][-1])
+        self.assertIn("expected 750 or stricter", result["warnings"][-1])
 
     def test_an_s3_repository_is_imported_and_counted_through_the_tool_as_well(self) -> None:
         bucket = self.root / "bucket"

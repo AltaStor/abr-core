@@ -1101,6 +1101,7 @@ class RepositoryCommands:
         deps = CommandDependencies(args)
         result = deps.context.api_client.post(f"api/v1/repositories/{self._resolve_id(deps, args)}/rescan")
         deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("status", "STATUS"), ("last_scan_at", "LAST SCAN")])
+        _print_repository_warnings(result)
         _print_manifest_outcomes(result)
         if isinstance(result, dict) and result.get("import_hint"):
             print(f"Note: {result['import_hint']}", file=sys.stderr)

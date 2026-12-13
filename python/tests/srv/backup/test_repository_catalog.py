@@ -355,7 +355,7 @@ class RepoAddTests(_Catalog):
         self.assertFalse(created["found"]["adopted"])
 
     def test_an_empty_folder_gets_the_marker_and_reports_nothing(self) -> None:
-        (self.root.parent / "empty").mkdir()
+        (self.root.parent / "empty").mkdir(mode=0o750)
         REPOSITORIES.clear()
 
         created = abr_v41.create_repository_record(

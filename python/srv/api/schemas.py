@@ -2431,6 +2431,10 @@ class RepositoryScanResult(_LenientModel):
         default=None,
         description="Sessions of 26.11 and earlier given their manifest.abrm: the restore points saved and failed",
     )
+    warnings: DocStrArray = Field(
+        default=None,
+        description="That the folder's mode was changed, and why the backup sessions in it could not be listed",
+    )
 
 
 class S3TestResult(_LenientModel):

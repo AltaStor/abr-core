@@ -226,6 +226,8 @@ def write_config_backup(repository: dict[str, Any], password: str) -> dict[str, 
     manifest, archive = abr_v41.catalog_snapshot_archive(password)
     text = json.dumps(_envelope(manifest, archive, repository), indent=1)
     root = repository_root(repository)
+    # The copies go into the repository's folder itself, which backups never open
+    abr_v41.narrow_repository_folder(repository)
     previous_kept = False
     try:
         current = _load_text(repository, CONFIG_BACKUP_NAME)
