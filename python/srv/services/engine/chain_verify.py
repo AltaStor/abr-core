@@ -719,6 +719,11 @@ def _verify_repository_backup_health(repository_id: str, *, whole_chains: bool =
     return health
 
 
+def _manifest_outcomes(health: dict[str, Any]) -> dict[str, Any]:
+    """What a verify did about manifests the repository did not hold, for its answer."""
+    return {key: health[key] for key in ("pending_manifests", "migrated_manifests") if key in health}
+
+
 def _verified_backup_health(repository_id: str, *, whole_chains: bool = False) -> dict[str, Any]:
     if whole_chains:
         chains = point_records._repository_chain_points(repository_id)

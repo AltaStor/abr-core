@@ -12,6 +12,7 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
 from python.srv.core.storage_tool import StorageToolError
 from python.srv.services import session_manifests
+from python.srv.services.engine import repository_admin
 from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 
 
@@ -175,6 +176,18 @@ class WritingTests(_Repository):
         self.assertEqual(saved["saved"], ["p1"])
         self.assertNotIn("manifest_pending", BACKUPS["p1"])
         self.assertEqual(json.loads((folder / "manifest.abrm").read_text()), {"point_id": "p1"})
+
+    def test_a_verify_answers_which_manifests_it_saved(self) -> None:
+        folder = self.session("t1")
+        with patch.object(self.tool, "save", side_effect=StorageToolError("bucket unreachable")):
+            session_manifests.write_session_manifest(self.repository, str(folder), {"point_id": "p1"}, [])
+        self.addCleanup(session_manifests.drop_manifest, "p1")
+        self.point("p1", folder, manifest_pending=True)
+
+        result = repository_admin.verify_repository("repo-1")
+
+        self.assertEqual(result["pending_manifests"], {"saved": ["p1"], "failed": []})
+        self.assertNotIn("pending_manifests", repository_admin.verify_repository("repo-1"))
 
     def test_a_session_folder_that_is_gone_fails_the_session(self) -> None:
         with self.assertRaises(FileNotFoundError):

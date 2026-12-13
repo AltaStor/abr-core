@@ -309,8 +309,10 @@ def _verify_local_repository(
     if location_mismatch:
         return {"status": "error", "checks": checks, "message": location_mismatch}
 
+    manifests: dict[str, Any] = {}
     if check_backups:
         backup_health = chain_verify._verify_repository_backup_health(str(repository.get("id") or ""), whole_chains=whole_chains)
+        manifests = chain_verify._manifest_outcomes(backup_health)
         checks.append(
             {
                 "name": "block_consistency",
@@ -320,14 +322,15 @@ def _verify_local_repository(
             }
         )
         if backup_health["status"] == "failed" and not mode_problem:
-            return {"status": "error", "checks": checks, "message": f"Backup integrity check failed: {backup_health['message']}"}
+            message = f"Backup integrity check failed: {backup_health['message']}"
+            return {"status": "error", "checks": checks, "message": message, **manifests}
 
     if mode_problem:
-        return {"status": "error", "checks": checks, "message": mode_problem}
+        return {"status": "error", "checks": checks, "message": mode_problem, **manifests}
     message = "Repository is available"
     if permission_warnings:
         message = f"{message}. Warning: {' '.join(permission_warnings)}"
-    return {"status": "success", "checks": checks, "message": message}
+    return {"status": "success", "checks": checks, "message": message, **manifests}
 
 
 def _verify_remote_repository(repository: dict[str, Any]) -> dict[str, Any]:
@@ -395,13 +398,16 @@ def _verify_s3_repository(repository: dict[str, Any], *, whole_chains: bool = Fa
             **({"errors": backup_health["errors"]} if backup_health["errors"] else {}),
         }
     )
+    manifests = chain_verify._manifest_outcomes(backup_health)
     if backup_health["status"] == "failed":
-        return {"status": "error", "checks": checks, "message": f"Backup integrity check failed: {backup_health['message']}"}
+        message = f"Backup integrity check failed: {backup_health['message']}"
+        return {"status": "error", "checks": checks, "message": message, **manifests}
 
     return {
         "status": "success",
         "checks": checks,
         "message": f"S3 repository is available; immutability: {object_lock._immutability_summary(immutability)}",
+        **manifests,
     }
 
 

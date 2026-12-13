@@ -2447,6 +2447,13 @@ class RepositoryVerifyResult(RepositoryDTO):
     message: DocStr = None
     checks: list[VerifyCheckDTO] | DocArray = None
     immutability_effect: ImmutabilityEffectDTO | DocObject = None
+    pending_manifests: DocObject = Field(
+        default=None, description="Manifests the repository had not taken: the restore points saved and failed"
+    )
+    migrated_manifests: DocObject = Field(
+        default=None,
+        description="Sessions of 26.11 and earlier given their manifest.abrm: the restore points saved and failed",
+    )
     error: DocStr = None
 
 

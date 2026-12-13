@@ -303,6 +303,9 @@ All notable changes to this project are documented in this file.
 - A Proxmox VE rescan right after a VM was made a template recorded it as an ordinary VM, so `proxmox.template` of
   `GET /api/v1/inventories/vms/tree` was false and the Web UI did not mark it (ABR-741): PVE's cluster status lags here
   too. The template mark now comes from the VM's configuration, as its disks do.
+- A verify of a repository saved the manifests it had not taken, but `POST /api/v1/repositories/{id}/verify` did not say
+  so, and `abr repo verify` printed nothing about them; the answer now has `pending_manifests` and `migrated_manifests`,
+  as a rescan's does.
 - `abr job create-replication` accepted a Proxmox VE backup job as the source, and every run of the job then failed
   "Replication to a proxmox-ve environment is not supported"; the job is now refused when it is made, as the Web UI
   refuses it.
