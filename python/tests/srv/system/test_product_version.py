@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from python.srv.services import abr_v41
+from python.srv.services.engine import system_info
 
 DPKG_OUTPUT = (
     "altastor-backup-mongodb-config 8.0.26+4\n"
@@ -23,7 +24,7 @@ class ProductVersionTests(unittest.TestCase):
 
     @staticmethod
     def _dpkg(output: str):
-        return patch.object(abr_v41, "run_capped", return_value=SimpleNamespace(stdout=output, returncode=0))
+        return patch.object(system_info, "run_capped", return_value=SimpleNamespace(stdout=output, returncode=0))
 
     def test_the_installed_server_package_names_the_version(self) -> None:
         with self._dpkg(DPKG_OUTPUT):
@@ -45,7 +46,7 @@ class ProductVersionTests(unittest.TestCase):
             self.assertEqual(abr_v41.product_version(), abr_v41.PRODUCT_VERSION)
 
     def test_a_host_without_dpkg_falls_back_to_the_release_line(self) -> None:
-        with patch.object(abr_v41, "run_capped", side_effect=FileNotFoundError("dpkg-query")):
+        with patch.object(system_info, "run_capped", side_effect=FileNotFoundError("dpkg-query")):
             self.assertEqual(abr_v41.product_version(), abr_v41.PRODUCT_VERSION)
 
     def test_binary_output_is_decoded(self) -> None:

@@ -2825,8 +2825,9 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 404)
         self.assertEqual(ctx.exception.code, "job_not_found")
 
+    @patch("python.srv.services.engine.server_time.utc_now", lambda: "2026-05-24T23:30:00+00:00")
     @patch("python.srv.services.abr_v41.utc_now", return_value="2026-05-24T23:30:00+00:00")
-    @patch("python.srv.services.abr_v41._server_timezone_name", return_value="America/New_York")
+    @patch("python.srv.services.engine.server_time._server_timezone_name", return_value="America/New_York")
     def test_create_backup_job_daily_schedule_uses_canonical_local_timezone(
         self,
         _server_timezone_name: object,
@@ -2908,7 +2909,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertTrue(job["enabled"])
         self.assertEqual(job["status"], "active")
 
-    @patch("python.srv.services.abr_v41._server_timezone_name", return_value="America/New_York")
+    @patch("python.srv.services.engine.server_time._server_timezone_name", return_value="America/New_York")
     def test_legacy_schedule_timezone_abbreviation_uses_server_zone(self, _server_timezone_name: object) -> None:
         next_run_at = abr_v41.schedule_next_run(
             {"kind": "daily", "time": "20:00", "timezone": "EDT"},

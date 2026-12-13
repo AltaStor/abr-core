@@ -5,33 +5,30 @@ from __future__ import annotations
 
 import base64
 import binascii
-import calendar
-import json
+import importlib
 import logging
 import math
-import functools
 import os
-import platform
 import re
 import shutil
 import socket
 import stat
+import sys
 import threading
-import unicodedata
+import types
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from typing import Any, Callable, Iterable
 from urllib.parse import urlencode, urlparse
 from uuid import uuid4
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfoNotFoundError
 
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     CATALOG_LOCK,
-    DATABASE_NOT_CONFIGURED,
     HYPERVISORS,
     JOBS,
     REPOSITORIES,
@@ -40,7 +37,6 @@ from python.srv.core.mongo_db_wrapper import (
     TASKS,
     catalog_entries,
     catalog_records,
-    database_status,
     delete_backup,
     delete_hypervisor,
     delete_job,
@@ -67,7 +63,6 @@ from python.srv.core.credential_encryption import (
 )
 from python.srv.core.s3_diagnosis import ACCESS_CHECKS, CONNECTIVITY, describe_probe_failure, describe_s3_failure
 from python.srv.core.server_defaults import env_int
-from python.srv.core.subprocess_util import run_capped
 from python.srv.core.secure_archive import (
     ArchiveError,
     WrongPasswordError,
@@ -168,6 +163,33 @@ from python.srv.plugins.hyperv.vhdx_tool import VhdxToolError, ensure_hyperv_rep
 from python.srv.plugins.vcenter import disk_transport
 from python.srv.services import vsphere_access
 from python.srv.plugins.vcenter.vcenter_backup import DEFAULT_COMPRESSION_LEVEL, QUIESCE_FAILURE_ACTIONS
+from python.srv.services.engine import (
+    common,
+    schedules,
+    server_time,
+    system_info as engine_system_info,
+    vm_platforms,
+)
+from python.srv.services.engine.common import MAX_LONG_TEXT_LENGTH, MAX_NAME_LENGTH, MAX_TEXT_LENGTH
+from python.srv.services.engine.constants import (
+    BACKUP_KEEPING_JOB_TYPES,
+    BACKUP_READER_FOLDER_MODE,
+    CHAIN_READER_TYPES,
+    COPY_JOB_FIELDS,
+    COPY_SHARED_KEYS,
+    DEFAULT_REPOSITORY_MARK,
+    INITIAL_REPOSITORY_MARK,
+    JOB_TYPES,
+    MAX_IMMUTABILITY_RETENTION_DAYS,
+    POINTS_LEAVING,
+    POINT_CHAIN_BROKEN,
+    POINT_CORRUPT,
+    POINT_DELETING,
+    POINT_MISSING,
+    PRODUCT_STORAGE_MODE,
+    REPO_TYPES,
+)
+from python.srv.services.engine.system_info import CATALOG_SNAPSHOT_FORMAT_VERSION, PRODUCT_NAME
 
 from .api_errors import ApiError, api_error
 from . import auth_service
@@ -241,44 +263,6 @@ def schedule_inventory_discovery(inventory_id: str, *, force: bool = False) -> t
     thread.start()
     return thread
 
-PRODUCT_NAME = "AltaStor Backup & Replication"
-PRODUCT_VERSION = "26.11"
-SERVER_PACKAGE_NAME = "altastor-backup-server"
-PACKAGE_QUERY_TIMEOUT_SECONDS = 10
-
-
-def installed_package_versions() -> dict[str, str]:
-    try:
-        result = run_capped(
-            ["dpkg-query", "-W", "-f=${Package} ${Version}\\n", "altastor-*"],
-            timeout=PACKAGE_QUERY_TIMEOUT_SECONDS,
-            nice=False,
-        )
-    except Exception:
-        LOGGER.debug("Could not read the installed package versions", exc_info=True)
-        return {}
-    output = result.stdout
-    if isinstance(output, bytes):
-        output = output.decode("utf-8", errors="replace")
-    versions: dict[str, str] = {}
-    for line in str(output or "").splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[0].startswith("altastor"):
-            versions[parts[0]] = parts[1]
-    return versions
-
-
-@functools.lru_cache(maxsize=1)
-def product_version() -> str:
-    installed = str(installed_package_versions().get(SERVER_PACKAGE_NAME) or "").strip()
-    return installed or PRODUCT_VERSION
-
-REPO_TYPES = ("local", "nfs", "smb", "s3")
-# The repository a new backup job stores to when none is named (at most one), and the one the server made itself
-# at its first start, the Initial Repo.
-DEFAULT_REPOSITORY_MARK = "default_repository"
-INITIAL_REPOSITORY_MARK = "initial_repository"
-
 
 def is_initial_repository_metadata(metadata: dict[str, Any]) -> bool:
     # Until 26.12 the repository the server made carried only default_repository, which then meant both.
@@ -286,437 +270,11 @@ def is_initial_repository_metadata(metadata: dict[str, Any]) -> bool:
         return bool(metadata[INITIAL_REPOSITORY_MARK])
     return bool(metadata.get(DEFAULT_REPOSITORY_MARK))
 
-PRODUCT_STORAGE_MODE = 0o750
-BACKUP_READER_FOLDER_MODE = 0o750
-
-EXECUTION_TYPES = ("Incremental", "ActiveFull", "SyntheticFull")
-EXECUTION_REASONS = (
-    "FirstRun",
-    "ForceFull",
-    "ForceSynthetic",
-    "ActiveFullWindow",
-    "SyntheticFullWindow",
-    "ActiveOverridesSynthetic",
-    "RepositorySyntheticUnsupportedEscalatedToActive",
-    "StandardIncremental",
-    "EncryptionKeyChanged",
-    "IncrementalFallbackToFull",
-    "VmConfigurationChanged",
-    "DamagedChain",
-)
-JOB_TYPES = ("backup", "backup-copy", "replication", "config-backup")
-BACKUP_KEEPING_JOB_TYPES = ("backup", "backup-copy")
-COPY_SHARED_KEYS = ("source_job", "source_job_id")
-COPY_JOB_FIELDS = (
-    "copy_mode",
-    "source_jobs",
-    "source_job_ids",
-    "source_repositories",
-    "source_repository_ids",
-    "run_after_job",
-    "run_after_job_id",
-    "retry_count",
-    "retry_interval_minutes",
-    "copy_window",
-)
-TASK_TYPES = ("backup", "restore")
-
 VERIFY_ARTIFACT_TIMEOUT_SECONDS = env_int("ALTASTOR_VERIFY_TIMEOUT_SECONDS")
 VERIFY_CONCURRENCY = env_int("ALTASTOR_VERIFY_CONCURRENCY")
-SESSION_STATES = (
-    "queued",
-    "running",
-    "stopping",
-    "stopped",
-    "completed",
-    "failed",
-    "canceled",
-)
-# Largest page GET /sessions will hand back in one response. Sessions are the
-# fastest-growing catalog (one per VM per run) and the console re-polls the
-# list every few seconds, so the endpoint refuses to serve an unbounded slice
-# above this -- callers walk the rest with `offset`.
-SESSION_PAGE_LIMIT_MAX = 500
-# Page size assumed for a `page=`-style request that names no `per_page`.
-SESSION_PAGE_DEFAULT = 100
 
-DAY_ORDER = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-DAY_TO_INDEX = {name: index for index, name in enumerate(DAY_ORDER)}
-DAY_TO_LONG_NAME = {
-    "Mon": "monday",
-    "Tue": "tuesday",
-    "Wed": "wednesday",
-    "Thu": "thursday",
-    "Fri": "friday",
-    "Sat": "saturday",
-    "Sun": "sunday",
-}
-LONG_TO_DAY = {value: key for key, value in DAY_TO_LONG_NAME.items()}
-DAY_ALIASES = {
-    "mon": "Mon",
-    "monday": "Mon",
-    "tue": "Tue",
-    "tues": "Tue",
-    "tuesday": "Tue",
-    "wed": "Wed",
-    "wednesday": "Wed",
-    "thu": "Thu",
-    "thur": "Thu",
-    "thurs": "Thu",
-    "thursday": "Thu",
-    "fri": "Fri",
-    "friday": "Fri",
-    "sat": "Sat",
-    "saturday": "Sat",
-    "sun": "Sun",
-    "sunday": "Sun",
-}
-CRON_WEEKDAY_NAMES = {
-    "sun": 0,
-    "mon": 1,
-    "tue": 2,
-    "wed": 3,
-    "thu": 4,
-    "fri": 5,
-    "sat": 6,
-}
-TIME_PATTERN = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
-CRON_PATTERN = re.compile(r"^\S+\s+\S+\s+\S+\s+\S+\s+\S+$")
-DURATION_PATTERN = re.compile(r"^(?P<value>[1-9]\d*)(?P<unit>[mhdMHD])$")
-ASCII_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
-# Free-form text fields (paths, hostnames, URLs, descriptions) are allowed any
-# printable ASCII character (0x20-0x7E) -- letters, digits, spaces and
-# punctuation -- but nothing outside it. This blocks Cyrillic/CJK/emoji and control
-# characters (the DB-corrupting input) while still accepting dots, slashes, colons
-# and symbols that names cannot use.
-PRINTABLE_ASCII_PATTERN = re.compile(r"^[\x20-\x7e]*$")
-# External-system credentials (inventory username/password) belong to the target
-# platform's own account namespace (e.g. AD/SSO), which can legitimately contain
-# Cyrillic or other non-Latin characters -- the orchestrator has no basis to police
-# their charset. Only control characters are rejected, since those are what can
-# corrupt DB storage; the target platform rejects genuinely invalid credentials
-# itself on connect.
-NO_CONTROL_CHARS_PATTERN = re.compile(r"^[^\x00-\x1f\x7f]*$")
-MAX_NAME_LENGTH = 125
-MAX_TEXT_LENGTH = 255
-MAX_LONG_TEXT_LENGTH = 1024
-MAX_IMMUTABILITY_RETENTION_DAYS = 36500
 NFS_PATTERN = re.compile(r"^[^:/]+:.+$")
 SMB_PATTERN = re.compile(r"^(//|\\\\)[^/\\\\]+[/\\\\].+$")
-ZONEINFO_ROOT = Path("/usr/share/zoneinfo")
-
-CATALOG_SNAPSHOT_FORMAT_VERSION = 1
-CONFIGURATION_EXPORT_ALLOWLIST: tuple[str, ...] = (
-    "ALTASTOR_BACKUP_APP",
-    "ALTASTOR_BACKUP_HOST",
-    "ALTASTOR_BACKUP_PORT",
-    "ABR_HTTP_REDIRECT_PORT",
-    "MONGODB_URI",
-    "MONGODB_DB_NAME",
-    "MONGODB_MAX_POOL_SIZE",
-    "MONGODB_SERVER_SELECTION_TIMEOUT_MS",
-    "MONGODB_CONNECT_TIMEOUT_MS",
-    "MONGODB_SOCKET_TIMEOUT_MS",
-    "BACKUPSERVER_STORAGE_ROOT",
-    "BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS",
-    "BACKUPSERVER_VCENTER_MIN_TRANSFER_MBPS",
-    "BACKUPSERVER_VCENTER_SESSION_KEEPALIVE_SECONDS",
-    "BACKUP_WORKER_COUNT",
-    "MAX_CONCURRENT_BACKUPS",
-    "BACKUP_TOOL_MAX_CAPTURE_BYTES",
-    "BACKUP_TOOL_NICE",
-    "BACKUP_TOOL_IONICE_CLASS",
-    "ALTASTOR_DISK_TOOL_PATH",
-    "ALTASTOR_LOG_DIR",
-    "TZ",
-    "ABR_BOOTSTRAP_ADMIN_USER",
-    "ABR_BOOTSTRAP_ADMIN_PASSWORD",
-    "ABR_SESSION_TTL_SECONDS",
-    "ABR_LOGIN_MAX_ATTEMPTS",
-    "ABR_LOGIN_LOCKOUT_SECONDS",
-)
-SERVER_DEFAULTS_FILE_ENV_VAR = "ABR_SERVER_DEFAULTS_FILE"
-DEFAULT_SERVER_DEFAULTS_FILE = Path("/etc/default/altastor-backup-server")
-
-
-def _now_utc() -> datetime:
-    return datetime.fromisoformat(utc_now())
-
-
-def _parse_dt(value: Any) -> datetime:
-    if isinstance(value, datetime):
-        parsed = value
-    else:
-        text = str(value or "").strip()
-        if not text:
-            return datetime.fromtimestamp(0, tz=timezone.utc)
-        parsed = datetime.fromisoformat(text)
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
-def _sort_key(record: dict[str, Any]) -> tuple[str, str]:
-    return str(record.get("created_at") or ""), str(record.get("id") or "")
-
-
-def _local_zoneinfo_name() -> str | None:
-    tz_env = str(os.getenv("TZ") or "").strip()
-    if tz_env:
-        try:
-            ZoneInfo(tz_env)
-        except ZoneInfoNotFoundError:
-            pass
-        else:
-            return tz_env
-
-    localtime_path = Path("/etc/localtime")
-    try:
-        if localtime_path.exists():
-            resolved = localtime_path.resolve(strict=True)
-            if resolved.is_relative_to(ZONEINFO_ROOT):
-                return str(resolved.relative_to(ZONEINFO_ROOT))
-    except OSError:
-        pass
-
-    timezone_path = Path("/etc/timezone")
-    try:
-        if timezone_path.exists():
-            candidate = timezone_path.read_text(encoding="utf-8").strip()
-            if candidate:
-                ZoneInfo(candidate)
-                return candidate
-    except (OSError, ZoneInfoNotFoundError):
-        pass
-
-    local_tz = datetime.now().astimezone().tzinfo
-    if isinstance(local_tz, ZoneInfo) and local_tz.key:
-        return local_tz.key
-    return None
-
-
-def _server_timezone_name() -> str:
-    zone_name = _local_zoneinfo_name()
-    if zone_name:
-        return zone_name
-    tz_name = str(datetime.now().astimezone().tzname() or "").upper()
-    if tz_name in {"UTC", "GMT"}:
-        return "UTC"
-    return "UTC"
-
-
-def _server_timezone_aliases() -> set[str]:
-    try:
-        server_zone = ZoneInfo(_server_timezone_name())
-    except ZoneInfoNotFoundError:
-        return set()
-    current_year = datetime.now(timezone.utc).year
-    aliases = set()
-    for month in (1, 7):
-        alias = datetime(current_year, month, 1, 12, 0, tzinfo=server_zone).tzname()
-        if alias:
-            aliases.add(str(alias).upper())
-    return aliases
-
-
-def _load_timezone(name: str | None) -> ZoneInfo:
-    candidate = str(name or _server_timezone_name()).strip() or "UTC"
-    try:
-        return load_zone(candidate)
-    except ZoneInfoNotFoundError:
-        if candidate.upper() in _server_timezone_aliases():
-            try:
-                return ZoneInfo(_server_timezone_name())
-            except ZoneInfoNotFoundError:
-                pass
-        return ZoneInfo("UTC")
-
-
-def _effective_timezone_name(name: str | None) -> str:
-    """The zone a schedule naming `name` actually runs on: the name itself, the
-    server's zone for none or for one of its abbreviations (EDT), UTC for a
-    name this server does not know (a record from before names were checked)."""
-    return _load_timezone(name).key
-
-
-def server_timezone() -> dict[str, Any]:
-    """The appliance's own time zone, which schedules saved without one run on
-    and which clients print the appliance's clock in. Read-only: it is the
-    operating system's setting."""
-    name = _server_timezone_name()
-    offset = datetime.now(_load_timezone(name)).strftime("%z")
-    return {"timezone": name, "utc_offset": f"{offset[:3]}:{offset[3:]}"}
-
-
-def _title_day(value: str) -> str:
-    normalized = DAY_ALIASES.get(str(value or "").strip().lower())
-    if normalized is None:
-        # What the refusal lists has to be what the parser takes. DAY_ALIASES
-        # accepts the full day names and the short forms, in any case ("saturday"
-        # is what the console sends), so a refusal naming only Mon-Sun told a
-        # client its working request was invalid.
-        raise api_error(
-            422,
-            "invalid_weekday",
-            f"Unknown weekday {str(value)!r}: use a short (Mon-Sun) or full (monday-sunday) day name",
-            value=value,
-            valid_values=list(DAY_ORDER),
-            accepted_values=sorted(DAY_ALIASES),
-        )
-    return normalized
-
-
-def _normalize_day_list(values: Iterable[str] | None) -> list[str]:
-    items = []
-    for value in values or ():
-        day = _title_day(str(value))
-        if day not in items:
-            items.append(day)
-    return items
-
-
-def _split_csv(raw: str | None) -> list[str]:
-    if raw in {None, ""}:
-        return []
-    return [item.strip() for item in str(raw).split(",") if item.strip()]
-
-
-def _json_clone(value: Any) -> Any:
-    return json.loads(json.dumps(value, sort_keys=True, default=str))
-
-
-def _ensure(condition: bool, status_code: int, code: str, message: str, **details: Any) -> None:
-    if not condition:
-        raise api_error(status_code, code, message, **details)
-
-
-def _ensure_ascii_name(value: str, *, field: str, code: str) -> None:
-    _ensure(
-        value == value.strip(),
-        400,
-        code,
-        f"{field} must not start or end with whitespace",
-        field=field,
-        value=value,
-    )
-    _ensure(
-        len(value) <= MAX_NAME_LENGTH,
-        400,
-        code,
-        f"{field} must be at most {MAX_NAME_LENGTH} characters",
-        field=field,
-        value=value,
-        max_length=MAX_NAME_LENGTH,
-    )
-    _ensure(
-        bool(ASCII_NAME_PATTERN.fullmatch(value)),
-        400,
-        code,
-        f"{field} must use Latin letters, numbers, spaces, dots, underscores, or hyphens",
-        field=field,
-        value=value,
-    )
-
-
-def _ensure_ascii_text(
-    value: str,
-    *,
-    field: str,
-    code: str,
-    max_length: int = MAX_TEXT_LENGTH,
-    redact: bool = False,
-    allow_unicode: bool = False,
-) -> None:
-    """Validate a free-form text field: reject control characters and cap length.
-    Looser than :func:`_ensure_ascii_name` -- punctuation, slashes, colons and
-    other printable-ASCII symbols are allowed (so paths, hostnames and URLs
-    pass). By default, anything outside printable ASCII (Cyrillic, CJK, emoji,
-    control characters) is also rejected; pass ``allow_unicode=True`` for
-    external-system credentials, which may legitimately use any script and are
-    only checked for control characters. Empty values are treated as "not
-    provided" and skipped; required-ness is enforced separately by callers.
-    Set ``redact`` for secrets so the offending value is not echoed in errors.
-    """
-    if not value:
-        return
-    details: dict[str, Any] = {"field": field, "max_length": max_length}
-    if not redact:
-        details["value"] = value
-    _ensure(
-        len(value) <= max_length,
-        400,
-        code,
-        f"{field} must be at most {max_length} characters",
-        **details,
-    )
-    if allow_unicode:
-        _ensure(
-            bool(NO_CONTROL_CHARS_PATTERN.fullmatch(value)),
-            400,
-            code,
-            f"{field} must not contain control characters",
-            **details,
-        )
-    else:
-        _ensure(
-            bool(PRINTABLE_ASCII_PATTERN.fullmatch(value)),
-            400,
-            code,
-            f"{field} must use Latin letters, numbers, and standard keyboard symbols "
-            f"(no Cyrillic or other non-Latin characters)",
-            **details,
-        )
-
-
-LINE_BREAKING_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
-
-
-def _ensure_description_text(value: str | None, *, field: str, code: str) -> None:
-    if not value:
-        return
-    details: dict[str, Any] = {"field": field, "max_length": MAX_LONG_TEXT_LENGTH, "value": value}
-    _ensure(
-        len(value) <= MAX_LONG_TEXT_LENGTH,
-        400,
-        code,
-        f"{field} must be at most {MAX_LONG_TEXT_LENGTH} characters",
-        **details,
-    )
-    _ensure(
-        not any(unicodedata.category(character) in LINE_BREAKING_CATEGORIES for character in value),
-        400,
-        code,
-        f"{field} must be one line without control characters",
-        **details,
-    )
-
-
-def _description_value(payload: dict[str, Any]) -> str | None:
-    value = payload.get("description")
-    return None if value is None else str(value)
-
-
-def _validate_text_fields(
-    payload: dict[str, Any],
-    specs: tuple[tuple[str, str, int, bool], ...] | tuple[tuple[str, str, int, bool, bool], ...],
-    *,
-    code: str,
-) -> None:
-    """Apply :func:`_ensure_ascii_text` to each present, non-null field in
-    ``payload``. ``specs`` is a tuple of ``(key, label, max_length, redact)`` or
-    ``(key, label, max_length, redact, allow_unicode)``."""
-    for spec in specs:
-        key, label, max_length, redact = spec[:4]
-        allow_unicode = spec[4] if len(spec) > 4 else False
-        if payload.get(key) is not None:
-            _ensure_ascii_text(
-                str(payload[key]),
-                field=label,
-                code=code,
-                max_length=max_length,
-                redact=redact,
-                allow_unicode=allow_unicode,
-            )
 
 
 INVENTORY_TEXT_FIELDS = (
@@ -736,436 +294,6 @@ REPOSITORY_TEXT_FIELDS = (
 )
 
 
-def _get_required(mapping: dict[str, Any], key: str) -> Any:
-    if key not in mapping:
-        raise KeyError(key)
-    return mapping[key]
-
-
-def _find_by_id(items: Iterable[dict[str, Any]], record_id: str, *, label: str) -> dict[str, Any]:
-    for item in items:
-        if str(item.get("id") or "") == str(record_id):
-            return item
-    raise api_error(404, f"{label.lower()}_not_found", f"{label} not found: {record_id}", record_id=record_id)
-
-
-def _find_by_name(items: Iterable[dict[str, Any]], name: str, *, label: str) -> dict[str, Any]:
-    lowered = str(name).lower()
-    matches = [item for item in items if str(item.get("name") or "").lower() == lowered]
-    if not matches:
-        raise api_error(404, f"{label.lower()}_not_found", f"{label} not found: {name}", name=name)
-    if len(matches) > 1:
-        raise api_error(409, f"ambiguous_{label.lower()}", f"Multiple {label.lower()} records matched the provided name", name=name)
-    return matches[0]
-
-
-def resolve_selector(
-    items: Iterable[dict[str, Any]],
-    *,
-    name: str | None = None,
-    record_id: str | None = None,
-    label: str,
-    name_option: str = "--name",
-    id_option: str = "--id",
-) -> dict[str, Any]:
-    resolved_by_name = _find_by_name(items, name, label=label) if name else None
-    resolved_by_id = _find_by_id(items, record_id, label=label) if record_id else None
-    if resolved_by_name is not None and resolved_by_id is not None:
-        if str(resolved_by_name.get("id")) != str(resolved_by_id.get("id")):
-            raise api_error(
-                409,
-                "selector_mismatch",
-                f"{label} selector mismatch: {name_option} and {id_option} refer to different records",
-                name=name,
-                record_id=record_id,
-            )
-        return resolved_by_id
-    if resolved_by_name is not None:
-        return resolved_by_name
-    if resolved_by_id is not None:
-        return resolved_by_id
-    raise api_error(422, "missing_selector", f"{label} selection requires {name_option} or {id_option}")
-
-
-def _duration_to_minutes(value: str) -> int:
-    match = DURATION_PATTERN.fullmatch(str(value or "").strip())
-    _ensure(bool(match), 422, "invalid_schedule", "Periodic schedules must use durations like 15m, 1h, 6h, or 1d", every=value)
-    amount = int(match.group("value"))
-    unit = match.group("unit").lower()
-    multiplier = {"m": 1, "h": 60, "d": 1440}[unit]
-    return amount * multiplier
-
-
-def _format_interval_minutes(interval_minutes: int) -> str:
-    _ensure(interval_minutes > 0, 422, "invalid_schedule", "Periodic schedules require interval_minutes > 0", interval_minutes=interval_minutes)
-    if interval_minutes % 1440 == 0:
-        return f"{interval_minutes // 1440}d"
-    if interval_minutes % 60 == 0:
-        return f"{interval_minutes // 60}h"
-    return f"{interval_minutes}m"
-
-
-def _day_values_to_long_names(values: Iterable[str] | None) -> list[str]:
-    return [DAY_TO_LONG_NAME[day] for day in _normalize_day_list(values)]
-
-
-def _normalize_schedule_text(raw: str) -> dict[str, Any]:
-    value = str(raw or "").strip()
-    _ensure(bool(value), 422, "invalid_schedule", "Schedule must not be empty")
-    timezone_name = _server_timezone_name()
-    lowered = value.lower()
-    if lowered.startswith("daily "):
-        hhmm = value[6:].strip()
-        _ensure(bool(TIME_PATTERN.fullmatch(hhmm)), 422, "invalid_schedule", "Daily schedule must use `daily HH:MM`", schedule=value)
-        return {"kind": "daily", "time": hhmm, "timezone": timezone_name, "enabled": True}
-    if lowered.startswith("weekly "):
-        parts = value.split()
-        _ensure(len(parts) == 3, 422, "invalid_schedule", "Weekly schedule must use `weekly DAY HH:MM`", schedule=value)
-        days = _normalize_day_list(parts[1].split(","))
-        _ensure(bool(days), 422, "invalid_schedule", "Weekly schedules require at least one weekday", schedule=value)
-        hhmm = parts[2]
-        _ensure(bool(TIME_PATTERN.fullmatch(hhmm)), 422, "invalid_schedule", "Weekly schedule must use `weekly DAY HH:MM`", schedule=value)
-        return {"kind": "weekly", "weekdays": days, "time": hhmm, "timezone": timezone_name, "enabled": True}
-    if lowered.startswith("monthly "):
-        parts = value.split()
-        _ensure(len(parts) == 3, 422, "invalid_schedule", "Monthly schedule must use `monthly DAY HH:MM`", schedule=value)
-        _ensure(parts[1].isdigit(), 422, "invalid_schedule", "Monthly schedules require a numeric day-of-month", schedule=value)
-        day_of_month = int(parts[1])
-        _ensure(1 <= day_of_month <= 31, 422, "invalid_schedule", "Monthly schedules require a day-of-month between 1 and 31", schedule=value)
-        hhmm = parts[2]
-        _ensure(bool(TIME_PATTERN.fullmatch(hhmm)), 422, "invalid_schedule", "Monthly schedule must use `monthly DAY HH:MM`", schedule=value)
-        return {"kind": "monthly", "day_of_month": day_of_month, "time": hhmm, "timezone": timezone_name, "enabled": True}
-    if lowered.startswith("periodic "):
-        parts = value.split()
-        _ensure(len(parts) == 2, 422, "invalid_schedule", "Periodic schedules must use `periodic <duration>`", schedule=value)
-        every = parts[1].strip().lower()
-        interval_minutes = _duration_to_minutes(every)
-        return {"kind": "periodic", "every": every, "interval_minutes": interval_minutes, "timezone": timezone_name, "enabled": True}
-    _ensure(bool(CRON_PATTERN.fullmatch(value)), 422, "invalid_schedule", "Schedule must use a supported schedule syntax or cron expression", schedule=value)
-    validate_cron_expression(value)
-    return {"kind": "cron", "expression": value, "timezone": timezone_name, "enabled": True}
-
-
-def normalize_schedule_payload(raw: Any) -> dict[str, Any] | None:
-    if raw is None or raw == "":
-        return None
-    if isinstance(raw, str):
-        return _normalize_schedule_text(raw)
-
-    _ensure(isinstance(raw, dict), 422, "invalid_schedule", "Schedule must be an object or a legacy schedule string")
-    source = dict(raw)
-    timezone_name = str(source.get("timezone") or _server_timezone_name())
-    enabled = bool(source.get("enabled", True))
-    requested_type = str(source.get("type") or source.get("schedule_type") or source.get("kind") or "").strip().lower()
-
-    if requested_type in {"interval"}:
-        requested_type = "periodic"
-
-    if requested_type == "cron":
-        expression = str(source.get("expression") or "").strip()
-        _ensure(bool(expression), 422, "invalid_schedule", "Cron schedules require expression")
-        validate_cron_expression(expression)
-        return {"kind": "cron", "expression": expression, "timezone": timezone_name, "enabled": enabled}
-
-    if requested_type == "periodic":
-        every_value = str(source.get("every") or "").strip().lower()
-        interval_minutes = source.get("interval_minutes")
-        if every_value:
-            interval_minutes = _duration_to_minutes(every_value)
-        else:
-            try:
-                interval_minutes = int(interval_minutes)
-            except (TypeError, ValueError) as exc:
-                raise api_error(422, "invalid_schedule", "Periodic schedules require `every` or interval_minutes") from exc
-            _ensure(interval_minutes > 0, 422, "invalid_schedule", "Periodic schedules require interval_minutes > 0")
-            every_value = _format_interval_minutes(interval_minutes)
-        _ensure(source.get("time") in {None, ""} and source.get("start_time") in {None, ""}, 422, "invalid_schedule", "Periodic schedules do not accept time")
-        _ensure(not source.get("days") and not source.get("weekdays"), 422, "invalid_schedule", "Periodic schedules do not accept weekdays")
-        _ensure(source.get("day_of_month") in {None, ""}, 422, "invalid_schedule", "Periodic schedules do not accept day_of_month")
-        return {
-            "kind": "periodic",
-            "every": every_value,
-            "interval_minutes": int(interval_minutes),
-            "timezone": timezone_name,
-            "enabled": enabled,
-        }
-
-    time_value = str(source.get("time") or source.get("start_time") or "").strip()
-    _ensure(bool(TIME_PATTERN.fullmatch(time_value)), 422, "invalid_schedule", "Schedules with calendar times must use strict HH:MM", time=time_value)
-
-    if requested_type == "daily":
-        _ensure(not source.get("days") and not source.get("weekdays"), 422, "invalid_schedule", "Daily schedules do not accept weekdays")
-        _ensure(source.get("day_of_month") in {None, ""}, 422, "invalid_schedule", "Daily schedules do not accept day_of_month")
-        return {"kind": "daily", "time": time_value, "timezone": timezone_name, "enabled": enabled}
-
-    if requested_type == "weekly":
-        days = source.get("days") if source.get("days") is not None else source.get("weekdays")
-        if isinstance(days, str):
-            days = days.split(",")
-        normalized_days = _normalize_day_list(days or [])
-        _ensure(bool(normalized_days), 422, "invalid_schedule", "Weekly schedules require at least one weekday")
-        _ensure(source.get("day_of_month") in {None, ""}, 422, "invalid_schedule", "Weekly schedules do not accept day_of_month")
-        return {"kind": "weekly", "weekdays": normalized_days, "time": time_value, "timezone": timezone_name, "enabled": enabled}
-
-    if requested_type == "monthly":
-        try:
-            day_of_month = int(source.get("day_of_month"))
-        except (TypeError, ValueError) as exc:
-            raise api_error(422, "invalid_schedule", "Monthly schedules require day_of_month") from exc
-        _ensure(1 <= day_of_month <= 31, 422, "invalid_schedule", "Monthly schedules require day_of_month from 1 to 31")
-        _ensure(not source.get("days") and not source.get("weekdays"), 422, "invalid_schedule", "Monthly schedules do not accept weekdays")
-        return {"kind": "monthly", "day_of_month": day_of_month, "time": time_value, "timezone": timezone_name, "enabled": enabled}
-
-    raise api_error(422, "invalid_schedule", "Schedule type must be one of: daily, weekly, monthly, periodic", schedule_type=requested_type or None)
-
-
-def _schedule_dto(schedule: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not schedule:
-        return None
-    kind = str(schedule.get("kind") or "")
-    enabled = bool(schedule.get("enabled", True))
-    timezone_name = _effective_timezone_name(schedule.get("timezone"))
-    if kind == "cron":
-        return {
-            "type": "cron",
-            "expression": str(schedule.get("expression") or ""),
-            "enabled": enabled,
-            "timezone": timezone_name,
-        }
-    if kind == "daily":
-        return {
-            "type": "daily",
-            "time": str(schedule.get("time") or ""),
-            "enabled": enabled,
-            "timezone": timezone_name,
-        }
-    if kind == "weekly":
-        return {
-            "type": "weekly",
-            "days": _day_values_to_long_names(schedule.get("weekdays")),
-            "time": str(schedule.get("time") or ""),
-            "enabled": enabled,
-            "timezone": timezone_name,
-        }
-    if kind == "monthly":
-        return {
-            "type": "monthly",
-            "day_of_month": int(schedule.get("day_of_month") or 1),
-            "time": str(schedule.get("time") or ""),
-            "enabled": enabled,
-            "timezone": timezone_name,
-        }
-    if kind == "periodic":
-        interval_minutes = int(schedule.get("interval_minutes") or _duration_to_minutes(str(schedule.get("every") or "")))
-        return {
-            "type": "periodic",
-            "every": str(schedule.get("every") or _format_interval_minutes(interval_minutes)),
-            "interval_minutes": interval_minutes,
-            "enabled": enabled,
-            "timezone": timezone_name,
-        }
-    return _json_clone(schedule)
-
-
-def _render_schedule_summary(schedule: dict[str, Any] | None) -> str | None:
-    if not schedule:
-        return None
-    timezone_name = _effective_timezone_name(schedule.get("timezone"))
-    kind = str(schedule.get("kind") or "")
-    if kind == "cron":
-        return f"Cron {schedule['expression']} ({timezone_name})"
-    if kind == "daily":
-        return f"Daily at {schedule['time']} ({timezone_name})"
-    if kind == "weekly":
-        days = ", ".join(schedule.get("weekdays", []))
-        return f"Weekly on {days} at {schedule['time']} ({timezone_name})"
-    if kind == "monthly":
-        return f"Monthly on day {schedule['day_of_month']} at {schedule['time']} ({timezone_name})"
-    if kind == "periodic":
-        return f"Every {schedule.get('every') or _format_interval_minutes(int(schedule['interval_minutes']))} ({timezone_name})"
-    return None
-
-
-def _parse_hhmm(value: str) -> tuple[int, int]:
-    _ensure(bool(TIME_PATTERN.fullmatch(value)), 422, "invalid_time", "Time must use strict HH:MM", value=value)
-    hour, minute = value.split(":", 1)
-    return int(hour), int(minute)
-
-
-def _localize(dt_value: datetime, schedule: dict[str, Any]) -> datetime:
-    return dt_value.astimezone(_load_timezone(str(schedule.get("timezone") or _server_timezone_name())))
-
-
-def _cron_field_values(field: str, *, minimum: int, maximum: int, names: dict[str, int] | None = None) -> set[int]:
-    result: set[int] = set()
-    aliases = names or {}
-
-    def parse_value(raw: str) -> int:
-        if raw in aliases:
-            return aliases[raw]
-        _ensure(raw.isdigit(), 422, "invalid_schedule", "Cron field value must be numeric", field=field, value=raw)
-        return int(raw)
-
-    for part in field.split(","):
-        piece = part.strip().lower()
-        _ensure(bool(piece), 422, "invalid_schedule", "Invalid cron field", field=field)
-        step = 1
-        if "/" in piece:
-            base, step_value = piece.split("/", 1)
-            piece = base
-            _ensure(step_value.isdigit() and int(step_value) > 0, 422, "invalid_schedule", "Cron step must be a positive integer", field=field)
-            step = int(step_value)
-        if piece == "*":
-            start = minimum
-            end = maximum
-        elif "-" in piece:
-            left, right = piece.split("-", 1)
-            start = parse_value(left)
-            end = parse_value(right)
-        else:
-            start = parse_value(piece)
-            end = start
-        if names is CRON_WEEKDAY_NAMES:
-            if start == 7:
-                start = 0
-            if end == 7:
-                end = 0
-        _ensure(minimum <= start <= maximum, 422, "invalid_schedule", "Cron field value is out of range", field=field, value=start)
-        _ensure(minimum <= end <= maximum or (names is CRON_WEEKDAY_NAMES and end == 0), 422, "invalid_schedule", "Cron field value is out of range", field=field, value=end)
-        if names is CRON_WEEKDAY_NAMES and start > end and end == 0:
-            span = list(range(start, maximum + 1, step))
-            span.extend(range(minimum, end + 1, step))
-        else:
-            _ensure(start <= end, 422, "invalid_schedule", "Cron field range is invalid", field=field, start=start, end=end)
-            span = list(range(start, end + 1, step))
-        result.update(span)
-    return result
-
-
-def validate_cron_expression(expression: str) -> None:
-    parts = expression.split()
-    _ensure(len(parts) == 5, 422, "invalid_schedule", "Cron expressions must use five fields", schedule=expression)
-    _cron_field_values(parts[0], minimum=0, maximum=59)
-    _cron_field_values(parts[1], minimum=0, maximum=23)
-    _cron_field_values(parts[2], minimum=1, maximum=31)
-    _cron_field_values(parts[3], minimum=1, maximum=12)
-    _cron_field_values(parts[4], minimum=0, maximum=6, names=CRON_WEEKDAY_NAMES)
-
-
-def schedule_next_run(schedule: dict[str, Any], *, after: datetime) -> datetime:
-    if after.tzinfo is None:
-        after = after.replace(tzinfo=timezone.utc)
-    local_after = _localize(after, schedule)
-    kind = str(schedule.get("kind") or "")
-    if not bool(schedule.get("enabled", True)):
-        raise api_error(422, "invalid_schedule", "Disabled schedules do not have a next run")
-    if kind == "daily":
-        hour, minute = _parse_hhmm(str(schedule.get("time")))
-        candidate = local_after.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if candidate <= local_after:
-            candidate += timedelta(days=1)
-        return candidate.astimezone(timezone.utc)
-    if kind == "weekly":
-        weekdays = _normalize_day_list(schedule.get("weekdays", []))
-        hour, minute = _parse_hhmm(str(schedule.get("time")))
-        wanted = {DAY_TO_INDEX[day] for day in weekdays}
-        for offset in range(0, 8):
-            candidate_date = local_after.date() + timedelta(days=offset)
-            if candidate_date.weekday() not in wanted:
-                continue
-            candidate = datetime.combine(
-                candidate_date, time(hour=hour, minute=minute, fold=local_after.fold), tzinfo=local_after.tzinfo
-            )
-            if candidate > local_after:
-                return candidate.astimezone(timezone.utc)
-        raise api_error(422, "invalid_schedule", "Unable to compute next weekly run")
-    if kind == "monthly":
-        hour, minute = _parse_hhmm(str(schedule.get("time")))
-        try:
-            day_of_month = int(schedule.get("day_of_month"))
-        except (TypeError, ValueError) as exc:
-            raise api_error(422, "invalid_schedule", "Monthly schedules require day_of_month") from exc
-        _ensure(day_of_month >= 1, 422, "invalid_schedule", "Monthly schedules require day_of_month >= 1")
-        year = local_after.year
-        month = local_after.month
-        for _ in range(0, 14):
-            last_day = calendar.monthrange(year, month)[1]
-            candidate_day = min(day_of_month, last_day)
-            candidate = datetime(
-                year, month, candidate_day, hour, minute, tzinfo=local_after.tzinfo, fold=local_after.fold
-            )
-            if candidate > local_after:
-                return candidate.astimezone(timezone.utc)
-            month += 1
-            if month > 12:
-                month = 1
-                year += 1
-        raise api_error(422, "invalid_schedule", "Unable to compute next monthly run")
-    if kind == "periodic":
-        interval_minutes = schedule.get("interval_minutes")
-        try:
-            interval = int(interval_minutes if interval_minutes is not None else _duration_to_minutes(str(schedule.get("every") or "")))
-        except (TypeError, ValueError) as exc:
-            raise api_error(422, "invalid_schedule", "Periodic schedules require interval_minutes") from exc
-        _ensure(interval > 0, 422, "invalid_schedule", "Periodic schedules require interval_minutes > 0")
-        return (after.astimezone(timezone.utc) + timedelta(minutes=interval)).astimezone(timezone.utc)
-    if kind == "cron":
-        expression = str(schedule.get("expression") or "")
-        validate_cron_expression(expression)
-        minute_values, hour_values, day_values, month_values, weekday_values = (
-            _cron_field_values(expression.split()[0], minimum=0, maximum=59),
-            _cron_field_values(expression.split()[1], minimum=0, maximum=23),
-            _cron_field_values(expression.split()[2], minimum=1, maximum=31),
-            _cron_field_values(expression.split()[3], minimum=1, maximum=12),
-            _cron_field_values(expression.split()[4], minimum=0, maximum=6, names=CRON_WEEKDAY_NAMES),
-        )
-        probe = (local_after.replace(second=0, microsecond=0) + timedelta(minutes=1)).replace(fold=local_after.fold)
-        limit = probe + timedelta(days=366)
-        while probe <= limit:
-            cron_weekday = (probe.weekday() + 1) % 7
-            if (
-                probe.minute in minute_values
-                and probe.hour in hour_values
-                and probe.day in day_values
-                and probe.month in month_values
-                and cron_weekday in weekday_values
-            ):
-                return probe.astimezone(timezone.utc)
-            probe = (probe + timedelta(minutes=1)).replace(fold=local_after.fold)
-        raise api_error(422, "invalid_schedule", "Unable to compute next cron run", schedule=expression)
-    raise api_error(422, "invalid_schedule", "Unsupported schedule kind", kind=kind)
-
-
-def schedule_latest_next_run(schedule: dict[str, Any], *, until: datetime) -> datetime:
-    if until.tzinfo is None:
-        until = until.replace(tzinfo=timezone.utc)
-    latest = schedule_next_run(schedule, after=until)
-    repeat_start = _repeated_hour_start(until, schedule)
-    if repeat_start is None:
-        return latest
-    return max(latest, schedule_next_run(schedule, after=repeat_start - timedelta(microseconds=1)))
-
-
-def _repeated_hour_start(moment: datetime, schedule: dict[str, Any]) -> datetime | None:
-    if _localize(moment, schedule).fold == 0:
-        return None
-    start = moment.astimezone(timezone.utc).replace(second=0, microsecond=0)
-    for _ in range(24 * 60):
-        earlier = start - timedelta(minutes=1)
-        if _localize(earlier, schedule).fold == 0:
-            return start
-        start = earlier
-    return None
-
-
-def schedule_today_matches_days(job: dict[str, Any], days: list[str], *, now: datetime) -> bool:
-    if not days:
-        return False
-    schedule = job.get("schedule") if isinstance(job.get("schedule"), dict) else {}
-    local_now = _localize(now, schedule)
-    return DAY_ORDER[local_now.weekday()] in _normalize_day_list(days)
-
-
 def repository_supports_synthetic(repository: dict[str, Any]) -> bool:
     metadata = repository.get("metadata") if isinstance(repository.get("metadata"), dict) else {}
     if isinstance(metadata.get("supports_synthetic_full"), bool):
@@ -1183,7 +311,7 @@ def repository_catalog_summary(repository_id: str) -> dict[str, int]:
             continue
         chains.add(str(point.get("chain_id") or ""))
         restore_points += 1
-        used_bytes += _safe_int(point.get("size_bytes")) or 0
+        used_bytes += common._safe_int(point.get("size_bytes")) or 0
         pending_manifests += bool(point.get("manifest_pending"))
     return {
         "backup_chains": len(chains),
@@ -1209,7 +337,7 @@ def _active_sessions_for_job(job_id: str) -> list[dict[str, Any]]:
     for task in catalog_records(TASKS):
         if str(task.get("job_id") or "") != job_id:
             continue
-        state = _session_state(task)
+        state = common._session_state(task)
         if state in {"queued", "running", "stopping"}:
             sessions.append({"id": task.get("id"), "state": state})
     sessions.sort(key=lambda item: (str(item.get("state") or ""), str(item.get("id") or "")))
@@ -1217,7 +345,7 @@ def _active_sessions_for_job(job_id: str) -> list[dict[str, Any]]:
 
 
 def normalize_inventory_record(record: dict[str, Any]) -> dict[str, Any]:
-    item = _json_clone(record)
+    item = common._json_clone(record)
     metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
     credentials = metadata.get("credentials") if isinstance(metadata.get("credentials"), dict) else {}
     metadata["credentials"] = credentials
@@ -1273,7 +401,7 @@ def list_inventory_records() -> list[dict[str, Any]]:
 
 
 def _inventory_record_for_update(record_id: str) -> dict[str, Any]:
-    return _find_by_id(catalog_records(HYPERVISORS), record_id, label="Inventory")
+    return common._find_by_id(catalog_records(HYPERVISORS), record_id, label="Inventory")
 
 
 def resolve_inventory(
@@ -1284,7 +412,7 @@ def resolve_inventory(
     id_option: str = "--id",
 ) -> dict[str, Any]:
     return normalize_inventory_record(
-        resolve_selector(
+        common.resolve_selector(
             list_inventory_records(),
             name=name,
             record_id=record_id,
@@ -1458,7 +586,7 @@ def _proxmox_vm_details(payload: dict[str, Any], disks: list[dict[str, Any]]) ->
                 "storage": _nullable_str(disk.get("storage")),
                 "path": _nullable_str(disk.get("datastore_path")),
                 "format": _nullable_str(disk.get("format")),
-                "capacity_bytes": _capacity_bytes_from_disk_entry(disk),
+                "capacity_bytes": vm_platforms._capacity_bytes_from_disk_entry(disk),
                 "backup": disk.get("backup") is not False,
                 "passthrough": str(disk.get("datastore_path") or "").startswith("/"),
             }
@@ -1532,7 +660,7 @@ def _ensure_hosts_reach_repository(inventory_id: Any, repository: dict[str, Any]
                 repository_id=repository.get("id"),
             ) from None
     missing = missing_hosts_account(stored)
-    _ensure(
+    common._ensure(
         missing is None,
         422,
         "repository_without_account",
@@ -1581,7 +709,7 @@ def _hyperv_vm_details(
                     "path": _nullable_str(disk.get("datastore_path")),
                     "format": _nullable_str(disk.get("source_disk_type_code")),
                     "type": _nullable_str(disk.get("source_disk_type_name")),
-                    "capacity_bytes": _capacity_bytes_from_disk_entry(disk),
+                    "capacity_bytes": vm_platforms._capacity_bytes_from_disk_entry(disk),
                     "file_bytes": _nullable_number(disk.get("file_bytes")),
                     "has_parent": bool(disk.get("parent_path")),
                 }
@@ -1639,7 +767,7 @@ def list_inventory_vm_tree() -> list[dict[str, Any]]:
             disk_vm_id = str(disk_payload.get("vm_id") or "")
             if not disk_vm_id:
                 continue
-            capacity = _capacity_bytes_from_disk_entry(disk_payload)
+            capacity = vm_platforms._capacity_bytes_from_disk_entry(disk_payload)
             if capacity is None:
                 continue
             disk_capacity_by_vm[disk_vm_id] = disk_capacity_by_vm.get(disk_vm_id, 0) + capacity
@@ -1812,7 +940,7 @@ def _inventory_api_or_422(inventory_type: str, payload: dict[str, Any]) -> str |
             parsed[field] = disk_transport.parse_api(value, field=field, inherit_allowed=True)
         except ValueError as exc:
             raise api_error(422, "invalid_inventory", f"Inventory {exc}", fields={field: str(exc)}) from exc
-    _ensure(
+    common._ensure(
         len(set(parsed.values())) <= 1,
         422,
         "invalid_inventory",
@@ -1820,7 +948,7 @@ def _inventory_api_or_422(inventory_type: str, payload: dict[str, Any]) -> str |
     )
     api = next(iter(parsed.values()), None)
     if api is not None:
-        _ensure(
+        common._ensure(
             inventory_type == "vsphere",
             422,
             "invalid_inventory",
@@ -1834,7 +962,7 @@ def _inventory_library_or_422(inventory_type: str, value: Any) -> str | None:
     text = str(value or "").strip()
     if text in ("", disk_transport.INHERIT):
         return None
-    _ensure(
+    common._ensure(
         inventory_type == "vsphere",
         422,
         "invalid_inventory",
@@ -1885,20 +1013,20 @@ def _apply_inventory_access(record: dict[str, Any], payload: dict[str, Any], *, 
         api = access["api"]
         library = disk_transport.explicit_library(access["vddk_library"], access["vddk_library_source"])
         problem = disk_transport.transport_problem(api, library=library)
-        _ensure(problem is None, 503, "transport_unavailable", str(problem), transport=api, fields={"api": str(problem)})
+        common._ensure(problem is None, 503, "transport_unavailable", str(problem), transport=api, fields={"api": str(problem)})
     return True
 
 
 def create_inventory_record(payload: dict[str, Any]) -> dict[str, Any]:
     requested_type = str(payload.get("type") or "").strip()
     supported_types = ", ".join(creatable_inventory_types())
-    _ensure(
+    common._ensure(
         bool(requested_type),
         422,
         "invalid_inventory",
         f"Inventory type is required. Supported types: {supported_types}",
     )
-    _ensure(
+    common._ensure(
         requested_type.lower() in creatable_inventory_types(),
         422,
         "invalid_inventory",
@@ -1918,23 +1046,23 @@ def create_inventory_record(payload: dict[str, Any]) -> dict[str, Any]:
         protocol = inventory_protocol(inventory_type, payload.get("protocol"))
     except ValueError as exc:
         raise api_error(422, "invalid_inventory", str(exc)) from exc
-    _ensure(bool(name.strip()), 422, "invalid_inventory", "Inventory name is required")
-    _ensure_ascii_name(name, field="Inventory name", code="invalid_inventory")
-    _validate_text_fields(payload, INVENTORY_TEXT_FIELDS, code="invalid_inventory")
-    _ensure_description_text(_description_value(payload), field="Inventory description", code="invalid_inventory")
-    _ensure(bool(address), 422, "invalid_inventory", "Inventory address is required")
+    common._ensure(bool(name.strip()), 422, "invalid_inventory", "Inventory name is required")
+    common._ensure_ascii_name(name, field="Inventory name", code="invalid_inventory")
+    common._validate_text_fields(payload, INVENTORY_TEXT_FIELDS, code="invalid_inventory")
+    common._ensure_description_text(common._description_value(payload), field="Inventory description", code="invalid_inventory")
+    common._ensure(bool(address), 422, "invalid_inventory", "Inventory address is required")
     if inventory_type == "vsphere":
-        _ensure(bool(username), 422, "invalid_inventory", "vSphere inventory requires username")
-        _ensure(bool(password), 422, "invalid_inventory", "vSphere inventory requires password")
+        common._ensure(bool(username), 422, "invalid_inventory", "vSphere inventory requires username")
+        common._ensure(bool(password), 422, "invalid_inventory", "vSphere inventory requires password")
     elif inventory_type == "proxmox-ve":
         try:
             pve_inventory.check_root_user(username)
         except ValueError as exc:
             raise api_error(422, "invalid_inventory", str(exc)) from exc
-        _ensure(bool(password), 422, "invalid_inventory", "Proxmox VE inventory requires root's password")
-        _ensure(not token, 422, "invalid_inventory", "Proxmox VE inventory takes no token: AltaStor creates its own")
+        common._ensure(bool(password), 422, "invalid_inventory", "Proxmox VE inventory requires root's password")
+        common._ensure(not token, 422, "invalid_inventory", "Proxmox VE inventory takes no token: AltaStor creates its own")
     else:
-        _ensure(bool(token or (username and password)), 422, "invalid_inventory", "Inventory requires either token or username/password")
+        common._ensure(bool(token or (username and password)), 422, "invalid_inventory", "Inventory requires either token or username/password")
     created_at = utc_now()
     if port is not None:
         effective_port = port
@@ -2141,8 +1269,8 @@ def _recheck_inventory_connection(record: dict[str, Any], *, refuse_untrusted_ce
 
 def edit_inventory_record(record_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     record = _inventory_record_for_update(record_id)
-    _validate_text_fields(payload, INVENTORY_TEXT_FIELDS, code="invalid_inventory")
-    _ensure_description_text(_description_value(payload), field="Inventory description", code="invalid_inventory")
+    common._validate_text_fields(payload, INVENTORY_TEXT_FIELDS, code="invalid_inventory")
+    common._ensure_description_text(common._description_value(payload), field="Inventory description", code="invalid_inventory")
     normalized = dict(record)
     updates: dict[str, Any] = {}
     for field_name in ("name", "address", "port", "protocol", "username", "password", "description"):
@@ -2163,10 +1291,10 @@ def edit_inventory_record(record_id: str, payload: dict[str, Any]) -> dict[str, 
     if updates:
         if "name" in updates:
             new_name = str(updates["name"] or "")
-            _ensure(bool(new_name.strip()), 422, "invalid_inventory", "Inventory name must not be empty")
-            _ensure_ascii_name(new_name, field="Inventory name", code="invalid_inventory")
+            common._ensure(bool(new_name.strip()), 422, "invalid_inventory", "Inventory name must not be empty")
+            common._ensure_ascii_name(new_name, field="Inventory name", code="invalid_inventory")
         normalized = apply_inventory_updates(normalized, updates)
-    _ensure(any(key in payload for key in ("name", "address", "port", "protocol", "username", "password", "description", "token", "insecure", "api", "transport", "vddk_library")), 422, "invalid_inventory", "inventory edit requires at least one editable option")
+    common._ensure(any(key in payload for key in ("name", "address", "port", "protocol", "username", "password", "description", "token", "insecure", "api", "transport", "vddk_library")), 422, "invalid_inventory", "inventory edit requires at least one editable option")
     if connection_fields_changed(payload):
         verifies = bool((normalized.get("metadata") or {}).get("verify_ssl", True))
         endpoint_or_tls_changed = payload.get("insecure") is False or any(
@@ -2423,7 +1551,7 @@ def rescan_inventory(record_id: str) -> dict[str, Any]:
 
 
 def remove_inventory_record(record_id: str) -> dict[str, Any]:
-    inventory = _find_by_id(catalog_records(HYPERVISORS), record_id, label="Inventory")
+    inventory = common._find_by_id(catalog_records(HYPERVISORS), record_id, label="Inventory")
     refs = inventory_references(record_id)
     if refs["jobs"] or refs["tasks"]:
         raise api_error(
@@ -2441,7 +1569,7 @@ def remove_inventory_record(record_id: str) -> dict[str, Any]:
 
 
 def normalize_repository_record(record: dict[str, Any]) -> dict[str, Any]:
-    item = _json_clone(record)
+    item = common._json_clone(record)
     metadata = dict(item.get("metadata") if isinstance(item.get("metadata"), dict) else {})
     repo_type = str(item.get("type") or "").strip().lower()
     item["status"] = str(item.get("status") or "available")
@@ -2588,14 +1716,14 @@ def normalize_repository_record(record: dict[str, Any]) -> dict[str, Any]:
 
 def _split_repository_address(repo_type: str, address: str) -> tuple[str, str]:
     value = str(address or "").strip()
-    _ensure(bool(value), 422, "invalid_repository", "Repository address is required")
+    common._ensure(bool(value), 422, "invalid_repository", "Repository address is required")
     if repo_type == "nfs":
-        _ensure(bool(NFS_PATTERN.fullmatch(value)), 422, "invalid_repository", "NFS repositories must use host:/export/path", address=value)
+        common._ensure(bool(NFS_PATTERN.fullmatch(value)), 422, "invalid_repository", "NFS repositories must use host:/export/path", address=value)
         server, share = value.split(":", 1)
         return server.strip(), share.strip()
     if repo_type == "smb":
         normalized = value.replace("\\", "/")
-        _ensure(bool(SMB_PATTERN.fullmatch(normalized)), 422, "invalid_repository", "SMB shares must be written \\\\server\\share or //server/share", address=value)
+        common._ensure(bool(SMB_PATTERN.fullmatch(normalized)), 422, "invalid_repository", "SMB shares must be written \\\\server\\share or //server/share", address=value)
         server, share = normalized.lstrip("/").split("/", 1)
         return server.strip(), share.strip()
     raise api_error(422, "invalid_repository", "Only NFS and SMB repositories use remote addresses", repo_type=repo_type)
@@ -2714,7 +1842,7 @@ def _normalize_s3_configuration(payload: dict[str, Any], *, existing: dict[str, 
             merged_immutability["retention_days"] = requested.get("retention_days")
         if "retention_scope" in requested:
             scope = str(requested.get("retention_scope") or "").strip().lower().replace("-", "_")
-            _ensure(
+            common._ensure(
                 scope in IMMUTABILITY_RETENTION_SCOPES,
                 422,
                 "invalid_repository",
@@ -2764,7 +1892,7 @@ def _validate_s3_configuration(config: dict[str, Any], *, previous: dict[str, An
         ("description", "S3 description", MAX_LONG_TEXT_LENGTH, False),
     ):
         if config.get(key) is not None:
-            _ensure_ascii_text(
+            common._ensure_ascii_text(
                 str(config[key]),
                 field=label,
                 code="invalid_repository",
@@ -2773,22 +1901,22 @@ def _validate_s3_configuration(config: dict[str, Any], *, previous: dict[str, An
             )
 
     bucket = str(config.get("bucket") or "").strip()
-    _ensure(bool(bucket), 422, "invalid_repository", "s3 repositories require bucket")
+    common._ensure(bool(bucket), 422, "invalid_repository", "s3 repositories require bucket")
     if previous is None or bucket != str(previous.get("bucket") or "").strip():
         problem = s3_bucket_name_problem(bucket)
-        _ensure(problem is None, 422, "invalid_repository", problem or "", bucket=bucket)
+        common._ensure(problem is None, 422, "invalid_repository", problem or "", bucket=bucket)
     prefix = normalize_s3_prefix(config.get("prefix"))
     if previous is None or prefix != normalize_s3_prefix(previous.get("prefix")):
         problem = s3_prefix_problem(prefix)
-        _ensure(problem is None, 422, "invalid_repository", problem or "", prefix=prefix)
+        common._ensure(problem is None, 422, "invalid_repository", problem or "", prefix=prefix)
 
     region = str(config.get("region") or "").strip()
-    _ensure(bool(region), 422, "invalid_repository", "s3 repositories require region")
+    common._ensure(bool(region), 422, "invalid_repository", "s3 repositories require region")
 
     endpoint_url = str(config.get("endpoint_url") or "").strip()
     if endpoint_url:
         parsed = urlparse(endpoint_url)
-        _ensure(
+        common._ensure(
             bool(parsed.scheme in {"http", "https"} and parsed.netloc),
             422,
             "invalid_repository",
@@ -2807,7 +1935,7 @@ def _validate_s3_configuration(config: dict[str, Any], *, previous: dict[str, An
     immutability = normalize_immutability_config(config.get("immutability"))
     mode = immutability["mode"]
     retention_days = immutability["retention_days"]
-    _ensure(
+    common._ensure(
         mode in IMMUTABILITY_MODES,
         422,
         "invalid_repository",
@@ -2815,20 +1943,20 @@ def _validate_s3_configuration(config: dict[str, Any], *, previous: dict[str, An
         immutability_mode=mode,
     )
     if mode == "none":
-        _ensure(
+        common._ensure(
             retention_days == 0,
             422,
             "invalid_repository",
             "S3 immutability retention period requires an immutability mode of governance or compliance",
         )
     else:
-        _ensure(
+        common._ensure(
             retention_days >= 1,
             422,
             "invalid_repository",
             f"S3 immutability mode '{mode}' requires a retention period of at least 1 day",
         )
-        _ensure(
+        common._ensure(
             retention_days <= MAX_IMMUTABILITY_RETENTION_DAYS,
             422,
             "invalid_repository",
@@ -3066,13 +2194,13 @@ def list_repository_records() -> list[dict[str, Any]]:
 
 
 def resolve_repository(name: str | None = None, record_id: str | None = None) -> dict[str, Any]:
-    return normalize_repository_record(resolve_selector(catalog_records(REPOSITORIES), name=name, record_id=record_id, label="Repository"))
+    return normalize_repository_record(common.resolve_selector(catalog_records(REPOSITORIES), name=name, record_id=record_id, label="Repository"))
 
 
 def stored_repository(name: str | None = None, record_id: str | None = None) -> dict[str, Any]:
     """A repository as the catalog stores it, with the credentials the disk tool needs, which the normalized record
     leaves out."""
-    return dict(resolve_selector(catalog_records(REPOSITORIES), name=name, record_id=record_id, label="Repository"))
+    return dict(common.resolve_selector(catalog_records(REPOSITORIES), name=name, record_id=record_id, label="Repository"))
 
 
 def _default_repository_for_job() -> dict[str, Any]:
@@ -3100,7 +2228,7 @@ def _ensure_smb_repository_share(
     Proxmox VE nodes reach its folder by (they write the backups there
     themselves); its username and password are the account that opens it.
     Only a share mounted by hand may lack one, and then only vSphere jobs use it."""
-    _ensure(
+    common._ensure(
         bool(str(server or "").strip()) and bool(str(share or "").strip()),
         422,
         "invalid_repository",
@@ -3109,7 +2237,7 @@ def _ensure_smb_repository_share(
     account = str(username or "").strip()
     previous = str(previous_username or "").strip()
     given = bool(str(password or ""))
-    _ensure(
+    common._ensure(
         bool(account) or not given,
         422,
         "invalid_repository",
@@ -3117,7 +2245,7 @@ def _ensure_smb_repository_share(
         "out for a share mounted by hand that only vSphere jobs use (Hyper-V and Proxmox VE jobs need an account)",
     )
     keeps_stored = bool(previous) and account == previous and bool(str(stored_password or ""))
-    _ensure(
+    common._ensure(
         not account or given or keeps_stored,
         422,
         "invalid_repository",
@@ -3131,7 +2259,7 @@ def _ensure_smb_repository_share(
 def _refuse_local_repository_share(server: Any, share: Any) -> None:
     """Local repositories used to carry the SMB share their folder was
     exported as; that is an SMB repository now."""
-    _ensure(
+    common._ensure(
         not str(server or "").strip() and not str(share or "").strip(),
         422,
         "invalid_repository",
@@ -3143,8 +2271,8 @@ def _refuse_local_repository_share(server: Any, share: Any) -> None:
 def _ensure_appliance_folder(repo_type: str, path: str) -> None:
     """A file repository's path is a folder of this appliance; for an SMB one,
     where the appliance mounts the share, never the share itself."""
-    _ensure(bool(path), 422, "invalid_repository", f"{repo_type} repositories require path")
-    _ensure(
+    common._ensure(bool(path), 422, "invalid_repository", f"{repo_type} repositories require path")
+    common._ensure(
         repo_type != "smb" or not SMB_PATTERN.fullmatch(path.replace("\\", "/")),
         422,
         "invalid_repository",
@@ -3155,13 +2283,13 @@ def _ensure_appliance_folder(repo_type: str, path: str) -> None:
 
 
 def _ensure_mountable_share(server: str | None, share: str | None, username: str | None, password: str | None) -> None:
-    _ensure(
+    common._ensure(
         bool(server) and bool(share),
         422,
         "invalid_repository",
         "smb repositories require address \\\\server\\share, or server and share",
     )
-    _ensure(
+    common._ensure(
         bool(username) and bool(password),
         422,
         "invalid_repository",
@@ -3182,7 +2310,7 @@ def _create_managed_smb_repository(
     record_id = str(uuid4())
     repository_mounts.mount_arguments(record_id, str(server), str(share), str(username), str(password))
     probe = {"id": record_id, "name": name, "type": "smb", "metadata": {"server": server, "share": share, "username": username, "password": password}}
-    session_lock.apply_host_account(_json_clone(probe), payload)
+    session_lock.apply_host_account(common._json_clone(probe), payload)
     refuse_unstorable_repository_secrets(probe, None)
     repository_mounts.mount(probe)
     try:
@@ -3219,11 +2347,11 @@ def create_repository_record(
     username = str(payload.get("username") or "").strip() or None
     password = str(payload.get("password") or "") or None
     description = str(payload.get("description") or "").strip() or None
-    _ensure(bool(name.strip()), 422, "invalid_repository", "Repository name is required")
-    _ensure_ascii_name(name, field="Repository name", code="invalid_repository")
-    _validate_text_fields(payload, REPOSITORY_TEXT_FIELDS, code="invalid_repository")
-    _ensure_description_text(_description_value(payload), field="Repository description", code="invalid_repository")
-    _ensure(repo_type in REPO_TYPES, 422, "invalid_repository", "Repository type must be one of: local, nfs, smb, s3", repo_type=repo_type)
+    common._ensure(bool(name.strip()), 422, "invalid_repository", "Repository name is required")
+    common._ensure_ascii_name(name, field="Repository name", code="invalid_repository")
+    common._validate_text_fields(payload, REPOSITORY_TEXT_FIELDS, code="invalid_repository")
+    common._ensure_description_text(common._description_value(payload), field="Repository description", code="invalid_repository")
+    common._ensure(repo_type in REPO_TYPES, 422, "invalid_repository", "Repository type must be one of: local, nfs, smb, s3", repo_type=repo_type)
     s3_config: dict[str, Any] | None = None
     if repo_type == "smb" and address and (not server or not share):
         parsed_server, parsed_share = _split_repository_address(repo_type, address)
@@ -3239,8 +2367,8 @@ def create_repository_record(
         exists, is_dir, access_error = _stat_operator_path(local_path)
         if access_error is not None:
             raise api_error(422, "invalid_repository", f"Path is not accessible: {local_path} ({access_error})", path=path)
-        _ensure(exists, 422, "invalid_repository", f"Path does not exist: {local_path}", path=path)
-        _ensure(is_dir, 422, "invalid_repository", f"Path is not a directory: {local_path}", path=path)
+        common._ensure(exists, 422, "invalid_repository", f"Path does not exist: {local_path}", path=path)
+        common._ensure(is_dir, 422, "invalid_repository", f"Path is not a directory: {local_path}", path=path)
         _reject_insecure_local_repository_path(local_path, mounted_by_server=bool((metadata_flags or {}).get("managed_mount")))
         if repo_type == "smb":
             _ensure_smb_repository_share(server, share, username, password)
@@ -3260,8 +2388,8 @@ def create_repository_record(
             parsed_server, parsed_share = _split_repository_address(repo_type, raw_address)
             server = server or parsed_server
             share = share or parsed_share
-        _ensure(bool(server), 422, "invalid_repository", f"{repo_type} repositories require server")
-        _ensure(bool(share), 422, "invalid_repository", f"{repo_type} repositories require share")
+        common._ensure(bool(server), 422, "invalid_repository", f"{repo_type} repositories require server")
+        common._ensure(bool(share), 422, "invalid_repository", f"{repo_type} repositories require share")
         path = _build_repository_path(repo_type, server, share)
     for existing in catalog_records(REPOSITORIES):
         if str(existing.get("name") or "").lower() == name.lower():
@@ -3375,24 +2503,24 @@ def _reject_storage_location_change_if_repository_has_backups(
 
 
 def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    record = _find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
+    record = common._find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
     from python.srv.services import repository_mounts
     from python.srv.services.repository_shares import refuse_managed_share_edit
 
     refuse_managed_share_edit(record, payload)
     repository_mounts.refuse_path_edit(record, payload)
     original_path = str(record.get("path") or "")
-    _validate_text_fields(payload, REPOSITORY_TEXT_FIELDS, code="invalid_repository")
-    _ensure_description_text(_description_value(payload), field="Repository description", code="invalid_repository")
-    updated = _json_clone(record)
+    common._validate_text_fields(payload, REPOSITORY_TEXT_FIELDS, code="invalid_repository")
+    common._ensure_description_text(common._description_value(payload), field="Repository description", code="invalid_repository")
+    updated = common._json_clone(record)
     changed = False
     previous_immutability: dict[str, Any] | None = None
     next_immutability: dict[str, Any] | None = None
     next_s3_config: dict[str, Any] | None = None
     if "name" in payload and payload["name"] is not None:
         new_name = str(payload["name"])
-        _ensure(bool(new_name.strip()), 422, "invalid_repository", "Repository name must not be empty")
-        _ensure_ascii_name(new_name, field="Repository name", code="invalid_repository")
+        common._ensure(bool(new_name.strip()), 422, "invalid_repository", "Repository name must not be empty")
+        common._ensure_ascii_name(new_name, field="Repository name", code="invalid_repository")
         for existing_id, existing in catalog_entries(REPOSITORIES):
             if existing_id == record_id:
                 continue
@@ -3487,8 +2615,8 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
             changed = True
         server = str(metadata.get("server") or "").strip()
         share = str(metadata.get("share") or "").strip()
-        _ensure(bool(server), 422, "invalid_repository", f"{repo_type} repositories require server")
-        _ensure(bool(share), 422, "invalid_repository", f"{repo_type} repositories require share")
+        common._ensure(bool(server), 422, "invalid_repository", f"{repo_type} repositories require server")
+        common._ensure(bool(share), 422, "invalid_repository", f"{repo_type} repositories require share")
         updated["path"] = _build_repository_path(repo_type, server, share)
     for field_name in ("username", "password", "description"):
         if repo_type == "s3":
@@ -3521,7 +2649,7 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
                 )
     if session_lock.apply_host_account(updated, payload):
         changed = True
-    _ensure(changed, 422, "invalid_repository", "repo edit requires at least one editable option")
+    common._ensure(changed, 422, "invalid_repository", "repo edit requires at least one editable option")
     refuse_unstorable_repository_secrets(updated, record)
     repository_mounts.apply_change(record, updated)
     try:
@@ -3695,7 +2823,7 @@ def _verify_remote_repository(repository: dict[str, Any]) -> dict[str, Any]:
     if not NFS_PATTERN.fullmatch(path):
         return {"status": "error", "checks": [{"name": "format", "status": "failed"}], "message": "NFS repositories must use host:/export/path"}
     checks.append({"name": "format", "status": "ok"})
-    _ensure(bool(server and share), 422, "invalid_repository", "Remote repository metadata is incomplete", repository_id=repository.get("id"))
+    common._ensure(bool(server and share), 422, "invalid_repository", "Remote repository metadata is incomplete", repository_id=repository.get("id"))
     try:
         socket.getaddrinfo(server, None)
         checks.append({"name": "dns", "status": "ok"})
@@ -4225,7 +3353,7 @@ def _immutability_effect_report(
 
 
 def _assert_repository_supports_immutability(repository: dict[str, Any]) -> None:
-    _ensure(
+    common._ensure(
         str(repository.get("type") or "").strip().lower() == "s3",
         422,
         "invalid_repository",
@@ -4268,17 +3396,17 @@ def _restore_point_abr_targets(point: dict[str, Any]) -> list[tuple[str, str]]:
 
 
 def _lock_end_held(asked: str, results: list[dict[str, Any] | None]) -> str:
-    floor = _parse_dt(asked)
+    floor = server_time._parse_dt(asked)
     ends = [
-        max(_parse_dt(result["held_until"]), floor) if isinstance(result, dict) and result.get("relocked") else floor
+        max(server_time._parse_dt(result["held_until"]), floor) if isinstance(result, dict) and result.get("relocked") else floor
         for result in results
     ]
     return min(ends or [floor]).isoformat()
 
 
 def extend_segment_object_lock(segment_id: str, *, expires_at: str, skip_point_ids: set[str] | None = None) -> dict[str, Any]:
-    target = _parse_dt(expires_at)
-    remaining_days = max(int(-(-(target - _now_utc()).total_seconds() // 86400)), 1)
+    target = server_time._parse_dt(expires_at)
+    remaining_days = max(int(-(-(target - server_time._now_utc()).total_seconds() // 86400)), 1)
     skip = skip_point_ids or set()
     extended: list[str] = []
     failures: list[dict[str, Any]] = []
@@ -4295,7 +3423,7 @@ def extend_segment_object_lock(segment_id: str, *, expires_at: str, skip_point_i
         if not immutability_is_enabled(config):
             continue
         stored_expiry = str(point.get("immutability_expires_at") or "").strip()
-        if stored_expiry and _parse_dt(stored_expiry) >= target:
+        if stored_expiry and server_time._parse_dt(stored_expiry) >= target:
             continue
         point_failed = False
         results: list[dict[str, Any] | None] = []
@@ -4346,7 +3474,7 @@ def _object_lock_shortfall(repository: dict[str, Any], targets: list[tuple[str, 
     for abr_path, backup_name in targets:
         if backup_name == MANIFEST_BACKUP_NAME:
             continue
-        span = (target - _now_utc()).total_seconds() - OBJECT_LOCK_CHECK_MARGIN_SECONDS
+        span = (target - server_time._now_utc()).total_seconds() - OBJECT_LOCK_CHECK_MARGIN_SECONDS
         needed = max(int(-(-span // 86400)), 1)
         try:
             info = read_storage_backup_info(repository, abr_path, backup_name, timeout=_s3_immutability_probe_timeout())
@@ -4379,10 +3507,10 @@ def _applied_period_text(applied_days: set[int], config: dict[str, Any]) -> str:
 
 
 def _apply_immutability_to_existing_backups(record_id: str) -> dict[str, Any]:
-    repository = _find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
+    repository = common._find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
     _assert_repository_supports_immutability(repository)
     config = normalize_immutability_config(extract_s3_config(repository).get("immutability"))
-    _ensure(
+    common._ensure(
         immutability_is_enabled(config),
         422,
         "invalid_repository",
@@ -4399,7 +3527,7 @@ def _apply_immutability_to_existing_backups(record_id: str) -> dict[str, Any]:
     failures: list[dict[str, Any]] = []
     applied_days: set[int] = set()
     attempted_days: set[int] = set()
-    started_at = _now_utc()
+    started_at = server_time._now_utc()
     holds_chain_dates = config["retention_scope"] == "job_retention" and disk_tool_supports_retention_till()
     chain_dates: dict[str, datetime | None] = {}
     for point in points:
@@ -4417,8 +3545,8 @@ def _apply_immutability_to_existing_backups(record_id: str) -> dict[str, Any]:
             )
         chain_date = chain_dates.get(job_id)
         stored_expiry = str(point.get("immutability_expires_at") or "").strip()
-        if chain_date and stored_expiry and _parse_dt(stored_expiry) > chain_date:
-            chain_date = _parse_dt(stored_expiry)
+        if chain_date and stored_expiry and server_time._parse_dt(stored_expiry) > chain_date:
+            chain_date = server_time._parse_dt(stored_expiry)
         retention_till = chain_retention_till(repository, chain_date.isoformat()) if chain_date else None
         results: list[dict[str, Any] | None] = []
         for abr_path, backup_name in _restore_point_abr_targets(point):
@@ -4449,7 +3577,7 @@ def _apply_immutability_to_existing_backups(record_id: str) -> dict[str, Any]:
             if isinstance(stored, dict) and actual_days > 0:
                 stored = dict(stored)
                 stored["immutability_expires_at"] = _lock_end_held(
-                    chain_date.isoformat() if retention_till else (_now_utc() + timedelta(days=actual_days)).isoformat(),
+                    chain_date.isoformat() if retention_till else (server_time._now_utc() + timedelta(days=actual_days)).isoformat(),
                     results,
                 )
                 persist_backup(stored)
@@ -4505,7 +3633,7 @@ def test_s3_immutability(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def verify_repository_immutability(record_id: str) -> dict[str, Any]:
-    repository = _find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
+    repository = common._find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
     _assert_repository_supports_immutability(repository)
     config = extract_s3_config(repository)
     result = validate_s3_immutability_config(config)
@@ -4754,7 +3882,7 @@ def _assert_repository_is_usable(
 
 
 def verify_repository(record_id: str) -> dict[str, Any]:
-    repository = _find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
+    repository = common._find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
     failure = mount_if_managed(repository)
     narrowed = None
     if failure:
@@ -4762,7 +3890,7 @@ def verify_repository(record_id: str) -> dict[str, Any]:
     else:
         narrowed = narrow_repository_folder(repository)
         result = _repository_verification_result(repository)
-    stored = _json_clone(repository)
+    stored = common._json_clone(repository)
     stored["last_verify"] = _verification_summary(result)
     if result.get("lock_sids"):
         stored["metadata"] = {**(stored.get("metadata") or {}), "lock_sids": result.pop("lock_sids")}
@@ -4785,7 +3913,7 @@ def item_is_managed_mount(item: dict[str, Any]) -> bool:
 
 def _ensure_share_mounted(repository: dict[str, Any] | None) -> None:
     failure = mount_if_managed(repository) if isinstance(repository, dict) else None
-    _ensure(
+    common._ensure(
         not failure,
         409,
         "repository_share_not_mounted",
@@ -4794,7 +3922,7 @@ def _ensure_share_mounted(repository: dict[str, Any] | None) -> None:
         path=(repository or {}).get("path"),
     )
     message = unmounted_share_message(repository) if isinstance(repository, dict) else None
-    _ensure(
+    common._ensure(
         not message,
         409,
         "repository_share_not_mounted",
@@ -4810,12 +3938,12 @@ def _point_repository_unmounted(point: dict[str, Any]) -> str | None:
 
 
 def rescan_repository(record_id: str) -> dict[str, Any]:
-    repository = _find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
+    repository = common._find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
     _ensure_share_mounted(repository)
     narrowed = narrow_repository_folder(repository)
     warnings = [narrowed] if narrowed else []
     reconciled = reconcile_repository_points(repository)
-    updated = _json_clone(repository)
+    updated = common._json_clone(repository)
     metadata = dict(updated.get("metadata") if isinstance(updated.get("metadata"), dict) else {})
     metadata["last_scan_at"] = utc_now()
     metadata["catalog"] = repository_catalog_summary(record_id)
@@ -4860,7 +3988,7 @@ def rescan_repository(record_id: str) -> dict[str, Any]:
 
 
 def remove_repository_record(record_id: str) -> dict[str, Any]:
-    repository = _find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
+    repository = common._find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
     linked_jobs = _jobs_referencing_repository_id(record_id)
     if linked_jobs:
         raise api_error(409, "repository_in_use", "Repository cannot be removed while jobs still reference it", jobs=linked_jobs)
@@ -4962,10 +4090,10 @@ DERIVED_FULL_SCHEDULE_TIMEZONE = "UTC"
 
 
 def _time_of_day_in_schedule_timezone(created_at: Any, schedule: dict[str, Any]) -> str:
-    moment = _parse_dt(created_at) if created_at else None
+    moment = server_time._parse_dt(created_at) if created_at else None
     if moment is None:
         return DERIVED_FULL_SCHEDULE_TIME
-    return _localize(moment, schedule).strftime("%H:%M")
+    return schedules._localize(moment, schedule).strftime("%H:%M")
 
 
 def _schedule_from_legacy_days(
@@ -4979,7 +4107,7 @@ def _schedule_from_legacy_days(
     else:
         time_value = str(base.get("time") or "") or _time_of_day_in_schedule_timezone(created_at, base)
         timezone_name = base.get("timezone") or DERIVED_FULL_SCHEDULE_TIMEZONE
-    return normalize_schedule_payload(
+    return schedules.normalize_schedule_payload(
         {
             "type": "weekly",
             "days": list(days),
@@ -4995,11 +4123,11 @@ def _normalize_execution_schedule(
 ) -> dict[str, Any] | None:
     if raw in (None, ""):
         return _schedule_from_legacy_days(legacy_days, base_schedule, created_at)
-    return normalize_schedule_payload(raw)
+    return schedules.normalize_schedule_payload(raw)
 
 
 def normalize_job_record(record: dict[str, Any]) -> dict[str, Any]:
-    item = _json_clone(record)
+    item = common._json_clone(record)
     metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
     item["name"] = str(item.get("name") or metadata.get("name") or item.get("id") or "")
     raw_job_type = str(item.get("job_type") or "backup")
@@ -5008,7 +4136,7 @@ def normalize_job_record(record: dict[str, Any]) -> dict[str, Any]:
     item["job_type"] = raw_job_type if raw_job_type in JOB_TYPES else "backup"
     item["inventory_id"] = str(item.get("inventory_id") or item.get("hypervisor_id") or metadata.get("inventory_id") or item.get("source_inventory_id") or "")
     item["inventory_name"] = str(item.get("inventory_name") or metadata.get("inventory_name") or "")
-    item["inventory_name"] = _current_name(HYPERVISORS, item["inventory_id"]) or item["inventory_name"]
+    item["inventory_name"] = common._current_name(HYPERVISORS, item["inventory_id"]) or item["inventory_name"]
     item["vm_ids"] = [
         str(value)
         for value in (
@@ -5029,9 +4157,9 @@ def normalize_job_record(record: dict[str, Any]) -> dict[str, Any]:
         )
         if str(value or "").strip()
     ]
-    item["repo_id"] = str(item.get("repo_id") or metadata.get("repo_id") or metadata.get("repository_id") or (_split_csv(str(metadata.get("repository_ids") or ""))[0] if isinstance(metadata.get("repository_ids"), str) else (metadata.get("repository_ids") or [None])[0]) or "")
-    item["repo_name"] = str(item.get("repo_name") or metadata.get("repo_name") or metadata.get("repository_name") or (_split_csv(str(metadata.get("repo") or ""))[0] if isinstance(metadata.get("repo"), str) else (metadata.get("repo") or [None])[0]) or "")
-    item["repo_name"] = _repository_name_for(item["repo_id"]) or item["repo_name"]
+    item["repo_id"] = str(item.get("repo_id") or metadata.get("repo_id") or metadata.get("repository_id") or (common._split_csv(str(metadata.get("repository_ids") or ""))[0] if isinstance(metadata.get("repository_ids"), str) else (metadata.get("repository_ids") or [None])[0]) or "")
+    item["repo_name"] = str(item.get("repo_name") or metadata.get("repo_name") or metadata.get("repository_name") or (common._split_csv(str(metadata.get("repo") or ""))[0] if isinstance(metadata.get("repo"), str) else (metadata.get("repo") or [None])[0]) or "")
+    item["repo_name"] = common._repository_name_for(item["repo_id"]) or item["repo_name"]
     item["source_job_id"] = str(item.get("source_job_id") or metadata.get("source_job_id") or "")
     item["source_job_name"] = str(item.get("source_job_name") or metadata.get("source_job_name") or "")
     if item["job_type"] == "backup-copy":
@@ -5056,8 +4184,8 @@ def normalize_job_record(record: dict[str, Any]) -> dict[str, Any]:
     raw_schedule = item.get("schedule") if isinstance(item.get("schedule"), dict) else None
     if raw_schedule is None and isinstance(metadata.get("schedule"), dict):
         raw_schedule = metadata.get("schedule")
-    item["schedule"] = normalize_schedule_payload(raw_schedule)
-    item["schedule_summary"] = item.get("schedule_summary") or _render_schedule_summary(item["schedule"])
+    item["schedule"] = schedules.normalize_schedule_payload(raw_schedule)
+    item["schedule_summary"] = item.get("schedule_summary") or schedules._render_schedule_summary(item["schedule"])
     item["retention_days"] = int(item.get("retention_days") or metadata.get("retention_days") or 14)
     item["retention_min_fulls"] = stored_retention_min_fulls(item)
     gfs = item.get("gfs") if isinstance(item.get("gfs"), dict) else {}
@@ -5069,8 +4197,8 @@ def normalize_job_record(record: dict[str, Any]) -> dict[str, Any]:
         "yearly": int(gfs.get("yearly") or 0),
         "enabled": _coerce_gfs_enabled(gfs.get("enabled")),
     }
-    item["active_full_days"] = _normalize_day_list(item.get("active_full_days") or metadata.get("active_full_days") or ())
-    item["synthetic_full_days"] = _normalize_day_list(item.get("synthetic_full_days") or metadata.get("synthetic_full_days") or ())
+    item["active_full_days"] = schedules._normalize_day_list(item.get("active_full_days") or metadata.get("active_full_days") or ())
+    item["synthetic_full_days"] = schedules._normalize_day_list(item.get("synthetic_full_days") or metadata.get("synthetic_full_days") or ())
     item["active_full_schedule"] = _normalize_execution_schedule(
         item.get("active_full_schedule") or metadata.get("active_full_schedule"),
         item["active_full_days"],
@@ -5132,7 +4260,7 @@ def _persist_canonical_job(job: dict[str, Any]) -> dict[str, Any]:
 
 
 def resolve_job(name: str | None = None, record_id: str | None = None) -> dict[str, Any]:
-    return normalize_job_record(resolve_selector(normalized_job_records(), name=name, record_id=record_id, label="Job"))
+    return normalize_job_record(common.resolve_selector(normalized_job_records(), name=name, record_id=record_id, label="Job"))
 
 
 MAX_RETENTION_DAYS = 3650
@@ -5152,9 +4280,9 @@ def _whole_number(value: Any) -> int | None:
 
 def _validate_retention_days(value: Any) -> int:
     days = _whole_number(value)
-    _ensure(days is not None, 422, "invalid_job", "retention-days must be a whole number", retention_days=value)
-    _ensure(days > 0, 422, "invalid_job", "retention-days must be greater than 0", retention_days=value)
-    _ensure(
+    common._ensure(days is not None, 422, "invalid_job", "retention-days must be a whole number", retention_days=value)
+    common._ensure(days > 0, 422, "invalid_job", "retention-days must be greater than 0", retention_days=value)
+    common._ensure(
         days <= MAX_RETENTION_DAYS,
         422,
         "invalid_job",
@@ -5166,7 +4294,7 @@ def _validate_retention_days(value: Any) -> int:
 
 def _validate_retention_min_fulls(value: Any) -> int:
     count = _whole_number(value)
-    _ensure(
+    common._ensure(
         count is not None and 0 <= count <= MAX_RETENTION_MIN_FULLS,
         422,
         "invalid_job",
@@ -5181,9 +4309,9 @@ def _validate_gfs_counts(gfs: dict[str, Any]) -> dict[str, int]:
     for key in ("weekly", "monthly", "yearly"):
         value = gfs.get(key)
         count = 0 if value is None else _whole_number(value)
-        _ensure(count is not None, 422, "invalid_job", "GFS counts must be integers", field=key)
-        _ensure(count >= 0, 422, "invalid_job", "GFS counts must be >= 0", field=key)
-        _ensure(
+        common._ensure(count is not None, 422, "invalid_job", "GFS counts must be integers", field=key)
+        common._ensure(count >= 0, 422, "invalid_job", "GFS counts must be >= 0", field=key)
+        common._ensure(
             count <= MAX_GFS_COUNTS[key],
             422,
             "invalid_job",
@@ -5207,8 +4335,8 @@ def _ensure_known_timezone(schedule: dict[str, Any] | None) -> dict[str, Any] | 
         # "Europe/Kyiv", which every appliance knows.
         schedule["timezone"] = zone.key
         return schedule
-    _ensure(
-        name.upper() in _server_timezone_aliases(),
+    common._ensure(
+        name.upper() in server_time._server_timezone_aliases(),
         422,
         "invalid_job",
         f"Unknown time zone {name!r}: use an IANA time zone name such as Europe/Kyiv or UTC",
@@ -5218,7 +4346,7 @@ def _ensure_known_timezone(schedule: dict[str, Any] | None) -> dict[str, Any] | 
 
 
 def _schedule_from_request(raw: Any) -> dict[str, Any] | None:
-    return _ensure_known_timezone(normalize_schedule_payload(raw))
+    return _ensure_known_timezone(schedules.normalize_schedule_payload(raw))
 
 
 MIN_WHOLE_RUN_MINUTES = 24 * 60
@@ -5232,7 +4360,7 @@ WHOLE_RUN_REASONS = {
 def _daily_schedule_from_request(raw: Any, key: str) -> dict[str, Any] | None:
     schedule = _schedule_from_request(raw)
     if isinstance(schedule, dict) and schedule.get("kind") == "periodic":
-        _ensure(
+        common._ensure(
             int(schedule.get("interval_minutes") or 0) >= MIN_WHOLE_RUN_MINUTES,
             422,
             "invalid_schedule",
@@ -5245,7 +4373,7 @@ def _daily_schedule_from_request(raw: Any, key: str) -> dict[str, Any] | None:
 def _ensure_unique_vms(vm_ids: list[str], vm_names: list[str]) -> None:
     seen: set[str] = set()
     for vm_id, vm_name in zip(vm_ids, vm_names):
-        _ensure(
+        common._ensure(
             vm_id not in seen,
             422,
             "invalid_job",
@@ -5288,13 +4416,13 @@ def _ensure_encryption_key_strength(task_parameters: Any, known: set[str] | None
     key = task_parameters.get("encryption_key")
     if not isinstance(key, str) or not key.strip() or key.strip() in (known or set()):
         return
-    _ensure(
+    common._ensure(
         key == key.strip(),
         422,
         "invalid_job",
         "Encryption key must not start or end with a space: the key would be stored without it.",
     )
-    _ensure(
+    common._ensure(
         len(key) >= MIN_ENCRYPTION_KEY_LENGTH and _encryption_key_classes(key) >= MIN_ENCRYPTION_KEY_CLASSES,
         422,
         "invalid_job",
@@ -5347,7 +4475,7 @@ def _validate_task_parameters(params: dict[str, Any], previous: dict[str, Any] |
         if result.get(key) is None:
             continue
         value = str(result[key]).strip().lower()
-        _ensure(
+        common._ensure(
             value in allowed,
             422,
             "invalid_job",
@@ -5356,7 +4484,7 @@ def _validate_task_parameters(params: dict[str, Any], previous: dict[str, Any] |
         result[key] = value
     if "compression_level" in result and result["compression_level"] is not None:
         level = _whole_number(result["compression_level"])
-        _ensure(
+        common._ensure(
             level is not None and 0 <= level <= 9,
             422,
             "invalid_job",
@@ -5365,7 +4493,7 @@ def _validate_task_parameters(params: dict[str, Any], previous: dict[str, Any] |
         result["compression_level"] = level
     if result.get("pve_bandwidth_limit") is not None:
         limit = _whole_number(result["pve_bandwidth_limit"])
-        _ensure(
+        common._ensure(
             limit is not None and 0 <= limit <= MAX_BANDWIDTH_LIMIT_MIB,
             422,
             "invalid_job",
@@ -5386,7 +4514,7 @@ def _validate_task_parameters(params: dict[str, Any], previous: dict[str, Any] |
 
     if "on_quiesce_failure" in result and result["on_quiesce_failure"] is not None:
         action = str(result["on_quiesce_failure"]).strip().lower().replace("-", "_")
-        _ensure(
+        common._ensure(
             action in QUIESCE_FAILURE_ACTIONS,
             422,
             "invalid_job",
@@ -5404,7 +4532,7 @@ def _validate_task_parameters(params: dict[str, Any], previous: dict[str, Any] |
             carried = str((previous or {}).get("encryption_key") or "").strip()
             if carried:
                 known = [{"key_id": 0, "key": carried}]
-        _ensure(
+        common._ensure(
             (isinstance(key, str) and bool(key.strip())) or bool(known),
             422,
             "encryption_key_required",
@@ -5443,8 +4571,8 @@ def job_effective_policy(job: dict[str, Any]) -> dict[str, Any]:
         "manual_force_full": {"type": "ActiveFull", "reason": "ForceFull"},
         "active_full_days": list(job.get("active_full_days") or []),
         "synthetic_full_days": list(job.get("synthetic_full_days") or []),
-        "active_full_schedule": _schedule_dto(job.get("active_full_schedule")),
-        "synthetic_full_schedule": _schedule_dto(job.get("synthetic_full_schedule")),
+        "active_full_schedule": schedules._schedule_dto(job.get("active_full_schedule")),
+        "synthetic_full_schedule": schedules._schedule_dto(job.get("synthetic_full_schedule")),
         "active_overrides_synthetic": True,
         "synthetic_requires_repository_support": True,
         "default": {"type": "Incremental", "reason": "StandardIncremental"},
@@ -5466,7 +4594,7 @@ def _earliest_next_run(job: dict[str, Any]) -> str | None:
         if not value:
             continue
         try:
-            moment = _parse_dt(value)
+            moment = server_time._parse_dt(value)
         except (TypeError, ValueError):
             continue
         if earliest is None or moment < earliest[0]:
@@ -5539,7 +4667,7 @@ def job_to_dto(job: dict[str, Any]) -> dict[str, Any]:
         "retry": backup_retries.retry_view(normalized) if normalized["job_type"] == "backup" else None,
         "replication": replication_service.replication_view(normalized) if normalized["job_type"] == replication_service.REPLICATION_JOB_TYPE else None,
         "config_backup": config_backups.config_backup_view(normalized) if normalized["job_type"] == config_backups.JOB_TYPE else None,
-        "schedule": _schedule_dto(normalized.get("schedule")),
+        "schedule": schedules._schedule_dto(normalized.get("schedule")),
         "schedule_summary": normalized.get("schedule_summary"),
         "enabled": bool(normalized.get("enabled")),
         "schedule_state": normalized.get("schedule_state"),
@@ -5548,8 +4676,8 @@ def job_to_dto(job: dict[str, Any]) -> dict[str, Any]:
         "gfs": normalized.get("gfs"),
         "active_full_days": normalized.get("active_full_days"),
         "synthetic_full_days": normalized.get("synthetic_full_days"),
-        "active_full_schedule": _schedule_dto(normalized.get("active_full_schedule")),
-        "synthetic_full_schedule": _schedule_dto(normalized.get("synthetic_full_schedule")),
+        "active_full_schedule": schedules._schedule_dto(normalized.get("active_full_schedule")),
+        "synthetic_full_schedule": schedules._schedule_dto(normalized.get("synthetic_full_schedule")),
         "active_full_next_run_at": normalized.get("active_full_next_run_at"),
         "synthetic_full_next_run_at": normalized.get("synthetic_full_next_run_at"),
         **verify_schedule_view(normalized),
@@ -5593,7 +4721,7 @@ RUN_RESULTS_WORST_FIRST = ("running", "failed", "stopped", "warning", "success")
 
 
 def _session_run_result(task: dict[str, Any]) -> str:
-    state = _session_state(task)
+    state = common._session_state(task)
     if state == "failed":
         return "failed"
     if state in {"stopped", "canceled"}:
@@ -5664,11 +4792,11 @@ def job_run_summary(job: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def job_clock_anomalies(job: dict[str, Any]) -> list[dict[str, Any]]:
-    now = _now_utc()
+    now = server_time._now_utc()
     anomalies: list[dict[str, Any]] = []
     raw_last_run = str(job.get("last_run_at") or "")
     try:
-        last_run = _parse_dt(raw_last_run) if raw_last_run else None
+        last_run = server_time._parse_dt(raw_last_run) if raw_last_run else None
     except ValueError:
         last_run = None
     if last_run is not None and last_run - now > CLOCK_SKEW_TOLERANCE:
@@ -5712,7 +4840,7 @@ def verify_settings_from_request(
             schedule = None
         else:
             schedule = _daily_schedule_from_request(raw, "verify_schedule")
-            _ensure(
+            common._ensure(
                 str((schedule or {}).get("kind") or "") != "weekly" or bool(_schedule_weekdays(schedule)),
                 422,
                 "invalid_job",
@@ -5720,7 +4848,7 @@ def verify_settings_from_request(
             )
         updates["verify_schedule"] = schedule
     if payload.get("verify_enabled") is not None:
-        _ensure(
+        common._ensure(
             isinstance(schedule, dict),
             422,
             "invalid_job",
@@ -5730,7 +4858,7 @@ def verify_settings_from_request(
         updates["verify_schedule"] = schedule
     if payload.get("verify_whole_chain_every") is not None:
         every = _whole_number(payload["verify_whole_chain_every"])
-        _ensure(
+        common._ensure(
             every is not None and 1 <= every <= MAX_VERIFY_WHOLE_CHAIN_EVERY,
             422,
             "invalid_job",
@@ -5745,7 +4873,7 @@ def verify_settings_from_request(
 
 def verify_schedule_view(job: dict[str, Any]) -> dict[str, Any]:
     return {
-        "verify_schedule": _schedule_dto(job.get("verify_schedule")),
+        "verify_schedule": schedules._schedule_dto(job.get("verify_schedule")),
         "verify_whole_chain_every": int(job.get("verify_whole_chain_every") or DEFAULT_VERIFY_WHOLE_CHAIN_EVERY),
         "verify_next_run_at": job.get("verify_next_run_at"),
         "last_verify": job.get("last_verify") if isinstance(job.get("last_verify"), dict) else None,
@@ -5755,7 +4883,7 @@ def verify_schedule_view(job: dict[str, Any]) -> dict[str, Any]:
 def _execution_schedule_next_run(schedule: dict[str, Any] | None) -> str | None:
     if not isinstance(schedule, dict) or not bool(schedule.get("enabled", True)):
         return None
-    return schedule_next_run(schedule, after=_now_utc()).isoformat()
+    return schedules.schedule_next_run(schedule, after=server_time._now_utc()).isoformat()
 
 
 def _execution_schedule_state_key(schedule_key: str) -> str:
@@ -5779,9 +4907,9 @@ def _execution_schedule_with_state(
         return schedule
     if isinstance(schedule, dict):
         return dict(schedule, enabled=state)
-    derived = _schedule_from_legacy_days(_normalize_day_list(legacy_days), base_schedule, created_at)
+    derived = _schedule_from_legacy_days(schedules._normalize_day_list(legacy_days), base_schedule, created_at)
     field = _execution_schedule_state_key(schedule_key)
-    _ensure(
+    common._ensure(
         isinstance(derived, dict),
         422,
         "invalid_job",
@@ -5804,7 +4932,7 @@ def _ensure_full_backup_schedule(job: dict[str, Any]) -> None:
         for schedule_key, days_key, _next_run_key in EXECUTION_SCHEDULE_FIELDS
     )
     kind = "backup copy" if job.get("job_type") == "backup-copy" else "backup"
-    _ensure(
+    common._ensure(
         enabled,
         422,
         "invalid_job",
@@ -5845,8 +4973,8 @@ def create_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
     raw_gfs = payload.get("gfs")
     gfs = _validate_gfs_counts(raw_gfs if isinstance(raw_gfs, dict) else payload)
     gfs["enabled"] = _coerce_gfs_enabled(raw_gfs.get("enabled") if isinstance(raw_gfs, dict) else None)
-    active_full_days = _normalize_day_list(payload.get("active_full_days") or _split_csv(payload.get("active_full_days_csv")))
-    synthetic_full_days = _normalize_day_list(payload.get("synthetic_full_days") or _split_csv(payload.get("synthetic_full_days_csv")))
+    active_full_days = schedules._normalize_day_list(payload.get("active_full_days") or common._split_csv(payload.get("active_full_days_csv")))
+    synthetic_full_days = schedules._normalize_day_list(payload.get("synthetic_full_days") or common._split_csv(payload.get("synthetic_full_days_csv")))
     active_full_schedule = _daily_schedule_from_request(payload.get("active_full_schedule"), "active_full_schedule")
     synthetic_full_schedule = _daily_schedule_from_request(payload.get("synthetic_full_schedule"), "synthetic_full_schedule")
     if "active_full_schedule" in payload and not _schedule_weekdays(active_full_schedule):
@@ -5876,13 +5004,13 @@ def create_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
     task_parameters = payload.get("task_parameters") if isinstance(payload.get("task_parameters"), dict) else payload.get("backup_options")
     if task_parameters is None:
         task_parameters = {}
-    _ensure(isinstance(task_parameters, dict), 422, "invalid_job", "task_parameters must be an object")
+    common._ensure(isinstance(task_parameters, dict), 422, "invalid_job", "task_parameters must be an object")
     _ensure_encryption_key_strength(task_parameters)
     task_parameters = _validate_task_parameters(task_parameters)
-    _ensure(bool(name.strip()), 422, "invalid_job", "Job name is required")
-    _ensure_ascii_name(name, field="Job name", code="invalid_job")
-    _ensure_description_text(description, field="Job description", code="invalid_job")
-    _ensure(retention_days > 0, 422, "invalid_job", "retention-days must be greater than 0")
+    common._ensure(bool(name.strip()), 422, "invalid_job", "Job name is required")
+    common._ensure_ascii_name(name, field="Job name", code="invalid_job")
+    common._ensure_description_text(description, field="Job description", code="invalid_job")
+    common._ensure(retention_days > 0, 422, "invalid_job", "retention-days must be greater than 0")
     _ensure_full_backup_schedule(
         {
             "active_full_schedule": active_full_schedule,
@@ -5891,10 +5019,10 @@ def create_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
             "synthetic_full_days": synthetic_full_days,
         }
     )
-    _ensure(bool(vm_tokens), 422, "invalid_job", "Backup jobs require at least one VM")
-    _ensure(not any(str(existing.get("name") or "").lower() == name.lower() for existing in catalog_records(JOBS)), 409, "job_name_exists", "Job name already exists", name=name)
+    common._ensure(bool(vm_tokens), 422, "invalid_job", "Backup jobs require at least one VM")
+    common._ensure(not any(str(existing.get("name") or "").lower() == name.lower() for existing in catalog_records(JOBS)), 409, "job_name_exists", "Job name already exists", name=name)
     repository = resolve_repository(name=repo_name, record_id=repo_id) if (repo_name or repo_id) else _default_repository_for_job()
-    tokens = vm_tokens if isinstance(vm_tokens, list) else _split_csv(str(vm_tokens))
+    tokens = vm_tokens if isinstance(vm_tokens, list) else common._split_csv(str(vm_tokens))
     if inventory_name or inventory_id:
         inventory = resolve_inventory(name=inventory_name, record_id=inventory_id)
     else:
@@ -5905,7 +5033,7 @@ def create_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
                 candidate_inventories.append(item)
             except ApiError:
                 continue
-        _ensure(
+        common._ensure(
             len(candidate_inventories) == 1,
             422 if not candidate_inventories else 409,
             "inventory_required" if not candidate_inventories else "ambiguous_inventory",
@@ -5944,7 +5072,7 @@ def create_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
         "status": "active" if job_enabled else "disabled",
         "created_at": now,
         "updated_at": now,
-        "next_incremental_run_at": schedule_next_run(schedule, after=_parse_dt(now)).isoformat() if schedule and bool(schedule.get("enabled", True)) else None,
+        "next_incremental_run_at": schedules.schedule_next_run(schedule, after=server_time._parse_dt(now)).isoformat() if schedule and bool(schedule.get("enabled", True)) else None,
         "last_run_at": None,
         "last_session_id": None,
     }
@@ -5969,8 +5097,8 @@ def create_backup_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
     raw_gfs = payload.get("gfs")
     gfs = _validate_gfs_counts(raw_gfs if isinstance(raw_gfs, dict) else payload)
     gfs["enabled"] = _coerce_gfs_enabled(raw_gfs.get("enabled") if isinstance(raw_gfs, dict) else payload.get("gfs_enabled"))
-    active_full_days = _normalize_day_list(payload.get("active_full_days") or ())
-    synthetic_full_days = _normalize_day_list(payload.get("synthetic_full_days") or ())
+    active_full_days = schedules._normalize_day_list(payload.get("active_full_days") or ())
+    synthetic_full_days = schedules._normalize_day_list(payload.get("synthetic_full_days") or ())
     active_full_schedule = _daily_schedule_from_request(payload.get("active_full_schedule"), "active_full_schedule")
     synthetic_full_schedule = _daily_schedule_from_request(payload.get("synthetic_full_schedule"), "synthetic_full_schedule")
     if "active_full_schedule" in payload and not _schedule_weekdays(active_full_schedule):
@@ -6000,10 +5128,10 @@ def create_backup_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
     task_parameters = payload.get("task_parameters") if isinstance(payload.get("task_parameters"), dict) else {}
     _ensure_encryption_key_strength(task_parameters)
     task_parameters = _validate_task_parameters(task_parameters)
-    _ensure(bool(name.strip()), 422, "invalid_job", "Job name is required")
-    _ensure_ascii_name(name, field="Job name", code="invalid_job")
-    _ensure_description_text(description, field="Job description", code="invalid_job")
-    _ensure(
+    common._ensure(bool(name.strip()), 422, "invalid_job", "Job name is required")
+    common._ensure_ascii_name(name, field="Job name", code="invalid_job")
+    common._ensure_description_text(description, field="Job description", code="invalid_job")
+    common._ensure(
         not any(str(existing.get("name") or "").lower() == name.lower() for existing in catalog_records(JOBS)),
         409,
         "job_name_exists",
@@ -6044,7 +5172,7 @@ def create_backup_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
         "created_at": now,
         "updated_at": now,
         "next_incremental_run_at": (
-            schedule_next_run(schedule, after=_parse_dt(now)).isoformat() if schedule and base_is_enabled else None
+            schedules.schedule_next_run(schedule, after=server_time._parse_dt(now)).isoformat() if schedule and base_is_enabled else None
         ),
         "last_run_at": None,
         "last_session_id": None,
@@ -6060,10 +5188,10 @@ def create_replication_job(payload: dict[str, Any]) -> dict[str, Any]:
     base_is_enabled = isinstance(schedule, dict) and bool(schedule.get("enabled", True))
     job_enabled = bool(payload.get("enabled", True)) if not isinstance(schedule, dict) else base_is_enabled
     description = str(payload.get("description") or "").strip()
-    _ensure(bool(name.strip()), 422, "invalid_job", "Job name is required")
-    _ensure_ascii_name(name, field="Job name", code="invalid_job")
-    _ensure_description_text(description, field="Job description", code="invalid_job")
-    _ensure(
+    common._ensure(bool(name.strip()), 422, "invalid_job", "Job name is required")
+    common._ensure_ascii_name(name, field="Job name", code="invalid_job")
+    common._ensure_description_text(description, field="Job description", code="invalid_job")
+    common._ensure(
         not any(str(existing.get("name") or "").lower() == name.lower() for existing in catalog_records(JOBS)),
         409,
         "job_name_exists",
@@ -6084,7 +5212,7 @@ def create_replication_job(payload: dict[str, Any]) -> dict[str, Any]:
         "created_at": now,
         "updated_at": now,
         "next_incremental_run_at": (
-            schedule_next_run(schedule, after=_parse_dt(now)).isoformat() if schedule and base_is_enabled else None
+            schedules.schedule_next_run(schedule, after=server_time._parse_dt(now)).isoformat() if schedule and base_is_enabled else None
         ),
         "last_run_at": None,
         "last_session_id": None,
@@ -6103,10 +5231,10 @@ def create_config_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
     schedule_runs = isinstance(schedule, dict) and bool(schedule.get("enabled", True))
     job_enabled = bool(payload.get("enabled", True)) if not isinstance(schedule, dict) else schedule_runs
     description = str(payload.get("description") or "").strip()
-    _ensure(bool(name.strip()), 422, "invalid_job", "Job name is required")
-    _ensure_ascii_name(name, field="Job name", code="invalid_job")
-    _ensure_description_text(description, field="Job description", code="invalid_job")
-    _ensure(
+    common._ensure(bool(name.strip()), 422, "invalid_job", "Job name is required")
+    common._ensure_ascii_name(name, field="Job name", code="invalid_job")
+    common._ensure_description_text(description, field="Job description", code="invalid_job")
+    common._ensure(
         not any(str(existing.get("name") or "").lower() == name.lower() for existing in catalog_records(JOBS)),
         409,
         "job_name_exists",
@@ -6127,7 +5255,7 @@ def create_config_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
         "created_at": now,
         "updated_at": now,
         "next_incremental_run_at": (
-            schedule_next_run(schedule, after=_parse_dt(now)).isoformat() if schedule and schedule_runs else None
+            schedules.schedule_next_run(schedule, after=server_time._parse_dt(now)).isoformat() if schedule and schedule_runs else None
         ),
         "last_run_at": None,
         "last_session_id": None,
@@ -6142,7 +5270,7 @@ def create_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
         name=payload.get("source") or payload.get("source_job"),
         record_id=payload.get("source_id") or payload.get("source_job_id"),
     )
-    _ensure(
+    common._ensure(
         not config_backups.is_config_backup_job(source_job),
         422,
         "invalid_job",
@@ -6153,7 +5281,7 @@ def create_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
     repository_selector_id = payload.get("repo_id") or payload.get("repository_id")
     repository = resolve_repository(name=repository_selector_name, record_id=repository_selector_id) if (repository_selector_name or repository_selector_id) else None
     raw_schedule = payload.get("schedule")
-    schedule = _schedule_from_request(raw_schedule) if raw_schedule not in (None, "") else _json_clone(source_job.get("schedule"))
+    schedule = _schedule_from_request(raw_schedule) if raw_schedule not in (None, "") else common._json_clone(source_job.get("schedule"))
     enabled_override = payload.get("enabled")
     if isinstance(schedule, dict) and enabled_override is not None:
         schedule["enabled"] = bool(enabled_override)
@@ -6170,11 +5298,11 @@ def create_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
     else:
         retention_min_fulls = stored_retention_min_fulls(source_job)
     description = str(payload.get("description") or source_job.get("description") or "").strip()
-    _ensure(bool(name.strip()), 422, "invalid_job", "Job name is required")
-    _ensure_ascii_name(name, field="Job name", code="invalid_job")
-    _ensure_description_text(description, field="Job description", code="invalid_job")
-    _ensure(retention_days > 0, 422, "invalid_job", "retention-days must be greater than 0")
-    _ensure(not any(str(existing.get("name") or "").lower() == name.lower() for existing in catalog_records(JOBS)), 409, "job_name_exists", "Job name already exists", name=name)
+    common._ensure(bool(name.strip()), 422, "invalid_job", "Job name is required")
+    common._ensure_ascii_name(name, field="Job name", code="invalid_job")
+    common._ensure_description_text(description, field="Job description", code="invalid_job")
+    common._ensure(retention_days > 0, 422, "invalid_job", "retention-days must be greater than 0")
+    common._ensure(not any(str(existing.get("name") or "").lower() == name.lower() for existing in catalog_records(JOBS)), 409, "job_name_exists", "Job name already exists", name=name)
     source_gfs = source_job.get("gfs") if isinstance(source_job.get("gfs"), dict) else {"weekly": 0, "monthly": 0, "yearly": 0, "enabled": True}
     source_task_parameters = source_job.get("task_parameters") if isinstance(source_job.get("task_parameters"), dict) else {}
     now = utc_now()
@@ -6201,9 +5329,9 @@ def create_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
         },
         "active_full_days": list(source_job.get("active_full_days") or []),
         "synthetic_full_days": list(source_job.get("synthetic_full_days") or []),
-        "active_full_schedule": _json_clone(source_job.get("active_full_schedule")),
-        "synthetic_full_schedule": _json_clone(source_job.get("synthetic_full_schedule")),
-        "verify_schedule": _json_clone(source_job.get("verify_schedule")),
+        "active_full_schedule": common._json_clone(source_job.get("active_full_schedule")),
+        "synthetic_full_schedule": common._json_clone(source_job.get("synthetic_full_schedule")),
+        "verify_schedule": common._json_clone(source_job.get("verify_schedule")),
         "verify_whole_chain_every": int(source_job.get("verify_whole_chain_every") or DEFAULT_VERIFY_WHOLE_CHAIN_EVERY),
         **verify_settings_from_request(payload, source_job, job_enabled=job_enabled),
         "description": description,
@@ -6213,7 +5341,7 @@ def create_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
         "status": "active" if job_enabled else "disabled",
         "created_at": now,
         "updated_at": now,
-        "next_incremental_run_at": schedule_next_run(schedule, after=_parse_dt(now)).isoformat() if schedule and bool(schedule.get("enabled", True)) else None,
+        "next_incremental_run_at": schedules.schedule_next_run(schedule, after=server_time._parse_dt(now)).isoformat() if schedule and bool(schedule.get("enabled", True)) else None,
         "last_run_at": None,
         "last_session_id": None,
     }
@@ -6232,7 +5360,7 @@ def create_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
             "retry_count",
             "retry_interval_minutes",
         ):
-            job[key] = _json_clone(source_job.get(key))
+            job[key] = common._json_clone(source_job.get(key))
         job.pop("source_job_id", None)
         job.pop("source_job_name", None)
         apply_copy_settings(job, {"repo_id": job["repo_id"]}, creating=False)
@@ -6242,7 +5370,7 @@ def create_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
 def _schedule_weekdays(schedule: Any) -> list[str]:
     if not isinstance(schedule, dict) or str(schedule.get("kind") or "") != "weekly":
         return []
-    return _normalize_day_list(schedule.get("weekdays") or [])
+    return schedules._normalize_day_list(schedule.get("weekdays") or [])
 
 
 def _retune_weekly_schedule(schedule: Any, days: list[str]) -> dict[str, Any] | None:
@@ -6298,7 +5426,7 @@ def _job_is_enabled(job: dict[str, Any]) -> bool:
 
 def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     current = resolve_job(record_id=job_id)
-    updated = _json_clone(current)
+    updated = common._json_clone(current)
     was_enabled = _job_is_enabled(updated)
     changed = False
     if "enabled" in payload and payload["enabled"] is not None:
@@ -6310,8 +5438,8 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             updated["next_incremental_run_at"] = _execution_schedule_next_run(updated["schedule"])
     if payload.get("name"):
         new_name = str(payload["name"])
-        _ensure(bool(new_name.strip()), 422, "invalid_job", "Job name must not be empty")
-        _ensure_ascii_name(new_name, field="Job name", code="invalid_job")
+        common._ensure(bool(new_name.strip()), 422, "invalid_job", "Job name must not be empty")
+        common._ensure_ascii_name(new_name, field="Job name", code="invalid_job")
         for existing_id, existing in catalog_entries(JOBS):
             if existing_id == job_id:
                 continue
@@ -6327,7 +5455,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     if "schedule" in payload and payload["schedule"] is not None:
         previously_ran = _schedule_runs(updated.get("schedule"))
         updated["schedule"] = _schedule_from_request(payload["schedule"])
-        updated["next_incremental_run_at"] = schedule_next_run(updated["schedule"], after=_now_utc()).isoformat() if bool(updated["schedule"].get("enabled", True)) else None
+        updated["next_incremental_run_at"] = schedules.schedule_next_run(updated["schedule"], after=server_time._now_utc()).isoformat() if bool(updated["schedule"].get("enabled", True)) else None
         if "enabled" not in payload and _schedule_runs(updated["schedule"]) != previously_ran:
             updated["enabled"] = bool(updated["schedule"].get("enabled", True))
         changed = True
@@ -6363,7 +5491,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     for schedule_key, days_key, next_run_key in EXECUTION_SCHEDULE_FIELDS:
         if days_key not in payload or payload[days_key] is None:
             continue
-        days = _normalize_day_list(payload[days_key])
+        days = schedules._normalize_day_list(payload[days_key])
         updated[days_key] = days
         retuned = _retune_weekly_schedule(updated.get(schedule_key), days)
         if retuned != updated.get(schedule_key):
@@ -6389,7 +5517,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         updated[next_run_key] = _execution_schedule_next_run(schedule_value)
     if "description" in payload:
         description = str(payload.get("description") or "").strip()
-        _ensure_description_text(description, field="Job description", code="invalid_job")
+        common._ensure_description_text(description, field="Job description", code="invalid_job")
         updated["description"] = description
         changed = True
     if updated["job_type"] == config_backups.JOB_TYPE:
@@ -6398,7 +5526,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             for key, value in payload.items()
             if value is not None and key not in config_backups.EDITABLE_FIELDS
         )
-        _ensure(
+        common._ensure(
             not foreign,
             422,
             "invalid_job",
@@ -6409,7 +5537,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         with CATALOG_LOCK:
             return _finish_job_edit(updated, payload, changed, was_enabled)
     if any(key in payload and (key == "verify_schedule" or payload[key] is not None) for key in VERIFY_SETTING_KEYS):
-        _ensure(
+        common._ensure(
             updated["job_type"] in BACKUP_KEEPING_JOB_TYPES,
             422,
             "invalid_job",
@@ -6418,7 +5546,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         updated.update(verify_settings_from_request(payload, updated, job_enabled=_job_is_enabled(updated)))
         changed = True
     if "task_parameters" in payload and payload["task_parameters"] is not None:
-        _ensure(isinstance(payload["task_parameters"], dict), 422, "invalid_job", "task_parameters must be an object")
+        common._ensure(isinstance(payload["task_parameters"], dict), 422, "invalid_job", "task_parameters must be an object")
         stored_parameters = updated.get("task_parameters") if isinstance(updated.get("task_parameters"), dict) else {}
         _ensure_encryption_key_strength(payload["task_parameters"], _known_encryption_keys(stored_parameters))
         merged = _merge_task_parameters(stored_parameters, payload["task_parameters"])
@@ -6431,7 +5559,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     copy_only = [
         key for key in COPY_JOB_FIELDS if payload.get(key) is not None and not (updated["job_type"] == "backup" and key in retries)
     ]
-    _ensure(
+    common._ensure(
         updated["job_type"] == "backup-copy" or not copy_only,
         422,
         "invalid_job",
@@ -6441,7 +5569,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     replication_only = [
         key for key in replication_service.SETTING_KEYS if key not in COPY_SHARED_KEYS and payload.get(key) is not None
     ]
-    _ensure(
+    common._ensure(
         updated["job_type"] == replication_service.REPLICATION_JOB_TYPE or not replication_only,
         422,
         "invalid_job",
@@ -6454,7 +5582,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             replication_service.keep_run_state(updated)
             return _finish_job_edit(updated, payload, changed, was_enabled)
     backup_only = [key for key in ("inventory", "inventory_id") if payload.get(key) is not None]
-    _ensure(
+    common._ensure(
         updated["job_type"] == "backup" or not backup_only,
         422,
         "invalid_job",
@@ -6473,7 +5601,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             updated["inventory_name"] = inventory["name"]
             changed = True
         if "vms" in payload and payload["vms"] is not None:
-            tokens = payload["vms"] if isinstance(payload["vms"], list) else _split_csv(str(payload["vms"]))
+            tokens = payload["vms"] if isinstance(payload["vms"], list) else common._split_csv(str(payload["vms"]))
             vm_ids, vm_names = _resolve_vm_selection(str(updated["inventory_id"]), tokens, auto_discover=True)
             _ensure_unique_vms(vm_ids, vm_names)
             replication_service.ensure_source_job_free(
@@ -6507,14 +5635,14 @@ def _ensure_job_transport(job: dict[str, Any]) -> None:
     override = disk_transport.job_transport(job)
     if override is None:
         return
-    _ensure(
+    common._ensure(
         str(job.get("job_type") or "backup") == "backup",
         422,
         "invalid_job",
         f"transport applies to backup jobs; {job.get('name')} uses the transport of its target inventory",
     )
     inventory = HYPERVISORS.get(str(job.get("inventory_id") or ""))
-    _ensure(
+    common._ensure(
         isinstance(inventory, dict) and inventory_type_from_record(inventory) == "vsphere",
         422,
         "invalid_job",
@@ -6523,7 +5651,7 @@ def _ensure_job_transport(job: dict[str, Any]) -> None:
     access = disk_transport.resolve_access(inventory, job)
     library = disk_transport.explicit_library(access["vddk_library"], access["vddk_library_source"])
     problem = disk_transport.transport_problem(override, library=library)
-    _ensure(problem is None, 503, "transport_unavailable", str(problem), transport=override)
+    common._ensure(problem is None, 503, "transport_unavailable", str(problem), transport=override)
 
 
 def _ensure_job_guest_consistency(job: dict[str, Any], requested: Any, stored: dict[str, Any] | None = None) -> None:
@@ -6533,7 +5661,7 @@ def _ensure_job_guest_consistency(job: dict[str, Any], requested: Any, stored: d
     kept = (stored or {}).get("hyperv_consistency")
     if kept is not None and str(asked).strip().lower() == str(kept).strip().lower():
         return
-    _ensure(
+    common._ensure(
         False,
         422,
         "invalid_job",
@@ -6571,7 +5699,7 @@ def _confirm_recovered_job(updated: dict[str, Any], payload: dict[str, Any], was
         return
     name = updated.get("name")
     inventory = HYPERVISORS.get(str(updated.get("inventory_id") or ""))
-    _ensure(
+    common._ensure(
         isinstance(inventory, dict) and str(inventory.get("status") or "") != "placeholder",
         409,
         "recovered_job_not_ready",
@@ -6579,7 +5707,7 @@ def _confirm_recovered_job(updated: dict[str, Any], payload: dict[str, Any], was
         "inventory its address and credentials with abr inventory edit first",
         inventory_id=updated.get("inventory_id"),
     )
-    _ensure(
+    common._ensure(
         bool(recovered.get("retention_set")),
         409,
         "recovered_job_not_ready",
@@ -6587,7 +5715,7 @@ def _confirm_recovered_job(updated: dict[str, Any], payload: dict[str, Any], was
         "--retention-days when enabling it, so that retention keeps what it should",
     )
     parameters = updated.get("task_parameters") if isinstance(updated.get("task_parameters"), dict) else {}
-    _ensure(
+    common._ensure(
         not parameters.get("encryption_enabled") or bool(str(parameters.get("encryption_key") or "").strip()),
         409,
         "recovered_job_not_ready",
@@ -6600,13 +5728,13 @@ def _confirm_recovered_job(updated: dict[str, Any], payload: dict[str, Any], was
 
 
 def _finish_job_edit(updated: dict[str, Any], payload: dict[str, Any], changed: bool, was_enabled: bool) -> dict[str, Any]:
-    _ensure(changed, 422, "invalid_job", "job edit requires at least one editable option")
+    common._ensure(changed, 422, "invalid_job", "job edit requires at least one editable option")
     _confirm_recovered_job(updated, payload, was_enabled)
     if "vsphere_transport" in (payload.get("task_parameters") or {}) or payload.get("inventory") or payload.get("inventory_id"):
         _ensure_job_transport(updated)
     updated["updated_at"] = utc_now()
     if updated.get("schedule"):
-        updated["schedule_summary"] = _render_schedule_summary(updated["schedule"])
+        updated["schedule_summary"] = schedules._render_schedule_summary(updated["schedule"])
         if not bool(updated["schedule"].get("enabled", True)):
             updated["next_incremental_run_at"] = None
     else:
@@ -6633,9 +5761,9 @@ def _finish_job_edit(updated: dict[str, Any], payload: dict[str, Any], changed: 
 
 
 def delete_job_record(job_id: str, *, delete_replica: bool = False) -> dict[str, Any]:
-    job = _find_by_id(catalog_records(JOBS), job_id, label="Job")
+    job = common._find_by_id(catalog_records(JOBS), job_id, label="Job")
     is_replication = str(job.get("job_type") or "") == replication_service.REPLICATION_JOB_TYPE
-    _ensure(
+    common._ensure(
         is_replication or not delete_replica,
         422,
         "invalid_job",
@@ -6686,7 +5814,7 @@ def _backup_points_raw() -> list[dict[str, Any]]:
 
 
 def normalize_backup_point(record: dict[str, Any]) -> dict[str, Any]:
-    point = _json_clone(record)
+    point = common._json_clone(record)
     origin = point.get("origin") if isinstance(point.get("origin"), dict) else {}
     source = point.get("source") if isinstance(point.get("source"), dict) else {}
     placements = point.get("placements") if isinstance(point.get("placements"), list) else []
@@ -6705,20 +5833,20 @@ def normalize_backup_point(record: dict[str, Any]) -> dict[str, Any]:
     full_backup = execution_type in {"ActiveFull", "SyntheticFull"} or bool(point.get("full_backup"))
     point["id"] = str(point.get("id") or uuid4())
     point["job_id"] = job_id or None
-    point["job_name"] = _current_name(JOBS, job_id) or str(point.get("job_name") or origin.get("job_name") or "")
+    point["job_name"] = common._current_name(JOBS, job_id) or str(point.get("job_name") or origin.get("job_name") or "")
     point["vm_id"] = vm_id or None
     point["vm_name"] = str(point.get("vm_name") or source.get("vm_name") or source.get("resource_name") or vm_id or "")
     point["inventory_id"] = str(point.get("inventory_id") or source.get("hypervisor_id") or "")
-    point["inventory_name"] = _current_name(HYPERVISORS, point["inventory_id"]) or str(
+    point["inventory_name"] = common._current_name(HYPERVISORS, point["inventory_id"]) or str(
         point.get("inventory_name") or source.get("hypervisor_name") or ""
     )
     point["repository_id"] = repository_id or None
-    point["repository_name"] = _repository_name_for(repository_id) or str(
+    point["repository_name"] = common._repository_name_for(repository_id) or str(
         point.get("repository_name") or placement.get("repository_name") or ""
     )
     for item in placements:
         if isinstance(item, dict):
-            item["repository_name"] = _repository_name_for(str(item.get("repository_id") or "")) or item.get("repository_name")
+            item["repository_name"] = common._repository_name_for(str(item.get("repository_id") or "")) or item.get("repository_name")
     point["repository_type"] = str(point.get("repository_type") or placement.get("repository_type") or "")
     point["execution_type"] = execution_type or ("ActiveFull" if full_backup else "Incremental")
     point["execution_reason"] = execution_reason or ("StandardIncremental" if point["execution_type"] == "Incremental" else "")
@@ -6832,10 +5960,10 @@ def resolve_job_execution(
     now: datetime | None = None,
     scheduled_type: str | None = None,
 ) -> tuple[str, str]:
-    current = now or _now_utc()
+    current = now or server_time._now_utc()
     repository = resolve_repository(record_id=str(job.get("repo_id") or "")) if job.get("repo_id") else {}
     if force_synthetic:
-        _ensure(
+        common._ensure(
             repository_supports_synthetic(repository),
             422,
             "invalid_job",
@@ -6844,7 +5972,7 @@ def resolve_job_execution(
             repository_id=job.get("repo_id"),
         )
         damaged = damaged_chain_points(str(job["id"]), vm_id, str(job.get("repo_id") or "") or None)
-        _ensure(
+        common._ensure(
             not damaged,
             422,
             "chain_cannot_be_merged",
@@ -6854,7 +5982,7 @@ def resolve_job_execution(
             vm_id=vm_id,
         )
         previous = _latest_successful_point(str(job["id"]), vm_id, str(job.get("repo_id") or "") or None)
-        _ensure(
+        common._ensure(
             previous is None or not _encryption_differs_from_point(job, previous),
             422,
             "chain_cannot_be_merged",
@@ -6884,8 +6012,8 @@ def resolve_job_execution(
         return "SyntheticFull", "SyntheticFullSchedule"
     if scheduled_type == "Incremental":
         return "Incremental", "StandardIncremental"
-    active_match = schedule_today_matches_days(job, list(job.get("active_full_days") or []), now=current)
-    synthetic_match = schedule_today_matches_days(job, list(job.get("synthetic_full_days") or []), now=current)
+    active_match = schedules.schedule_today_matches_days(job, list(job.get("active_full_days") or []), now=current)
+    synthetic_match = schedules.schedule_today_matches_days(job, list(job.get("synthetic_full_days") or []), now=current)
     if active_match and synthetic_match:
         return "ActiveFull", "ActiveOverridesSynthetic"
     if active_match:
@@ -7059,7 +6187,7 @@ def bind_backup_parent(task: dict[str, Any]) -> dict[str, Any]:
 
 
 def _point_period_key(point: dict[str, Any], *, kind: str) -> str:
-    created = _parse_dt(restore_point_taken_at(point))
+    created = server_time._parse_dt(restore_point_taken_at(point))
     if kind == "weekly":
         iso_year, iso_week, _ = created.isocalendar()
         return f"{iso_year:04d}-W{iso_week:02d}"
@@ -7110,7 +6238,7 @@ def _apply_gfs_marks(points: list[dict[str, Any]], gfs: dict[str, Any], *, kept_
                 marked = [
                     item
                     for item in reversed(candidates)
-                    if item.get("recovered") and _parse_dt(restore_point_taken_at(item)) < kept_before
+                    if item.get("recovered") and server_time._parse_dt(restore_point_taken_at(item)) < kept_before
                 ]
             chosen.append((period_key, marked[0] if marked else candidates[-1]))
         chosen.sort(key=lambda item: item[0], reverse=True)
@@ -7403,13 +6531,6 @@ def _point_artifact_locations(point: dict[str, Any]) -> list[tuple[str, str]]:
     return locations
 
 
-POINT_MISSING = "missing"
-POINT_CHAIN_BROKEN = "chain_broken"
-POINT_DELETING = "deleting"
-POINT_CORRUPT = "corrupt"
-POINTS_LEAVING = frozenset({POINT_DELETING, deleted_backups.POINT_IN_BIN})
-
-
 def _missing_ancestor(point: dict[str, Any], by_id: dict[str, dict[str, Any]], gone: set[str], unknown: set[str]) -> str | None:
     seen: set[str] = set()
     parent_id = str(point.get("parent_point_id") or "")
@@ -7541,11 +6662,11 @@ def _retention_dates(points: list[dict[str, Any]]) -> dict[str, datetime]:
     descendants = _descendant_ids(points)
     dates: dict[str, datetime] = {}
     for point_id, point in by_id.items():
-        candidates = [_parse_dt(restore_point_taken_at(point))]
+        candidates = [server_time._parse_dt(restore_point_taken_at(point))]
         for child_id in descendants.get(point_id, set()):
             child = by_id.get(child_id)
             if child is not None:
-                candidates.append(_parse_dt(restore_point_taken_at(child)))
+                candidates.append(server_time._parse_dt(restore_point_taken_at(child)))
         dates[point_id] = min(candidates)
     return dates
 
@@ -7582,12 +6703,12 @@ def chain_clock_anomalies(chain_id: str) -> list[dict[str, Any]]:
     points = list(grouped_backup_points().get(str(chain_id or ""), []))
     if not points:
         return []
-    now = _now_utc()
+    now = server_time._now_utc()
     by_id = {str(point.get("id") or ""): point for point in points}
     anomalies: list[dict[str, Any]] = []
     for point in points:
         point_id = str(point.get("id") or "")
-        created = _parse_dt(point.get("created_at"))
+        created = server_time._parse_dt(point.get("created_at"))
         if created - now > CLOCK_SKEW_TOLERANCE:
             anomalies.append(
                 {
@@ -7600,7 +6721,7 @@ def chain_clock_anomalies(chain_id: str) -> list[dict[str, Any]]:
         parent = by_id.get(str(point.get("parent_point_id") or ""))
         if parent is None:
             continue
-        parent_created = _parse_dt(parent.get("created_at"))
+        parent_created = server_time._parse_dt(parent.get("created_at"))
         if parent_created - created > CLOCK_SKEW_TOLERANCE:
             anomalies.append(
                 {
@@ -7636,7 +6757,7 @@ def _point_object_lock(point: dict[str, Any], now: datetime) -> tuple[str, str] 
         return None
     stored_expiry = str(point.get("immutability_expires_at") or "").strip()
     try:
-        stored_until = _parse_dt(stored_expiry) if stored_expiry else None
+        stored_until = server_time._parse_dt(stored_expiry) if stored_expiry else None
     except (TypeError, ValueError):
         stored_until = None
     artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
@@ -7763,7 +6884,7 @@ def apply_retention_to_chain(
             clock_block,
         )
         return failures
-    now = _now_utc()
+    now = server_time._now_utc()
     retention_days = int(job.get("retention_days") or 0)
     cutoff = now - timedelta(days=retention_days)
     _apply_gfs_marks(points, dict(job.get("gfs") or {}), kept_before=cutoff)
@@ -7926,7 +7047,7 @@ def run_job_retention(job_id: str, *, dry_run: bool = False) -> dict[str, Any]:
     point the running backup chains onto cannot go from under it.
     """
     job = resolve_job(record_id=job_id)
-    _ensure(
+    common._ensure(
         job.get("job_type") in BACKUP_KEEPING_JOB_TYPES,
         422,
         "invalid_job",
@@ -7936,7 +7057,7 @@ def run_job_retention(job_id: str, *, dry_run: bool = False) -> dict[str, Any]:
         str(task.get("resource_external_id") or "")
         for task in catalog_records(TASKS)
         if str(task.get("job_id") or "") == str(job["id"])
-        and _session_state(task) in {"queued", "running", "stopping"}
+        and common._session_state(task) in {"queued", "running", "stopping"}
     }
     chains = []
     for vm_id, repository_id in _job_chains(str(job["id"])):
@@ -7946,7 +7067,7 @@ def run_job_retention(job_id: str, *, dry_run: bool = False) -> dict[str, Any]:
             report["points"] = len(_points_for_job_vm_repo(str(job["id"]), vm_id, repository_id))
         else:
             apply_retention_to_chain(job, vm_id=vm_id, repository_id=repository_id, report=report, dry_run=dry_run)
-        report["repository_name"] = _repository_name_for(str(repository_id or "")) if repository_id else None
+        report["repository_name"] = common._repository_name_for(str(repository_id or "")) if repository_id else None
         report["kept"] = report["points"] - len(report["removed"])
         chains.append(report)
     summary = {
@@ -7986,19 +7107,6 @@ def _append_task_log(task: dict[str, Any], *, level: str, message: str, componen
     task["logs"] = logs
 
 
-def _session_state(task: dict[str, Any]) -> str:
-    raw = str(task.get("status") or "queued").lower()
-    if raw == "cancelled":
-        return "canceled"
-    if raw == "pending":
-        return "queued"
-    if raw in SESSION_STATES:
-        return raw
-    if raw in {"done", "success"}:
-        return "completed"
-    return raw or "queued"
-
-
 def _session_vm_names(task: dict[str, Any]) -> tuple[str | None, str | None]:
     """The VM a session acts on, and (restores only) the VM it came from.
 
@@ -8016,15 +7124,6 @@ def _session_vm_names(task: dict[str, Any]) -> tuple[str | None, str | None]:
         source = str(parameters.get("source_vm_name") or "").strip() or None
         return target or source, source
     return str(parameters.get("vm_name") or "").strip() or None, None
-
-
-def _current_name(catalog: dict[str, dict[str, Any]], record_id: str | None) -> str | None:
-    record = catalog.get(record_id) if record_id else None
-    return str(record.get("name") or "") or None if isinstance(record, dict) else None
-
-
-def _repository_name_for(repository_id: str) -> str | None:
-    return _current_name(REPOSITORIES, repository_id)
 
 
 def _replication_report(task: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
@@ -8053,15 +7152,15 @@ def _synthetic_full_report(result: dict[str, Any]) -> dict[str, Any] | None:
     target_id = str(result.get("repository_id") or "")
     source_id = str(result.get("source_repository_id") or "") or target_id
     return {
-        "merged_from": _safe_int(result.get("merged_from")),
+        "merged_from": common._safe_int(result.get("merged_from")),
         "merged_restore_point_ids": list(merged_ids) if isinstance(merged_ids, list) else [],
         "source_repository_id": source_id or None,
-        "source_repository_name": _repository_name_for(source_id),
+        "source_repository_name": common._repository_name_for(source_id),
         "target_repository_id": target_id or None,
-        "target_repository_name": _repository_name_for(target_id),
-        "disk_count": _safe_int(result.get("disk_count")),
-        "logical_bytes": _safe_int(result.get("logical_bytes")),
-        "stored_bytes": _safe_int(result.get("transferred_bytes")),
+        "target_repository_name": common._repository_name_for(target_id),
+        "disk_count": common._safe_int(result.get("disk_count")),
+        "logical_bytes": common._safe_int(result.get("logical_bytes")),
+        "stored_bytes": common._safe_int(result.get("transferred_bytes")),
     }
 
 
@@ -8105,7 +7204,7 @@ def session_to_dto(task: dict[str, Any], *, include_logs: bool = True) -> dict[s
     finished_at, message = _session_end(task, result)
     dto: dict[str, Any] = {
         "id": task.get("id"),
-        "state": _session_state(task),
+        "state": common._session_state(task),
         "type": session_type_of(task),
         "job": job_dto,
         "vm_id": task.get("resource_external_id") if str(task.get("resource_type") or "") == "virtual_machine" else None,
@@ -8134,7 +7233,7 @@ def session_to_dto(task: dict[str, Any], *, include_logs: bool = True) -> dict[s
         "errors": error
         or (
             [{"message": message, **({"detail": result["detail"]} if result.get("detail") else {})}]
-            if message and _session_state(task) == "failed"
+            if message and common._session_state(task) == "failed"
             else []
         ),
         "warnings": task.get("warnings") if isinstance(task.get("warnings"), list) else [],
@@ -8205,7 +7304,7 @@ def list_sessions(
 ) -> list[dict[str, Any]]:
     tasks = catalog_records(TASKS)
     if session_type:
-        _ensure(
+        common._ensure(
             session_type in SESSION_TYPES,
             422,
             "invalid_argument",
@@ -8248,7 +7347,7 @@ def _started_after(session: dict[str, Any], cutoff: datetime) -> bool:
     otherwise show is the one failure mode worse than sending too many.
     """
     try:
-        return _parse_dt(session.get("started_at")) >= cutoff
+        return server_time._parse_dt(session.get("started_at")) >= cutoff
     except (TypeError, ValueError):
         return True
 
@@ -8278,7 +7377,7 @@ def list_sessions_page(
     """
     sessions = list_sessions(job_name=job_name, session_type=session_type, run_id=run_id, include_logs=False)
     if since:
-        cutoff = _parse_dt(since)
+        cutoff = server_time._parse_dt(since)
         sessions = [session for session in sessions if _started_after(session, cutoff)]
 
     total = len(sessions)
@@ -8310,12 +7409,12 @@ def list_sessions_page(
 
 
 def get_session(session_id: str) -> dict[str, Any]:
-    task = _find_by_id(catalog_records(TASKS), session_id, label="Session")
+    task = common._find_by_id(catalog_records(TASKS), session_id, label="Session")
     return session_to_dto(task)
 
 
 def get_session_log(session_id: str) -> dict[str, Any]:
-    task = _find_by_id(catalog_records(TASKS), session_id, label="Session")
+    task = common._find_by_id(catalog_records(TASKS), session_id, label="Session")
     return {
         "id": task.get("id"),
         "logs": task.get("logs") if isinstance(task.get("logs"), list) else [],
@@ -8329,11 +7428,11 @@ _TERMINAL_SESSION_STATES = {"completed", "failed", "stopped", "canceled"}
 def _session_end(task: dict[str, Any], result: dict[str, Any]) -> tuple[Any, Any]:
     finished_at = result.get("finished_at")
     message = result.get("message")
-    if _session_state(task) not in _TERMINAL_SESSION_STATES:
+    if common._session_state(task) not in _TERMINAL_SESSION_STATES:
         return finished_at, message
     if not finished_at and task.get("updated_at"):
         try:
-            finished_at = _parse_dt(task.get("updated_at")).isoformat()
+            finished_at = server_time._parse_dt(task.get("updated_at")).isoformat()
         except ValueError:
             finished_at = task.get("updated_at")
     logs = task.get("logs") if isinstance(task.get("logs"), list) else []
@@ -8345,8 +7444,8 @@ def _session_end(task: dict[str, Any], result: dict[str, Any]) -> tuple[Any, Any
 
 
 def stop_session(session_id: str, *, force: bool = False) -> dict[str, Any]:
-    task = _find_by_id(catalog_records(TASKS), session_id, label="Session")
-    current_state = _session_state(task)
+    task = common._find_by_id(catalog_records(TASKS), session_id, label="Session")
+    current_state = common._session_state(task)
     if current_state in _TERMINAL_SESSION_STATES:
         return {
             "id": task["id"],
@@ -8372,7 +7471,7 @@ def stop_session(session_id: str, *, force: bool = False) -> dict[str, Any]:
     persist_task(task)
     return {
         "id": task["id"],
-        "state": _session_state(task),
+        "state": common._session_state(task),
         "message": "Stop requested",
     }
 
@@ -8495,7 +7594,7 @@ def _pending_deletion_summary(points: list[dict[str, Any]]) -> dict[str, Any] | 
     if not pending:
         return None
     lock_dates = [
-        _parse_dt(str(point.get("immutability_expires_at")))
+        server_time._parse_dt(str(point.get("immutability_expires_at")))
         for point in pending
         if str(point.get("immutability_expires_at") or "").strip()
     ]
@@ -8681,7 +7780,7 @@ def _finalize_backup_tree_node(node: dict[str, Any]) -> dict[str, Any]:
     if candidates:
         latest_candidate = max(
             candidates,
-            key=lambda candidate: _sort_key(candidate["point"]),
+            key=lambda candidate: common._sort_key(candidate["point"]),
         )
         node["_restore_candidate"] = latest_candidate
         node["latest_restore_point"] = latest_candidate["summary"]
@@ -8731,7 +7830,7 @@ def list_backup_tree() -> list[dict[str, Any]]:
         if not restore_points:
             continue
 
-        restore_points.sort(key=_sort_key, reverse=True)
+        restore_points.sort(key=common._sort_key, reverse=True)
         latest_point = restore_points[0]
         repository_id = str(chain.get("repository", {}).get("id") or chain.get("repository_id") or latest_point.get("repository_id") or "") or None
         repository_name = str(chain.get("repository", {}).get("name") or chain.get("repository_name") or latest_point.get("repository_name") or "") or None
@@ -9336,7 +8435,7 @@ def _record_job_verify(job_id: str, run: dict[str, Any]) -> None:
 
 def run_job_verify(job_id: str, *, trigger: str = "schedule") -> dict[str, Any] | None:
     job = resolve_job(record_id=job_id)
-    _ensure(
+    common._ensure(
         job.get("job_type") in BACKUP_KEEPING_JOB_TYPES,
         422,
         "invalid_job",
@@ -9467,7 +8566,7 @@ def verify_backup_chain_request(
     return {
         "id": backup_id,
         "session_id": task_id,
-        "state": _session_state(task),
+        "state": common._session_state(task),
         "result": "running",
         "checked_restore_points": 0,
         "checked_artifacts": 0,
@@ -9549,11 +8648,6 @@ def _run_delete_session(
     return report
 
 
-# Sessions that read a restore point's chain while they are active: restores, and file-level restore sessions while
-# they are open.
-CHAIN_READER_TYPES = {"restore": "Restore session", "file_browse": "File-level restore session"}
-
-
 def _sessions_reading_chain(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The restore and file-level restore sessions that are active for a restore point of the chain these points
     make up: the chain must keep its data until they have finished."""
@@ -9563,7 +8657,7 @@ def _sessions_reading_chain(points: list[dict[str, Any]]) -> list[dict[str, Any]
         for task in catalog_records(TASKS)
         if isinstance(task, dict)
         and str(task.get("task_type") or "") in CHAIN_READER_TYPES
-        and _session_state(task) in _ACTIVE_SESSION_STATES
+        and common._session_state(task) in _ACTIVE_SESSION_STATES
         and str((task.get("parameters") if isinstance(task.get("parameters"), dict) else {}).get("point_id") or "")
         in point_ids
     ]
@@ -9572,7 +8666,7 @@ def _sessions_reading_chain(points: list[dict[str, Any]]) -> list[dict[str, Any]
 def _ensure_chain_not_read(points: list[dict[str, Any]], backup_id: str, segment_id: str | None) -> None:
     what = "segment" if segment_id is not None else "chain"
     reading = replication_service.sessions_reading(str(points[0].get("job_id") or ""), str(points[0].get("vm_id") or ""))
-    _ensure(
+    common._ensure(
         not reading,
         409,
         "backup_chain_in_use",
@@ -9622,7 +8716,7 @@ def delete_backup_chain_request(
     return {
         "id": backup_id,
         "session_id": task_id,
-        "state": _session_state(task),
+        "state": common._session_state(task),
         "deleted": False,
         "restore_point_count": len(points),
         "artifacts_removed": False,
@@ -9634,7 +8728,7 @@ def _point_repository_holds_immutable_backups(point: dict[str, Any]) -> bool:
     if not repository_id:
         return False
     try:
-        repository = _find_by_id(catalog_records(REPOSITORIES), repository_id, label="Repository")
+        repository = common._find_by_id(catalog_records(REPOSITORIES), repository_id, label="Repository")
     except ApiError:
         return False
     if not is_s3_repository(repository):
@@ -9752,7 +8846,7 @@ def _mark_for_deletion(point_ids: list[str]) -> str | None:
         expires_at = str(marked.get("immutability_expires_at") or "").strip()
         try:
             if expires_at:
-                lock_dates.append(_parse_dt(expires_at))
+                lock_dates.append(server_time._parse_dt(expires_at))
         except (TypeError, ValueError):
             continue
     return max(lock_dates).isoformat() if lock_dates else None
@@ -9787,7 +8881,7 @@ def _deleting_point_message(point: dict[str, Any]) -> str:
 
 def _deletion_due(point: dict[str, Any], now: datetime) -> bool:
     try:
-        return _parse_dt(str(point.get("immutability_expires_at") or "")) <= now
+        return server_time._parse_dt(str(point.get("immutability_expires_at") or "")) <= now
     except (TypeError, ValueError):
         return True
 
@@ -9801,7 +8895,7 @@ def sweep_deletions() -> None:
 
 
 def retry_pending_deletions(now: datetime | None = None) -> int:
-    current = now or _now_utc()
+    current = now or server_time._now_utc()
     removed = 0
     for chain_id, points in grouped_backup_points().items():
         pending = [point for point in points if point.get("status") == POINT_DELETING]
@@ -9930,7 +9024,7 @@ def undelete_backup_chain(backup_id: str, *, segment_id: str | None = None) -> d
             binned = next(
                 (segment for segment in _segment_points(binned) if str(segment[0].get("id") or "") == segment_id), []
             )
-        _ensure(
+        common._ensure(
             bool(binned),
             409,
             "backup_not_in_recycle_bin",
@@ -9944,7 +9038,7 @@ def undelete_backup_chain(backup_id: str, *, segment_id: str | None = None) -> d
             segment_id=segment_id,
         )
         conflicts = _undelete_conflicts(points, binned)
-        _ensure(
+        common._ensure(
             not conflicts,
             409,
             "backup_undelete_conflict",
@@ -9968,7 +9062,7 @@ def undelete_backup_chain(backup_id: str, *, segment_id: str | None = None) -> d
 
 
 def purge_recycle_bin(now: datetime | None = None) -> int:
-    moment = now or _now_utc()
+    moment = now or server_time._now_utc()
     due: dict[str, set[str]] = {}
     for chain_id, points in grouped_backup_points().items():
         for point in points:
@@ -10353,7 +9447,7 @@ def _imported_parent_point(
     repository: dict[str, Any], session: _ImportSession, vm_id: str, found: dict[str, _ImportSession]
 ) -> dict[str, Any]:
     parent_folder = _manifest_parent_folder(repository, session) or _previous_session_in_chain(repository, session, found)
-    _ensure(
+    common._ensure(
         bool(parent_folder),
         422,
         "invalid_import",
@@ -10455,7 +9549,7 @@ def import_backup_request(*, path_value: str, repo_name: str | None = None, repo
 
     repository = stored_repository(name=repo_name, record_id=repo_id)
     abr_path, label = _import_location(repository, path_value)
-    _ensure(
+    common._ensure(
         is_s3_repository(repository) or Path(abr_path).exists(),
         404,
         "import_path_not_found",
@@ -10463,7 +9557,7 @@ def import_backup_request(*, path_value: str, repo_name: str | None = None, repo
         path=label,
     )
     sessions = _sessions_under(repository, abr_path, label)
-    _ensure(
+    common._ensure(
         bool(sessions),
         422,
         "invalid_import",
@@ -10826,55 +9920,6 @@ def list_restore_points(
     return [restore_point_to_dto(point) for point in points]
 
 
-def _safe_int(value: Any) -> int | None:
-    if value in (None, ""):
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _capacity_bytes_from_disk_entry(disk: dict[str, Any]) -> int | None:
-    direct = _safe_int(disk.get("capacity_bytes"))
-    if direct is not None and direct >= 0:
-        return direct
-
-    # "capacity_gb" is vCenter's field name; "size_gb" is what the generic /
-    # simulated hypervisor discovery uses for the same value.
-    capacity_gb = disk.get("capacity_gb", disk.get("size_gb"))
-    if capacity_gb not in (None, ""):
-        try:
-            return int(float(capacity_gb) * 1024 * 1024 * 1024)
-        except (TypeError, ValueError):
-            return None
-
-    capacity_mb = disk.get("capacity_mb")
-    if capacity_mb not in (None, ""):
-        try:
-            return int(float(capacity_mb) * 1024 * 1024)
-        except (TypeError, ValueError):
-            return None
-    return None
-
-
-_PLATFORM_LABELS = {"vsphere": "VMware", "hyper-v": "Hyper-V", "proxmox-ve": "Proxmox VE", "xcp-ng": "XCP-ng"}
-_POINT_KIND_TO_INVENTORY_TYPE = {"vcenter": "vsphere", "hyper-v": "hyper-v", "proxmox-ve": "proxmox-ve"}
-
-
-def _point_inventory_type(point: dict[str, Any]) -> str | None:
-    kind = str(point.get("hypervisor_kind") or "").strip().lower()
-    return _POINT_KIND_TO_INVENTORY_TYPE.get(kind)
-
-
-def _point_platform_label(point: dict[str, Any]) -> str:
-    return _PLATFORM_LABELS.get(_point_inventory_type(point) or "", "source platform")
-
-
-def _inventory_platform_label(inventory: dict[str, Any]) -> str:
-    return _PLATFORM_LABELS.get(inventory_type_from_record(inventory), str(inventory.get("type") or "another platform"))
-
-
 def _target_inventory_unavailable(inventory: dict[str, Any]) -> ApiError:
     name = inventory.get("name") or inventory.get("id")
     recorded = inventory.get("status_error")
@@ -10893,66 +9938,6 @@ def _target_inventory_unavailable(inventory: dict[str, Any]) -> ApiError:
         inventory_id=inventory.get("id"),
         error=reason,
     )
-
-
-def _restore_target_kind_matches(point: dict[str, Any], inventory: dict[str, Any]) -> bool:
-    """A restore point goes back to the platform it came from: nothing here
-    converts a VM between hypervisors. Points of unknown origin (imported,
-    mock) keep the old behaviour and may go anywhere except Hyper-V, whose
-    restore needs a Hyper-V manifest."""
-    expected = _point_inventory_type(point)
-    actual = inventory_type_from_record(inventory)
-    if expected:
-        return actual == expected
-    return actual != "hyper-v"
-
-
-_CSV_PATH = re.compile(r"^([A-Za-z]:\\ClusterStorage\\[^\\]+)(?:\\(.*))?$", re.IGNORECASE)
-_DRIVE_PATH = re.compile(r"^([A-Za-z]:)(?:\\(.*))?$")
-_UNC_PATH = re.compile(r"^(\\\\[^\\]+\\[^\\]+)(?:\\(.*))?$")
-# A Proxmox VE volume ID: a storage of two characters or more, which a Windows drive letter is not, and its volume.
-_PVE_VOLUME = re.compile(r"^([A-Za-z][A-Za-z0-9_.-]*[A-Za-z0-9]):([^/\\:]\S*)$")
-
-
-def _parse_windows_storage_path(raw: str) -> tuple[str | None, str | None, str | None]:
-    """A Hyper-V disk path as (datastore, folder, file name): the datastore is
-    the Cluster Shared Volume, drive or share the file lives on, which is
-    what Hyper-V hosts report as their storage."""
-    value = raw.replace("/", "\\")
-    for pattern in (_CSV_PATH, _UNC_PATH, _DRIVE_PATH):
-        match = pattern.match(value)
-        if not match:
-            continue
-        datastore = match.group(1)
-        if pattern is not _UNC_PATH:
-            datastore = datastore[0].upper() + datastore[1:]
-        rest = (match.group(2) or "").strip("\\")
-        if not rest:
-            return datastore, None, None
-        parts = rest.split("\\")
-        folder = "\\".join(parts[:-1]) or None
-        return datastore, folder, parts[-1] or None
-    return None, None, None
-
-
-def _parse_datastore_path_parts(datastore_path: str | None) -> tuple[str | None, str | None, str | None]:
-    raw = str(datastore_path or "").strip()
-    volume = _PVE_VOLUME.match(raw)
-    if volume:
-        return volume.group(1), None, volume.group(2)
-    if not raw.startswith("["):
-        return _parse_windows_storage_path(raw) if raw else (None, None, None)
-    if "]" not in raw:
-        return None, None, None
-    datastore, relative_path = raw.split("]", 1)
-    datastore_name = datastore[1:].strip() or None
-    relative = relative_path.strip()
-    if not relative:
-        return datastore_name, None, None
-    folder = str(Path(relative).parent)
-    if folder == ".":
-        folder = ""
-    return datastore_name, folder or None, Path(relative).name or None
 
 
 def _load_restore_manifest_record(point: dict[str, Any]) -> dict[str, Any]:
@@ -11044,8 +10029,8 @@ def _source_network_fallbacks(manifest_vm_config: dict[str, Any], discovered_nic
 
 def _preserve_mac_problem(point: dict[str, Any], manifest: dict[str, Any]) -> str | None:
     point_id = str(point.get("id") or "")
-    if _point_inventory_type(point) != "vsphere":
-        return f"Keeping the MAC addresses is not supported for {_point_platform_label(point)} restore points yet"
+    if vm_platforms._point_inventory_type(point) != "vsphere":
+        return f"Keeping the MAC addresses is not supported for {vm_platforms._point_platform_label(point)} restore points yet"
     vm_config = manifest.get("vm_config") if isinstance(manifest.get("vm_config"), dict) else {}
     adapters = [adapter for adapter in vm_config.get("network_adapters") or [] if isinstance(adapter, dict)]
     if not adapters:
@@ -11114,7 +10099,7 @@ def _build_restore_source_vm(point: dict[str, Any], manifest: dict[str, Any]) ->
         discovered_payload = discovered.get("payload") if isinstance(discovered, dict) and isinstance(discovered.get("payload"), dict) else {}
         effective_path = datastore_path or str(discovered_payload.get("datastore_path") or "").strip() or None
         host_bytes = _restore_disk_host_bytes(artifact_disks, disk_entry)
-        datastore_name, folder_name, _filename = _parse_datastore_path_parts(effective_path)
+        datastore_name, folder_name, _filename = vm_platforms._parse_datastore_path_parts(effective_path)
         if original_datastore is None and datastore_name:
             original_datastore = datastore_name
         if original_folder is None and folder_name:
@@ -11123,7 +10108,7 @@ def _build_restore_source_vm(point: dict[str, Any], manifest: dict[str, Any]) ->
             {
                 "id": _source_disk_id(vm_id, index, disk_entry, discovered),
                 "label": str(disk_entry.get("disk_label") or (discovered or {}).get("name") or f"Hard disk {index}"),
-                "capacity_bytes": _capacity_bytes_from_disk_entry(disk_entry) or _capacity_bytes_from_disk_entry(discovered_payload),
+                "capacity_bytes": vm_platforms._capacity_bytes_from_disk_entry(disk_entry) or vm_platforms._capacity_bytes_from_disk_entry(discovered_payload),
                 "used_bytes": host_bytes or _restore_disk_used_bytes(manifest, disk_entry),
                 "used_bytes_on_host": bool(host_bytes),
                 "provisioning": str(disk_entry.get("source_disk_type_name") or discovered_payload.get("source_disk_type_name") or "").strip() or None,
@@ -11151,10 +10136,10 @@ def _build_restore_source_vm(point: dict[str, Any], manifest: dict[str, Any]) ->
         "guest_id": str(manifest_vm_config.get("guest_id") or "").strip() or None,
         "guest_os": str(manifest_vm_config.get("guest_os") or vm_payload.get("guest_os") or "").strip() or None,
         "firmware": firmware,
-        "cpu_count": _safe_int(manifest_vm_config.get("num_cpu")) or _safe_int(vm_payload.get("num_cpu")) or _safe_int(vm_payload.get("vcpus")),
-        "cores_per_socket": _safe_int(manifest_vm_config.get("cores_per_socket")),
+        "cpu_count": common._safe_int(manifest_vm_config.get("num_cpu")) or common._safe_int(vm_payload.get("num_cpu")) or common._safe_int(vm_payload.get("vcpus")),
+        "cores_per_socket": common._safe_int(manifest_vm_config.get("cores_per_socket")),
         "tpm_enabled": manifest_vm_config.get("tpm_enabled") if isinstance(manifest_vm_config.get("tpm_enabled"), bool) else None,
-        "memory_mb": _safe_int(manifest_vm_config.get("memory_mb")) or _safe_int(vm_payload.get("memory_mb")),
+        "memory_mb": common._safe_int(manifest_vm_config.get("memory_mb")) or common._safe_int(vm_payload.get("memory_mb")),
         "original_host": host_name,
         "original_datastore": original_datastore,
         "folder": str(manifest_vm_config.get("folder") or vm_payload.get("folder") or original_folder or "").strip() or None,
@@ -11251,12 +10236,12 @@ def _build_restore_target_datastores(inventory_id: str) -> list[dict[str, Any]]:
                 entry["inactive_host_ids"].append(host_id)
             if isinstance(capacity, dict):
                 if entry["capacity_bytes"] is None and capacity.get("capacity_bytes") is not None:
-                    entry["capacity_bytes"] = _safe_int(capacity.get("capacity_bytes"))
+                    entry["capacity_bytes"] = common._safe_int(capacity.get("capacity_bytes"))
                 if capacity.get("free_bytes") is not None:
                     # A shared datastore's free space can drift slightly between
                     # hosts' cached views of it — take the most recently seen
                     # host's figure rather than freezing on the first.
-                    entry["free_bytes"] = _safe_int(capacity.get("free_bytes"))
+                    entry["free_bytes"] = common._safe_int(capacity.get("free_bytes"))
     return sorted(datastore_index.values(), key=lambda item: (str(item.get("name") or "").lower(), str(item.get("id") or "")))
 
 
@@ -11355,7 +10340,7 @@ def get_restore_context(restore_point_id: str) -> dict[str, Any]:
     point = _resolve_restore_source_point({"point_id": restore_point_id})
     manifest = _load_restore_manifest_record(point)
     source_vm = _build_restore_source_vm(point, manifest)
-    inventories = [item for item in list_inventory_records() if _restore_target_kind_matches(point, item)]
+    inventories = [item for item in list_inventory_records() if vm_platforms._restore_target_kind_matches(point, item)]
     target_inventories = [
         {
             "id": str(item.get("id") or ""),
@@ -11513,9 +10498,9 @@ def get_restore_context(restore_point_id: str) -> dict[str, Any]:
 
 def _resolve_restore_target_datastore(inventory_id: str, datastore_identifier: str, *, host: dict[str, Any]) -> dict[str, Any]:
     identifier = str(datastore_identifier or "").strip()
-    _ensure(bool(identifier), 422, "invalid_restore", "Restore target datastore is required")
+    common._ensure(bool(identifier), 422, "invalid_restore", "Restore target datastore is required")
     host_payload = host.get("payload") if isinstance(host.get("payload"), dict) else {}
-    _ensure(
+    common._ensure(
         str(host_payload.get("status") or "").strip().lower() != "unavailable",
         409,
         "host_unavailable",
@@ -11528,7 +10513,7 @@ def _resolve_restore_target_datastore(inventory_id: str, datastore_identifier: s
         datastore_name = str(datastore.get("name") or "")
         if identifier == datastore_id or identifier.lower() == datastore_name.lower():
             host_id = str(host.get("external_id") or host.get("name") or "")
-            _ensure(
+            common._ensure(
                 host_id in set(datastore.get("host_ids") or []),
                 404,
                 "datastore_not_found",
@@ -11536,7 +10521,7 @@ def _resolve_restore_target_datastore(inventory_id: str, datastore_identifier: s
                 host=host.get("name"),
                 datastore=identifier,
             )
-            _ensure(
+            common._ensure(
                 host_id not in set(datastore.get("inactive_host_ids") or []),
                 409,
                 "datastore_inactive",
@@ -11572,7 +10557,7 @@ def _restore_disk_host_bytes(artifact_disks: list[Any], disk_entry: dict[str, An
         if isinstance(disk, dict) and slot and str(disk.get("slot") or disk.get("disk_label") or "").strip() == slot
     ]
     for disk in (*recorded, disk_entry):
-        allocated = _safe_int(disk.get("allocated_bytes"))
+        allocated = common._safe_int(disk.get("allocated_bytes"))
         if allocated:
             return allocated
     return None
@@ -11586,7 +10571,7 @@ def _restore_disk_used_bytes(manifest: dict[str, Any], disk_entry: dict[str, Any
     )
     if not holds_whole_disk:
         return None
-    used = _safe_int(disk_entry.get("logical_bytes"))
+    used = common._safe_int(disk_entry.get("logical_bytes"))
     return used if used is not None and used >= 0 else None
 
 
@@ -11620,16 +10605,16 @@ def _ensure_restore_target_capacity(
         if _restore_disk_target_is_thin(disk, disk_provisioning):
             thin_target = True
             host_measured = host_measured or bool(disk.get("used_bytes_on_host"))
-            requirements.append(_safe_int(disk.get("used_bytes")))
+            requirements.append(common._safe_int(disk.get("used_bytes")))
         else:
-            requirements.append(_safe_int(disk.get("capacity_bytes")))
+            requirements.append(common._safe_int(disk.get("capacity_bytes")))
     required = (
         sum(requirements) if requirements and all(value is not None for value in requirements) else None
     )
     second_copy = restore_mode == "in_place" and not original_removed_first
     required_total = None if required is None else required * (2 if second_copy else 1)
-    free_bytes = _safe_int(datastore.get("free_bytes"))
-    _ensure(
+    free_bytes = common._safe_int(datastore.get("free_bytes"))
+    common._ensure(
         required_total is None or free_bytes is None or free_bytes >= required_total,
         409,
         "insufficient_datastore_space",
@@ -11660,7 +10645,7 @@ def _ensure_restore_target_capacity(
 
 
 def _source_disk_datastore(disk: dict[str, Any]) -> str:
-    datastore_name, _folder, _filename = _parse_datastore_path_parts(disk.get("datastore_path"))
+    datastore_name, _folder, _filename = vm_platforms._parse_datastore_path_parts(disk.get("datastore_path"))
     return str(datastore_name or "").strip()
 
 
@@ -11673,7 +10658,7 @@ def _collect_restore_mapping(
     for existing_source, existing_target in mappings.items():
         if not same(existing_source, source):
             continue
-        _ensure(
+        common._ensure(
             same(existing_target, target),
             422,
             "invalid_restore",
@@ -11701,7 +10686,7 @@ def _parse_restore_identifier_map(value: Any, *, flag: str, source_key: str, tar
             left, separator, right = text.partition("=")
             if separator != "=":
                 left, separator, right = text.partition(":")
-            _ensure(separator in {"=", ":"} and bool(left.strip()) and bool(right.strip()), 422, "invalid_restore", form, value=text)
+            common._ensure(separator in {"=", ":"} and bool(left.strip()) and bool(right.strip()), 422, "invalid_restore", form, value=text)
             pairs.append((left, right))
     else:
         raise api_error(422, "invalid_restore", form)
@@ -11709,7 +10694,7 @@ def _parse_restore_identifier_map(value: Any, *, flag: str, source_key: str, tar
     for source, target in pairs:
         source_text = str(source or "").strip()
         target_text = str(target or "").strip()
-        _ensure(bool(source_text) and bool(target_text), 422, "invalid_restore", form)
+        common._ensure(bool(source_text) and bool(target_text), 422, "invalid_restore", form)
         _collect_restore_mapping(mappings, source_text, target_text, flag=flag)
     return mappings
 
@@ -11739,7 +10724,7 @@ def _resolve_restore_disk_placement(
     )
     if not overrides:
         return [], {}
-    _ensure(
+    common._ensure(
         restore_mode != "in_place",
         422,
         "invalid_restore",
@@ -11755,7 +10740,7 @@ def _resolve_restore_disk_placement(
     resolved: dict[str, dict[str, Any]] = {}
     for requested_disk, target_identifier in overrides.items():
         position = position_by_identifier.get(requested_disk.lower())
-        _ensure(
+        common._ensure(
             position is not None,
             422,
             "invalid_restore",
@@ -11816,7 +10801,7 @@ def _resolve_restore_nic_network_mappings(
     mappings: list[dict[str, Any]] = []
     for requested_nic, target_identifier in overrides.items():
         nic = nic_by_identifier.get(requested_nic.lower())
-        _ensure(
+        common._ensure(
             nic is not None,
             422,
             "invalid_restore",
@@ -11854,7 +10839,7 @@ def _resolve_restore_datastore_placement(
 
     overrides = _parse_restore_datastore_map(requested)
     if restore_mode == "in_place":
-        _ensure(
+        common._ensure(
             not overrides,
             422,
             "invalid_restore",
@@ -11865,7 +10850,7 @@ def _resolve_restore_datastore_placement(
     by_lowercase = {name.lower(): name for name in source_names}
     for requested_source, target_identifier in overrides.items():
         source_name = by_lowercase.get(requested_source.lower(), "")
-        _ensure(
+        common._ensure(
             bool(source_name),
             422,
             "invalid_restore",
@@ -11897,7 +10882,7 @@ def _resolve_restore_target_network(
         network_id = str(network.get("id") or "")
         network_name = str(network.get("name") or "")
         if identifier == network_id or identifier.lower() == network_name.lower():
-            _ensure(
+            common._ensure(
                 _restore_network_available_on_host(network, host_id),
                 404,
                 "network_not_found",
@@ -12072,14 +11057,14 @@ def _resolve_restore_network_selection(
             target_network_id = str(entry.get("target_network_id") or "").strip()
             if not source_nic_id and not target_network_id:
                 continue
-            _ensure(bool(source_nic_id and target_network_id), 422, "invalid_restore", "Each network mapping requires source_nic_id and target_network_id")
+            common._ensure(bool(source_nic_id and target_network_id), 422, "invalid_restore", "Each network mapping requires source_nic_id and target_network_id")
             _collect_restore_mapping(requested_targets, source_nic_id, target_network_id, flag="--nic-network")
             position, source_nic = source_index.get(source_nic_id) or (None, None)
-            _ensure(source_nic is not None, 422, "invalid_restore", "Source network adapter not found", source_nic_id=source_nic_id)
+            common._ensure(source_nic is not None, 422, "invalid_restore", "Source network adapter not found", source_nic_id=source_nic_id)
             source_network = str(source_nic.get("source_network") or "").strip()
-            _ensure(bool(source_network), 422, "invalid_restore", "Source network adapter is missing a source network", source_nic_id=source_nic_id)
+            common._ensure(bool(source_network), 422, "invalid_restore", "Source network adapter is missing a source network", source_nic_id=source_nic_id)
             target_network = target_network_ids.get(target_network_id)
-            _ensure(
+            common._ensure(
                 target_network is not None or target_network_id not in off_host_ids,
                 404,
                 "network_not_found",
@@ -12088,7 +11073,7 @@ def _resolve_restore_network_selection(
                 host=(host or {}).get("name"),
                 inventory_id=target_inventory_id,
             )
-            _ensure(
+            common._ensure(
                 target_network is not None,
                 404,
                 "network_not_found",
@@ -12123,7 +11108,7 @@ def _resolve_restore_network_selection(
             for position, item in enumerate(source_nics)
             if str(item.get("source_network") or "").strip() and position not in adapter_targets
         ]
-        _ensure(not missing or not target_networks, 422, "invalid_restore", "Network mappings are required for all source adapters", adapters=missing)
+        common._ensure(not missing or not target_networks, 422, "invalid_restore", "Network mappings are required for all source adapters", adapters=missing)
         return resolved, [adapter_targets[position] for position in sorted(adapter_targets)]
 
     if legacy:
@@ -12136,7 +11121,7 @@ def _resolve_restore_network_selection(
             **legacy,
         }
         missing = [source_network for source_network in source_networks if source_network not in legacy]
-        _ensure(not missing or not target_networks, 422, "invalid_restore", "Network mappings are required for all source adapters", networks=missing)
+        common._ensure(not missing or not target_networks, 422, "invalid_restore", "Network mappings are required for all source adapters", networks=missing)
         return legacy, []
 
     automatic = {
@@ -12145,7 +11130,7 @@ def _resolve_restore_network_selection(
         if source_network in target_network_names
     }
     missing = [source_network for source_network in source_networks if source_network and source_network not in automatic]
-    _ensure(not missing or not target_networks, 422, "invalid_restore", "Network mappings are required for the selected restore target", networks=missing)
+    common._ensure(not missing or not target_networks, 422, "invalid_restore", "Network mappings are required for the selected restore target", networks=missing)
     return automatic, []
 
 
@@ -12161,7 +11146,7 @@ def _ensure_restore_network_map_targets(
     source_network_set = set(source_networks)
     target_network_names = {str(item.get("name") or "") for item in target_networks}
     for source_network, target_network_name in legacy.items():
-        _ensure(
+        common._ensure(
             source_network in source_network_set,
             422,
             "invalid_restore",
@@ -12210,7 +11195,7 @@ def _parse_restore_network_map(value: Any) -> dict[str, str]:
             left, separator, right = text.partition(":")
         source_name = left.strip()
         target_name = right.strip()
-        _ensure(
+        common._ensure(
             separator in {"=", ":"} and bool(source_name) and bool(target_name),
             422,
             "invalid_restore",
@@ -12236,7 +11221,7 @@ def _parse_restore_datastore_map(value: Any) -> dict[str, str]:
             left, separator, right = text.partition("=")
             if separator != "=":
                 left, separator, right = text.partition(":")
-            _ensure(
+            common._ensure(
                 separator in {"=", ":"} and bool(left.strip()) and bool(right.strip()),
                 422,
                 "invalid_restore",
@@ -12255,7 +11240,7 @@ def _parse_restore_datastore_map(value: Any) -> dict[str, str]:
     for source, target in pairs:
         source_name = str(source or "").strip()
         target_name = str(target or "").strip()
-        _ensure(
+        common._ensure(
             bool(source_name) and bool(target_name),
             422,
             "invalid_restore",
@@ -12301,7 +11286,7 @@ def restore_vm_list(*, inventory_name: str | None = None) -> list[dict[str, Any]
 
 
 def restore_point_list(vm_id: str) -> list[dict[str, Any]]:
-    _ensure(bool(vm_id), 422, "invalid_restore", "restore point list requires --vm-id")
+    common._ensure(bool(vm_id), 422, "invalid_restore", "restore point list requires --vm-id")
     points = [point for point in normalized_backup_points() if str(point.get("vm_id") or "") == vm_id]
     if not points:
         raise api_error(404, "restore_points_not_found", "Restore points not found for VM", vm_id=vm_id)
@@ -12407,7 +11392,7 @@ def _ensure_chain_can_be_merged(job: dict[str, Any]) -> None:
                 vm_name=str(vm_name),
             ) from exc
         mismatched = _chain_base_mismatches(str(job["id"]), str(vm_id), repository_id)
-        _ensure(
+        common._ensure(
             not mismatched,
             422,
             "chain_cannot_be_merged",
@@ -12438,13 +11423,13 @@ def start_job_record(
     target_repository_id: str | None = None,
 ) -> dict[str, Any]:
     job = resolve_job(record_id=job_id)
-    _ensure(
+    common._ensure(
         not (force_full and force_synthetic),
         422,
         "invalid_job",
         "A run is either an active full or a synthetic full, not both",
     )
-    _ensure(
+    common._ensure(
         not recovered_job_unconfirmed(job),
         409,
         "recovered_job_not_ready",
@@ -12453,15 +11438,15 @@ def start_job_record(
     )
     target_repository = None
     if target_repository_id:
-        _ensure(
+        common._ensure(
             force_synthetic,
             422,
             "invalid_job",
             "A target repository is only used by a synthetic full",
         )
-        target_repository = _find_by_id(catalog_records(REPOSITORIES), target_repository_id, label="Repository")
+        target_repository = common._find_by_id(catalog_records(REPOSITORIES), target_repository_id, label="Repository")
         _ensure_hosts_reach_repository(job.get("inventory_id"), target_repository)
-        _ensure(
+        common._ensure(
             repository_supports_synthetic(normalize_repository_record(target_repository)),
             422,
             "invalid_job",
@@ -12469,7 +11454,7 @@ def start_job_record(
             repository_id=target_repository_id,
         )
     if job["job_type"] == replication_service.REPLICATION_JOB_TYPE:
-        _ensure(
+        common._ensure(
             not (force_full or force_synthetic or target_repository_id),
             422,
             "invalid_job",
@@ -12477,7 +11462,7 @@ def start_job_record(
             "full to start; abr job start runs it without options",
         )
         active = _active_sessions_for_job(str(job["id"]))
-        _ensure(
+        common._ensure(
             not active,
             409,
             "job_already_running",
@@ -12485,7 +11470,7 @@ def start_job_record(
             session_id=active[0]["id"] if active else None,
         )
     if job["job_type"] == config_backups.JOB_TYPE:
-        _ensure(
+        common._ensure(
             not (force_full or force_synthetic or target_repository_id),
             422,
             "invalid_job",
@@ -12493,7 +11478,7 @@ def start_job_record(
             "full to start; abr job start runs it without options",
         )
         active = _active_sessions_for_job(str(job["id"]))
-        _ensure(
+        common._ensure(
             not active,
             409,
             "job_already_running",
@@ -12504,7 +11489,7 @@ def start_job_record(
         _ensure_chain_can_be_merged(job)
     if job["job_type"] == "backup-copy":
         active = _active_sessions_for_job(str(job["id"]))
-        _ensure(
+        common._ensure(
             not active,
             409,
             "job_already_running",
@@ -12513,7 +11498,7 @@ def start_job_record(
             session_id=active[0]["id"] if active else None,
         )
         missing = missing_copy_sources(job)
-        _ensure(
+        common._ensure(
             not has_no_source_left(job, missing),
             409,
             "backup_copy_no_source",
@@ -12567,7 +11552,7 @@ def start_job_record(
     # as still due and fires it again right behind the manual run, which
     # looks like the job running twice.
     next_incremental_run_at = (
-        schedule_next_run(schedule, after=_now_utc()).isoformat()
+        schedules.schedule_next_run(schedule, after=server_time._now_utc()).isoformat()
         if isinstance(schedule, dict) and bool(schedule.get("enabled", True))
         else job.get("next_incremental_run_at")
     )
@@ -12599,7 +11584,7 @@ def _resolve_restore_source_point(payload: dict[str, Any]) -> dict[str, Any]:
             raise api_error(404, "restore_point_not_found", "Restore point not found", point_id=point_id)
         return point
 
-    _ensure(bool(backup_id), 422, "invalid_restore", "restore start requires --point-id/--restore-point or --backup")
+    common._ensure(bool(backup_id), 422, "invalid_restore", "restore start requires --point-id/--restore-point or --backup")
     matching = _backup_points_newest_first(backup_id, vm_selector)
     if not matching:
         raise api_error(
@@ -12734,7 +11719,7 @@ def restore_point_key(point: dict[str, Any], given_key: str = "") -> str | None:
     point_id = str(point.get("id") or "")
     given_key = given_key.strip()
     key_problem = credential_key_problem() if given_key else None
-    _ensure(
+    common._ensure(
         key_problem is None,
         503,
         "credential_key_unavailable",
@@ -12743,7 +11728,7 @@ def restore_point_key(point: dict[str, Any], given_key: str = "") -> str | None:
         point_id=point_id,
     )
     own_key = _point_own_key(point) if given_key and _point_is_encrypted(point) else None
-    _ensure(
+    common._ensure(
         own_key is None or own_key == given_key,
         409,
         "encryption_key_mismatch",
@@ -12752,7 +11737,7 @@ def restore_point_key(point: dict[str, Any], given_key: str = "") -> str | None:
         point_id=point_id,
     )
     encryption_key = given_key or _resolve_restore_encryption_key(point)
-    _ensure(
+    common._ensure(
         bool(encryption_key) or not _point_is_encrypted(point),
         409,
         "encryption_key_unavailable",
@@ -12760,7 +11745,7 @@ def restore_point_key(point: dict[str, Any], given_key: str = "") -> str | None:
         "explicit encryption key.",
         point_id=point_id,
     )
-    _ensure(
+    common._ensure(
         not is_encrypted(encryption_key),
         409,
         "encryption_key_unreadable",
@@ -12775,7 +11760,7 @@ def ensure_restore_point_available(point: dict[str, Any]) -> None:
     bin or corruption."""
     point_id = str(point.get("id") or "")
     missing_ancestor = str(point.get("missing_ancestor_id") or "") if point.get("status") == POINT_CHAIN_BROKEN else ""
-    _ensure(
+    common._ensure(
         _restore_point_is_available(point),
         409,
         "restore_point_unavailable",
@@ -12816,23 +11801,23 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
     restore_mode = str(request.get("restore_mode") or "new_vm")
     force = bool(request.get("force"))
     if restore_mode == "in_place":
-        _ensure(
+        common._ensure(
             bool(capabilities.get("supports_in_place_restore")),
             422,
             "restore_mode_unsupported",
             "In-place VM restore is not currently supported by this backend",
         )
-        _ensure(force, 422, "force_required", "--force is required to authorize an in-place restore")
+        common._ensure(force, 422, "force_required", "--force is required to authorize an in-place restore")
     else:
-        _ensure(not force, 422, "invalid_restore", "--force is only valid for in-place restore")
+        common._ensure(not force, 422, "invalid_restore", "--force is only valid for in-place restore")
 
-    _ensure(
+    common._ensure(
         not request.get("target_folder_id"),
         422,
         "restore_option_unsupported",
         "Folder selection is not currently supported by this backend",
     )
-    _ensure(
+    common._ensure(
         not request.get("target_resource_pool_id"),
         422,
         "restore_option_unsupported",
@@ -12843,7 +11828,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
         mac_problem = capabilities.get("preserve_mac_unavailable_reason") or (
             None if capabilities.get("supports_preserve_mac") else "Keeping the MAC addresses is not supported for this restore point"
         )
-        _ensure(mac_problem is None, 422, "restore_option_unsupported", str(mac_problem), point_id=point_id, option="preserve_mac_addresses")
+        common._ensure(mac_problem is None, 422, "restore_option_unsupported", str(mac_problem), point_id=point_id, option="preserve_mac_addresses")
 
     repo = None
     if request.get("repository_id") or request.get("repository_name"):
@@ -12865,24 +11850,24 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
     target_inventory_name = str(request.get("target_inventory_name") or "").strip() or None
     if not target_inventory_id and not target_inventory_name:
         target_inventory_id = str(defaults.get("target_inventory_id") or "").strip()
-    _ensure(bool(target_inventory_id or target_inventory_name), 422, "invalid_restore", "Restore target inventory is required")
+    common._ensure(bool(target_inventory_id or target_inventory_name), 422, "invalid_restore", "Restore target inventory is required")
     target_inventory = resolve_inventory(
         name=target_inventory_name,
         record_id=target_inventory_id or None,
         name_option="--target-inventory",
         id_option="--target-inventory-id",
     )
-    _ensure(
-        _restore_target_kind_matches(point, target_inventory),
+    common._ensure(
+        vm_platforms._restore_target_kind_matches(point, target_inventory),
         422,
         "restore_option_unsupported",
-        f"A {_point_platform_label(point)} restore point can only be restored to a {_point_platform_label(point)} "
-        f"inventory; '{target_inventory.get('name')}' is {_inventory_platform_label(target_inventory)}",
+        f"A {vm_platforms._point_platform_label(point)} restore point can only be restored to a {vm_platforms._point_platform_label(point)} "
+        f"inventory; '{target_inventory.get('name')}' is {vm_platforms._inventory_platform_label(target_inventory)}",
         inventory_id=target_inventory.get("id"),
     )
     if str(target_inventory.get("status") or "unknown").strip().lower() == "unavailable":
         raise _target_inventory_unavailable(target_inventory)
-    _ensure(
+    common._ensure(
         bool(_inventory_host_records(str(target_inventory["id"]))),
         409,
         "inventory_not_scanned",
@@ -12896,7 +11881,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
     # directly (CLI, scripts) bypassing any UI-level restriction.
     if restore_mode == "in_place":
         target_host = str(source_vm.get("original_host") or "").strip()
-        _ensure(
+        common._ensure(
             bool(target_host),
             422,
             "invalid_restore",
@@ -12917,14 +11902,14 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
                     )
                     or ""
                 ).strip()
-    _ensure(bool(target_host), 422, "invalid_restore", "Restore target host is required")
+    common._ensure(bool(target_host), 422, "invalid_restore", "Restore target host is required")
     host = _resolve_host(str(target_inventory["id"]), target_host)
     resolved_target_host_id = str(host.get("external_id") or host.get("name") or "").strip() or None
     resolved_target_host_name = str(host.get("name") or target_host).strip() or target_host
 
     if restore_mode == "in_place":
         target_datastore_identifier = str(source_vm.get("original_datastore") or "").strip()
-        _ensure(
+        common._ensure(
             bool(target_datastore_identifier),
             422,
             "invalid_restore",
@@ -12934,7 +11919,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
         target_datastore_identifier = str(
             request.get("target_datastore_identifier") or defaults.get("target_datastore_id") or ""
         ).strip()
-    _ensure(bool(target_datastore_identifier), 422, "invalid_restore", "Restore target datastore is required")
+    common._ensure(bool(target_datastore_identifier), 422, "invalid_restore", "Restore target datastore is required")
     datastore = _resolve_restore_target_datastore(str(target_inventory["id"]), target_datastore_identifier, host=host)
     resolved_target_datastore_id = str(datastore.get("id") or "").strip() or None
     target_datastore_name = str(datastore.get("name") or "").strip()
@@ -12975,16 +11960,16 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
         target_vm_name = str(source_vm.get("name") or point.get("vm_name") or "").strip()
     else:
         target_vm_name = str(request.get("target_vm_name") or defaults.get("target_vm_name") or point.get("vm_name") or "").strip()
-    _ensure(bool(target_vm_name), 422, "invalid_restore", "Restore target VM name is required")
-    _ensure_ascii_text(target_vm_name, field="Restore target VM name", code="invalid_restore", max_length=MAX_NAME_LENGTH)
+    common._ensure(bool(target_vm_name), 422, "invalid_restore", "Restore target VM name is required")
+    common._ensure_ascii_text(target_vm_name, field="Restore target VM name", code="invalid_restore", max_length=MAX_NAME_LENGTH)
     pve_name_problem = (
         vm_name_problem(target_vm_name)
         if restore_mode != "in_place" and str(target_inventory.get("kind") or "") == "proxmox-ve"
         else None
     )
-    _ensure(pve_name_problem is None, 422, "invalid_restore", str(pve_name_problem))
+    common._ensure(pve_name_problem is None, 422, "invalid_restore", str(pve_name_problem))
     if restore_mode == "in_place":
-        _ensure(
+        common._ensure(
             _inventory_vm_name_exists(str(target_inventory["id"]), target_vm_name),
             404,
             "in_place_source_vm_not_found",
@@ -12993,7 +11978,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
             vm_name=target_vm_name,
         )
     else:
-        _ensure(
+        common._ensure(
             not _inventory_vm_name_exists(str(target_inventory["id"]), target_vm_name),
             409,
             "target_vm_exists",
@@ -13002,7 +11987,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
             vm_name=target_vm_name,
         )
 
-    _ensure(
+    common._ensure(
         restore_mode != "in_place"
         or not (
             request.get("network_mappings")
@@ -13055,7 +12040,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
         problem = disk_transport.transport_problem(
             transport_parameters["vsphere_transport"], library=disk_transport.parameters_library(transport_parameters)
         )
-        _ensure(problem is None, 503, "transport_unavailable", str(problem), transport=transport_parameters["vsphere_transport"])
+        common._ensure(problem is None, 503, "transport_unavailable", str(problem), transport=transport_parameters["vsphere_transport"])
     task = {
         "id": str(uuid4()),
         "job_id": None,
@@ -13137,7 +12122,7 @@ def _restore_onto_same_new_vm(parameters: dict[str, Any]) -> dict[str, Any] | No
         other_parameters = other.get("parameters") if isinstance(other.get("parameters"), dict) else {}
         if (
             other.get("task_type") == "restore"
-            and _session_state(other) in _ACTIVE_SESSION_STATES
+            and common._session_state(other) in _ACTIVE_SESSION_STATES
             and other_parameters.get("restore_mode") != "in_place"
             and str(other_parameters.get("target_inventory_id") or "") == inventory_id
             and str(other_parameters.get("target_vm_name") or "").casefold() == name
@@ -13159,7 +12144,7 @@ def restore_start(payload: dict[str, Any]) -> dict[str, Any]:
         LOGGER.warning("Restore session %s: %s", task["id"], warning["message"])
     with _RESTORE_START_LOCK:
         running = _restore_onto_same_new_vm(parameters)
-        _ensure(
+        common._ensure(
             running is None,
             409,
             "restore_target_busy",
@@ -13192,194 +12177,6 @@ def restore_start(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def system_version() -> dict[str, Any]:
-    return {
-        "product": PRODUCT_NAME,
-        "version": product_version(),
-        "cli_binary": "abr",
-    }
-
-
-def _linux_os_pretty_name() -> str | None:
-    """Distro display name from /etc/os-release (e.g. "Debian GNU/Linux 12").
-
-    Falls back to the bare platform name/release on anything without that file
-    (non-Linux, a minimal container) rather than failing the whole probe.
-    """
-    try:
-        fields: dict[str, str] = {}
-        with open("/etc/os-release", encoding="utf-8") as handle:
-            for line in handle:
-                key, sep, value = line.strip().partition("=")
-                if sep:
-                    fields[key] = value.strip('"')
-        pretty = fields.get("PRETTY_NAME")
-        if pretty:
-            return pretty
-    except OSError:
-        pass
-    fallback = f"{platform.system()} {platform.release()}".strip()
-    return fallback or None
-
-
-def _system_uptime_seconds() -> float | None:
-    try:
-        with open("/proc/uptime", encoding="utf-8") as handle:
-            return float(handle.readline().split()[0])
-    except (OSError, ValueError, IndexError):
-        return None
-
-
-def _system_memory_gb() -> float | None:
-    """Installed RAM, in GB. /proc/meminfo first (has a value even for memory
-    reserved by the kernel); os.sysconf as a fallback for non-Linux POSIX."""
-    try:
-        with open("/proc/meminfo", encoding="utf-8") as handle:
-            for line in handle:
-                if line.startswith("MemTotal:"):
-                    kib = int(line.split()[1])
-                    return round(kib / (1024 * 1024), 1)
-    except (OSError, ValueError, IndexError):
-        pass
-    try:
-        pages = os.sysconf("SC_PHYS_PAGES")
-        page_size = os.sysconf("SC_PAGE_SIZE")
-        if pages > 0 and page_size > 0:
-            return round((pages * page_size) / (1024**3), 1)
-    except (ValueError, OSError, AttributeError):
-        pass
-    return None
-
-
-def system_info() -> dict[str, Any]:
-    """Live identity/hardware facts for the About tab — read from the host the
-    server process is actually running on, not stored configuration. A field
-    that can't be determined comes back as None; callers show that as unknown
-    rather than a plausible-looking placeholder."""
-    return {
-        "product": PRODUCT_NAME,
-        "version": product_version(),
-        "hostname": socket.gethostname() or None,
-        "os": _linux_os_pretty_name(),
-        "kernel": platform.release() or None,
-        "uptime_sec": _system_uptime_seconds(),
-        "cpu_cores": os.cpu_count(),
-        "memory_gb": _system_memory_gb(),
-        **server_timezone(),
-    }
-
-
-def system_health() -> dict[str, Any]:
-    """Per-component health. Always answers, including while a dependency is
-    down — an operator polling this endpoint needs it to name the broken
-    component, not to fail alongside it.
-
-    Overall `status` is "ok" only while every component is; anything else
-    degrades it, so a caller can branch on one field and read `components` for
-    the detail."""
-    database = database_status()
-    components = {
-        "api": "ok",
-        "database": database,
-        "repositories": "ok",
-        "inventories": "ok",
-        "scheduler": "ok",
-        "task_pool": "ok",
-        "clock": "jump_detected" if clock_guard.retention_block() else "ok",
-    }
-    # "not_configured" is the in-memory mode (no MONGODB_URI); it is a
-    # deployment choice, not a fault, so it does not degrade the overall status.
-    unhealthy = [
-        name for name, state in components.items()
-        if state not in ("ok", DATABASE_NOT_CONFIGURED)
-    ]
-    return {
-        "status": "degraded" if unhealthy else "ok",
-        "components": components,
-        "counts": {
-            "repositories": len(REPOSITORIES),
-            "inventories": len(HYPERVISORS),
-            "jobs": len(JOBS),
-            "sessions": len(TASKS),
-            "restore_points": len(BACKUPS),
-        },
-    }
-
-
-def _read_env_defaults_file(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError:
-        return values
-
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-
-        if line.startswith("export "):
-            line = line[len("export "):].strip()
-
-        if "=" not in line:
-            continue
-
-        key, _, value = line.partition("=")
-        key = key.strip()
-        value = value.strip()
-
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-            value = value[1:-1]
-
-        if key:
-            values[key] = value
-
-    return values
-
-
-def _server_defaults_file_candidates() -> list[Path]:
-    override = os.environ.get(SERVER_DEFAULTS_FILE_ENV_VAR)
-    
-    if override:
-        return [Path(override)]
-
-    return [Path("/etc/altastor-backup/server.conf"), DEFAULT_SERVER_DEFAULTS_FILE]
-
-
-def snapshot_configuration() -> dict[str, str]:
-    from_file: dict[str, str] = {}
-
-    for candidate in _server_defaults_file_candidates():
-        if candidate.is_file():
-            from_file = _read_env_defaults_file(candidate)
-            break
-
-    configuration = {
-        key: value for key, value in from_file.items() if key in CONFIGURATION_EXPORT_ALLOWLIST
-    }
-
-    configuration.update(
-        {key: os.environ[key] for key in CONFIGURATION_EXPORT_ALLOWLIST if key in os.environ}
-    )
-    return configuration
-
-
-SECRET_CONFIGURATION_KEY_PARTS = ("PASSWORD", "SECRET", "TOKEN", "PASSPHRASE")
-_URI_CREDENTIALS_PATTERN = re.compile(r"^([a-z][a-z0-9+.-]*://)[^/]*@", re.IGNORECASE)
-
-
-def configuration_without_secrets(configuration: dict[str, Any]) -> dict[str, Any]:
-    shown: dict[str, Any] = {}
-    for key, value in configuration.items():
-        if any(part in str(key).upper() for part in SECRET_CONFIGURATION_KEY_PARTS):
-            shown[key] = SECRET_MASK if value not in (None, "") else value
-        elif isinstance(value, str):
-            shown[key] = _URI_CREDENTIALS_PATTERN.sub(rf"\g<1>{SECRET_MASK}@", value)
-        else:
-            shown[key] = value
-    return shown
-
-
 def _ensure_export_password(password: Any) -> None:
     if not isinstance(password, str) or not password:
         raise api_error(422, "invalid_argument", "password is required")
@@ -13399,11 +12196,11 @@ def catalog_snapshot_archive(password: Any) -> tuple[dict[str, Any], bytes]:
     _ensure_export_password(password)
 
     catalog = snapshot_catalog()
-    configuration = snapshot_configuration()
+    configuration = engine_system_info.snapshot_configuration()
     manifest = {
         "format_version": CATALOG_SNAPSHOT_FORMAT_VERSION,
         "product": PRODUCT_NAME,
-        "product_version": product_version(),
+        "product_version": engine_system_info.product_version(),
         "exported_at": utc_now(),
         "server_id": server_identity.server_id(),
         "counts": {table: len(records) for table, records in catalog.items() if table != "resources"},
@@ -13451,7 +12248,7 @@ def export_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
 def list_catalog_snapshots(payload: dict[str, Any]) -> dict[str, Any]:
     """The configuration backups a repository holds: the current and the previous one."""
     repository = _snapshot_repository(payload if isinstance(payload, dict) else {})
-    _ensure(repository is not None, 422, "invalid_argument", "Name the repository with repo or repo_id")
+    common._ensure(repository is not None, 422, "invalid_argument", "Name the repository with repo or repo_id")
     return config_backups.list_config_backups(repository)
 
 
@@ -13462,7 +12259,7 @@ def import_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
     archive_base64 = payload.get("archive_base64") if isinstance(payload, dict) else None
     repository = _snapshot_repository(payload) if isinstance(payload, dict) and not archive_base64 else None
     if repository is not None:
-        _ensure(isinstance(password, str) and bool(password), 422, "invalid_argument", "password is required")
+        common._ensure(isinstance(password, str) and bool(password), 422, "invalid_argument", "password is required")
         which = str(payload.get("which") or "current").strip().lower()
         return config_backups.restore_config_backup(repository, password, which)
     if (
@@ -13516,7 +12313,7 @@ def import_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
         "manifest": manifest,
         "restored": counts,
         "replaced_users": replaced_users,
-        "configuration": configuration_without_secrets(configuration),
+        "configuration": engine_system_info.configuration_without_secrets(configuration),
     }
 
 
@@ -13718,3 +12515,161 @@ def _verified_backup_health(repository_id: str, *, whole_chains: bool = False) -
 
     notification_detectors.repository_verify_failed(REPOSITORIES.get(repository_id) or {"id": repository_id}, health)
     return health
+
+
+_MOVED_TO = {
+    "python.srv.services.engine.constants": (
+        "BACKUP_KEEPING_JOB_TYPES",
+        "BACKUP_READER_FOLDER_MODE",
+        "CHAIN_READER_TYPES",
+        "COPY_JOB_FIELDS",
+        "COPY_SHARED_KEYS",
+        "DEFAULT_REPOSITORY_MARK",
+        "EXECUTION_REASONS",
+        "EXECUTION_TYPES",
+        "INITIAL_REPOSITORY_MARK",
+        "JOB_TYPES",
+        "MAX_IMMUTABILITY_RETENTION_DAYS",
+        "POINTS_LEAVING",
+        "POINT_CHAIN_BROKEN",
+        "POINT_CORRUPT",
+        "POINT_DELETING",
+        "POINT_MISSING",
+        "PRODUCT_STORAGE_MODE",
+        "REPO_TYPES",
+        "SESSION_PAGE_DEFAULT",
+        "SESSION_PAGE_LIMIT_MAX",
+        "SESSION_STATES",
+        "TASK_TYPES",
+    ),
+    "python.srv.services.engine.server_time": (
+        "ZONEINFO_ROOT",
+        "_effective_timezone_name",
+        "_load_timezone",
+        "_local_zoneinfo_name",
+        "_now_utc",
+        "_parse_dt",
+        "_server_timezone_aliases",
+        "_server_timezone_name",
+        "server_timezone",
+    ),
+    "python.srv.services.engine.common": (
+        "ASCII_NAME_PATTERN",
+        "LINE_BREAKING_CATEGORIES",
+        "MAX_LONG_TEXT_LENGTH",
+        "MAX_NAME_LENGTH",
+        "MAX_TEXT_LENGTH",
+        "NO_CONTROL_CHARS_PATTERN",
+        "PRINTABLE_ASCII_PATTERN",
+        "_current_name",
+        "_description_value",
+        "_ensure",
+        "_ensure_ascii_name",
+        "_ensure_ascii_text",
+        "_ensure_description_text",
+        "_find_by_id",
+        "_find_by_name",
+        "_get_required",
+        "_json_clone",
+        "_repository_name_for",
+        "_safe_int",
+        "_session_state",
+        "_sort_key",
+        "_split_csv",
+        "_validate_text_fields",
+        "resolve_selector",
+    ),
+    "python.srv.services.engine.schedules": (
+        "CRON_PATTERN",
+        "CRON_WEEKDAY_NAMES",
+        "DAY_ALIASES",
+        "DAY_ORDER",
+        "DAY_TO_INDEX",
+        "DAY_TO_LONG_NAME",
+        "DURATION_PATTERN",
+        "LONG_TO_DAY",
+        "TIME_PATTERN",
+        "_cron_field_values",
+        "_day_values_to_long_names",
+        "_duration_to_minutes",
+        "_format_interval_minutes",
+        "_localize",
+        "_normalize_day_list",
+        "_normalize_schedule_text",
+        "_parse_hhmm",
+        "_render_schedule_summary",
+        "_repeated_hour_start",
+        "_schedule_dto",
+        "_title_day",
+        "normalize_schedule_payload",
+        "schedule_latest_next_run",
+        "schedule_next_run",
+        "schedule_today_matches_days",
+        "validate_cron_expression",
+    ),
+    "python.srv.services.engine.system_info": (
+        "CATALOG_SNAPSHOT_FORMAT_VERSION",
+        "CONFIGURATION_EXPORT_ALLOWLIST",
+        "DEFAULT_SERVER_DEFAULTS_FILE",
+        "PACKAGE_QUERY_TIMEOUT_SECONDS",
+        "PRODUCT_NAME",
+        "PRODUCT_VERSION",
+        "SECRET_CONFIGURATION_KEY_PARTS",
+        "SERVER_DEFAULTS_FILE_ENV_VAR",
+        "SERVER_PACKAGE_NAME",
+        "_URI_CREDENTIALS_PATTERN",
+        "_linux_os_pretty_name",
+        "_read_env_defaults_file",
+        "_server_defaults_file_candidates",
+        "_system_memory_gb",
+        "_system_uptime_seconds",
+        "configuration_without_secrets",
+        "installed_package_versions",
+        "product_version",
+        "snapshot_configuration",
+        "system_health",
+        "system_info",
+        "system_version",
+    ),
+    "python.srv.services.engine.vm_platforms": (
+        "_CSV_PATH",
+        "_DRIVE_PATH",
+        "_PLATFORM_LABELS",
+        "_POINT_KIND_TO_INVENTORY_TYPE",
+        "_PVE_VOLUME",
+        "_UNC_PATH",
+        "_capacity_bytes_from_disk_entry",
+        "_inventory_platform_label",
+        "_parse_datastore_path_parts",
+        "_parse_windows_storage_path",
+        "_point_inventory_type",
+        "_point_platform_label",
+        "_restore_target_kind_matches",
+    ),
+    "python.srv.core.subprocess_util": (
+        "run_capped",
+    ),
+}
+_OWNER_OF = {name: owner for owner, names in _MOVED_TO.items() for name in names}
+
+
+def __getattr__(name: str) -> Any:
+    owner = _OWNER_OF.get(name)
+    if owner is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(importlib.import_module(owner), name)
+
+
+class _ForwardingModule(types.ModuleType):
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _OWNER_OF:
+            raise AttributeError(f"{name} moved to {_OWNER_OF[name]}; set or patch it there")
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name in _OWNER_OF:
+            raise AttributeError(f"{name} moved to {_OWNER_OF[name]}; delete or patch it there")
+        super().__delattr__(name)
+
+
+sys.modules[__name__].__class__ = _ForwardingModule

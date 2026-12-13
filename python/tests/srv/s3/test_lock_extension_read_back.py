@@ -10,6 +10,7 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.core.storage_tool import StorageToolError
 from python.srv.services import abr_v41, backup_catalog
+from python.srv.services.engine import server_time
 
 NOW = datetime(2026, 11, 21, 14, 47, tzinfo=timezone.utc)
 FULL_END = "2026-11-22T14:46:00+00:00"
@@ -55,8 +56,12 @@ class ReadBackTests(unittest.TestCase):
         self.applied: dict[tuple[str, str], dict | None] = {}
         self.read: list[tuple[str, str]] = []
         self.answers: dict[str, dict | Exception] = {}
-        for name, effect in (("apply_repository_immutability", self._apply), ("read_storage_backup_info", self._read), ("_now_utc", lambda: NOW)):
-            patcher = patch.object(abr_v41, name, side_effect=effect)
+        for owner, name, effect in (
+            (abr_v41, "apply_repository_immutability", self._apply),
+            (abr_v41, "read_storage_backup_info", self._read),
+            (server_time, "_now_utc", lambda: NOW),
+        ):
+            patcher = patch.object(owner, name, side_effect=effect)
             patcher.start()
             self.addCleanup(patcher.stop)
 

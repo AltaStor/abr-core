@@ -14,6 +14,7 @@ from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
 from python.srv.core.storage_tool import StorageToolError, retention_till_text
 from python.srv.core.subprocess_util import CompletedProcess
 from python.srv.services import abr_v41
+from python.srv.services.engine import server_time
 
 MANIFEST_DATA_OBJECTS_ABSENT = (
     "Error: putObjectRetention: 'lab/p1/manifest.abrd': NoSuchKey: The specified key does not exist.\n"
@@ -260,7 +261,7 @@ class CatalogKeepsTheHeldDateTests(unittest.TestCase):
 
     def test_apply_immutability_never_asks_for_less_than_the_catalog_holds(self) -> None:
         with (
-            patch.object(abr_v41, "_now_utc", return_value=datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc)),
+            patch.object(server_time, "_now_utc", return_value=datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc)),
             patch.object(abr_v41, "disk_tool_supports_retention_till", return_value=True),
             patch.object(abr_v41, "apply_repository_immutability", return_value={"status": "ok"}) as apply,
         ):

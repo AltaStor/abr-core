@@ -25,6 +25,7 @@ from python.srv.core.storage_tool import (
 from python.srv.plugins.vcenter import vcenter_backup
 from python.srv.services import abr_v41
 from python.srv.services.backup_mode import object_lock_expiry
+from python.srv.services.engine import server_time
 
 FULL_STARTED = "2026-10-19T23:56:27Z"
 INCREMENTAL_STARTED = "2026-10-20T00:00:14Z"
@@ -211,7 +212,7 @@ class ApplyImmutabilityChainDateTests(unittest.TestCase):
     def _apply(self, *, takes_date: bool = True) -> list:
         moment = datetime(2026, 10, 20, 23, 59, 50, tzinfo=timezone.utc)
         with (
-            patch.object(abr_v41, "_now_utc", return_value=moment),
+            patch.object(server_time, "_now_utc", return_value=moment),
             patch.object(abr_v41, "disk_tool_supports_retention_till", return_value=takes_date),
             patch.object(abr_v41, "apply_repository_immutability", return_value={"status": "ok"}) as apply,
         ):

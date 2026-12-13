@@ -20,6 +20,7 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.services import abr_v41
 from python.srv.services.abr_v41 import normalize_job_record, schedule_next_run
+from python.srv.services.engine import server_time
 
 KYIV = "Europe/Kyiv"
 NEW_YORK = "America/New_York"
@@ -58,7 +59,7 @@ class FallBackNightTests(unittest.TestCase):
             }
         }
         self.clock = _utc(2026, 10, 24, 12, 0)
-        for module in (job_scheduler, abr_v41):
+        for module in (job_scheduler, abr_v41, server_time):
             clock_patch = patch.object(module, "utc_now", side_effect=lambda: self.clock.isoformat())
             clock_patch.start()
             self.addCleanup(clock_patch.stop)

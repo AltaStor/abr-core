@@ -10,6 +10,7 @@ from unittest.mock import patch
 from python.srv.core import task_pool as tp_mod
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.services import abr_v41
+from python.srv.services.engine import schedules
 
 
 JOB_ID = "job-1"
@@ -98,7 +99,7 @@ class RefreshQueuedBackupDecisionTests(unittest.TestCase):
         self._seed_full()
         JOBS[JOB_ID]["active_full_days"] = ["sun"]
 
-        with patch.object(abr_v41, "schedule_today_matches_days", side_effect=lambda job, days, now=None: bool(days)):
+        with patch.object(schedules, "schedule_today_matches_days", side_effect=lambda job, days, now=None: bool(days)):
             task = abr_v41.refresh_queued_backup_decision(_task("ActiveFull", "FirstRun"))
 
         self.assertEqual(task["parameters"]["resolved_backup_reason"], "ActiveFullWindow")
@@ -107,7 +108,7 @@ class RefreshQueuedBackupDecisionTests(unittest.TestCase):
         self._seed_full()
         JOBS[JOB_ID]["synthetic_full_days"] = ["mon"]
 
-        with patch.object(abr_v41, "schedule_today_matches_days", side_effect=lambda job, days, now=None: bool(days)):
+        with patch.object(schedules, "schedule_today_matches_days", side_effect=lambda job, days, now=None: bool(days)):
             task = abr_v41.refresh_queued_backup_decision(_task("ActiveFull", "FirstRun"))
 
         self.assertEqual(task["parameters"]["resolved_backup_type"], "Incremental")

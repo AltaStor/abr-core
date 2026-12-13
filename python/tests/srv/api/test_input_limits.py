@@ -15,6 +15,7 @@ from python.srv.core.job_scheduler import JobScheduler
 from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, SESSIONS, TASKS, USERS
 from python.srv.core.time_zones import RENAMED_ZONES, load_zone
 from python.srv.services import abr_v41, auth_service
+from python.srv.services.engine import server_time
 from python.srv.services.api_errors import ApiError
 
 
@@ -187,7 +188,7 @@ class JobFieldTests(_Api):
             with self.subTest(zone=old):
                 self.assertEqual(load_zone(old).key, current)
 
-    @patch.object(abr_v41, "_server_timezone_name", return_value="Europe/Berlin")
+    @patch.object(server_time, "_server_timezone_name", return_value="Europe/Berlin")
     def test_a_schedule_reports_the_zone_it_runs_on(self, _server_zone: object) -> None:
         job = abr_v41.create_backup_job(self._payload(schedule={"type": "daily", "time": "03:00"}))
         self.assertEqual(job["schedule"]["timezone"], "Europe/Berlin")
@@ -197,7 +198,7 @@ class JobFieldTests(_Api):
         self.assertEqual(abr_v41._schedule_dto({**stored, "timezone": "CEST"})["timezone"], "Europe/Berlin")
         self.assertEqual(abr_v41._schedule_dto({**stored, "timezone": "Mars/Phobos"})["timezone"], "UTC")
 
-    @patch.object(abr_v41, "_server_timezone_name", return_value="Asia/Kolkata")
+    @patch.object(server_time, "_server_timezone_name", return_value="Asia/Kolkata")
     def test_the_server_reports_its_own_zone(self, _server_zone: object) -> None:
         for path in ("/api/v1/system/clock", "/api/v1/system/info"):
             with self.subTest(path=path):

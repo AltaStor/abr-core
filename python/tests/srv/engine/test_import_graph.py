@@ -10,7 +10,7 @@ from python.tests.srv.engine import source_graph
 from python.tests.srv.engine.engine_layers import ENGINE_LAYERS
 
 REEXPORTS = ("python.srv.services.abr_v41", "python.srv.services.replication_service")
-ABR_V41_IMPORTERS = 143
+ABR_V41_IMPORTERS = 144
 CONSTANT_NAME = re.compile(r"_?[A-Z][A-Z0-9_]*")
 REWRITE_HINT = (
     'when the change is intended, rewrite the list with: .venv/bin/python -c '

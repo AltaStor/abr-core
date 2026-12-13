@@ -10,6 +10,7 @@ from python.srv.core import job_scheduler
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import schedules
 
 JOB_ID = "job-1"
 VM_ID = "vm-1"
@@ -66,7 +67,7 @@ class ManualStartOnASyntheticDayTests(unittest.TestCase):
 
     def _on(self, *days: str):
         return patch.object(
-            abr_v41,
+            schedules,
             "schedule_today_matches_days",
             side_effect=lambda job, wanted, now=None: any(str(day).lower()[:3] in days for day in wanted),
         )

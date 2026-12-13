@@ -15,6 +15,7 @@ try:
     from python.srv.core.job_scheduler import JobScheduler
     from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS
     from python.srv.services import abr_v41
+    from python.srv.services.engine import server_time
     from python.srv.services.abr_v41 import normalize_job_record
     from python.srv.services.synthetic_full import is_synthetic_full_task
 except ModuleNotFoundError:
@@ -1034,7 +1035,7 @@ class LegacyFullDayMigrationTests(unittest.TestCase):
         self.assertEqual(job["synthetic_full_schedule"]["timezone"], "UTC")
 
     def test_the_derived_time_does_not_depend_on_the_server_timezone(self) -> None:
-        with patch.object(abr_v41, "_server_timezone_name", return_value="Pacific/Auckland"):
+        with patch.object(server_time, "_server_timezone_name", return_value="Pacific/Auckland"):
             job = self._job(None, synthetic_full_days=["wednesday"])
 
         self.assertEqual(job["synthetic_full_schedule"]["timezone"], "UTC")

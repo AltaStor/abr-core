@@ -104,6 +104,11 @@ srv.services.abr_v41 -> srv.services.catalog_rebuild
 srv.services.abr_v41 -> srv.services.clock_guard
 srv.services.abr_v41 -> srv.services.config_backups
 srv.services.abr_v41 -> srv.services.deleted_backups
+srv.services.abr_v41 -> srv.services.engine.common
+srv.services.abr_v41 -> srv.services.engine.constants
+srv.services.abr_v41 -> srv.services.engine.schedules
+srv.services.abr_v41 -> srv.services.engine.system_info
+srv.services.abr_v41 -> srv.services.engine.vm_platforms
 srv.services.abr_v41 -> srv.services.inventory_management
 srv.services.abr_v41 -> srv.services.notification_detectors
 srv.services.abr_v41 -> srv.services.replication_service
@@ -173,6 +178,14 @@ srv.services.discovery -> srv.plugins.pve.pve
 srv.services.discovery -> srv.plugins.vcenter.vcenter
 srv.services.email_channel -> srv.core.mongo_db_wrapper
 srv.services.email_channel -> srv.services.abr_v41
+srv.services.engine.common -> srv.core.mongo_db_wrapper
+srv.services.engine.common -> srv.services.engine.constants
+srv.services.engine.constants -> srv.services.deleted_backups
+srv.services.engine.schedules -> srv.services.engine.common
+srv.services.engine.system_info -> srv.core.mongo_db_wrapper
+srv.services.engine.system_info -> srv.services.clock_guard
+srv.services.engine.vm_platforms -> srv.services.engine.common
+srv.services.engine.vm_platforms -> srv.services.inventory_management
 srv.services.internal.replication.replica_config -> srv.services.abr_v41
 srv.services.internal.replication.replica_config -> srv.services.internal.replication.replication_session
 srv.services.internal.replication.replica_config -> srv.services.internal.replication.replication_settings
