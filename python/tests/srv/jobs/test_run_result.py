@@ -10,10 +10,28 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from python.cli.commands.job_commands import JobCommands, _last_run_issues, _last_run_text
+from python.cli.commands.job_commands import (
+    JobCommands,
+    _last_run_issues,
+    _last_run_text,
+)
 from python.srv.core.job_scheduler import JobScheduler
-from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS
-from python.srv.services import abr_v41
+from python.srv.core.mongo_db_wrapper import (
+    BACKUPS,
+    HYPERVISORS,
+    JOBS,
+    REPOSITORIES,
+    RESOURCES_BY_HV,
+    TASKS,
+)
+from python.srv.services.engine import (
+    inventory_admin,
+    job_create,
+    job_start,
+    job_views,
+    session_records,
+)
+from python.srv.services.engine import inventory_admin as engine_inventory_admin
 
 VMS = ("db-01", "web-01", "app-01")
 
@@ -31,8 +49,8 @@ class _Catalog(unittest.TestCase):
             "path": "/tmp/repo-1",
         }
         for patcher in (
-            patch.object(abr_v41, "assert_inventory_registrable", return_value={"identity": {}}),
-            patch.object(abr_v41, "AUTO_DISCOVER_ON_INVENTORY_ADD", False),
+            patch.object(inventory_admin, "assert_inventory_registrable", return_value={"identity": {}}),
+            patch.object(inventory_admin, "AUTO_DISCOVER_ON_INVENTORY_ADD", False),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -43,7 +61,7 @@ class _Catalog(unittest.TestCase):
             store.clear()
 
     def _job(self, names: tuple[str, ...] = VMS) -> dict:
-        inventory = abr_v41.create_inventory_record(
+        inventory = engine_inventory_admin.create_inventory_record(
             {"name": "hv", "type": "hyper-v", "address": "192.168.10.10", "username": "administrator", "password": "secret"}
         )
         now = datetime.now(timezone.utc).isoformat()
@@ -57,7 +75,7 @@ class _Catalog(unittest.TestCase):
             }
             for name in names
         }
-        return abr_v41.create_backup_job(
+        return job_create.create_backup_job(
             {
                 "name": "Nightly",
                 "vms": list(names),
@@ -77,7 +95,7 @@ class _Catalog(unittest.TestCase):
             task["warnings"] = warnings
 
     def _run(self, job: dict) -> tuple[list[str], dict]:
-        started = abr_v41.start_job_record(str(job["id"]))
+        started = job_start.start_job_record(str(job["id"]))
         return [item["id"] for item in started["items"]], started
 
 
@@ -93,7 +111,7 @@ class RunRecordTests(_Catalog):
         self.assertEqual(last_run["id"], run_ids.pop())
         self.assertEqual(last_run["session_ids"], sessions)
         self.assertEqual(last_run["trigger"], "manual")
-        self.assertEqual({abr_v41.get_session(session_id)["run_id"] for session_id in sessions}, {last_run["id"]})
+        self.assertEqual({session_records.get_session(session_id)["run_id"] for session_id in sessions}, {last_run["id"]})
 
     def test_another_start_is_another_run(self) -> None:
         job = self._job()
@@ -109,7 +127,7 @@ class RunRecordTests(_Catalog):
         second, _ = self._run(job)
         run_id = TASKS[second[0]]["run_id"]
 
-        page = abr_v41.list_sessions_page(run_id=run_id)
+        page = session_records.list_sessions_page(run_id=run_id)
 
         self.assertEqual(sorted(item["id"] for item in page["items"]), sorted(second))
         self.assertEqual(page["total"], 3)
@@ -128,7 +146,7 @@ class RunResultTests(_Catalog):
                     else:
                         self._finish(session_id, "completed")
 
-                summary = abr_v41.job_to_dto(JOBS[str(job["id"])])["last_run"]
+                summary = job_views.job_to_dto(JOBS[str(job["id"])])["last_run"]
 
                 self.assertEqual(summary["result"], "failed")
                 self.assertEqual((summary["vm_count"], summary["succeeded"], summary["failed"]), (3, 2, 1))
@@ -144,7 +162,7 @@ class RunResultTests(_Catalog):
         self._finish(sessions[0], "failed", message="boom")
         self._finish(sessions[1], "completed")
 
-        summary = abr_v41.job_to_dto(JOBS[str(job["id"])])["last_run"]
+        summary = job_views.job_to_dto(JOBS[str(job["id"])])["last_run"]
 
         self.assertEqual((summary["result"], summary["running"], summary["failed"]), ("running", 1, 1))
         self.assertIsNone(summary["finished_at"])
@@ -167,7 +185,7 @@ class RunResultTests(_Catalog):
                     else:
                         self._finish(session_id, status, message="Session stopped by user" if status == "stopped" else None)
 
-                self.assertEqual(abr_v41.job_to_dto(JOBS[str(job["id"])])["last_run"]["result"], expected)
+                self.assertEqual(job_views.job_to_dto(JOBS[str(job["id"])])["last_run"]["result"], expected)
 
     def test_a_vm_with_two_sessions_counts_once_and_takes_the_worse_result(self) -> None:
         job = self._job(("db-01",))
@@ -178,7 +196,7 @@ class RunResultTests(_Catalog):
         self._finish("synthetic-1", "failed", message="merge failed")
         JOBS[str(job["id"])]["last_run"]["session_ids"].append("synthetic-1")
 
-        summary = abr_v41.job_to_dto(JOBS[str(job["id"])])["last_run"]
+        summary = job_views.job_to_dto(JOBS[str(job["id"])])["last_run"]
 
         self.assertEqual((summary["vm_count"], summary["result"]), (1, "failed"))
         self.assertEqual(summary["vms"][0]["session_ids"], [sessions[0], "synthetic-1"])
@@ -187,7 +205,7 @@ class RunResultTests(_Catalog):
         job = self._job()
         JOBS[str(job["id"])].update(last_run_at="2026-10-01T00:00:00+00:00", last_session_id="old-session")
 
-        self.assertIsNone(abr_v41.job_to_dto(JOBS[str(job["id"])])["last_run"])
+        self.assertIsNone(job_views.job_to_dto(JOBS[str(job["id"])])["last_run"])
 
     def test_sessions_that_are_gone_are_left_out(self) -> None:
         job = self._job()
@@ -196,11 +214,11 @@ class RunResultTests(_Catalog):
         TASKS.pop(sessions[1])
         TASKS.pop(sessions[2])
 
-        summary = abr_v41.job_to_dto(JOBS[str(job["id"])])["last_run"]
+        summary = job_views.job_to_dto(JOBS[str(job["id"])])["last_run"]
         self.assertEqual((summary["vm_count"], summary["result"]), (1, "success"))
 
         TASKS.pop(sessions[0])
-        self.assertIsNone(abr_v41.job_to_dto(JOBS[str(job["id"])])["last_run"])
+        self.assertIsNone(job_views.job_to_dto(JOBS[str(job["id"])])["last_run"])
 
 
 class ScheduledRunTests(unittest.TestCase):

@@ -9,7 +9,8 @@ from unittest.mock import patch
 from python.srv.core import task_pool
 from python.srv.core.mongo_db_wrapper import JOBS, REPOSITORIES, TASKS
 from python.srv.core.repository_failure import describe_repository_failure
-from python.srv.services import abr_v41
+from python.srv.services.engine import job_records, session_records
+from python.srv.services.engine import session_records as engine_session_records
 
 REPO = {"id": "repo-1", "name": "nightly-repo", "type": "local", "path": "/data/repos/nightly-repo"}
 MANIFEST = "/data/repos/nightly-repo/job-1/vm-1/run-1/.manifest.json.tmp"
@@ -125,35 +126,35 @@ class DeletedJobSessionTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def test_a_run_of_a_deleted_job_keeps_the_stored_name(self) -> None:
-        dto = abr_v41.session_to_dto(_task(parameters={**PARAMETERS, "job_name": "nightly-renamed"}))
+        dto = engine_session_records.session_to_dto(_task(parameters={**PARAMETERS, "job_name": "nightly-renamed"}))
 
         self.assertEqual(dto["job"], {"id": "job-1", "name": "nightly-renamed", "deleted": True})
 
     def test_an_older_run_takes_the_name_from_its_log(self) -> None:
-        dto = abr_v41.session_to_dto(_task())
+        dto = engine_session_records.session_to_dto(_task())
 
         self.assertEqual(dto["job"]["name"], "nightly")
         self.assertTrue(dto["job"]["deleted"])
 
     def test_a_run_whose_name_cannot_be_found_still_says_its_job_is_gone(self) -> None:
-        dto = abr_v41.session_to_dto(_task(logs=[]))
+        dto = engine_session_records.session_to_dto(_task(logs=[]))
 
         self.assertEqual(dto["job"], {"id": "job-1", "name": None, "deleted": True})
 
     def test_a_live_job_is_shown_as_before(self) -> None:
         JOBS["job-1"] = {"id": "job-1", "name": "nightly", "job_type": "backup"}
-        with patch.object(abr_v41, "resolve_job", return_value={"id": "job-1", "name": "nightly"}):
-            dto = abr_v41.session_to_dto(_task())
+        with patch.object(job_records, "resolve_job", return_value={"id": "job-1", "name": "nightly"}):
+            dto = engine_session_records.session_to_dto(_task())
 
         self.assertEqual(dto["job"], {"id": "job-1", "name": "nightly"})
 
     def test_a_run_without_a_job_has_none(self) -> None:
-        dto = abr_v41.session_to_dto(_task(job_id=None, task_type="restore"))
+        dto = engine_session_records.session_to_dto(_task(job_id=None, task_type="restore"))
 
         self.assertIsNone(dto["job"])
 
     def test_the_error_carries_its_technical_detail_and_the_repository_is_linked(self) -> None:
-        dto = abr_v41.session_to_dto(_task())
+        dto = engine_session_records.session_to_dto(_task())
 
         self.assertEqual(dto["errors"], [{"message": "The folder of repository 'nightly-repo' is missing", "detail": "[Errno 2] ..."}])
         self.assertEqual(dto["repository"], {"id": "repo-1", "name": "nightly-repo", "exists": True})
@@ -161,21 +162,21 @@ class DeletedJobSessionTests(unittest.TestCase):
     def test_a_removed_repository_is_named_from_the_run(self) -> None:
         REPOSITORIES.clear()
 
-        dto = abr_v41.session_to_dto(_task())
+        dto = engine_session_records.session_to_dto(_task())
 
         self.assertEqual(dto["repository"], {"id": "repo-1", "name": "nightly-repo", "exists": False})
 
     def test_a_job_name_filter_keeps_out_the_runs_of_a_deleted_job_of_that_name(self) -> None:
         TASKS["run-1"] = _task(parameters={**PARAMETERS, "job_name": "nightly"})
 
-        self.assertEqual(abr_v41.list_sessions(job_name="nightly"), [])
+        self.assertEqual(engine_session_records.list_sessions(job_name="nightly"), [])
 
     def test_deleting_a_job_keeps_its_name_on_its_runs(self) -> None:
         TASKS["run-1"] = _task(logs=[])
         TASKS["run-2"] = _task(id="run-2", logs=[], parameters={**PARAMETERS, "job_name": "nightly"})
         TASKS["other"] = _task(id="other", job_id="job-9", logs=[])
-        with patch.object(abr_v41, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)) as persisted:
-            abr_v41._keep_job_name_on_sessions({"id": "job-1", "name": "nightly"})
+        with patch.object(session_records, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)) as persisted:
+            engine_session_records._keep_job_name_on_sessions({"id": "job-1", "name": "nightly"})
 
         self.assertEqual(TASKS["run-1"]["parameters"]["job_name"], "nightly")
         self.assertNotIn("job_name", TASKS["other"]["parameters"])

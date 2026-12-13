@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from fastapi import Body, Query
 
-from python.srv.services import abr_v41
+from python.srv.services.engine import constants, session_records
 
 from ._routing import build_router, register
 from .schemas import (
@@ -36,8 +36,8 @@ def list_sessions(
     limit: int | None = Query(
         default=None,
         ge=1,
-        le=abr_v41.SESSION_PAGE_LIMIT_MAX,
-        description=f"Page size, 1 to {abr_v41.SESSION_PAGE_LIMIT_MAX}, used with offset; omitted, every match is returned",
+        le=constants.SESSION_PAGE_LIMIT_MAX,
+        description=f"Page size, 1 to {constants.SESSION_PAGE_LIMIT_MAX}, used with offset; omitted, every match is returned",
     ),
     offset: int = Query(default=0, ge=0, description="How many of the newest matching sessions to skip, used with limit"),
     page: int | None = Query(
@@ -48,8 +48,8 @@ def list_sessions(
     per_page: int | None = Query(
         default=None,
         ge=1,
-        le=abr_v41.SESSION_PAGE_LIMIT_MAX,
-        description=f"Page size for page, 1 to {abr_v41.SESSION_PAGE_LIMIT_MAX} ({abr_v41.SESSION_PAGE_DEFAULT} when only page is given)",
+        le=constants.SESSION_PAGE_LIMIT_MAX,
+        description=f"Page size for page, 1 to {constants.SESSION_PAGE_LIMIT_MAX} ({constants.SESSION_PAGE_DEFAULT} when only page is given)",
     ),
     since: str | None = Query(
         default=None,
@@ -70,25 +70,25 @@ def list_sessions(
     GET /sessions/{id}/log serves those.
     """
     if page is not None or per_page is not None:
-        limit = per_page or limit or abr_v41.SESSION_PAGE_DEFAULT
+        limit = per_page or limit or constants.SESSION_PAGE_DEFAULT
         offset = ((page or 1) - 1) * limit
-    return abr_v41.list_sessions_page(
+    return session_records.list_sessions_page(
         job_name=job, session_type=type, run_id=run_id, limit=limit, offset=offset, since=since
     )
 
 
 def get_session(session_id: str) -> SessionDTO:
-    return abr_v41.get_session(session_id)
+    return session_records.get_session(session_id)
 
 
 def get_session_log(session_id: str) -> SessionLogDTO:
-    return abr_v41.get_session_log(session_id)
+    return session_records.get_session_log(session_id)
 
 
 def stop_session(
     session_id: str, payload: StopSessionRequest = Body(default_factory=StopSessionRequest)
 ) -> StopSessionResult:
-    return abr_v41.stop_session(session_id, force=bool(unset_excluded(payload).get("force", False)))
+    return session_records.stop_session(session_id, force=bool(unset_excluded(payload).get("force", False)))
 
 
 register(router, [

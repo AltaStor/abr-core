@@ -6,8 +6,8 @@ from __future__ import annotations
 import unittest
 
 from python.srv.core.mongo_db_wrapper import RESOURCES_BY_HV
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import restore_targets
 
 
 def _host(name: str, capacity: dict[str, dict]) -> dict:
@@ -32,7 +32,7 @@ class InactiveDatastoreTests(unittest.TestCase):
         }
 
     def resolve(self, name: str, host: str) -> dict:
-        return abr_v41._resolve_restore_target_datastore("inv", name, host={"name": host, "external_id": host, "payload": {}})
+        return restore_targets._resolve_restore_target_datastore("inv", name, host={"name": host, "external_id": host, "payload": {}})
 
     def test_a_storage_that_is_not_active_on_the_node_is_refused_naming_it_and_the_node(self) -> None:
         with self.assertRaises(ApiError) as raised:

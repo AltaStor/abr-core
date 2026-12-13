@@ -10,22 +10,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, RESOURCES_BY_HV, TASKS
+from python.srv.core.mongo_db_wrapper import (
+    BACKUPS,
+    HYPERVISORS,
+    RESOURCES_BY_HV,
+)
 from python.srv.core.task_executor import TaskStopRequested
-from python.tests.srv.pve.fake_helper import FakeHelper
 from python.srv.plugins.pve import pve_backup
+from python.srv.plugins.pve.node_helper import NodeHelperError, NodeHelperUnsupported
 from python.srv.plugins.pve.pve import PveAccess
 from python.srv.plugins.pve.pve_api import PveApiError
-from python.srv.plugins.pve.node_helper import NodeHelperError, NodeHelperUnsupported
 from python.srv.plugins.pve.pve_backup import (
     PveBackupError,
     TaskLog,
     TaskStop,
     build_run_file,
     disk_bitmaps,
-    exported_sizes,
     disk_outputs,
     drive_device,
+    exported_sizes,
     fleecing_storage,
     immutability_option,
     last_vzdump_task,
@@ -34,6 +37,7 @@ from python.srv.plugins.pve.pve_backup import (
     session_kind,
 )
 from python.srv.services import backup_catalog
+from python.tests.srv.pve.fake_helper import FakeHelper
 
 UPID = "UPID:node1:0004B3A2:01C9F3E1:691F0A2B:vzdump:9002:abr@pve!altastor-inv1:"
 ENV = {"ALTASTOR_PVE_PARALLEL_DISKS": "4", "ALTASTOR_PVE_RUN_FILE_MINUTES": "60"}
@@ -1623,13 +1627,14 @@ class StoppedVmTests(SessionTests):
 
 class JobOptionTests(unittest.TestCase):
     def test_the_option_takes_skip_or_full(self):
-        from python.srv.services import abr_v41
+        from python.srv.services import api_errors
+        from python.srv.services.engine import job_records
 
         self.assertEqual(
-            abr_v41._validate_task_parameters({"pve_unchanged_stopped_vm": "FULL"})["pve_unchanged_stopped_vm"], "full"
+            job_records._validate_task_parameters({"pve_unchanged_stopped_vm": "FULL"})["pve_unchanged_stopped_vm"], "full"
         )
-        with self.assertRaises(abr_v41.ApiError) as raised:
-            abr_v41._validate_task_parameters({"pve_unchanged_stopped_vm": "never"})
+        with self.assertRaises(api_errors.ApiError) as raised:
+            job_records._validate_task_parameters({"pve_unchanged_stopped_vm": "never"})
         self.assertIn("task_parameters.pve_unchanged_stopped_vm must be one of: skip, full", raised.exception.message)
 
 
@@ -1735,13 +1740,14 @@ class BandwidthTests(unittest.TestCase):
         self.assertEqual(free["options"]["parallel_disks"], int(ENV.get("ALTASTOR_PVE_PARALLEL_DISKS", 4)))
 
     def test_the_job_option_takes_whole_mib_per_second_and_0_removes_it(self):
-        from python.srv.services import abr_v41
+        from python.srv.services import api_errors
+        from python.srv.services.engine import job_records
 
-        self.assertEqual(abr_v41._validate_task_parameters({"pve_bandwidth_limit": 200})["pve_bandwidth_limit"], 200)
-        self.assertIsNone(abr_v41._validate_task_parameters({"pve_bandwidth_limit": 0})["pve_bandwidth_limit"])
+        self.assertEqual(job_records._validate_task_parameters({"pve_bandwidth_limit": 200})["pve_bandwidth_limit"], 200)
+        self.assertIsNone(job_records._validate_task_parameters({"pve_bandwidth_limit": 0})["pve_bandwidth_limit"])
         for wrong in (-1, "fast", 1.5):
-            with self.subTest(wrong=wrong), self.assertRaises(abr_v41.ApiError) as raised:
-                abr_v41._validate_task_parameters({"pve_bandwidth_limit": wrong})
+            with self.subTest(wrong=wrong), self.assertRaises(api_errors.ApiError) as raised:
+                job_records._validate_task_parameters({"pve_bandwidth_limit": wrong})
             self.assertIn("pve_bandwidth_limit must be a whole number of MiB/s", raised.exception.message)
 
 

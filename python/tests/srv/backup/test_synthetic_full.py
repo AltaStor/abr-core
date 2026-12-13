@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
-import pathlib
 import errno
+import pathlib
 import shutil
 import tempfile
 import unittest
@@ -16,7 +16,8 @@ from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.core.storage_tool import StorageToolError, retention_till_text
 from python.srv.core.subprocess_util import ProcessCancelled
 from python.srv.core.task_executor import TaskStopRequested
-from python.srv.services import abr_v41, session_manifests, synthetic_full
+from python.srv.services import session_manifests, synthetic_full
+from python.srv.services.engine import chain_verify, session_records
 from python.srv.services.synthetic_full import (
     SyntheticFullError,
     SyntheticFullValidationError,
@@ -642,7 +643,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         self._available_chain()
         copy_mock.side_effect = StorageToolError("CRC32C mismatch for restored chunk 0!")
 
-        with patch.object(abr_v41, "_verify_disk_artifact", side_effect=self._damaged_artifact), self.assertRaises(SyntheticFullError) as caught:
+        with patch.object(chain_verify, "_verify_disk_artifact", side_effect=self._damaged_artifact), self.assertRaises(SyntheticFullError) as caught:
             synthetic_full.run_synthetic_full(self._task())
 
         self.assertIn("CRC32C mismatch for restored chunk 0!", str(caught.exception))
@@ -659,7 +660,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         self._available_chain()
         copy_mock.side_effect = StorageToolError("connection reset by peer")
 
-        with patch.object(abr_v41, "_verify_disk_artifact") as verify, self.assertRaises(SyntheticFullError) as caught:
+        with patch.object(chain_verify, "_verify_disk_artifact") as verify, self.assertRaises(SyntheticFullError) as caught:
             synthetic_full.run_synthetic_full(self._task())
 
         verify.assert_not_called()
@@ -673,7 +674,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         copy_mock.side_effect = StorageToolError("backup is corrupt: chunk 3")
         intact = {"disk_key": "2000", "status": "ok", "message": "Verified"}
 
-        with patch.object(abr_v41, "_verify_disk_artifact", return_value=intact), self.assertRaises(SyntheticFullError) as caught:
+        with patch.object(chain_verify, "_verify_disk_artifact", return_value=intact), self.assertRaises(SyntheticFullError) as caught:
             synthetic_full.run_synthetic_full(self._task())
 
         self.assertIn("found no damaged restore point", str(caught.exception))
@@ -1124,18 +1125,18 @@ class SyntheticFullJobStartTests(unittest.TestCase):
             store.clear()
 
     def test_synthetic_run_resolves_to_a_synthetic_full(self) -> None:
-        from python.srv.services.abr_v41 import resolve_job_execution
+        from python.srv.services.engine import job_start
 
         REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "Local", "type": "local", "path": "/srv/backups"}
         job = {"id": JOB_ID, "repo_id": REPO_ID}
 
         self.assertEqual(
-            resolve_job_execution(job, vm_id=VM_ID, force_full=False, force_synthetic=True),
+            job_start.resolve_job_execution(job, vm_id=VM_ID, force_full=False, force_synthetic=True),
             ("SyntheticFull", "ForceSynthetic"),
         )
 
     def _seed_chain(self, *, incrementals: int, vm_ids: tuple[str, ...] = (VM_ID,)) -> None:
-        from python.srv.services.abr_v41 import normalize_backup_point
+        from python.srv.services.engine import point_records
 
         for vm in vm_ids:
             points = [("ActiveFull", "2026-01-01T00:00:00+00:00")] + [
@@ -1143,7 +1144,7 @@ class SyntheticFullJobStartTests(unittest.TestCase):
             ]
             for index, (execution_type, created_at) in enumerate(points):
                 point_id = f"seed-{vm}-{index}"
-                BACKUPS[point_id] = normalize_backup_point(
+                BACKUPS[point_id] = point_records.normalize_backup_point(
                     {
                         "id": point_id,
                         "job_id": JOB_ID,
@@ -1164,14 +1165,14 @@ class SyntheticFullJobStartTests(unittest.TestCase):
                         "vm_ids": ids, "vm_names": [f"web-{vm}" for vm in ids]}
 
     def test_a_manual_synthetic_run_is_refused_on_a_chain_with_no_incrementals(self) -> None:
-        from python.srv.services.abr_v41 import start_job_record
         from python.srv.services.api_errors import ApiError
+        from python.srv.services.engine import job_start
 
         self._job()
         self._seed_chain(incrementals=0)
 
         with self.assertRaises(ApiError) as error:
-            start_job_record(JOB_ID, force_synthetic=True)
+            job_start.start_job_record(JOB_ID, force_synthetic=True)
 
         self.assertEqual(error.exception.status_code, 422)
         self.assertEqual(error.exception.code, "chain_cannot_be_merged")
@@ -1179,65 +1180,65 @@ class SyntheticFullJobStartTests(unittest.TestCase):
         self.assertEqual(TASKS, {})
 
     def test_a_manual_synthetic_run_is_refused_when_there_is_no_chain_at_all(self) -> None:
-        from python.srv.services.abr_v41 import start_job_record
         from python.srv.services.api_errors import ApiError
+        from python.srv.services.engine import job_start
 
         self._job()
 
         with self.assertRaises(ApiError) as error:
-            start_job_record(JOB_ID, force_synthetic=True)
+            job_start.start_job_record(JOB_ID, force_synthetic=True)
 
         self.assertEqual(error.exception.status_code, 422)
         self.assertIn("run a full backup first", error.exception.message)
         self.assertEqual(TASKS, {})
 
     def test_a_manual_synthetic_run_is_accepted_once_an_increment_exists(self) -> None:
-        from python.srv.services.abr_v41 import start_job_record
+        from python.srv.services.engine import job_start
 
         self._job()
         self._seed_chain(incrementals=1)
 
-        items = start_job_record(JOB_ID, force_synthetic=True)["items"]
+        items = job_start.start_job_record(JOB_ID, force_synthetic=True)["items"]
 
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["resolved_backup_type"], "SyntheticFull")
         self.assertEqual(items[0]["resolved_backup_reason"], "ForceSynthetic")
 
     def test_one_vm_without_increments_refuses_the_whole_request(self) -> None:
-        from python.srv.services.abr_v41 import start_job_record
         from python.srv.services.api_errors import ApiError
+        from python.srv.services.engine import job_start
 
         self._job(VM_ID, "vm-2")
         self._seed_chain(incrementals=1, vm_ids=(VM_ID,))
         self._seed_chain(incrementals=0, vm_ids=("vm-2",))
 
         with self.assertRaises(ApiError) as error:
-            start_job_record(JOB_ID, force_synthetic=True)
+            job_start.start_job_record(JOB_ID, force_synthetic=True)
 
         self.assertEqual(error.exception.details.get("vm_id"), "vm-2")
         self.assertEqual(TASKS, {})
 
     def test_a_target_repository_needs_the_synthetic_flag(self) -> None:
-        from python.srv.services.abr_v41 import start_job_record
         from python.srv.services.api_errors import ApiError
+        from python.srv.services.engine import job_start
 
         REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "Local", "type": "local", "path": "/srv/backups"}
         JOBS[JOB_ID] = {"id": JOB_ID, "name": "Nightly", "job_type": "backup", "repo_id": REPO_ID,
                         "vm_ids": [VM_ID], "vm_names": ["web01"]}
 
         with self.assertRaises(ApiError) as error:
-            start_job_record(JOB_ID, target_repository_id=REPO_ID)
+            job_start.start_job_record(JOB_ID, target_repository_id=REPO_ID)
         self.assertIn("only used by a synthetic full", error.exception.message)
 
     def test_synthetic_run_is_refused_on_a_repository_that_cannot_merge(self) -> None:
-        from python.srv.services.abr_v41 import resolve_job_execution
         from python.srv.services.api_errors import ApiError
+        from python.srv.services.engine import job_start
 
         REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "Export", "type": "nfs", "path": "host:/export"}
         job = {"id": JOB_ID, "repo_id": REPO_ID, "repo_name": "Export"}
 
         with self.assertRaises(ApiError) as error:
-            resolve_job_execution(job, vm_id=VM_ID, force_full=False, force_synthetic=True)
+            job_start.resolve_job_execution(job, vm_id=VM_ID, force_full=False, force_synthetic=True)
         self.assertIn("cannot merge a backup chain", error.exception.message)
 
 
@@ -1256,7 +1257,9 @@ class FullBackupParentTests(unittest.TestCase):
         return (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
 
     def _register(self, execution_type: str, task_id: str) -> dict[str, object]:
-        from python.srv.services.backup_catalog import register_backup_from_completed_task
+        from python.srv.services.backup_catalog import (
+            register_backup_from_completed_task,
+        )
 
         JOBS[JOB_ID] = {"id": JOB_ID, "name": "Nightly", "job_type": "backup", "repo_id": REPO_ID,
                         "repo_name": "Local", "vm_ids": [VM_ID], "vm_names": ["web01"]}
@@ -1328,7 +1331,7 @@ class FullBackupParentTests(unittest.TestCase):
             "result": {"restore_point_id": "point-9", "backup_id": "chain-9"},
         }
 
-        dto = abr_v41.session_to_dto(task)
+        dto = session_records.session_to_dto(task)
 
         self.assertEqual(dto["restore_point_id"], "point-9")
         self.assertEqual(dto["backup_id"], "chain-9")
@@ -1355,7 +1358,7 @@ class FullBackupParentTests(unittest.TestCase):
             },
         }
 
-        report = abr_v41.session_to_dto(task)["synthetic_full"]
+        report = session_records.session_to_dto(task)["synthetic_full"]
 
         self.assertEqual(report["merged_from"], 3)
         self.assertEqual(report["merged_restore_point_ids"], ["p1", "p2", "p3"])
@@ -1380,7 +1383,7 @@ class FullBackupParentTests(unittest.TestCase):
             },
         }
 
-        report = abr_v41.session_to_dto(task)["synthetic_full"]
+        report = session_records.session_to_dto(task)["synthetic_full"]
 
         self.assertEqual(report["source_repository_id"], "repo-1")
         self.assertEqual(report["target_repository_id"], "repo-1")
@@ -1393,7 +1396,7 @@ class FullBackupParentTests(unittest.TestCase):
             "result": {"resolved_backup_type": "ActiveFull"},
         }
 
-        self.assertNotIn("synthetic_full", abr_v41.session_to_dto(task))
+        self.assertNotIn("synthetic_full", session_records.session_to_dto(task))
 
     def test_a_synthetic_full_registers_as_a_full_and_opens_its_own_segment(self) -> None:
         first = self._register("ActiveFull", "task-1")

@@ -261,11 +261,11 @@ def _mount_fields(record: dict[str, Any]) -> tuple[str, ...]:
 
 
 def _relative_point_files(record: dict[str, Any]) -> list[Path]:
-    from python.srv.services.abr_v41 import normalized_backup_points
+    from python.srv.services.engine import point_records
 
     root = Path(str(record.get("path") or ""))
     found: list[Path] = []
-    for point in normalized_backup_points():
+    for point in point_records.normalized_backup_points():
         if str(point.get("repository_id") or "") != str(record.get("id") or ""):
             continue
         artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}

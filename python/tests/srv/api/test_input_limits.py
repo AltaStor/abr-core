@@ -12,10 +12,27 @@ from fastapi.testclient import TestClient
 from python.srv.api.auth_guard import require_session
 from python.srv.backup_server import app
 from python.srv.core.job_scheduler import JobScheduler
-from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, SESSIONS, TASKS, USERS
+from python.srv.core.mongo_db_wrapper import (
+    BACKUPS,
+    HYPERVISORS,
+    JOBS,
+    REPOSITORIES,
+    RESOURCES_BY_HV,
+    SESSIONS,
+    TASKS,
+    USERS,
+)
 from python.srv.core.time_zones import RENAMED_ZONES, load_zone
-from python.srv.services import abr_v41, auth_service
+from python.srv.services import auth_service
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    inventory_admin,
+    job_admin,
+    job_create,
+    schedules,
+    server_time,
+)
+from python.srv.services.engine import inventory_admin as engine_inventory_admin
 
 
 class _Api(unittest.TestCase):
@@ -92,7 +109,7 @@ class ChangePasswordTests(_Api):
 class JobFieldTests(_Api):
     def setUp(self) -> None:
         super().setUp()
-        registrable = patch.object(abr_v41, "assert_inventory_registrable", return_value={})
+        registrable = patch.object(inventory_admin, "assert_inventory_registrable", return_value={})
         registrable.start()
         self.addCleanup(registrable.stop)
         REPOSITORIES["repo-1"] = {
@@ -102,7 +119,7 @@ class JobFieldTests(_Api):
             "metadata": {"server": "nas.example", "share": "backups", "username": "NAS\\backup", "password": "secret"},
             "path": "/tmp/repo-1",
         }
-        self.inventory = abr_v41.create_inventory_record(
+        self.inventory = engine_inventory_admin.create_inventory_record(
             {"name": "hv", "type": "hyper-v", "address": "192.168.10.10", "username": "administrator", "password": "secret"}
         )
         now = datetime.now(timezone.utc).isoformat()
@@ -125,35 +142,35 @@ class JobFieldTests(_Api):
     def test_retention_days_must_be_a_whole_number_within_limits(self) -> None:
         for value, expected in (("7", "whole number"), (1.5, "whole number"), (None, "whole number"), (True, "whole number"), (0, "greater than 0"), (-1, "greater than 0"), (3651, "at most 3650"), (100000, "at most 3650")):
             with self.subTest(value=value):
-                self.assertIn(expected, self._refused(abr_v41.create_backup_job, self._payload(retention_days=value)).message)
-        self.assertEqual(abr_v41.create_backup_job(self._payload(retention_days=3650))["retention_days"], 3650)
-        self.assertEqual(abr_v41.create_backup_job(self._payload(name="Default"))["retention_days"], 14)
+                self.assertIn(expected, self._refused(job_create.create_backup_job, self._payload(retention_days=value)).message)
+        self.assertEqual(job_create.create_backup_job(self._payload(retention_days=3650))["retention_days"], 3650)
+        self.assertEqual(job_create.create_backup_job(self._payload(name="Default"))["retention_days"], 14)
 
     def test_compression_level_must_be_a_whole_number(self) -> None:
         for value in (1.5, "3", True):
             with self.subTest(value=value):
-                self._refused(abr_v41.create_backup_job, self._payload(task_parameters={"compression_level": value}))
-        job = abr_v41.create_backup_job(self._payload(task_parameters={"compression_level": 5}))
+                self._refused(job_create.create_backup_job, self._payload(task_parameters={"compression_level": value}))
+        job = job_create.create_backup_job(self._payload(task_parameters={"compression_level": 5}))
         self.assertEqual(job["task_parameters"]["compression_level"], 5)
 
     def test_gfs_counts_must_be_whole_numbers_within_limits(self) -> None:
-        self.assertIn("at most 520", self._refused(abr_v41.create_backup_job, self._payload(gfs={"weekly": 1000000000, "monthly": 1, "yearly": 1})).message)
-        self.assertIn("integers", self._refused(abr_v41.create_backup_job, self._payload(gfs={"weekly": "1"})).message)
-        self.assertIn(">= 0", self._refused(abr_v41.create_backup_job, self._payload(gfs={"yearly": -1})).message)
-        job = abr_v41.create_backup_job(self._payload(gfs={"weekly": 520, "monthly": 120, "yearly": 99}))
+        self.assertIn("at most 520", self._refused(job_create.create_backup_job, self._payload(gfs={"weekly": 1000000000, "monthly": 1, "yearly": 1})).message)
+        self.assertIn("integers", self._refused(job_create.create_backup_job, self._payload(gfs={"weekly": "1"})).message)
+        self.assertIn(">= 0", self._refused(job_create.create_backup_job, self._payload(gfs={"yearly": -1})).message)
+        job = job_create.create_backup_job(self._payload(gfs={"weekly": 520, "monthly": 120, "yearly": 99}))
         self.assertEqual((job["gfs"]["weekly"], job["gfs"]["monthly"], job["gfs"]["yearly"]), (520, 120, 99))
 
     def test_a_vm_listed_twice_is_refused(self) -> None:
         for vms in (["web-01", "web-01"], ["web-01", "id-web-01"]):
             with self.subTest(vms=vms):
-                self.assertIn("more than once", self._refused(abr_v41.create_backup_job, self._payload(vms=vms)).message)
-        self.assertEqual(len(abr_v41.create_backup_job(self._payload(vms=["web-01", "db-01"]))["vm_ids"]), 2)
+                self.assertIn("more than once", self._refused(job_create.create_backup_job, self._payload(vms=vms)).message)
+        self.assertEqual(len(job_create.create_backup_job(self._payload(vms=["web-01", "db-01"]))["vm_ids"]), 2)
 
     def test_a_schedule_time_zone_must_exist(self) -> None:
         bad = {"type": "daily", "time": "03:00", "timezone": "Mars/Phobos"}
-        self.assertIn("Mars/Phobos", self._refused(abr_v41.create_backup_job, self._payload(schedule=bad)).message)
-        self._refused(abr_v41.create_backup_job, self._payload(active_full_schedule={"type": "weekly", "days": ["sunday"], "time": "02:00", "timezone": "Nowhere/Land"}))
-        job = abr_v41.create_backup_job(self._payload(schedule={"type": "daily", "time": "03:00", "timezone": "Europe/Kyiv"}))
+        self.assertIn("Mars/Phobos", self._refused(job_create.create_backup_job, self._payload(schedule=bad)).message)
+        self._refused(job_create.create_backup_job, self._payload(active_full_schedule={"type": "weekly", "days": ["sunday"], "time": "02:00", "timezone": "Nowhere/Land"}))
+        job = job_create.create_backup_job(self._payload(schedule={"type": "daily", "time": "03:00", "timezone": "Europe/Kyiv"}))
         self.assertEqual(job["schedule"]["timezone"], "Europe/Kyiv")
 
     def test_a_zone_a_browser_reports_by_its_old_name_is_kept_by_its_current_one(self) -> None:
@@ -173,13 +190,13 @@ class JobFieldTests(_Api):
         self.assertEqual(stored["active_full_schedule"]["timezone"], "Europe/Kyiv")
         self.assertEqual(stored["synthetic_full_schedule"]["timezone"], "Asia/Kolkata")
 
-        edited = abr_v41.edit_job_record(str(stored["id"]), {"schedule": {"type": "daily", "time": "03:00", "timezone": "Asia/Saigon"}})
+        edited = job_admin.edit_job_record(str(stored["id"]), {"schedule": {"type": "daily", "time": "03:00", "timezone": "Asia/Saigon"}})
         self.assertEqual(edited["schedule"]["timezone"], "Asia/Ho_Chi_Minh")
 
     def test_a_schedule_stored_by_an_old_zone_name_runs_on_that_zone(self) -> None:
         # A catalog from an appliance whose tzdata still had the old names.
         stored = {"kind": "daily", "time": "03:00", "enabled": True, "timezone": "Europe/Kiev"}
-        self.assertEqual(abr_v41._schedule_dto(stored)["timezone"], "Europe/Kyiv")
+        self.assertEqual(schedules._schedule_dto(stored)["timezone"], "Europe/Kyiv")
         self.assertEqual(JobScheduler(poll_interval_seconds=0.1)._schedule_timezone(stored).key, "Europe/Kyiv")
 
     def test_every_renamed_zone_is_known_by_its_current_name(self) -> None:
@@ -187,17 +204,17 @@ class JobFieldTests(_Api):
             with self.subTest(zone=old):
                 self.assertEqual(load_zone(old).key, current)
 
-    @patch.object(abr_v41, "_server_timezone_name", return_value="Europe/Berlin")
+    @patch.object(server_time, "_server_timezone_name", return_value="Europe/Berlin")
     def test_a_schedule_reports_the_zone_it_runs_on(self, _server_zone: object) -> None:
-        job = abr_v41.create_backup_job(self._payload(schedule={"type": "daily", "time": "03:00"}))
+        job = job_create.create_backup_job(self._payload(schedule={"type": "daily", "time": "03:00"}))
         self.assertEqual(job["schedule"]["timezone"], "Europe/Berlin")
         self.assertEqual(job["active_full_schedule"]["timezone"], "Europe/Berlin")
         stored = {"kind": "daily", "time": "03:00", "enabled": True}
-        self.assertEqual(abr_v41._schedule_dto({**stored, "timezone": None})["timezone"], "Europe/Berlin")
-        self.assertEqual(abr_v41._schedule_dto({**stored, "timezone": "CEST"})["timezone"], "Europe/Berlin")
-        self.assertEqual(abr_v41._schedule_dto({**stored, "timezone": "Mars/Phobos"})["timezone"], "UTC")
+        self.assertEqual(schedules._schedule_dto({**stored, "timezone": None})["timezone"], "Europe/Berlin")
+        self.assertEqual(schedules._schedule_dto({**stored, "timezone": "CEST"})["timezone"], "Europe/Berlin")
+        self.assertEqual(schedules._schedule_dto({**stored, "timezone": "Mars/Phobos"})["timezone"], "UTC")
 
-    @patch.object(abr_v41, "_server_timezone_name", return_value="Asia/Kolkata")
+    @patch.object(server_time, "_server_timezone_name", return_value="Asia/Kolkata")
     def test_the_server_reports_its_own_zone(self, _server_zone: object) -> None:
         for path in ("/api/v1/system/clock", "/api/v1/system/info"):
             with self.subTest(path=path):
@@ -205,7 +222,7 @@ class JobFieldTests(_Api):
                 self.assertEqual((body["timezone"], body["utc_offset"]), ("Asia/Kolkata", "+05:30"))
 
     def test_job_edit_checks_the_same_fields(self) -> None:
-        job = abr_v41.create_backup_job(self._payload())
+        job = job_create.create_backup_job(self._payload())
         for change, expected in (
             ({"retention_days": "7"}, "whole number"),
             ({"retention_days": 4000}, "at most 3650"),
@@ -214,7 +231,7 @@ class JobFieldTests(_Api):
             ({"schedule": {"type": "daily", "time": "03:00", "timezone": "Mars/Phobos"}}, "Mars/Phobos"),
         ):
             with self.subTest(change=change):
-                self.assertIn(expected, self._refused(abr_v41.edit_job_record, str(job["id"]), change).message)
+                self.assertIn(expected, self._refused(job_admin.edit_job_record, str(job["id"]), change).message)
 
     def test_the_http_api_answers_422_for_these_fields(self) -> None:
         for value in (100000, "7", 1.5, None):
@@ -225,7 +242,7 @@ class JobFieldTests(_Api):
         self.assertEqual(JOBS, {})
 
     def test_the_http_api_refuses_a_job_edit_with_loose_numbers(self) -> None:
-        job = abr_v41.create_backup_job(self._payload())
+        job = job_create.create_backup_job(self._payload())
         for change in ({"retention_days": "7"}, {"retention_days": 1.5}, {"gfs_weekly": "2"}):
             with self.subTest(change=change):
                 response = self.client.patch(f"/api/v1/jobs/{job['id']}", json=change)

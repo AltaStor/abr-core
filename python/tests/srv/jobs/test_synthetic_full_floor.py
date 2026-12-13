@@ -16,8 +16,8 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import inventory_admin, job_admin, job_create
 
 FULL = {"type": "periodic", "every": "3650d"}
 STORES = (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS)
@@ -25,7 +25,7 @@ STORES = (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS)
 
 class SyntheticFullFloorTests(unittest.TestCase):
     def setUp(self) -> None:
-        registrable = patch("python.srv.services.abr_v41.assert_inventory_registrable", return_value=None)
+        registrable = patch("python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None)
         registrable.start()
         self.addCleanup(registrable.stop)
         for store in STORES:
@@ -33,7 +33,7 @@ class SyntheticFullFloorTests(unittest.TestCase):
         self.addCleanup(lambda: [store.clear() for store in STORES])
         REPOSITORIES["local"] = {"id": "local", "name": "Local", "type": "local", "path": tempfile.mkdtemp()}
         REPOSITORIES["copies"] = {"id": "copies", "name": "Copies", "type": "local", "path": tempfile.mkdtemp()}
-        self.inventory = abr_v41.create_inventory_record(
+        self.inventory = inventory_admin.create_inventory_record(
             {"name": "vCenter", "type": "vsphere", "address": "10.0.0.2", "username": "administrator", "password": "secret"}
         )
         RESOURCES_BY_HV[str(self.inventory["id"])] = {
@@ -50,7 +50,7 @@ class SyntheticFullFloorTests(unittest.TestCase):
         payload = {"name": name, "vms": ["vc-01"], "inventory_id": self.inventory["id"], "repo_id": "local", "active_full_schedule": FULL}
         if synthetic is not None:
             payload["synthetic_full_schedule"] = synthetic
-        return abr_v41.create_backup_job(payload)
+        return job_create.create_backup_job(payload)
 
     def _refused(self, call) -> ApiError:
         with self.assertRaises(ApiError) as caught:
@@ -80,7 +80,7 @@ class SyntheticFullFloorTests(unittest.TestCase):
     def test_job_edit_refuses_a_shorter_interval_and_keeps_the_schedule(self) -> None:
         job = self._create("syn", {"type": "periodic", "every": "1d"})
 
-        error = self._refused(lambda: abr_v41.edit_job_record(job["id"], {"synthetic_full_schedule": {"type": "periodic", "every": "30m"}}))
+        error = self._refused(lambda: job_admin.edit_job_record(job["id"], {"synthetic_full_schedule": {"type": "periodic", "every": "30m"}}))
 
         self.assertEqual(error.status_code, 422)
         self.assertEqual(JOBS[job["id"]]["synthetic_full_schedule"]["every"], "1d")
@@ -88,14 +88,14 @@ class SyntheticFullFloorTests(unittest.TestCase):
     def test_the_regular_schedule_keeps_any_interval(self) -> None:
         job = self._create("plain", None)
 
-        edited = abr_v41.edit_job_record(job["id"], {"schedule": {"type": "periodic", "every": "15m"}})
+        edited = job_admin.edit_job_record(job["id"], {"schedule": {"type": "periodic", "every": "15m"}})
 
         self.assertEqual(edited["schedule"]["every"], "15m")
 
     def _create_with(self, name: str, **schedules: dict) -> dict:
         payload = {"name": name, "vms": ["vc-01"], "inventory_id": self.inventory["id"], "repo_id": "local", "active_full_schedule": FULL}
         payload.update(schedules)
-        return abr_v41.create_backup_job(payload)
+        return job_create.create_backup_job(payload)
 
     def test_an_active_full_or_a_verify_more_often_than_daily_is_refused_and_not_made(self) -> None:
         for key, reason in (("active_full_schedule", "An active full makes a whole new full backup"), ("verify_schedule", "A verify reads the backup chain")):
@@ -124,7 +124,7 @@ class SyntheticFullFloorTests(unittest.TestCase):
             with self.subTest(key=key):
                 before = JOBS[job["id"]][key]["every"]
 
-                error = self._refused(lambda key=key: abr_v41.edit_job_record(job["id"], {key: {"type": "periodic", "every": "5m"}}))
+                error = self._refused(lambda key=key: job_admin.edit_job_record(job["id"], {key: {"type": "periodic", "every": "5m"}}))
 
                 self.assertEqual(error.code, "invalid_schedule")
                 self.assertEqual(JOBS[job["id"]][key]["every"], before)
@@ -133,7 +133,7 @@ class SyntheticFullFloorTests(unittest.TestCase):
         job = self._create_with("stored")
         JOBS[job["id"]]["active_full_schedule"] = {**JOBS[job["id"]]["active_full_schedule"], "every": "5m", "interval_minutes": 5}
 
-        edited = abr_v41.edit_job_record(job["id"], {"description": "kept"})
+        edited = job_admin.edit_job_record(job["id"], {"description": "kept"})
 
         self.assertEqual((edited["description"], edited["active_full_schedule"]["every"]), ("kept", "5m"))
 
@@ -142,7 +142,7 @@ class SyntheticFullFloorTests(unittest.TestCase):
         for key in ("active_full_schedule", "verify_schedule"):
             with self.subTest(key=key):
                 schedules = {"active_full_schedule": FULL, key: {"type": "periodic", "every": "5m"}}
-                error = self._refused(lambda schedules=schedules: abr_v41.create_backup_copy_job({"name": "Copy", "source_jobs": ["Nightly"], "repo": "Copies", **schedules}))
+                error = self._refused(lambda schedules=schedules: job_create.create_backup_copy_job({"name": "Copy", "source_jobs": ["Nightly"], "repo": "Copies", **schedules}))
 
                 self.assertEqual(error.code, "invalid_schedule")
 
@@ -150,7 +150,7 @@ class SyntheticFullFloorTests(unittest.TestCase):
         self._create("Nightly", None)
 
         error = self._refused(
-            lambda: abr_v41.create_backup_copy_job(
+            lambda: job_create.create_backup_copy_job(
                 {
                     "name": "Copy",
                     "source_jobs": ["Nightly"],

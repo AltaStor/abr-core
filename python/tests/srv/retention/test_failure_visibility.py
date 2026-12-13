@@ -7,8 +7,9 @@ import unittest
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, TASKS
-from python.srv.services import abr_v41, backup_catalog
+from python.srv.services import backup_catalog
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import chain_retention, point_records, session_records
 
 EXPIRED_POINT_ID = "point-expired"
 
@@ -27,7 +28,7 @@ def _job(**overrides) -> dict:
 
 
 def _expired_point() -> dict:
-    return abr_v41.normalize_backup_point(
+    return point_records.normalize_backup_point(
         {
             "id": EXPIRED_POINT_ID,
             "job_id": "job-1",
@@ -78,7 +79,7 @@ class RetentionFailureReachesTheSessionTests(unittest.TestCase):
     @staticmethod
     def _run(task: dict, *, deletes: bool) -> None:
         with patch(
-            "python.srv.services.abr_v41._delete_backup_artifacts_from_point",
+            "python.srv.services.engine.point_storage._delete_backup_artifacts_from_point",
             return_value=deletes,
         ):
             backup_catalog.register_backup_from_completed_task(task)
@@ -96,7 +97,7 @@ class RetentionFailureReachesTheSessionTests(unittest.TestCase):
         task = _completed_backup_task()
         self._run(task, deletes=False)
 
-        session = abr_v41.session_to_dto(task)
+        session = session_records.session_to_dto(task)
         messages = [str(item.get("message") or "") for item in session["warnings"]]
         self.assertTrue(any(EXPIRED_POINT_ID in message for message in messages), messages)
         self.assertTrue(
@@ -107,7 +108,7 @@ class RetentionFailureReachesTheSessionTests(unittest.TestCase):
         task = _completed_backup_task()
         self._run(task, deletes=False)
 
-        entries = self._warning_levels(abr_v41.session_to_dto(task))
+        entries = self._warning_levels(session_records.session_to_dto(task))
         self.assertTrue(entries)
         self.assertTrue(any(EXPIRED_POINT_ID in str(entry.get("message")) for entry in entries))
 
@@ -115,7 +116,7 @@ class RetentionFailureReachesTheSessionTests(unittest.TestCase):
         task = _completed_backup_task()
         self._run(task, deletes=False)
 
-        session = abr_v41.session_to_dto(task)
+        session = session_records.session_to_dto(task)
         self.assertEqual(session["state"], "completed")
         self.assertEqual(session["errors"], [])
         self.assertIn(EXPIRED_POINT_ID, BACKUPS)
@@ -124,7 +125,7 @@ class RetentionFailureReachesTheSessionTests(unittest.TestCase):
         task = _completed_backup_task()
         self._run(task, deletes=True)
 
-        session = abr_v41.session_to_dto(task)
+        session = session_records.session_to_dto(task)
         self.assertEqual(session["warnings"], [])
         self.assertEqual(self._warning_levels(session), [])
         self.assertNotIn(EXPIRED_POINT_ID, BACKUPS)
@@ -134,24 +135,24 @@ class RetentionFailureReachesTheSessionTests(unittest.TestCase):
         task = _completed_backup_task()
         self._run(task, deletes=False)
 
-        self.assertEqual(abr_v41.session_to_dto(task)["warnings"], [])
+        self.assertEqual(session_records.session_to_dto(task)["warnings"], [])
 
     def test_a_retention_pass_that_raises_is_reported_to_the_session(self) -> None:
         task = _completed_backup_task()
         with patch(
-            "python.srv.services.backup_catalog.apply_retention_to_chain",
+            "python.srv.services.engine.chain_retention.apply_retention_to_chain",
             side_effect=ApiError(503, "catalog_unavailable", "down"),
         ):
             backup_catalog.register_backup_from_completed_task(task)
 
-        warnings = abr_v41.session_to_dto(task)["warnings"]
+        warnings = session_records.session_to_dto(task)["warnings"]
         self.assertEqual(len(warnings), 1)
         self.assertIn("Retention pass failed", str(warnings[0].get("message")))
 
     def test_a_programming_error_in_retention_is_still_not_swallowed(self) -> None:
         task = _completed_backup_task()
         with patch(
-            "python.srv.services.backup_catalog.apply_retention_to_chain",
+            "python.srv.services.engine.chain_retention.apply_retention_to_chain",
             side_effect=TypeError("boom"),
         ):
             with self.assertRaises(TypeError):
@@ -176,10 +177,10 @@ class ApplyRetentionReportsItsFailuresTests(unittest.TestCase):
 
     def test_the_points_it_could_not_delete_are_returned(self) -> None:
         with patch(
-            "python.srv.services.abr_v41._delete_backup_artifacts_from_point",
+            "python.srv.services.engine.point_storage._delete_backup_artifacts_from_point",
             return_value=False,
         ):
-            failures = abr_v41.apply_retention_to_chain(
+            failures = chain_retention.apply_retention_to_chain(
                 _job(), vm_id="vm-1", repository_id="repo-1"
             )
 
@@ -188,11 +189,11 @@ class ApplyRetentionReportsItsFailuresTests(unittest.TestCase):
 
     def test_a_clean_pass_returns_nothing(self) -> None:
         with patch(
-            "python.srv.services.abr_v41._delete_backup_artifacts_from_point",
+            "python.srv.services.engine.point_storage._delete_backup_artifacts_from_point",
             return_value=True,
         ):
-            with patch("python.srv.services.abr_v41.delete_backup"):
-                failures = abr_v41.apply_retention_to_chain(
+            with patch("python.srv.services.engine.chain_retention.delete_backup"):
+                failures = chain_retention.apply_retention_to_chain(
                     _job(), vm_id="vm-1", repository_id="repo-1"
                 )
 

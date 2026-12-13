@@ -27,6 +27,14 @@ except ModuleNotFoundError:
 from python.srv.api.auth_guard import require_session
 from python.srv.backup_server import app
 from python.srv.services import support_bundle_service
+from python.srv.services.engine import (
+    inventory_records,
+    job_views,
+    repository_records,
+    restore_listing,
+    session_records,
+    system_info,
+)
 
 
 class SupportBundleServiceUnitTests(unittest.TestCase):
@@ -173,12 +181,12 @@ class SupportBundleServiceUnitTests(unittest.TestCase):
         self.assertNotIn(b"SuperSecretValue999", archive_bytes)
         self.assertNotIn(b"au:ap@", archive_bytes)
 
-    @patch("python.srv.services.abr_v41.assert_inventory_registrable", return_value=None)
+    @patch("python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None)
     def test_inventory_token_is_redacted_in_the_catalog_section(self, _reachable) -> None:
         from python.srv.core.mongo_db_wrapper import HYPERVISORS
-        from python.srv.services import abr_v41
+        from python.srv.services.engine import inventory_admin
 
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "probe-token",
                 "type": "vsphere",
@@ -202,12 +210,12 @@ class SupportBundleServiceUnitTests(unittest.TestCase):
         self.assertEqual(probe["metadata"]["token"], "********")
         self.assertEqual(probe["metadata"]["credentials"]["password"], "********")
 
-    @patch("python.srv.services.abr_v41.share_mount_check", new=lambda repository: {"name": "share_mount", "status": "ok", "message": "mounted"})
+    @patch("python.srv.services.engine.repository_checks.share_mount_check", new=lambda repository: {"name": "share_mount", "status": "ok", "message": "mounted"})
     def test_smb_repository_password_is_redacted_in_the_catalog_section(self) -> None:
         from python.srv.core.mongo_db_wrapper import REPOSITORIES
-        from python.srv.services import abr_v41
+        from python.srv.services.engine import repository_admin
 
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "probe-smb",
                 "type": "smb",
@@ -240,11 +248,11 @@ class SupportBundleServiceUnitTests(unittest.TestCase):
         self.assertEqual(len(listed), len(actual))
 
     def test_server_config_candidates_check_the_v1_0_path_first(self) -> None:
-        from python.srv.services import abr_v41
+        from python.srv.services.engine import system_info as engine_system_info
 
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(abr_v41.SERVER_DEFAULTS_FILE_ENV_VAR, None)
-            candidates = [str(p) for p in abr_v41._server_defaults_file_candidates()]
+            os.environ.pop(engine_system_info.SERVER_DEFAULTS_FILE_ENV_VAR, None)
+            candidates = [str(p) for p in engine_system_info._server_defaults_file_candidates()]
 
         self.assertEqual(candidates[0], "/etc/altastor-backup/server.conf")
         self.assertIn("/etc/default/altastor-backup-server", candidates)
@@ -891,22 +899,22 @@ class SupportBundleServiceUnitTests(unittest.TestCase):
 
 class CatalogCollectionTests(unittest.TestCase):
     _SOURCES = (
-        "list_sessions",
-        "list_jobs",
-        "list_repository_records",
-        "list_inventory_records",
-        "list_restore_points",
-        "system_health",
+        (session_records, "list_sessions"),
+        (job_views, "list_jobs"),
+        (repository_records, "list_repository_records"),
+        (inventory_records, "list_inventory_records"),
+        (restore_listing, "list_restore_points"),
+        (system_info, "system_health"),
     )
 
     def _collect(self, **overrides) -> tuple[dict[str, bytes], list[str]]:
         patches = [
             patch.object(
-                support_bundle_service.abr_v41,
+                owner,
                 name,
                 overrides.get(name, list),
             )
-            for name in self._SOURCES
+            for owner, name in self._SOURCES
         ]
         for p in patches:
             p.start()

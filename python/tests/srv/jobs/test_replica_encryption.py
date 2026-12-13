@@ -8,17 +8,16 @@ from typing import Any
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
-from python.srv.services.internal.replication.replica_update import _repository_and_key
-from python.srv.services.internal.replication.replication_session import (
-    ReplicationError,
-    ReplicationValidationError,
-)
+from python.srv.services.engine import replica_changes, replication_session
 from python.tests.srv.jobs.test_replica_update import _UpdateCase
 
-UPDATE = "python.srv.services.internal.replication.replica_update"
+UPDATE = "python.srv.services.engine.replica_update"
 KEY = "placeholder-job-key-one"
 NEW_KEY = "placeholder-job-key-two"
 STORED_ENCRYPTED = "abr-enc:v1:placeholder-that-cannot-be-decrypted"
+
+
+REAL_REPOSITORY_AND_KEY = replica_changes._repository_and_key
 
 
 class _KeyCase(_UpdateCase):
@@ -36,7 +35,7 @@ class _KeyCase(_UpdateCase):
             return original(node, state, disk, layers, repository, key, **kwargs)
 
         self.platform.write_increments = write
-        patcher = patch(f"{UPDATE}._repository_and_key", _repository_and_key)
+        patcher = patch("python.srv.services.engine.replica_changes._repository_and_key", REAL_REPOSITORY_AND_KEY)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -92,7 +91,7 @@ class EncryptedChainTests(_KeyCase):
             with self.subTest(label):
                 self.setUp()
                 self._encrypt_chain(**keys)
-                with self.assertRaisesRegex(ReplicationValidationError, "is encrypted and its key cannot be read"):
+                with self.assertRaisesRegex(replication_session.ReplicationValidationError, "is encrypted and its key cannot be read"):
                     self._run()
                 self.assertEqual(self.platform.calls, [])
                 self.assertEqual(self._replica()["point_id"], "rp-1")
@@ -100,16 +99,17 @@ class EncryptedChainTests(_KeyCase):
     def test_a_repository_that_is_gone_fails_the_run_as_a_validation_error(self) -> None:
         REPOSITORIES.clear()
 
-        with self.assertRaisesRegex(ReplicationValidationError, "is no longer registered"):
+        with self.assertRaisesRegex(replication_session.ReplicationValidationError, "is no longer registered"):
             self._run()
         self.assertEqual(self.platform.calls, [])
 
     def test_an_unmounted_share_fails_the_run_without_touching_the_replica(self) -> None:
-        with patch(
-            "python.srv.services.abr_v41.unmounted_share_message", return_value="The share //nas/abr is not mounted at /mnt/abr"
-        ), self.assertRaises(ReplicationError) as raised:
+        message = "The share //nas/abr is not mounted at /mnt/abr"
+        with patch("python.srv.services.engine.point_storage.unmounted_share_message", return_value=message), patch(
+            "python.srv.services.engine.repository_records.unmounted_share_message", return_value=message
+        ), self.assertRaises(replication_session.ReplicationError) as raised:
             self._run()
-        self.assertNotIsInstance(raised.exception, ReplicationValidationError)
+        self.assertNotIsInstance(raised.exception, replication_session.ReplicationValidationError)
         self.assertIn("is not mounted", str(raised.exception))
         self.assertEqual(self.platform.calls, [])
 

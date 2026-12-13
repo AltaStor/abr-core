@@ -13,7 +13,8 @@ from unittest.mock import patch
 
 from python.srv.api.restore_files import ArchiveResponse
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES, TASKS
-from python.srv.services import abr_v41, audit_service, flr_downloads, flr_sessions, rbac
+from python.srv.services import audit_service, flr_downloads, flr_sessions, rbac
+from python.srv.services.engine import point_records, repository_admin
 from python.srv.services.flr_worker import FlrWorkerError
 from python.tests.srv.rbac.rbac_case import USER_PASSWORD, RbacApiCase
 
@@ -77,8 +78,8 @@ class FileRestoreApiCase(RbacApiCase):
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
-        repository = abr_v41.create_repository_record({"name": "repo", "type": "local", "path": self.folder.name})
-        BACKUPS["rp-1"] = abr_v41.normalize_backup_point({
+        repository = repository_admin.create_repository_record({"name": "repo", "type": "local", "path": self.folder.name})
+        BACKUPS["rp-1"] = point_records.normalize_backup_point({
             "id": "rp-1", "job_id": "job-nightly", "job_name": "nightly", "vm_id": "vm-1", "vm_name": "sql-01",
             "inventory_id": "inv-1", "inventory_name": "pve", "repository_id": repository["id"],
             "repository_name": "repo", "execution_type": "ActiveFull", "hypervisor_kind": "proxmox-ve",

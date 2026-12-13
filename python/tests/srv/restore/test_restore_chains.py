@@ -10,8 +10,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS
-from python.srv.services import abr_v41, restore_chains
+from python.srv.services import restore_chains
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import encryption_keys
+from python.srv.services.engine import encryption_keys as engine_encryption_keys
 from python.srv.services.restore_chains import (
     RestoreChainError,
     disk_chains,
@@ -393,27 +395,27 @@ class PluginArgumentTests(CatalogTestCase):
 
 class RestorePointKeyTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.enterContext(patch.object(abr_v41, "credential_key_problem", return_value=None))
+        self.enterContext(patch.object(encryption_keys, "credential_key_problem", return_value=None))
 
     def test_a_point_without_encryption_needs_no_key(self) -> None:
-        self.assertIsNone(abr_v41.restore_point_key({"id": "rp-1", "encryption_enabled": False}))
+        self.assertIsNone(engine_encryption_keys.restore_point_key({"id": "rp-1", "encryption_enabled": False}))
 
     def test_the_stored_key_is_used_when_none_is_given(self) -> None:
         point = {"id": "rp-1", "encryption_enabled": True, "encryption_key": "stored-key"}
 
-        self.assertEqual(abr_v41.restore_point_key(point), "stored-key")
+        self.assertEqual(engine_encryption_keys.restore_point_key(point), "stored-key")
 
     def test_a_given_key_has_to_be_the_points_own(self) -> None:
         point = {"id": "rp-1", "encryption_enabled": True, "encryption_key": "stored-key"}
 
         with self.assertRaises(ApiError) as caught:
-            abr_v41.restore_point_key(point, "other-key")
+            engine_encryption_keys.restore_point_key(point, "other-key")
 
         self.assertEqual((caught.exception.status_code, caught.exception.code), (409, "encryption_key_mismatch"))
 
     def test_an_encrypted_point_without_a_key_is_refused(self) -> None:
         with self.assertRaises(ApiError) as caught:
-            abr_v41.restore_point_key({"id": "rp-1", "encryption_enabled": True})
+            engine_encryption_keys.restore_point_key({"id": "rp-1", "encryption_enabled": True})
 
         self.assertEqual(caught.exception.code, "encryption_key_unavailable")
 

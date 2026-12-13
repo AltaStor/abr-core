@@ -18,8 +18,14 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    inventory_admin,
+    point_records,
+    repository_admin,
+    restore_listing,
+    restore_start,
+)
 
 CATALOGS = (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS)
 RECORDED = {
@@ -38,14 +44,14 @@ OLDER = {"name": "win-01", "num_cpu": 4, "firmware": "efi", "network_adapters": 
 
 class PreserveMacTests(unittest.TestCase):
     def setUp(self) -> None:
-        reachable = patch("python.srv.services.abr_v41.assert_inventory_registrable", return_value=None)
+        reachable = patch("python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None)
         reachable.start()
         self.addCleanup(reachable.stop)
         for catalog in CATALOGS:
             catalog.clear()
         self.addCleanup(lambda: [catalog.clear() for catalog in CATALOGS])
         self.folder = Path(tempfile.mkdtemp())
-        self.inventory = abr_v41.create_inventory_record(
+        self.inventory = inventory_admin.create_inventory_record(
             {"name": "esxi", "type": "vsphere", "address": "192.0.2.37", "username": "root", "password": "secret"}
         )
         RESOURCES_BY_HV[self.inventory["id"]][("host", "esx-01.local")] = {
@@ -55,12 +61,12 @@ class PreserveMacTests(unittest.TestCase):
             "payload": {"datastores": ["tstds"]},
             "discovered_at": datetime.now(timezone.utc).isoformat(),
         }
-        self.repository = abr_v41.create_repository_record({"name": "RepoA", "type": "local", "path": tempfile.mkdtemp()})
+        self.repository = repository_admin.create_repository_record({"name": "RepoA", "type": "local", "path": tempfile.mkdtemp()})
 
     def point(self, point_id: str, vm_config: dict[str, object], kind: str = "vcenter") -> str:
         manifest = self.folder / f"{point_id}.json"
         manifest.write_text(json.dumps({"vm_config": vm_config}), encoding="utf-8")
-        BACKUPS[point_id] = abr_v41.normalize_backup_point(
+        BACKUPS[point_id] = point_records.normalize_backup_point(
             {
                 "id": point_id,
                 "chain_id": f"chain-{point_id}",
@@ -80,7 +86,7 @@ class PreserveMacTests(unittest.TestCase):
         return point_id
 
     def start(self, point_id: str, **options: object) -> dict[str, object]:
-        return abr_v41.restore_start(
+        return restore_start.restore_start(
             {
                 "restore_point_id": point_id,
                 "target": {"inventory_id": self.inventory["id"], "host_id": "esx-01.local", "datastore_id": "tstds", "vm_name": "win-01-restored"},
@@ -89,7 +95,7 @@ class PreserveMacTests(unittest.TestCase):
         )
 
     def test_the_context_shows_what_the_point_records(self) -> None:
-        context = abr_v41.get_restore_context(self.point("rp-new", RECORDED))
+        context = restore_listing.get_restore_context(self.point("rp-new", RECORDED))
 
         source = context["source_vm"]
         self.assertEqual(
@@ -102,7 +108,7 @@ class PreserveMacTests(unittest.TestCase):
         self.assertFalse(context["defaults"]["preserve_mac_addresses"])
 
     def test_the_context_of_an_older_point_says_why_the_option_is_unavailable(self) -> None:
-        context = abr_v41.get_restore_context(self.point("rp-old", OLDER))
+        context = restore_listing.get_restore_context(self.point("rp-old", OLDER))
 
         source = context["source_vm"]
         self.assertEqual((source["nics"][0]["model"], source["nics"][0]["mac_address_source"]), (None, None))
@@ -132,7 +138,7 @@ class PreserveMacTests(unittest.TestCase):
             with self.subTest(point=point_id):
                 self.point(point_id, vm_config, kind)
                 with self.assertRaises(ApiError) as caught:
-                    abr_v41.plan_restore_session(
+                    restore_start.plan_restore_session(
                         {
                             "restore_point_id": point_id,
                             "target": {"inventory_id": self.inventory["id"], "host_id": "esx-01.local", "datastore_id": "tstds", "vm_name": "x"},

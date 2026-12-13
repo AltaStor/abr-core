@@ -15,12 +15,12 @@ from python.srv.core import broker_client, credential_encryption
 from python.srv.core.mongo_db_wrapper import REPOSITORIES
 from python.srv.plugins.hyperv import vhdx_tool
 from python.srv.services import (
-    abr_v41,
     default_repository,
     initial_repository,
     repository_shares,
 )
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import repository_admin, repository_records
 
 
 class _Broker:
@@ -100,7 +100,7 @@ class EnsureInitialRepositoryTests(_InitialRepositoryCase):
         self.assertIn("The Initial Repo is not shared", logs.output[-1])
 
     def test_it_is_not_the_default_when_another_repository_already_is(self) -> None:
-        other = abr_v41.create_repository_record({"name": "Lab", "type": "local", "path": self._folder("lab")})
+        other = repository_admin.create_repository_record({"name": "Lab", "type": "local", "path": self._folder("lab")})
         default_repository.set_default_repository(other["id"], True)
 
         repository, _created = initial_repository.ensure_initial_repository()
@@ -119,7 +119,7 @@ class EnsureInitialRepositoryTests(_InitialRepositoryCase):
 
     def test_a_renamed_initial_repository_is_still_the_initial_one(self) -> None:
         first, _created = initial_repository.ensure_initial_repository()
-        abr_v41.edit_repository_record(first["id"], {"name": "Main", "description": "Our backups"})
+        repository_admin.edit_repository_record(first["id"], {"name": "Main", "description": "Our backups"})
 
         again, created = initial_repository.ensure_initial_repository()
 
@@ -131,7 +131,7 @@ class EnsureInitialRepositoryTests(_InitialRepositoryCase):
 
     def test_a_deleted_initial_repository_is_created_again(self) -> None:
         first, _created = initial_repository.ensure_initial_repository()
-        abr_v41.remove_repository_record(first["id"])
+        repository_admin.remove_repository_record(first["id"])
 
         again, created = initial_repository.ensure_initial_repository()
 
@@ -141,7 +141,7 @@ class EnsureInitialRepositoryTests(_InitialRepositoryCase):
 
     def test_a_repository_named_like_it_at_its_folder_becomes_the_initial_one(self) -> None:
         self.path.mkdir(mode=0o750, parents=True)
-        own = abr_v41.create_repository_record({"name": "Initial Repo", "type": "local", "path": str(self.path)})
+        own = repository_admin.create_repository_record({"name": "Initial Repo", "type": "local", "path": str(self.path)})
 
         repository, created = initial_repository.ensure_initial_repository()
 
@@ -152,7 +152,7 @@ class EnsureInitialRepositoryTests(_InitialRepositoryCase):
         self.assertEqual(len(REPOSITORIES), 1)
 
     def test_a_repository_of_that_name_elsewhere_is_left_alone(self) -> None:
-        other = abr_v41.create_repository_record(
+        other = repository_admin.create_repository_record(
             {"name": "Initial Repo", "type": "local", "path": self._folder("elsewhere")}
         )
 
@@ -190,14 +190,14 @@ class EnsureInitialRepositoryTests(_InitialRepositoryCase):
     def test_the_marks_are_not_listed_as_settable_and_survive_an_edit(self) -> None:
         first, _created = initial_repository.ensure_initial_repository()
 
-        edited = abr_v41.edit_repository_record(first["id"], {"description": "Changed"})
+        edited = repository_admin.edit_repository_record(first["id"], {"description": "Changed"})
 
         self.assertTrue(edited["initial"])
         self.assertTrue(edited["default"])
         self.assertTrue(edited["support_hyperv"])
 
     def test_a_repository_created_through_the_api_is_never_the_initial_one(self) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "Lab", "type": "local", "path": self._folder("lab"), "default_repository": True, "initial_repository": True}
         )
 
@@ -209,21 +209,21 @@ class EnsureInitialRepositoryTests(_InitialRepositoryCase):
 class DefaultRepositoryTests(_InitialRepositoryCase):
     def test_setting_a_default_moves_the_mark_and_the_initial_repository_stays_initial(self) -> None:
         first, _created = initial_repository.ensure_initial_repository()
-        other = abr_v41.create_repository_record({"name": "Lab", "type": "local", "path": self._folder("lab")})
+        other = repository_admin.create_repository_record({"name": "Lab", "type": "local", "path": self._folder("lab")})
 
         moved = default_repository.set_default_repository(other["id"], True)
 
         self.assertTrue(moved["default"])
-        initial = abr_v41.resolve_repository(record_id=first["id"])
+        initial = repository_records.resolve_repository(record_id=first["id"])
         self.assertEqual((initial["default"], initial["initial"]), (False, True))
         self.assertEqual(default_repository.find_default_repository()["id"], other["id"])
 
     def test_a_repository_made_before_the_initial_mark_is_still_read_as_the_initial_one(self) -> None:
-        older = abr_v41.create_repository_record(
+        older = repository_admin.create_repository_record(
             {"name": "Default Repo", "type": "local", "path": self._folder("older")},
             metadata_flags={"default_repository": True, "support_hyperv": False},
         )
-        other = abr_v41.create_repository_record({"name": "Lab", "type": "local", "path": self._folder("lab")})
+        other = repository_admin.create_repository_record({"name": "Lab", "type": "local", "path": self._folder("lab")})
 
         self.assertTrue(older["initial"])
         default_repository.set_default_repository(other["id"], True)
@@ -286,7 +286,7 @@ class StartupTests(_InitialRepositoryCase):
 
     def test_startup_renames_a_default_repo_of_an_older_version(self) -> None:
         self.path.mkdir(mode=0o750, parents=True)
-        older = abr_v41.create_repository_record(
+        older = repository_admin.create_repository_record(
             {"name": "Default Repo", "type": "local", "path": str(self.path)},
             metadata_flags={"default_repository": True, "support_hyperv": False},
         )
@@ -299,7 +299,7 @@ class StartupTests(_InitialRepositoryCase):
         self.assertEqual(self.helper.calls, [])
 
     def test_a_default_repo_the_operator_renamed_keeps_its_name(self) -> None:
-        older = abr_v41.create_repository_record(
+        older = repository_admin.create_repository_record(
             {"name": "Main", "type": "local", "path": self._folder("main")},
             metadata_flags={"default_repository": True, "support_hyperv": False},
         )
@@ -353,7 +353,7 @@ class HyperVHostTests(_InitialRepositoryCase):
         self.assertEqual(env["ABR_SMB_PASSWORD"], password)
 
     def test_other_repositories_are_passed_on_untouched(self) -> None:
-        other = REPOSITORIES[abr_v41.create_repository_record({"name": "Lab", "type": "local", "path": self._folder("lab")})["id"]]
+        other = REPOSITORIES[repository_admin.create_repository_record({"name": "Lab", "type": "local", "path": self._folder("lab")})["id"]]
 
         with patch.object(vhdx_tool, "appliance_address_toward") as toward:
             self.assertIs(vhdx_tool.for_hyperv_host(other, "hv01.lab"), other)
@@ -396,7 +396,7 @@ class HyperVHostTests(_InitialRepositoryCase):
                 self.assertIn(vhdx_tool.SHARES_SERVER_NAME_ENV, str(caught.exception))
 
     def test_the_setting_does_not_touch_other_repositories(self) -> None:
-        other = REPOSITORIES[abr_v41.create_repository_record({"name": "Lab", "type": "local", "path": self._folder("lab")})["id"]]
+        other = REPOSITORIES[repository_admin.create_repository_record({"name": "Lab", "type": "local", "path": self._folder("lab")})["id"]]
 
         with patch.dict("os.environ", {vhdx_tool.SHARES_SERVER_NAME_ENV: "backup.example.test"}):
             self.assertIs(vhdx_tool.for_hyperv_host(other, "hv01.lab"), other)

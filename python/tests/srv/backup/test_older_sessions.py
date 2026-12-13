@@ -14,7 +14,8 @@ from typing import Any
 from python.srv.api import dashboard
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
 from python.srv.plugins.vcenter import vcenter_backup
-from python.srv.services import abr_v41, backup_catalog, session_manifests
+from python.srv.services import backup_catalog, session_manifests
+from python.srv.services.engine import point_records, point_storage, repository_records
 from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 from python.tests.srv.backup.test_repository_rebuild import JOB_DAILY, _Rebuild
 
@@ -138,14 +139,14 @@ class SessionFolderTests(_Older):
         self.assertEqual(found, str(moved / folder.relative_to(self.root)))
         self.assertEqual(vcenter_backup._point_chain_folder(BACKUPS["p-t1"]), Path(JOB_DAILY) / "9500")
         self.assertEqual(
-            abr_v41._point_session_folder(BACKUPS["p-t1"], REPOSITORIES["repo"]), moved / folder.relative_to(self.root)
+            point_storage._point_session_folder(BACKUPS["p-t1"], REPOSITORIES["repo"]), moved / folder.relative_to(self.root)
         )
 
     def test_a_point_without_a_session_folder_never_stands_for_the_repository(self) -> None:
         for session in ("", ".", "../elsewhere"):
             point = {"repository_id": "repo", "artifact": {"session": session if session != "." else ""}}
 
-            self.assertIsNone(abr_v41._point_session_folder(point, REPOSITORIES["repo"]), session)
+            self.assertIsNone(point_storage._point_session_folder(point, REPOSITORIES["repo"]), session)
 
 
 class PendingManifestTests(_Older):
@@ -153,10 +154,10 @@ class PendingManifestTests(_Older):
         self.older_point()
         BACKUPS["p-t1"].update({"manifest_pending": True, "manifest_error": "read-only file system"})
 
-        point = abr_v41.restore_point_to_dto(BACKUPS["p-t1"])
+        point = point_records.restore_point_to_dto(BACKUPS["p-t1"])
 
         self.assertEqual((point["manifest_pending"], point["manifest_error"]), (True, "read-only file system"))
-        self.assertEqual(abr_v41.repository_catalog_summary("repo")["pending_manifests"], 1)
+        self.assertEqual(repository_records.repository_catalog_summary("repo")["pending_manifests"], 1)
         warnings = {item.id: item.message for item in dashboard.get_dashboard_summary().problem_areas}
         self.assertIn("manifest of 1 restore point(s)", warnings["repo_repo_manifests"])
 

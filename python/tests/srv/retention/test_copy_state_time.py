@@ -9,11 +9,12 @@ from unittest.mock import patch
 
 from python.cli.commands.restore_commands import RestoreCommands
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, SYSTEM_STATE, TASKS
-from python.srv.services import abr_v41, clock_guard
+from python.srv.services import clock_guard
 from python.srv.services.backup_mode import (
     restore_point_copied_at,
     restore_point_taken_at,
 )
+from python.srv.services.engine import chain_retention, point_records, point_storage
 
 
 def _stamp(days: float) -> str:
@@ -36,7 +37,7 @@ def _copy(point_id: str, *, copied_days: float, state_days: float | None, full: 
     }
     if state_days is not None:
         point["copy_source"] = {"job_id": "job-1", "point_id": f"src-{point_id}", "created_at": _stamp(state_days)}
-    return abr_v41.normalize_backup_point(point)
+    return point_records.normalize_backup_point(point)
 
 
 def _copy_job(**overrides) -> dict:
@@ -78,13 +79,13 @@ class CopyRetentionTests(unittest.TestCase):
             store.clear()
         clock_guard.forget()
         self.addCleanup(lambda: [store.clear() for store in (BACKUPS, JOBS, TASKS, SYSTEM_STATE)])
-        deleter = patch.object(abr_v41, "_delete_backup_artifacts_from_point", return_value=True)
+        deleter = patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=True)
         deleter.start()
         self.addCleanup(deleter.stop)
 
     def retain(self, job: dict, *, dry_run: bool = False) -> dict:
-        report = abr_v41.new_retention_report(job, "vm-1", "repo-2")
-        abr_v41.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-2", report=report, dry_run=dry_run)
+        report = chain_retention.new_retention_report(job, "vm-1", "repo-2")
+        chain_retention.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-2", report=report, dry_run=dry_run)
         return report
 
     def test_a_copy_made_two_days_late_goes_once_the_state_it_holds_is_past_the_window(self) -> None:
@@ -121,7 +122,7 @@ class CopyRetentionTests(unittest.TestCase):
         weeks = {"weekly": 2, "monthly": 0, "yearly": 0, "enabled": True}
         points = [_copy("c1", copied_days=0.2, state_days=14), _copy("c2", copied_days=0.1, state_days=7)]
 
-        abr_v41._apply_gfs_marks(points, weeks)
+        point_records._apply_gfs_marks(points, weeks)
 
         self.assertEqual([point["gfs_marks"]["weekly"] for point in points], [True, True])
 

@@ -28,8 +28,19 @@ from python.srv.plugins.vcenter.vcenter_backup import (
     _build_vddk_args,
 )
 from python.srv.plugins.vcenter.vcenter_restore import _build_abr_restore_command
-from python.srv.services import abr_v41, vsphere_access
+from python.srv.services import vsphere_access
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    inventory_admin,
+    inventory_records,
+    job_admin,
+    job_create,
+    job_records,
+    job_start,
+    job_views,
+    session_records,
+)
+from python.srv.services.engine import inventory_admin as engine_inventory_admin
 
 
 def _launcher(root: Path, *, with_vddk: bool, takes_library_file: bool = False) -> Path:
@@ -169,7 +180,7 @@ class _Catalog(unittest.TestCase):
         for store in (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, SYSTEM_STATE, TASKS):
             store.clear()
             self.addCleanup(store.clear)
-        registrable = patch.object(abr_v41, "assert_inventory_registrable", return_value={})
+        registrable = patch.object(inventory_admin, "assert_inventory_registrable", return_value={})
         registrable.start()
         self.addCleanup(registrable.stop)
         available = patch.object(disk_transport, "transport_problem", return_value=None)
@@ -182,7 +193,7 @@ class _Catalog(unittest.TestCase):
         return caught.exception
 
     def _vsphere(self, name: str = "vc", **extra) -> dict:
-        return abr_v41.create_inventory_record(
+        return engine_inventory_admin.create_inventory_record(
             {"name": name, "type": "vsphere", "address": f"{name}.local", "username": "user", "password": "placeholder", **extra}
         )
 
@@ -197,7 +208,7 @@ class InventoryTransportTests(_Catalog):
     def test_an_unknown_transport_or_one_on_hyper_v_is_refused(self) -> None:
         self.assertIn("transport must be one of: vddk, soap", self._refused(self._vsphere, transport="nbd").message)
         hyperv = {"name": "hv", "type": "hyper-v", "address": "hv.local", "username": "user", "password": "placeholder", "transport": "soap"}
-        self.assertIn("vSphere inventories", self._refused(abr_v41.create_inventory_record, hyperv).message)
+        self.assertIn("vSphere inventories", self._refused(engine_inventory_admin.create_inventory_record, hyperv).message)
 
     def test_a_transport_this_server_cannot_use_is_refused_with_its_reason(self) -> None:
         self.problem.return_value = "The VDDK transport is not available: the VMware VDDK is not installed"
@@ -207,8 +218,8 @@ class InventoryTransportTests(_Catalog):
 
     def test_edit_switches_the_transport(self) -> None:
         inventory = self._vsphere()
-        with patch.object(abr_v41, "_recheck_inventory_connection", side_effect=AssertionError("no reconnect for a transport")):
-            edited = abr_v41.edit_inventory_record(inventory["id"], {"transport": "soap"})
+        with patch.object(inventory_admin, "_recheck_inventory_connection", side_effect=AssertionError("no reconnect for a transport")):
+            edited = engine_inventory_admin.edit_inventory_record(inventory["id"], {"transport": "soap"})
         self.assertEqual(edited["transport"], "soap")
 
     def test_the_first_start_hands_the_old_vddk_default_back_to_the_server_wide_one(self) -> None:
@@ -224,12 +235,12 @@ class InventoryTransportTests(_Catalog):
         self.assertIsNone(disk_transport.global_settings()["vddk_library"])
         self.assertNotIn("vsphere_transport", HYPERVISORS[vddk["id"]]["metadata"])
         self.assertEqual(HYPERVISORS[soap["id"]]["metadata"]["vsphere_transport"], "soap")
-        self.assertEqual(abr_v41.resolve_inventory(record_id=vddk["id"])["transport"], "vddk")
+        self.assertEqual(inventory_records.resolve_inventory(record_id=vddk["id"])["transport"], "vddk")
 
     def test_inherit_hands_the_transport_back_to_the_server_wide_one(self) -> None:
         inventory = self._vsphere(api="soap")
         self.assertEqual((inventory["api"], inventory["effective_api"], inventory["api_source"]), ("soap", "soap", "hypervisor"))
-        edited = abr_v41.edit_inventory_record(inventory["id"], {"api": "inherit"})
+        edited = engine_inventory_admin.edit_inventory_record(inventory["id"], {"api": "inherit"})
         self.assertEqual(
             (edited["transport"], edited["api"], edited["effective_api"], edited["api_source"]), ("vddk", "inherit", "vddk", "global")
         )
@@ -257,7 +268,7 @@ class JobTransportTests(_Catalog):
         }
 
     def _job(self, **task_parameters) -> dict:
-        return abr_v41.create_backup_job(
+        return job_create.create_backup_job(
             {
                 "name": f"job-{len(JOBS)}",
                 "vms": ["web"],
@@ -273,12 +284,12 @@ class JobTransportTests(_Catalog):
         self.assertEqual((plain["transport"], plain["effective_transport"]), ("inventory", "vddk"))
         soap = self._job(vsphere_transport="soap")
         self.assertEqual((soap["transport"], soap["effective_transport"]), ("soap", "soap"))
-        abr_v41.edit_inventory_record(self.inventory["id"], {"transport": "soap"})
-        self.assertEqual(abr_v41.job_to_dto(JOBS[plain["id"]])["effective_transport"], "soap")
+        engine_inventory_admin.edit_inventory_record(self.inventory["id"], {"transport": "soap"})
+        self.assertEqual(job_views.job_to_dto(JOBS[plain["id"]])["effective_transport"], "soap")
 
     def test_inventory_clears_the_override(self) -> None:
         job = self._job(vsphere_transport="soap")
-        edited = abr_v41.edit_job_record(job["id"], {"task_parameters": {"vsphere_transport": "inventory"}})
+        edited = job_admin.edit_job_record(job["id"], {"task_parameters": {"vsphere_transport": "inventory"}})
         self.assertEqual(edited["transport"], "inventory")
         self.assertNotIn("vsphere_transport", JOBS[job["id"]]["task_parameters"])
 
@@ -287,11 +298,11 @@ class JobTransportTests(_Catalog):
 
     def test_a_session_keeps_the_transport_it_was_created_with(self) -> None:
         job = JOBS[self._job()["id"]]
-        session = abr_v41._create_backup_session(job, vm_id=job["vm_ids"][0], vm_name="web", execution_type="ActiveFull", execution_reason="Manual", run_id="run-1")
+        session = job_start._create_backup_session(job, vm_id=job["vm_ids"][0], vm_name="web", execution_type="ActiveFull", execution_reason="Manual", run_id="run-1")
         self.assertEqual(TASKS[session["id"]]["parameters"]["vsphere_transport"], "vddk")
-        abr_v41.edit_inventory_record(self.inventory["id"], {"transport": "soap"})
+        engine_inventory_admin.edit_inventory_record(self.inventory["id"], {"transport": "soap"})
         self.assertEqual(TASKS[session["id"]]["parameters"]["vsphere_transport"], "vddk")
-        later = abr_v41._create_backup_session(job, vm_id=job["vm_ids"][0], vm_name="web", execution_type="ActiveFull", execution_reason="Manual", run_id="run-2")
+        later = job_start._create_backup_session(job, vm_id=job["vm_ids"][0], vm_name="web", execution_type="ActiveFull", execution_reason="Manual", run_id="run-2")
         self.assertEqual(TASKS[later["id"]]["parameters"]["vsphere_transport"], "soap")
 
 
@@ -299,8 +310,8 @@ class SessionViewTests(unittest.TestCase):
     def test_session_details_name_the_transport_of_vsphere_sessions_only(self) -> None:
         soap = {"id": "t1", "task_type": "restore", "status": "completed", "parameters": {"vsphere_transport": "soap"}, "result": {}}
         hyperv = {"id": "t2", "task_type": "backup", "status": "completed", "parameters": {}, "result": {}}
-        self.assertEqual(abr_v41.session_to_dto(soap)["transport"], "soap")
-        self.assertNotIn("transport", abr_v41.session_to_dto(hyperv))
+        self.assertEqual(session_records.session_to_dto(soap)["transport"], "soap")
+        self.assertNotIn("transport", session_records.session_to_dto(hyperv))
 
 
 def _shared_library(path: Path, symbols: dict[str, bool]) -> Path:
@@ -489,8 +500,8 @@ class ServerWideSettingsTests(_Catalog):
         settings, changed, updated = vsphere_access.update_settings({"vddk_library": self.library}, updated_by="admin")
         self.assertEqual((changed, updated), (["vddk_library"], []))
         self.assertEqual((settings["vddk_library"], settings["vddk_library_source"]), (self.library, "global"))
-        self.assertEqual(abr_v41.resolve_inventory(record_id=own["id"])["transport"], "soap")
-        self.assertEqual(abr_v41.resolve_inventory(record_id=plain["id"])["effective_vddk_library"], self.library)
+        self.assertEqual(inventory_records.resolve_inventory(record_id=own["id"])["transport"], "soap")
+        self.assertEqual(inventory_records.resolve_inventory(record_id=plain["id"])["effective_vddk_library"], self.library)
 
     def test_the_flag_hands_every_inventory_back_and_names_them(self) -> None:
         own = self._vsphere(transport="soap")
@@ -499,7 +510,7 @@ class ServerWideSettingsTests(_Catalog):
             {"api": "vddk", "apply_to_existing_hypervisors": True}, updated_by="admin"
         )
         self.assertEqual(updated, [{"id": own["id"], "name": "vc"}])
-        self.assertEqual(abr_v41.resolve_inventory(record_id=own["id"])["api_source"], "global")
+        self.assertEqual(inventory_records.resolve_inventory(record_id=own["id"])["api_source"], "global")
 
     def test_the_directory_default_or_null_resets_the_library(self) -> None:
         vsphere_access.update_settings({"vddk_library": self.library}, updated_by="admin")
@@ -523,14 +534,14 @@ class ServerWideSettingsTests(_Catalog):
         self.assertEqual(error.code, "invalid_vddk_library")
         inventory = self._vsphere(vddk_library=self.library)
         self.assertEqual((inventory["vddk_library"], inventory["vddk_library_source"]), (self.library, "hypervisor"))
-        cleared = abr_v41.edit_inventory_record(inventory["id"], {"vddk_library": "inherit"})
+        cleared = engine_inventory_admin.edit_inventory_record(inventory["id"], {"vddk_library": "inherit"})
         self.assertEqual((cleared["vddk_library"], cleared["vddk_library_source"]), (None, "vddk_directory"))
 
     def test_librevddk_takes_the_librevddk_library_of_the_server_for_an_inventory_and_server_wide(self) -> None:
         with patch.object(disk_transport, "librevddk_library", return_value=Path(self.library)):
             created = self._vsphere(vddk_library="librevddk")
             plain = self._vsphere("vc2")
-            edited = abr_v41.edit_inventory_record(plain["id"], {"vddk_library": "LibreVDDK"})
+            edited = engine_inventory_admin.edit_inventory_record(plain["id"], {"vddk_library": "LibreVDDK"})
             settings, changed, _updated = vsphere_access.update_settings({"vddk_library": "librevddk"}, updated_by="admin")
 
         self.assertEqual((created["vddk_library"], created["vddk_library_source"]), (self.library, "hypervisor"))
@@ -547,11 +558,11 @@ class ServerWideSettingsTests(_Catalog):
     def test_librevddk_without_librevddk_installed_is_refused_and_changes_nothing(self) -> None:
         inventory = self._vsphere()
         with patch.object(disk_transport, "librevddk_library", return_value=self.root / "missing" / "libvixDiskLib.so"):
-            error = self._refused(lambda: abr_v41.edit_inventory_record(inventory["id"], {"vddk_library": "librevddk"}))
+            error = self._refused(lambda: engine_inventory_admin.edit_inventory_record(inventory["id"], {"vddk_library": "librevddk"}))
 
         self.assertEqual((error.status_code, error.code), (422, "invalid_vddk_library"))
         self.assertIn("LibreVDDK is not installed on the backup server", error.details["fields"]["vddk_library"])
-        self.assertIsNone(abr_v41.resolve_inventory(record_id=inventory["id"])["vddk_library"])
+        self.assertIsNone(inventory_records.resolve_inventory(record_id=inventory["id"])["vddk_library"])
 
     def test_a_relative_library_is_refused_with_both_forms_named(self) -> None:
         error = self._refused(self._vsphere, vddk_library="lib64/libvixDiskLib.so")
@@ -560,8 +571,8 @@ class ServerWideSettingsTests(_Catalog):
 
     def test_a_session_records_and_shows_what_it_uses(self) -> None:
         inventory = self._vsphere(vddk_library=self.library)
-        parameters = abr_v41.session_transport_parameters(HYPERVISORS[inventory["id"]])
-        dto = abr_v41.session_to_dto({"id": "t1", "task_type": "backup", "status": "running", "parameters": parameters, "result": {}})
+        parameters = job_records.session_transport_parameters(HYPERVISORS[inventory["id"]])
+        dto = session_records.session_to_dto({"id": "t1", "task_type": "backup", "status": "running", "parameters": parameters, "result": {}})
         self.assertEqual(
             {key: dto[key] for key in ("transport", "api_source", "vddk_library", "vddk_library_file", "vddk_library_source")},
             {

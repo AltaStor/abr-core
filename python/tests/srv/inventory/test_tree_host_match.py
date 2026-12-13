@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import RESOURCES_BY_HV
-from python.srv.services import abr_v41
+from python.srv.services.engine import inventory_records, inventory_tree
 
 
 def _hosts(nodes: list[dict]) -> list[dict]:
@@ -39,8 +39,8 @@ class InventoryTreeHostMatchTests(unittest.TestCase):
         }
         inventory = {"id": "inv-1", "name": "HyperV-test", "kind": "hyper-v", "status": "available"}
 
-        with patch.object(abr_v41, "list_inventory_records", return_value=[inventory]):
-            tree = abr_v41.list_inventory_vm_tree()
+        with patch.object(inventory_records, "list_inventory_records", return_value=[inventory]):
+            tree = inventory_tree.list_inventory_vm_tree()
 
         hosts = _hosts(tree)
         self.assertEqual([(host["host_id"], host["host_name"]) for host in hosts], [("HV-NODE-01", "HV-NODE-01")])

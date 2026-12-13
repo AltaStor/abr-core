@@ -221,13 +221,13 @@ def _hold(repository: dict[str, Any], name: str, lock: dict[str, Any] | None) ->
 
 def write_config_backup(repository: dict[str, Any], password: str) -> dict[str, Any]:
     """Export the catalog into the root of a repository, keeping the copy it replaces as the previous one."""
-    from python.srv.services import abr_v41
+    from python.srv.services.engine import catalog_snapshots, repository_checks
 
-    manifest, archive = abr_v41.catalog_snapshot_archive(password)
+    manifest, archive = catalog_snapshots.catalog_snapshot_archive(password)
     text = json.dumps(_envelope(manifest, archive, repository), indent=1)
     root = repository_root(repository)
     # The copies go into the repository's folder itself, which backups never open
-    abr_v41.narrow_repository_folder(repository)
+    repository_checks.narrow_repository_folder(repository)
     previous_kept = False
     try:
         current = _load_text(repository, CONFIG_BACKUP_NAME)
@@ -329,10 +329,10 @@ def _drop_reading_repository(reading: dict[str, Any]) -> str | None:
 
 def restore_config_backup(repository: dict[str, Any], password: str, which: str = "current") -> dict[str, Any]:
     """Import the current or the previous configuration backup of a repository into the catalog."""
-    from python.srv.services import abr_v41
+    from python.srv.services.engine import catalog_snapshots
 
     envelope = read_config_backup(repository, which)
-    result = abr_v41.import_catalog_snapshot({"password": password, "archive_base64": envelope["archive_base64"]})
+    result = catalog_snapshots.import_catalog_snapshot({"password": password, "archive_base64": envelope["archive_base64"]})
     replaced_by = _drop_reading_repository(repository)
     result["config_backup"] = {
         **_summary(envelope, which, int(envelope.get("_size_bytes") or 0)),
@@ -376,7 +376,7 @@ def normalize_config_backup_fields(item: dict[str, Any]) -> None:
 
 
 def _selected_repositories(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
-    from python.srv.services.abr_v41 import resolve_repository
+    from python.srv.services.engine import repository_records
 
     names = payload.get("repos") if payload.get("repos") is not None else payload.get("repo")
     ids = payload.get("repo_ids") if payload.get("repo_ids") is not None else payload.get("repo_id")
@@ -385,10 +385,10 @@ def _selected_repositories(payload: dict[str, Any]) -> list[dict[str, Any]] | No
     chosen: list[dict[str, Any]] = []
     for value in [names] if isinstance(names, str) else names or []:
         if str(value or "").strip():
-            chosen.append(resolve_repository(name=str(value).strip()))
+            chosen.append(repository_records.resolve_repository(name=str(value).strip()))
     for value in [ids] if isinstance(ids, str) else ids or []:
         if str(value or "").strip():
-            chosen.append(resolve_repository(record_id=str(value).strip()))
+            chosen.append(repository_records.resolve_repository(record_id=str(value).strip()))
     unique: dict[str, dict[str, Any]] = {}
     for repository in chosen:
         unique.setdefault(str(repository["id"]), repository)
@@ -444,7 +444,7 @@ def config_backup_view(job: dict[str, Any]) -> dict[str, Any]:
 
 
 def create_config_backup_session(job: dict[str, Any], *, trigger: str, run_id: str) -> dict[str, Any]:
-    from python.srv.services.abr_v41 import _append_task_log
+    from python.srv.services.engine import session_records
 
     settings = _settings(job)
     now = utc_now()
@@ -464,7 +464,7 @@ def create_config_backup_session(job: dict[str, Any], *, trigger: str, run_id: s
         "updated_at": now,
         "logs": [],
     }
-    _append_task_log(
+    session_records._append_task_log(
         task,
         level="info",
         message=(
@@ -497,13 +497,13 @@ def run_config_backup(task: dict[str, Any], progress_callback: ProgressCallback 
     """Store the configuration backup in each repository of the job. A repository that fails is named while the
     others still get theirs; the session fails only when none got it."""
     from python.srv.core.credential_encryption import is_encrypted
-    from python.srv.services.abr_v41 import normalize_job_record
+    from python.srv.services.engine import job_records
 
     started = time.time()
     job = JOBS.get(str(task.get("job_id") or ""))
     if not isinstance(job, dict):
         raise RuntimeError("The config-backup job of this session is no longer in the catalog")
-    settings = _settings(normalize_job_record(job))
+    settings = _settings(job_records.normalize_job_record(job))
     password = str(settings.get("encryption_key") or "")
     if not password or is_encrypted(password):
         raise RuntimeError(

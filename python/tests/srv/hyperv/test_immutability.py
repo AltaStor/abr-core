@@ -11,8 +11,13 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
 from python.srv.core.storage_tool import RETENTION_TILL_KEY
 from python.srv.plugins.hyperv import hyperv_backup, vhdx_tool
-from python.srv.services import abr_v41
-
+from python.srv.services.engine import (
+    backup_tree,
+    chain_retention,
+    point_records,
+    point_storage,
+)
+from python.srv.services.engine import chain_retention as engine_chain_retention
 
 DISK = {
     "slot": "SCSI0:0",
@@ -175,12 +180,12 @@ class HyperVRetentionUnderObjectLockTests(unittest.TestCase):
             store.clear()
 
     def test_expired_points_still_under_lock_are_held_and_never_deleted(self) -> None:
-        report = abr_v41.new_retention_report(JOBS["job-1"], "vm-1", "repo-1")
+        report = engine_chain_retention.new_retention_report(JOBS["job-1"], "vm-1", "repo-1")
         locked = {"immutability": "governance", "retention_days": 30}
-        with patch.object(abr_v41, "remove_disk_tool_backup") as remove, patch.object(abr_v41, "persist_backup"), patch.object(
-            abr_v41, "read_storage_backup_info", return_value=locked
+        with patch.object(point_storage, "remove_disk_tool_backup") as remove, patch.object(chain_retention, "persist_backup"), patch.object(
+            chain_retention, "read_storage_backup_info", return_value=locked
         ) as asked:
-            failures = abr_v41.apply_retention_to_chain(JOBS["job-1"], vm_id="vm-1", repository_id="repo-1", report=report)
+            failures = engine_chain_retention.apply_retention_to_chain(JOBS["job-1"], vm_id="vm-1", repository_id="repo-1", report=report)
 
         remove.assert_not_called()
         self.assertEqual(failures, [])
@@ -194,7 +199,7 @@ class HyperVRetentionUnderObjectLockTests(unittest.TestCase):
 
 class PointLockVisibilityTests(unittest.TestCase):
     def test_both_point_listings_show_when_the_lock_ends(self) -> None:
-        point = abr_v41.normalize_backup_point(
+        point = point_records.normalize_backup_point(
             {
                 "id": "point-1",
                 "job_id": "job-1",
@@ -209,10 +214,10 @@ class PointLockVisibilityTests(unittest.TestCase):
             }
         )
 
-        chain = abr_v41.backup_chain_to_dto([point])
+        chain = backup_tree.backup_chain_to_dto([point])
 
         self.assertEqual(chain["restore_points"][0]["immutability_expires_at"], "2026-01-08T00:00:00+00:00")
-        self.assertEqual(abr_v41.restore_point_to_dto(point)["immutability_expires_at"], "2026-01-08T00:00:00+00:00")
+        self.assertEqual(point_records.restore_point_to_dto(point)["immutability_expires_at"], "2026-01-08T00:00:00+00:00")
 
 
 if __name__ == "__main__":

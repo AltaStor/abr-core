@@ -12,9 +12,17 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS
-from python.srv.services import abr_v41, repository_catalog
+from python.srv.core.mongo_db_wrapper import (
+    BACKUPS,
+    HYPERVISORS,
+    JOBS,
+    REPOSITORIES,
+    RESOURCES_BY_HV,
+    TASKS,
+)
+from python.srv.services import repository_catalog
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import job_records, repository_admin, session_records
 from python.tests.srv.backup.test_repository_rebuild import (
     INVENTORY,
     JOB_DAILY,
@@ -239,7 +247,7 @@ class RebuildWithJobDefinitionsTests(_Catalog):
         self.assertFalse(daily["enabled"])
         self.assertEqual((daily["retention_days"], daily["gfs"]["monthly"]), (30, 3))
         self.assertEqual(daily["schedule"]["time"], "01:00")
-        self.assertTrue(abr_v41.recovered_job_unconfirmed(daily))
+        self.assertTrue(job_records.recovered_job_unconfirmed(daily))
         inventory = HYPERVISORS[INVENTORY]
         self.assertEqual((inventory["status"], inventory["address"]), ("placeholder", "https://pve.lab:8006"))
         self.assertTrue(report["job_definitions"]["used"])
@@ -281,7 +289,7 @@ class RebuildWithJobDefinitionsTests(_Catalog):
 
         report = self.rebuild()
 
-        session = abr_v41.session_to_dto(TASKS[report["session_id"]], include_logs=False)
+        session = session_records.session_to_dto(TASKS[report["session_id"]], include_logs=False)
         self.assertEqual(session["rebuild"]["registered"]["points"], 2)
 
     def test_a_job_the_newest_definitions_lack_comes_from_an_older_document(self) -> None:
@@ -312,7 +320,7 @@ class RepoAddTests(_Catalog):
         return self.root
 
     def add(self, **extra: Any) -> dict[str, Any]:
-        return abr_v41.create_repository_record({"name": "Again", "type": "local", "path": str(self.root), **extra})
+        return repository_admin.create_repository_record({"name": "Again", "type": "local", "path": str(self.root), **extra})
 
     def marker(self) -> dict[str, Any]:
         return json.loads((self.root / ".abr-catalog" / "repository.abrm").read_text(encoding="utf-8"))
@@ -358,7 +366,7 @@ class RepoAddTests(_Catalog):
         (self.root.parent / "empty").mkdir(mode=0o750)
         REPOSITORIES.clear()
 
-        created = abr_v41.create_repository_record(
+        created = repository_admin.create_repository_record(
             {"name": "Fresh", "type": "local", "path": str(self.root.parent / "empty")}
         )
 

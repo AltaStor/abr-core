@@ -8,7 +8,13 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
 from python.srv.core.storage_tool import StorageToolError
-from python.srv.services import abr_v41
+from python.srv.services.engine import (
+    chain_deletion,
+    chain_retention,
+    point_records,
+    point_storage,
+)
+from python.srv.services.engine import chain_retention as engine_chain_retention
 
 LOCKED = {"immutability": "governance", "retention_days": 1}
 UNLOCKED = {"immutability": "none", "retention_days": 0}
@@ -19,7 +25,7 @@ def _job() -> dict:
 
 
 def _point(point_id: str, created_at: str, *, full: bool, parent: str | None = None, expires: str | None = None) -> dict:
-    return abr_v41.normalize_backup_point(
+    return point_records.normalize_backup_point(
         {
             "id": point_id,
             "job_id": "job-1",
@@ -42,13 +48,13 @@ class RetentionUnderObjectLockTests(unittest.TestCase):
         for store in (BACKUPS, REPOSITORIES):
             store.clear()
             self.addCleanup(store.clear)
-        abr_v41._RETENTION_LOCK_REPORTED.clear()
+        engine_chain_retention._RETENTION_LOCK_REPORTED.clear()
         self._use_repository(immutable=True)
         BACKUPS["f1"] = _point("f1", "2020-01-01T00:00:00+00:00", full=True)
         BACKUPS["i1"] = _point("i1", "2020-01-01T01:00:00+00:00", full=False, parent="f1")
         BACKUPS["i2"] = _point("i2", "2020-01-01T02:00:00+00:00", full=False, parent="i1")
-        for name in ("persist_backup", "delete_backup"):
-            patcher = patch.object(abr_v41, name)
+        for owner, name in ((chain_deletion, "persist_backup"), (chain_retention, "persist_backup"), (chain_retention, "delete_backup")):
+            patcher = patch.object(owner, name)
             setattr(self, name, patcher.start())
             self.addCleanup(patcher.stop)
 
@@ -75,14 +81,14 @@ class RetentionUnderObjectLockTests(unittest.TestCase):
             attempted.append(point["id"])
             return deleted
 
-        with patch.object(abr_v41, "read_storage_backup_info", side_effect=info) as asked, patch.object(
-            abr_v41, "_delete_backup_artifacts_from_point", side_effect=delete
+        with patch.object(chain_retention, "read_storage_backup_info", side_effect=info) as asked, patch.object(
+            point_storage, "_delete_backup_artifacts_from_point", side_effect=delete
         ):
-            failures = abr_v41.apply_retention_to_chain(_job(), vm_id="vm-1", repository_id="repo-1")
+            failures = engine_chain_retention.apply_retention_to_chain(_job(), vm_id="vm-1", repository_id="repo-1")
         return failures, attempted, [call.args[1] for call in asked.call_args_list]
 
     def test_a_point_still_locked_is_kept_quietly_and_holds_the_older_ones(self) -> None:
-        with self.assertLogs(abr_v41.LOGGER, level="INFO") as logs:
+        with self.assertLogs("python.srv.services.engine", level="INFO") as logs:
             first = self._pass({"i2": LOCKED, "i1": LOCKED, "f1": LOCKED})
             second = self._pass({"i2": LOCKED, "i1": LOCKED, "f1": LOCKED})
 
@@ -103,7 +109,7 @@ class RetentionUnderObjectLockTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in self.delete_backup.call_args_list], ["i2", "i1", "f1"])
 
     def test_a_point_that_cannot_be_removed_once_unlocked_is_still_a_failure(self) -> None:
-        with self.assertLogs(abr_v41.LOGGER, level="ERROR"):
+        with self.assertLogs("python.srv.services.engine", level="ERROR"):
             failures, attempted, _asked = self._pass({"i2": UNLOCKED, "i1": UNLOCKED, "f1": UNLOCKED}, deleted=False)
 
         self.assertEqual([item["point_id"] for item in failures], ["i2"])

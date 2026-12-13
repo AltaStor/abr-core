@@ -36,7 +36,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from python.srv.core.disk_sizes import capacity_text, exact_capacity_bytes, same_capacity
+from python.srv.core.disk_sizes import (
+    capacity_text,
+    exact_capacity_bytes,
+    same_capacity,
+)
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     HYPERVISORS,
@@ -49,7 +53,11 @@ from python.srv.core.mongo_db_wrapper import (
     persist_job,
     persist_task,
 )
-from python.srv.core.secure_archive import ArchiveError, WrongPasswordError, decrypt_payload
+from python.srv.core.secure_archive import (
+    ArchiveError,
+    WrongPasswordError,
+    decrypt_payload,
+)
 from python.srv.core.storage_tool import (
     MANIFEST_BACKUP_NAME,
     StorageToolError,
@@ -62,7 +70,13 @@ from python.srv.core.storage_tool import (
     read_storage_folder_info,
 )
 from python.srv.core.utils import utc_now
-from python.srv.services import config_backups, point_details, repository_catalog, session_lock, session_manifests
+from python.srv.services import (
+    config_backups,
+    point_details,
+    repository_catalog,
+    session_lock,
+    session_manifests,
+)
 from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.inventory_management import apply_inventory_updates
 
@@ -130,7 +144,7 @@ def found_sessions(abr_path: str, label: str, backups: list[str], metadata: list
     Metadata of its own, a configuration backup or a marker, makes no session, nor do the server's own folders and
     the probes of repository checks.
     """
-    from python.srv.services.abr_v41 import _is_session_folder_name
+    from python.srv.services.engine import chain_import
 
     sessions: dict[str, FoundSession] = {}
 
@@ -143,11 +157,11 @@ def found_sessions(abr_path: str, label: str, backups: list[str], metadata: list
 
     for name in backups:
         folder, _, leaf = name.rpartition("/")
-        if _is_session_folder_name(folder):
+        if chain_import._is_session_folder_name(folder):
             session(folder).disk_names.add(leaf)
     for name in metadata:
         folder, _, leaf = name.rpartition("/")
-        if leaf == MANIFEST_BACKUP_NAME and _is_session_folder_name(folder):
+        if leaf == MANIFEST_BACKUP_NAME and chain_import._is_session_folder_name(folder):
             session(folder).has_manifest_object = True
     return sessions
 
@@ -307,8 +321,11 @@ def point_from_manifest(
     The disk backups lie in the session folder where the session is found now, which may differ from the one its
     writer had. The point keeps the job, inventory and session its manifest names.
     """
-    from python.srv.services.abr_v41 import normalize_backup_point
-    from python.srv.services.backup_catalog import resolve_compression_ratio, resolve_logical_size_bytes
+    from python.srv.services.backup_catalog import (
+        resolve_compression_ratio,
+        resolve_logical_size_bytes,
+    )
+    from python.srv.services.engine import point_records
 
     job_id = str(manifest.get("job_id") or "") or None
     job = JOBS.get(job_id) if job_id else None
@@ -403,7 +420,7 @@ def point_from_manifest(
     if recovered:
         record["recovered"] = dict(recovered)
     record.update(point_details.record_fields(manifest))
-    return normalize_backup_point(record)
+    return point_records.normalize_backup_point(record)
 
 
 # ---- links between sessions ----------------------------------------------------------------------------------------
@@ -529,7 +546,7 @@ def placeholder_job(
     """A job the catalog lacks, from the manifests of its sessions: its name, type, inventory, VMs and repository,
     and the compression and encryption of its newest session. It has no schedule and stays disabled, and its
     retention waits, until an admin confirms its settings by enabling it."""
-    from python.srv.services.abr_v41 import DEFAULT_RETENTION_MIN_FULLS
+    from python.srv.services.engine import job_records
 
     ordered = sorted(manifests, key=lambda manifest: str(manifest.get("created_at") or ""))
     newest = ordered[-1] if ordered else {}
@@ -565,7 +582,7 @@ def placeholder_job(
         "repo_name": repository.get("name"),
         "schedule": None,
         "retention_days": 14,
-        "retention_min_fulls": DEFAULT_RETENTION_MIN_FULLS,
+        "retention_min_fulls": job_records.DEFAULT_RETENTION_MIN_FULLS,
         "gfs": {"weekly": 0, "monthly": 0, "yearly": 0, "enabled": False},
         "active_full_days": [],
         "synthetic_full_days": [],
@@ -935,7 +952,7 @@ class ConfigCatalog:
 
 def open_config_backup(repository: dict[str, Any], password: str, which: str = "current") -> ConfigCatalog:
     """Decrypt the current or the previous configuration backup of a repository for the rebuild."""
-    from python.srv.services.abr_v41 import CATALOG_SNAPSHOT_FORMAT_VERSION
+    from python.srv.services.engine import system_info
 
     envelope = config_backups.read_config_backup(repository, which)
     try:
@@ -956,7 +973,7 @@ def open_config_backup(repository: dict[str, Any], password: str, which: str = "
     catalog = payload.get("catalog") if isinstance(payload, dict) else None
     if not isinstance(manifest, dict) or not isinstance(catalog, dict):
         raise api_error(422, "invalid_config_backup", f"The {which} configuration backup holds no catalog")
-    if manifest.get("format_version") != CATALOG_SNAPSHOT_FORMAT_VERSION:
+    if manifest.get("format_version") != system_info.CATALOG_SNAPSHOT_FORMAT_VERSION:
         raise api_error(
             422,
             "incompatible_export",
@@ -983,11 +1000,11 @@ class _Registered:
 
 def _known_points(repository: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     """The restore points the catalog holds in the repository, by session folder and by task ID."""
-    from python.srv.services.abr_v41 import normalized_backup_points
+    from python.srv.services.engine import point_records
 
     by_session: dict[str, dict[str, Any]] = {}
     by_task: dict[str, dict[str, Any]] = {}
-    for point in normalized_backup_points():
+    for point in point_records.normalized_backup_points():
         if str(point.get("repository_id") or "") != str(repository.get("id") or ""):
             continue
         relative = session_manifests.point_session(point)
@@ -1062,9 +1079,9 @@ class Rebuild:
     # ---- steps ----
 
     def _list(self) -> tuple[dict[str, FoundSession], list[str]]:
-        from python.srv.services.abr_v41 import _import_location
+        from python.srv.services.engine import chain_import
 
-        abr_path, label = _import_location(self.repository, "")
+        abr_path, label = chain_import._import_location(self.repository, "")
         self.abr_path = abr_path
         try:
             backups, metadata = list_repository_names(self.repository, abr_path, recursive=True)
@@ -1382,11 +1399,11 @@ class Rebuild:
     def _register_from_manifests(
         self, sessions: list[FoundSession], registered: list[_Registered], taken: set[str]
     ) -> None:
-        from python.srv.services.abr_v41 import normalized_backup_points
+        from python.srv.services.engine import point_records
 
         repository_id = str(self.repository["id"])
         candidates = [
-            point for point in normalized_backup_points() if str(point.get("repository_id") or "") == repository_id
+            point for point in point_records.normalized_backup_points() if str(point.get("repository_id") or "") == repository_id
         ] + [item.point for item in registered]
         manifests: dict[str, dict[str, Any]] = {}
         by_id = {str(point.get("id") or ""): point for point in candidates}
@@ -1615,7 +1632,7 @@ class Rebuild:
 
 
 def _rebuild_session(repository: dict[str, Any], *, which: str | None) -> dict[str, Any]:
-    from python.srv.services.abr_v41 import _append_task_log
+    from python.srv.services.engine import session_records
 
     task = {
         "id": str(uuid4()),
@@ -1635,7 +1652,7 @@ def _rebuild_session(repository: dict[str, Any], *, which: str | None) -> dict[s
         "updated_at": utc_now(),
         "logs": [],
     }
-    _append_task_log(
+    session_records._append_task_log(
         task, level="info", message=f"Started the rebuild of repository {repository.get('name')}", component="session"
     )
     persist_task(task)
@@ -1643,27 +1660,27 @@ def _rebuild_session(repository: dict[str, Any], *, which: str | None) -> dict[s
 
 
 def _progress_of(task_id: str) -> Callable[[int, str], None]:
-    from python.srv.services.abr_v41 import _update_session_result
+    from python.srv.services.engine import session_records
 
     def report(percent: int, message: str) -> None:
-        _update_session_result(task_id, {"progress": percent, "message": message})
+        session_records._update_session_result(task_id, {"progress": percent, "message": message})
 
     return report
 
 
 def _run_session(rebuild: Rebuild, task_id: str) -> dict[str, Any]:
-    from python.srv.services.abr_v41 import _update_session_result
+    from python.srv.services.engine import session_records
 
     try:
         report = rebuild.run()
     except ApiError as exc:
-        _update_session_result(
+        session_records._update_session_result(
             task_id, {"progress": 100, "message": exc.message, "finished_at": utc_now()}, status="failed"
         )
         raise
     except Exception as exc:
         logger.exception("The rebuild of repository %s failed", rebuild.repository.get("name"))
-        _update_session_result(
+        session_records._update_session_result(
             task_id, {"progress": 100, "message": str(exc), "finished_at": utc_now()}, status="failed"
         )
         raise
@@ -1680,7 +1697,7 @@ def _run_session(rebuild: Rebuild, task_id: str) -> dict[str, Any]:
         )
         else "completed"
     )
-    _update_session_result(
+    session_records._update_session_result(
         task_id,
         {"progress": 100, "finished_at": utc_now(), "report": report, "message": rebuild.summary(), "log_entry": False},
         status=status,
@@ -1704,9 +1721,9 @@ def rebuild_repository(
     the configuration backup, or the one named.
     """
     from python.srv.services import server_identity
-    from python.srv.services.abr_v41 import _ensure_share_mounted
+    from python.srv.services.engine import point_storage
 
-    _ensure_share_mounted(repository)
+    point_storage._ensure_share_mounted(repository)
     which = str(which or "current").strip().lower()
     adopt_server_id = str(adopt_server_id or "").strip()
     config = open_config_backup(repository, password, which) if password else None
@@ -1773,10 +1790,10 @@ def rebuild_repository(
 
 
 def rebuild_request(record_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    from python.srv.services.abr_v41 import stored_repository
+    from python.srv.services.engine import repository_records
 
     payload = payload if isinstance(payload, dict) else {}
-    repository = stored_repository(record_id=record_id)
+    repository = repository_records.stored_repository(record_id=record_id)
     which = str(payload.get("config_backup") or "current").strip().lower()
     if which not in config_backups.COPIES:
         raise api_error(422, "invalid_argument", "config_backup is current or previous")

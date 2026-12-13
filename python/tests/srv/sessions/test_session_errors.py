@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import JOBS, TASKS
-from python.srv.services import abr_v41
+from python.srv.services.engine import session_records
 
 
 def _task(status: str, message: str | None, **result) -> dict:
@@ -41,23 +41,23 @@ class SessionErrorsTests(unittest.TestCase):
         }
         for status, message in cases.items():
             with self.subTest(status=status):
-                dto = abr_v41.session_to_dto(_task(status, message))
+                dto = session_records.session_to_dto(_task(status, message))
                 self.assertEqual(dto["errors"], [])
                 self.assertEqual(dto["message"], message)
 
     def test_a_failed_session_names_its_failure(self) -> None:
-        dto = abr_v41.session_to_dto(_task("failed", "vzdump of VM 103 failed: job errors", detail="ERROR: write failed"))
+        dto = session_records.session_to_dto(_task("failed", "vzdump of VM 103 failed: job errors", detail="ERROR: write failed"))
 
         self.assertEqual(dto["errors"], [{"message": "vzdump of VM 103 failed: job errors", "detail": "ERROR: write failed"}])
 
     def test_a_failed_session_without_a_message_has_no_empty_error(self) -> None:
-        self.assertEqual(abr_v41.session_to_dto(_task("failed", None))["errors"], [])
+        self.assertEqual(session_records.session_to_dto(_task("failed", None))["errors"], [])
 
     def test_warnings_stay_as_the_run_recorded_them(self) -> None:
         task = _task("completed", None)
         task["warnings"] = [{"message": "The provider warned: fleecing image left"}]
 
-        self.assertEqual(abr_v41.session_to_dto(task)["warnings"], task["warnings"])
+        self.assertEqual(session_records.session_to_dto(task)["warnings"], task["warnings"])
 
 
 if __name__ == "__main__":

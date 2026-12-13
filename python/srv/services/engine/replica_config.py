@@ -6,12 +6,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from python.srv.services.internal.replication.replication_session import (
-    ProgressCallback,
-    load_job,
-    report_quietly,
-)
-from python.srv.services.internal.replication.replication_settings import replica_of
+from python.srv.services.engine import replication_session, replication_settings
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +23,9 @@ HARDWARE_TEXT = {
 
 
 def point_config(point: dict[str, Any]) -> dict[str, Any]:
-    from python.srv.services.abr_v41 import _load_restore_manifest_record
+    from python.srv.services.engine import restore_targets
 
-    manifest = _load_restore_manifest_record(point)
+    manifest = restore_targets._load_restore_manifest_record(point)
     config = manifest.get("vm_config") if isinstance(manifest, dict) else None
     return dict(config) if isinstance(config, dict) else {}
 
@@ -46,9 +41,9 @@ def adapter_key(adapter: dict[str, Any], position: int) -> str:
 
 
 def network_targets(settings: dict[str, Any]) -> dict[str, str]:
-    from python.srv.services.abr_v41 import _parse_restore_network_map
+    from python.srv.services.engine import restore_request
 
-    return _parse_restore_network_map(list(settings.get("network_map") or []))
+    return restore_request._parse_restore_network_map(list(settings.get("network_map") or []))
 
 
 def source_adapters(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -203,11 +198,11 @@ def settle_replica(
     point: dict[str, Any],
     node: Any,
     platform: Any,
-    progress_callback: ProgressCallback,
+    progress_callback: replication_session.ProgressCallback,
     *,
     creating: bool = False,
 ) -> dict[str, Any]:
-    replica = replica_of(load_job(job_id))
+    replica = replication_settings.replica_of(replication_session.load_job(job_id))
     name = state["name"]
     wanted = point_config(point)
     if wanted.get("auto_cores_per_socket"):
@@ -231,7 +226,7 @@ def settle_replica(
         if progress_callback is not None:
             progress_callback({"replica_touched": True, "log_entry": False})
         details = ([_hardware_text(hardware)] if hardware else []) + plan["messages"]
-        report_quietly(
+        replication_session.report_quietly(
             progress_callback,
             96,
             f"Bringing the configuration of {name} in line with restore point {point['id']}: {'; '.join(details)}",
@@ -279,9 +274,9 @@ def settle_replica(
         if note not in known
     ]
     for message in fresh:
-        report_quietly(progress_callback, 97, message, stage="configure", log_level="info" if creating else "warn")
+        replication_session.report_quietly(progress_callback, 97, message, stage="configure", log_level="info" if creating else "warn")
     for message in problems:
-        report_quietly(progress_callback, 97, message, stage="configure", log_level="warn")
+        replication_session.report_quietly(progress_callback, 97, message, stage="configure", log_level="warn")
     if touched:
         state = platform.find_replica(node, state["vm_id"]) or state
     return {"state": state, "touched": touched, "adapters": adapters, "config_warnings": notes, "renamed_to": renamed_to}
@@ -293,18 +288,18 @@ def _rename(
     new_name: str,
     node: Any,
     platform: Any,
-    progress_callback: ProgressCallback,
+    progress_callback: replication_session.ProgressCallback,
 ) -> tuple[str | None, str | None]:
-    from python.srv.services.abr_v41 import _inventory_vm_name_exists
+    from python.srv.services.engine import inventory_records
 
-    if _inventory_vm_name_exists(settings["target_inventory_id"], new_name):
+    if inventory_records._inventory_vm_name_exists(settings["target_inventory_id"], new_name):
         return None, (
             f"Replica {state['name']} keeps its name: a VM named {new_name} is already on "
             f"{settings['target_inventory_name']}. The next run tries again"
         )
     if progress_callback is not None:
         progress_callback({"replica_touched": True, "log_entry": False})
-    report_quietly(progress_callback, 98, f"Renaming replica {state['name']} to {new_name}", stage="configure")
+    replication_session.report_quietly(progress_callback, 98, f"Renaming replica {state['name']} to {new_name}", stage="configure")
     try:
         platform.rename(node, state, new_name)
     except Exception as exc:

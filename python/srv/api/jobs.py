@@ -5,7 +5,15 @@ from __future__ import annotations
 
 from fastapi import Body, Depends, Query
 
-from python.srv.services import abr_v41, backup_keys, config_backups, rbac
+from python.srv.services import backup_keys, config_backups, rbac
+from python.srv.services.engine import (
+    chain_retention,
+    job_admin,
+    job_create,
+    job_records,
+    job_start,
+    job_views,
+)
 
 from ._routing import build_router, register
 from .auth_guard import require_session
@@ -13,9 +21,9 @@ from .schemas import (
     AddEncryptionKeysRequest,
     AddEncryptionKeysResult,
     CreateBackupCopyJobRequest,
+    CreateConfigBackupJobRequest,
     CreateCopyJobRequest,
     CreateJobRequest,
-    CreateConfigBackupJobRequest,
     CreateReplicationJobRequest,
     JobDeletedResult,
     JobDTO,
@@ -32,23 +40,23 @@ router = build_router("/jobs", tag="jobs")
 
 
 def create_job(payload: CreateJobRequest = Body(default_factory=CreateJobRequest)) -> JobDTO:
-    return abr_v41.create_backup_job(unset_excluded(payload))
+    return job_create.create_backup_job(unset_excluded(payload))
 
 
 def create_copy_job(payload: CreateCopyJobRequest = Body(default_factory=CreateCopyJobRequest)) -> JobDTO:
-    return abr_v41.create_copy_job(unset_excluded(payload))
+    return job_create.create_copy_job(unset_excluded(payload))
 
 
 def create_backup_copy_job(
     payload: CreateBackupCopyJobRequest = Body(default_factory=CreateBackupCopyJobRequest),
 ) -> JobDTO:
-    return abr_v41.create_backup_copy_job(unset_excluded(payload))
+    return job_create.create_backup_copy_job(unset_excluded(payload))
 
 
 def create_replication_job(
     payload: CreateReplicationJobRequest = Body(default_factory=CreateReplicationJobRequest),
 ) -> JobDTO:
-    return abr_v41.create_replication_job(unset_excluded(payload))
+    return job_create.create_replication_job(unset_excluded(payload))
 
 
 def create_config_backup_job(
@@ -56,15 +64,15 @@ def create_config_backup_job(
 ) -> JobDTO:
     """A job that exports the catalog into the root of its repositories on its schedule, as abr system export
     --repo does, keeping the current and the previous copy in each."""
-    return abr_v41.create_config_backup_job(unset_excluded(payload))
+    return job_create.create_config_backup_job(unset_excluded(payload))
 
 
 def list_jobs() -> JobList:
-    return {"items": abr_v41.list_jobs()}
+    return {"items": job_views.list_jobs()}
 
 
 def get_job(job_id: str) -> JobDTO:
-    return abr_v41.job_to_dto(abr_v41.resolve_job(record_id=job_id))
+    return job_views.job_to_dto(job_records.resolve_job(record_id=job_id))
 
 
 def patch_job(
@@ -73,9 +81,9 @@ def patch_job(
     session: dict = Depends(require_session),
 ) -> JobDTO:
     """Changing a config-backup job needs system.export as well: it writes the whole catalog under its password."""
-    if config_backups.is_config_backup_job(abr_v41.resolve_job(record_id=job_id)):
+    if config_backups.is_config_backup_job(job_records.resolve_job(record_id=job_id)):
         rbac.require(session, "system.export")
-    return abr_v41.edit_job_record(job_id, unset_excluded(payload))
+    return job_admin.edit_job_record(job_id, unset_excluded(payload))
 
 
 def delete_job(
@@ -88,12 +96,12 @@ def delete_job(
         ),
     ),
 ) -> JobDeletedResult:
-    return abr_v41.delete_job_record(job_id, delete_replica=delete_replica)
+    return job_admin.delete_job_record(job_id, delete_replica=delete_replica)
 
 
 def start_job(job_id: str, payload: StartJobRequest = Body(default_factory=StartJobRequest)) -> JobStartResult:
     body = unset_excluded(payload)
-    return abr_v41.start_job_record(
+    return job_start.start_job_record(
         job_id,
         force_full=bool(body.get("force_full", False)),
         force_synthetic=bool(body.get("force_synthetic", False)),
@@ -103,7 +111,7 @@ def start_job(job_id: str, payload: StartJobRequest = Body(default_factory=Start
 
 def run_retention(job_id: str, payload: RunRetentionRequest = Body(default_factory=RunRetentionRequest)) -> RetentionRunResult:
     body = unset_excluded(payload)
-    return abr_v41.run_job_retention(job_id, dry_run=bool(body.get("dry_run", False)))
+    return chain_retention.run_job_retention(job_id, dry_run=bool(body.get("dry_run", False)))
 
 
 def add_job_keys(

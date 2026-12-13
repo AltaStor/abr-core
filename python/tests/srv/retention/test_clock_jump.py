@@ -8,12 +8,13 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, SYSTEM_STATE, TASKS
-from python.srv.services import (
-    abr_v41,
-    audit_service,
-    backup_catalog,
-    clock_guard,
-    rbac,
+from python.srv.services import audit_service, backup_catalog, clock_guard, rbac
+from python.srv.services.engine import (
+    chain_retention,
+    point_records,
+    point_storage,
+    session_records,
+    system_info,
 )
 from python.tests.srv.rbac.rbac_case import RbacApiCase
 
@@ -154,7 +155,7 @@ def _stamp(delta: timedelta) -> str:
 
 
 def _point(point_id: str, age: timedelta, *, full: bool, parent: str | None = None) -> dict:
-    return abr_v41.normalize_backup_point(
+    return point_records.normalize_backup_point(
         {
             "id": point_id,
             "job_id": "job-1",
@@ -188,7 +189,7 @@ class RetentionCase(unittest.TestCase):
             _point("full-new", timedelta(days=1), full=True),
         ):
             BACKUPS[point["id"]] = point
-        deleter = patch.object(abr_v41, "_delete_backup_artifacts_from_point", return_value=True)
+        deleter = patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=True)
         deleter.start()
         self.addCleanup(deleter.stop)
 
@@ -205,8 +206,8 @@ class RetentionUnderAClockJumpTests(RetentionCase):
     def test_retention_without_a_jump_still_removes_the_expired_segment(self) -> None:
         clock_guard.load()
 
-        with self.assertLogs("python.srv.services.abr_v41", level="INFO") as captured:
-            abr_v41.apply_retention_to_chain(_job(), vm_id="vm-1", repository_id="repo-1")
+        with self.assertLogs("python.srv.services.engine", level="INFO") as captured:
+            chain_retention.apply_retention_to_chain(_job(), vm_id="vm-1", repository_id="repo-1")
 
         self.assertEqual(sorted(BACKUPS), ["full-new"])
         removed = [line for line in captured.output if "Retention removed restore point" in line]
@@ -215,10 +216,10 @@ class RetentionUnderAClockJumpTests(RetentionCase):
 
     def test_a_blocked_clock_deletes_nothing_and_says_why(self) -> None:
         self.block()
-        report = abr_v41.new_retention_report(_job(), "vm-1", "repo-1")
+        report = chain_retention.new_retention_report(_job(), "vm-1", "repo-1")
 
-        with self.assertLogs("python.srv.services.abr_v41", level="WARNING") as captured:
-            abr_v41.apply_retention_to_chain(_job(), vm_id="vm-1", repository_id="repo-1", report=report)
+        with self.assertLogs("python.srv.services.engine", level="WARNING") as captured:
+            chain_retention.apply_retention_to_chain(_job(), vm_id="vm-1", repository_id="repo-1", report=report)
 
         self.assertEqual(sorted(BACKUPS), ["full-new", "full-old", "incr-old"])
         self.assertEqual(report["removed"], [])
@@ -229,7 +230,7 @@ class RetentionUnderAClockJumpTests(RetentionCase):
     def test_a_dry_run_on_a_blocked_clock_still_previews(self) -> None:
         self.block()
 
-        result = abr_v41.run_job_retention("job-1", dry_run=True)
+        result = chain_retention.run_job_retention("job-1", dry_run=True)
 
         self.assertIn("Retention is blocked", result["clock_blocked"])
         self.assertEqual(sorted(result["chains"][0]["removed"]), ["full-old", "incr-old"])
@@ -239,14 +240,14 @@ class RetentionUnderAClockJumpTests(RetentionCase):
     def test_a_job_retention_run_reports_the_block_and_resumes_after_confirm(self) -> None:
         self.block()
 
-        blocked = abr_v41.run_job_retention("job-1")
+        blocked = chain_retention.run_job_retention("job-1")
 
         self.assertIn("Retention is blocked", blocked["clock_blocked"])
         self.assertEqual((blocked["summary"]["removed"], blocked["summary"]["skipped"]), (0, 1))
         self.assertEqual(len(BACKUPS), 3)
 
         clock_guard.confirm("admin")
-        resumed = abr_v41.run_job_retention("job-1")
+        resumed = chain_retention.run_job_retention("job-1")
 
         self.assertIsNone(resumed["clock_blocked"])
         self.assertEqual(resumed["summary"]["removed"], 2)
@@ -254,11 +255,11 @@ class RetentionUnderAClockJumpTests(RetentionCase):
 
     def test_health_reports_the_clock_while_retention_is_blocked(self) -> None:
         clock_guard.load()
-        self.assertEqual(abr_v41.system_health()["components"]["clock"], "ok")
+        self.assertEqual(system_info.system_health()["components"]["clock"], "ok")
 
         self.block()
 
-        health = abr_v41.system_health()
+        health = system_info.system_health()
         self.assertEqual((health["status"], health["components"]["clock"]), ("degraded", "jump_detected"))
 
 
@@ -289,11 +290,11 @@ class RetentionAfterABackupTests(RetentionCase):
         self.block()
         task = _completed_backup_task()
 
-        with self.assertLogs("python.srv.services.abr_v41", level="WARNING"):
+        with self.assertLogs("python.srv.services.engine", level="WARNING"):
             backup_catalog.register_backup_from_completed_task(task)
 
         self.assertTrue({"full-old", "incr-old", "full-new"} <= set(BACKUPS))
-        session = abr_v41.session_to_dto(task)
+        session = session_records.session_to_dto(task)
         self.assertTrue(any("Retention is blocked" in str(item.get("message")) for item in session["warnings"]))
         self.assertEqual(session["state"], "completed")
 
@@ -304,7 +305,7 @@ class RetentionAfterABackupTests(RetentionCase):
         backup_catalog.register_backup_from_completed_task(task)
 
         self.assertNotIn("full-old", BACKUPS)
-        session = abr_v41.session_to_dto(task)
+        session = session_records.session_to_dto(task)
         self.assertEqual(session["warnings"], [])
         lines = [str(entry.get("message")) for entry in session.get("logs") or []]
         self.assertTrue(

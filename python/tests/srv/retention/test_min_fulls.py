@@ -8,7 +8,13 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, SYSTEM_STATE, TASKS
-from python.srv.services import abr_v41, clock_guard
+from python.srv.services import clock_guard
+from python.srv.services.engine import (
+    chain_retention,
+    job_records,
+    point_records,
+    point_storage,
+)
 
 
 def _stamp(age: timedelta) -> str:
@@ -16,7 +22,7 @@ def _stamp(age: timedelta) -> str:
 
 
 def _point(point_id: str, age_days: float, *, full: bool, parent: str | None = None) -> dict:
-    return abr_v41.normalize_backup_point(
+    return point_records.normalize_backup_point(
         {
             "id": point_id,
             "job_id": "job-1",
@@ -42,7 +48,7 @@ class MinFullsCase(unittest.TestCase):
             store.clear()
         clock_guard.forget()
         self.addCleanup(lambda: [store.clear() for store in (BACKUPS, JOBS, TASKS, SYSTEM_STATE)])
-        deleter = patch.object(abr_v41, "_delete_backup_artifacts_from_point", return_value=True)
+        deleter = patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=True)
         deleter.start()
         self.addCleanup(deleter.stop)
 
@@ -62,8 +68,8 @@ class MinFullsCase(unittest.TestCase):
         )
 
     def retain(self, job: dict, *, dry_run: bool = False) -> dict:
-        report = abr_v41.new_retention_report(job, "vm-1", "repo-1")
-        abr_v41.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1", report=report, dry_run=dry_run)
+        report = chain_retention.new_retention_report(job, "vm-1", "repo-1")
+        chain_retention.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1", report=report, dry_run=dry_run)
         return report
 
 
@@ -86,7 +92,7 @@ class RetentionMinFullsTests(MinFullsCase):
     def test_the_newest_full_and_its_incrementals_stay_whatever_their_age(self) -> None:
         self.store_three_expired_segments()
 
-        with self.assertLogs("python.srv.services.abr_v41", level="INFO") as captured:
+        with self.assertLogs("python.srv.services.engine", level="INFO") as captured:
             report = self.retain(_job(retention_min_fulls=1))
 
         self.assertEqual(sorted(BACKUPS), ["full-c", "incr-c"])
@@ -151,24 +157,24 @@ class RetentionMinFullsTests(MinFullsCase):
         self.store_three_expired_segments()
         JOBS["job-1"] = _job(retention_min_fulls=1)
 
-        result = abr_v41.run_job_retention("job-1")
+        result = chain_retention.run_job_retention("job-1")
 
         self.assertEqual(result["retention_min_fulls"], 1)
         self.assertEqual((result["summary"]["removed"], result["summary"]["kept_min_fulls"]), (4, 2))
 
     def test_a_job_record_from_before_the_setting_reads_as_off(self) -> None:
-        normalized = abr_v41.normalize_job_record(_job())
+        normalized = job_records.normalize_job_record(_job())
 
         self.assertEqual(normalized["retention_min_fulls"], 0)
-        self.assertEqual(abr_v41.normalize_job_record(_job(retention_min_fulls=3))["retention_min_fulls"], 3)
+        self.assertEqual(job_records.normalize_job_record(_job(retention_min_fulls=3))["retention_min_fulls"], 3)
 
     def test_a_stored_zero_stays_zero_although_new_jobs_default_to_two(self) -> None:
-        self.assertEqual(abr_v41.DEFAULT_RETENTION_MIN_FULLS, 2)
-        self.assertEqual(abr_v41.normalize_job_record(_job(retention_min_fulls=0))["retention_min_fulls"], 0)
+        self.assertEqual(job_records.DEFAULT_RETENTION_MIN_FULLS, 2)
+        self.assertEqual(job_records.normalize_job_record(_job(retention_min_fulls=0))["retention_min_fulls"], 0)
         self.store_three_expired_segments()
         JOBS["job-1"] = _job(retention_min_fulls=0)
 
-        result = abr_v41.run_job_retention("job-1")
+        result = chain_retention.run_job_retention("job-1")
 
         self.assertEqual(result["retention_min_fulls"], 0)
         self.assertEqual(BACKUPS, {})
@@ -177,16 +183,16 @@ class RetentionMinFullsTests(MinFullsCase):
         self.store_three_expired_segments()
         JOBS["job-1"] = _job()
 
-        result = abr_v41.run_job_retention("job-1")
+        result = chain_retention.run_job_retention("job-1")
 
         self.assertEqual((result["retention_min_fulls"], result["summary"]["removed"]), (0, 6))
 
     def test_after_a_pause_longer_than_the_window_a_new_full_keeps_the_chain_before_it(self) -> None:
         self.store_three_expired_segments()
         self.store(_point("full-d", 0, full=True))
-        JOBS["job-1"] = _job(retention_min_fulls=abr_v41.DEFAULT_RETENTION_MIN_FULLS)
+        JOBS["job-1"] = _job(retention_min_fulls=job_records.DEFAULT_RETENTION_MIN_FULLS)
 
-        abr_v41.run_job_retention("job-1")
+        chain_retention.run_job_retention("job-1")
 
         self.assertEqual(sorted(BACKUPS), ["full-c", "full-d", "incr-c"])
 

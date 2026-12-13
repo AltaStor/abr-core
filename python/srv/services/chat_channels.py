@@ -33,14 +33,23 @@ import threading
 from typing import Any
 from urllib.parse import urlsplit
 
-from python.srv.core.credential_encryption import decrypt_secret, encrypt_secret, is_encrypted
+from python.srv.core.credential_encryption import (
+    decrypt_secret,
+    encrypt_secret,
+    is_encrypted,
+)
 from python.srv.core.mongo_db_wrapper import load_system_state, persist_system_state
 from python.srv.core.utils import utc_now
 
 from . import apprise_runner
 from .api_errors import api_error
 from .apprise_runner import Target
-from .notification_events import DeliveryError, Notification, event_chosen, merged_selection
+from .notification_events import (
+    DeliveryError,
+    Notification,
+    event_chosen,
+    merged_selection,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -85,9 +94,9 @@ def _title(notification: Notification) -> str:
 
 def _footer() -> str:
     try:
-        from . import abr_v41
+        from python.srv.services.engine import system_info
 
-        version = abr_v41.product_version()
+        version = system_info.product_version()
     except Exception:
         version = "unknown version"
     return f"\n\nSent by {PRODUCT_NAME} {version} on {socket.gethostname()}."

@@ -10,9 +10,9 @@ import shutil
 import sys
 import tempfile
 import time
-from typing import Any
 import unittest
 import uuid
+from typing import Any
 from unittest.mock import patch
 
 os.environ["ABR_ENABLE_MOCK_INVENTORY"] = "1"
@@ -28,15 +28,20 @@ from fastapi.testclient import TestClient
 
 from python.srv.api.auth_guard import require_session
 from python.srv.backup_server import MAX_CONCURRENT_BACKUPS, WORKER_COUNT, app
-from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV
-from python.srv.services import abr_v41
+from python.srv.core.mongo_db_wrapper import (
+    BACKUPS,
+    HYPERVISORS,
+    REPOSITORIES,
+    RESOURCES_BY_HV,
+)
+from python.srv.services.engine import inventory_admin, point_records
 from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 
 
 class BackupServerApiFlowTests(unittest.TestCase):
     def setUp(self) -> None:
         reachable = patch(
-            "python.srv.services.abr_v41.assert_inventory_registrable", return_value=None
+            "python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None
         )
         reachable.start()
         self.addCleanup(reachable.stop)
@@ -510,7 +515,7 @@ class BackupServerApiFlowTests(unittest.TestCase):
         HYPERVISORS.clear()
         RESOURCES_BY_HV.clear()
 
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "lab-vcenter",
                 "type": "vsphere",
@@ -587,7 +592,7 @@ class BackupServerApiFlowTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            BACKUPS["rp-restore-context"] = abr_v41.normalize_backup_point(
+            BACKUPS["rp-restore-context"] = point_records.normalize_backup_point(
                 {
                     "id": "rp-restore-context",
                     "chain_id": "backup-ctx-1",

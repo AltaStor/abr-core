@@ -7,9 +7,11 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
+from python.srv.core import storage_tool
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
-from python.srv.services import abr_v41
 from python.srv.services.backup_mode import object_lock_generation_plan
+from python.srv.services.engine import object_lock, server_time
+from python.srv.services.engine import object_lock as engine_object_lock
 
 CHAIN = "backup::job-1::vm-1::repo-1"
 SEGMENT = "segment-1"
@@ -130,10 +132,10 @@ class ChainLockExtensionTests(unittest.TestCase):
     def test_every_stored_point_of_the_chain_is_pushed_to_the_new_expiry(self) -> None:
         BACKUPS["point-1"] = _point("point-1", started_at=START, expires_at=START + timedelta(days=40))
         BACKUPS["point-2"] = _point("point-2", started_at=START, expires_at=START + timedelta(days=40))
-        new_expiry = (abr_v41._now_utc() + timedelta(days=70)).isoformat()
+        new_expiry = (server_time._now_utc() + timedelta(days=70)).isoformat()
 
-        with patch.object(abr_v41, "apply_repository_immutability") as apply_mock:
-            report = abr_v41.extend_segment_object_lock(SEGMENT, expires_at=new_expiry)
+        with patch.object(object_lock, "apply_repository_immutability") as apply_mock:
+            report = engine_object_lock.extend_segment_object_lock(SEGMENT, expires_at=new_expiry)
 
         self.assertEqual(sorted(report["extended_restore_points"]), ["point-1", "point-2"])
         self.assertEqual(report["failures"], [])
@@ -143,20 +145,20 @@ class ChainLockExtensionTests(unittest.TestCase):
 
     def test_the_point_that_already_carries_the_new_expiry_is_skipped(self) -> None:
         BACKUPS["point-1"] = _point("point-1", started_at=START, expires_at=START + timedelta(days=40))
-        new_expiry = (abr_v41._now_utc() + timedelta(days=70)).isoformat()
+        new_expiry = (server_time._now_utc() + timedelta(days=70)).isoformat()
 
-        with patch.object(abr_v41, "apply_repository_immutability") as apply_mock:
-            report = abr_v41.extend_segment_object_lock(SEGMENT, expires_at=new_expiry, skip_point_ids={"point-1"})
+        with patch.object(object_lock, "apply_repository_immutability") as apply_mock:
+            report = engine_object_lock.extend_segment_object_lock(SEGMENT, expires_at=new_expiry, skip_point_ids={"point-1"})
 
         self.assertEqual(report["extended_restore_points"], [])
         apply_mock.assert_not_called()
 
     def test_a_storage_refusal_is_reported_and_the_stored_expiry_is_left_alone(self) -> None:
         BACKUPS["point-1"] = _point("point-1", started_at=START, expires_at=START + timedelta(days=40))
-        new_expiry = (abr_v41._now_utc() + timedelta(days=70)).isoformat()
+        new_expiry = (server_time._now_utc() + timedelta(days=70)).isoformat()
 
-        with patch.object(abr_v41, "apply_repository_immutability", side_effect=abr_v41.StorageToolError("refused")):
-            report = abr_v41.extend_segment_object_lock(SEGMENT, expires_at=new_expiry)
+        with patch.object(object_lock, "apply_repository_immutability", side_effect=storage_tool.StorageToolError("refused")):
+            report = engine_object_lock.extend_segment_object_lock(SEGMENT, expires_at=new_expiry)
 
         self.assertEqual(report["extended_restore_points"], [])
         self.assertEqual(len(report["failures"]), 2)
@@ -165,13 +167,13 @@ class ChainLockExtensionTests(unittest.TestCase):
         )
 
     def test_a_point_that_already_reaches_past_the_new_date_is_not_touched(self) -> None:
-        far = (abr_v41._now_utc() + timedelta(days=90)).isoformat()
+        far = (server_time._now_utc() + timedelta(days=90)).isoformat()
         BACKUPS["point-1"] = _point("point-1", started_at=START, expires_at=None)
         BACKUPS["point-1"]["immutability_expires_at"] = far
 
-        with patch.object(abr_v41, "apply_repository_immutability") as apply_mock:
-            report = abr_v41.extend_segment_object_lock(
-                SEGMENT, expires_at=(abr_v41._now_utc() + timedelta(days=70)).isoformat()
+        with patch.object(object_lock, "apply_repository_immutability") as apply_mock:
+            report = engine_object_lock.extend_segment_object_lock(
+                SEGMENT, expires_at=(server_time._now_utc() + timedelta(days=70)).isoformat()
             )
 
         apply_mock.assert_not_called()
@@ -182,9 +184,9 @@ class ChainLockExtensionTests(unittest.TestCase):
         REPOSITORIES["repo-1"]["metadata"]["s3"]["immutability"] = {"mode": "none", "retention_days": 0}
         BACKUPS["point-1"] = _point("point-1", started_at=START, expires_at=START + timedelta(days=40))
 
-        with patch.object(abr_v41, "apply_repository_immutability") as apply_mock:
-            report = abr_v41.extend_segment_object_lock(
-                SEGMENT, expires_at=(abr_v41._now_utc() + timedelta(days=70)).isoformat()
+        with patch.object(object_lock, "apply_repository_immutability") as apply_mock:
+            report = engine_object_lock.extend_segment_object_lock(
+                SEGMENT, expires_at=(server_time._now_utc() + timedelta(days=70)).isoformat()
             )
 
         apply_mock.assert_not_called()
@@ -209,13 +211,13 @@ class ApplyImmutabilityKeepsTheGenerationInStepTests(unittest.TestCase):
     def test_reapplying_the_lock_writes_the_new_expiry_back_to_the_point(self) -> None:
         BACKUPS["point-1"] = _point("point-1", started_at=START, expires_at=START + timedelta(days=40))
 
-        with patch.object(abr_v41, "apply_repository_immutability"):
-            result = abr_v41.apply_immutability_to_existing_backups("repo-1")
+        with patch.object(object_lock, "apply_repository_immutability"):
+            result = engine_object_lock.apply_immutability_to_existing_backups("repo-1")
 
         self.assertEqual(result["status"], "success")
-        stored = abr_v41._parse_dt(BACKUPS["point-1"]["immutability_expires_at"])
+        stored = server_time._parse_dt(BACKUPS["point-1"]["immutability_expires_at"])
         self.assertAlmostEqual(
-            (stored - abr_v41._now_utc()).total_seconds() / 86400, result["actual_retention_days"][0], places=2
+            (stored - server_time._now_utc()).total_seconds() / 86400, result["actual_retention_days"][0], places=2
         )
 
 

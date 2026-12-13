@@ -10,8 +10,9 @@ from unittest.mock import patch
 
 from python.cli.services.job_service import JobService
 from python.srv.core.mongo_db_wrapper import JOBS, TASKS
-from python.srv.services import abr_v41, backup_retries
+from python.srv.services import backup_retries
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import job_admin, job_create, job_views
 from python.tests.srv.jobs.test_guest_consistency_scope import (
     GuestConsistencyScopeTests,
 )
@@ -54,37 +55,37 @@ class BackupJobRetrySettingsTests(GuestConsistencyScopeTests):
         JOBS[job["id"]].pop("retry_count")
         JOBS[job["id"]].pop("retry_interval_minutes")
 
-        self.assertEqual(abr_v41.job_to_dto(JOBS[job["id"]])["retry"], {"count": 0, "interval_minutes": 10})
+        self.assertEqual(job_views.job_to_dto(JOBS[job["id"]])["retry"], {"count": 0, "interval_minutes": 10})
 
     def test_create_and_edit_take_the_values_and_refuse_bad_ones(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {"name": "hv2", "vms": ["hv-01"], "inventory_id": self.hyperv["id"], "repo_id": "smb", "active_full_schedule": {"type": "weekly", "days": ["sunday"], "time": "02:00"}, "retry_count": 1, "retry_interval_minutes": 0}
         )
         self.assertEqual(job["retry"], {"count": 1, "interval_minutes": 0})
 
-        edited = abr_v41.edit_job_record(job["id"], {"retry_count": 5})
+        edited = job_admin.edit_job_record(job["id"], {"retry_count": 5})
         self.assertEqual(edited["retry"], {"count": 5, "interval_minutes": 0})
 
         for bad in ({"retry_count": 21}, {"retry_count": -1}, {"retry_interval_minutes": 1441}, {"retry_count": "x"}):
             with self.subTest(bad), self.assertRaises(ApiError) as caught:
-                abr_v41.edit_job_record(job["id"], bad)
+                job_admin.edit_job_record(job["id"], bad)
             self.assertEqual(caught.exception.status_code, 422)
 
     def test_an_empty_or_null_value_in_an_edit_keeps_the_stored_retries(self) -> None:
         job = self._create("hv", self.hyperv, "hv-01", "smb")
-        abr_v41.edit_job_record(job["id"], {"retry_count": 5, "retry_interval_minutes": 30})
+        job_admin.edit_job_record(job["id"], {"retry_count": 5, "retry_interval_minutes": 30})
 
-        edited = abr_v41.edit_job_record(job["id"], {"retry_count": "", "retry_interval_minutes": ""})
+        edited = job_admin.edit_job_record(job["id"], {"retry_count": "", "retry_interval_minutes": ""})
         self.assertEqual(edited["retry"], {"count": 5, "interval_minutes": 30})
 
         with self.assertRaises(ApiError):
-            abr_v41.edit_job_record(job["id"], {"retry_count": None, "retry_interval_minutes": None})
-        self.assertEqual(abr_v41.job_to_dto(JOBS[job["id"]])["retry"], {"count": 5, "interval_minutes": 30})
+            job_admin.edit_job_record(job["id"], {"retry_count": None, "retry_interval_minutes": None})
+        self.assertEqual(job_views.job_to_dto(JOBS[job["id"]])["retry"], {"count": 5, "interval_minutes": 30})
 
     def test_a_vmware_job_takes_retries_too(self) -> None:
         job = self._create("vc", self.vcenter, "vc-01", "local")
 
-        self.assertEqual(abr_v41.edit_job_record(job["id"], {"retry_count": 0})["retry"]["count"], 0)
+        self.assertEqual(job_admin.edit_job_record(job["id"], {"retry_count": 0})["retry"]["count"], 0)
 
     def test_a_copy_job_keeps_its_own_retry_defaults(self) -> None:
         self.assertEqual(backup_retries.retry_settings({}), (0, 10))
@@ -155,7 +156,7 @@ class RetryDecisionTests(unittest.TestCase):
         _failed("t1", "job-1")
         recorded = {"vsphere_transport": "vddk", "vddk_library": "/opt/libre/libvixDiskLib.so", "vddk_variable": "ABR_VMDK_TOOL_VDDK_LIB"}
 
-        with patch("python.srv.services.abr_v41.session_transport_parameters", return_value=dict(recorded)):
+        with patch("python.srv.services.engine.job_records.session_transport_parameters", return_value=dict(recorded)):
             [retry] = backup_retries.start_due_retries(FINISHED + timedelta(minutes=10))
 
         self.assertEqual({key: retry["parameters"][key] for key in recorded}, recorded)
@@ -164,7 +165,7 @@ class RetryDecisionTests(unittest.TestCase):
         task = _failed("t1", "job-1")
         task["parameters"].update({"vsphere_transport": "soap", "vsphere_api_source": "job"})
 
-        with patch("python.srv.services.abr_v41.session_transport_parameters", side_effect=AssertionError("not asked again")):
+        with patch("python.srv.services.engine.job_records.session_transport_parameters", side_effect=AssertionError("not asked again")):
             [retry] = backup_retries.start_due_retries(FINISHED + timedelta(minutes=10))
 
         self.assertEqual((retry["parameters"]["vsphere_transport"], retry["parameters"]["vsphere_api_source"]), ("soap", "job"))
@@ -172,18 +173,18 @@ class RetryDecisionTests(unittest.TestCase):
     def test_the_run_waits_for_its_retries_and_ends_with_the_last_attempt(self) -> None:
         _failed("t1", "job-1")
 
-        self.assertEqual(abr_v41.job_run_summary(JOBS["job-1"])["result"], "running")
+        self.assertEqual(job_views.job_run_summary(JOBS["job-1"])["result"], "running")
 
         [retry] = backup_retries.start_due_retries(FINISHED + timedelta(minutes=10))
         TASKS[retry["id"]] = {**TASKS[retry["id"]], "status": "completed", "result": {"finished_at": "2026-11-23T12:20:00+00:00"}}
 
-        summary = abr_v41.job_run_summary(JOBS["job-1"])
+        summary = job_views.job_run_summary(JOBS["job-1"])
         self.assertEqual((summary["result"], summary["failed"], summary["vm_count"]), ("success", 0, 1))
 
     def test_a_run_whose_last_attempt_failed_ends_failed(self) -> None:
         _failed("t1", "job-1", attempt=4)
 
-        self.assertEqual(abr_v41.job_run_summary(JOBS["job-1"])["result"], "failed")
+        self.assertEqual(job_views.job_run_summary(JOBS["job-1"])["result"], "failed")
 
     def test_the_failed_mail_comes_after_the_last_attempt_and_names_the_attempts(self) -> None:
         from python.srv.services import notification_detectors
@@ -227,7 +228,10 @@ class RefusedFailureTests(unittest.TestCase):
         from pyVmomi import vim
 
         from python.srv.core.credential_encryption import StoredCredentialUnreadable
-        from python.srv.plugins.hyperv.hyperv import HyperVAuthError, HyperVUnreachableError
+        from python.srv.plugins.hyperv.hyperv import (
+            HyperVAuthError,
+            HyperVUnreachableError,
+        )
         from python.srv.plugins.pve.pve_api import PveApiError, PveAuthError
 
         def wrapped(inner: BaseException) -> BaseException:

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import stat
@@ -19,8 +20,15 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import abr_v41, repository_shares, share_mount
+from python.srv.services import repository_shares, share_mount
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    repository_admin,
+    repository_checks,
+    repository_records,
+)
+from python.srv.services.engine import repository_checks as engine_repository_checks
+from python.srv.services.engine import repository_records as engine_repository_records
 
 
 class LocalRepositoryPathPermissionTests(unittest.TestCase):
@@ -42,7 +50,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         return path
 
     def _add(self, name: str, path: Path) -> dict:
-        return abr_v41.create_repository_record({"name": name, "type": "local", "path": str(path)})
+        return repository_admin.create_repository_record({"name": name, "type": "local", "path": str(path)})
 
     def test_repo_add_refuses_a_world_writable_directory_and_names_the_mode(self) -> None:
         path = self._dir("world-writable", 0o777)
@@ -124,21 +132,21 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
     def test_a_directory_shared_by_hand_keeps_the_group_write_its_hosts_may_need(self) -> None:
         path = self._dir("by-hand", 0o775)
 
-        abr_v41.narrow_repository_folder({"type": "smb", "path": str(path), "metadata": {"share": "backups"}})
+        engine_repository_checks.narrow_repository_folder({"type": "smb", "path": str(path), "metadata": {"share": "backups"}})
 
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o770)
 
     def test_a_directory_this_server_shares_is_narrowed_like_a_local_one(self) -> None:
         path = self._dir("shared-here", 0o775)
 
-        abr_v41.narrow_repository_folder({"type": "smb", "path": str(path), "metadata": {repository_shares.SHARE_MARK: True}})
+        engine_repository_checks.narrow_repository_folder({"type": "smb", "path": str(path), "metadata": {repository_shares.SHARE_MARK: True}})
 
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o750)
 
     def test_a_directory_the_server_may_not_change_is_kept_and_warned_of(self) -> None:
         path = self._dir("foreign", 0o755)
 
-        with patch.object(abr_v41.os, "chmod", side_effect=PermissionError(1, "Operation not permitted")):
+        with patch.object(repository_checks.os, "chmod", side_effect=PermissionError(1, "Operation not permitted")):
             record = self._add("Foreign", path)
 
         self.assertEqual(record["status"], "available")
@@ -152,7 +160,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         record = self._add("Opened", path)
         os.chmod(path, 0o755)
 
-        result = abr_v41.verify_repository(record["id"])
+        result = repository_admin.verify_repository(record["id"])
 
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o750)
         permissions_check = next(check for check in result["checks"] if check["name"] == "permissions")
@@ -164,7 +172,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         record = self._add("Rescanned", path)
         os.chmod(path, 0o755)
 
-        result = abr_v41.rescan_repository(record["id"])
+        result = repository_admin.rescan_repository(record["id"])
 
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o750)
         self.assertIn("had mode 0755", result["warnings"][0])
@@ -173,7 +181,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         record = self._add("Moving", self._dir("from", 0o750))
         destination = self._dir("to", 0o755)
 
-        updated = abr_v41.edit_repository_record(record["id"], {"path": str(destination)})
+        updated = repository_admin.edit_repository_record(record["id"], {"path": str(destination)})
 
         self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o750)
         self.assertIn("had mode 0755", updated["warnings"][0])
@@ -207,7 +215,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         loose = self._dir("destination", 0o777)
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.edit_repository_record(record["id"], {"path": str(loose)})
+            repository_admin.edit_repository_record(record["id"], {"path": str(loose)})
 
         self.assertEqual(ctx.exception.code, "insecure_repository_path")
 
@@ -216,7 +224,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         record = self._add("Drifted", path)
         os.chmod(path, 0o777)
 
-        updated = abr_v41.edit_repository_record(record["id"], {"description": "still editable"})
+        updated = repository_admin.edit_repository_record(record["id"], {"description": "still editable"})
 
         self.assertEqual(updated["description"], "still editable")
         self.assertTrue(any("world-writable" in warning for warning in updated["warnings"]))
@@ -226,7 +234,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         record = self._add("Unchanged", path)
         os.chmod(path, 0o777)
 
-        updated = abr_v41.edit_repository_record(
+        updated = repository_admin.edit_repository_record(
             record["id"], {"path": str(path), "description": "same path"}
         )
 
@@ -237,7 +245,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         self._add("Listed", path)
         os.chmod(path, 0o777)
 
-        listed = next(item for item in abr_v41.list_repository_records() if item["name"] == "Listed")
+        listed = next(item for item in engine_repository_records.list_repository_records() if item["name"] == "Listed")
 
         self.assertEqual(listed["storage"]["permissions"]["mode"], "0777")
         self.assertTrue(listed["storage"]["permissions"]["world_writable"])
@@ -248,7 +256,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         record = self._add("VerifyLoose", path)
         os.chmod(path, 0o777)
 
-        result = abr_v41.verify_repository(record["id"])
+        result = repository_admin.verify_repository(record["id"])
 
         self.assertEqual(result["status"], "success")
         permissions_check = next(check for check in result["checks"] if check["name"] == "permissions")
@@ -259,7 +267,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
     def test_repo_verify_of_a_healthy_repository_is_unchanged(self) -> None:
         record = self._add("VerifyHealthy", self._dir("verified-healthy", 0o750))
 
-        result = abr_v41.verify_repository(record["id"])
+        result = repository_admin.verify_repository(record["id"])
 
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["message"], "Repository is available")
@@ -275,11 +283,14 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
             "artifact": {"disks": [{"abr_path": str(folder), "abr_backup_name": "disk.vmdk"}]},
         }
 
+    @contextlib.contextmanager
     def _on_smb_mount(self, point: Path):
-        return patch.object(abr_v41, "read_mounts", return_value=[share_mount.Mount(point, "cifs", "//nas.example.test/backups")])
+        mounts = [share_mount.Mount(point, "cifs", "//nas.example.test/backups")]
+        with patch.object(repository_checks, "read_mounts", return_value=mounts), patch.object(repository_records, "read_mounts", return_value=mounts):
+            yield
 
     def _permissions_check(self, record: dict) -> dict:
-        result = abr_v41.verify_repository(record["id"])
+        result = repository_admin.verify_repository(record["id"])
         return next(check for check in result["checks"] if check["name"] == "permissions")
 
     def test_repo_verify_fails_the_permissions_check_for_a_backup_folder_the_reader_refuses(self) -> None:
@@ -289,7 +300,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
                 folder = self._dir(f"loose-{mode:o}/job/vm/session", mode)
                 self._point_in(record, folder, point_id=f"p{mode:o}")
 
-                result = abr_v41.verify_repository(record["id"])
+                result = repository_admin.verify_repository(record["id"])
 
                 permissions_check = next(check for check in result["checks"] if check["name"] == "permissions")
                 self.assertEqual((result["status"], permissions_check["status"]), ("error", "failed"))
@@ -316,7 +327,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         other = self._add("Other", self._dir("other", 0o750))
         self._point_in(other, self._dir("other/job/vm/session", 0o770))
 
-        self.assertEqual(abr_v41.verify_repository(record["id"])["status"], "success")
+        self.assertEqual(repository_admin.verify_repository(record["id"])["status"], "success")
 
     def test_repo_add_refuses_an_smb_mount_whose_folders_the_reader_refuses(self) -> None:
         path = self._dir("cifs-0770", 0o2770)
@@ -340,7 +351,8 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
     def test_a_group_writable_folder_on_another_filesystem_is_still_accepted(self) -> None:
         path = self._dir("nfs-0770", 0o770)
 
-        with patch.object(abr_v41, "read_mounts", return_value=[share_mount.Mount(path, "nfs4", "nas:/backups")]):
+        mounts = [share_mount.Mount(path, "nfs4", "nas:/backups")]
+        with patch.object(repository_checks, "read_mounts", return_value=mounts), patch.object(repository_records, "read_mounts", return_value=mounts):
             record = self._add("Nfs", path)
 
         self.assertEqual(record["status"], "available")
@@ -349,7 +361,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         path = self._dir("managed", 0o755)
 
         with self._on_smb_mount(path):
-            record = abr_v41.create_repository_record(
+            record = repository_admin.create_repository_record(
                 {"name": "Managed", "type": "local", "path": str(path)}, metadata_flags={"managed_mount": True}
             )
             permissions = self._permissions_check(record)
@@ -361,18 +373,18 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         loose = self._dir("cifs-dest", 0o770)
 
         with self._on_smb_mount(loose), self.assertRaises(ApiError) as ctx:
-            abr_v41.edit_repository_record(record["id"], {"path": str(loose)})
+            repository_admin.edit_repository_record(record["id"], {"path": str(loose)})
         self.assertEqual(ctx.exception.code, "repository_folder_mode")
 
         start = Path(self._root) / "start"
         os.chmod(start, 0o770)
         with self._on_smb_mount(start):
-            result = abr_v41.verify_repository(record["id"])
+            result = repository_admin.verify_repository(record["id"])
         self.assertEqual(result["status"], "error")
         self.assertIn("Mount the share with dir_mode=0750", result["message"])
 
     def test_a_remote_repository_carries_no_local_permission_probe(self) -> None:
-        record = abr_v41.create_repository_record(
+        record = repository_admin.create_repository_record(
             {"name": "Remote", "type": "nfs", "address": "fileserver:/export/backups"}
         )
 
@@ -384,7 +396,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         self._add("Vanishes", path)
         shutil.rmtree(path)
 
-        listed = next(item for item in abr_v41.list_repository_records() if item["name"] == "Vanishes")
+        listed = next(item for item in engine_repository_records.list_repository_records() if item["name"] == "Vanishes")
 
         self.assertIsNone(listed["storage"]["permissions"])
         self.assertEqual(listed["warnings"], [])

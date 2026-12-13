@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 from python.cli.commands.backup_commands import BackupCommands
 from python.cli.errors import CliStructuredError
 from python.cli.exit_codes import INVALID_USAGE
+from python.srv import services
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     JOBS,
@@ -21,8 +22,17 @@ from python.srv.core.mongo_db_wrapper import (
     SYSTEM_STATE,
     TASKS,
 )
-from python.srv.services import abr_v41, deleted_backups
+from python.srv.services import deleted_backups
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    backup_tree,
+    chain_deletion,
+    chain_retention,
+    point_records,
+    point_storage,
+    repository_admin,
+    restore_start,
+)
 
 
 class RecycleBinTests(unittest.TestCase):
@@ -42,11 +52,11 @@ class RecycleBinTests(unittest.TestCase):
             self.removed.append(str(point["id"]))
             return True
 
-        self.enterContext(patch.object(abr_v41, "_delete_backup_artifacts_from_point", side_effect=remove))
-        self.enterContext(patch.object(abr_v41, "_ensure_share_mounted", return_value=None))
-        self.enterContext(patch.object(abr_v41, "_point_repository_unmounted", return_value=None))
-        self.enterContext(patch.object(abr_v41.clock_guard, "retention_block", return_value=None))
-        self.enterContext(patch.object(abr_v41.audit_service, "record_server_start", return_value=None))
+        self.enterContext(patch.object(point_storage, "_delete_backup_artifacts_from_point", side_effect=remove))
+        self.enterContext(patch.object(point_storage, "_ensure_share_mounted", return_value=None))
+        self.enterContext(patch.object(point_storage, "_point_repository_unmounted", return_value=None))
+        self.enterContext(patch.object(services.clock_guard, "retention_block", return_value=None))
+        self.enterContext(patch.object(services.audit_service, "record_server_start", return_value=None))
 
     def _point(self, point_id: str, created_at: str, parent: str | None, **extra) -> None:
         folder = self.root / "vm" / point_id
@@ -73,7 +83,7 @@ class RecycleBinTests(unittest.TestCase):
 
     @property
     def chain_id(self) -> str:
-        return abr_v41._chain_id_for_point("job-1", "vm-1", "repo-1")
+        return point_records._chain_id_for_point("job-1", "vm-1", "repo-1")
 
     def _keep(self, days: int) -> None:
         deleted_backups.set_keep_days(days, user="admin")
@@ -84,7 +94,7 @@ class RecycleBinTests(unittest.TestCase):
             BACKUPS[point_id] = {**BACKUPS[point_id], "purge_after": past}
 
     def test_without_a_recycle_bin_a_delete_removes_the_data_at_once(self) -> None:
-        report = abr_v41.delete_backup_chain(self.chain_id)
+        report = chain_deletion.delete_backup_chain(self.chain_id)
 
         self.assertTrue(report["deleted"])
         self.assertNotIn("recycle_bin", report)
@@ -95,7 +105,7 @@ class RecycleBinTests(unittest.TestCase):
         self._keep(7)
         BACKUPS["inc-1"]["status"] = "corrupt"
 
-        report = abr_v41.delete_backup_chain_request(self.chain_id, user="alice")
+        report = chain_deletion.delete_backup_chain_request(self.chain_id, user="alice")
 
         self.assertEqual(self.removed, [])
         self.assertTrue(report["deleted"])
@@ -111,35 +121,35 @@ class RecycleBinTests(unittest.TestCase):
 
     def test_points_in_the_recycle_bin_are_out_of_use(self) -> None:
         self._keep(7)
-        abr_v41.delete_backup_chain(self.chain_id)
+        chain_deletion.delete_backup_chain(self.chain_id)
 
-        self.assertEqual(abr_v41._points_for_job_vm_repo("job-1", "vm-1", "repo-1"), [])
-        self.assertIsNone(abr_v41._latest_successful_point("job-1", "vm-1", "repo-1"))
-        chain = abr_v41.get_backup_chain(self.chain_id)
+        self.assertEqual(point_records._points_for_job_vm_repo("job-1", "vm-1", "repo-1"), [])
+        self.assertIsNone(point_records._latest_successful_point("job-1", "vm-1", "repo-1"))
+        chain = backup_tree.get_backup_chain(self.chain_id)
         self.assertEqual(chain["status"], "deleted")
         self.assertTrue(chain["recycle_bin"]["whole_chain"])
         self.assertTrue(all(point["purge_after"] for point in chain["restore_points"]))
         with self.assertRaises(ApiError) as caught:
-            abr_v41.plan_restore_session({"point_id": "inc-1"})
+            restore_start.plan_restore_session({"point_id": "inc-1"})
         self.assertEqual(caught.exception.code, "restore_point_unavailable")
         self.assertIn("Restore point is in the recycle bin", caught.exception.message)
         self.assertIn(f"abr backup undelete --id {self.chain_id}", caught.exception.message)
 
     def test_retention_neither_counts_nor_removes_points_in_the_recycle_bin(self) -> None:
         self._keep(7)
-        abr_v41.delete_backup_chain(self.chain_id)
+        chain_deletion.delete_backup_chain(self.chain_id)
 
-        report = abr_v41.new_retention_report(JOBS["job-1"], "vm-1", "repo-1")
-        abr_v41.apply_retention_to_chain(JOBS["job-1"], vm_id="vm-1", repository_id="repo-1", report=report)
+        report = chain_retention.new_retention_report(JOBS["job-1"], "vm-1", "repo-1")
+        chain_retention.apply_retention_to_chain(JOBS["job-1"], vm_id="vm-1", repository_id="repo-1", report=report)
 
         self.assertEqual((report["points"], report["removed"]), (0, []))
         self.assertEqual({BACKUPS[point]["status"] for point in ("full-1", "inc-1")}, {"deleted"})
 
     def test_deleting_a_chain_that_is_all_in_the_recycle_bin_deletes_it_for_good(self) -> None:
         self._keep(7)
-        abr_v41.delete_backup_chain(self.chain_id)
+        chain_deletion.delete_backup_chain(self.chain_id)
 
-        report = abr_v41.delete_backup_chain(self.chain_id)
+        report = chain_deletion.delete_backup_chain(self.chain_id)
 
         self.assertTrue(report["deleted"])
         self.assertNotIn("recycle_bin", report)
@@ -151,7 +161,7 @@ class RecycleBinTests(unittest.TestCase):
         for point_id in ("full-1", "inc-1"):
             BACKUPS[point_id] = {**BACKUPS[point_id], "status": "deleting", "deletion_requested_at": "2020-03-01T00:00:00+00:00"}
 
-        report = abr_v41.delete_backup_chain(self.chain_id)
+        report = chain_deletion.delete_backup_chain(self.chain_id)
 
         self.assertNotIn("recycle_bin", report)
         self.assertEqual(sorted(self.removed), ["full-1", "inc-1"])
@@ -160,29 +170,29 @@ class RecycleBinTests(unittest.TestCase):
     def test_undelete_brings_the_points_back_with_their_status(self) -> None:
         self._keep(7)
         BACKUPS["inc-1"]["status"] = "corrupt"
-        abr_v41.delete_backup_chain(self.chain_id)
+        chain_deletion.delete_backup_chain(self.chain_id)
 
-        result = abr_v41.undelete_backup_chain(self.chain_id)
+        result = chain_deletion.undelete_backup_chain(self.chain_id)
 
         self.assertEqual(result["undeleted_restore_points"], 2)
         self.assertEqual((BACKUPS["full-1"]["status"], BACKUPS["inc-1"]["status"]), ("available", "corrupt"))
         self.assertEqual([BACKUPS["full-1"].get(field) for field in deleted_backups.BIN_FIELDS], [None] * len(deleted_backups.BIN_FIELDS))
         self.assertIsNone(result["backup"]["recycle_bin"])
         with self.assertRaises(ApiError) as caught:
-            abr_v41.undelete_backup_chain(self.chain_id)
+            chain_deletion.undelete_backup_chain(self.chain_id)
         self.assertEqual((caught.exception.status_code, caught.exception.code), (409, "backup_not_in_recycle_bin"))
 
     def test_the_purge_deletes_only_what_is_due(self) -> None:
         self._keep(7)
-        abr_v41.delete_backup_chain(self.chain_id)
+        chain_deletion.delete_backup_chain(self.chain_id)
 
-        self.assertEqual(abr_v41.purge_recycle_bin(), 0)
+        self.assertEqual(chain_deletion.purge_recycle_bin(), 0)
         self._backdate("full-1", "inc-1")
-        with patch.object(abr_v41.clock_guard, "retention_block", return_value="the clock jumped"), self.assertLogs(abr_v41.LOGGER, "WARNING"):
-            self.assertEqual(abr_v41.purge_recycle_bin(), 0)
+        with patch.object(services.clock_guard, "retention_block", return_value="the clock jumped"), self.assertLogs("python.srv.services.engine", "WARNING"):
+            self.assertEqual(chain_deletion.purge_recycle_bin(), 0)
         self.assertEqual(self.removed, [])
 
-        self.assertEqual(abr_v41.purge_recycle_bin(), 2)
+        self.assertEqual(chain_deletion.purge_recycle_bin(), 2)
 
         self.assertEqual(BACKUPS, {})
         [session] = TASKS.values()
@@ -190,15 +200,15 @@ class RecycleBinTests(unittest.TestCase):
 
     def test_a_new_backup_after_a_delete_starts_a_new_segment_beside_the_recycle_bin(self) -> None:
         self._keep(7)
-        abr_v41.delete_backup_chain(self.chain_id)
+        chain_deletion.delete_backup_chain(self.chain_id)
         self._point("full-2", "2020-02-01T00:00:00+00:00", None)
 
-        chain = abr_v41.get_backup_chain(self.chain_id)
+        chain = backup_tree.get_backup_chain(self.chain_id)
         self.assertEqual(chain["status"], "available")
         self.assertEqual((chain["recycle_bin"]["restore_points"], chain["recycle_bin"]["whole_chain"]), (2, False))
         first_purge = BACKUPS["full-1"]["purge_after"]
 
-        report = abr_v41.delete_backup_chain(self.chain_id)
+        report = chain_deletion.delete_backup_chain(self.chain_id)
 
         self.assertEqual(report["recycle_bin"]["restore_points"], 1)
         self.assertEqual(BACKUPS["full-1"]["purge_after"], first_purge)
@@ -207,15 +217,15 @@ class RecycleBinTests(unittest.TestCase):
     def test_the_purge_leaves_a_newer_incremental_built_on_older_points(self) -> None:
         self._keep(7)
         self._point("full-2", "2020-01-03T00:00:00+00:00", None)
-        abr_v41.delete_backup_chain(self.chain_id, segment_id="full-2")
+        chain_deletion.delete_backup_chain(self.chain_id, segment_id="full-2")
         self._point("inc-2", "2020-01-04T00:00:00+00:00", "inc-1")
 
         with self.assertRaises(ApiError) as caught:
-            abr_v41.undelete_backup_chain(self.chain_id)
+            chain_deletion.undelete_backup_chain(self.chain_id)
         self.assertEqual((caught.exception.code, caught.exception.details.get("restore_point_ids")), ("backup_undelete_conflict", ["inc-2"]))
 
         self._backdate("full-2")
-        self.assertEqual(abr_v41.purge_recycle_bin(), 1)
+        self.assertEqual(chain_deletion.purge_recycle_bin(), 1)
         self.assertEqual(self.removed, ["full-2"])
         self.assertEqual(sorted(BACKUPS), ["full-1", "inc-1", "inc-2"])
 
@@ -224,20 +234,20 @@ class RecycleBinTests(unittest.TestCase):
         BACKUPS["full-1"]["gfs_protected"] = True
 
         with self.assertRaises(ApiError) as caught:
-            abr_v41.delete_backup_chain(self.chain_id)
+            chain_deletion.delete_backup_chain(self.chain_id)
         self.assertEqual(caught.exception.code, "gfs_protected_backup")
 
-        self.assertTrue(abr_v41.delete_backup_chain(self.chain_id, force=True)["gfs_protection_overridden"])
-        self.assertTrue(abr_v41.delete_backup_chain(self.chain_id)["deleted"])
+        self.assertTrue(chain_deletion.delete_backup_chain(self.chain_id, force=True)["gfs_protection_overridden"])
+        self.assertTrue(chain_deletion.delete_backup_chain(self.chain_id)["deleted"])
         self.assertEqual(BACKUPS, {})
 
     def test_a_repository_whose_points_are_all_in_the_recycle_bin_says_so(self) -> None:
         self._keep(7)
-        abr_v41.delete_backup_chain(self.chain_id)
+        chain_deletion.delete_backup_chain(self.chain_id)
         JOBS.clear()
 
         with self.assertRaises(ApiError) as caught:
-            abr_v41.remove_repository_record("repo-1")
+            repository_admin.remove_repository_record("repo-1")
 
         self.assertEqual(caught.exception.code, "repository_has_backups")
         self.assertIn("recycle bin holds 2 of its restore point(s)", caught.exception.message)

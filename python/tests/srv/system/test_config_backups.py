@@ -22,8 +22,9 @@ from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS,
 from python.srv.core.secure_archive import decrypt_payload
 from python.srv.core.storage_tool import MetadataNotFound, StorageToolError
 from python.srv.core.task_executor import run_task
-from python.srv.services import abr_v41, config_backups
+from python.srv.services import config_backups
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import catalog_snapshots, job_start
 
 PASSWORD = "correct horse battery staple"
 
@@ -72,17 +73,17 @@ class ExportIntoARepositoryTests(_Catalog):
     def test_the_export_narrows_a_repository_folder_the_tool_would_refuse(self) -> None:
         (self.root / "r1").chmod(0o755)
 
-        abr_v41.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
+        catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
 
         self.assertEqual((self.root / "r1").stat().st_mode & 0o777, 0o750)
 
     def test_the_export_goes_into_the_repository_root_and_keeps_the_copy_it_replaces(self) -> None:
-        first = abr_v41.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
+        first = catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
         self.assertFalse(first["config_backup"]["previous_kept"])
         self.assertNotIn("archive_base64", first)
         JOBS["j1"] = {"id": "j1", "name": "added later"}
 
-        second = abr_v41.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
+        second = catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
 
         self.assertTrue(second["config_backup"]["previous_kept"])
         self.assertEqual(
@@ -98,9 +99,9 @@ class ExportIntoARepositoryTests(_Catalog):
         self.assertEqual(archive["server"]["server_id"], current["server_id"])
 
     def test_the_copies_are_listed_without_the_password(self) -> None:
-        abr_v41.export_catalog_snapshot({"password": PASSWORD, "repo_id": "r1"})
+        catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo_id": "r1"})
 
-        listed = abr_v41.list_catalog_snapshots({"repo": "Main"})
+        listed = catalog_snapshots.list_catalog_snapshots({"repo": "Main"})
 
         self.assertEqual([item["copy"] for item in listed["copies"]], ["current"])
         self.assertEqual(listed["missing"], ["previous"])
@@ -115,7 +116,7 @@ class ExportIntoARepositoryTests(_Catalog):
         with patch.object(config_backups, "save_metadata", lambda repository, *args, **kwargs: given.append(repository)), patch.object(
             config_backups, "load_metadata_to_file", side_effect=MetadataNotFound("none")
         ):
-            abr_v41.export_catalog_snapshot({"password": PASSWORD, "repo": "Offsite S3"})
+            catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo": "Offsite S3"})
 
         self.assertEqual(given[0]["s3"]["secret_key"], "the-secret")
 
@@ -143,7 +144,7 @@ class ExportIntoARepositoryTests(_Catalog):
             return {"held_until": "2027-01-11T00:00:00Z"}
 
         with patch.object(config_backups, "apply_repository_immutability", side_effect=hold):
-            written = abr_v41.export_catalog_snapshot({"password": PASSWORD, "repo": "Locked S3"})["config_backup"]
+            written = catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo": "Locked S3"})["config_backup"]
 
         self.assertEqual(
             held,
@@ -158,20 +159,20 @@ class ExportIntoARepositoryTests(_Catalog):
         refused = StorageToolError("AccessDenied: retention refused")
 
         with patch.object(config_backups, "apply_repository_immutability", side_effect=refused), self.assertRaises(ApiError) as raised:
-            abr_v41.export_catalog_snapshot({"password": PASSWORD, "repo": "Locked S3"})
+            catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo": "Locked S3"})
 
         self.assertEqual((raised.exception.status_code, raised.exception.code), (502, "config_backup_not_locked"))
 
     def test_a_repository_without_object_lock_holds_nothing(self) -> None:
         with patch.object(config_backups, "apply_repository_immutability") as hold:
-            written = abr_v41.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})["config_backup"]
+            written = catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})["config_backup"]
 
         hold.assert_not_called()
         self.assertIsNone(written["object_lock"])
 
     def test_a_short_password_is_refused_before_the_repository_is_touched(self) -> None:
         with self.assertRaises(ApiError) as raised:
-            abr_v41.export_catalog_snapshot({"password": "short", "repo": "Main"})
+            catalog_snapshots.export_catalog_snapshot({"password": "short", "repo": "Main"})
 
         self.assertEqual(raised.exception.code, "invalid_argument")
         self.assertEqual(self.store.saved, [])
@@ -180,32 +181,32 @@ class ExportIntoARepositoryTests(_Catalog):
 class ImportFromARepositoryTests(_Catalog):
     def test_the_current_or_the_previous_copy_comes_back_and_a_wrong_password_is_refused(self) -> None:
         JOBS["j1"] = {"id": "j1", "name": "first"}
-        abr_v41.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
+        catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
         JOBS["j2"] = {"id": "j2", "name": "second"}
-        abr_v41.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
+        catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
         JOBS.clear()
 
         with self.assertRaises(ApiError) as raised:
-            abr_v41.import_catalog_snapshot({"password": "a wrong password", "repo": "Main"})
+            catalog_snapshots.import_catalog_snapshot({"password": "a wrong password", "repo": "Main"})
         self.assertEqual(raised.exception.code, "wrong_password")
 
-        restored = abr_v41.import_catalog_snapshot({"password": PASSWORD, "repo": "Main", "which": "previous"})
+        restored = catalog_snapshots.import_catalog_snapshot({"password": PASSWORD, "repo": "Main", "which": "previous"})
 
         self.assertEqual(restored["config_backup"]["copy"], "previous")
         self.assertEqual(sorted(JOBS), ["j1"])
 
     def test_a_repository_without_a_configuration_backup_says_so(self) -> None:
         with self.assertRaises(ApiError) as raised:
-            abr_v41.import_catalog_snapshot({"password": PASSWORD, "repo": "Offsite"})
+            catalog_snapshots.import_catalog_snapshot({"password": PASSWORD, "repo": "Offsite"})
 
         self.assertEqual((raised.exception.status_code, raised.exception.code), (404, "config_backup_not_found"))
 
     def test_the_repository_added_to_read_the_backup_gives_way_to_the_restored_record(self) -> None:
-        abr_v41.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
+        catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
         REPOSITORIES.clear()
         REPOSITORIES["added"] = {"id": "added", "name": "Read it", "type": "local", "path": str(self.root / "r1")}
 
-        restored = abr_v41.import_catalog_snapshot({"password": PASSWORD, "repo": "Read it"})
+        restored = catalog_snapshots.import_catalog_snapshot({"password": PASSWORD, "repo": "Read it"})
 
         self.assertEqual(restored["config_backup"]["read_through_repository_replaced_by"], "r1")
         self.assertEqual(sorted(REPOSITORIES), ["r1", "r2"])
@@ -262,7 +263,7 @@ class ConfigBackupJobTests(_Catalog):
     def test_a_run_stores_the_backup_in_each_repository_and_names_one_that_failed(self) -> None:
         job = self.create()
         self.store.refuse.add("r2")
-        started = abr_v41.start_job_record(job["id"])
+        started = job_start.start_job_record(job["id"])
         task = TASKS[started["session_ids"][0]] if "session_ids" in started else next(iter(TASKS.values()))
 
         finished = run_task(dict(task))
@@ -276,7 +277,7 @@ class ConfigBackupJobTests(_Catalog):
     def test_a_run_that_no_repository_took_fails(self) -> None:
         job = self.create(repos=["Main"])
         self.store.refuse.add("r1")
-        abr_v41.start_job_record(job["id"])
+        job_start.start_job_record(job["id"])
 
         finished = run_task(dict(next(iter(TASKS.values()))))
 

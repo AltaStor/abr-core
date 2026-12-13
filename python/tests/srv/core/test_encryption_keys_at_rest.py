@@ -28,8 +28,14 @@ from python.srv.plugins.vcenter.vcenter_backup import (
     VCenterBackupError,
     _resolve_encryption_settings,
 )
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    inventory_admin,
+    job_records,
+    point_records,
+    repository_admin,
+    restore_start,
+)
 
 KEY_1 = "placeholder-key-one-1234"
 KEY_2 = "placeholder-key-two-5678"
@@ -287,14 +293,14 @@ class UndecryptableKeyIsNeverUsedTests(_KeyFileTestCase):
 class RestoreKeyTests(_KeyFileTestCase):
     def setUp(self) -> None:
         super().setUp()
-        registrable = patch("python.srv.services.abr_v41.assert_inventory_registrable", return_value=None)
+        registrable = patch("python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None)
         registrable.start()
         self.addCleanup(registrable.stop)
         for store in (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS):
             store.clear()
         stores = (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS)
         self.addCleanup(lambda: [store.clear() for store in stores])
-        self.inventory = abr_v41.create_inventory_record(
+        self.inventory = inventory_admin.create_inventory_record(
             {"name": "esxi", "type": "vsphere", "address": "192.0.2.37", "username": "root", "password": "secret"}
         )
         RESOURCES_BY_HV[self.inventory["id"]][("host", "esx-01.local")] = {
@@ -304,12 +310,12 @@ class RestoreKeyTests(_KeyFileTestCase):
             "payload": {"datastores": ["tstds"]},
             "discovered_at": datetime.now(timezone.utc).isoformat(),
         }
-        self.repository = abr_v41.create_repository_record(
+        self.repository = repository_admin.create_repository_record(
             {"name": "RepoA", "type": "local", "path": tempfile.mkdtemp()}
         )
 
     def _seed_point(self, key: str) -> None:
-        BACKUPS["rp-1"] = abr_v41.normalize_backup_point(
+        BACKUPS["rp-1"] = point_records.normalize_backup_point(
             {
                 "id": "rp-1",
                 "chain_id": "backup-1",
@@ -329,7 +335,7 @@ class RestoreKeyTests(_KeyFileTestCase):
         )
 
     def _start(self, **extra: str) -> dict:
-        return abr_v41.restore_start(
+        return restore_start.restore_start(
             {
                 "point_id": "rp-1",
                 "name": "restoredtstvm",
@@ -414,8 +420,8 @@ class RestoreKeyTests(_KeyFileTestCase):
 
     def test_the_key_the_point_was_written_under_is_found_by_its_id(self) -> None:
         self._seed_point("")
-        parameters = abr_v41._validate_task_parameters({"encryption_enabled": True, "encryption_key": KEY_1})
-        parameters = abr_v41._validate_task_parameters({"encryption_enabled": True, "encryption_key": KEY_2}, previous=parameters)
+        parameters = job_records._validate_task_parameters({"encryption_enabled": True, "encryption_key": KEY_1})
+        parameters = job_records._validate_task_parameters({"encryption_enabled": True, "encryption_key": KEY_2}, previous=parameters)
         JOBS["job-1"] = {"id": "job-1", "name": "rotated", "job_type": "backup", "task_parameters": parameters}
         BACKUPS["rp-1"] = {**BACKUPS["rp-1"], "job_id": "job-1", "encryption_key_id": 0, "encryption_key": None}
 

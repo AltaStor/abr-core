@@ -26,7 +26,7 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import abr_v41
+from python.srv.services.engine import job_records, point_records
 
 STORES = (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS)
 REPLICATION_JOB = {"name": "SQL-DR", "job_type": "replication"}
@@ -203,10 +203,10 @@ class ApiRoundTripTests(_Cli):
             "discovered_at": datetime.now(timezone.utc).isoformat(),
         }
         REPOSITORIES["src"] = {"id": "src", "name": "Local", "type": "local", "path": tempfile.mkdtemp()}
-        JOBS["nightly"] = abr_v41.normalize_job_record(
+        JOBS["nightly"] = job_records.normalize_job_record(
             {"id": "nightly", "name": "Nightly", "job_type": "backup", "inventory_id": "vc", "vm_ids": ["vm-1"], "vm_names": ["sql-01"], "repo_id": "src", "repo_name": "Local", "task_parameters": {}}
         )
-        BACKUPS["f1"] = abr_v41.normalize_backup_point(
+        BACKUPS["f1"] = point_records.normalize_backup_point(
             {"id": "f1", "status": "available", "job_id": "nightly", "job_name": "Nightly", "vm_id": "vm-1", "vm_name": "sql-01", "inventory_id": "vc", "repository_id": "src", "repository_name": "Local", "hypervisor_kind": "vcenter", "execution_type": "ActiveFull", "full_backup": True, "created_at": "2026-11-01T01:00:00+00:00", "artifact": {"manifest_path": "/tmp/f1.json", "backup_root": "/tmp"}, "placements": [{"repository_id": "src", "repository_name": "Local", "manifest_path": "/tmp/f1.json", "backup_root": "/tmp"}]}
         )
 
@@ -224,7 +224,7 @@ class ApiRoundTripTests(_Cli):
         self.assertEqual(body["inventory"]["name"], "vc-dr")
 
     def test_server_refusals_reach_the_cli_with_their_reason(self) -> None:
-        JOBS["two"] = abr_v41.normalize_job_record(
+        JOBS["two"] = job_records.normalize_job_record(
             {"id": "two", "name": "Two", "job_type": "backup", "inventory_id": "vc", "vm_ids": ["a", "b"], "vm_names": ["a", "b"], "repo_id": "src"}
         )
         payload = self._create_payload(*REQUIRED)
@@ -259,7 +259,7 @@ class ApiRoundTripTests(_Cli):
         job = self._create().json()
         removed = {"replica_deleted": True, "replica_vm_name": "sql-01-replica", "removed_vms": ["sql-01-replica"], "files_left": []}
 
-        with patch("python.srv.services.replication_service.delete_replica", return_value=removed) as deleting:
+        with patch("python.srv.services.engine.replica_update.delete_replica", return_value=removed) as deleting:
             response = self.client.delete(f"/api/v1/jobs/{job['id']}", params={"delete_replica": "true"})
 
         self.assertEqual(response.status_code, 200, response.text)
@@ -270,7 +270,7 @@ class ApiRoundTripTests(_Cli):
     def test_a_plain_delete_answers_as_before(self) -> None:
         job = self._create().json()
 
-        with patch("python.srv.services.replication_service.delete_replica") as deleting:
+        with patch("python.srv.services.engine.replica_update.delete_replica") as deleting:
             response = self.client.delete(f"/api/v1/jobs/{job['id']}")
 
         self.assertEqual(response.json(), {"id": job["id"], "deleted": True})

@@ -1,0 +1,436 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+from datetime import datetime
+from typing import Any
+from urllib.parse import urlencode
+
+from python.srv.core.mongo_db_wrapper import (
+    JOBS,
+    REPOSITORIES,
+    TASK_LOCK,
+    TASKS,
+    catalog_records,
+    persist_task,
+)
+from python.srv.core.utils import utc_now
+from python.srv.services.engine import common, job_records, server_time
+
+LOGGER = logging.getLogger(__name__)
+
+
+_JOB_LOG_LINE = re.compile(r"^Job (.+?): ")
+
+SESSION_TYPES = ("backup", "backup-copy", "replication", "restore", "verify", "delete", "file_browse")
+
+SESSIONS_PATH = "/api/v1/sessions"
+
+STOPPED_BEFORE_START_MESSAGE = "Stopped before execution started"
+_TERMINAL_SESSION_STATES = {"completed", "failed", "stopped", "canceled"}
+
+
+def _active_sessions_for_job(job_id: str) -> list[dict[str, Any]]:
+    sessions = []
+    for task in catalog_records(TASKS):
+        if str(task.get("job_id") or "") != job_id:
+            continue
+        state = common._session_state(task)
+        if state in {"queued", "running", "stopping"}:
+            sessions.append({"id": task.get("id"), "state": state})
+    sessions.sort(key=lambda item: (str(item.get("state") or ""), str(item.get("id") or "")))
+    return sessions
+
+
+def _append_task_log(task: dict[str, Any], *, level: str, message: str, component: str = "engine", **extra: Any) -> None:
+    logs = task.get("logs") if isinstance(task.get("logs"), list) else []
+    entry = {
+        "timestamp": utc_now(),
+        "level": level,
+        "component": component,
+        "message": message,
+    }
+    entry.update(extra)
+    logs.append(entry)
+    task["logs"] = logs
+
+
+def _session_vm_names(task: dict[str, Any]) -> tuple[str | None, str | None]:
+    """The VM a session acts on, and (restores only) the VM it came from.
+
+    A backup task names the VM it protects in ``parameters.vm_name``; a restore
+    task names the VM it *creates* in ``parameters.target_vm_name`` and the VM
+    the restore point was taken from in ``parameters.source_vm_name``. Neither
+    is reachable from ``resource_external_id`` alone (that is an opaque moref),
+    so the console had nothing but the job name to show in a "Virtual machine"
+    column -- which is why it used to render the job name there, and "-" for a
+    restore, which has no job at all.
+    """
+    parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+    if str(task.get("task_type") or "") == "restore":
+        target = str(parameters.get("target_vm_name") or "").strip() or None
+        source = str(parameters.get("source_vm_name") or "").strip() or None
+        return target or source, source
+    return str(parameters.get("vm_name") or "").strip() or None, None
+
+
+def _replication_report(task: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """What a replication session did to its replica: ``mode`` is create,
+    incremental, rebuild or up_to_date once it finished, null before."""
+    parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+    applied = result.get("applied_point_ids")
+    return {
+        "mode": result.get("mode") if result.get("operation") == "replication" else None,
+        "source_job_id": result.get("source_job_id") or parameters.get("source_job_id"),
+        "source_job_name": result.get("source_job_name") or parameters.get("source_job_name"),
+        "restore_point_id": result.get("restore_point_id"),
+        "restore_point_created_at": result.get("restore_point_created_at"),
+        "applied_point_ids": list(applied) if isinstance(applied, list) else [],
+        "target_inventory_name": result.get("target_inventory_name") or parameters.get("target_inventory_name"),
+        "target_host_name": result.get("target_host_name"),
+        "replica_vm_name": result.get("replica_vm_name") or parameters.get("replica_name"),
+        "attempts": result.get("attempts"),
+    }
+
+
+def _synthetic_full_report(result: dict[str, Any]) -> dict[str, Any] | None:
+    if not bool(result.get("synthetic_full")):
+        return None
+    merged_ids = result.get("merged_restore_point_ids")
+    target_id = str(result.get("repository_id") or "")
+    source_id = str(result.get("source_repository_id") or "") or target_id
+    return {
+        "merged_from": common._safe_int(result.get("merged_from")),
+        "merged_restore_point_ids": list(merged_ids) if isinstance(merged_ids, list) else [],
+        "source_repository_id": source_id or None,
+        "source_repository_name": common._repository_name_for(source_id),
+        "target_repository_id": target_id or None,
+        "target_repository_name": common._repository_name_for(target_id),
+        "disk_count": common._safe_int(result.get("disk_count")),
+        "logical_bytes": common._safe_int(result.get("logical_bytes")),
+        "stored_bytes": common._safe_int(result.get("transferred_bytes")),
+    }
+
+
+def deleted_job_name(task: dict[str, Any]) -> str:
+    parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+    if parameters.get("job_name"):
+        return str(parameters["job_name"])
+    for line in (task.get("logs") if isinstance(task.get("logs"), list) else [])[:10]:
+        match = _JOB_LOG_LINE.match(str((line or {}).get("message") or "")) if isinstance(line, dict) else None
+        if match:
+            return match.group(1)
+    return ""
+
+
+def _keep_job_name_on_sessions(job: dict[str, Any]) -> None:
+    job_id = str(job.get("id") or "")
+    name = str(job.get("name") or "")
+    if not job_id or not name:
+        return
+    owned = [task for task in catalog_records(TASKS) if str(task.get("job_id") or "") == job_id]
+    for task in owned:
+        parameters = dict(task.get("parameters") if isinstance(task.get("parameters"), dict) else {})
+        if parameters.get("job_name") == name:
+            continue
+        parameters["job_name"] = name
+        task["parameters"] = parameters
+        persist_task(task)
+
+
+def session_to_dto(task: dict[str, Any], *, include_logs: bool = True) -> dict[str, Any]:
+    result = task.get("result") if isinstance(task.get("result"), dict) else {}
+    error = task.get("error") if isinstance(task.get("error"), dict) else {}
+    job = job_records.resolve_job(record_id=str(task.get("job_id") or "")) if task.get("job_id") and str(task.get("job_id")) in JOBS else None
+    job_dto: dict[str, Any] | None = {"id": job["id"], "name": job["name"]} if job else None
+    if job is None and task.get("job_id"):
+        job_dto = {"id": str(task.get("job_id")), "name": deleted_job_name(task) or None, "deleted": True}
+    vm_name, source_vm_name = _session_vm_names(task)
+    finished_at, message = _session_end(task, result)
+    dto: dict[str, Any] = {
+        "id": task.get("id"),
+        "state": common._session_state(task),
+        "type": session_type_of(task),
+        "job": job_dto,
+        "vm_id": task.get("resource_external_id") if str(task.get("resource_type") or "") == "virtual_machine" else None,
+        # The VM this session acts on, by name. For a restore this is the VM
+        # being created (e.g. "testVM-restore"); source_vm_name is where the
+        # restore point came from.
+        "vm_name": vm_name,
+        "source_vm_name": source_vm_name,
+        "started_at": task.get("created_at"),
+        "finished_at": finished_at,
+        "resolved_backup_type": result.get("resolved_backup_type"),
+        "resolved_backup_reason": result.get("resolved_backup_reason"),
+        "consistency": result.get("consistency"),
+        "consistency_reason": result.get("consistency_reason"),
+        # "schedule" only for tasks the JobScheduler enqueued on its own; every
+        # other path (Run now/Run full backup, restores, backup-copy) is a
+        # human clicking a button, so default to "manual" when unset.
+        "triggered_by": task.get("trigger") or "manual",
+        "run_id": task.get("run_id"),
+        "progress": result.get("progress"),
+        "message": message,
+        # Best-effort byte counters (see run_vcenter_backup) -- absent/0 for
+        # non-vCenter (mock) engines and for restores, which don't track them.
+        "processed_bytes": result.get("processed_bytes"),
+        "transferred_bytes": result.get("transferred_bytes"),
+        "errors": error
+        or (
+            [{"message": message, **({"detail": result["detail"]} if result.get("detail") else {})}]
+            if message and common._session_state(task) == "failed"
+            else []
+        ),
+        "warnings": task.get("warnings") if isinstance(task.get("warnings"), list) else [],
+    }
+    parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+    repository_id = str(parameters.get("repository_id") or result.get("repository_id") or "")
+    if repository_id:
+        repository = REPOSITORIES.get(repository_id)
+        dto["repository"] = {
+            "id": repository_id,
+            "name": (repository or {}).get("name") or parameters.get("repository_name"),
+            "exists": repository is not None,
+        }
+    if parameters.get("vsphere_transport"):
+        dto["transport"] = parameters["vsphere_transport"]
+        for key, field in (
+            ("vsphere_api_source", "api_source"),
+            ("vddk_library", "vddk_library"),
+            ("vddk_library_file", "vddk_library_file"),
+            ("vddk_library_source", "vddk_library_source"),
+        ):
+            if parameters.get(key):
+                dto[field] = parameters[key]
+    if result.get("failure_kind"):
+        dto["failure_kind"] = result.get("failure_kind")
+    if result.get("restore_point_id"):
+        dto["restore_point_id"] = result.get("restore_point_id")
+        dto["backup_id"] = result.get("backup_id")
+    synthetic = _synthetic_full_report(result)
+    if synthetic is not None:
+        dto["synthetic_full"] = synthetic
+    if str(task.get("task_type") or "") == "verify":
+        dto["verify"] = result.get("verify")
+    if str(task.get("task_type") or "") == "delete":
+        dto["delete"] = result.get("delete")
+    if str(task.get("task_type") or "") == "replication":
+        dto["replication"] = _replication_report(task, result)
+    if str(task.get("task_type") or "") == "repository-rebuild":
+        dto["rebuild"] = result.get("report") if isinstance(result.get("report"), dict) else None
+    if str(task.get("task_type") or "") == "file_browse":
+        dto["file_browse"] = result.get("file_browse") if isinstance(result.get("file_browse"), dict) else {}
+        dto["restore_point_id"] = parameters.get("point_id")
+    # A session's log is the bulk of its DTO (task_pool appends a line per
+    # progress update), so list callers that only need the row can drop it and
+    # read GET /sessions/{id}/log on demand instead.
+    if include_logs:
+        dto["logs"] = task.get("logs") if isinstance(task.get("logs"), list) else []
+    return dto
+
+
+def session_type_of(task: dict[str, Any]) -> str | None:
+    task_type = task.get("task_type")
+    parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+    if task_type == "backup" and (parameters.get("copy_job") or parameters.get("copy_mode")):
+        return "backup-copy"
+    return task_type
+
+
+def list_sessions(
+    *,
+    job_name: str | None = None,
+    session_type: str | None = None,
+    run_id: str | None = None,
+    include_logs: bool = True,
+) -> list[dict[str, Any]]:
+    tasks = catalog_records(TASKS)
+    if session_type:
+        common._ensure(
+            session_type in SESSION_TYPES,
+            422,
+            "invalid_argument",
+            f"type must be one of: {', '.join(SESSION_TYPES)}",
+            type=session_type,
+        )
+        tasks = [task for task in tasks if session_type_of(task) == session_type]
+    if run_id:
+        tasks = [task for task in tasks if str(task.get("run_id") or "") == run_id]
+    sessions = [session_to_dto(task, include_logs=include_logs) for task in tasks]
+    if job_name:
+        lowered = job_name.lower()
+        sessions = [
+            session
+            for session in sessions
+            if isinstance(session.get("job"), dict)
+            and not session["job"].get("deleted")
+            and str(session["job"].get("name") or "").lower() == lowered
+        ]
+    sessions.sort(key=lambda item: (str(item.get("started_at") or ""), str(item.get("id") or "")), reverse=True)
+    return sessions
+
+
+def _sessions_link(path_params: dict[str, Any], limit: int, offset: int) -> str:
+    """A ready-to-follow URL for another page of the same query."""
+    query = {key: value for key, value in path_params.items() if value not in (None, "")}
+    query["limit"] = limit
+    query["offset"] = offset
+    return f"{SESSIONS_PATH}?{urlencode(query)}"
+
+
+def _started_after(session: dict[str, Any], cutoff: datetime) -> bool:
+    """Whether a session row starts at or after ``cutoff``.
+
+    A row whose timestamp cannot be parsed is kept: a ``since`` filter is there
+    to shrink a response, and silently dropping records the console would
+    otherwise show is the one failure mode worse than sending too many.
+    """
+    try:
+        return server_time._parse_dt(session.get("started_at")) >= cutoff
+    except (TypeError, ValueError):
+        return True
+
+
+def list_sessions_page(
+    *,
+    job_name: str | None = None,
+    session_type: str | None = None,
+    run_id: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+    since: str | None = None,
+) -> dict[str, Any]:
+    """One newest-first page of the session list, with the unpaged match count.
+
+    The whole task catalog lives in memory (see mongo_db_wrapper.TASKS), so the
+    page is a slice, not a query -- what it saves is the response body, which
+    had grown to ~1.8 MB at a thousand sessions. Items here carry no ``logs``
+    (GET /sessions/{id}/log serves those per session).
+
+    The envelope is what lets a client fetch only what it needs rather than
+    walking the whole history in chunks: ``total`` is the unpaged match count,
+    ``page``/``pages`` locate this slice, and ``next``/``prev`` are ready-made
+    URLs for the neighbouring pages (null at either end). ``since`` narrows the
+    match set itself -- the console asks for the window it actually renders
+    instead of paging back through years of runs to build a 14-day chart.
+    """
+    sessions = list_sessions(job_name=job_name, session_type=session_type, run_id=run_id, include_logs=False)
+    if since:
+        cutoff = server_time._parse_dt(since)
+        sessions = [session for session in sessions if _started_after(session, cutoff)]
+
+    total = len(sessions)
+    start = max(0, offset)
+    items = sessions[start:] if limit is None else sessions[start : start + limit]
+
+    # With no limit the whole match set is one page -- saying "page 1 of 1" is
+    # truer than reporting a page size the caller never asked for.
+    per_page = limit if limit is not None else total
+    pages = 1 if not limit else max(1, math.ceil(total / limit))
+    page = 1 if not limit else (start // limit) + 1
+    has_next = start + len(items) < total
+    has_prev = start > 0
+
+    link_params = {"job": job_name, "type": session_type, "run_id": run_id, "since": since}
+    return {
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": start,
+        "page": page,
+        "per_page": per_page,
+        "pages": pages,
+        "has_next": has_next,
+        "has_prev": has_prev,
+        "next": _sessions_link(link_params, limit, start + len(items)) if (has_next and limit) else None,
+        "prev": _sessions_link(link_params, limit, max(0, start - limit)) if (has_prev and limit) else None,
+    }
+
+
+def get_session(session_id: str) -> dict[str, Any]:
+    task = common._find_by_id(catalog_records(TASKS), session_id, label="Session")
+    return session_to_dto(task)
+
+
+def get_session_log(session_id: str) -> dict[str, Any]:
+    task = common._find_by_id(catalog_records(TASKS), session_id, label="Session")
+    return {
+        "id": task.get("id"),
+        "logs": task.get("logs") if isinstance(task.get("logs"), list) else [],
+    }
+
+
+def _session_end(task: dict[str, Any], result: dict[str, Any]) -> tuple[Any, Any]:
+    finished_at = result.get("finished_at")
+    message = result.get("message")
+    if common._session_state(task) not in _TERMINAL_SESSION_STATES:
+        return finished_at, message
+    if not finished_at and task.get("updated_at"):
+        try:
+            finished_at = server_time._parse_dt(task.get("updated_at")).isoformat()
+        except ValueError:
+            finished_at = task.get("updated_at")
+    logs = task.get("logs") if isinstance(task.get("logs"), list) else []
+    if not message and any(
+        isinstance(entry, dict) and entry.get("message") == "Session stopped before execution started" for entry in logs
+    ):
+        message = STOPPED_BEFORE_START_MESSAGE
+    return finished_at, message
+
+
+def stop_session(session_id: str, *, force: bool = False) -> dict[str, Any]:
+    task = common._find_by_id(catalog_records(TASKS), session_id, label="Session")
+    current_state = common._session_state(task)
+    if current_state in _TERMINAL_SESSION_STATES:
+        return {
+            "id": task["id"],
+            "state": current_state,
+            "message": "Session is already finished",
+        }
+    if current_state == "queued":
+        task["status"] = "stopped"
+        result = task.get("result") if isinstance(task.get("result"), dict) else {}
+        task["result"] = {**result, "message": STOPPED_BEFORE_START_MESSAGE, "finished_at": utc_now()}
+        _append_task_log(task, level="warn", message="Session stopped before execution started", component="session")
+    else:
+        task["status"] = "stopping"
+        task["cancel_requested"] = True
+        _append_task_log(
+            task,
+            level="warn",
+            message="Stop requested for running session" if not force else "Forced stop requested for running session",
+            component="session",
+            force=force,
+        )
+    task["updated_at"] = utc_now()
+    persist_task(task)
+    return {
+        "id": task["id"],
+        "state": common._session_state(task),
+        "message": "Stop requested",
+    }
+
+
+def _update_session_result(task_id: str, update: dict[str, Any], *, status: str | None = None) -> None:
+    with TASK_LOCK:
+        task = TASKS.get(task_id)
+        if not task:
+            return
+        if status is not None:
+            task["status"] = status
+        fields = dict(update)
+        as_log_entry = bool(fields.pop("log_entry", True))
+        current_result = task.get("result") if isinstance(task.get("result"), dict) else {}
+        current_result.update(fields)
+        task["result"] = current_result
+        if as_log_entry and fields.get("message"):
+            _append_task_log(task, level="info", message=str(fields["message"]), component="engine")
+        task["updated_at"] = utc_now()
+        try:
+            persist_task(dict(task))
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("Failed to persist verify session progress for '%s': %s", task_id, exc)

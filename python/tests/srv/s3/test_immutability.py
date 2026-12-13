@@ -19,6 +19,9 @@ except ModuleNotFoundError:
         sys.path.insert(0, str(site_packages))
 from fastapi.testclient import TestClient
 
+from python.cli.commands import repository_commands
+from python.srv.core import storage_tool
+from python.srv.core import storage_tool as core_storage_tool
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     HYPERVISORS,
@@ -37,13 +40,18 @@ from python.srv.core.storage_tool import (
     set_disk_tool_backup_retention,
 )
 from python.srv.core.subprocess_util import CompletedProcess
-from python.cli.commands import repository_commands
 from python.srv.plugins.vcenter import vcenter_backup
-from python.srv.core import storage_tool
-from python.srv.services import abr_v41
-from python.srv.services.abr_v41 import DAY_ORDER
-from python.srv.services.backup_mode import object_lock_actual_retention_days
 from python.srv.services.api_errors import ApiError
+from python.srv.services.backup_mode import object_lock_actual_retention_days
+from python.srv.services.engine import (
+    chain_deletion,
+    object_lock,
+    point_records,
+    repository_admin,
+    repository_records,
+    session_records,
+)
+from python.srv.services.engine import object_lock as engine_object_lock
 
 WORM_REFUSAL = "deleteObject: InvalidRequest: Object is WORM protected and cannot be overwritten"
 
@@ -202,9 +210,9 @@ class S3ImmutabilityRepositoryTests(unittest.TestCase):
         settings.update(overrides)
         if immutability is not None:
             settings["immutability"] = immutability
-        return abr_v41.create_repository_record({"name": "ObjectRepo", "type": "s3", "s3": settings})
+        return repository_admin.create_repository_record({"name": "ObjectRepo", "type": "s3", "s3": settings})
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_repository_without_immutability_stays_disabled(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
@@ -214,7 +222,7 @@ class S3ImmutabilityRepositoryTests(unittest.TestCase):
 
     def test_local_repository_reports_no_immutability(self) -> None:
         path = Path(self._local_path())
-        repository = abr_v41.create_repository_record({"name": "Local", "type": "local", "path": str(path)})
+        repository = repository_admin.create_repository_record({"name": "Local", "type": "local", "path": str(path)})
         self.assertIsNone(repository["immutability"])
         self.assertFalse(repository["capabilities"]["supports_immutability"])
 
@@ -250,7 +258,7 @@ class S3ImmutabilityRepositoryTests(unittest.TestCase):
     def test_retention_periods_up_to_the_console_maximum_are_accepted(self) -> None:
         for days in (999, 1000, 36500):
             with self.subTest(days=days):
-                abr_v41._validate_s3_configuration(
+                repository_records._validate_s3_configuration(
                     {"bucket": "bucket-b", "region": "us-east-1", "immutability": {"mode": "governance", "retention_days": days}}
                 )
 
@@ -261,7 +269,7 @@ class S3ImmutabilityRepositoryTests(unittest.TestCase):
             )
         self.assertIn("retention scope must be one of", error.exception.message)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_creating_an_immutable_repository_validates_the_bucket(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
@@ -269,14 +277,14 @@ class S3ImmutabilityRepositoryTests(unittest.TestCase):
         repository = self._create_repository({"mode": "governance", "retention_days": 30})
 
         self.assertEqual(repository["immutability"], {"mode": "governance", "retention_days": 30, "retention_scope": "job_retention"})
-        stored = abr_v41.resolve_repository(record_id=repository["id"])
+        stored = repository_records.resolve_repository(record_id=repository["id"])
         self.assertEqual(stored["immutability"], {"mode": "governance", "retention_days": 30, "retention_scope": "job_retention"})
         self.assertEqual(
             disk_tool_immutability_args(stored),
             ["--immutable", "governance", "--retention", "30"],
         )
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_bucket_without_object_lock_cannot_be_configured_for_immutability(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub(supported_mode="none")
@@ -292,7 +300,7 @@ class S3ImmutabilityRepositoryTests(unittest.TestCase):
         self.assertIn("only be turned on when a bucket is created", str(object_lock["message"]))
         self.assertEqual(REPOSITORIES, {})
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_compliance_is_rejected_when_the_bucket_only_offers_governance(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub(supported_mode="governance")
@@ -302,7 +310,7 @@ class S3ImmutabilityRepositoryTests(unittest.TestCase):
 
         self.assertIn("does not support compliance immutability", error.exception.message)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_bucket_default_rule_stronger_than_the_request_is_rejected(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub(default_mode="compliance", default_days=10)
@@ -312,7 +320,7 @@ class S3ImmutabilityRepositoryTests(unittest.TestCase):
 
         self.assertIn("applies compliance immutability", error.exception.message)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_bucket_default_period_longer_than_the_request_is_rejected(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub(default_mode="governance", default_days=90)
@@ -322,7 +330,7 @@ class S3ImmutabilityRepositoryTests(unittest.TestCase):
 
         self.assertIn("longer than the requested 30 day(s)", error.exception.message)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_storage_that_does_not_enforce_the_lock_fails_validation(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub(worm_enforced=False)
@@ -333,7 +341,7 @@ class S3ImmutabilityRepositoryTests(unittest.TestCase):
 
         self.assertIn("did not enforce Object Lock", error.exception.message)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_rejected_immutable_write_is_reported_with_the_storage_message(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub(immutable_backup_error="AccessDenied: s3:PutObjectRetention")
@@ -353,12 +361,12 @@ class S3ImmutabilityValidationFlowTests(unittest.TestCase):
         for store in (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS):
             store.clear()
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_pre_create_test_reports_every_immutability_check(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
 
-        result = abr_v41.test_s3_immutability(
+        result = engine_object_lock.test_s3_immutability(
             {"s3": dict(S3_SETTINGS, immutability={"mode": "governance", "retention_days": 30})}
         )
 
@@ -370,13 +378,13 @@ class S3ImmutabilityValidationFlowTests(unittest.TestCase):
         self.assertIn(WORM_REFUSAL, str(checks["worm_enforcement"]["message"]))
         self.assertIn("Confirmed by behaviour", str(checks["versioning"]["message"]))
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_probe_is_written_under_a_dedicated_prefix_and_minimum_lock(self, run_mock, _connect) -> None:
         stub = _disk_tool_stub()
         run_mock.side_effect = stub
 
-        abr_v41.test_s3_immutability(
+        engine_object_lock.test_s3_immutability(
             {"s3": dict(S3_SETTINGS, immutability={"mode": "governance", "retention_days": 30})}
         )
 
@@ -387,55 +395,55 @@ class S3ImmutabilityValidationFlowTests(unittest.TestCase):
         self.assertNotIn("--create-folder", backup)
         self.assertTrue(backup[backup.index("--name") + 1].startswith("immutability-probe-"))
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_probe_lock_matches_a_bucket_default_rule(self, run_mock, _connect) -> None:
         stub = _disk_tool_stub(default_mode="governance", default_days=7)
         run_mock.side_effect = stub
 
-        abr_v41.test_s3_immutability(
+        engine_object_lock.test_s3_immutability(
             {"s3": dict(S3_SETTINGS, immutability={"mode": "governance", "retention_days": 30})}
         )
 
         backup = next(command for command in stub.calls if command[0] == "backup")
         self.assertEqual(backup[backup.index("--retention") + 1], "7")
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_a_probe_whose_lock_still_holds_is_not_even_attempted(self, run_mock, _connect) -> None:
         still_locked = storage_tool.immutability_probe_name(30)
         stub = _disk_tool_stub(leftover_probes=(still_locked,))
         run_mock.side_effect = stub
 
-        abr_v41.test_s3_immutability(
+        engine_object_lock.test_s3_immutability(
             {"s3": dict(S3_SETTINGS, immutability={"mode": "governance", "retention_days": 30})}
         )
 
         removed = [command[command.index("--name") + 1] for command in stub.calls if command[0] == "remove"]
         self.assertNotIn(still_locked, removed)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_a_probe_whose_lock_expired_is_swept(self, run_mock, _connect) -> None:
         expired = storage_tool.immutability_probe_name(1, now=time.time() - 30 * 86400)
         stub = _disk_tool_stub(leftover_probes=(expired,))
         run_mock.side_effect = stub
 
-        abr_v41.test_s3_immutability(
+        engine_object_lock.test_s3_immutability(
             {"s3": dict(S3_SETTINGS, immutability={"mode": "governance", "retention_days": 30})}
         )
 
         removed = [command[command.index("--name") + 1] for command in stub.calls if command[0] == "remove"]
         self.assertIn(expired, removed)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_probes_from_before_the_name_carried_a_date_are_capped_per_sweep(self, run_mock, _connect) -> None:
         legacy = tuple(f"immutability-probe-{index:02d}legacy" for index in range(10))
         stub = _disk_tool_stub(leftover_probes=legacy)
         run_mock.side_effect = stub
 
-        abr_v41.test_s3_immutability(
+        engine_object_lock.test_s3_immutability(
             {"s3": dict(S3_SETTINGS, immutability={"mode": "governance", "retention_days": 30})}
         )
 
@@ -443,13 +451,13 @@ class S3ImmutabilityValidationFlowTests(unittest.TestCase):
         attempted = [name for name in removed if name in legacy]
         self.assertEqual(len(attempted), storage_tool._IMMUTABILITY_PROBE_UNDATED_SWEEP_LIMIT)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_validation_sweeps_probes_an_earlier_run_left_behind(self, run_mock, _connect) -> None:
         stub = _disk_tool_stub(leftover_probes=("immutability-probe-old", "real-backup"))
         run_mock.side_effect = stub
 
-        abr_v41.test_s3_immutability(
+        engine_object_lock.test_s3_immutability(
             {"s3": dict(S3_SETTINGS, immutability={"mode": "governance", "retention_days": 30})}
         )
 
@@ -457,24 +465,24 @@ class S3ImmutabilityValidationFlowTests(unittest.TestCase):
         self.assertIn("immutability-probe-old", removed)
         self.assertNotIn("real-backup", removed)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_disabled_immutability_still_reports_bucket_capability(self, run_mock, _connect) -> None:
         stub = _disk_tool_stub()
         run_mock.side_effect = stub
 
-        result = abr_v41.test_s3_immutability({"s3": dict(S3_SETTINGS)})
+        result = engine_object_lock.test_s3_immutability({"s3": dict(S3_SETTINGS)})
 
         self.assertEqual(result["status"], "success")
         self.assertIn("currently disabled", result["message"])
         self.assertEqual(_checks_by_name(result)["immutability_mode"]["status"], "skipped")
         self.assertEqual([command for command in stub.calls if command[0] == "backup"], [])
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_verify_immutability_on_a_stored_repository(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "ObjectRepo",
                 "type": "s3",
@@ -482,7 +490,7 @@ class S3ImmutabilityValidationFlowTests(unittest.TestCase):
             }
         )
 
-        result = abr_v41.verify_repository_immutability(repository["id"])
+        result = engine_object_lock.verify_repository_immutability(repository["id"])
 
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["immutability"], {"mode": "governance", "retention_days": 30, "retention_scope": "job_retention"})
@@ -494,20 +502,20 @@ class S3ImmutabilityValidationFlowTests(unittest.TestCase):
 
         directory = tempfile.mkdtemp(prefix="abr-immutability-test-")
         self.addCleanup(lambda: shutil.rmtree(directory, ignore_errors=True))
-        repository = abr_v41.create_repository_record({"name": "Local", "type": "local", "path": directory})
+        repository = repository_admin.create_repository_record({"name": "Local", "type": "local", "path": directory})
 
         with self.assertRaises(ApiError) as error:
-            abr_v41.verify_repository_immutability(repository["id"])
+            engine_object_lock.verify_repository_immutability(repository["id"])
 
         self.assertEqual(error.exception.status_code, 422)
         self.assertIn("only available for s3 repositories", error.exception.message)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_plain_repo_verify_reports_immutability_without_writing_a_locked_probe(self, run_mock, _connect) -> None:
         stub = _disk_tool_stub()
         run_mock.side_effect = stub
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "ObjectRepo",
                 "type": "s3",
@@ -516,7 +524,7 @@ class S3ImmutabilityValidationFlowTests(unittest.TestCase):
         )
         stub.calls.clear()
 
-        result = abr_v41.verify_repository(repository["id"])
+        result = repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(result["status"], "success")
         self.assertIn("governance for 30 day(s)", result["message"])
@@ -526,11 +534,11 @@ class S3ImmutabilityValidationFlowTests(unittest.TestCase):
         self.assertIn("implied here rather than checked", str(checks["versioning"]["message"]))
         self.assertEqual([command for command in stub.calls if "--immutable" in command], [])
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_repo_verify_of_an_immutable_repository_lists_each_check_once(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "ObjectRepo",
                 "type": "s3",
@@ -538,18 +546,18 @@ class S3ImmutabilityValidationFlowTests(unittest.TestCase):
             }
         )
 
-        names = [check["name"] for check in abr_v41.verify_repository(repository["id"])["checks"]]
+        names = [check["name"] for check in repository_admin.verify_repository(repository["id"])["checks"]]
 
         self.assertEqual(len(names), len(set(names)), names)
         self.assertEqual(names.count("bucket"), 1)
         self.assertEqual(names.count("region"), 1)
         self.assertIn("object_lock", names)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_repo_verify_keeps_an_object_lock_failure_named_like_an_earlier_check(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "ObjectRepo",
                 "type": "s3",
@@ -557,19 +565,19 @@ class S3ImmutabilityValidationFlowTests(unittest.TestCase):
             }
         )
         failed = {"name": "region", "status": "failed", "message": "The S3 server expects region eu-west-1"}
-        with patch.object(abr_v41, "_s3_immutability_checks", return_value=([failed], failed["message"])):
-            result = abr_v41.verify_repository(repository["id"])
+        with patch.object(object_lock, "_s3_immutability_checks", return_value=([failed], failed["message"])):
+            result = repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(result["status"], "error")
         self.assertIn(failed, result["checks"])
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_plain_repo_verify_skips_immutability_when_disabled(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub(supported_mode="none")
-        repository = abr_v41.create_repository_record({"name": "ObjectRepo", "type": "s3", "s3": dict(S3_SETTINGS)})
+        repository = repository_admin.create_repository_record({"name": "ObjectRepo", "type": "s3", "s3": dict(S3_SETTINGS)})
 
-        result = abr_v41.verify_repository(repository["id"])
+        result = repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(result["status"], "success")
         self.assertEqual(_checks_by_name(result)["immutability"]["status"], "skipped")
@@ -585,7 +593,7 @@ class S3ImmutabilityChangeReportingTests(unittest.TestCase):
             store.clear()
 
     def _repository_with_backups(self, restore_points: int) -> dict[str, object]:
-        repository = abr_v41.create_repository_record({"name": "ObjectRepo", "type": "s3", "s3": dict(S3_SETTINGS)})
+        repository = repository_admin.create_repository_record({"name": "ObjectRepo", "type": "s3", "s3": dict(S3_SETTINGS)})
         for index in range(restore_points):
             BACKUPS[f"point-{index}"] = {
                 "id": f"point-{index}",
@@ -598,13 +606,13 @@ class S3ImmutabilityChangeReportingTests(unittest.TestCase):
             }
         return repository
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_enabling_immutability_reports_that_existing_backups_stay_unprotected(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
         repository = self._repository_with_backups(3)
 
-        result = abr_v41.edit_repository_record(
+        result = repository_admin.edit_repository_record(
             repository["id"], {"s3": {"immutability": {"mode": "governance", "retention_days": 30}}}
         )
 
@@ -619,16 +627,16 @@ class S3ImmutabilityChangeReportingTests(unittest.TestCase):
         self.assertTrue(any("repo apply-immutability" in line for line in effect["limitations"]))
         self.assertTrue(any("stay deletable" in line for line in effect["limitations"]))
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_increasing_the_period_reports_the_effect_on_existing_and_new_backups(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
         repository = self._repository_with_backups(2)
-        abr_v41.edit_repository_record(
+        repository_admin.edit_repository_record(
             repository["id"], {"s3": {"immutability": {"mode": "governance", "retention_days": 30}}}
         )
 
-        result = abr_v41.edit_repository_record(repository["id"], {"s3": {"immutability": {"retention_days": 60}}})
+        result = repository_admin.edit_repository_record(repository["id"], {"s3": {"immutability": {"retention_days": 60}}})
 
         effect = result["immutability_effect"]
         self.assertEqual(effect["previous"], {"mode": "governance", "retention_days": 30, "retention_scope": "job_retention"})
@@ -643,28 +651,28 @@ class S3ImmutabilityChangeReportingTests(unittest.TestCase):
             "the stored lock is longer than the configured period, so no bare period may be quoted for it",
         )
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_relaxing_immutability_reports_that_stored_locks_cannot_be_shortened(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
         repository = self._repository_with_backups(1)
-        abr_v41.edit_repository_record(
+        repository_admin.edit_repository_record(
             repository["id"], {"s3": {"immutability": {"mode": "governance", "retention_days": 30}}}
         )
 
-        result = abr_v41.edit_repository_record(repository["id"], {"s3": {"immutability": {"mode": "none"}}})
+        result = repository_admin.edit_repository_record(repository["id"], {"s3": {"immutability": {"mode": "none"}}})
 
         effect = result["immutability_effect"]
         self.assertEqual(effect["current"], {"mode": "none", "retention_days": 0, "retention_scope": "job_retention"})
         self.assertTrue(any("never be shortened or removed" in line for line in effect["limitations"]))
-        stored = abr_v41.resolve_repository(record_id=repository["id"])
+        stored = repository_records.resolve_repository(record_id=repository["id"])
         self.assertEqual(disk_tool_immutability_args(stored), [])
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_disabling_immutability_needs_no_bucket_validation(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "ObjectRepo",
                 "type": "s3",
@@ -673,11 +681,11 @@ class S3ImmutabilityChangeReportingTests(unittest.TestCase):
         )
         run_mock.side_effect = _disk_tool_stub(supported_mode="none")
 
-        result = abr_v41.edit_repository_record(repository["id"], {"s3": {"immutability": {"mode": "none"}}})
+        result = repository_admin.edit_repository_record(repository["id"], {"s3": {"immutability": {"mode": "none"}}})
 
         self.assertEqual(result["immutability"], {"mode": "none", "retention_days": 0, "retention_scope": "job_retention"})
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_empty_edit_of_a_record_written_before_immutability_is_still_rejected(
         self, run_mock, _connect
@@ -710,12 +718,12 @@ class S3ImmutabilityChangeReportingTests(unittest.TestCase):
         }
 
         with self.assertRaises(ApiError) as error:
-            abr_v41.edit_repository_record("legacy", {})
+            repository_admin.edit_repository_record("legacy", {})
 
         self.assertIn("at least one editable option", error.exception.message)
-        self.assertEqual(abr_v41.edit_repository_record("legacy", {"s3": {"prefix": "lab2"}})["prefix"], "lab2")
+        self.assertEqual(repository_admin.edit_repository_record("legacy", {"s3": {"prefix": "lab2"}})["prefix"], "lab2")
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_changing_only_the_period_does_not_touch_the_bucket(self, run_mock, _connect) -> None:
         """A period change is one integer in the catalog.
@@ -726,63 +734,63 @@ class S3ImmutabilityChangeReportingTests(unittest.TestCase):
         (and its timeouts) in front of itself.
         """
         run_mock.side_effect = _disk_tool_stub()
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "ObjectRepo", "type": "s3", "s3": {**S3_SETTINGS,
              "immutability": {"mode": "governance", "retention_days": 1}}}
         )
 
         with patch.object(
-            abr_v41, "validate_s3_immutability_config", wraps=abr_v41.validate_s3_immutability_config
+            object_lock, "validate_s3_immutability_config", wraps=engine_object_lock.validate_s3_immutability_config
         ) as validate:
-            result = abr_v41.edit_repository_record(
+            result = repository_admin.edit_repository_record(
                 repository["id"], {"s3": {"immutability": {"retention_days": 5}}}
             )
 
         validate.assert_not_called()
         self.assertEqual(result["immutability"]["retention_days"], 5)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_changing_the_mode_still_writes_a_probe(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "ObjectRepo", "type": "s3", "s3": {**S3_SETTINGS,
              "immutability": {"mode": "none", "retention_days": 0}}}
         )
 
         with patch.object(
-            abr_v41, "validate_s3_immutability_config", wraps=abr_v41.validate_s3_immutability_config
+            object_lock, "validate_s3_immutability_config", wraps=engine_object_lock.validate_s3_immutability_config
         ) as validate:
-            abr_v41.edit_repository_record(
+            repository_admin.edit_repository_record(
                 repository["id"],
                 {"s3": {"immutability": {"mode": "governance", "retention_days": 5}}},
             )
 
         self.assertEqual(validate.call_args.kwargs["write_probe"], True)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_new_credentials_on_an_immutable_repository_write_a_probe(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "ObjectRepo", "type": "s3", "s3": {**S3_SETTINGS,
              "immutability": {"mode": "governance", "retention_days": 1}}}
         )
 
         with patch.object(
-            abr_v41, "validate_s3_immutability_config", wraps=abr_v41.validate_s3_immutability_config
+            object_lock, "validate_s3_immutability_config", wraps=engine_object_lock.validate_s3_immutability_config
         ) as validate:
-            abr_v41.edit_repository_record(
+            repository_admin.edit_repository_record(
                 repository["id"], {"s3": {"access_key": "AKIAROTATED", "secret_key": "rotated"}}
             )
 
         self.assertEqual(validate.call_args.kwargs["write_probe"], True)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_credentials_that_cannot_set_a_lock_are_refused_and_the_stored_ones_kept(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "ObjectRepo", "type": "s3", "s3": {**S3_SETTINGS,
              "immutability": {"mode": "governance", "retention_days": 1}}}
         )
@@ -791,32 +799,32 @@ class S3ImmutabilityChangeReportingTests(unittest.TestCase):
         )
 
         with self.assertRaises(ApiError) as error:
-            abr_v41.edit_repository_record(repository["id"], {"s3": {"access_key": "AKIAWEAK", "secret_key": "weak"}})
+            repository_admin.edit_repository_record(repository["id"], {"s3": {"access_key": "AKIAWEAK", "secret_key": "weak"}})
 
         self.assertIn("rejected a test backup written under governance Object Lock", error.exception.message)
         self.assertIn("Access Denied", error.exception.message)
-        stored = abr_v41.extract_s3_config(REPOSITORIES[repository["id"]])
+        stored = core_storage_tool.extract_s3_config(REPOSITORIES[repository["id"]])
         self.assertEqual((stored["access_key"], stored["secret_key"]), ("AKIAEXAMPLE", "secret"))
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_new_credentials_on_a_repository_without_a_lock_write_no_probe(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
-        repository = abr_v41.create_repository_record({"name": "PlainRepo", "type": "s3", "s3": dict(S3_SETTINGS)})
+        repository = repository_admin.create_repository_record({"name": "PlainRepo", "type": "s3", "s3": dict(S3_SETTINGS)})
 
-        with patch.object(abr_v41, "validate_s3_immutability_config") as validate:
-            result = abr_v41.edit_repository_record(
+        with patch.object(object_lock, "validate_s3_immutability_config") as validate:
+            result = repository_admin.edit_repository_record(
                 repository["id"], {"s3": {"access_key": "AKIAROTATED", "secret_key": "rotated"}}
             )
 
         validate.assert_not_called()
-        self.assertEqual(abr_v41.extract_s3_config(REPOSITORIES[result["id"]])["access_key"], "AKIAROTATED")
+        self.assertEqual(core_storage_tool.extract_s3_config(REPOSITORIES[result["id"]])["access_key"], "AKIAROTATED")
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_shorter_job_retention_than_the_lock_is_warned_about(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
-        repository = abr_v41.create_repository_record({"name": "ObjectRepo", "type": "s3", "s3": dict(S3_SETTINGS)})
+        repository = repository_admin.create_repository_record({"name": "ObjectRepo", "type": "s3", "s3": dict(S3_SETTINGS)})
         JOBS["job-1"] = {
             "id": "job-1",
             "name": "Nightly",
@@ -825,7 +833,7 @@ class S3ImmutabilityChangeReportingTests(unittest.TestCase):
             "retention_days": 7,
         }
 
-        result = abr_v41.edit_repository_record(
+        result = repository_admin.edit_repository_record(
             repository["id"], {"s3": {"immutability": {"mode": "governance", "retention_days": 30}}}
         )
 
@@ -834,11 +842,11 @@ class S3ImmutabilityChangeReportingTests(unittest.TestCase):
         self.assertTrue(any("the storage is paid for the whole lock" in warning for warning in warnings))
         self.assertTrue(any("stay locked for 40 day(s)" in warning for warning in warnings), warnings)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_minimum_only_scope_warns_about_the_unprotected_window(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
-        repository = abr_v41.create_repository_record({"name": "ObjectRepo", "type": "s3", "s3": dict(S3_SETTINGS)})
+        repository = repository_admin.create_repository_record({"name": "ObjectRepo", "type": "s3", "s3": dict(S3_SETTINGS)})
         JOBS["job-1"] = {
             "id": "job-1",
             "name": "Nightly",
@@ -847,7 +855,7 @@ class S3ImmutabilityChangeReportingTests(unittest.TestCase):
             "retention_days": 90,
         }
 
-        result = abr_v41.edit_repository_record(
+        result = repository_admin.edit_repository_record(
             repository["id"],
             {"s3": {"immutability": {"mode": "governance", "retention_days": 30, "retention_scope": "minimum_only"}}},
         )
@@ -870,7 +878,7 @@ class S3ImmutabilityDeletionReportingTests(unittest.TestCase):
         settings = dict(S3_SETTINGS)
         if immutability is not None:
             settings["immutability"] = immutability
-        repository = abr_v41.create_repository_record({"name": "ObjectRepo", "type": "s3", "s3": settings})
+        repository = repository_admin.create_repository_record({"name": "ObjectRepo", "type": "s3", "s3": settings})
         BACKUPS["point-1"] = {
             "id": "point-1",
             "job_id": "job-1",
@@ -881,16 +889,16 @@ class S3ImmutabilityDeletionReportingTests(unittest.TestCase):
             "execution_type": "Full",
             "created_at": "2026-01-01T00:00:00Z",
         }
-        return str(abr_v41.normalize_backup_point(BACKUPS["point-1"])["chain_id"])
+        return str(point_records.normalize_backup_point(BACKUPS["point-1"])["chain_id"])
 
-    @patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=False)
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=False)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_delete_blames_object_lock_when_the_repository_is_immutable(self, run_mock, _connect, _delete) -> None:
         run_mock.side_effect = _disk_tool_stub()
         chain_id = self._repository_with_locked_point({"mode": "governance", "retention_days": 30})
 
-        result = abr_v41.delete_backup_chain(chain_id)
+        result = chain_deletion.delete_backup_chain(chain_id)
 
         self.assertFalse(result["artifacts_removed"])
         self.assertFalse(result["deleted"])
@@ -901,14 +909,14 @@ class S3ImmutabilityDeletionReportingTests(unittest.TestCase):
         self.assertNotIn("storage root", result["message"])
         self.assertIn("point-1", BACKUPS)
 
-    @patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=False)
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=False)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_delete_keeps_the_storage_root_explanation_without_immutability(self, run_mock, _connect, _delete) -> None:
         run_mock.side_effect = _disk_tool_stub()
         chain_id = self._repository_with_locked_point(None)
 
-        result = abr_v41.delete_backup_chain(chain_id)
+        result = chain_deletion.delete_backup_chain(chain_id)
 
         self.assertFalse(result["artifacts_removed"])
         self.assertTrue(result["deleted"])
@@ -969,7 +977,7 @@ class S3RetroactiveImmutabilityTests(unittest.TestCase):
         settings = dict(S3_SETTINGS)
         if immutability:
             settings["immutability"] = immutability
-        repository = abr_v41.create_repository_record({"name": "ObjectRepo", "type": "s3", "s3": settings})
+        repository = repository_admin.create_repository_record({"name": "ObjectRepo", "type": "s3", "s3": settings})
         for index in range(point_count):
             BACKUPS[f"point-{index}"] = {
                 "id": f"point-{index}",
@@ -985,15 +993,15 @@ class S3RetroactiveImmutabilityTests(unittest.TestCase):
             }
         return repository["id"]
 
-    @patch("python.srv.services.abr_v41.disk_tool_supports_retention_till", return_value=False)
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.object_lock.disk_tool_supports_retention_till", return_value=False)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_existing_backups_are_placed_under_the_current_setting(self, run_mock, _connect, _takes_date) -> None:
         repository_id = self._repository_with_points(run_mock, {"mode": "governance", "retention_days": 30})
         stub = _disk_tool_stub()
         run_mock.side_effect = stub
 
-        result = abr_v41.apply_immutability_to_existing_backups(repository_id)
+        result = engine_object_lock.apply_immutability_to_existing_backups(repository_id)
 
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["updated_restore_points"], 2)
@@ -1008,13 +1016,13 @@ class S3RetroactiveImmutabilityTests(unittest.TestCase):
             self.assertEqual(command[command.index("--immutable") + 1], "governance")
             self.assertEqual(command[command.index("--retention") + 1], "40")
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_storage_refusal_is_reported_per_restore_point(self, run_mock, _connect) -> None:
         repository_id = self._repository_with_points(run_mock, {"mode": "compliance", "retention_days": 30})
         run_mock.side_effect = _disk_tool_stub(retention_error="InvalidRequest: object is already held")
 
-        result = abr_v41.apply_immutability_to_existing_backups(repository_id)
+        result = engine_object_lock.apply_immutability_to_existing_backups(repository_id)
 
         self.assertEqual(result["status"], "error")
         self.assertEqual(result["updated_restore_points"], 0)
@@ -1022,16 +1030,16 @@ class S3RetroactiveImmutabilityTests(unittest.TestCase):
         self.assertTrue(all("already held" in f["message"] for f in result["failures"]))
         self.assertIn("for 40 day(s)", result["message"])
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_applying_needs_immutability_to_be_enabled(self, run_mock, _connect) -> None:
         repository_id = self._repository_with_points(run_mock, None)
 
         with self.assertRaises(ApiError) as error:
-            abr_v41.apply_immutability_to_existing_backups(repository_id)
+            engine_object_lock.apply_immutability_to_existing_backups(repository_id)
         self.assertIn("enable it before applying", error.exception.message)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_repository_without_restore_points_reports_nothing_to_do(self, run_mock, _connect) -> None:
         repository_id = self._repository_with_points(
@@ -1039,7 +1047,7 @@ class S3RetroactiveImmutabilityTests(unittest.TestCase):
         )
         run_mock.side_effect = _disk_tool_stub()
 
-        result = abr_v41.apply_immutability_to_existing_backups(repository_id)
+        result = engine_object_lock.apply_immutability_to_existing_backups(repository_id)
 
         self.assertEqual(result["status"], "success")
         self.assertIn("nothing to place under Object Lock", result["message"])
@@ -1101,7 +1109,7 @@ class S3ActualRetentionTests(unittest.TestCase):
     def test_retroactive_lock_uses_the_same_formula(self) -> None:
         JOBS["job-1"] = {"id": "job-1", "repo_id": "repo-1", "retention_days": 13}
         self.assertEqual(
-            abr_v41.repository_actual_retention_days(JOBS["job-1"], {"retention_days": 7}), 23
+            engine_object_lock.repository_actual_retention_days(JOBS["job-1"], {"retention_days": 7}), 23
         )
 
     def test_backup_run_locks_for_the_calculated_period_not_the_configured_one(self) -> None:
@@ -1179,26 +1187,26 @@ class BackupDeleteSessionTests(unittest.TestCase):
             "execution_type": "Full",
             "created_at": "2026-01-01T00:00:00Z",
         }
-        return str(abr_v41.normalize_backup_point(BACKUPS["point-1"])["chain_id"])
+        return str(point_records.normalize_backup_point(BACKUPS["point-1"])["chain_id"])
 
-    @patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True)
+    @patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True)
     def test_session_carries_the_delete_report_to_the_client(self, _delete) -> None:
         chain_id = self._chain()
 
-        started = abr_v41.delete_backup_chain_request(chain_id, wait=True)
-        session = abr_v41.session_to_dto(TASKS[started["session_id"]])
+        started = chain_deletion.delete_backup_chain_request(chain_id, wait=True)
+        session = session_records.session_to_dto(TASKS[started["session_id"]])
 
         self.assertEqual(session["type"], "delete")
         self.assertEqual(session["progress"], 100)
         self.assertTrue(session["delete"]["deleted"])
         self.assertEqual(session["delete"]["restore_point_count"], 1)
 
-    @patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True)
+    @patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True)
     def test_progress_is_reported_for_every_restore_point(self, _delete) -> None:
         chain_id = self._chain()
         seen: list[int] = []
 
-        abr_v41.delete_backup_chain(chain_id, progress_callback=lambda update: seen.append(update["progress"]))
+        chain_deletion.delete_backup_chain(chain_id, progress_callback=lambda update: seen.append(update["progress"]))
 
         self.assertEqual(seen[0], 0)
         self.assertEqual(seen[-1], 100)
@@ -1224,7 +1232,7 @@ class S3ImmutabilityWarningBoundaryTests(unittest.TestCase):
             "repo_id": "repo-1",
             "retention_days": job_retention_days,
         }
-        return abr_v41._immutability_job_retention_warnings(
+        return engine_object_lock._immutability_job_retention_warnings(
             "repo-1",
             {"mode": "governance", "retention_days": immutability_days, "retention_scope": scope},
         )
@@ -1308,7 +1316,7 @@ class S3ImmutabilityApiTests(unittest.TestCase):
         for store in (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS):
             store.clear()
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_test_immutability_endpoint(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
@@ -1323,7 +1331,7 @@ class S3ImmutabilityApiTests(unittest.TestCase):
         self.assertEqual(body["status"], "success")
         self.assertIn("worm_enforcement", {check["name"] for check in body["checks"]})
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_test_immutability_endpoint_reports_an_incompatible_bucket(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub(supported_mode="none")
@@ -1336,7 +1344,7 @@ class S3ImmutabilityApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "error")
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_repository_create_and_verify_immutability_endpoints(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()
@@ -1358,7 +1366,7 @@ class S3ImmutabilityApiTests(unittest.TestCase):
         self.assertEqual(verified.status_code, 200, verified.text)
         self.assertEqual(verified.json()["status"], "success")
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_repository_create_rejects_an_incompatible_bucket(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub(supported_mode="none")
@@ -1375,7 +1383,7 @@ class S3ImmutabilityApiTests(unittest.TestCase):
         self.assertEqual(created.status_code, 422)
         self.assertEqual(created.json()["error"]["code"], "repository_immutability_unsupported")
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_repository_patch_reports_the_immutability_effect(self, run_mock, _connect) -> None:
         run_mock.side_effect = _disk_tool_stub()

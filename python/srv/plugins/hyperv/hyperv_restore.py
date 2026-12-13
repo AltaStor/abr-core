@@ -370,9 +370,9 @@ def _restore_runs(layers: list[dict[str, Any]], repository: dict[str, Any]) -> l
 
 
 def _source_datastore(path: str) -> str:
-    from ...services.abr_v41 import _parse_datastore_path_parts
+    from python.srv.services.engine import vm_platforms
 
-    datastore, _folder, _name = _parse_datastore_path_parts(path)
+    datastore, _folder, _name = vm_platforms._parse_datastore_path_parts(path)
     return str(datastore or "")
 
 
@@ -922,9 +922,9 @@ def run_hyperv_restore(
                     warnings.append(message)
 
         try:
-            from ...services.abr_v41 import schedule_inventory_discovery
+            from python.srv.services.engine import inventory_admin
 
-            schedule_inventory_discovery(str(task["hypervisor_id"]), force=True)
+            inventory_admin.schedule_inventory_discovery(str(task["hypervisor_id"]), force=True)
         except Exception:
             logger.warning(
                 "Failed to schedule the inventory rescan after restore session %s; run `abr inventory rescan` "

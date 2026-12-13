@@ -6,9 +6,15 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-from python.srv.core import task_pool
+from python.srv.core import task_pool, utils
 from python.srv.core.mongo_db_wrapper import HYPERVISORS, JOBS, RESOURCES_BY_HV, TASKS
-from python.srv.services import abr_v41
+from python.srv.services.engine import (
+    inventory_admin,
+    job_admin,
+    job_create,
+    job_records,
+    job_views,
+)
 
 
 def _vm(vm_id: str, name: str) -> dict:
@@ -25,13 +31,13 @@ class _Provider:
 
 class _RescanCase(unittest.TestCase):
     def setUp(self) -> None:
-        reachable = patch("python.srv.services.abr_v41.assert_inventory_registrable", return_value=None)
+        reachable = patch("python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None)
         reachable.start()
         self.addCleanup(reachable.stop)
         for store in (HYPERVISORS, JOBS, RESOURCES_BY_HV, TASKS):
             store.clear()
             self.addCleanup(store.clear)
-        self.inventory_id = abr_v41.create_inventory_record(
+        self.inventory_id = inventory_admin.create_inventory_record(
             {"name": "vCenter", "type": "vsphere", "address": "vc.example.test", "username": "user", "password": "secret"}
         )["id"]
 
@@ -39,7 +45,7 @@ class _RescanCase(unittest.TestCase):
         RESOURCES_BY_HV[self.inventory_id] = {("virtual_machine", vm["external_id"]): vm for vm in vms}
 
     def _job(self, job_id: str, *vm_ids: str, inventory_id: str | None = None) -> None:
-        JOBS[job_id] = abr_v41.normalize_job_record(
+        JOBS[job_id] = job_records.normalize_job_record(
             {
                 "id": job_id,
                 "name": job_id,
@@ -53,8 +59,8 @@ class _RescanCase(unittest.TestCase):
         )
 
     def _rescan(self, *vms: dict) -> None:
-        with patch("python.srv.services.abr_v41.InventoryProviderRegistry.resolve", return_value=_Provider(list(vms))):
-            abr_v41.rescan_inventory(self.inventory_id)
+        with patch("python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve", return_value=_Provider(list(vms))):
+            inventory_admin.rescan_inventory(self.inventory_id)
 
 
 class RescanKeepsJobsOnTheirVmTests(_RescanCase):
@@ -66,7 +72,7 @@ class RescanKeepsJobsOnTheirVmTests(_RescanCase):
 
         self.assertEqual(JOBS["job-app"]["vm_ids"], ["vm-own"])
         self.assertEqual(JOBS["job-app"].get("vm_reassignments") or [], [])
-        self.assertEqual(abr_v41.job_to_dto(JOBS["job-app"])["vm_reassignments"], [])
+        self.assertEqual(job_views.job_to_dto(JOBS["job-app"])["vm_reassignments"], [])
 
     def test_two_vms_that_swapped_names_keep_their_jobs(self) -> None:
         self._seen(_vm("vm-a", "alpha"), _vm("vm-b", "beta"))
@@ -84,7 +90,7 @@ class RescanKeepsJobsOnTheirVmTests(_RescanCase):
         self._rescan(_vm("vm-new", "app"), _vm("vm-stable", "db"))
 
         self.assertEqual(JOBS["job-multi"]["vm_ids"], ["vm-new", "vm-stable"])
-        [move] = abr_v41.job_to_dto(JOBS["job-multi"])["vm_reassignments"]
+        [move] = job_views.job_to_dto(JOBS["job-multi"])["vm_reassignments"]
         self.assertEqual((move["previous_vm_id"], move["vm_id"], move["vm_name"]), ("vm-old", "vm-new", "app"))
         self.assertIn("moved this job from VM vm-old", move["message"])
         self.assertIn("to VM vm-new", move["message"])
@@ -120,11 +126,11 @@ class RescanKeepsJobsOnTheirVmTests(_RescanCase):
         self._job("job-app", "vm-old")
         self._rescan(_vm("vm-new", "app"), _vm("vm-db", "db"))
 
-        with patch.object(abr_v41, "_resolve_vm_selection", return_value=(["vm-db"], ["db"])):
-            abr_v41.edit_job_record("job-app", {"vms": ["db"]})
+        with patch.object(job_create, "_resolve_vm_selection", return_value=(["vm-db"], ["db"])):
+            job_admin.edit_job_record("job-app", {"vms": ["db"]})
 
         self.assertEqual(JOBS["job-app"]["vm_reassignments"], [])
-        self.assertEqual(abr_v41.job_to_dto(JOBS["job-app"])["vm_reassignments"], [])
+        self.assertEqual(job_views.job_to_dto(JOBS["job-app"])["vm_reassignments"], [])
 
 
 class FirstSessionAfterAMoveWarnsTests(_RescanCase):
@@ -141,7 +147,7 @@ class FirstSessionAfterAMoveWarnsTests(_RescanCase):
             "task_type": "backup",
             "resource_external_id": vm_id,
             "status": "queued",
-            "created_at": abr_v41.utc_now(),
+            "created_at": utils.utc_now(),
             "parameters": {"resolved_backup_type": "ActiveFull", "resolved_backup_reason": "FirstRun"},
             "logs": [],
         }
@@ -153,7 +159,7 @@ class FirstSessionAfterAMoveWarnsTests(_RescanCase):
         return [item.get("code") for item in task.get("warnings") or []]
 
     def test_the_first_backup_session_of_the_moved_vm_carries_the_warning(self) -> None:
-        task = abr_v41.note_vm_reassignment(self._task("s-1", "vm-new"))
+        task = inventory_admin.note_vm_reassignment(self._task("s-1", "vm-new"))
 
         [warning] = task["warnings"]
         self.assertEqual((warning["code"], warning["previous_vm_id"], warning["vm_id"]), ("vm_reassigned", "vm-old", "vm-new"))
@@ -161,19 +167,19 @@ class FirstSessionAfterAMoveWarnsTests(_RescanCase):
         self.assertEqual(TASKS["s-1"]["warnings"], task["warnings"])
 
     def test_the_warning_is_added_once(self) -> None:
-        task = abr_v41.note_vm_reassignment(abr_v41.note_vm_reassignment(self._task("s-1", "vm-new")))
+        task = inventory_admin.note_vm_reassignment(inventory_admin.note_vm_reassignment(self._task("s-1", "vm-new")))
 
         self.assertEqual(self._codes(task), ["vm_reassigned"])
 
     def test_a_later_session_of_that_vm_does_not_repeat_it(self) -> None:
-        abr_v41.note_vm_reassignment(self._task("s-1", "vm-new"))
+        inventory_admin.note_vm_reassignment(self._task("s-1", "vm-new"))
 
-        later = abr_v41.note_vm_reassignment(self._task("s-2", "vm-new"))
+        later = inventory_admin.note_vm_reassignment(self._task("s-2", "vm-new"))
 
         self.assertEqual(self._codes(later), [])
 
     def test_a_session_of_another_vm_of_the_job_has_no_warning(self) -> None:
-        self.assertEqual(self._codes(abr_v41.note_vm_reassignment(self._task("s-1", "vm-db"))), [])
+        self.assertEqual(self._codes(inventory_admin.note_vm_reassignment(self._task("s-1", "vm-db"))), [])
 
     def test_a_session_started_by_the_task_pool_gets_the_warning(self) -> None:
         task = task_pool._refresh_backup_decision(self._task("s-1", "vm-new"))

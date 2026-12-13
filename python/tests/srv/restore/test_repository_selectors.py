@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import tempfile
 import unittest
-from unittest.mock import patch
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
@@ -16,8 +16,14 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    inventory_admin,
+    inventory_records,
+    point_records,
+    repository_admin,
+    restore_start,
+)
 
 MISSING_ID = "11111111-2222-3333-4444-555555555555"
 
@@ -25,13 +31,13 @@ MISSING_ID = "11111111-2222-3333-4444-555555555555"
 class RestoreRepositorySelectorTests(unittest.TestCase):
     def setUp(self) -> None:
         reachable = patch(
-            "python.srv.services.abr_v41.assert_inventory_registrable", return_value=None
+            "python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None
         )
         reachable.start()
         self.addCleanup(reachable.stop)
         for catalog in (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS):
             catalog.clear()
-        self.inventory = abr_v41.create_inventory_record(
+        self.inventory = inventory_admin.create_inventory_record(
             {
                 "name": "esxi",
                 "type": "vsphere",
@@ -47,10 +53,10 @@ class RestoreRepositorySelectorTests(unittest.TestCase):
             "payload": {"datastores": ["tstds"]},
             "discovered_at": datetime.now(timezone.utc).isoformat(),
         }
-        self.holder = abr_v41.create_repository_record(
+        self.holder = repository_admin.create_repository_record(
             {"name": "RepoA", "type": "local", "path": tempfile.mkdtemp()}
         )
-        self.other = abr_v41.create_repository_record(
+        self.other = repository_admin.create_repository_record(
             {"name": "RepoB", "type": "local", "path": tempfile.mkdtemp()}
         )
 
@@ -68,7 +74,7 @@ class RestoreRepositorySelectorTests(unittest.TestCase):
                     "backup_root": "/tmp/backups/tstvm",
                 }
             ]
-        BACKUPS["rp-1"] = abr_v41.normalize_backup_point(
+        BACKUPS["rp-1"] = point_records.normalize_backup_point(
             {
                 "id": "rp-1",
                 "chain_id": "backup-1",
@@ -98,7 +104,7 @@ class RestoreRepositorySelectorTests(unittest.TestCase):
             "target_datastore": "tstds",
         }
         payload.update(selector)
-        return abr_v41.restore_start(payload)
+        return restore_start.restore_start(payload)
 
     def _failure(self, **selector: str) -> ApiError:
         with self.assertRaises(ApiError) as ctx:
@@ -112,7 +118,7 @@ class RestoreRepositorySelectorTests(unittest.TestCase):
         self.assertTrue(self._start(repo_id=self.holder["id"])["restore_session_id"])
 
     def _second_inventory(self) -> dict[str, object]:
-        other = abr_v41.create_inventory_record(
+        other = inventory_admin.create_inventory_record(
             {"name": "other", "type": "vsphere", "address": "203.0.113.38", "username": "root", "password": "secret"}
         )
         RESOURCES_BY_HV[other["id"]][("host", "esx-02.local")] = {
@@ -128,7 +134,7 @@ class RestoreRepositorySelectorTests(unittest.TestCase):
 
     def _restore_into(self, **target: str) -> dict[str, object]:
         payload = {"point_id": "rp-1", "name": "restoredtstvm", **target}
-        return abr_v41.restore_start(payload)
+        return restore_start.restore_start(payload)
 
     def test_a_target_inventory_given_by_name_is_used_instead_of_the_source_one(self) -> None:
         other = self._second_inventory()
@@ -177,11 +183,11 @@ class RestoreRepositorySelectorTests(unittest.TestCase):
         other = self._second_inventory()
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.resolve_inventory(name="other", record_id=self.inventory["id"])
+            inventory_records.resolve_inventory(name="other", record_id=self.inventory["id"])
         self.assertEqual(
             ctx.exception.message, "Inventory selector mismatch: --name and --id refer to different records"
         )
-        self.assertEqual(abr_v41.resolve_inventory(name="other")["id"], other["id"])
+        self.assertEqual(inventory_records.resolve_inventory(name="other")["id"], other["id"])
 
     def test_the_restore_help_does_not_offer_an_id_where_only_a_name_is_looked_up(self) -> None:
         import argparse

@@ -25,8 +25,16 @@ from python.srv.core.mongo_db_wrapper import (
     load_system_state,
     persist_repository,
 )
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    job_records,
+    point_records,
+    point_storage,
+    repository_admin,
+    repository_records,
+    session_records,
+)
+from python.srv.services.engine import repository_records as engine_repository_records
 
 CHURN_SECONDS = 2.0
 FILLER_RECORDS = 200
@@ -126,15 +134,15 @@ class CatalogRaceTestCase(unittest.TestCase):
 
 class ConcurrentCatalogReadTests(CatalogRaceTestCase):
     def test_repository_listing_survives_concurrent_writes(self) -> None:
-        self._run([abr_v41.list_repository_records] * 3)
+        self._run([engine_repository_records.list_repository_records] * 3)
         self.assertNoFailures()
 
     def test_overlap_check_survives_concurrent_writes(self) -> None:
-        self._run([lambda: abr_v41._find_overlapping_repository("/srv/filler/7/nested")] * 3)
+        self._run([lambda: point_storage._find_overlapping_repository("/srv/filler/7/nested")] * 3)
         self.assertNoFailures()
 
     def test_job_and_session_listings_survive_concurrent_writes(self) -> None:
-        self._run([abr_v41.normalized_job_records, abr_v41.list_sessions, abr_v41._backup_points_raw])
+        self._run([job_records.normalized_job_records, session_records.list_sessions, point_records._backup_points_raw])
         self.assertNoFailures()
 
     def test_repository_creation_refuses_overlaps_with_409_not_500(self) -> None:
@@ -146,7 +154,7 @@ class ConcurrentCatalogReadTests(CatalogRaceTestCase):
 
             def overlapping_add() -> None:
                 try:
-                    abr_v41.create_repository_record(
+                    repository_admin.create_repository_record(
                         {"name": f"overlap-{threading.get_ident()}", "type": "local", "path": str(nested)}
                     )
                 except ApiError as exc:
@@ -209,7 +217,7 @@ class PersistenceOrderingTests(unittest.TestCase):
             "python.srv.core.mongo_db_wrapper.get_database",
             return_value=self._failing_db(fails="upsert"),
         ), self.assertRaises(ApiError) as ctx:
-            abr_v41.create_repository_record({"name": "outage-probe", "type": "local", "path": tmp})
+            repository_admin.create_repository_record({"name": "outage-probe", "type": "local", "path": tmp})
 
         self.assertEqual(ctx.exception.status_code, 503)
         self.assertEqual(ctx.exception.code, "catalog_unavailable")
@@ -282,7 +290,7 @@ class UnhandledErrorReportingTests(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         with mock.patch.object(
-            abr_v41, "list_repository_records", side_effect=RuntimeError("dictionary changed size during iteration")
+            repository_records, "list_repository_records", side_effect=RuntimeError("dictionary changed size during iteration")
         ):
             with TestClient(self.app, raise_server_exceptions=False) as client:
                 return client.get("/api/v1/repositories")
@@ -306,7 +314,7 @@ class UnhandledErrorReportingTests(unittest.TestCase):
     def test_a_catalog_outage_answers_with_the_catalog_refusal_and_no_traceback(self) -> None:
         from fastapi.testclient import TestClient
 
-        with mock.patch.object(abr_v41, "list_repository_records", side_effect=PyMongoError("connection refused")):
+        with mock.patch.object(repository_records, "list_repository_records", side_effect=PyMongoError("connection refused")):
             with self.assertLogs("python.srv.backup_server", level="ERROR") as captured:
                 with TestClient(self.app, raise_server_exceptions=False) as client:
                     response = client.get("/api/v1/repositories")

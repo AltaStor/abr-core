@@ -14,7 +14,7 @@ from python.srv.core import storage_tool
 from python.srv.core.mongo_db_wrapper import REPOSITORIES
 from python.srv.core.storage_tool import StorageToolError, run_disk_tool
 from python.srv.core.subprocess_util import CompletedProcess
-from python.srv.services import abr_v41
+from python.srv.services.engine import chain_verify
 
 TOOL_TAIL = "Failed to initialize backup manager!\nError: failed to initialize 'file' backup storage at '{path}'"
 REAL_SCANDIR = os.scandir
@@ -135,7 +135,7 @@ class VerifyArtifactReadErrorTests(unittest.TestCase):
         with patch.object(storage_tool, "default_disk_tool_path", return_value=self.tool), patch.object(
             storage_tool, "run_disk_tool_process", return_value=completed
         ), patch.object(storage_tool.os, "scandir", _scandir_failing_for(str(self.session), errno.EIO)):
-            result = abr_v41._verify_disk_artifact(point, disk)
+            result = chain_verify._verify_disk_artifact(point, disk)
 
         self.assertEqual(result["status"], "failed")
         self.assertTrue(result["message"].startswith(f"cannot read {self.session}: Input/output error"), result["message"])

@@ -19,10 +19,10 @@ import subprocess
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
@@ -32,8 +32,16 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    common,
+    inventory_admin,
+    job_admin,
+    job_create,
+    job_views,
+    repository_admin,
+    repository_records,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -56,7 +64,7 @@ class UnicodeJobNameServiceLayerTests(unittest.TestCase):
 
     def setUp(self) -> None:
         registrable = patch(
-            "python.srv.services.abr_v41.assert_inventory_registrable", return_value=None
+            "python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None
         )
         registrable.start()
         self.addCleanup(registrable.stop)
@@ -73,7 +81,7 @@ class UnicodeJobNameServiceLayerTests(unittest.TestCase):
             "metadata": {"server": "nas.example", "share": "backups", "username": "NAS\\backup", "password": "secret"},
             "path": "/tmp/repo-1",
         }
-        self.inventory = abr_v41.create_inventory_record(
+        self.inventory = inventory_admin.create_inventory_record(
             {
                 "name": "vcenter-main",
                 "type": "hyper-v",
@@ -93,7 +101,7 @@ class UnicodeJobNameServiceLayerTests(unittest.TestCase):
         }
 
     def _create_job(self, name: str) -> dict[str, object]:
-        return abr_v41.create_backup_job(
+        return job_create.create_backup_job(
             {
                 "name": name,
                 "vms": ["web-01"],
@@ -128,11 +136,11 @@ class UnicodeJobNameServiceLayerTests(unittest.TestCase):
         """No regression: ordinary Latin names keep working."""
         job = self._create_job(LATIN_NAME)
         self.assertEqual(job["name"], LATIN_NAME)
-        names = {item["name"] for item in abr_v41.list_jobs()}
+        names = {item["name"] for item in job_views.list_jobs()}
         self.assertIn(LATIN_NAME, names)
 
     def _create_described(self, name: str, description: str) -> dict[str, object]:
-        return abr_v41.create_backup_job(
+        return job_create.create_backup_job(
             {
                 "name": name,
                 "vms": ["web-01"],
@@ -150,7 +158,7 @@ class UnicodeJobNameServiceLayerTests(unittest.TestCase):
 
                 self.assertEqual(job["description"], text)
 
-        edited = abr_v41.edit_job_record(job["id"], {"description": "Резервне копіювання"})
+        edited = job_admin.edit_job_record(job["id"], {"description": "Резервне копіювання"})
 
         self.assertEqual(edited["description"], "Резервне копіювання")
 
@@ -164,14 +172,14 @@ class UnicodeJobNameServiceLayerTests(unittest.TestCase):
 
     def test_an_overlong_job_description_is_still_refused(self) -> None:
         with self.assertRaises(ApiError) as ctx:
-            self._create_described("nightly-long-desc", "ж" * (abr_v41.MAX_LONG_TEXT_LENGTH + 1))
+            self._create_described("nightly-long-desc", "ж" * (common.MAX_LONG_TEXT_LENGTH + 1))
 
         self.assertIn("must be at most", ctx.exception.message)
 
     def test_latin_punctuation_job_description_accepted(self) -> None:
         """Free-text descriptions keep accepting ordinary punctuation/symbols
         that the stricter name rule forbids."""
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "nightly-with-desc",
                 "vms": ["web-01"],
@@ -189,7 +197,7 @@ class UnicodeTextFieldValidationTests(unittest.TestCase):
 
     def setUp(self) -> None:
         registrable = patch(
-            "python.srv.services.abr_v41.assert_inventory_registrable", return_value=None
+            "python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None
         )
         registrable.start()
         self.addCleanup(registrable.stop)
@@ -201,7 +209,7 @@ class UnicodeTextFieldValidationTests(unittest.TestCase):
         TASKS.clear()
 
     def test_non_latin_inventory_credentials_are_accepted(self) -> None:
-        record = abr_v41.create_inventory_record(
+        record = inventory_admin.create_inventory_record(
             {
                 "name": "vcenter-main",
                 "type": "hyper-v",
@@ -214,7 +222,7 @@ class UnicodeTextFieldValidationTests(unittest.TestCase):
 
     def test_control_characters_in_inventory_credentials_are_rejected(self) -> None:
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.create_inventory_record(
+            inventory_admin.create_inventory_record(
                 {
                     "name": "vcenter-main",
                     "type": "hyper-v",
@@ -233,7 +241,7 @@ class UnicodeTextFieldValidationTests(unittest.TestCase):
         target, not a customer account -- it keeps the stricter Latin-only
         rule."""
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.create_inventory_record(
+            inventory_admin.create_inventory_record(
                 {
                     "name": "vcenter-main",
                     "type": "hyper-v",
@@ -246,7 +254,7 @@ class UnicodeTextFieldValidationTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 400)
 
     def _repository(self, folder: str, **fields: str) -> dict:
-        return abr_v41.create_repository_record({"name": "repo-one", "type": "local", "path": folder, **fields})
+        return repository_admin.create_repository_record({"name": "repo-one", "type": "local", "path": folder, **fields})
 
     def test_a_repository_description_in_any_script_is_kept(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -255,7 +263,7 @@ class UnicodeTextFieldValidationTests(unittest.TestCase):
 
             for label, text in {**UNICODE_NAMES, "accented": "dépôt", "emoji": "backups 💾"}.items():
                 with self.subTest(label=label):
-                    edited = abr_v41.edit_repository_record(repo["id"], {"description": text})
+                    edited = repository_admin.edit_repository_record(repo["id"], {"description": text})
                     self.assertEqual(edited["description"], text)
 
     def test_a_repository_description_with_a_line_break_or_control_character_is_refused(self) -> None:
@@ -264,22 +272,22 @@ class UnicodeTextFieldValidationTests(unittest.TestCase):
             for text in ("line one\nline two", "tab\there", "bell\x07", "separator\u2028here"):
                 with self.subTest(text=text):
                     with self.assertRaises(ApiError) as ctx:
-                        abr_v41.edit_repository_record(repo["id"], {"description": text})
+                        repository_admin.edit_repository_record(repo["id"], {"description": text})
                     self.assertEqual((ctx.exception.code, ctx.exception.status_code), ("invalid_repository", 400))
                     self.assertIn("Repository description must be one line without control characters", ctx.exception.message)
-            self.assertEqual(abr_v41.resolve_repository(record_id=repo["id"])["description"], "kept")
+            self.assertEqual(repository_records.resolve_repository(record_id=repo["id"])["description"], "kept")
 
             with self.assertRaises(ApiError) as ctx:
-                abr_v41.edit_repository_record(repo["id"], {"description": "ж" * (abr_v41.MAX_LONG_TEXT_LENGTH + 1)})
+                repository_admin.edit_repository_record(repo["id"], {"description": "ж" * (common.MAX_LONG_TEXT_LENGTH + 1)})
             self.assertIn("must be at most", ctx.exception.message)
 
     def test_a_repository_name_stays_latin(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir, self.assertRaises(ApiError) as ctx:
-            abr_v41.create_repository_record({"name": "Хранилище", "type": "local", "path": tmpdir})
+            repository_admin.create_repository_record({"name": "Хранилище", "type": "local", "path": tmpdir})
         self.assertEqual(ctx.exception.code, "invalid_repository")
 
     def test_an_inventory_description_in_any_script_is_kept_and_stays_one_line(self) -> None:
-        record = abr_v41.create_inventory_record(
+        record = inventory_admin.create_inventory_record(
             {
                 "name": "hv-main",
                 "type": "hyper-v",
@@ -292,14 +300,14 @@ class UnicodeTextFieldValidationTests(unittest.TestCase):
         self.assertEqual(record["description"], "Кластер Hyper-V")
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.edit_inventory_record(record["id"], {"description": "two\nlines"})
+            inventory_admin.edit_inventory_record(record["id"], {"description": "two\nlines"})
         self.assertEqual(ctx.exception.code, "invalid_inventory")
         self.assertIn("Inventory description must be one line without control characters", ctx.exception.message)
 
     def test_latin_repository_with_pathlike_fields_accepted(self) -> None:
         """No regression: paths/hosts with dots and slashes still pass."""
         with tempfile.TemporaryDirectory(suffix="-tier-1.local") as tmpdir:
-            repo = abr_v41.create_repository_record(
+            repo = repository_admin.create_repository_record(
                 {
                     "name": "repo-one",
                     "type": "local",

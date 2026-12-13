@@ -16,8 +16,8 @@ from __future__ import annotations
 import os
 import pathlib
 import sys
-from typing import Any
 import unittest
+from typing import Any
 
 os.environ["ABR_ENABLE_MOCK_INVENTORY"] = "1"
 
@@ -33,7 +33,7 @@ from fastapi.testclient import TestClient
 from python.srv.api.auth_guard import require_session
 from python.srv.backup_server import app
 from python.srv.core.mongo_db_wrapper import TASKS
-from python.srv.services import abr_v41
+from python.srv.services.engine import constants, session_records
 
 SESSION_COUNT = 25
 
@@ -128,7 +128,7 @@ class SessionPaginationTests(unittest.TestCase):
         self.assertEqual(len(log.json()["logs"]), 20)
 
     def test_limit_above_the_cap_is_rejected(self) -> None:
-        response = self.client.get("/api/v1/sessions", params={"limit": abr_v41.SESSION_PAGE_LIMIT_MAX + 1})
+        response = self.client.get("/api/v1/sessions", params={"limit": constants.SESSION_PAGE_LIMIT_MAX + 1})
         self.assertEqual(response.status_code, 422, response.text)
         self.assertEqual(self.client.get("/api/v1/sessions", params={"limit": 0}).status_code, 422)
         self.assertEqual(self.client.get("/api/v1/sessions", params={"offset": -1}).status_code, 422)
@@ -169,7 +169,7 @@ class SessionPaginationTests(unittest.TestCase):
 
     def test_page_without_per_page_uses_the_default_page_size(self) -> None:
         body = self._list(page=1)
-        self.assertEqual(body["per_page"], abr_v41.SESSION_PAGE_DEFAULT)
+        self.assertEqual(body["per_page"], constants.SESSION_PAGE_DEFAULT)
         # 25 sessions all fit in the first default-sized page.
         self.assertEqual(len(body["items"]), SESSION_COUNT)
         self.assertIsNone(body["next"])
@@ -198,7 +198,7 @@ class SessionPaginationTests(unittest.TestCase):
     def test_support_bundle_still_gets_logs_from_the_service_list(self) -> None:
         # The support bundle dumps sessions to JSON and wants their logs; only
         # the HTTP list drops them.
-        sessions = abr_v41.list_sessions()
+        sessions = session_records.list_sessions()
         self.assertEqual(len(sessions), SESSION_COUNT)
         self.assertEqual(len(sessions[0]["logs"]), 20)
 

@@ -6,7 +6,14 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
-from ..core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS, catalog_entries, catalog_records
+from ..core.mongo_db_wrapper import (
+    BACKUPS,
+    JOBS,
+    REPOSITORIES,
+    TASKS,
+    catalog_entries,
+    catalog_records,
+)
 from ._routing import FUNCTION_ID_KEY, AuditedRoute
 from .auth_guard import authorize, require_session
 
@@ -163,7 +170,7 @@ def _backup_protected_vm_key(backup: dict) -> tuple[str, str] | None:
     description="Function `dashboard.view`: View the dashboard summary.",
 )
 def get_dashboard_summary():
-    from ..services.abr_v41 import session_to_dto
+    from python.srv.services.engine import session_records
 
     total_jobs = len(JOBS)
     active_repositories = len(REPOSITORIES)
@@ -181,7 +188,7 @@ def get_dashboard_summary():
     recent_tasks = catalog_records(TASKS)[-4:]
 
     for idx, t in enumerate(recent_tasks):
-        session = session_to_dto(t, include_logs=False)
+        session = session_records.session_to_dto(t, include_logs=False)
         error_text = _compact_error_text(t.get("error"))
 
         if not error_text and isinstance(t.get("result"), dict):

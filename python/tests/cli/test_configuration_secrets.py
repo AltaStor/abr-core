@@ -5,12 +5,10 @@ from __future__ import annotations
 
 import unittest
 
-from python.cli.services.server_defaults_template import render_recovered_server_defaults
-from python.srv.services.abr_v41 import (
-    CONFIGURATION_EXPORT_ALLOWLIST,
-    SECRET_CONFIGURATION_KEY_PARTS,
-    configuration_without_secrets,
+from python.cli.services.server_defaults_template import (
+    render_recovered_server_defaults,
 )
+from python.srv.services.engine import system_info
 
 SETTINGS_KNOWN_TO_HOLD_NO_SECRET = frozenset(
     {
@@ -53,20 +51,20 @@ CONFIGURATION = {
 
 class ConfigurationWithoutSecretsTests(unittest.TestCase):
     def test_the_bootstrap_password_is_masked(self) -> None:
-        self.assertEqual(configuration_without_secrets(CONFIGURATION)["ABR_BOOTSTRAP_ADMIN_PASSWORD"], "********")
+        self.assertEqual(system_info.configuration_without_secrets(CONFIGURATION)["ABR_BOOTSTRAP_ADMIN_PASSWORD"], "********")
 
     def test_uri_credentials_are_masked_and_the_rest_of_the_uri_kept(self) -> None:
         self.assertEqual(
-            configuration_without_secrets(CONFIGURATION)["MONGODB_URI"],
+            system_info.configuration_without_secrets(CONFIGURATION)["MONGODB_URI"],
             "mongodb://********@db.local:27017/backup_db?authSource=admin",
         )
 
     def test_a_password_holding_an_at_sign_does_not_leak_its_tail(self) -> None:
-        shown = configuration_without_secrets({"MONGODB_URI": "mongodb+srv://u:p@ss@cluster0.example.net/db"})
+        shown = system_info.configuration_without_secrets({"MONGODB_URI": "mongodb+srv://u:p@ss@cluster0.example.net/db"})
         self.assertEqual(shown["MONGODB_URI"], "mongodb+srv://********@cluster0.example.net/db")
 
     def test_a_uri_without_credentials_and_plain_settings_are_unchanged(self) -> None:
-        shown = configuration_without_secrets(
+        shown = system_info.configuration_without_secrets(
             {**CONFIGURATION, "MONGODB_URI": "mongodb://127.0.0.1:27018"}
         )
         self.assertEqual(shown["MONGODB_URI"], "mongodb://127.0.0.1:27018")
@@ -75,14 +73,14 @@ class ConfigurationWithoutSecretsTests(unittest.TestCase):
         self.assertEqual(shown["ABR_BOOTSTRAP_ADMIN_USER"], "admin")
 
     def test_an_unset_secret_stays_visibly_unset(self) -> None:
-        self.assertEqual(configuration_without_secrets({"ABR_BOOTSTRAP_ADMIN_PASSWORD": ""}), {"ABR_BOOTSTRAP_ADMIN_PASSWORD": ""})
+        self.assertEqual(system_info.configuration_without_secrets({"ABR_BOOTSTRAP_ADMIN_PASSWORD": ""}), {"ABR_BOOTSTRAP_ADMIN_PASSWORD": ""})
 
     def test_every_exportable_setting_is_either_masked_or_known_to_hold_no_secret(self) -> None:
         unclassified = [
             key
-            for key in CONFIGURATION_EXPORT_ALLOWLIST
+            for key in system_info.CONFIGURATION_EXPORT_ALLOWLIST
             if key not in SETTINGS_KNOWN_TO_HOLD_NO_SECRET
-            and not any(part in key.upper() for part in SECRET_CONFIGURATION_KEY_PARTS)
+            and not any(part in key.upper() for part in system_info.SECRET_CONFIGURATION_KEY_PARTS)
             and not key.endswith("_URI")
         ]
 
@@ -95,7 +93,7 @@ class ConfigurationWithoutSecretsTests(unittest.TestCase):
 
     def test_the_file_abr_system_import_writes_is_unchanged(self) -> None:
         self.assertEqual(
-            render_recovered_server_defaults(configuration_without_secrets(CONFIGURATION)),
+            render_recovered_server_defaults(system_info.configuration_without_secrets(CONFIGURATION)),
             render_recovered_server_defaults(CONFIGURATION),
         )
 

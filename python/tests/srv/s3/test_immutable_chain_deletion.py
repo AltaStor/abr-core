@@ -10,8 +10,18 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
 from python.srv.core.storage_tool import StorageToolError
-from python.srv.services import abr_v41
-
+from python.srv.services import api_errors
+from python.srv.services.engine import (
+    backup_tree,
+    chain_deletion,
+    chain_retention,
+    point_records,
+    point_storage,
+    restore_start,
+    server_time,
+)
+from python.srv.services.engine import point_records as engine_point_records
+from python.srv.services.engine import point_storage as engine_point_storage
 
 IMMUTABLE = {"mode": "governance", "retention_days": 30}
 
@@ -61,7 +71,7 @@ class ImmutableChainDeletionTests(unittest.TestCase):
         return folder
 
     def _chain_id(self) -> str:
-        return str(abr_v41.normalize_backup_point(BACKUPS["full-1"])["chain_id"])
+        return str(engine_point_records.normalize_backup_point(BACKUPS["full-1"])["chain_id"])
 
     def _refuse(self, refused_paths: set[str]):
         removed: list[tuple[str, str]] = []
@@ -79,10 +89,10 @@ class ImmutableChainDeletionTests(unittest.TestCase):
         inc_folder = self._point("inc-1", "2026-01-02T00:00:00Z", full=False, parent="full-1")
         remove, removed = self._refuse({"prefix/vm/inc-1"})
 
-        with patch.object(abr_v41, "remove_disk_tool_backup", side_effect=remove), patch.object(
-            abr_v41, "_stored_backup_is_absent", return_value=False
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove), patch.object(
+            point_storage, "_stored_backup_is_absent", return_value=False
         ):
-            result = abr_v41.delete_backup_chain(self._chain_id())
+            result = chain_deletion.delete_backup_chain(self._chain_id())
 
         self.assertEqual(removed, [])
         self.assertIn("full-1", BACKUPS)
@@ -99,10 +109,10 @@ class ImmutableChainDeletionTests(unittest.TestCase):
         folder = self._point("full-1", "2026-01-01T00:00:00Z", full=True)
         remove, removed = self._refuse({"prefix/vm/full-1"})
 
-        with patch.object(abr_v41, "remove_disk_tool_backup", side_effect=remove), patch.object(
-            abr_v41, "_stored_backup_is_absent", return_value=False
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove), patch.object(
+            point_storage, "_stored_backup_is_absent", return_value=False
         ):
-            result = abr_v41.delete_backup_chain(self._chain_id())
+            result = chain_deletion.delete_backup_chain(self._chain_id())
 
         self.assertEqual(removed, [])
         self.assertIn("full-1", BACKUPS)
@@ -115,8 +125,8 @@ class ImmutableChainDeletionTests(unittest.TestCase):
         inc_folder = self._point("inc-1", "2026-01-02T00:00:00Z", full=False, parent="full-1")
         remove, removed = self._refuse(set())
 
-        with patch.object(abr_v41, "remove_disk_tool_backup", side_effect=remove):
-            result = abr_v41.delete_backup_chain(self._chain_id())
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove):
+            result = chain_deletion.delete_backup_chain(self._chain_id())
 
         self.assertTrue(result["deleted"])
         self.assertEqual(
@@ -133,10 +143,10 @@ class ImmutableChainDeletionTests(unittest.TestCase):
         folder = self._point("full-1", "2026-01-01T00:00:00Z", full=True)
         remove, _ = self._refuse({"prefix/vm/full-1"})
 
-        with patch.object(abr_v41, "remove_disk_tool_backup", side_effect=remove), patch.object(
-            abr_v41, "_stored_backup_is_absent", return_value=False
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove), patch.object(
+            point_storage, "_stored_backup_is_absent", return_value=False
         ):
-            result = abr_v41.delete_backup_chain(self._chain_id())
+            result = chain_deletion.delete_backup_chain(self._chain_id())
 
         self.assertTrue(result["deleted"])
         self.assertNotIn("full-1", BACKUPS)
@@ -148,10 +158,10 @@ class ImmutableChainDeletionTests(unittest.TestCase):
         BACKUPS["full-1"]["artifact"]["disks"][0]["abr_path"] = str(folder)
         remove, _ = self._refuse({str(folder)})
 
-        with patch.object(abr_v41, "remove_disk_tool_backup", side_effect=remove), patch.object(
-            abr_v41, "_stored_backup_is_absent", return_value=False
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove), patch.object(
+            point_storage, "_stored_backup_is_absent", return_value=False
         ):
-            removed_everything = abr_v41._delete_backup_artifacts_from_point(abr_v41.normalize_backup_point(BACKUPS["full-1"]))
+            removed_everything = engine_point_storage._delete_backup_artifacts_from_point(engine_point_records.normalize_backup_point(BACKUPS["full-1"]))
 
         self.assertFalse(removed_everything)
         self.assertFalse(folder.exists())
@@ -168,17 +178,17 @@ class PendingDeletionTests(ImmutableChainDeletionTests):
 
     def _delete(self, refused: set[str]) -> dict:
         remove, _ = self._refuse(refused)
-        with patch.object(abr_v41, "remove_disk_tool_backup", side_effect=remove), patch.object(
-            abr_v41, "_stored_backup_is_absent", return_value=False
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove), patch.object(
+            point_storage, "_stored_backup_is_absent", return_value=False
         ):
-            return abr_v41.delete_backup_chain(self._chain_id())
+            return chain_deletion.delete_backup_chain(self._chain_id())
 
     def _retry(self, now: str, refused: set[str]) -> tuple[int, list[tuple[str, str]]]:
         remove, removed = self._refuse(refused)
-        with patch.object(abr_v41, "remove_disk_tool_backup", side_effect=remove), patch.object(
-            abr_v41, "_stored_backup_is_absent", return_value=False
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove), patch.object(
+            point_storage, "_stored_backup_is_absent", return_value=False
         ):
-            count = abr_v41.retry_pending_deletions(abr_v41._parse_dt(now))
+            count = chain_deletion.retry_pending_deletions(server_time._parse_dt(now))
         return count, [path for path, name in removed if name != "manifest"]
 
     def test_points_the_lock_holds_are_marked_for_deletion_with_the_lock_date(self) -> None:
@@ -206,23 +216,23 @@ class PendingDeletionTests(ImmutableChainDeletionTests):
 
     def test_jobs_no_longer_see_points_waiting_for_deletion(self) -> None:
         self._held_chain()
-        self.assertEqual(len(abr_v41._points_for_job_vm_repo("job-1", "vm-1", "repo-1")), 2)
+        self.assertEqual(len(engine_point_records._points_for_job_vm_repo("job-1", "vm-1", "repo-1")), 2)
 
         self._delete({"prefix/vm/inc-1"})
 
-        self.assertEqual(abr_v41._points_for_job_vm_repo("job-1", "vm-1", "repo-1"), [])
-        self.assertIsNone(abr_v41._latest_successful_point("job-1", "vm-1", "repo-1"))
-        self.assertFalse(abr_v41._restore_point_is_available(abr_v41.normalize_backup_point(BACKUPS["inc-1"])))
+        self.assertEqual(engine_point_records._points_for_job_vm_repo("job-1", "vm-1", "repo-1"), [])
+        self.assertIsNone(engine_point_records._latest_successful_point("job-1", "vm-1", "repo-1"))
+        self.assertFalse(engine_point_records._restore_point_is_available(engine_point_records.normalize_backup_point(BACKUPS["inc-1"])))
 
     def test_a_restore_of_a_point_waiting_for_deletion_says_why_it_is_refused(self) -> None:
         self._held_chain()
         self._delete({"prefix/vm/inc-1"})
-        point = abr_v41.normalize_backup_point(BACKUPS["inc-1"])
+        point = engine_point_records.normalize_backup_point(BACKUPS["inc-1"])
 
-        with patch.object(abr_v41, "_resolve_restore_source_point", return_value=point), self.assertRaises(
-            abr_v41.ApiError
+        with patch.object(point_records, "_resolve_restore_source_point", return_value=point), self.assertRaises(
+            api_errors.ApiError
         ) as caught:
-            abr_v41.restore_start({"restore_point_id": "inc-1"})
+            restore_start.restore_start({"restore_point_id": "inc-1"})
 
         self.assertIn("waiting for deletion", caught.exception.message)
         self.assertIn("2026-01-10T00:00:00+00:00", caught.exception.message)
@@ -252,7 +262,7 @@ class PendingDeletionTests(ImmutableChainDeletionTests):
         self._held_chain()
         self._delete({"prefix/vm/inc-1"})
 
-        with self.assertLogs(abr_v41.LOGGER, level="WARNING") as logs:
+        with self.assertLogs("python.srv.services.engine", level="WARNING") as logs:
             count, removed = self._retry("2026-01-11T00:00:00+00:00", {"prefix/vm/inc-1"})
 
         self.assertEqual((count, removed), (0, []))
@@ -276,8 +286,8 @@ class PendingDeletionTests(ImmutableChainDeletionTests):
         self._held_chain()
         self._delete({"prefix/vm/inc-1"})
 
-        with patch.object(abr_v41, "_stored_backup_names", return_value=set()):
-            summary = abr_v41.reconcile_repository_points(REPOSITORIES["repo-1"])
+        with patch.object(point_storage, "_stored_backup_names", return_value=set()):
+            summary = chain_retention.reconcile_repository_points(REPOSITORIES["repo-1"])
 
         self.assertEqual(summary["marked_missing"], 0)
         self.assertEqual(BACKUPS["inc-1"]["status"], "deleting")
@@ -285,10 +295,10 @@ class PendingDeletionTests(ImmutableChainDeletionTests):
 
     def test_the_chain_shows_what_waits_for_deletion_and_until_when(self) -> None:
         self._held_chain()
-        self.assertIsNone(abr_v41.backup_chain_to_dto(abr_v41.grouped_backup_points()[self._chain_id()])["pending_deletion"])
+        self.assertIsNone(backup_tree.backup_chain_to_dto(engine_point_records.grouped_backup_points()[self._chain_id()])["pending_deletion"])
 
         self._delete({"prefix/vm/inc-1"})
-        dto = abr_v41.backup_chain_to_dto(abr_v41.grouped_backup_points()[self._chain_id()])
+        dto = backup_tree.backup_chain_to_dto(engine_point_records.grouped_backup_points()[self._chain_id()])
 
         self.assertEqual(dto["pending_deletion"]["restore_point_count"], 2)
         self.assertEqual(dto["pending_deletion"]["delete_after"], "2026-01-10T00:00:00+00:00")

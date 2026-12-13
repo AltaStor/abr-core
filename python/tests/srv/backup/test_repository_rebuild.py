@@ -15,10 +15,29 @@ from fastapi.testclient import TestClient
 from python.srv.api.auth_guard import require_session
 from python.srv.backup_server import app
 from python.srv.core import mongo_db_wrapper
-from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, TASKS
+from python.srv.core.mongo_db_wrapper import (
+    BACKUPS,
+    HYPERVISORS,
+    JOBS,
+    REPOSITORIES,
+    TASKS,
+)
 from python.srv.core.storage_tool import MetadataNotFound
-from python.srv.services import abr_v41, catalog_rebuild, config_backups, server_identity, session_manifests
+from python.srv.services import (
+    catalog_rebuild,
+    config_backups,
+    server_identity,
+    session_manifests,
+)
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    catalog_snapshots,
+    chain_retention,
+    job_admin,
+    job_records,
+    job_start,
+    point_records,
+)
 from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 
 OWN_SERVER = "server-own"
@@ -264,7 +283,7 @@ class RebuildFromManifestsTests(_Rebuild):
         self.assertEqual(details["parent_session"], f"{JOB_DAILY}/9500/t1")
         self.assertEqual(point["artifact"]["parent_session"], f"{JOB_DAILY}/9500/t1")
         self.assertEqual(point["recovered"]["by"], "rebuild")
-        dto = abr_v41.restore_point_to_dto(point)
+        dto = point_records.restore_point_to_dto(point)
         self.assertEqual((dto["session_id"], dto["server_id"]), ("t2", OWN_SERVER))
         self.assertEqual(dto["details"]["vm"]["uuid"], UUID_A)
 
@@ -472,10 +491,10 @@ class RecoveredJobTests(_Rebuild):
         self.rebuild()
 
     def test_retention_keeps_the_points_of_a_job_no_admin_has_confirmed(self) -> None:
-        report = abr_v41.new_retention_report(abr_v41.resolve_job(record_id=JOB_DAILY), "9500", "repo")
+        report = chain_retention.new_retention_report(job_records.resolve_job(record_id=JOB_DAILY), "9500", "repo")
 
-        abr_v41.apply_retention_to_chain(
-            abr_v41.resolve_job(record_id=JOB_DAILY), vm_id="9500", repository_id="repo", report=report
+        chain_retention.apply_retention_to_chain(
+            job_records.resolve_job(record_id=JOB_DAILY), vm_id="9500", repository_id="repo", report=report
         )
 
         self.assertIn("not confirmed", report["skipped_reason"])
@@ -484,22 +503,22 @@ class RecoveredJobTests(_Rebuild):
     def test_the_job_is_enabled_only_with_a_complete_inventory_and_its_retention(self) -> None:
         full = {"active_full_schedule": {"type": "weekly", "days": ["sunday"], "time": "02:00"}}
         with self.assertRaises(ApiError) as inventory_first:
-            abr_v41.edit_job_record(JOB_DAILY, {"enabled": True, "retention_days": 30, **full})
+            job_admin.edit_job_record(JOB_DAILY, {"enabled": True, "retention_days": 30, **full})
         self.assertIn("inventory is not complete", inventory_first.exception.message)
         HYPERVISORS[INVENTORY] = {**HYPERVISORS[INVENTORY], "status": "connected", "address": "pve-1"}
         with self.assertRaises(ApiError) as retention_first:
-            abr_v41.edit_job_record(JOB_DAILY, {"enabled": True, **full})
+            job_admin.edit_job_record(JOB_DAILY, {"enabled": True, **full})
         self.assertIn("--retention-days", retention_first.exception.message)
 
-        enabled = abr_v41.edit_job_record(JOB_DAILY, {"enabled": True, "retention_days": 30, **full})
+        enabled = job_admin.edit_job_record(JOB_DAILY, {"enabled": True, "retention_days": 30, **full})
 
         self.assertTrue(enabled["enabled"])
         self.assertTrue(JOBS[JOB_DAILY]["recovered"]["confirmed"])
-        self.assertFalse(abr_v41.recovered_job_unconfirmed(JOBS[JOB_DAILY]))
+        self.assertFalse(job_records.recovered_job_unconfirmed(JOBS[JOB_DAILY]))
 
     def test_a_job_no_admin_has_confirmed_does_not_start(self) -> None:
         with self.assertRaises(ApiError) as caught:
-            abr_v41.start_job_record(JOB_DAILY)
+            job_start.start_job_record(JOB_DAILY)
 
         self.assertEqual(caught.exception.code, "recovered_job_not_ready")
 
@@ -530,7 +549,7 @@ class RebuildWithConfigBackupTests(_Rebuild):
             "recovered": None,
         }
         REPOSITORIES["repo"] = {**REPOSITORIES["repo"], "id": "repo"}
-        abr_v41.export_catalog_snapshot({"password": PASSWORD, "repo_id": "repo"})
+        catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo_id": "repo"})
         # A session after the backup, then the catalog is lost and a new server starts with an empty one
         self.session(JOB_DAILY, "t3", "2026-12-03T01:00:00+00:00", parent=("p-t2", "t2"), server_id=OLD_SERVER)
         for table in (BACKUPS, JOBS, TASKS, HYPERVISORS):
@@ -557,7 +576,7 @@ class RebuildWithConfigBackupTests(_Rebuild):
         self.assertEqual(
             job["recovered"], {**job["recovered"], "source": "config-backup", "confirmed": True, "was_enabled": True}
         )
-        self.assertFalse(abr_v41.recovered_job_unconfirmed(job))
+        self.assertFalse(job_records.recovered_job_unconfirmed(job))
         self.assertTrue(report["config_backup"]["used"])
         self.assertEqual(report["config_backup"]["points"], 2)
         self.assertEqual(report["server"]["adopted"], OLD_SERVER)

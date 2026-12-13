@@ -10,8 +10,9 @@ from unittest.mock import patch
 from python.srv.core import storage_tool
 from python.srv.core.mongo_db_wrapper import JOBS, REPOSITORIES
 from python.srv.core.storage_tool import StorageToolError
-from python.srv.services import abr_v41, backup_copy, session_manifests, synthetic_full
+from python.srv.services import backup_copy, session_manifests, synthetic_full
 from python.srv.services.backup_copy import BackupCopyError
+from python.srv.services.engine import job_records
 from python.tests.srv.jobs.test_backup_copy import _Catalog
 
 KEY = "et-test-copy-key-0123456789abcdef"
@@ -24,7 +25,7 @@ class FullScheduleRefusalTests(_Catalog):
         self.assertIn("A backup copy job requires at least one full backup schedule", error.message)
 
     def test_a_backup_job_still_says_backup_job(self) -> None:
-        error = self._refused(lambda: abr_v41._ensure_full_backup_schedule({}))
+        error = self._refused(lambda: job_records._ensure_full_backup_schedule({}))
 
         self.assertIn("A backup job requires at least one full backup schedule", error.message)
 

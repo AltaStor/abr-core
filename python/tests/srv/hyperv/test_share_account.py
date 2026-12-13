@@ -15,8 +15,8 @@ from python.srv.core.credential_encryption import decrypt_secret
 from python.srv.core.mongo_db_wrapper import HYPERVISORS, JOBS, REPOSITORIES
 from python.srv.plugins.hyperv import hyperv, hyperv_backup
 from python.srv.plugins.hyperv.hyperv import HyperVUnreachableError, check_share_account
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import chain_verify, repository_admin, repository_checks
 
 REFUSED_LINES = [
     (
@@ -176,13 +176,13 @@ class PasswordEditTests(unittest.TestCase):
         self.addCleanup(REPOSITORIES.clear)
         path = Path(self._root) / "hv"
         path.mkdir(mode=0o750)
-        mounted = patch.object(abr_v41, "share_mount_check", return_value={"name": "share_mount", "status": "ok", "message": "mounted"})
+        mounted = patch.object(repository_checks, "share_mount_check", return_value={"name": "share_mount", "status": "ok", "message": "mounted"})
         mounted.start()
         self.addCleanup(mounted.stop)
         self.account = patch.object(hyperv, "check_share_account", return_value={"name": "share_account", "status": "ok", "message": "opened"})
         self.check = self.account.start()
         self.addCleanup(self.account.stop)
-        self.repository = abr_v41.create_repository_record(
+        self.repository = repository_admin.create_repository_record(
             {"name": "Shared", "type": "smb", "path": str(path), "server": "nas.example.test", "share": "backups", "username": "NAS\\backup", "password": "old"}
         )
         self.check.reset_mock()
@@ -192,7 +192,7 @@ class PasswordEditTests(unittest.TestCase):
         self.check.return_value = {"name": "share_account", "status": "failed", "message": "HV-NODE-01 could not open the share: The specified network password is not correct."}
 
         with self.assertRaises(ApiError) as caught:
-            abr_v41.edit_repository_record(self.repository["id"], {"password": "typo"})
+            repository_admin.edit_repository_record(self.repository["id"], {"password": "typo"})
 
         self.assertEqual(caught.exception.status_code, 422)
         self.assertIn("network password is not correct", caught.exception.message)
@@ -202,21 +202,21 @@ class PasswordEditTests(unittest.TestCase):
     def test_a_password_no_host_could_check_is_saved_with_a_warning(self) -> None:
         self.check.return_value = {"name": "share_account", "status": "warning", "message": "The share account was not checked: no Hyper-V inventory is registered to open the share with it"}
 
-        edited = abr_v41.edit_repository_record(self.repository["id"], {"password": "new"})
+        edited = repository_admin.edit_repository_record(self.repository["id"], {"password": "new"})
 
         self.assertIn("The share account was not checked: no Hyper-V inventory is registered to open the share with it", edited["warnings"])
         self.assertEqual(decrypt_secret(REPOSITORIES[self.repository["id"]]["metadata"]["password"]), "new")
 
     def test_a_description_edit_asks_no_host_and_reads_no_backups(self) -> None:
-        with patch.object(abr_v41, "_verify_repository_backup_health") as health:
-            abr_v41.edit_repository_record(self.repository["id"], {"description": "edited"})
+        with patch.object(chain_verify, "_verify_repository_backup_health") as health:
+            repository_admin.edit_repository_record(self.repository["id"], {"description": "edited"})
 
         self.check.assert_not_called()
         health.assert_not_called()
 
     def test_a_password_edit_reads_no_backups(self) -> None:
-        with patch.object(abr_v41, "_verify_repository_backup_health") as health:
-            abr_v41.edit_repository_record(self.repository["id"], {"password": "new"})
+        with patch.object(chain_verify, "_verify_repository_backup_health") as health:
+            repository_admin.edit_repository_record(self.repository["id"], {"password": "new"})
 
         health.assert_not_called()
         self.check.assert_called_once()

@@ -11,7 +11,14 @@ from unittest.mock import patch
 
 from python.srv.core import task_pool as tp_mod
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
-from python.srv.services import abr_v41, backup_catalog, session_manifests
+from python.srv.services import api_errors, backup_catalog, session_manifests
+from python.srv.services.engine import (
+    job_start,
+    point_records,
+    restore_start,
+    session_records,
+)
+from python.srv.services.engine import job_start as engine_job_start
 
 VM_ID = "vm-1"
 REPO_ID = "repo-1"
@@ -30,7 +37,7 @@ def _job(job_id: str) -> dict:
 
 
 def _point(point_id: str, job_id: str, created_at: str, *, full: bool, parent: str | None = None) -> dict:
-    return abr_v41.normalize_backup_point(
+    return point_records.normalize_backup_point(
         {
             "id": point_id,
             "job_id": job_id,
@@ -72,14 +79,14 @@ class _Catalog(unittest.TestCase):
         JOBS["job-y"] = _job("job-y")
         BACKUPS["x1"] = _point("x1", "job-x", "2026-10-09T10:00:00+00:00", full=True)
         BACKUPS["y1"] = _point("y1", "job-y", "2026-10-09T11:00:00+00:00", full=True)
-        persist = patch.object(abr_v41, "persist_task")
-        persist.start()
-        self.addCleanup(persist.stop)
+        for persist in (patch.object(restore_start, "persist_task"), patch.object(job_start, "persist_task"), patch.object(session_records, "persist_task")):
+            persist.start()
+            self.addCleanup(persist.stop)
 
 
 class BindBackupParentTests(_Catalog):
     def test_an_incremental_is_bound_to_its_own_jobs_last_point_not_the_vms_newest(self) -> None:
-        task = abr_v41.bind_backup_parent(_task("job-x", "Incremental"))
+        task = engine_job_start.bind_backup_parent(_task("job-x", "Incremental"))
 
         parameters = task["parameters"]
         self.assertEqual(parameters["parent_point_id"], "x1")
@@ -89,7 +96,7 @@ class BindBackupParentTests(_Catalog):
 
     def test_the_catalog_gets_the_parent_manifest_before_the_backup_starts(self) -> None:
         with patch.object(session_manifests, "point_manifest", return_value={}) as kept:
-            abr_v41.bind_backup_parent(_task("job-x", "Incremental"))
+            engine_job_start.bind_backup_parent(_task("job-x", "Incremental"))
 
         kept.assert_called_once()
         self.assertEqual(kept.call_args.args[0]["id"], "x1")
@@ -98,13 +105,13 @@ class BindBackupParentTests(_Catalog):
         BACKUPS["x2"] = _point("x2", "job-x", "2026-10-09T12:00:00+00:00", full=False, parent="x1")
         BACKUPS["y2"] = _point("y2", "job-y", "2026-10-09T13:00:00+00:00", full=False, parent="y1")
 
-        self.assertEqual(abr_v41.bind_backup_parent(_task("job-x", "Incremental"))["parameters"]["parent_point_id"], "x2")
-        self.assertEqual(abr_v41.bind_backup_parent(_task("job-y", "Incremental"))["parameters"]["parent_point_id"], "y2")
+        self.assertEqual(engine_job_start.bind_backup_parent(_task("job-x", "Incremental"))["parameters"]["parent_point_id"], "x2")
+        self.assertEqual(engine_job_start.bind_backup_parent(_task("job-y", "Incremental"))["parameters"]["parent_point_id"], "y2")
 
     def test_a_full_carries_no_parent_even_when_it_was_queued_as_an_incremental(self) -> None:
         queued = _task("job-x", "ActiveFull", parent_point_id="x1", parent_task_id="task-x1", parent_manifest_hint="/old")
 
-        parameters = abr_v41.bind_backup_parent(queued)["parameters"]
+        parameters = engine_job_start.bind_backup_parent(queued)["parameters"]
 
         self.assertEqual(
             {key: parameters[key] for key in ("parent_point_id", "parent_task_id", "parent_manifest_hint")},
@@ -114,14 +121,14 @@ class BindBackupParentTests(_Catalog):
     def test_copy_jobs_and_tasks_without_a_job_are_left_alone(self) -> None:
         for task in (_task("job-x", "Incremental", copy_job=True), _task("", "Incremental"), {**_task("job-x", "Incremental"), "task_type": "restore"}):
             with self.subTest(task=task["parameters"]):
-                self.assertNotIn("parent_task_id", abr_v41.bind_backup_parent(task)["parameters"])
+                self.assertNotIn("parent_task_id", engine_job_start.bind_backup_parent(task)["parameters"])
 
 
 class PoolBindingTests(_Catalog):
     def test_a_failing_binding_leaves_the_incremental_unable_to_guess_a_parent(self) -> None:
         task = _task("job-x", "Incremental")
-        with patch("python.srv.services.abr_v41.bind_backup_parent", side_effect=RuntimeError("catalog down")), patch(
-            "python.srv.services.abr_v41.refresh_queued_backup_decision", side_effect=lambda claimed: claimed
+        with patch("python.srv.services.engine.job_start.bind_backup_parent", side_effect=RuntimeError("catalog down")), patch(
+            "python.srv.services.engine.job_start.refresh_queued_backup_decision", side_effect=lambda claimed: claimed
         ), self.assertLogs(tp_mod.logger, level="ERROR"):
             claimed = tp_mod._refresh_backup_decision(task)
 
@@ -193,45 +200,45 @@ class ChainBaseMismatchTests(_Catalog):
     def test_an_incremental_taken_on_another_jobs_base_is_found(self) -> None:
         self._incremental("x2", "x1", "2026-10-09T12:00:00+00:00", ["cid/12", "cid/13"])
 
-        self.assertEqual(abr_v41._chain_base_mismatches("job-x", VM_ID, REPO_ID), ["x2"])
+        self.assertEqual(point_records._chain_base_mismatches("job-x", VM_ID, REPO_ID), ["x2"])
 
     def test_a_chain_on_its_own_bases_is_clean(self) -> None:
         self._incremental("x2", "x1", "2026-10-09T12:00:00+00:00", ["cid/10", "cid/11"])
 
-        self.assertEqual(abr_v41._chain_base_mismatches("job-x", VM_ID, REPO_ID), [])
+        self.assertEqual(point_records._chain_base_mismatches("job-x", VM_ID, REPO_ID), [])
 
     def test_a_disk_read_in_full_or_a_manifest_that_cannot_be_read_is_not_a_mismatch(self) -> None:
         self._incremental("x2", "x1", "2026-10-09T12:00:00+00:00", ["*", "cid/11"])
         BACKUPS["x3"] = _point("x3", "job-x", "2026-10-09T13:00:00+00:00", full=False, parent="x2")
         BACKUPS["x3"]["artifact"] = {"manifest_path": str(self._root / "gone.json")}
 
-        self.assertEqual(abr_v41._chain_base_mismatches("job-x", VM_ID, REPO_ID), [])
+        self.assertEqual(point_records._chain_base_mismatches("job-x", VM_ID, REPO_ID), [])
 
     def test_a_base_the_parent_recorded_as_its_next_change_id_is_the_parents_own(self) -> None:
         self._write(BACKUPS["x1"], [{"index": 1, "uuid": "d1", "change_id": "", "next_change_id": "cid/10"}, {"index": 2, "uuid": "d2", "change_id": "cid/11"}])
         self._incremental("x2", "x1", "2026-10-09T12:00:00+00:00", ["cid/10", "cid/11"])
 
-        self.assertEqual(abr_v41._chain_base_mismatches("job-x", VM_ID, REPO_ID), [])
+        self.assertEqual(point_records._chain_base_mismatches("job-x", VM_ID, REPO_ID), [])
 
     def test_a_new_full_leaves_the_damaged_segment_behind(self) -> None:
         self._incremental("x2", "x1", "2026-10-09T12:00:00+00:00", ["cid/12", "cid/13"])
         BACKUPS["x3"] = _point("x3", "job-x", "2026-10-09T13:00:00+00:00", full=True)
 
-        self.assertEqual(abr_v41._chain_base_mismatches("job-x", VM_ID, REPO_ID), [])
+        self.assertEqual(point_records._chain_base_mismatches("job-x", VM_ID, REPO_ID), [])
 
     def test_the_next_run_of_a_damaged_chain_is_an_active_full(self) -> None:
         self._incremental("x2", "x1", "2026-10-09T12:00:00+00:00", ["cid/12", "cid/13"])
 
         self.assertEqual(
-            abr_v41.resolve_job_execution(JOBS["job-x"], vm_id=VM_ID, force_full=False, scheduled_type="Incremental"),
+            engine_job_start.resolve_job_execution(JOBS["job-x"], vm_id=VM_ID, force_full=False, scheduled_type="Incremental"),
             ("ActiveFull", "ChainBaseMismatch"),
         )
         self.assertEqual(
-            abr_v41.resolve_job_execution(JOBS["job-x"], vm_id=VM_ID, force_full=False, scheduled_type="SyntheticFull"),
+            engine_job_start.resolve_job_execution(JOBS["job-x"], vm_id=VM_ID, force_full=False, scheduled_type="SyntheticFull"),
             ("ActiveFull", "ChainBaseMismatch"),
         )
         self.assertEqual(
-            abr_v41.resolve_job_execution(JOBS["job-y"], vm_id=VM_ID, force_full=False, scheduled_type="Incremental"),
+            engine_job_start.resolve_job_execution(JOBS["job-y"], vm_id=VM_ID, force_full=False, scheduled_type="Incremental"),
             ("Incremental", "StandardIncremental"),
         )
 
@@ -239,9 +246,9 @@ class ChainBaseMismatchTests(_Catalog):
         self._incremental("x2", "x1", "2026-10-09T12:00:00+00:00", ["cid/12", "cid/13"])
         task = _task("job-x", "Incremental", resolved_backup_reason="StandardIncremental")
 
-        with self.assertLogs(abr_v41.LOGGER, level="WARNING") as logs:
-            task = abr_v41.refresh_queued_backup_decision(task)
-            task = abr_v41.refresh_queued_backup_decision(task)
+        with self.assertLogs("python.srv.services.engine", level="WARNING") as logs:
+            task = engine_job_start.refresh_queued_backup_decision(task)
+            task = engine_job_start.refresh_queued_backup_decision(task)
 
         self.assertEqual(
             (task["parameters"]["resolved_backup_type"], task["parameters"]["resolved_backup_reason"]),
@@ -257,14 +264,14 @@ class ChainBaseMismatchTests(_Catalog):
         self._incremental("x2", "x1", "2026-10-09T12:00:00+00:00", ["cid/12", "cid/13"])
         task = _task("job-x", "ActiveFull", resolved_backup_reason="ChainBaseMismatch")
 
-        with self.assertLogs(abr_v41.LOGGER, level="WARNING"):
-            task = abr_v41.refresh_queued_backup_decision(task)
+        with self.assertLogs("python.srv.services.engine", level="WARNING"):
+            task = engine_job_start.refresh_queued_backup_decision(task)
 
         self.assertEqual(task["warnings"][0]["restore_point_ids"], ["x2"])
 
     def test_a_healthy_chain_starts_without_a_warning(self) -> None:
         self._incremental("x2", "x1", "2026-10-09T12:00:00+00:00", ["cid/10", "cid/11"])
-        task = abr_v41.refresh_queued_backup_decision(_task("job-x", "Incremental", resolved_backup_reason="StandardIncremental"))
+        task = engine_job_start.refresh_queued_backup_decision(_task("job-x", "Incremental", resolved_backup_reason="StandardIncremental"))
 
         self.assertEqual(task["parameters"]["resolved_backup_type"], "Incremental")
         self.assertNotIn("warnings", task)
@@ -275,8 +282,8 @@ class ChainBaseMismatchTests(_Catalog):
             BACKUPS[point_id]["artifact"]["disks"] = [{"index": 1, "abr_path": "/srv/backups/vm", "abr_backup_name": "01.vmdk"}]
         JOBS["job-x"] = {**JOBS["job-x"], "vm_ids": [VM_ID], "vm_names": ["vm"]}
 
-        with patch("python.srv.services.synthetic_full.validate_chain"), self.assertRaises(abr_v41.ApiError) as ctx:
-            abr_v41._ensure_chain_can_be_merged(JOBS["job-x"])
+        with patch("python.srv.services.synthetic_full.validate_chain"), self.assertRaises(api_errors.ApiError) as ctx:
+            engine_job_start._ensure_chain_can_be_merged(JOBS["job-x"])
 
         self.assertEqual(ctx.exception.code, "chain_cannot_be_merged")
         self.assertIn("restore points x2", ctx.exception.message)

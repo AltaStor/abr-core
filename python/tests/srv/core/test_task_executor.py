@@ -5170,7 +5170,7 @@ class TaskExecutorTests(unittest.TestCase):
                 "point_id": point_id,
                 "restore_mode": "in_place",
                 # In-place restore always targets the source VM's own name —
-                # abr_v41.restore_start forces this server-side; here it's
+                # engine/restore_start forces this server-side; here it's
                 # set directly since the test drives run_task without going
                 # through restore_start.
                 "target_vm_name": vm_name,

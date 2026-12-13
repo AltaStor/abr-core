@@ -19,8 +19,10 @@ from python.srv.plugins.hyperv.hyperv import (
     record_detected_protocol,
     with_protocol,
 )
-from python.srv.services import abr_v41, inventory_management
+from python.srv.services import inventory_management
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import inventory_admin
+from python.srv.services.engine import inventory_admin as engine_inventory_admin
 from python.srv.services.inventory_management import apply_inventory_updates
 
 HOST = "192.0.2.90"
@@ -218,7 +220,7 @@ class _CatalogTestCase(unittest.TestCase):
         RESOURCES_BY_HV.clear()
         self.addCleanup(HYPERVISORS.clear)
         self.addCleanup(RESOURCES_BY_HV.clear)
-        discovery = patch.object(abr_v41, "AUTO_DISCOVER_ON_INVENTORY_ADD", False)
+        discovery = patch.object(inventory_admin, "AUTO_DISCOVER_ON_INVENTORY_ADD", False)
         discovery.start()
         self.addCleanup(discovery.stop)
 
@@ -295,7 +297,7 @@ class InventoryRegistrationTests(_CatalogTestCase):
         self.addCleanup(probe.stop)
 
     def _create(self, **payload) -> dict:
-        return abr_v41.create_inventory_record({**HYPERV_PAYLOAD, **payload})
+        return engine_inventory_admin.create_inventory_record({**HYPERV_PAYLOAD, **payload})
 
     def test_a_new_hyperv_inventory_is_https_on_5986_by_default(self) -> None:
         created = self._create()
@@ -363,7 +365,7 @@ class InventoryEditTests(_CatalogTestCase):
             patch.object(inventory_management.HyperVInventoryProvider, "test_connection", return_value=identity),
             self.assertLogs(hyperv.logger, level="WARNING"),
         ):
-            abr_v41.edit_inventory_record("inv-hv", {"username": "CORP\\other"})
+            engine_inventory_admin.edit_inventory_record("inv-hv", {"username": "CORP\\other"})
 
         metadata = HYPERVISORS["inv-hv"]["metadata"]
         self.assertEqual((metadata["protocol"], metadata["port"]), ("http", hyperv.HTTP_PORT))
@@ -373,7 +375,7 @@ class InventoryEditTests(_CatalogTestCase):
         identity = {"computer": "HV", "cluster": "", "version": "", "protocol": "https"}
 
         with patch.object(inventory_management.HyperVInventoryProvider, "test_connection", return_value=identity):
-            abr_v41.test_inventory("inv-hv")
+            engine_inventory_admin.test_inventory("inv-hv")
 
         self.assertEqual(HYPERVISORS["inv-hv"]["metadata"]["protocol"], "https")
 
@@ -382,7 +384,7 @@ class InventoryEditTests(_CatalogTestCase):
         identity = {"computer": "HV", "cluster": "", "version": "", "protocol": "http"}
 
         with patch.object(inventory_management.HyperVInventoryProvider, "test_connection", return_value=identity):
-            abr_v41.test_inventory("inv-hv")
+            engine_inventory_admin.test_inventory("inv-hv")
 
         self.assertEqual(HYPERVISORS["inv-hv"]["metadata"]["protocol"], "https")
 

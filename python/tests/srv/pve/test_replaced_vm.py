@@ -12,7 +12,8 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS
 from python.srv.plugins.pve.pve import guest_config_smbios_uuid, smbios_uuid
 from python.srv.plugins.pve.pve_backup import replaced_vm
-from python.srv.services import abr_v41
+from python.srv.services.engine import job_records, job_start, point_records
+from python.srv.services.engine import job_start as engine_job_start
 
 OLD_UUID = "6f0c2a3e-1b7d-4c55-9e0a-2d4b8f1c7a90"
 NEW_UUID = "c41d9e62-7a0b-4f3e-8d21-95e7b0a3f6c4"
@@ -104,12 +105,12 @@ class BindBackupParentTests(unittest.TestCase):
             self.enterContext(patch.dict(mapping, {}, clear=True))
         JOBS["job-1"] = {"id": "job-1", "name": "nightly", "repo_id": "repo-1"}
         previous = {"id": "p1", "origin": {"task_id": "run-0"}, "artifact": {"manifest_path": "/repo/p1.json"}}
-        for target, value in (
-            ("resolve_job", lambda **kw: JOBS["job-1"]),
-            ("_latest_successful_point", lambda *args: previous),
-            ("persist_task", lambda task: None),
+        for owner, target, value in (
+            (job_records, "resolve_job", lambda **kw: JOBS["job-1"]),
+            (point_records, "_latest_successful_point", lambda *args: previous),
+            (job_start, "persist_task", lambda task: None),
         ):
-            self.enterContext(patch.object(abr_v41, target, value))
+            self.enterContext(patch.object(owner, target, value))
         self.enterContext(patch("python.srv.services.backup_catalog._load_backup_manifest_payload", lambda *args: None))
 
     def bind(self, kind: str) -> dict:
@@ -124,7 +125,7 @@ class BindBackupParentTests(unittest.TestCase):
             "parameters": {"resolved_backup_type": "Incremental"},
             "logs": [],
         }
-        return abr_v41.bind_backup_parent(task)
+        return engine_job_start.bind_backup_parent(task)
 
     def lines(self, task: dict) -> list[str]:
         return [str(line.get("message")) for line in task["logs"] if "Continues this job's backup chain" in str(line.get("message"))]

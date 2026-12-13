@@ -5,20 +5,26 @@ from __future__ import annotations
 
 from fastapi import Body, Query, Request
 
-from python.srv.services import abr_v41, backup_keys
+from python.srv.services import backup_keys
+from python.srv.services.engine import (
+    backup_tree,
+    chain_deletion,
+    chain_import,
+    chain_verify,
+)
 
 from ._routing import build_router, register
 from .schemas import (
     AddEncryptionKeysRequest,
     AddEncryptionKeysResult,
     BackupChainDTO,
-    BackupFolderImportResult,
     BackupDeleteResult,
+    BackupFolderImportResult,
     BackupList,
+    BackupTreeResponse,
     BackupUndeleteResult,
     BackupVerifyResult,
     ImportBackupRequest,
-    BackupTreeResponse,
     VerifyBackupRequest,
     unset_excluded,
 )
@@ -32,15 +38,15 @@ def list_backups(
         description="Only chains in the repository with this name: the repository's name, not its ID, matched whole and case-insensitively",
     ),
 ) -> BackupList:
-    return {"items": abr_v41.list_backup_chains(repo_name=repo)}
+    return {"items": backup_tree.list_backup_chains(repo_name=repo)}
 
 
 def list_backup_tree() -> BackupTreeResponse:
-    return {"nodes": abr_v41.list_backup_tree()}
+    return {"nodes": backup_tree.list_backup_tree()}
 
 
 def get_backup(backup_id: str) -> BackupChainDTO:
-    return abr_v41.get_backup_chain(backup_id)
+    return backup_tree.get_backup_chain(backup_id)
 
 
 def delete_backup(
@@ -67,7 +73,7 @@ def delete_backup(
     the repository until purge_after, they are not restored, copied, verified or used by a job, and POST
     /backups/{backup_id}/undelete brings them back. Deleting a chain whose restore points are all in the recycle bin
     deletes them for good at once."""
-    return abr_v41.delete_backup_chain_request(
+    return chain_deletion.delete_backup_chain_request(
         backup_id, segment_id=segment, force=force, wait=wait, user=getattr(request.state, "user_name", None)
     )
 
@@ -83,7 +89,7 @@ def undelete_backup(
     backup_not_in_recycle_bin when none is there (it was deleted for good, or never deleted); 409
     backup_undelete_conflict when restore points taken since build on older ones and would be mixed into one segment
     with them."""
-    return abr_v41.undelete_backup_chain(backup_id, segment_id=segment)
+    return chain_deletion.undelete_backup_chain(backup_id, segment_id=segment)
 
 
 def verify_backup(
@@ -95,7 +101,7 @@ def verify_backup(
     payload: VerifyBackupRequest = Body(default_factory=VerifyBackupRequest),
 ) -> BackupVerifyResult:
     body = unset_excluded(payload)
-    return abr_v41.verify_backup_chain_request(
+    return chain_verify.verify_backup_chain_request(
         backup_id,
         wait=wait,
         encryption_key=str(body.get("encryption_key") or "").strip() or None,
@@ -112,7 +118,7 @@ def add_backup_keys(
 
 def import_backup(payload: ImportBackupRequest = Body(default_factory=ImportBackupRequest)) -> BackupChainDTO | BackupFolderImportResult:
     body = unset_excluded(payload)
-    return abr_v41.import_backup_request(
+    return chain_import.import_backup_request(
         path_value=str(body.get("path") or ""),
         repo_name=body.get("repo"),
         repo_id=body.get("repo_id"),

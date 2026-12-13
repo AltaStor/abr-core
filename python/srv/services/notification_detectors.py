@@ -30,9 +30,9 @@ CERTIFICATE_CHECK_SECONDS = 24 * 3600
 
 def _appliance_zone() -> ZoneInfo | None:
     try:
-        from . import abr_v41
+        from python.srv.services.engine import server_time
 
-        name = abr_v41.server_timezone()["timezone"]
+        name = server_time.server_timezone()["timezone"]
         return None if name in {"UTC", "Etc/UTC"} else ZoneInfo(name)
     except Exception:
         return None
@@ -95,7 +95,9 @@ def _not_retried(vm: dict[str, Any]) -> bool:
 
 
 def _backup_finished(task: dict[str, Any]) -> None:
-    from . import abr_v41, backup_retries
+    from python.srv.services.engine import job_views
+
+    from . import backup_retries
 
     job = JOBS.get(str(task.get("job_id") or ""))
     if not isinstance(job, dict):
@@ -103,7 +105,7 @@ def _backup_finished(task: dict[str, Any]) -> None:
     run_id = str(task.get("run_id") or task.get("id"))
     session_ids = [task_id for task_id, item in catalog_entries(TASKS) if str(item.get("run_id") or "") == run_id] if task.get("run_id") else [str(task["id"])]
     first = min((TASKS.get(task_id) or {}).get("created_at") or "" for task_id in session_ids) if session_ids else task.get("created_at")
-    summary = abr_v41.job_run_summary(
+    summary = job_views.job_run_summary(
         {"last_run": {"id": run_id, "trigger": task.get("trigger") or "manual", "started_at": first, "session_ids": session_ids}}
     )
     if summary is None or summary["result"] == "running":
@@ -196,9 +198,9 @@ def _backup_finished(task: dict[str, Any]) -> None:
 
 
 def _restore_finished(task: dict[str, Any]) -> None:
-    from . import abr_v41
+    from python.srv.services.engine import job_views
 
-    state = abr_v41._session_run_result(task)
+    state = job_views._session_run_result(task)
     if state not in {"failed", "success", "warning"}:
         return
     params = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}

@@ -18,8 +18,17 @@ from python.srv.core.mongo_db_wrapper import (
     REPOSITORIES,
     TASKS,
 )
-from python.srv.services import abr_v41, repository_mounts, session_lock, share_mount
+from python.srv.services import api_errors, repository_mounts, session_lock, share_mount
 from python.srv.services.api_errors import ApiError, api_error
+from python.srv.services.engine import (
+    point_records,
+    point_storage,
+    repository_admin,
+    repository_checks,
+    repository_records,
+)
+from python.srv.services.engine import repository_admin as engine_repository_admin
+from python.srv.services.engine import repository_checks as engine_repository_checks
 
 PASSWORD = "Nas-Secret,with=odd chars"
 REAL_MOUNT_IN_BACKGROUND = repository_mounts.mount_in_background
@@ -94,7 +103,7 @@ class _MountsCase(unittest.TestCase):
     def add(self, **changes) -> dict:
         payload = {"name": "NAS", "type": "smb", "address": "\\\\nas.example\\backups\\vm", "username": "backup@corp.local", "password": PASSWORD}
         payload.update(changes)
-        return abr_v41.create_repository_record(payload)
+        return engine_repository_admin.create_repository_record(payload)
 
     def refused(self, call) -> ApiError:
         with self.assertRaises(ApiError) as caught:
@@ -109,7 +118,7 @@ class ShareCheckTests(_MountsCase):
     def check_share(self, **changes) -> dict:
         payload = {"type": "smb", "address": "\\\\nas.example\\backups\\vm", "username": "backup@corp.local", "password": PASSWORD}
         payload.update(changes)
-        return abr_v41.test_smb_connection(payload)
+        return engine_repository_checks.test_smb_connection(payload)
 
     def test_a_share_without_a_path_is_mounted_on_a_trial_point_checked_and_unmounted(self) -> None:
         result = self.check_share()
@@ -155,7 +164,7 @@ class ShareCheckTests(_MountsCase):
         self.assertIn("needs username and password", messages[0])
 
     def test_the_trial_mount_is_unmounted_when_the_check_breaks(self) -> None:
-        with patch.object(abr_v41, "_verify_local_repository", side_effect=RuntimeError("check broke")), self.assertRaises(RuntimeError):
+        with patch.object(repository_checks, "_verify_local_repository", side_effect=RuntimeError("check broke")), self.assertRaises(RuntimeError):
             self.check_share()
 
         self.assertEqual(self.broker.operations(), ["mount.trial", "unmount.trial"])
@@ -235,7 +244,7 @@ class CreateTests(_MountsCase):
         self.assertIn("systemctl status altastor-backup-mounts.socket", error.message)
 
     def test_a_later_refusal_unmounts_what_was_mounted(self) -> None:
-        with patch.object(abr_v41, "_assert_repository_is_usable", side_effect=abr_v41.api_error(422, "x", "probe failed")):
+        with patch.object(repository_checks, "_assert_repository_is_usable", side_effect=api_errors.api_error(422, "x", "probe failed")):
             self.refused(self.add)
 
         self.assertEqual(self.broker.operations(), ["mount", "unmount"])
@@ -262,7 +271,7 @@ class CreateTests(_MountsCase):
         folder = self.broker.root.parent / "by-hand"
         folder.mkdir()
 
-        with patch.object(abr_v41, "share_mount_check", return_value=None):
+        with patch.object(repository_checks, "share_mount_check", return_value=None):
             created = self.add(path=str(folder))
 
         self.assertEqual(self.broker.calls, [])
@@ -276,7 +285,7 @@ class EditTests(_MountsCase):
         self.broker.calls.clear()
 
     def edit(self, **payload) -> dict:
-        return abr_v41.edit_repository_record(self.repository["id"], payload)
+        return engine_repository_admin.edit_repository_record(self.repository["id"], payload)
 
     def test_a_new_password_is_tried_on_its_own_point_before_the_swap(self) -> None:
         self.edit(password="New-Secret")
@@ -298,7 +307,7 @@ class EditTests(_MountsCase):
 
     def test_a_share_without_the_repositorys_backups_is_refused(self) -> None:
         point_dir = Path(self.repository["path"]) / "app-01" / "chain-1" / "task-1"
-        BACKUPS["p1"] = abr_v41.normalize_backup_point(
+        BACKUPS["p1"] = point_records.normalize_backup_point(
             {
                 "id": "p1", "repository_id": self.repository["id"], "vm_id": "vm-1", "vm_name": "app-01", "status": "available",
                 "created_at": "2026-11-19T10:00:00+00:00", "execution_type": "ActiveFull",
@@ -314,7 +323,7 @@ class EditTests(_MountsCase):
 
     def test_a_share_that_holds_the_backups_is_taken(self) -> None:
         point_dir = Path(self.repository["path"]) / "app-01" / "chain-1" / "task-1"
-        BACKUPS["p1"] = abr_v41.normalize_backup_point(
+        BACKUPS["p1"] = point_records.normalize_backup_point(
             {
                 "id": "p1", "repository_id": self.repository["id"], "vm_id": "vm-1", "vm_name": "app-01", "status": "available",
                 "created_at": "2026-11-19T10:00:00+00:00", "execution_type": "ActiveFull",
@@ -381,7 +390,7 @@ class EditTests(_MountsCase):
 
     def test_an_edit_refused_after_the_swap_mounts_the_old_settings_again(self) -> None:
         refusal = api_error(503, "credential_key_unavailable", "The credential key cannot be used")
-        with patch.object(abr_v41, "persist_repository", side_effect=refusal):
+        with patch.object(repository_admin, "persist_repository", side_effect=refusal):
             error = self.refused(lambda: self.edit(password="New-Secret"))
 
         self.assertEqual(error.code, "credential_key_unavailable")
@@ -393,7 +402,7 @@ class EditTests(_MountsCase):
 
     def test_a_check_that_refuses_the_new_share_leaves_the_old_one_mounted(self) -> None:
         refusal = api_error(422, "invalid_repository", "The Hyper-V host refused the account")
-        with patch.object(abr_v41, "_assert_repository_is_usable", side_effect=refusal):
+        with patch.object(repository_checks, "_assert_repository_is_usable", side_effect=refusal):
             self.refused(lambda: self.edit(address="\\\\192.168.1.20\\backups\\vm"))
 
         record = REPOSITORIES[self.repository["id"]]
@@ -414,7 +423,7 @@ class EditTests(_MountsCase):
         refusal = api_error(503, "credential_key_unavailable", "The credential key cannot be used")
         with (
             patch.object(repository_mounts.broker_client, "call", side_effect=old_password_rejected),
-            patch.object(abr_v41, "persist_repository", side_effect=refusal),
+            patch.object(repository_admin, "persist_repository", side_effect=refusal),
         ):
             error = self.refused(lambda: self.edit(password="New-Secret"))
 
@@ -428,7 +437,7 @@ class RemoveTests(_MountsCase):
     def test_removing_a_repository_unmounts_its_share(self) -> None:
         repository = self.add()
 
-        abr_v41.remove_repository_record(repository["id"])
+        engine_repository_admin.remove_repository_record(repository["id"])
 
         self.assertEqual(self.broker.mounts, {})
         self.assertNotIn(repository["id"], REPOSITORIES)
@@ -437,7 +446,7 @@ class RemoveTests(_MountsCase):
         repository = self.add()
         self.broker.busy.add(repository["path"])
 
-        error = self.refused(lambda: abr_v41.remove_repository_record(repository["id"]))
+        error = self.refused(lambda: engine_repository_admin.remove_repository_record(repository["id"]))
 
         self.assertEqual((error.status_code, error.code), (409, "repository_share_busy"))
         self.assertIn(repository["id"], REPOSITORIES)
@@ -486,7 +495,7 @@ class StartupTests(_MountsCase):
         self.broker.refuse["mount"] = broker_client.BrokerRefused("refused", "mount error 113 (No route to host): the server cannot be reached")
         repository_mounts.mount_all_once()
 
-        listed = abr_v41.normalize_repository_record(REPOSITORIES[self.repository["id"]])
+        listed = repository_records.normalize_repository_record(REPOSITORIES[self.repository["id"]])
 
         self.assertEqual(listed["status"], "unavailable")
         self.assertIn("The share " + chr(92) * 2 + "nas.example" + chr(92) + "backups" + chr(92) + "vm of repository NAS is not mounted at", listed["storage"]["error"])
@@ -567,7 +576,7 @@ class EnsureMountedTests(_MountsCase):
         self.broker.mounts.clear()
         self.broker.write()
 
-        abr_v41._ensure_share_mounted(REPOSITORIES[repository["id"]])
+        point_storage._ensure_share_mounted(REPOSITORIES[repository["id"]])
 
         self.assertTrue(repository_mounts.is_mounted(REPOSITORIES[repository["id"]]))
 
@@ -578,7 +587,7 @@ class EnsureMountedTests(_MountsCase):
         self.broker.write()
         shutil.rmtree(repository["path"])
 
-        result = abr_v41.verify_repository(repository["id"])
+        result = engine_repository_admin.verify_repository(repository["id"])
 
         self.assertNotIn("Path does not exist", str(result.get("message")))
         self.assertTrue(repository_mounts.is_mounted(REPOSITORIES[repository["id"]]))
@@ -590,7 +599,7 @@ class EnsureMountedTests(_MountsCase):
         shutil.rmtree(repository["path"])
         self.broker.refuse["mount"] = broker_client.BrokerRefused("refused", "mount error 112 (Host is down): the server is down")
 
-        result = abr_v41.verify_repository(repository["id"])
+        result = engine_repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(result["status"], "error")
         self.assertEqual(result["checks"], [{"name": "mounted", "status": "failed"}])

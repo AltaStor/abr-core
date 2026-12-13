@@ -9,13 +9,21 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.core.storage_tool import StorageToolError
-from python.srv.services import abr_v41, backup_catalog
+from python.srv.services import backup_catalog
+from python.srv.services.engine import (
+    chain_retention,
+    object_lock,
+    point_records,
+    point_storage,
+    session_records,
+)
+from python.srv.services.engine import chain_retention as engine_chain_retention
 
 REASON = "putObjectRetention: 'prefix/job-1/vm-1/f1/01-vm.vmdk.abri': NoSuchKey: The specified key does not exist."
 
 
 def _point(point_id: str, created_at: str, *, full: bool, segment: str, parent: str | None = None) -> dict:
-    return abr_v41.normalize_backup_point(
+    return point_records.normalize_backup_point(
         {
             "id": point_id,
             "job_id": "job-1",
@@ -68,7 +76,7 @@ class FailedLockExtensionTests(unittest.TestCase):
         for store in (BACKUPS, JOBS, REPOSITORIES, TASKS):
             store.clear()
             self.addCleanup(store.clear)
-        abr_v41._RETENTION_LOCK_REPORTED.clear()
+        engine_chain_retention._RETENTION_LOCK_REPORTED.clear()
         REPOSITORIES["repo-1"] = {
             "id": "repo-1",
             "name": "WORM",
@@ -80,13 +88,14 @@ class FailedLockExtensionTests(unittest.TestCase):
         BACKUPS["f1"] = _point("f1", "2020-06-01T00:00:00+00:00", full=True, segment="f1")
         BACKUPS["i1"] = _point("i1", "2020-06-01T01:00:00+00:00", full=False, segment="f1", parent="f1")
         self.locked: list[tuple[str, str]] = []
-        for name, kwargs in (
-            ("apply_repository_immutability", {"side_effect": self._lock}),
-            ("read_storage_backup_info", {"return_value": {"immutability": "none", "retention_days": 0}}),
-            ("_delete_backup_artifacts_from_point", {"return_value": True}),
-            ("delete_backup", {}),
+        for owner, name, kwargs in (
+            (object_lock, "apply_repository_immutability", {"side_effect": self._lock}),
+            (object_lock, "read_storage_backup_info", {"return_value": {"immutability": "none", "retention_days": 0}}),
+            (chain_retention, "read_storage_backup_info", {"return_value": {"immutability": "none", "retention_days": 0}}),
+            (point_storage, "_delete_backup_artifacts_from_point", {"return_value": True}),
+            (chain_retention, "delete_backup", {}),
         ):
-            patcher = patch.object(abr_v41, name, **kwargs)
+            patcher = patch.object(owner, name, **kwargs)
             setattr(self, name, patcher.start())
             self.addCleanup(patcher.stop)
 
@@ -106,7 +115,7 @@ class FailedLockExtensionTests(unittest.TestCase):
 
         self.assertIsNotNone(record)
         self.assertEqual(record["parent_point_id"], "f1")
-        warnings = abr_v41.session_to_dto(task)["warnings"]
+        warnings = session_records.session_to_dto(task)["warnings"]
         self.assertEqual(len(warnings), 1)
         warning = warnings[0]
         self.assertEqual((warning["restore_point_id"], warning["backup_name"]), ("f1", "01-vm.vmdk"))

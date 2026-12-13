@@ -5,9 +5,9 @@ from __future__ import annotations
 
 import pathlib
 import tempfile
-import types
 import threading
 import time
+import types
 import unittest
 from unittest.mock import patch
 
@@ -710,8 +710,9 @@ class ChainDeleteLeftoverTests(SweepTestCase):
     def setUp(self) -> None:
         super().setUp()
         for target, side_effect in (
-            ("python.srv.services.abr_v41.remove_disk_tool_backup", _tool_remove),
-            ("python.srv.services.abr_v41.list_disk_tool_backups", _tool_list),
+            ("python.srv.services.engine.point_storage.remove_disk_tool_backup", _tool_remove),
+            ("python.srv.services.engine.chain_verify.list_disk_tool_backups", _tool_list),
+            ("python.srv.services.engine.point_storage.list_disk_tool_backups", _tool_list),
             ("python.srv.services.backup_catalog.remove_disk_tool_backup", _tool_remove),
             ("python.srv.services.backup_catalog.list_disk_tool_backups", _tool_list),
         ):
@@ -756,9 +757,9 @@ class ChainDeleteLeftoverTests(SweepTestCase):
         return folder
 
     def _delete(self, **kwargs) -> dict:
-        from python.srv.services import abr_v41
+        from python.srv.services.engine import chain_deletion
 
-        return abr_v41.delete_backup_chain(CHAIN_ID, **kwargs)
+        return chain_deletion.delete_backup_chain(CHAIN_ID, **kwargs)
 
     def test_deleting_a_chain_removes_an_abandoned_sessions_manifest_and_every_folder_under_it(self) -> None:
         self._point("point-1", "task-full")
@@ -815,7 +816,7 @@ class ChainDeleteLeftoverTests(SweepTestCase):
         self.assertTrue((orphan / "manifest.abrm").exists())
 
     def test_an_s3_chain_only_sweeps_the_sessions_a_crash_abandoned(self) -> None:
-        from python.srv.services import abr_v41
+        from python.srv.services.engine import chain_deletion
 
         REPOSITORIES["repo-s3"] = {"id": "repo-s3", "name": "S3", "type": "s3",
                                    "metadata": {"s3": {"bucket": "b", "prefix": "tenant", "region": "us-east-1"}}}
@@ -827,7 +828,7 @@ class ChainDeleteLeftoverTests(SweepTestCase):
             TASKS[task_id] = dict(_task(task_id, "failed", repository_id="repo-s3"), result=result)
 
         with patch("python.srv.services.backup_catalog.discard_unregistered_output") as discard:
-            abr_v41.delete_backup_chain("backup::job-1::vm-1::repo-s3")
+            chain_deletion.delete_backup_chain("backup::job-1::vm-1::repo-s3")
 
         self.assertEqual([call.args[0]["id"] for call in discard.call_args_list], ["task-crashed"])
 

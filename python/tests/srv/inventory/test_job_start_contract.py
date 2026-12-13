@@ -6,16 +6,30 @@ from __future__ import annotations
 import io
 import threading
 import unittest
-from unittest.mock import patch
-
-from python.srv.services.discovery import generate_inventory_discovery
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 from python.cli.parsing.parser_builder import AltaStorParserBuilder
-from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS
-from python.srv.services import abr_v41
+from python.srv.core.mongo_db_wrapper import (
+    BACKUPS,
+    HYPERVISORS,
+    JOBS,
+    REPOSITORIES,
+    RESOURCES_BY_HV,
+    TASKS,
+)
 from python.srv.services.api_errors import ApiError
+from python.srv.services.discovery import generate_inventory_discovery
+from python.srv.services.engine import (
+    inventory_admin,
+    inventory_records,
+    job_admin,
+    job_create,
+    job_start,
+    point_records,
+)
+from python.srv.services.engine import inventory_admin as engine_inventory_admin
 
 
 class CliHelpContractTests(unittest.TestCase):
@@ -58,7 +72,7 @@ class CliHelpContractTests(unittest.TestCase):
 class InventoryDiscoveryAndJobStartEngineTests(unittest.TestCase):
     def setUp(self) -> None:
         registrable = patch(
-            "python.srv.services.abr_v41.assert_inventory_registrable", return_value=None
+            "python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None
         )
         registrable.start()
         self.addCleanup(registrable.stop)
@@ -88,7 +102,7 @@ class InventoryDiscoveryAndJobStartEngineTests(unittest.TestCase):
         }
 
     def _create_inventory(self) -> dict[str, object]:
-        return abr_v41.create_inventory_record(
+        return engine_inventory_admin.create_inventory_record(
             {
                 "name": "vcenter-main",
                 "type": "hyper-v",
@@ -116,7 +130,7 @@ class InventoryDiscoveryAndJobStartEngineTests(unittest.TestCase):
         inventory = self._create_inventory()
         self.assertEqual(RESOURCES_BY_HV.get(str(inventory["id"]), {}), {})
 
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Nightly Backup",
                 "vms": ["vm-1"],
@@ -129,12 +143,12 @@ class InventoryDiscoveryAndJobStartEngineTests(unittest.TestCase):
         self.assertEqual(job["vm_names"], ["vm-1"])
         self.assertTrue(job["vm_ids"])
         # Discovery results were persisted, so the inventory is now scanned.
-        self.assertTrue(abr_v41._resolve_inventory_vm_records(str(inventory["id"])))
+        self.assertTrue(inventory_records._resolve_inventory_vm_records(str(inventory["id"])))
 
     def test_a_day_list_is_stored_as_a_schedule_with_a_next_run(self) -> None:
         inventory = self._create_inventory()
 
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Days Only",
                 "vms": ["vm-1"],
@@ -152,7 +166,7 @@ class InventoryDiscoveryAndJobStartEngineTests(unittest.TestCase):
 
     def test_adding_a_day_list_by_edit_also_reports_a_next_run(self) -> None:
         inventory = self._create_inventory()
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Grows Days",
                 "vms": ["vm-1"],
@@ -164,7 +178,7 @@ class InventoryDiscoveryAndJobStartEngineTests(unittest.TestCase):
         )
         self.assertIsNone(job["synthetic_full_schedule"])
 
-        edited = abr_v41.edit_job_record(job["id"], {"synthetic_full_days": ["Wed"]})
+        edited = job_admin.edit_job_record(job["id"], {"synthetic_full_days": ["Wed"]})
 
         self.assertEqual(edited["synthetic_full_schedule"]["days"], ["wednesday"])
         self.assertTrue(edited["synthetic_full_next_run_at"])
@@ -175,7 +189,7 @@ class InventoryDiscoveryAndJobStartEngineTests(unittest.TestCase):
         inventory = self._create_inventory()
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.create_backup_job(
+            job_create.create_backup_job(
                 {
                     "name": "Nightly Backup",
                     "vms": ["no-such-vm"],
@@ -192,24 +206,24 @@ class InventoryDiscoveryAndJobStartEngineTests(unittest.TestCase):
         # When the server enables auto-discovery on add, `inventory add` kicks
         # off discovery in the background so VM names are usable without a
         # manual rescan. The add call itself must not block on it.
-        original = abr_v41.AUTO_DISCOVER_ON_INVENTORY_ADD
-        abr_v41.AUTO_DISCOVER_ON_INVENTORY_ADD = True
+        original = engine_inventory_admin.AUTO_DISCOVER_ON_INVENTORY_ADD
+        inventory_admin.AUTO_DISCOVER_ON_INVENTORY_ADD = True
         try:
             inventory = self._create_inventory()
             # Deterministically wait for the background scan instead of sleeping.
-            abr_v41._inventory_discovery_lock(str(inventory["id"]))
+            engine_inventory_admin._inventory_discovery_lock(str(inventory["id"]))
             for thread in threading.enumerate():
                 if thread.name == f"inventory-discovery-{inventory['id']}":
                     thread.join(timeout=5)
         finally:
-            abr_v41.AUTO_DISCOVER_ON_INVENTORY_ADD = original
+            inventory_admin.AUTO_DISCOVER_ON_INVENTORY_ADD = original
 
-        self.assertTrue(abr_v41._resolve_inventory_vm_records(str(inventory["id"])))
+        self.assertTrue(inventory_records._resolve_inventory_vm_records(str(inventory["id"])))
 
     def test_job_start_uses_first_run_incremental_then_forced_full(self) -> None:
         inventory = self._create_inventory()
         self._discover_vm(inventory)
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Nightly Backup",
                 "vms": ["web-01"],
@@ -219,11 +233,11 @@ class InventoryDiscoveryAndJobStartEngineTests(unittest.TestCase):
             }
         )
 
-        first_run = abr_v41.start_job_record(str(job["id"]))
+        first_run = job_start.start_job_record(str(job["id"]))
         self.assertEqual(first_run["items"][0]["resolved_backup_type"], "ActiveFull")
         self.assertEqual(first_run["items"][0]["resolved_backup_reason"], "FirstRun")
 
-        BACKUPS["rp-1"] = abr_v41.normalize_backup_point(
+        BACKUPS["rp-1"] = point_records.normalize_backup_point(
             {
                 "id": "rp-1",
                 "job_id": job["id"],
@@ -240,11 +254,11 @@ class InventoryDiscoveryAndJobStartEngineTests(unittest.TestCase):
             }
         )
 
-        second_run = abr_v41.start_job_record(str(job["id"]))
+        second_run = job_start.start_job_record(str(job["id"]))
         self.assertEqual(second_run["items"][0]["resolved_backup_type"], "Incremental")
         self.assertEqual(second_run["items"][0]["resolved_backup_reason"], "StandardIncremental")
 
-        forced_run = abr_v41.start_job_record(str(job["id"]), force_full=True)
+        forced_run = job_start.start_job_record(str(job["id"]), force_full=True)
         self.assertEqual(forced_run["items"][0]["resolved_backup_type"], "ActiveFull")
         self.assertEqual(forced_run["items"][0]["resolved_backup_reason"], "ForceFull")
 

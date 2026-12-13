@@ -10,7 +10,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
-from python.srv.services import abr_v41
+from python.srv.services import api_errors
+from python.srv.services.engine import (
+    chain_deletion,
+    chain_retention,
+    chain_verify,
+    point_records,
+    point_storage,
+    restore_start,
+)
+from python.srv.services.engine import chain_verify as engine_chain_verify
+from python.srv.services.engine import point_records as engine_point_records
 
 
 class _Crash(BaseException):
@@ -52,7 +62,7 @@ class InterruptedDeleteTests(unittest.TestCase):
         }
 
     def _chain_id(self) -> str:
-        return str(abr_v41.normalize_backup_point(BACKUPS["full-1"])["chain_id"])
+        return str(engine_point_records.normalize_backup_point(BACKUPS["full-1"])["chain_id"])
 
     def _crash_on(self, point_id: str):
         seen: dict[str, str] = {}
@@ -63,12 +73,12 @@ class InterruptedDeleteTests(unittest.TestCase):
                 raise _Crash()
             return True
 
-        return patch.object(abr_v41, "_delete_backup_artifacts_from_point", side_effect=delete), seen
+        return patch.object(point_storage, "_delete_backup_artifacts_from_point", side_effect=delete), seen
 
     def test_a_chain_delete_marks_each_point_deleting_before_removing_its_data(self) -> None:
         crash, seen = self._crash_on("inc-1")
         with crash, self.assertRaises(_Crash):
-            abr_v41.delete_backup_chain(self._chain_id())
+            chain_deletion.delete_backup_chain(self._chain_id())
 
         self.assertEqual(seen, {"inc-2": "deleting", "inc-1": "deleting"})
         self.assertNotIn("inc-2", BACKUPS)
@@ -79,7 +89,7 @@ class InterruptedDeleteTests(unittest.TestCase):
     def test_retention_marks_each_point_deleting_before_removing_its_data(self) -> None:
         crash, seen = self._crash_on("inc-1")
         with crash, self.assertRaises(_Crash):
-            abr_v41.run_job_retention("job-1")
+            chain_retention.run_job_retention("job-1")
 
         self.assertEqual(seen.get("inc-1"), "deleting")
         self.assertEqual(BACKUPS["inc-1"]["status"], "deleting")
@@ -88,11 +98,11 @@ class InterruptedDeleteTests(unittest.TestCase):
     def test_a_point_a_crash_left_deleting_is_refused_for_restore(self) -> None:
         crash, _seen = self._crash_on("inc-2")
         with crash, self.assertRaises(_Crash):
-            abr_v41.delete_backup_chain(self._chain_id())
-        point = abr_v41.normalize_backup_point(BACKUPS["inc-2"])
+            chain_deletion.delete_backup_chain(self._chain_id())
+        point = engine_point_records.normalize_backup_point(BACKUPS["inc-2"])
 
-        with patch.object(abr_v41, "_resolve_restore_source_point", return_value=point), self.assertRaises(abr_v41.ApiError) as caught:
-            abr_v41.restore_start({"restore_point_id": "inc-2"})
+        with patch.object(point_records, "_resolve_restore_source_point", return_value=point), self.assertRaises(api_errors.ApiError) as caught:
+            restore_start.restore_start({"restore_point_id": "inc-2"})
 
         self.assertIn("Restore point is being deleted: its removal started on", caught.exception.message)
         self.assertNotIn("Object Lock", caught.exception.message)
@@ -100,10 +110,10 @@ class InterruptedDeleteTests(unittest.TestCase):
     def test_verify_skips_a_point_waiting_for_deletion_and_checks_the_rest(self) -> None:
         crash, _seen = self._crash_on("inc-2")
         with crash, self.assertRaises(_Crash):
-            abr_v41.delete_backup_chain(self._chain_id())
+            chain_deletion.delete_backup_chain(self._chain_id())
 
-        with patch.object(abr_v41, "_verify_disk_artifact", return_value={"disk_key": 1, "status": "ok", "message": "ok"}) as checked:
-            report = abr_v41.verify_backup_chain(self._chain_id())
+        with patch.object(chain_verify, "_verify_disk_artifact", return_value={"disk_key": 1, "status": "ok", "message": "ok"}) as checked:
+            report = engine_chain_verify.verify_backup_chain(self._chain_id())
 
         self.assertEqual(report["errors"], [])
         self.assertEqual(report["checked_restore_points"], 2)
@@ -116,18 +126,18 @@ class InterruptedDeleteTests(unittest.TestCase):
     def test_the_server_finishes_the_point_it_was_removing_and_keeps_the_others(self) -> None:
         crash, _seen = self._crash_on("inc-2")
         with crash, self.assertRaises(_Crash):
-            abr_v41.delete_backup_chain(self._chain_id())
+            chain_deletion.delete_backup_chain(self._chain_id())
 
-        with patch.object(abr_v41, "_delete_backup_artifacts_from_point", return_value=True):
-            removed = abr_v41.retry_pending_deletions(datetime.now(timezone.utc))
+        with patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=True):
+            removed = chain_deletion.retry_pending_deletions(datetime.now(timezone.utc))
 
         self.assertEqual(removed, 1)
         self.assertEqual(sorted(BACKUPS), ["full-1", "inc-1"])
         self.assertEqual({BACKUPS[point_id]["status"] for point_id in BACKUPS}, {"success"})
 
     def test_an_uninterrupted_delete_and_retention_still_remove_everything(self) -> None:
-        with patch.object(abr_v41, "_delete_backup_artifacts_from_point", return_value=True):
-            result = abr_v41.delete_backup_chain(self._chain_id())
+        with patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=True):
+            result = chain_deletion.delete_backup_chain(self._chain_id())
 
         self.assertTrue(result["deleted"])
         self.assertEqual(list(BACKUPS), [])
