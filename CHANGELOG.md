@@ -256,6 +256,8 @@ All notable changes to this project are documented in this file.
   `repo rescan` says why, in `warnings`.
 - A server that could not start, such as one whose MongoDB did not answer in time, exited with status 0 under the
   uvicorn of Debian, so systemd did not start it again.
+- A MongoDB outage longer than the session lifetime signed every user out, and the CLI reported "not authenticated".
+  A session is now renewed although the catalog cannot be written.
 - vSphere inventories and manifests record `capacity_bytes`, the exact size of each disk, next to `capacity_gb`, as
   Hyper-V and Proxmox VE already do. A restore creates each disk at that size, not at the size rounded to two decimals
   of a GB, which could be up to 5 MB short, and a disk grown by less than the rounding now starts a new full backup.
