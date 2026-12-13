@@ -17,6 +17,7 @@ from python.srv.core.storage_tool import StorageToolError, retention_till_text
 from python.srv.core.subprocess_util import ProcessCancelled
 from python.srv.core.task_executor import TaskStopRequested
 from python.srv.services import abr_v41, session_manifests, synthetic_full
+from python.srv.services.engine import chain_verify
 from python.srv.services.synthetic_full import (
     SyntheticFullError,
     SyntheticFullValidationError,
@@ -642,7 +643,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         self._available_chain()
         copy_mock.side_effect = StorageToolError("CRC32C mismatch for restored chunk 0!")
 
-        with patch.object(abr_v41, "_verify_disk_artifact", side_effect=self._damaged_artifact), self.assertRaises(SyntheticFullError) as caught:
+        with patch.object(chain_verify, "_verify_disk_artifact", side_effect=self._damaged_artifact), self.assertRaises(SyntheticFullError) as caught:
             synthetic_full.run_synthetic_full(self._task())
 
         self.assertIn("CRC32C mismatch for restored chunk 0!", str(caught.exception))
@@ -659,7 +660,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         self._available_chain()
         copy_mock.side_effect = StorageToolError("connection reset by peer")
 
-        with patch.object(abr_v41, "_verify_disk_artifact") as verify, self.assertRaises(SyntheticFullError) as caught:
+        with patch.object(chain_verify, "_verify_disk_artifact") as verify, self.assertRaises(SyntheticFullError) as caught:
             synthetic_full.run_synthetic_full(self._task())
 
         verify.assert_not_called()
@@ -673,7 +674,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         copy_mock.side_effect = StorageToolError("backup is corrupt: chunk 3")
         intact = {"disk_key": "2000", "status": "ok", "message": "Verified"}
 
-        with patch.object(abr_v41, "_verify_disk_artifact", return_value=intact), self.assertRaises(SyntheticFullError) as caught:
+        with patch.object(chain_verify, "_verify_disk_artifact", return_value=intact), self.assertRaises(SyntheticFullError) as caught:
             synthetic_full.run_synthetic_full(self._task())
 
         self.assertIn("found no damaged restore point", str(caught.exception))

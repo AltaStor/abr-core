@@ -13,6 +13,7 @@ from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
 from python.srv.core.storage_tool import session_data_folder
 from python.srv.plugins.vcenter import vcenter_restore
 from python.srv.services import abr_v41, session_lock
+from python.srv.services.engine import chain_verify
 from python.srv.services.api_errors import ApiError
 from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 
@@ -152,8 +153,8 @@ class MovedFolderImportTests(unittest.TestCase):
 
     def _verified(self, point: dict) -> tuple[dict, list]:
         seen: list = []
-        with patch.object(abr_v41, "list_disk_tool_backups", side_effect=lambda repository, path, **kw: seen.append(("list", repository["id"], path)) or ["01-disk.vmdk"]), patch.object(
-            abr_v41, "verify_disk_tool_backup", side_effect=lambda repository, path, name, **kw: seen.append(("verify", repository["id"], path))
+        with patch.object(chain_verify, "list_disk_tool_backups", side_effect=lambda repository, path, **kw: seen.append(("list", repository["id"], path)) or ["01-disk.vmdk"]), patch.object(
+            chain_verify, "verify_disk_tool_backup", side_effect=lambda repository, path, name, **kw: seen.append(("verify", repository["id"], path))
         ):
             outcome = abr_v41._verify_disk_artifact(point, point["artifact"]["disks"][0])
         return outcome, seen

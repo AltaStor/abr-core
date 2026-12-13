@@ -8,7 +8,12 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS
 from python.srv.services import abr_v41, session_lock
-from python.srv.services.engine import point_records, point_storage
+from python.srv.services.engine import (
+    chain_deletion,
+    chain_retention,
+    point_records,
+    point_storage,
+)
 from python.tests.srv.retention.test_min_fulls import MinFullsCase, _job, _point
 
 LOCKED = {"state": "locked", "locked_at": "2026-12-08T17:11:15+00:00", "items": 5, "seconds": 0.0}
@@ -64,19 +69,21 @@ class RetentionKeepsWhatOthersRecordedTests(MinFullsCase):
         self.store(_point("full-a", 2, full=True))
         self.retain(_job())
 
-        with patch.object(abr_v41, "persist_backup") as persisted:
+        with patch.object(chain_retention, "persist_backup") as persisted, patch.object(chain_deletion, "persist_backup") as marked:
             self.retain(_job())
 
         persisted.assert_not_called()
+        marked.assert_not_called()
 
     def test_a_dry_run_writes_nothing(self) -> None:
         self.store(_point("full-a", 2, full=True))
         before = dict(BACKUPS["full-a"])
 
-        with patch.object(abr_v41, "persist_backup") as persisted:
+        with patch.object(chain_retention, "persist_backup") as persisted, patch.object(chain_deletion, "persist_backup") as marked:
             self.retain(_job(gfs={"enabled": True, "weekly": 1}), dry_run=True)
 
         persisted.assert_not_called()
+        marked.assert_not_called()
         self.assertEqual(BACKUPS["full-a"], before)
 
 

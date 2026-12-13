@@ -58,7 +58,7 @@ class ApplyRetentionKeepsCatalogInSyncWithDiskTests(unittest.TestCase):
         job = _retention_job()
 
         with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=False):
-            with patch("python.srv.services.abr_v41.delete_backup") as delete_backup_mock:
+            with patch("python.srv.services.engine.chain_retention.delete_backup") as delete_backup_mock:
                 abr_v41.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1")
 
         delete_backup_mock.assert_not_called()

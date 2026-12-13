@@ -191,7 +191,7 @@ class ApplyRetentionReportsItsFailuresTests(unittest.TestCase):
             "python.srv.services.engine.point_storage._delete_backup_artifacts_from_point",
             return_value=True,
         ):
-            with patch("python.srv.services.abr_v41.delete_backup"):
+            with patch("python.srv.services.engine.chain_retention.delete_backup"):
                 failures = abr_v41.apply_retention_to_chain(
                     _job(), vm_id="vm-1", repository_id="repo-1"
                 )

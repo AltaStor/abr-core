@@ -17,6 +17,7 @@ from python.srv.plugins.hyperv import hyperv, hyperv_backup
 from python.srv.plugins.hyperv.hyperv import HyperVUnreachableError, check_share_account
 from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import chain_verify, repository_checks
 
 REFUSED_LINES = [
     (
@@ -176,7 +177,7 @@ class PasswordEditTests(unittest.TestCase):
         self.addCleanup(REPOSITORIES.clear)
         path = Path(self._root) / "hv"
         path.mkdir(mode=0o750)
-        mounted = patch.object(abr_v41, "share_mount_check", return_value={"name": "share_mount", "status": "ok", "message": "mounted"})
+        mounted = patch.object(repository_checks, "share_mount_check", return_value={"name": "share_mount", "status": "ok", "message": "mounted"})
         mounted.start()
         self.addCleanup(mounted.stop)
         self.account = patch.object(hyperv, "check_share_account", return_value={"name": "share_account", "status": "ok", "message": "opened"})
@@ -208,14 +209,14 @@ class PasswordEditTests(unittest.TestCase):
         self.assertEqual(decrypt_secret(REPOSITORIES[self.repository["id"]]["metadata"]["password"]), "new")
 
     def test_a_description_edit_asks_no_host_and_reads_no_backups(self) -> None:
-        with patch.object(abr_v41, "_verify_repository_backup_health") as health:
+        with patch.object(chain_verify, "_verify_repository_backup_health") as health:
             abr_v41.edit_repository_record(self.repository["id"], {"description": "edited"})
 
         self.check.assert_not_called()
         health.assert_not_called()
 
     def test_a_password_edit_reads_no_backups(self) -> None:
-        with patch.object(abr_v41, "_verify_repository_backup_health") as health:
+        with patch.object(chain_verify, "_verify_repository_backup_health") as health:
             abr_v41.edit_repository_record(self.repository["id"], {"password": "new"})
 
         health.assert_not_called()

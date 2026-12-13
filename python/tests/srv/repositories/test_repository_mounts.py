@@ -20,6 +20,7 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.services import abr_v41, repository_mounts, session_lock, share_mount
 from python.srv.services.api_errors import ApiError, api_error
+from python.srv.services.engine import repository_checks
 
 PASSWORD = "Nas-Secret,with=odd chars"
 REAL_MOUNT_IN_BACKGROUND = repository_mounts.mount_in_background
@@ -155,7 +156,7 @@ class ShareCheckTests(_MountsCase):
         self.assertIn("needs username and password", messages[0])
 
     def test_the_trial_mount_is_unmounted_when_the_check_breaks(self) -> None:
-        with patch.object(abr_v41, "_verify_local_repository", side_effect=RuntimeError("check broke")), self.assertRaises(RuntimeError):
+        with patch.object(repository_checks, "_verify_local_repository", side_effect=RuntimeError("check broke")), self.assertRaises(RuntimeError):
             self.check_share()
 
         self.assertEqual(self.broker.operations(), ["mount.trial", "unmount.trial"])
@@ -235,7 +236,7 @@ class CreateTests(_MountsCase):
         self.assertIn("systemctl status altastor-backup-mounts.socket", error.message)
 
     def test_a_later_refusal_unmounts_what_was_mounted(self) -> None:
-        with patch.object(abr_v41, "_assert_repository_is_usable", side_effect=abr_v41.api_error(422, "x", "probe failed")):
+        with patch.object(repository_checks, "_assert_repository_is_usable", side_effect=abr_v41.api_error(422, "x", "probe failed")):
             self.refused(self.add)
 
         self.assertEqual(self.broker.operations(), ["mount", "unmount"])
@@ -262,7 +263,7 @@ class CreateTests(_MountsCase):
         folder = self.broker.root.parent / "by-hand"
         folder.mkdir()
 
-        with patch.object(abr_v41, "share_mount_check", return_value=None):
+        with patch.object(repository_checks, "share_mount_check", return_value=None):
             created = self.add(path=str(folder))
 
         self.assertEqual(self.broker.calls, [])
@@ -393,7 +394,7 @@ class EditTests(_MountsCase):
 
     def test_a_check_that_refuses_the_new_share_leaves_the_old_one_mounted(self) -> None:
         refusal = api_error(422, "invalid_repository", "The Hyper-V host refused the account")
-        with patch.object(abr_v41, "_assert_repository_is_usable", side_effect=refusal):
+        with patch.object(repository_checks, "_assert_repository_is_usable", side_effect=refusal):
             self.refused(lambda: self.edit(address="\\\\192.168.1.20\\backups\\vm"))
 
         record = REPOSITORIES[self.repository["id"]]

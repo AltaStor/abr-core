@@ -22,7 +22,7 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.services import abr_v41, repository_shares, share_mount
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import repository_records
+from python.srv.services.engine import repository_checks, repository_records
 
 
 class LocalRepositoryPathPermissionTests(unittest.TestCase):
@@ -140,7 +140,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
     def test_a_directory_the_server_may_not_change_is_kept_and_warned_of(self) -> None:
         path = self._dir("foreign", 0o755)
 
-        with patch.object(abr_v41.os, "chmod", side_effect=PermissionError(1, "Operation not permitted")):
+        with patch.object(repository_checks.os, "chmod", side_effect=PermissionError(1, "Operation not permitted")):
             record = self._add("Foreign", path)
 
         self.assertEqual(record["status"], "available")
@@ -280,7 +280,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
     @contextlib.contextmanager
     def _on_smb_mount(self, point: Path):
         mounts = [share_mount.Mount(point, "cifs", "//nas.example.test/backups")]
-        with patch.object(abr_v41, "read_mounts", return_value=mounts), patch.object(repository_records, "read_mounts", return_value=mounts):
+        with patch.object(repository_checks, "read_mounts", return_value=mounts), patch.object(repository_records, "read_mounts", return_value=mounts):
             yield
 
     def _permissions_check(self, record: dict) -> dict:
@@ -346,7 +346,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         path = self._dir("nfs-0770", 0o770)
 
         mounts = [share_mount.Mount(path, "nfs4", "nas:/backups")]
-        with patch.object(abr_v41, "read_mounts", return_value=mounts), patch.object(repository_records, "read_mounts", return_value=mounts):
+        with patch.object(repository_checks, "read_mounts", return_value=mounts), patch.object(repository_records, "read_mounts", return_value=mounts):
             record = self._add("Nfs", path)
 
         self.assertEqual(record["status"], "available")

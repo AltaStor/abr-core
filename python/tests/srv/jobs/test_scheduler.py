@@ -1137,7 +1137,7 @@ class PendingDeletionRetryTests(unittest.TestCase):
             return 0
 
         with patch.dict("os.environ", {"BACKUPSERVER_DELETE_RETRY_SECONDS": "900"}), patch(
-            "python.srv.services.abr_v41.retry_pending_deletions", side_effect=slow_sweep
+            "python.srv.services.engine.chain_deletion.retry_pending_deletions", side_effect=slow_sweep
         ) as sweep, patch("python.srv.core.job_scheduler.time.monotonic") as clock:
             clock.return_value = 5000.0
             scheduler._retry_pending_deletions()

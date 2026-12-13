@@ -17,6 +17,7 @@ from python.srv.backup_server import app
 from python.srv.core import mongo_db_wrapper
 from python.srv.core.mongo_db_wrapper import JOBS
 from python.srv.services import abr_v41, audit_service, rbac
+from python.srv.services.engine import chain_retention
 from python.tests.srv.rbac.rbac_case import RbacApiCase
 
 NOT_BOOLEANS = ("true", "false", "", "0", 1, 0, 2.5, [], {})
@@ -104,7 +105,7 @@ class BooleanFieldsThroughTheApiTests(unittest.TestCase):
         )
 
     def test_a_dry_run_that_is_not_a_boolean_is_refused_and_deletes_nothing(self) -> None:
-        with patch.object(abr_v41, "run_job_retention") as retention:
+        with patch.object(chain_retention, "run_job_retention") as retention:
             for value in NOT_BOOLEANS:
                 with self.subTest(value=value):
                     response = self.client.post("/api/v1/jobs/job-1/retention", json={"dry_run": value})
@@ -113,7 +114,7 @@ class BooleanFieldsThroughTheApiTests(unittest.TestCase):
             retention.assert_not_called()
 
     def test_a_boolean_dry_run_or_none_still_runs(self) -> None:
-        with patch.object(abr_v41, "run_job_retention", return_value={}) as retention:
+        with patch.object(chain_retention, "run_job_retention", return_value={}) as retention:
             for body in ({"dry_run": True}, {"dry_run": False}, {"dry_run": None}, {}):
                 self.assertEqual(self.client.post("/api/v1/jobs/job-1/retention", json=body).status_code, 200)
         self.assertEqual([call.kwargs["dry_run"] for call in retention.call_args_list], [True, False, False, False])
@@ -196,7 +197,7 @@ class RefusedBooleanIsAuditedTests(RbacApiCase):
             {"id": "job-1", "name": "nightly", "job_type": "backup", "inventory_id": "inv-1", "repo_id": "repo-1", "vm_ids": ["vm-1"]}
         )
 
-        with patch.object(abr_v41, "run_job_retention") as retention:
+        with patch.object(chain_retention, "run_job_retention") as retention:
             response = self.client.post(
                 "/api/v1/jobs/job-1/retention", json={"dry_run": ""}, headers=self.headers(rbac.ADMINISTRATOR)
             )

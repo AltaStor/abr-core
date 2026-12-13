@@ -2632,7 +2632,7 @@ class AbrV41EngineTests(unittest.TestCase):
             min(switched_on["next_incremental_run_at"], switched_on["synthetic_full_next_run_at"]),
         )
 
-    @patch("python.srv.services.abr_v41.share_mount_check", new=lambda repository: {"name": "share_mount", "status": "ok", "message": "mounted"})
+    @patch("python.srv.services.engine.repository_checks.share_mount_check", new=lambda repository: {"name": "share_mount", "status": "ok", "message": "mounted"})
     def test_create_repository_record_accepts_remote_address_and_preserves_description(self) -> None:
         REPOSITORIES.clear()
         mount = tempfile.mkdtemp(prefix="abr-smb-repo-")
@@ -2770,6 +2770,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "success")
 
+    @patch("python.srv.services.engine.repository_checks.utc_now", lambda: "2026-05-25T12:00:00+00:00")
     @patch("python.srv.services.abr_v41.utc_now", return_value="2026-05-25T12:00:00+00:00")
     def test_rescan_repository_updates_last_scan_at(self, _utc_now: object) -> None:
         REPOSITORIES.clear()

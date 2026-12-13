@@ -15,6 +15,7 @@ from python.srv.core.storage_tool import SECRET_MASK
 from python.srv.plugins.hyperv import hyperv
 from python.srv.services import abr_v41, session_lock
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import repository_checks
 from python.srv.services.session_lock import protection_view, same_account
 
 SHARE = {"server": "nas.example.test", "share": "AbrBackups", "username": "CORP\\abr-core", "password": "core-secret"}
@@ -61,7 +62,7 @@ class _SmbRepositoryCase(unittest.TestCase):
         for target, value in (
             ("share_mount_check", {"name": "share_mount", "status": "ok", "message": "mounted"}),
         ):
-            handle = patch.object(abr_v41, target, return_value=value)
+            handle = patch.object(repository_checks, target, return_value=value)
             handle.start()
             self.addCleanup(handle.stop)
         account = patch.object(
@@ -341,7 +342,7 @@ class RepositoryCheckTests(_SmbRepositoryCase):
     def test_the_connection_test_probes_with_the_host_account_and_keeps_nothing(self) -> None:
         payload = {"type": "smb", "path": str(self.path), **SHARE, **HOST}
 
-        with patch.object(abr_v41, "_ensure_smb_repository_share"):
+        with patch.object(repository_checks, "_ensure_smb_repository_share"):
             result = abr_v41.test_smb_connection(payload)
 
         self.assertEqual(result["status"], "success")

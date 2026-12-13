@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
 from python.srv.services import abr_v41
-from python.srv.services.engine import job_records
+from python.srv.services.engine import chain_deletion, job_records
 
 OLD = "2020-01-01T00:00:00+00:00"
 NEW = "2099-01-01T00:00:00+00:00"
@@ -115,7 +115,7 @@ class EmptiedFoldersTests(unittest.TestCase):
         self._point("old-full", "web01")
         self._point("new-full", "job-1/vm-1", created_at=NEW)
 
-        with patch.object(abr_v41, "_remove_empty_chain_folders") as removing:
+        with patch.object(chain_deletion, "_remove_empty_chain_folders") as removing:
             self._retention()
 
         removing.assert_not_called()

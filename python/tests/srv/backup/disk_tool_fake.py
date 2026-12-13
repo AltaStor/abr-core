@@ -120,7 +120,7 @@ class FakeDiskTool:
             patch(f"{catalog}.load_metadata", lambda *a, **kw: self.load(*a, **kw)),
             patch(f"{catalog}.save_metadata", lambda *a, **kw: self.save(*a, **kw)),
             patch(f"{catalog}.remove_disk_tool_backup", lambda *a, **kw: self.remove(*a, **kw)),
-            patch("python.srv.services.abr_v41.list_repository_names", lambda *a, **kw: self.list_names(*a, **kw)),
+            patch("python.srv.services.engine.chain_import.list_repository_names", lambda *a, **kw: self.list_names(*a, **kw)),
             patch("python.srv.services.catalog_rebuild.list_repository_names", lambda *a, **kw: self.list_names(*a, **kw)),
             patch("python.srv.services.session_manifests.load_metadata", lambda *a, **kw: self.load(*a, **kw)),
             patch("python.srv.services.session_manifests.save_metadata", lambda *a, **kw: self.save(*a, **kw)),

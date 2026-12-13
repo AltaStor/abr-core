@@ -15,7 +15,7 @@ from python.srv.core.s3_diagnosis import S3Reply
 from python.srv.core.storage_tool import StorageToolError, with_smb_type
 from python.srv.services import abr_v41, share_mount
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import object_lock, s3_probes
+from python.srv.services.engine import object_lock, repository_checks, s3_probes
 
 S3_PAYLOAD = {
     "name": "ObjectRepo",
@@ -386,7 +386,7 @@ class SmbRegistrationValidationTests(_FolderCase):
     def setUp(self) -> None:
         super().setUp()
         mounted = patch.object(
-            abr_v41, "share_mount_check", return_value={"name": "share_mount", "status": "ok", "message": "mounted"}
+            repository_checks, "share_mount_check", return_value={"name": "share_mount", "status": "ok", "message": "mounted"}
         )
         self.share_check = mounted.start()
         self.addCleanup(mounted.stop)
@@ -398,7 +398,7 @@ class SmbRegistrationValidationTests(_FolderCase):
         self.addCleanup(account.stop)
 
     def test_a_folder_on_the_local_disk_with_a_made_up_share_is_refused(self) -> None:
-        with patch.object(abr_v41, "share_mount_check", wraps=share_mount.share_mount_check), patch.object(
+        with patch.object(repository_checks, "share_mount_check", wraps=share_mount.share_mount_check), patch.object(
             share_mount, "is_this_appliance", return_value=False
         ), self.assertRaises(ApiError) as caught:
             abr_v41.create_repository_record(
@@ -410,7 +410,7 @@ class SmbRegistrationValidationTests(_FolderCase):
         self.assertEqual(list(REPOSITORIES), [])
 
     def test_the_test_connection_runs_the_same_check_and_saves_nothing(self) -> None:
-        with patch.object(abr_v41, "share_mount_check", wraps=share_mount.share_mount_check), patch.object(
+        with patch.object(repository_checks, "share_mount_check", wraps=share_mount.share_mount_check), patch.object(
             share_mount, "is_this_appliance", return_value=False
         ):
             result = abr_v41.test_smb_connection(

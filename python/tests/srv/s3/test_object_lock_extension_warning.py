@@ -10,7 +10,7 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.core.storage_tool import StorageToolError
 from python.srv.services import abr_v41, backup_catalog
-from python.srv.services.engine import object_lock, point_storage
+from python.srv.services.engine import chain_retention, object_lock, point_storage
 
 REASON = "putObjectRetention: 'prefix/job-1/vm-1/f1/01-vm.vmdk.abri': NoSuchKey: The specified key does not exist."
 
@@ -84,9 +84,9 @@ class FailedLockExtensionTests(unittest.TestCase):
         for owner, name, kwargs in (
             (object_lock, "apply_repository_immutability", {"side_effect": self._lock}),
             (object_lock, "read_storage_backup_info", {"return_value": {"immutability": "none", "retention_days": 0}}),
-            (abr_v41, "read_storage_backup_info", {"return_value": {"immutability": "none", "retention_days": 0}}),
+            (chain_retention, "read_storage_backup_info", {"return_value": {"immutability": "none", "retention_days": 0}}),
             (point_storage, "_delete_backup_artifacts_from_point", {"return_value": True}),
-            (abr_v41, "delete_backup", {}),
+            (chain_retention, "delete_backup", {}),
         ):
             patcher = patch.object(owner, name, **kwargs)
             setattr(self, name, patcher.start())

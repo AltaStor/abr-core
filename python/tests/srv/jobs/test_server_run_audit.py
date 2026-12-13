@@ -10,6 +10,7 @@ from unittest.mock import patch
 from python.srv.core.job_scheduler import JobScheduler
 from python.srv.core.mongo_db_wrapper import AUDIT_RECORDS, JOBS, TASKS
 from python.srv.services import abr_v41, audit_service, backup_copy, replication_service
+from python.srv.services.engine import chain_verify
 from python.tests.srv.backup import test_verify_marks
 from python.tests.srv.jobs import (
     test_backup_copy,
@@ -240,7 +241,7 @@ class ReplicationRunAuditTests(_Audit, test_replication_triggers._Triggers):
 class ScheduledVerifyAuditTests(_Audit, test_verify_marks._Catalog):
     def run_verify(self) -> dict:
         with patch.object(abr_v41.threading, "Thread", test_verify_marks._ImmediateThread), patch.object(
-            abr_v41, "_run_verify_session", return_value={"result": "valid"}
+            chain_verify, "_run_verify_session", return_value={"result": "valid"}
         ):
             return abr_v41.run_job_verify("job-1")
 

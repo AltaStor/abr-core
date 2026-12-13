@@ -23,7 +23,7 @@ from python.srv.core.storage_tool import (
 from python.srv.core.subprocess_util import CompletedProcess
 from python.srv.services import abr_v41, backup_copy, notification_detectors
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import point_storage, repository_records
+from python.srv.services.engine import chain_verify, point_storage, repository_records
 
 CORRUPT_RESULT = {
     "command": "verify",
@@ -361,7 +361,7 @@ class VerifyChainTests(_Catalog):
 
     def test_verify_marks_what_it_found_and_reports_it(self) -> None:
         self.chain()
-        with patch.object(abr_v41, "_verify_disk_artifact", side_effect=self.fake_artifact({"inc-b1"})):
+        with patch.object(chain_verify, "_verify_disk_artifact", side_effect=self.fake_artifact({"inc-b1"})):
             report = abr_v41.verify_backup_chain(BACKUPS["full-a"]["chain_id"])
 
         self.assertEqual(report["result"], "invalid")
@@ -376,7 +376,7 @@ class VerifyChainTests(_Catalog):
             seen.append(point["id"])
             return {"disk_key": "disk-1", "status": "ok", "message": "Verified"}
 
-        with patch.object(abr_v41, "_verify_disk_artifact", side_effect=verify):
+        with patch.object(chain_verify, "_verify_disk_artifact", side_effect=verify):
             report = abr_v41.verify_backup_chain(BACKUPS["full-a"]["chain_id"], point_ids={"inc-b3"})
 
         self.assertEqual((seen, report["checked_restore_points"]), (["inc-b3"], 1))
@@ -578,7 +578,7 @@ class JobVerifyRunTests(_Catalog):
             calls.append((TASKS[task_id]["parameters"]["scope"], kwargs.get("point_ids")))
             return {"result": "valid"}
 
-        with patch.object(abr_v41.threading, "Thread", _ImmediateThread), patch.object(abr_v41, "_run_verify_session", side_effect=session):
+        with patch.object(abr_v41.threading, "Thread", _ImmediateThread), patch.object(chain_verify, "_run_verify_session", side_effect=session):
             abr_v41.run_job_verify("job-1")
         return calls
 
@@ -606,7 +606,7 @@ class JobVerifyRunTests(_Catalog):
                 return {"disk_key": "disk-1", "status": "corrupt", "message": "is CORRUPT", "corrupt_ranges": 1, "data_ranges": 4}
             return {"disk_key": "disk-1", "status": "ok", "message": "Verified"}
 
-        with patch.object(abr_v41, "threading", SimpleNamespace(**{**vars(threading), "Thread": _ImmediateThread})), patch.object(abr_v41, "_verify_disk_artifact", side_effect=verify):
+        with patch.object(chain_verify, "threading", SimpleNamespace(**{**vars(threading), "Thread": _ImmediateThread})), patch.object(chain_verify, "_verify_disk_artifact", side_effect=verify):
             abr_v41.run_job_verify("job-1")
 
         self.assertEqual(sorted(read), ["full-b", "inc-b1", "inc-b2", "inc-b3"])

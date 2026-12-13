@@ -5,41 +5,31 @@ from __future__ import annotations
 
 import importlib
 import logging
-import os
 import re
-import socket
-import stat
 import sys
 import threading
 import types
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
-from pathlib import Path, PurePosixPath
-from tempfile import NamedTemporaryFile
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Iterable
 from urllib.parse import urlparse
 from uuid import uuid4
 
 from python.srv.core.mongo_db_wrapper import (
-    BACKUPS,
     CATALOG_LOCK,
     HYPERVISORS,
     JOBS,
     REPOSITORIES,
     RESOURCES_BY_HV,
-    TASK_LOCK,
     TASKS,
     catalog_entries,
     catalog_records,
-    delete_backup,
     delete_hypervisor,
     delete_job,
     delete_repository,
     load_system_state,
-    persist_backup,
     persist_hypervisor,
-    persist_job,
     persist_repository,
     persist_system_state,
     persist_task,
@@ -47,28 +37,16 @@ from python.srv.core.mongo_db_wrapper import (
     replace_resources_for_hypervisor,
     update_hypervisor_fields,
 )
-from python.srv.core.server_defaults import env_int
 from python.srv.core.storage_tool import (
-    IMMUTABILITY_PROBE_FOLDER,
-    MANIFEST_BACKUP_NAME,
     STORAGE_LAYOUT_BY_ID,
     STORAGE_LAYOUT_BY_NAME,
-    DiskToolCorruptBackup,
-    StorageToolError,
-    condense_disk_tool_message,
     extract_s3_config,
     immutability_is_enabled,
     is_abr_repository,
     is_file_repository,
-    is_s3_repository,
-    list_disk_tool_backups,
-    list_repository_names,
     SECRET_MASK,
     mask_credential_fields,
     normalize_immutability_config,
-    normalize_s3_prefix,
-    read_storage_backup_info,
-    verify_disk_tool_backup,
 )
 from python.srv.core.share_accounts import missing_hosts_account
 from python.srv.core.utils import utc_now
@@ -93,7 +71,7 @@ from python.srv.services.inventory_management import (
 )
 from python.srv.plugins.pve import inventory as pve_inventory
 from python.srv.plugins.pve.pve import vm_name_problem
-from python.srv.services import audit_service, replication_service
+from python.srv.services import replication_service
 from python.srv.services.backup_copy import (
     apply_copy_settings,
     copy_job_view,
@@ -109,13 +87,9 @@ from python.srv.services.backup_mode import (
     restore_point_copied_at,
     restore_point_taken_at,
 )
-from python.srv.services import backup_retries, clock_guard, deleted_backups, session_lock
+from python.srv.services import backup_retries, deleted_backups, session_lock
 from python.srv.services.share_mount import (
-    SMB_FILESYSTEMS,
-    mount_holding,
     mount_if_managed,
-    read_mounts,
-    share_mount_check,
 )
 from python.srv.plugins.hyperv.hyperv import WINRM_PORTS, log_detected_protocol, with_protocol
 from python.srv.plugins.hyperv.vhdx_tool import VhdxToolError, ensure_hyperv_repository
@@ -123,6 +97,10 @@ from python.srv.plugins.vcenter import disk_transport
 from python.srv.services import vsphere_access
 from python.srv.plugins.vcenter.vcenter_backup import DEFAULT_COMPRESSION_LEVEL
 from python.srv.services.engine import (
+    backup_tree,
+    chain_deletion,
+    chain_import,
+    chain_retention,
     common,
     encryption_keys,
     inventory_records,
@@ -130,6 +108,7 @@ from python.srv.services.engine import (
     object_lock,
     point_records,
     point_storage,
+    repository_checks,
     repository_records,
     s3_probes,
     schedules,
@@ -137,18 +116,15 @@ from python.srv.services.engine import (
     session_records,
     vm_platforms,
 )
+from python.srv.services.engine.chain_deletion import _ACTIVE_SESSION_STATES
 from python.srv.services.engine.common import MAX_NAME_LENGTH
 from python.srv.services.engine.constants import (
     BACKUP_KEEPING_JOB_TYPES,
-    BACKUP_READER_FOLDER_MODE,
-    CHAIN_READER_TYPES,
     COPY_JOB_FIELDS,
     COPY_SHARED_KEYS,
-    POINTS_LEAVING,
     POINT_CHAIN_BROKEN,
     POINT_CORRUPT,
     POINT_DELETING,
-    POINT_MISSING,
     REPO_TYPES,
 )
 from python.srv.services.engine.inventory_records import INVENTORY_TEXT_FIELDS
@@ -159,7 +135,7 @@ from python.srv.services.engine.job_records import (
     VERIFY_SETTING_KEYS,
 )
 from python.srv.services.engine.point_records import CLOCK_SKEW_TOLERANCE
-from python.srv.services.engine.repository_records import NFS_PATTERN, REPOSITORY_TEXT_FIELDS, SMB_PATTERN
+from python.srv.services.engine.repository_records import REPOSITORY_TEXT_FIELDS
 
 from .api_errors import ApiError, api_error
 
@@ -230,10 +206,6 @@ def schedule_inventory_discovery(inventory_id: str, *, force: bool = False) -> t
     )
     thread.start()
     return thread
-
-
-VERIFY_ARTIFACT_TIMEOUT_SECONDS = env_int("ALTASTOR_VERIFY_TIMEOUT_SECONDS")
-VERIFY_CONCURRENCY = env_int("ALTASTOR_VERIFY_CONCURRENCY")
 
 
 def _normalize_inventory_tree_health(raw: Any) -> str:
@@ -1381,152 +1353,6 @@ def remove_inventory_record(record_id: str) -> dict[str, Any]:
     return {**removed, "warnings": warnings} if warnings else removed
 
 
-def narrow_repository_folder(repository: dict[str, Any]) -> str | None:
-    """Take from a repository's folder what abr-vmdk-tool refuses it for: write for the group and anything for others.
-
-    A folder on an SMB mount takes its mode from the mount, and a world-writable one is refused or warned of with its own
-    reason, so both are left alone, as is a folder this server may not change.
-    A folder an admin shares over SMB by hand keeps the group's write, which the hosts may need.
-    Returns what to tell the admin when the folder was changed."""
-    from python.srv.services.repository_shares import is_shared
-
-    value = str(repository.get("path") or "").strip()
-    if not value or not is_file_repository(repository):
-        return None
-    path = Path(value)
-    try:
-        mode = stat.S_IMODE(path.stat().st_mode)
-        if not path.is_dir() or mode & stat.S_IWOTH or not repository_records._reader_refuses_folder_mode(mode):
-            return None
-        if not os.access(path, os.R_OK | os.W_OK):
-            return None
-        mount = mount_holding(path.resolve(), read_mounts())
-        if mount is not None and mount.fstype in SMB_FILESYSTEMS:
-            return None
-        excess = 0o777 & ~BACKUP_READER_FOLDER_MODE
-        if str(repository.get("type") or "").strip().lower() == "smb" and not is_shared(repository):
-            excess &= stat.S_IRWXO
-        narrowed = mode & ~excess
-        if narrowed == mode:
-            return None
-        os.chmod(path, narrowed)
-    except OSError as exc:
-        LOGGER.warning("The mode of %s could not be changed: %s", path, exc)
-        return None
-    note = (
-        f"Repository path {path} had mode {mode:04o} and has {narrowed:04o} now: abr-vmdk-tool opens a folder only when "
-        "the group may not write into it and others have no access to it"
-    )
-    LOGGER.info("%s", note)
-    return note
-
-
-def _repository_backup_folders(repository: dict[str, Any], path: Path) -> list[Path]:
-    repository_id = str(repository.get("id") or "")
-    root = path.resolve()
-    folders: set[Path] = set()
-    for point in catalog_records(BACKUPS):
-        if str(point.get("repository_id") or "") != repository_id:
-            continue
-        artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-        for disk in artifact.get("disks") or []:
-            folder = Path(str((disk or {}).get("abr_path") or "")) if isinstance(disk, dict) else None
-            if folder is not None and folder.is_absolute() and (folder == root or root in folder.parents):
-                folders.add(folder)
-    return sorted(folders)
-
-
-def _backup_folder_mode_problem(repository: dict[str, Any], path: Path) -> str | None:
-    refused: list[tuple[Path, int]] = []
-    for folder in _repository_backup_folders(repository, path):
-        try:
-            mode = stat.S_IMODE(folder.stat().st_mode)
-        except OSError:
-            continue
-        if repository_records._reader_refuses_folder_mode(mode):
-            refused.append((folder, mode))
-    if not refused:
-        return None
-    shown = ", ".join(f"{folder} ({mode & 0o777:04o})" for folder, mode in refused[:3])
-    more = f" and {len(refused) - 3} more" if len(refused) > 3 else ""
-    return (
-        f"{len(refused)} backup folder(s) of this repository have a mode abr-vmdk-tool refuses: {shown}{more}. It reads "
-        f"a backup only from a folder of mode {BACKUP_READER_FOLDER_MODE:04o} or stricter, so verify and restore of those "
-        f"backups by this server fail. Run: find {path} -type d -exec chmod {BACKUP_READER_FOLDER_MODE:o} {{}} +"
-    )
-
-
-def _reject_insecure_local_repository_path(path: Path, *, mounted_by_server: bool = False) -> None:
-    share_problem = None if mounted_by_server else repository_records._share_folder_mode_problem(path)
-    if share_problem:
-        raise api_error(422, "repository_folder_mode", share_problem, path=str(path))
-    permissions = repository_records._local_path_permissions(path)
-    if permissions is None or not permissions["world_writable"]:
-        return
-    raise api_error(
-        422,
-        "insecure_repository_path",
-        f"{repository_records._world_writable_repository_message(path, permissions)} {repository_records._tighten_mode_hint(path)}",
-        path=str(path),
-        mode=permissions["mode"],
-        owner=permissions["owner"],
-        group=permissions["group"],
-    )
-
-
-def _stat_operator_path(path: Path) -> tuple[bool, bool, str | None]:
-    try:
-        if not path.exists():
-            return False, False, None
-    except OSError as exc:
-        return False, False, str(exc)
-    try:
-        return True, path.is_dir(), None
-    except OSError as exc:
-        return True, False, str(exc)
-
-
-def _ensure_smb_repository_share(
-    server: Any,
-    share: Any,
-    username: Any,
-    password: Any,
-    *,
-    previous_username: Any = None,
-    stored_password: Any = None,
-) -> None:
-    """An SMB repository's server and share name the share Hyper-V hosts and
-    Proxmox VE nodes reach its folder by (they write the backups there
-    themselves); its username and password are the account that opens it.
-    Only a share mounted by hand may lack one, and then only vSphere jobs use it."""
-    common._ensure(
-        bool(str(server or "").strip()) and bool(str(share or "").strip()),
-        422,
-        "invalid_repository",
-        "smb repositories require server and share, or address \\\\server\\share",
-    )
-    account = str(username or "").strip()
-    previous = str(previous_username or "").strip()
-    given = bool(str(password or ""))
-    common._ensure(
-        bool(account) or not given,
-        422,
-        "invalid_repository",
-        "An SMB repository's password needs the account it belongs to: give username with password, or leave both "
-        "out for a share mounted by hand that only vSphere jobs use (Hyper-V and Proxmox VE jobs need an account)",
-    )
-    keeps_stored = bool(previous) and account == previous and bool(str(stored_password or ""))
-    common._ensure(
-        not account or given or keeps_stored,
-        422,
-        "invalid_repository",
-        f"The account {account} needs its own password: give password with username; the password of "
-        f"{previous} is not used for another account"
-        if previous and account != previous
-        else "An SMB repository's account needs password with username",
-    )
-
-
 def _refuse_local_repository_share(server: Any, share: Any) -> None:
     """Local repositories used to carry the SMB share their folder was
     exported as; that is an SMB repository now."""
@@ -1539,42 +1365,12 @@ def _refuse_local_repository_share(server: Any, share: Any) -> None:
     )
 
 
-def _ensure_appliance_folder(repo_type: str, path: str) -> None:
-    """A file repository's path is a folder of this appliance; for an SMB one,
-    where the appliance mounts the share, never the share itself."""
-    common._ensure(bool(path), 422, "invalid_repository", f"{repo_type} repositories require path")
-    common._ensure(
-        repo_type != "smb" or not SMB_PATTERN.fullmatch(path.replace("\\", "/")),
-        422,
-        "invalid_repository",
-        "An SMB repository's path is the folder this appliance mounts the share at; "
-        "give the share itself as address, or as server and share",
-        path=path,
-    )
-
-
-def _ensure_mountable_share(server: str | None, share: str | None, username: str | None, password: str | None) -> None:
-    common._ensure(
-        bool(server) and bool(share),
-        422,
-        "invalid_repository",
-        "smb repositories require address \\\\server\\share, or server and share",
-    )
-    common._ensure(
-        bool(username) and bool(password),
-        422,
-        "invalid_repository",
-        "A share this server mounts needs username and password: its traffic is encrypted, which needs an account. "
-        "Give path for a share mounted by hand",
-    )
-
-
 def _create_managed_smb_repository(
     payload: dict[str, Any], *, name: str, server: str | None, share: str | None, username: str | None, password: str | None
 ) -> dict[str, Any]:
     from python.srv.services import repository_mounts
 
-    _ensure_mountable_share(server, share, username, password)
+    repository_checks._ensure_mountable_share(server, share, username, password)
     for existing in catalog_records(REPOSITORIES):
         if str(existing.get("name") or "").lower() == name.lower():
             raise api_error(409, "repository_name_exists", "Repository name already exists", name=name)
@@ -1633,16 +1429,16 @@ def create_repository_record(
     if repo_type == "smb" and not path and record_id is None and not (metadata_flags or {}).get("support_hyperv"):
         return _create_managed_smb_repository(payload, name=name, server=server, share=share, username=username, password=password)
     if is_file_repository({"type": repo_type}):
-        _ensure_appliance_folder(repo_type, path or "")
+        repository_checks._ensure_appliance_folder(repo_type, path or "")
         local_path = Path(path)
-        exists, is_dir, access_error = _stat_operator_path(local_path)
+        exists, is_dir, access_error = repository_checks._stat_operator_path(local_path)
         if access_error is not None:
             raise api_error(422, "invalid_repository", f"Path is not accessible: {local_path} ({access_error})", path=path)
         common._ensure(exists, 422, "invalid_repository", f"Path does not exist: {local_path}", path=path)
         common._ensure(is_dir, 422, "invalid_repository", f"Path is not a directory: {local_path}", path=path)
-        _reject_insecure_local_repository_path(local_path, mounted_by_server=bool((metadata_flags or {}).get("managed_mount")))
+        repository_checks._reject_insecure_local_repository_path(local_path, mounted_by_server=bool((metadata_flags or {}).get("managed_mount")))
         if repo_type == "smb":
-            _ensure_smb_repository_share(server, share, username, password)
+            repository_checks._ensure_smb_repository_share(server, share, username, password)
             password = password if username else None
         else:
             _refuse_local_repository_share(server, share)
@@ -1677,7 +1473,7 @@ def create_repository_record(
                 conflicting_repository=conflict.get("name"),
                 path=path,
             )
-    narrowed = narrow_repository_folder({"type": repo_type, "path": path})
+    narrowed = repository_checks.narrow_repository_folder({"type": repo_type, "path": path})
     now = utc_now()
     record = {
         "id": record_id or str(uuid4()),
@@ -1723,7 +1519,7 @@ def create_repository_record(
     bucket_was_missing = (
         repo_type == "s3" and create_bucket and not s3_probes.s3_bucket_is_reachable(s3_config)
     )
-    registration_check = _assert_repository_is_usable(record, create_bucket=create_bucket)
+    registration_check = repository_checks._assert_repository_is_usable(record, create_bucket=create_bucket)
     if registration_check is not None:
         record["last_verify"] = registration_check
     if repo_type == "s3" and immutability_is_enabled(s3_config.get("immutability")):
@@ -1810,9 +1606,9 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
         if local_path is not None:
             updated["path"] = local_path
             changed = True
-        _ensure_appliance_folder(repo_type, str(updated.get("path") or "").strip())
+        repository_checks._ensure_appliance_folder(repo_type, str(updated.get("path") or "").strip())
         if local_path is not None and local_path != original_path:
-            _reject_insecure_local_repository_path(Path(local_path))
+            repository_checks._reject_insecure_local_repository_path(Path(local_path))
         if repo_type == "smb":
             if payload.get("address") is not None and payload.get("server") is None and payload.get("share") is None:
                 metadata["server"], metadata["share"] = repository_records._split_repository_address(repo_type, str(payload["address"]))
@@ -1821,7 +1617,7 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
                 if field_name in payload and payload[field_name] is not None:
                     metadata[field_name] = str(payload[field_name]).strip() or None
                     changed = True
-            _ensure_smb_repository_share(
+            repository_checks._ensure_smb_repository_share(
                 metadata.get("server"),
                 metadata.get("share"),
                 payload["username"] if payload.get("username") is not None else metadata.get("username"),
@@ -1924,10 +1720,10 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
     refuse_unstorable_repository_secrets(updated, record)
     repository_mounts.apply_change(record, updated)
     try:
-        narrowed = narrow_repository_folder(updated) if str(updated.get("path") or "") != original_path else None
+        narrowed = repository_checks.narrow_repository_folder(updated) if str(updated.get("path") or "") != original_path else None
         registration_check = None
-        if _repository_connection_identity(updated) != _repository_connection_identity(record):
-            registration_check = _assert_repository_is_usable(
+        if repository_checks._repository_connection_identity(updated) != repository_checks._repository_connection_identity(record):
+            registration_check = repository_checks._assert_repository_is_usable(
                 updated, create_bucket=bool(payload.get("create_bucket"))
             )
             if registration_check is not None:
@@ -1973,428 +1769,6 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
     return edited
 
 
-def _repository_storage_location_mismatch(repository: dict[str, Any]) -> str | None:
-    repository_id = str(repository.get("id") or "")
-    current_root_raw = str(repository.get("path") or "").strip()
-    if not current_root_raw:
-        return None
-    current_root = Path(current_root_raw).resolve()
-    mismatched: set[str] = set()
-    for point in point_records._repository_latest_points(repository_id):
-        artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-        for disk in artifact.get("disks", []):
-            if not isinstance(disk, dict):
-                continue
-            abr_path = str(disk.get("abr_path") or "").strip()
-            if not abr_path or not Path(abr_path).is_absolute():
-                continue
-            resolved = Path(abr_path).resolve()
-            if resolved != current_root and current_root not in resolved.parents:
-                mismatched.add(str(resolved))
-    if not mismatched:
-        return None
-    example = min(mismatched)
-    return (
-        f"Repository path {current_root} does not match the location recorded for its existing "
-        f"backups (e.g. {example}) -- it may have been repointed without moving the data"
-    )
-
-
-def _verify_local_repository(
-    repository: dict[str, Any], *, whole_chains: bool = False, check_backups: bool = True, samba: bool = False
-) -> dict[str, Any]:
-    path = Path(str(repository.get("path") or ""))
-    checks: list[dict[str, Any]] = []
-    exists, is_dir, access_error = _stat_operator_path(path)
-    if access_error is not None:
-        return {"status": "error", "checks": [{"name": "exists", "status": "failed"}], "message": f"Path is not accessible: {path} ({access_error})"}
-    if not exists:
-        return {"status": "error", "checks": [{"name": "exists", "status": "failed"}], "message": f"Path does not exist: {path}"}
-    checks.append({"name": "exists", "status": "ok"})
-    if not is_dir:
-        return {"status": "error", "checks": [*checks, {"name": "is_directory", "status": "failed"}], "message": f"Path is not a directory: {path}"}
-    checks.append({"name": "is_directory", "status": "ok"})
-    readable = os.access(path, os.R_OK)
-    writable = os.access(path, os.W_OK)
-    checks.append({"name": "readable", "status": "ok" if readable else "failed"})
-    checks.append({"name": "writable", "status": "ok" if writable else "failed"})
-    if not readable or not writable:
-        return {"status": "error", "checks": checks, "message": f"Path is not readable and writable: {path}"}
-    permissions = repository_records._local_path_permissions(path)
-    permission_warnings = repository_records._local_repository_permission_warnings(path, permissions)
-    mounted_by_server = bool((repository.get("metadata") or {}).get("managed_mount"))
-    mode_problem = (None if mounted_by_server else repository_records._share_folder_mode_problem(path)) or _backup_folder_mode_problem(repository, path)
-    checks.append(
-        {
-            "name": "permissions",
-            "status": "failed" if mode_problem else "warning" if permission_warnings else "ok",
-            "message": mode_problem
-            or " ".join(permission_warnings)
-            or (
-                f"mode {permissions['mode']} {permissions['owner']}:{permissions['group']}"
-                if permissions
-                else "Path mode could not be read"
-            ),
-        }
-    )
-    try:
-        with NamedTemporaryFile(dir=path, prefix=".abr-probe-", delete=True) as handle:
-            handle.write(b"abr probe\n")
-            handle.flush()
-        checks.append({"name": "filesystem_probe", "status": "ok"})
-    except OSError as exc:
-        checks.append({"name": "filesystem_probe", "status": "failed", "message": str(exc)})
-        return {"status": "error", "checks": checks, "message": f"Filesystem probe failed: {exc}"}
-    share_check = share_mount_check(repository, samba=True) if samba else share_mount_check(repository)
-    if share_check is not None:
-        checks.append(share_check)
-        if share_check["status"] == "failed":
-            return {"status": "error", "checks": checks, "message": share_check["message"]}
-        if share_check["status"] == "warning":
-            permission_warnings = [*permission_warnings, share_check["message"]]
-
-    location_mismatch = _repository_storage_location_mismatch(repository)
-    checks.append(
-        {
-            "name": "storage_location_consistency",
-            "status": "failed" if location_mismatch else "ok",
-            **({"message": location_mismatch} if location_mismatch else {}),
-        }
-    )
-    if location_mismatch:
-        return {"status": "error", "checks": checks, "message": location_mismatch}
-
-    if check_backups:
-        backup_health = _verify_repository_backup_health(str(repository.get("id") or ""), whole_chains=whole_chains)
-        checks.append(
-            {
-                "name": "block_consistency",
-                "status": backup_health["status"],
-                "message": backup_health["message"],
-                **({"errors": backup_health["errors"]} if backup_health["errors"] else {}),
-            }
-        )
-        if backup_health["status"] == "failed" and not mode_problem:
-            return {"status": "error", "checks": checks, "message": f"Backup integrity check failed: {backup_health['message']}"}
-
-    if mode_problem:
-        return {"status": "error", "checks": checks, "message": mode_problem}
-    message = "Repository is available"
-    if permission_warnings:
-        message = f"{message}. Warning: {' '.join(permission_warnings)}"
-    return {"status": "success", "checks": checks, "message": message}
-
-
-def _verify_remote_repository(repository: dict[str, Any]) -> dict[str, Any]:
-    metadata = repository.get("metadata") if isinstance(repository.get("metadata"), dict) else {}
-    server = str(metadata.get("server") or "").strip()
-    share = str(metadata.get("share") or "").strip()
-    checks = []
-    path = str(repository.get("path") or "")
-    if not NFS_PATTERN.fullmatch(path):
-        return {"status": "error", "checks": [{"name": "format", "status": "failed"}], "message": "NFS repositories must use host:/export/path"}
-    checks.append({"name": "format", "status": "ok"})
-    common._ensure(bool(server and share), 422, "invalid_repository", "Remote repository metadata is incomplete", repository_id=repository.get("id"))
-    try:
-        socket.getaddrinfo(server, None)
-        checks.append({"name": "dns", "status": "ok"})
-    except OSError as exc:
-        checks.append({"name": "dns", "status": "failed", "message": str(exc)})
-        return {"status": "error", "checks": checks, "message": f"Unable to resolve repository host: {server}"}
-    checks.append({"name": "block_consistency", "status": "skipped", "message": "Remote block consistency is not available in mock mode"})
-    return {"status": "success", "checks": checks, "message": "Repository address and connectivity checks passed"}
-
-
-def _verify_s3_repository(repository: dict[str, Any], *, whole_chains: bool = False) -> dict[str, Any]:
-    config = extract_s3_config(repository)
-    checks, error = s3_probes._s3_connectivity_checks(config)
-    if error is not None and checks and checks[-1].get("name") == "bucket_exists":
-        error = (
-            f"S3 bucket '{config.get('bucket')}' of this repository is not on "
-            f"{config.get('endpoint_url') or 'AWS S3'} any more: it was deleted, or the repository's endpoint or "
-            "account now leads elsewhere. Nothing was created; its backups are not reachable until the bucket is back"
-        )
-        checks[-1] = {**checks[-1], "message": error}
-    if error is not None:
-        return {"status": "error", "checks": checks, "message": error}
-
-    immutability = normalize_immutability_config(config.get("immutability"))
-    if immutability_is_enabled(immutability):
-        immutability_checks, immutability_error = object_lock._s3_immutability_checks(
-            config,
-            mode=immutability["mode"],
-            retention_days=immutability["retention_days"],
-            write_probe=False,
-        )
-        passed = {check.get("name") for check in checks if check.get("status") == "ok"}
-        checks.extend(
-            check for check in immutability_checks if check.get("status") != "ok" or check.get("name") not in passed
-        )
-        if immutability_error is not None:
-            return {"status": "error", "checks": checks, "message": immutability_error}
-    else:
-        checks.append(
-            {
-                "name": "immutability",
-                "status": "skipped",
-                "message": "Repository immutability is disabled; backups are written without Object Lock retention",
-            }
-        )
-
-    backup_health = _verify_repository_backup_health(str(repository.get("id") or ""), whole_chains=whole_chains)
-    checks.append(
-        {
-            "name": "block_consistency",
-            "status": backup_health["status"],
-            "message": backup_health["message"],
-            **({"errors": backup_health["errors"]} if backup_health["errors"] else {}),
-        }
-    )
-    if backup_health["status"] == "failed":
-        return {"status": "error", "checks": checks, "message": f"Backup integrity check failed: {backup_health['message']}"}
-
-    return {
-        "status": "success",
-        "checks": checks,
-        "message": f"S3 repository is available; immutability: {object_lock._immutability_summary(immutability)}",
-    }
-
-
-def test_s3_connection(payload: dict[str, Any]) -> dict[str, Any]:
-    """Real pre-create S3 connectivity test (repository creation's "Test
-    connection"): validates the given S3 settings and probes them through the
-    native storage tool exactly like `/repositories/{id}/verify` does, but
-    without persisting a repository record — there isn't one yet."""
-    config = repository_records._normalize_s3_configuration(payload)
-    repository_records._validate_s3_configuration(config)
-    checks, error = s3_probes._s3_connectivity_checks(config)
-    if error is not None:
-        return {"status": "error", "checks": checks, "message": error}
-    return {"status": "success", "checks": checks, "message": "S3 connection succeeded"}
-
-
-def test_smb_connection(payload: dict[str, Any]) -> dict[str, Any]:
-    path = str(payload.get("path") or "").strip()
-    address = str(payload.get("address") or "").strip()
-    server = str(payload.get("server") or "").strip()
-    share = str(payload.get("share") or "").strip()
-    if address and (not server or not share):
-        parsed_server, parsed_share = repository_records._split_repository_address("smb", address)
-        server = server or parsed_server
-        share = share or parsed_share
-    if not path:
-        return _test_mounted_smb_share(
-            str(payload.get("name") or "").strip(), server, share, payload.get("username"), payload.get("password"),
-            payload=payload,
-        )
-    _ensure_appliance_folder("smb", path)
-    _ensure_smb_repository_share(server, share, payload.get("username"), payload.get("password"))
-    record = {
-        "id": "",
-        "type": "smb",
-        "path": path,
-        "metadata": {"server": server, "share": share, "username": payload.get("username"), "password": payload.get("password")},
-    }
-    session_lock.apply_host_account(record, payload)
-    result = _with_session_lock_check(
-        _with_share_account(_verify_local_repository(record, check_backups=False), record), record
-    )
-    result.pop("lock_sids", None)
-    if result.get("status") != "success":
-        return {"status": "error", "checks": result.get("checks") or [], "message": result.get("message")}
-    return {
-        "status": "success",
-        "checks": result.get("checks") or [],
-        "message": str(result.get("message") or "").replace("Repository is available", "SMB folder and share match", 1),
-    }
-
-
-def _test_mounted_smb_share(
-    name: str, server: str, share: str, username: Any, password: Any, *, payload: dict[str, Any] | None = None
-) -> dict[str, Any]:
-    from python.srv.services import repository_mounts
-
-    _ensure_mountable_share(server, share, username, password)
-    probe_id = str(uuid4())
-    repository_mounts.mount_arguments(probe_id, server, share, str(username), str(password))
-    unc = "\\\\" + server + "\\" + share.replace("/", "\\")
-    probe = {
-        "id": probe_id,
-        "name": name or unc,
-        "type": "smb",
-        "metadata": {"server": server, "share": share, "username": username, "password": password, "managed_mount": True},
-    }
-    session_lock.apply_host_account(probe, payload or {})
-    mounted = repository_mounts.mount(probe, trial=True)
-    try:
-        checked = {**probe, "path": str(mounted.get("mount_point") or repository_mounts.mount_point(probe_id, trial=True))}
-        result = _with_session_lock_check(
-            _with_share_account(_verify_local_repository(checked, check_backups=False), checked), checked
-        )
-        result.pop("lock_sids", None)
-    finally:
-        try:
-            repository_mounts.unmount(probe, trial=True)
-        except ApiError as exc:
-            LOGGER.warning("The share %s mounted to test it could not be unmounted: %s", unc, exc.message)
-    if result.get("status") != "success":
-        return {"status": "error", "checks": result.get("checks") or [], "message": result.get("message")}
-    return {
-        "status": "success",
-        "checks": result.get("checks") or [],
-        "message": str(result.get("message") or "").replace(
-            "Repository is available", f"{unc} was mounted with this account, written to and unmounted again", 1
-        ),
-    }
-
-
-def _repository_verification_result(repository: dict[str, Any]) -> dict[str, Any]:
-    repo_type = str(repository.get("type") or "")
-    if is_file_repository(repository):
-        return _with_session_lock_check(_verify_local_repository(repository, whole_chains=True, samba=True), repository)
-    if repo_type == "s3":
-        return _verify_s3_repository(repository, whole_chains=True)
-    return _verify_remote_repository(repository)
-
-
-def _repository_connection_identity(record: dict[str, Any]) -> tuple[str, ...]:
-    if str(record.get("type") or "") == "s3":
-        config = extract_s3_config(record)
-        return tuple(
-            str(config.get(key) or "")
-            for key in (
-                "bucket",
-                "prefix",
-                "region",
-                "endpoint_url",
-                "access_key",
-                "secret_key",
-                "profile",
-                "path_style",
-                "verify_tls",
-            )
-        )
-    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
-    return (
-        str(record.get("path") or ""),
-        str(metadata.get("server") or ""),
-        str(metadata.get("share") or ""),
-        str(metadata.get("username") or ""),
-        str(metadata.get("password") or ""),
-        str(metadata.get("host_username") or ""),
-        str(metadata.get("host_password") or ""),
-    )
-
-
-def _verification_summary(result: dict[str, Any]) -> dict[str, Any]:
-    summary = {
-        "status": str(result.get("status") or "error"),
-        "message": str(result.get("message") or ""),
-        "checked_at": utc_now(),
-    }
-    if result.get("warnings"):
-        summary["warnings"] = list(result["warnings"])
-    return summary
-
-
-def _repository_registration_checks(
-    record: dict[str, Any], *, create_bucket: bool = False
-) -> dict[str, Any] | None:
-    repo_type = str(record.get("type") or "")
-    if is_file_repository(record):
-        return _with_session_lock_check(
-            _with_share_account(_verify_local_repository(record, check_backups=False), record), record
-        )
-    if repo_type != "s3":
-        return None
-    config = extract_s3_config(record)
-    if immutability_is_enabled(normalize_immutability_config(config.get("immutability"))):
-        checks, error = s3_probes._s3_format_checks(config)
-        if error is not None:
-            return {"status": "error", "checks": checks, "message": error}
-        return {"status": "success", "checks": checks, "message": "S3 endpoint is reachable"}
-    checks, error = s3_probes._s3_connectivity_checks(config, create_bucket=create_bucket)
-    if error is not None:
-        return {"status": "error", "checks": checks, "message": error}
-    return {
-        "status": "success",
-        "checks": checks,
-        "message": "S3 repository is available; immutability: disabled, backups stay deletable",
-    }
-
-
-def _with_share_account(result: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
-    if result.get("status") != "success":
-        return result
-    from python.srv.plugins.hyperv.hyperv import check_share_account
-
-    account = check_share_account(record)
-    if account is None:
-        return result
-    checked = {**result, "checks": [*(result.get("checks") or []), account]}
-    if account["status"] == "failed":
-        return {**checked, "status": "error", "message": account["message"]}
-    if account["status"] == "warning":
-        checked["warnings"] = [*(result.get("warnings") or []), account["message"]]
-        checked["message"] = f"{result.get('message')}. Warning: {account['message']}"
-    return checked
-
-
-def _with_session_lock_check(result: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
-    """In lock mode, the probe of the share that proves sessions can be opened and locked; a probe that fails fails
-    the result, and one that passes leaves the accounts' SIDs in lock_sids for the caller to keep."""
-    if result.get("status") != "success":
-        return result
-    check = session_lock.check_share(record)
-    if check is None:
-        return result
-    sids = check.pop("sids", None)
-    checked = {**result, "checks": [*(result.get("checks") or []), check]}
-    if check["status"] == "failed":
-        return {**checked, "status": "error", "message": check["message"]}
-    if check["status"] == "warning":
-        checked["warnings"] = [*(result.get("warnings") or []), check["message"]]
-        checked["message"] = f"{result.get('message')}. Warning: {check['message']}"
-    if sids:
-        checked["lock_sids"] = session_lock.stored_sids(record, sids)
-    return checked
-
-
-def _assert_bucket_creation_is_sensible(record: dict[str, Any], *, create_bucket: bool) -> None:
-    if not create_bucket or str(record.get("type") or "") != "s3":
-        return
-    config = extract_s3_config(record)
-    if not immutability_is_enabled(normalize_immutability_config(config.get("immutability"))):
-        return
-    raise api_error(
-        422,
-        "repository_bucket_cannot_be_created",
-        "Object Lock can only be turned on while a bucket is being created, and --create-bucket "
-        "cannot turn it on, so a bucket created that way could never hold immutable backups. Create "
-        "the bucket with Object Lock enabled first, then add the repository without --create-bucket.",
-        bucket=config.get("bucket"),
-    )
-
-
-def _assert_repository_is_usable(
-    record: dict[str, Any], *, create_bucket: bool = False
-) -> dict[str, Any] | None:
-    _assert_bucket_creation_is_sensible(record, create_bucket=create_bucket)
-    result = _repository_registration_checks(record, create_bucket=create_bucket)
-    if result is None:
-        return None
-    if result.get("lock_sids"):
-        record["metadata"] = {**(record.get("metadata") or {}), "lock_sids": result.pop("lock_sids")}
-    if str(result.get("status") or "") != "success":
-        raise api_error(
-            422,
-            "repository_validation_failed",
-            str(result.get("message") or "Repository cannot be used for backups"),
-            checks=result.get("checks") or [],
-        )
-    return _verification_summary(result)
-
-
 def verify_repository(record_id: str) -> dict[str, Any]:
     repository = common._find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
     failure = mount_if_managed(repository)
@@ -2402,10 +1776,10 @@ def verify_repository(record_id: str) -> dict[str, Any]:
     if failure:
         result = {"status": "error", "checks": [{"name": "mounted", "status": "failed"}], "message": failure}
     else:
-        narrowed = narrow_repository_folder(repository)
-        result = _repository_verification_result(repository)
+        narrowed = repository_checks.narrow_repository_folder(repository)
+        result = repository_checks._repository_verification_result(repository)
     stored = common._json_clone(repository)
-    stored["last_verify"] = _verification_summary(result)
+    stored["last_verify"] = repository_checks._verification_summary(result)
     if result.get("lock_sids"):
         stored["metadata"] = {**(stored.get("metadata") or {}), "lock_sids": result.pop("lock_sids")}
     persist_repository(stored)
@@ -2423,9 +1797,9 @@ def verify_repository(record_id: str) -> dict[str, Any]:
 def rescan_repository(record_id: str) -> dict[str, Any]:
     repository = common._find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
     point_storage._ensure_share_mounted(repository)
-    narrowed = narrow_repository_folder(repository)
+    narrowed = repository_checks.narrow_repository_folder(repository)
     warnings = [narrowed] if narrowed else []
-    reconciled = reconcile_repository_points(repository)
+    reconciled = chain_retention.reconcile_repository_points(repository)
     updated = common._json_clone(repository)
     metadata = dict(updated.get("metadata") if isinstance(updated.get("metadata"), dict) else {})
     metadata["last_scan_at"] = utc_now()
@@ -2443,13 +1817,13 @@ def rescan_repository(record_id: str) -> dict[str, Any]:
         "restore_points": reconciled,
     }
     try:
-        unknown = sessions_not_in_catalog(repository)
+        unknown = chain_import.sessions_not_in_catalog(repository)
     except ApiError as exc:
         LOGGER.warning("Could not list the sessions of repository %s: %s", repository.get("name"), exc.message)
         warnings.append(f"Backup sessions the catalog does not know were not counted. {exc.message}")
         unknown = []
     if unknown:
-        _, where = _import_location(repository, "")
+        _, where = chain_import._import_location(repository, "")
         result["sessions_not_in_catalog"] = len(unknown)
         result["import_hint"] = (
             f"{len(unknown)} backup session folder(s) under {where} are not in the catalog; "
@@ -3800,2665 +3174,6 @@ def bind_backup_parent(task: dict[str, Any]) -> dict[str, Any]:
     return task
 
 
-def _missing_ancestor(point: dict[str, Any], by_id: dict[str, dict[str, Any]], gone: set[str], unknown: set[str]) -> str | None:
-    seen: set[str] = set()
-    parent_id = str(point.get("parent_point_id") or "")
-    while parent_id and parent_id in by_id and parent_id not in seen:
-        if parent_id in gone:
-            return parent_id
-        if parent_id in unknown:
-            return None
-        seen.add(parent_id)
-        parent_id = str(by_id[parent_id].get("parent_point_id") or "")
-    return ""
-
-
-def reconcile_repository_points(repository: dict[str, Any]) -> dict[str, int]:
-    repository_id = str(repository.get("id") or "")
-    listings: dict[str, set[str] | None] = {}
-    summary = {"checked": 0, "marked_missing": 0, "marked_chain_broken": 0, "restored": 0, "unreadable": 0}
-    points = [
-        point
-        for point in (point_records.normalize_backup_point(record) for record in catalog_records(BACKUPS))
-        if str(point.get("repository_id") or "") == repository_id
-    ]
-    gone: set[str] = set()
-    unknown: set[str] = set()
-    present: list[dict[str, Any]] = []
-    for point in points:
-        point_id = str(point.get("id") or "")
-        status = str(point.get("status") or "available")
-        if status in POINTS_LEAVING:
-            continue
-        locations = point_storage._point_artifact_locations(point)
-        if not locations:
-            if status == POINT_MISSING:
-                gone.add(point_id)
-            continue
-        summary["checked"] += 1
-        absent = False
-        unreadable = False
-        for abr_path, backup_name in locations:
-            if abr_path not in listings:
-                listings[abr_path] = point_storage._stored_backup_names(repository, abr_path)
-            names = listings[abr_path]
-            if names is None:
-                unreadable = True
-            elif backup_name not in names:
-                absent = True
-        if unreadable:
-            summary["unreadable"] += 1
-            unknown.add(point_id)
-            continue
-        if not absent:
-            present.append(point)
-            continue
-        gone.add(point_id)
-        if status != POINT_MISSING:
-            point["status"] = POINT_MISSING
-            point.pop("missing_ancestor_id", None)
-            persist_backup(point)
-            summary["marked_missing"] += 1
-            LOGGER.warning(
-                "Restore point has no stored data left; marking it missing: point=%s repository=%s",
-                point_id,
-                repository_id,
-            )
-    by_id = {str(point.get("id") or ""): point for point in points}
-    for point in present:
-        status = str(point.get("status") or "available")
-        ancestor = _missing_ancestor(point, by_id, gone, unknown)
-        if ancestor is None:
-            continue
-        if ancestor:
-            if status == POINT_CHAIN_BROKEN and point.get("missing_ancestor_id") == ancestor:
-                continue
-            point["status"] = POINT_CHAIN_BROKEN
-            point["missing_ancestor_id"] = ancestor
-            persist_backup(point)
-            summary["marked_chain_broken"] += 1
-            LOGGER.warning(
-                "Restore point builds on a restore point with no stored data left; marking its chain broken: "
-                "point=%s missing=%s repository=%s",
-                point.get("id"),
-                ancestor,
-                repository_id,
-            )
-        elif status in {POINT_MISSING, POINT_CHAIN_BROKEN}:
-            point["status"] = "available"
-            point.pop("missing_ancestor_id", None)
-            persist_backup(point)
-            summary["restored"] += 1
-    return summary
-
-
-def _retention_dates(points: list[dict[str, Any]]) -> dict[str, datetime]:
-    by_id = {str(point.get("id") or ""): point for point in points}
-    descendants = point_records._descendant_ids(points)
-    dates: dict[str, datetime] = {}
-    for point_id, point in by_id.items():
-        candidates = [server_time._parse_dt(restore_point_taken_at(point))]
-        for child_id in descendants.get(point_id, set()):
-            child = by_id.get(child_id)
-            if child is not None:
-                candidates.append(server_time._parse_dt(restore_point_taken_at(child)))
-        dates[point_id] = min(candidates)
-    return dates
-
-
-def _keep_points_others_still_need(
-    to_delete: list[dict[str, Any]],
-    points: list[dict[str, Any]],
-    *,
-    job_id: str,
-) -> list[dict[str, Any]]:
-    delete_ids = {str(point.get("id") or "") for point in to_delete}
-    if not delete_ids:
-        return to_delete
-    descendants = point_records._descendant_ids(points)
-    needed = {
-        point_id
-        for point_id in delete_ids
-        if any(child_id not in delete_ids for child_id in descendants.get(point_id, set()))
-    }
-    if not needed:
-        return to_delete
-    for point_id in sorted(needed):
-        LOGGER.warning(
-            "Retention kept expired restore point %s of job %s: a restore point that chains onto it is "
-            "not expired. Its dates do not follow its chain, which happens when the server clock was "
-            "ahead while it was written.",
-            point_id,
-            job_id,
-        )
-    return [point for point in to_delete if str(point.get("id") or "") not in needed]
-
-
-def chain_clock_anomalies(chain_id: str) -> list[dict[str, Any]]:
-    points = list(point_records.grouped_backup_points().get(str(chain_id or ""), []))
-    if not points:
-        return []
-    now = server_time._now_utc()
-    by_id = {str(point.get("id") or ""): point for point in points}
-    anomalies: list[dict[str, Any]] = []
-    for point in points:
-        point_id = str(point.get("id") or "")
-        created = server_time._parse_dt(point.get("created_at"))
-        if created - now > CLOCK_SKEW_TOLERANCE:
-            anomalies.append(
-                {
-                    "kind": "ahead_of_server_clock",
-                    "point_id": point_id,
-                    "created_at": str(point.get("created_at") or ""),
-                    "server_time": now.isoformat(),
-                }
-            )
-        parent = by_id.get(str(point.get("parent_point_id") or ""))
-        if parent is None:
-            continue
-        parent_created = server_time._parse_dt(parent.get("created_at"))
-        if parent_created - created > CLOCK_SKEW_TOLERANCE:
-            anomalies.append(
-                {
-                    "kind": "older_than_its_parent",
-                    "point_id": point_id,
-                    "created_at": str(point.get("created_at") or ""),
-                    "parent_point_id": str(parent.get("id") or ""),
-                    "parent_created_at": str(parent.get("created_at") or ""),
-                }
-            )
-    return anomalies
-
-
-_RETENTION_LOCK_REPORTED: set[str] = set()
-
-
-def _point_object_lock(point: dict[str, Any], now: datetime) -> tuple[str, str] | None:
-    repository = REPOSITORIES.get(str(point.get("repository_id") or ""))
-    if not isinstance(repository, dict) or not is_s3_repository(repository):
-        return None
-    stored_expiry = str(point.get("immutability_expires_at") or "").strip()
-    try:
-        stored_until = server_time._parse_dt(stored_expiry) if stored_expiry else None
-    except (TypeError, ValueError):
-        stored_until = None
-    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-    disk = next(
-        (
-            item
-            for item in artifact.get("disks") or []
-            if isinstance(item, dict) and item.get("abr_path") and item.get("abr_backup_name")
-        ),
-        None,
-    )
-    if disk is not None:
-        try:
-            info = read_storage_backup_info(repository, str(disk["abr_path"]), str(disk["abr_backup_name"]), timeout=60)
-        except StorageToolError:
-            LOGGER.debug("Could not read the Object Lock of restore point %s before retention", point.get("id"), exc_info=True)
-        else:
-            days_left = int(info.get("retention_days") or 0) if isinstance(info, dict) else 0
-            if isinstance(info, dict) and str(info.get("immutability") or "none") != "none" and days_left > 0:
-                if stored_until is not None and stored_until > now:
-                    return stored_expiry, f"for {days_left} more day(s)"
-                return (now + timedelta(days=days_left)).replace(microsecond=0).isoformat(), f"for {days_left} more day(s)"
-            return None
-    if stored_until is not None and stored_until > now:
-        return stored_expiry, f"until {stored_expiry}"
-    return None
-
-
-def new_retention_report(job: dict[str, Any], vm_id: str, repository_id: str | None) -> dict[str, Any]:
-    return {
-        "job_id": str(job.get("id") or ""),
-        "vm_id": vm_id,
-        "vm_name": None,
-        "repository_id": repository_id,
-        "points": 0,
-        "removed": [],
-        "held": [],
-        "failed": [],
-        "kept_for_chain": [],
-        "kept_min_fulls": [],
-        "skipped_reason": None,
-        "clock_blocked": None,
-    }
-
-
-def _store_gfs_marks(point: dict[str, Any]) -> None:
-    marks = {"gfs_marks": point.get("gfs_marks"), "gfs_protected": point.get("gfs_protected")}
-    with CATALOG_LOCK:
-        current = BACKUPS.get(str(point.get("id") or ""))
-        if current is None or all(current.get(key) == value for key, value in marks.items()):
-            return
-        persist_backup({**current, **marks})
-
-
-def apply_retention_to_chain(
-    job: dict[str, Any],
-    *,
-    vm_id: str,
-    repository_id: str | None,
-    report: dict[str, Any] | None = None,
-    dry_run: bool = False,
-) -> list[dict[str, Any]]:
-    """Remove the restore points of one chain that the job's retention lets go.
-
-    A segment (a full and the incrementals on it) only goes once every point in
-    it has expired and none is kept by GFS, newest point first, so what is left
-    always restores. A point whose data is still under Object Lock is not even
-    tried: it is reported as held, and so are the older points it depends on.
-
-    ``report``, when given, is filled with what happened (or, with
-    ``dry_run``, what would happen) point by point.
-    """
-    failures: list[dict[str, Any]] = []
-    if report is None:
-        report = new_retention_report(job, vm_id, repository_id)
-    points = point_records._points_for_job_vm_repo(str(job["id"]), vm_id, repository_id)
-    report["points"] = len(points)
-    if not points:
-        return failures
-    report["vm_name"] = points[-1].get("vm_name")
-    if job_records.recovered_job_unconfirmed(job):
-        report["skipped_reason"] = (
-            f"the job was recreated {job_records._recovered_from(job)} and its retention is not confirmed yet; its "
-            "restore points are kept until an admin enables it"
-        )
-        return failures
-    reading = replication_service.sessions_reading(str(job["id"]), vm_id)
-    if reading:
-        report["skipped_reason"] = (
-            f"replication session {reading[0]['id']} is reading this chain; its expired restore points go once that "
-            "run has finished"
-        )
-        return failures
-    restoring = _sessions_reading_chain(points)
-    if restoring:
-        reader = restoring[0]
-        until = "that restore has finished" if reader.get("task_type") == "restore" else "that session is closed"
-        report["skipped_reason"] = (
-            f"{CHAIN_READER_TYPES[str(reader.get('task_type'))].lower()} {reader['id']} is reading this chain; its "
-            f"expired restore points go once {until}"
-        )
-        return failures
-    unmounted = point_storage._point_repository_unmounted(points[-1])
-    if unmounted:
-        report["skipped_reason"] = unmounted
-        report["repository_unavailable"] = unmounted
-        LOGGER.warning(
-            "Retention deleted nothing for job %s, VM %s in repository %s: %s",
-            job.get("id"),
-            report.get("vm_name") or vm_id,
-            repository_id,
-            unmounted,
-        )
-        return failures
-    clock_block = clock_guard.retention_block()
-    report["clock_blocked"] = clock_block
-    if clock_block and not dry_run:
-        report["skipped_reason"] = clock_block
-        LOGGER.warning(
-            "Retention deleted nothing for job %s, VM %s in repository %s: %s",
-            job.get("id"),
-            report.get("vm_name") or vm_id,
-            repository_id,
-            clock_block,
-        )
-        return failures
-    now = server_time._now_utc()
-    retention_days = int(job.get("retention_days") or 0)
-    cutoff = now - timedelta(days=retention_days)
-    point_records._apply_gfs_marks(points, dict(job.get("gfs") or {}), kept_before=cutoff)
-    retention_dates = _retention_dates(points)
-
-    def expired(point: dict[str, Any]) -> bool:
-        return retention_dates[str(point.get("id") or "")] < cutoff
-
-    def keep(point: dict[str, Any]) -> None:
-        if not dry_run:
-            _store_gfs_marks(point)
-
-    to_delete: list[dict[str, Any]] = []
-    for segment in point_records._segment_points(points):
-        full_point = segment[0]
-        other_points = segment[1:]
-        expired_flags = [expired(point) for point in segment]
-        all_expired = all(expired_flags)
-        if full_point.get("gfs_protected"):
-            if other_points and all(expired(point) and not point.get("gfs_protected") for point in other_points):
-                to_delete.extend(other_points)
-            continue
-        if all_expired and not any(point.get("gfs_protected") for point in segment):
-            to_delete.extend(segment)
-    min_fulls = job_records.stored_retention_min_fulls(job)
-    newest_segments = point_records._segment_points(points)[-min_fulls:] if min_fulls > 0 else []
-    newest_fulls = {point["id"] for segment in newest_segments for point in segment}
-    floor_kept = [point for point in to_delete if point["id"] in newest_fulls]
-    if floor_kept:
-        report["kept_min_fulls"] = [str(point.get("id") or "") for point in floor_kept]
-        to_delete = [point for point in to_delete if point["id"] not in newest_fulls]
-        LOGGER.info(
-            "Retention keeps %d expired restore point(s) of job %s, VM %s, repository %s: they belong to the "
-            "newest %d full backup(s) of the chain, which the job keeps whatever their age (retention-min-fulls)",
-            len(floor_kept),
-            job.get("id"),
-            report.get("vm_name") or vm_id,
-            repository_id,
-            min_fulls,
-        )
-    to_delete = _keep_points_others_still_need(to_delete, points, job_id=str(job.get("id") or ""))
-    if not to_delete:
-        for point in points:
-            keep(point)
-        return failures
-    delete_ids = {point["id"] for point in to_delete}
-    removed_points: list[dict[str, Any]] = []
-    for segment in point_records._segment_points(points):
-        segment_to_delete = [point for point in segment if point["id"] in delete_ids]
-        if not segment_to_delete:
-            for point in segment:
-                keep(point)
-            continue
-
-        blocked = False
-        for point in reversed(segment_to_delete):
-            point_id = str(point.get("id") or "")
-            if blocked:
-                report["kept_for_chain"].append(point_id)
-                keep(point)
-                continue
-            held = _point_object_lock(point, now)
-            if held:
-                until, remaining = held
-                if point_id not in _RETENTION_LOCK_REPORTED:
-                    _RETENTION_LOCK_REPORTED.add(point_id)
-                    LOGGER.info(
-                        "Retention keeps expired restore point %s of job %s while Object Lock holds it %s; "
-                        "it is removed on the first pass after the lock expires",
-                        point_id,
-                        job.get("id"),
-                        remaining,
-                    )
-                report["held"].append({"point_id": point_id, "until": until})
-                keep(point)
-                blocked = True
-                continue
-            if dry_run:
-                report["removed"].append(point_id)
-                continue
-            _mark_for_deletion([point_id])
-            if point_storage._delete_backup_artifacts_from_point(point):
-                delete_backup(point["id"])
-                removed_points.append(point)
-                _RETENTION_LOCK_REPORTED.discard(point_id)
-                report["removed"].append(point_id)
-                LOGGER.info(
-                    "Retention removed restore point %s (%s, created %s) of job %s, VM %s, repository %s: "
-                    "it and the points that chain onto it are older than the job's retention of %d day(s) "
-                    "(cutoff %s, server time %s)",
-                    point_id,
-                    point.get("execution_type") or "unknown",
-                    point.get("created_at"),
-                    job.get("id"),
-                    report.get("vm_name") or vm_id,
-                    repository_id,
-                    retention_days,
-                    cutoff.isoformat(timespec="seconds"),
-                    now.isoformat(timespec="seconds"),
-                )
-            else:
-                LOGGER.error(
-                    "Retention failed to delete backup artifacts; keeping catalog entry for retry: "
-                    "point=%s job=%s vm=%s repository=%s",
-                    point.get("id"),
-                    job.get("id"),
-                    vm_id,
-                    repository_id,
-                )
-                failures.append(
-                    {
-                        "point_id": point_id,
-                        "job_id": str(job.get("id") or ""),
-                        "vm_id": vm_id,
-                        "repository_id": repository_id,
-                    }
-                )
-                report["failed"].append(point_id)
-                _unmark_for_deletion(point)
-                keep(point)
-                blocked = True
-        for point in segment:
-            if point["id"] not in delete_ids:
-                keep(point)
-    _remove_emptied_point_folders(removed_points)
-    LOGGER.info(
-        "Retention%s for job %s, %s VM %s (%s) in repository %s: %d restore point(s), %s %d, "
-        "held by Object Lock %d, kept for their chain %d, failed %d",
-        " preview" if dry_run else "",
-        job.get("id"),
-        str(points[-1].get("hypervisor_kind") or "unknown") if points else "unknown",
-        report.get("vm_name") or vm_id,
-        vm_id,
-        repository_id,
-        len(points),
-        "would remove" if dry_run else "removed",
-        len(report["removed"]),
-        len(report["held"]),
-        len(report["kept_for_chain"]),
-        len(report["failed"]),
-    )
-    return failures
-
-
-def _job_chains(job_id: str) -> list[tuple[str, str | None]]:
-    chains: dict[tuple[str, str | None], None] = {}
-    for point in point_records.normalized_backup_points():
-        if str(point.get("job_id") or "") != job_id:
-            continue
-        chains[(str(point.get("vm_id") or ""), point.get("repository_id") or None)] = None
-    return list(chains)
-
-
-def run_job_retention(job_id: str, *, dry_run: bool = False) -> dict[str, Any]:
-    """Apply (or preview) a backup job's retention to every chain it wrote.
-
-    Retention also runs after each backup, for that backup's own chain; this
-    covers all of them at once, including VMs that have since left the job.
-    A chain with a backup of the same VM in flight is skipped, so that the
-    point the running backup chains onto cannot go from under it.
-    """
-    job = job_records.resolve_job(record_id=job_id)
-    common._ensure(
-        job.get("job_type") in BACKUP_KEEPING_JOB_TYPES,
-        422,
-        "invalid_job",
-        "Retention applies to backup and backup copy jobs; a replication job keeps no restore points of its own",
-    )
-    busy_vms = {
-        str(task.get("resource_external_id") or "")
-        for task in catalog_records(TASKS)
-        if str(task.get("job_id") or "") == str(job["id"])
-        and common._session_state(task) in {"queued", "running", "stopping"}
-    }
-    chains = []
-    for vm_id, repository_id in _job_chains(str(job["id"])):
-        report = new_retention_report(job, vm_id, repository_id)
-        if vm_id in busy_vms:
-            report["skipped_reason"] = "a backup of this VM is running"
-            report["points"] = len(point_records._points_for_job_vm_repo(str(job["id"]), vm_id, repository_id))
-        else:
-            apply_retention_to_chain(job, vm_id=vm_id, repository_id=repository_id, report=report, dry_run=dry_run)
-        report["repository_name"] = common._repository_name_for(str(repository_id or "")) if repository_id else None
-        report["kept"] = report["points"] - len(report["removed"])
-        chains.append(report)
-    summary = {
-        "chains": len(chains),
-        "points": sum(item["points"] for item in chains),
-        "removed": sum(len(item["removed"]) for item in chains),
-        "held": sum(len(item["held"]) for item in chains),
-        "kept_min_fulls": sum(len(item["kept_min_fulls"]) for item in chains),
-        "failed": sum(len(item["failed"]) for item in chains),
-        "skipped": sum(1 for item in chains if item["skipped_reason"]),
-        "unavailable": sum(1 for item in chains if item.get("repository_unavailable")),
-    }
-    return {
-        "job_id": str(job["id"]),
-        "job_name": str(job.get("name") or ""),
-        "dry_run": bool(dry_run),
-        "clock_blocked": clock_guard.retention_block(),
-        "retention_days": int(job.get("retention_days") or 0),
-        "retention_min_fulls": job_records.stored_retention_min_fulls(job),
-        "gfs": dict(job.get("gfs") or {}),
-        "summary": summary,
-        "chains": chains,
-        "ran_at": utc_now(),
-    }
-
-
-def _chain_name(points: list[dict[str, Any]]) -> str:
-    latest = points[-1]
-    return f"{latest.get('job_name') or latest.get('job_id') or 'Unknown Job'} / {latest.get('vm_name') or latest.get('vm_id') or 'Unknown VM'} / {latest.get('repository_name') or 'Unknown Repo'}"
-
-
-def backup_chain_to_dto(points: list[dict[str, Any]]) -> dict[str, Any]:
-    latest = points[-1]
-    in_use = [point for point in points if not deleted_backups.in_bin(point)]
-    shown = in_use[-1] if in_use else latest
-    unhealthy = next(
-        (point for point in in_use if _normalize_backup_health(point.get("status")) == "invalid" and not _corrupt_behind(point, shown)),
-        None,
-    )
-    restore_points = [
-        {
-            "id": point["id"],
-            "created_at": point.get("created_at"),
-            "taken_at": restore_point_taken_at(point),
-            "copied_at": restore_point_copied_at(point),
-            "execution_type": point.get("execution_type"),
-            "execution_reason": point.get("execution_reason"),
-            "gfs_marks": point.get("gfs_marks"),
-            "gfs_protected": point.get("gfs_protected"),
-            "immutability_expires_at": point.get("immutability_expires_at"),
-            "session_lock": point.get("session_lock") if isinstance(point.get("session_lock"), dict) else None,
-            "parent_point_id": point.get("parent_point_id"),
-            "status": point.get("status"),
-            "corruption": point.get("corruption") if point.get("status") == POINT_CORRUPT and isinstance(point.get("corruption"), dict) else None,
-            "deletion_requested_at": point.get("deletion_requested_at"),
-            "deleted_at": point.get("deleted_at"),
-            "deleted_by": point.get("deleted_by"),
-            "purge_after": point.get("purge_after"),
-            "vm_id": point.get("vm_id"),
-            "vm_name": point.get("vm_name"),
-            "repository_id": point.get("repository_id"),
-            "repository_name": point.get("repository_name"),
-            "repository_type": point.get("repository_type"),
-            "size_bytes": point_records._restore_point_size_bytes(point),
-            # The uncompressed data behind the stored bytes, and what fraction
-            # of it the repository actually holds -- both straight from what
-            # the mover counted, absent on points written before it reported.
-            "logical_size_bytes": point.get("logical_size_bytes"),
-            "compression_ratio": point.get("compression_ratio"),
-            "compression_level": point.get("compression_level"),
-            "encryption_enabled": point.get("encryption_enabled"),
-            "consistency": point.get("consistency"),
-            "consistency_reason": point.get("consistency_reason"),
-            "skipped_disks": point_records._restore_point_artifact(point).get("skipped_disks") or [],
-            "copy_source": point.get("copy_source") if isinstance(point.get("copy_source"), dict) else None,
-            "session_id": (point.get("origin") or {}).get("task_id") if isinstance(point.get("origin"), dict) else None,
-            "session": point_records._restore_point_artifact(point).get("session"),
-            "server_id": point.get("server_id"),
-            "recovered": point.get("recovered") if isinstance(point.get("recovered"), dict) else None,
-            "details": point.get("details") if isinstance(point.get("details"), dict) else None,
-        }
-        for point in points
-    ]
-    return {
-        "id": latest["chain_id"],
-        "name": _chain_name(points),
-        "job": {"id": latest.get("job_id"), "name": latest.get("job_name")},
-        "vm": {"id": latest.get("vm_id"), "name": latest.get("vm_name")},
-        "inventory": {"id": latest.get("inventory_id"), "name": latest.get("inventory_name")},
-        "repository": {
-            "id": latest.get("repository_id"),
-            "name": latest.get("repository_name"),
-            "type": latest.get("repository_type"),
-        },
-        "status": (unhealthy or shown).get("status"),
-        "restore_point_count": len(points),
-        "created_at": points[0].get("created_at"),
-        "last_restore_point_at": latest.get("created_at"),
-        "latest_execution_type": latest.get("execution_type"),
-        "latest_execution_reason": latest.get("execution_reason"),
-        "gfs_protected": any(bool(point.get("gfs_protected")) for point in points),
-        "pending_deletion": _pending_deletion_summary(points),
-        "corrupt": _corruption_summary(points),
-        "recycle_bin": deleted_backups.bin_view(points),
-        "restore_points": restore_points,
-    }
-
-
-def _corrupt_behind(point: dict[str, Any], latest: dict[str, Any]) -> bool:
-    return point.get("status") == POINT_CORRUPT and latest.get("status") != POINT_CORRUPT
-
-
-def corrupt_point_message(point: dict[str, Any]) -> str:
-    corruption = point.get("corruption") if isinstance(point.get("corruption"), dict) else {}
-    found = f"{corruption.get('found_by') or 'verification'} on {corruption.get('found_at')}" if corruption.get("found_at") else "verification"
-    if corruption.get("kind") == "dependent":
-        return (
-            f"Restore point is not available for restore: it builds on restore point {corruption.get('damaged_point_id')}, "
-            f"whose data {found} found damaged. Restore an earlier point; the job's next run takes an active full"
-        )
-    return (
-        f"Restore point is not available for restore: {found} found its data damaged. Restore an earlier point; "
-        "the job's next run takes an active full"
-    )
-
-
-def _corruption_summary(points: list[dict[str, Any]]) -> dict[str, Any] | None:
-    marked = [point for point in points if point.get("status") == POINT_CORRUPT]
-    if not marked:
-        return None
-    damaged = [point for point in marked if (point.get("corruption") or {}).get("kind") == "damaged"]
-    found = [str((point.get("corruption") or {}).get("found_at") or "") for point in marked]
-    return {
-        "restore_point_count": len(marked),
-        "damaged_point_ids": [str(point.get("id") or "") for point in damaged],
-        "found_at": max(found) if any(found) else None,
-    }
-
-
-def _pending_deletion_summary(points: list[dict[str, Any]]) -> dict[str, Any] | None:
-    pending = [point for point in points if point.get("status") == POINT_DELETING]
-    if not pending:
-        return None
-    lock_dates = [
-        server_time._parse_dt(str(point.get("immutability_expires_at")))
-        for point in pending
-        if str(point.get("immutability_expires_at") or "").strip()
-    ]
-    requested = [str(point.get("deletion_requested_at")) for point in pending if point.get("deletion_requested_at")]
-    return {
-        "restore_point_count": len(pending),
-        "requested_at": min(requested) if requested else None,
-        "delete_after": max(lock_dates).isoformat() if lock_dates else None,
-    }
-
-
-def list_backup_chains(*, repo_name: str | None = None) -> list[dict[str, Any]]:
-    filtered = point_records.grouped_backup_points()
-    if repo_name:
-        lowered = repo_name.lower()
-        filtered = {
-            chain_id: points
-            for chain_id, points in filtered.items()
-            if any(str(point.get("repository_name") or "").lower() == lowered for point in points)
-        }
-    chains = [backup_chain_to_dto(points) for _chain_id, points in filtered.items()]
-    chains.sort(key=lambda item: (str(item.get("last_restore_point_at") or ""), str(item.get("id") or "")), reverse=True)
-    return chains
-
-
-def _normalize_backup_health(value: Any) -> str:
-    normalized = str(value or "unknown").strip().lower()
-    if normalized in {"available", "completed", "healthy", "success", "ok", "valid"}:
-        return "valid"
-    if normalized in {"warning", "degraded"}:
-        return "warning"
-    if normalized in {"missing", "chain_broken", "deleted", "failed", "corrupt", "invalid", "error", "unavailable"}:
-        return "invalid"
-    return "unknown"
-
-
-def _aggregate_backup_health(values: list[str]) -> str:
-    normalized_values = {_normalize_backup_health(value) for value in values if str(value or "").strip()}
-    if not normalized_values:
-        return "unknown"
-    if normalized_values == {"invalid"}:
-        return "invalid"
-    if "invalid" in normalized_values:
-        return "warning"
-    if "warning" in normalized_values:
-        return "warning"
-    if "valid" in normalized_values:
-        return "valid"
-    return "unknown"
-
-
-def _restore_disabled_reason_for_kind(kind: str) -> str:
-    if kind == "job":
-        return "Select a protected object, backup chain, or restore point to restore."
-    return "Select a protected object or restore point to restore."
-
-
-def _restore_candidate_from_point(point: dict[str, Any]) -> dict[str, Any] | None:
-    available = point_records._restore_point_is_available(point)
-    summary = {
-        "id": point.get("id"),
-        "created_at": point.get("created_at"),
-        "point_type": point_records._restore_point_type(point),
-        "status": point.get("status"),
-        "health": _normalize_backup_health(point.get("status")),
-        "available": available,
-    }
-    if not available:
-        return None
-    payload = {
-        "point_id": point.get("id"),
-        "backup": point.get("chain_id"),
-        "backup_id": point.get("chain_id"),
-        "restore_point_id": point.get("id"),
-        "repository_id": point.get("repository_id"),
-        "repository_name": point.get("repository_name"),
-        "repository_type": point.get("repository_type"),
-        "inventory_id": point.get("inventory_id"),
-        "inventory_name": point.get("inventory_name"),
-        "job_id": point.get("job_id"),
-        "job_name": point.get("job_name"),
-        "protected_object_id": point.get("vm_id"),
-        "protected_object_name": point.get("vm_name"),
-        "vm_id": point.get("vm_id"),
-        "vm_name": point.get("vm_name"),
-    }
-    return {
-        "point": point,
-        "summary": summary,
-        "payload": payload,
-    }
-
-
-def _new_backup_tree_node(
-    *,
-    node_id: str,
-    kind: str,
-    label: str,
-    repository_id: str | None = None,
-    repository_name: str | None = None,
-    inventory_id: str | None = None,
-    inventory_name: str | None = None,
-    job_id: str | None = None,
-    job_name: str | None = None,
-    protected_object_id: str | None = None,
-    protected_object_name: str | None = None,
-    backup_id: str | None = None,
-    backup_name: str | None = None,
-    restore_point_id: str | None = None,
-    timestamp: str | None = None,
-    health: str | None = None,
-    backup_type: str | None = None,
-    can_restore: bool = False,
-    disabled_reason: str | None = None,
-    restore_payload: dict[str, Any] | None = None,
-    latest_restore_point: dict[str, Any] | None = None,
-    restore_points_count: int = 0,
-) -> dict[str, Any]:
-    return {
-        "id": node_id,
-        "kind": kind,
-        "label": label,
-        "repository_id": repository_id,
-        "repository_name": repository_name,
-        "inventory_id": inventory_id,
-        "inventory_name": inventory_name,
-        "job_id": job_id,
-        "job_name": job_name,
-        "protected_object_id": protected_object_id,
-        "protected_object_name": protected_object_name,
-        "backup_id": backup_id,
-        "backup_name": backup_name,
-        "restore_point_id": restore_point_id,
-        "timestamp": timestamp,
-        "last_restore_point_at": timestamp,
-        "backup_type": backup_type,
-        "health": health or "unknown",
-        "restore_points_count": restore_points_count,
-        "can_restore": can_restore,
-        "disabled_reason": disabled_reason,
-        "restore_payload": restore_payload,
-        "latest_restore_point": latest_restore_point,
-        "children": [],
-        "_child_index": {},
-        "_restore_candidate": None,
-    }
-
-
-def _ensure_backup_tree_child(parent: dict[str, Any], key: str, factory: Callable[[], dict[str, Any]]) -> dict[str, Any]:
-    child_index = parent.setdefault("_child_index", {})
-    node = child_index.get(key)
-    if node is None:
-        node = factory()
-        child_index[key] = node
-        parent.setdefault("children", []).append(node)
-    return node
-
-
-def _finalize_backup_tree_node(node: dict[str, Any]) -> dict[str, Any]:
-    children = [_finalize_backup_tree_node(child) for child in node.get("children", [])]
-    children.sort(
-        key=lambda child: (
-            str(child.get("last_restore_point_at") or ""),
-            str(child.get("label") or "").lower(),
-            str(child.get("id") or ""),
-        ),
-        reverse=True,
-    )
-    node["children"] = children
-    node.pop("_child_index", None)
-
-    if node["kind"] == "restore_point":
-        return node
-
-    node["restore_points_count"] = sum(int(child.get("restore_points_count") or 0) for child in children)
-    node["last_restore_point_at"] = next(
-        (child.get("last_restore_point_at") for child in children if child.get("last_restore_point_at")),
-        None,
-    )
-    node["health"] = _aggregate_backup_health([str(child.get("health") or "") for child in children])
-
-    candidates = [child.get("_restore_candidate") for child in children if isinstance(child.get("_restore_candidate"), dict)]
-    if candidates:
-        latest_candidate = max(
-            candidates,
-            key=lambda candidate: common._sort_key(candidate["point"]),
-        )
-        node["_restore_candidate"] = latest_candidate
-        node["latest_restore_point"] = latest_candidate["summary"]
-    else:
-        node["_restore_candidate"] = None
-        node["latest_restore_point"] = None
-
-    if node["kind"] in {"backup_chain", "protected_object"}:
-        candidate = node.get("_restore_candidate")
-        if isinstance(candidate, dict):
-            node["can_restore"] = True
-            node["disabled_reason"] = None
-            node["restore_payload"] = candidate["payload"]
-        else:
-            node["can_restore"] = False
-            node["disabled_reason"] = "No valid restore points are available under this node."
-            node["restore_payload"] = None
-    else:
-        node["can_restore"] = False
-        node["disabled_reason"] = _restore_disabled_reason_for_kind(str(node.get("kind") or ""))
-        node["restore_payload"] = None
-
-    if node["kind"] in {"backup_chain", "protected_object"} and children:
-        point_types = {str(child.get("backup_type") or "") for child in children if child.get("backup_type")}
-        node["backup_type"] = "incremental" if "incremental" in point_types else "full" if point_types else None
-    else:
-        node["backup_type"] = None
-
-    return node
-
-
-def _strip_backup_tree_internal_keys(node: dict[str, Any]) -> dict[str, Any]:
-    node.pop("_child_index", None)
-    node.pop("_restore_candidate", None)
-    node["children"] = [_strip_backup_tree_internal_keys(child) for child in node.get("children", [])]
-    return node
-
-
-def list_backup_tree() -> list[dict[str, Any]]:
-    root = {"children": [], "_child_index": {}}
-    for chain in list_backup_chains():
-        restore_points = [
-            point_records.normalize_backup_point(point)
-            for point in chain.get("restore_points", [])
-            if isinstance(point, dict)
-        ]
-        if not restore_points:
-            continue
-
-        restore_points.sort(key=common._sort_key, reverse=True)
-        latest_point = restore_points[0]
-        repository_id = str(chain.get("repository", {}).get("id") or chain.get("repository_id") or latest_point.get("repository_id") or "") or None
-        repository_name = str(chain.get("repository", {}).get("name") or chain.get("repository_name") or latest_point.get("repository_name") or "") or None
-        inventory_id = str(chain.get("inventory", {}).get("id") or chain.get("inventory_id") or latest_point.get("inventory_id") or "") or None
-        inventory_name = str(chain.get("inventory", {}).get("name") or chain.get("inventory_name") or latest_point.get("inventory_name") or "") or None
-        job_id = str(chain.get("job", {}).get("id") or chain.get("job_id") or latest_point.get("job_id") or "") or None
-        job_name = str(chain.get("job", {}).get("name") or chain.get("job_name") or latest_point.get("job_name") or "") or None
-        protected_object_id = str(chain.get("vm", {}).get("id") or chain.get("vm_id") or latest_point.get("vm_id") or "") or None
-        protected_object_name = str(chain.get("vm", {}).get("name") or chain.get("vm_name") or latest_point.get("vm_name") or "") or None
-        backup_id = str(chain.get("id") or latest_point.get("chain_id") or "")
-        backup_name = str(chain.get("name") or "")
-        backup_type = "incremental" if any(point_records._restore_point_type(point) == "incremental" for point in restore_points) else "full"
-
-        repository_label = repository_name or repository_id or "Unassigned Repository"
-        inventory_label = inventory_name or inventory_id or "Unassigned Inventory"
-        job_label = job_name or job_id or "Unknown Job"
-        protected_object_label = protected_object_name or protected_object_id or "Unknown Protected Object"
-        chain_label = "Incremental chain" if backup_type == "incremental" else "Full chain" if backup_type == "full" else "Backup chain"
-
-        repository_node = _ensure_backup_tree_child(
-            root,
-            f"repository::{repository_id or repository_name or backup_id}",
-            lambda: _new_backup_tree_node(
-                node_id=f"repository::{repository_id or repository_name or backup_id}",
-                kind="repository",
-                label=repository_label,
-                repository_id=repository_id,
-                repository_name=repository_name or repository_label,
-            ),
-        )
-        inventory_node = _ensure_backup_tree_child(
-            repository_node,
-            f"inventory::{repository_id or repository_label}::{inventory_id or inventory_name or backup_id}",
-            lambda: _new_backup_tree_node(
-                node_id=f"inventory::{repository_id or repository_label}::{inventory_id or inventory_name or backup_id}",
-                kind="inventory",
-                label=inventory_label,
-                repository_id=repository_id,
-                repository_name=repository_name or repository_label,
-                inventory_id=inventory_id,
-                inventory_name=inventory_name or inventory_label,
-            ),
-        )
-        job_node = _ensure_backup_tree_child(
-            inventory_node,
-            f"job::{repository_id or repository_label}::{inventory_id or inventory_label}::{job_id or job_name or backup_id}",
-            lambda: _new_backup_tree_node(
-                node_id=f"job::{repository_id or repository_label}::{inventory_id or inventory_label}::{job_id or job_name or backup_id}",
-                kind="job",
-                label=job_label,
-                repository_id=repository_id,
-                repository_name=repository_name or repository_label,
-                inventory_id=inventory_id,
-                inventory_name=inventory_name or inventory_label,
-                job_id=job_id,
-                job_name=job_name or job_label,
-            ),
-        )
-        protected_object_node = _ensure_backup_tree_child(
-            job_node,
-            f"protected_object::{repository_id or repository_label}::{inventory_id or inventory_label}::{job_id or job_label}::{protected_object_id or protected_object_name or backup_id}",
-            lambda: _new_backup_tree_node(
-                node_id=f"protected_object::{repository_id or repository_label}::{inventory_id or inventory_label}::{job_id or job_label}::{protected_object_id or protected_object_name or backup_id}",
-                kind="protected_object",
-                label=protected_object_label,
-                repository_id=repository_id,
-                repository_name=repository_name or repository_label,
-                inventory_id=inventory_id,
-                inventory_name=inventory_name or inventory_label,
-                job_id=job_id,
-                job_name=job_name or job_label,
-                protected_object_id=protected_object_id,
-                protected_object_name=protected_object_name or protected_object_label,
-            ),
-        )
-        chain_node = _ensure_backup_tree_child(
-            protected_object_node,
-            f"backup_chain::{backup_id}",
-            lambda: _new_backup_tree_node(
-                node_id=f"backup_chain::{backup_id}",
-                kind="backup_chain",
-                label=chain_label,
-                repository_id=repository_id,
-                repository_name=repository_name or repository_label,
-                inventory_id=inventory_id,
-                inventory_name=inventory_name or inventory_label,
-                job_id=job_id,
-                job_name=job_name or job_label,
-                protected_object_id=protected_object_id,
-                protected_object_name=protected_object_name or protected_object_label,
-                backup_id=backup_id,
-                backup_name=backup_name or chain_label,
-            ),
-        )
-
-        chain_node["children"] = []
-        chain_node["_child_index"] = {}
-        for point in restore_points:
-            point_health = _normalize_backup_health(point.get("status"))
-            restore_candidate = _restore_candidate_from_point(point)
-            point_label = str(point.get("created_at") or point.get("id") or "Restore point")
-            point_node = _new_backup_tree_node(
-                node_id=f"restore_point::{point.get('id')}",
-                kind="restore_point",
-                label=point_label,
-                repository_id=repository_id,
-                repository_name=repository_name or repository_label,
-                inventory_id=inventory_id,
-                inventory_name=inventory_name or inventory_label,
-                job_id=job_id,
-                job_name=job_name or job_label,
-                protected_object_id=protected_object_id,
-                protected_object_name=protected_object_name or protected_object_label,
-                backup_id=backup_id,
-                backup_name=backup_name or chain_label,
-                restore_point_id=str(point.get("id") or ""),
-                timestamp=str(point.get("created_at") or "") or None,
-                health=point_health,
-                backup_type=point_records._restore_point_type(point),
-                can_restore=restore_candidate is not None,
-                disabled_reason=None if restore_candidate is not None else f"Restore point status is {point.get('status') or 'unavailable'}.",
-                restore_payload=restore_candidate["payload"] if restore_candidate is not None else None,
-                latest_restore_point=restore_candidate["summary"] if restore_candidate is not None else {
-                    "id": point.get("id"),
-                    "created_at": point.get("created_at"),
-                    "point_type": point_records._restore_point_type(point),
-                    "status": point.get("status"),
-                    "health": point_health,
-                    "available": False,
-                },
-                restore_points_count=1,
-            )
-            point_node["_restore_candidate"] = restore_candidate
-            chain_node["children"].append(point_node)
-
-    nodes = [_finalize_backup_tree_node(node) for node in root["children"]]
-    nodes.sort(
-        key=lambda node: (
-            str(node.get("last_restore_point_at") or ""),
-            str(node.get("label") or "").lower(),
-            str(node.get("id") or ""),
-        ),
-        reverse=True,
-    )
-    return [_strip_backup_tree_internal_keys(node) for node in nodes]
-
-
-def get_backup_chain(backup_id: str) -> dict[str, Any]:
-    chains = point_records.grouped_backup_points()
-    points = chains.get(backup_id)
-    if not points:
-        raise api_error(404, "backup_not_found", "Backup chain not found", backup_id=backup_id)
-    return backup_chain_to_dto(points)
-
-
-class _VerifyProgressTracker:
-    def __init__(self, total_items: int, on_change: Callable[[int], None] | None) -> None:
-        self._total = max(int(total_items), 1)
-        self._on_change = on_change
-        self._lock = threading.Lock()
-        self._item_percent: dict[int, int] = {}
-        self._published = 0
-
-    def report(self, item_index: int, percent: int) -> None:
-        bounded = max(0, min(100, int(percent)))
-        with self._lock:
-            if self._item_percent.get(item_index, 0) >= bounded:
-                return
-            self._item_percent[item_index] = bounded
-            overall = min(99, sum(self._item_percent.values()) // self._total)
-            if overall <= self._published:
-                return
-            self._published = overall
-            callback = self._on_change
-        if callback is not None:
-            callback(overall)
-
-    def finish_item(self, item_index: int) -> None:
-        self.report(item_index, 100)
-
-
-def verify_backup_chain(
-    backup_id: str,
-    *,
-    encryption_key: str | None = None,
-    progress_callback: Callable[[dict[str, Any]], None] | None = None,
-    should_cancel: Callable[[], bool] | None = None,
-    point_ids: set[str] | None = None,
-    session_id: str | None = None,
-    found_by: str = "backup verify",
-) -> dict[str, Any]:
-    points = point_records.grouped_backup_points().get(backup_id)
-    if not points:
-        raise api_error(404, "backup_not_found", "Backup chain not found", backup_id=backup_id)
-    if point_ids is not None:
-        points = [point for point in points if str(point.get("id") or "") in point_ids]
-
-    warnings: list[dict[str, Any]] = []
-    errors: list[dict[str, Any]] = []
-    work_items: list[tuple[dict[str, Any], dict[str, Any], str]] = []
-
-    for point in points:
-        if point.get("status") in POINTS_LEAVING:
-            warnings.append(
-                {
-                    "point_id": point["id"],
-                    "message": (
-                        f"Restore point is in the recycle bin until {point.get('purge_after')} and is not offered for restore, so it was not verified"
-                        if deleted_backups.in_bin(point)
-                        else "Restore point is waiting for deletion and is not offered for restore, so it was not verified"
-                    ),
-                }
-            )
-            continue
-        if point["execution_type"] == "Incremental" and not point.get("parent_point_id"):
-            warnings.append({"point_id": point["id"], "message": "Incremental restore point does not have a recorded parent"})
-
-        point_key = str(encryption_key or "").strip() or encryption_keys._resolve_restore_encryption_key(point) or ""
-        if not point_key and encryption_keys._point_is_encrypted(point):
-            errors.append(
-                {
-                    "point_id": point["id"],
-                    "disk_key": None,
-                    "message": (
-                        "Restore point is encrypted and no decryption key is available for it, so it cannot be "
-                        "restored; the data itself was not checked against a key"
-                    ),
-                }
-            )
-        artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-        for disk in artifact.get("disks", []):
-            if isinstance(disk, dict):
-                work_items.append((point, disk, point_key))
-
-    def _emit(progress: int, message: str) -> None:
-        if progress_callback is not None:
-            progress_callback({"progress": progress, "message": message})
-
-    total_items = len(work_items)
-    checked_artifacts = 0
-    canceled = False
-    outcomes: dict[str, list[dict[str, Any]]] = {}
-    _emit(0, f"Verifying {total_items} backup artifact(s)")
-
-    if work_items:
-        tracker = _VerifyProgressTracker(
-            total_items,
-            lambda overall: _emit(overall, f"Verifying backup artifacts: {overall}%"),
-        )
-        with ThreadPoolExecutor(max_workers=min(VERIFY_CONCURRENCY, total_items)) as pool:
-            futures = {
-                pool.submit(
-                    _verify_disk_artifact,
-                    point,
-                    disk,
-                    encryption_key=point_key,
-                    on_progress=_verify_artifact_progress_reporter(tracker, index),
-                ): (point, index)
-                for index, (point, disk, point_key) in enumerate(work_items)
-            }
-
-            for future in as_completed(futures):
-                point, index = futures[future]
-                tracker.finish_item(index)
-
-                if future.cancelled():
-                    continue
-                checked_artifacts += 1
-
-                try:
-                    result = future.result()
-                except Exception as exc:
-                    result = {"disk_key": None, "status": "failed", "message": str(exc)}
-                outcomes.setdefault(str(point["id"]), []).append(result)
-
-                if result["status"] != "ok":
-                    errors.append(
-                        {
-                            "point_id": point["id"],
-                            "disk_key": result.get("disk_key"),
-                            "message": result["message"],
-                            "damaged": result["status"] == "corrupt",
-                        }
-                    )
-
-                if not canceled and should_cancel is not None and should_cancel():
-                    canceled = True
-                    for pending in futures:
-                        pending.cancel()
-
-    if canceled:
-        result_state = "canceled"
-    elif errors:
-        result_state = "invalid"
-    elif warnings:
-        result_state = "warning"
-    else:
-        result_state = "valid"
-
-    report = {
-        "id": backup_id,
-        "result": result_state,
-        "warnings": warnings,
-        "errors": errors,
-        "checked_restore_points": sum(1 for point in points if point.get("status") not in POINTS_LEAVING),
-        "checked_artifacts": checked_artifacts,
-        "corrupt": apply_verify_marks(outcomes, session_id=session_id, found_by=found_by),
-    }
-    if canceled:
-        report["canceled"] = True
-    _emit(100, _verify_report_summary(report))
-    return report
-
-
-HEALTHY_POINT_STATUSES = {"available", "completed", "healthy"}
-
-
-def _damaged_ancestor(point: dict[str, Any], by_id: dict[str, dict[str, Any]], damaged: set[str]) -> str | None:
-    seen: set[str] = set()
-    parent_id = str(point.get("parent_point_id") or "")
-    while parent_id and parent_id in by_id and parent_id not in seen:
-        if parent_id in damaged:
-            return parent_id
-        seen.add(parent_id)
-        parent_id = str(by_id[parent_id].get("parent_point_id") or "")
-    return None
-
-
-def apply_verify_marks(
-    outcomes: dict[str, list[dict[str, Any]]],
-    *,
-    session_id: str | None,
-    found_by: str,
-) -> dict[str, list[str]]:
-    summary: dict[str, list[str]] = {"damaged": [], "dependent": [], "cleared": [], "corrupt_now": []}
-    if not outcomes:
-        return summary
-    now = utc_now()
-    chains = {
-        str(point.get("chain_id") or "")
-        for point in point_records.normalized_backup_points()
-        if str(point.get("id") or "") in outcomes
-    }
-    for chain_id in chains:
-        points = point_records.grouped_backup_points().get(chain_id, [])
-        by_id = {str(point.get("id") or ""): point for point in points}
-        cleared_by_check = {
-            point_id
-            for point_id, results in outcomes.items()
-            if point_id in by_id and results and all(result.get("status") == "ok" for result in results)
-        }
-        found: dict[str, dict[str, Any]] = {}
-        damaged: set[str] = set()
-        for point_id, point in by_id.items():
-            corrupt = [result for result in outcomes.get(point_id) or [] if result.get("status") == "corrupt"]
-            corruption = point.get("corruption") if isinstance(point.get("corruption"), dict) else {}
-            if corrupt:
-                found[point_id] = corrupt[0]
-                damaged.add(point_id)
-            elif point.get("status") == POINT_CORRUPT and corruption.get("kind") == "damaged" and point_id not in cleared_by_check:
-                damaged.add(point_id)
-        for point_id, point in by_id.items():
-            status = str(point.get("status") or "available")
-            corruption = point.get("corruption") if isinstance(point.get("corruption"), dict) else {}
-            if point_id in damaged:
-                if point_id not in found or (status not in HEALTHY_POINT_STATUSES and status != POINT_CORRUPT):
-                    continue
-                result = found[point_id]
-                point["status"] = POINT_CORRUPT
-                point["corruption"] = {
-                    "kind": "damaged",
-                    "found_at": now,
-                    "found_by": found_by,
-                    "session_id": session_id,
-                    "message": str(result.get("message") or ""),
-                    "corrupt_ranges": result.get("corrupt_ranges"),
-                    "data_ranges": result.get("data_ranges"),
-                }
-                persist_backup(point)
-                summary["damaged"].append(point_id)
-                LOGGER.warning(
-                    "Verification found damaged data in restore point %s of chain %s (%s); it and the restore points "
-                    "that build on it are marked corrupt and are not offered for restore",
-                    point_id,
-                    chain_id,
-                    condense_disk_tool_message(str(result.get("message") or "")) or "damaged data",
-                )
-                continue
-            ancestor = _damaged_ancestor(point, by_id, damaged)
-            if ancestor:
-                if status not in HEALTHY_POINT_STATUSES and status != POINT_CORRUPT:
-                    continue
-                if status == POINT_CORRUPT and corruption.get("damaged_point_id") == ancestor:
-                    continue
-                point["status"] = POINT_CORRUPT
-                point["corruption"] = {
-                    "kind": "dependent",
-                    "damaged_point_id": ancestor,
-                    "found_at": now,
-                    "found_by": found_by,
-                    "session_id": session_id,
-                }
-                persist_backup(point)
-                summary["dependent"].append(point_id)
-                continue
-            if status != POINT_CORRUPT:
-                continue
-            if corruption.get("kind") == "damaged" and point_id not in cleared_by_check:
-                continue
-            point["status"] = "available"
-            point["corruption"] = None
-            persist_backup(point)
-            summary["cleared"].append(point_id)
-            LOGGER.info("Verification found restore point %s of chain %s intact again; it is no longer marked corrupt", point_id, chain_id)
-        summary["corrupt_now"].extend(point_id for point_id, point in by_id.items() if point.get("status") == POINT_CORRUPT)
-    return summary
-
-
-def _verify_report_summary(report: dict[str, Any]) -> str:
-    checked = int(report.get("checked_artifacts") or 0)
-    if report.get("canceled"):
-        return f"Verification stopped after {checked} artifact(s)"
-    errors = report.get("errors") if isinstance(report.get("errors"), list) else []
-    if errors:
-        return f"{len(errors)} of {checked} backup artifact(s) failed verification"
-    warnings = report.get("warnings") if isinstance(report.get("warnings"), list) else []
-    suffix = f" with {len(warnings)} warning(s)" if warnings else ""
-    return f"Verified {checked} backup artifact(s) across {report.get('checked_restore_points')} restore point(s){suffix}"
-
-
-def _verify_artifact_progress_reporter(
-    tracker: _VerifyProgressTracker, item_index: int
-) -> Callable[[int, int], None]:
-    def _report(percent: int, _block_index: int) -> None:
-        tracker.report(item_index, percent)
-
-    return _report
-
-
-def _create_verify_session(
-    backup_id: str,
-    points: list[dict[str, Any]],
-    *,
-    job_id: str | None = None,
-    trigger: str | None = None,
-    scope: str | None = None,
-    run_id: str | None = None,
-) -> dict[str, Any]:
-    latest = points[-1] if points else {}
-    task = {
-        "id": str(uuid4()),
-        "job_id": job_id,
-        **({"trigger": trigger} if trigger else {}),
-        **({"run_id": run_id} if run_id else {}),
-        "task_type": "verify",
-        "hypervisor_id": None,
-        "resource_type": "virtual_machine",
-        "resource_external_id": latest.get("vm_id"),
-        "status": "running",
-        "parameters": {
-            "backup_id": backup_id,
-            "vm_name": str(latest.get("vm_name") or "").strip() or None,
-            "repository_id": latest.get("repository_id"),
-            "repository_name": latest.get("repository_name"),
-            "job_name": latest.get("job_name"),
-            **({"trigger": trigger} if trigger else {}),
-            **({"scope": scope} if scope else {}),
-        },
-        "result": {"progress": 0},
-        "created_at": utc_now(),
-        "updated_at": utc_now(),
-        "logs": [],
-    }
-    what = {
-        "newest_points": f"the newest restore point ({latest.get('id')}) and the points it builds on",
-        "whole_chains": "every restore point",
-    }.get(str(scope or ""), "")
-    session_records._append_task_log(
-        task,
-        level="info",
-        message=f"Started verification of backup {backup_id}" + (f": {what}, {trigger} run of its job's verify schedule" if what else ""),
-        component="session",
-    )
-    persist_task(task)
-    return task
-
-
-def _verify_session_cancel_requested(task_id: str) -> bool:
-    with TASK_LOCK:
-        task = TASKS.get(task_id)
-        return bool(task and task.get("cancel_requested"))
-
-
-def _run_verify_session(
-    backup_id: str,
-    task_id: str,
-    *,
-    encryption_key: str | None = None,
-    point_ids: set[str] | None = None,
-    found_by: str = "backup verify",
-) -> dict[str, Any]:
-    try:
-        report = verify_backup_chain(
-            backup_id,
-            encryption_key=encryption_key,
-            progress_callback=lambda update: session_records._update_session_result(
-                task_id,
-                {**update, "log_entry": False},
-            ),
-            should_cancel=lambda: _verify_session_cancel_requested(task_id),
-            point_ids=point_ids,
-            session_id=task_id,
-            found_by=found_by,
-        )
-    except ApiError as exc:
-        session_records._update_session_result(
-            task_id,
-            {"progress": 100, "message": str(exc.message), "finished_at": utc_now()},
-            status="failed",
-        )
-        raise
-    except Exception as exc:
-        LOGGER.exception("Verification of backup '%s' failed", backup_id)
-        session_records._update_session_result(
-            task_id,
-            {"progress": 100, "message": str(exc), "finished_at": utc_now()},
-            status="failed",
-        )
-        raise
-
-    if report.get("canceled"):
-        status = "stopped"
-    elif report["result"] == "invalid":
-        status = "failed"
-    else:
-        status = "completed"
-    session_records._update_session_result(
-        task_id,
-        {
-            "progress": 100,
-            "message": _verify_report_summary(report),
-            "verify": report,
-            "finished_at": utc_now(),
-        },
-        status=status,
-    )
-    from . import notification_detectors
-
-    notification_detectors.verify_finished(dict(TASKS.get(task_id) or {"id": task_id}), report)
-    return report
-
-
-_VERIFY_RUNS: set[str] = set()
-_VERIFY_RUNS_LOCK = threading.Lock()
-
-
-def job_verify_running(job_id: str) -> bool:
-    with _VERIFY_RUNS_LOCK:
-        return job_id in _VERIFY_RUNS
-
-
-def _job_verify_targets(job_id: str) -> list[tuple[str, list[dict[str, Any]]]]:
-    targets = []
-    for vm_id, repository_id in _job_chains(job_id):
-        chain_id = point_records._chain_id_for_point(job_id, vm_id, repository_id)
-        points = [point for point in point_records.grouped_backup_points().get(chain_id, []) if point.get("status") not in POINTS_LEAVING]
-        if points:
-            targets.append((chain_id, points))
-    return targets
-
-
-def _record_job_verify(job_id: str, run: dict[str, Any]) -> None:
-    with CATALOG_LOCK:
-        stored = JOBS.get(job_id)
-        if not stored:
-            return
-        fresh = dict(stored)
-        fresh["last_verify"] = {**run, "session_ids": list(run.get("session_ids") or [])}
-        persist_job(fresh)
-
-
-def run_job_verify(job_id: str, *, trigger: str = "schedule") -> dict[str, Any] | None:
-    job = job_records.resolve_job(record_id=job_id)
-    common._ensure(
-        job.get("job_type") in BACKUP_KEEPING_JOB_TYPES,
-        422,
-        "invalid_job",
-        f"{job.get('name')} keeps no restore points of its own to verify",
-    )
-    with _VERIFY_RUNS_LOCK:
-        if job_id in _VERIFY_RUNS:
-            return None
-        _VERIFY_RUNS.add(job_id)
-    try:
-        with CATALOG_LOCK:
-            fresh = dict(JOBS.get(job_id) or job)
-            run_number = int(fresh.get("verify_runs") or 0) + 1
-            every = int(fresh.get("verify_whole_chain_every") or DEFAULT_VERIFY_WHOLE_CHAIN_EVERY)
-            run = {
-                "id": str(uuid4()),
-                "run": run_number,
-                "scope": "whole_chains" if run_number % every == 0 else "newest_points",
-                "trigger": trigger,
-                "started_at": utc_now(),
-                "finished_at": None,
-                "result": "running",
-                "session_ids": [],
-            }
-            fresh["verify_runs"] = run_number
-            fresh["last_verify"] = dict(run)
-            persist_job(fresh)
-        threading.Thread(target=_run_job_verify, args=(job_id, run), name=f"job-verify-{job_id}", daemon=True).start()
-    except Exception:
-        with _VERIFY_RUNS_LOCK:
-            _VERIFY_RUNS.discard(job_id)
-        raise
-    LOGGER.info(
-        "Job %s starts verify run %d (%s, %s): %s",
-        job.get("name"),
-        run["run"],
-        run["scope"].replace("_", " "),
-        trigger,
-        "every restore point of each chain" if run["scope"] == "whole_chains" else "the newest restore point of each chain and the points it builds on",
-    )
-    return run
-
-
-def newest_restore_path(points: list[dict[str, Any]]) -> set[str]:
-    if not points:
-        return set()
-    by_id = {str(point.get("id") or ""): point for point in points}
-    path: list[str] = []
-    current: dict[str, Any] | None = points[-1]
-    while current is not None and str(current.get("id") or "") not in path:
-        path.append(str(current.get("id") or ""))
-        if current.get("full_backup") or str(current.get("execution_type") or "") != "Incremental":
-            return set(path)
-        current = by_id.get(str(current.get("parent_point_id") or ""))
-    fulls = [index for index, point in enumerate(points) if point.get("full_backup") or str(point.get("execution_type") or "") != "Incremental"]
-    return {str(point.get("id") or "") for point in points[fulls[-1] if fulls else 0 :]}
-
-
-def _run_job_verify(job_id: str, run: dict[str, Any]) -> None:
-    results: list[str] = []
-    try:
-        name = str((JOBS.get(job_id) or {}).get("name") or job_id)
-        for chain_id, points in _job_verify_targets(job_id):
-            point_ids = None if run["scope"] == "whole_chains" else newest_restore_path(points)
-            task = _create_verify_session(
-                chain_id, points, job_id=job_id, trigger=str(run["trigger"]), scope=str(run["scope"]), run_id=str(run["id"])
-            )
-            run["session_ids"].append(task["id"])
-            _record_job_verify(job_id, run)
-            audit_service.record_server_start(
-                function_id="backup.verify",
-                target=audit_service.target_from_path({"backup_id": chain_id}),
-                trigger=str(run["trigger"]),
-                session_ids=[task["id"]],
-                details={"job": audit_service.job_target(JOBS.get(job_id) or {"id": job_id})},
-            )
-            try:
-                report = _run_verify_session(
-                    chain_id, str(task["id"]), point_ids=point_ids, found_by=f"the verify schedule of job {name}"
-                )
-                results.append(str(report.get("result") or ""))
-            except Exception:
-                LOGGER.exception("Scheduled verify of chain %s of job %s failed", chain_id, name)
-                results.append("invalid")
-        if not results:
-            run["result"] = "nothing_to_verify"
-        elif "invalid" in results:
-            run["result"] = "failed"
-        elif "canceled" in results:
-            run["result"] = "stopped"
-        elif "warning" in results:
-            run["result"] = "warning"
-        else:
-            run["result"] = "success"
-    except Exception:
-        LOGGER.exception("Verify run %s of job %s failed", run.get("id"), job_id)
-        run["result"] = "failed"
-    finally:
-        run["finished_at"] = utc_now()
-        _record_job_verify(job_id, run)
-        with _VERIFY_RUNS_LOCK:
-            _VERIFY_RUNS.discard(job_id)
-        LOGGER.info("Verify run %d of job %s finished: %s", run.get("run"), job_id, run.get("result"))
-
-
-def verify_backup_chain_request(
-    backup_id: str, *, wait: bool = True, encryption_key: str | None = None
-) -> dict[str, Any]:
-    points = point_records.grouped_backup_points().get(backup_id)
-    if not points:
-        raise api_error(404, "backup_not_found", "Backup chain not found", backup_id=backup_id)
-
-    task = _create_verify_session(backup_id, points)
-    task_id = str(task["id"])
-
-    if wait:
-        report = _run_verify_session(backup_id, task_id, encryption_key=encryption_key)
-        return {**report, "session_id": task_id}
-
-    thread = threading.Thread(
-        target=_run_verify_session,
-        args=(backup_id, task_id),
-        kwargs={"encryption_key": encryption_key},
-        name=f"verify-{task_id}",
-        daemon=True,
-    )
-    thread.start()
-    return {
-        "id": backup_id,
-        "session_id": task_id,
-        "state": common._session_state(task),
-        "result": "running",
-        "checked_restore_points": 0,
-        "checked_artifacts": 0,
-        "warnings": [],
-        "errors": [],
-    }
-
-
-def _create_delete_session(backup_id: str, points: list[dict[str, Any]]) -> dict[str, Any]:
-    latest = points[-1] if points else {}
-    task = {
-        "id": str(uuid4()),
-        "job_id": None,
-        "task_type": "delete",
-        "hypervisor_id": None,
-        "resource_type": "virtual_machine",
-        "resource_external_id": latest.get("vm_id"),
-        "status": "running",
-        "parameters": {
-            "backup_id": backup_id,
-            "vm_name": str(latest.get("vm_name") or "").strip() or None,
-            "repository_id": latest.get("repository_id"),
-            "repository_name": latest.get("repository_name"),
-        },
-        "result": {"progress": 0},
-        "created_at": utc_now(),
-        "updated_at": utc_now(),
-        "logs": [],
-    }
-    session_records._append_task_log(task, level="info", message=f"Started deletion of backup {backup_id}", component="session")
-    persist_task(task)
-    return task
-
-
-def _run_delete_session(
-    backup_id: str,
-    task_id: str,
-    *,
-    segment_id: str | None,
-    force: bool,
-    permanently: bool = False,
-    user: str | None = None,
-    point_ids: set[str] | None = None,
-) -> dict[str, Any]:
-    try:
-        report = delete_backup_chain(
-            backup_id,
-            segment_id=segment_id,
-            force=force,
-            progress_callback=lambda update: session_records._update_session_result(task_id, {**update, "log_entry": False}),
-            permanently=permanently,
-            user=user,
-            point_ids=point_ids,
-        )
-    except ApiError as exc:
-        session_records._update_session_result(
-            task_id,
-            {"progress": 100, "message": str(exc.message), "finished_at": utc_now()},
-            status="failed",
-        )
-        raise
-    except Exception as exc:
-        LOGGER.exception("Deletion of backup '%s' failed", backup_id)
-        session_records._update_session_result(
-            task_id, {"progress": 100, "message": str(exc), "finished_at": utc_now()}, status="failed"
-        )
-        raise
-
-    session_records._update_session_result(
-        task_id,
-        {
-            "progress": 100,
-            "message": report.get("message") or "Backup chain deleted",
-            "finished_at": utc_now(),
-            "delete": report,
-        },
-        status="completed" if report.get("deleted") else "failed",
-    )
-    return report
-
-
-def _sessions_reading_chain(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The restore and file-level restore sessions that are active for a restore point of the chain these points
-    make up: the chain must keep its data until they have finished."""
-    point_ids = {str(point.get("id") or "") for point in points} - {""}
-    return [
-        task
-        for task in catalog_records(TASKS)
-        if isinstance(task, dict)
-        and str(task.get("task_type") or "") in CHAIN_READER_TYPES
-        and common._session_state(task) in _ACTIVE_SESSION_STATES
-        and str((task.get("parameters") if isinstance(task.get("parameters"), dict) else {}).get("point_id") or "")
-        in point_ids
-    ]
-
-
-def _ensure_chain_not_read(points: list[dict[str, Any]], backup_id: str, segment_id: str | None) -> None:
-    what = "segment" if segment_id is not None else "chain"
-    reading = replication_service.sessions_reading(str(points[0].get("job_id") or ""), str(points[0].get("vm_id") or ""))
-    common._ensure(
-        not reading,
-        409,
-        "backup_chain_in_use",
-        f"Replication session {reading[0]['id'] if reading else ''} is reading the restore points of this backup "
-        f"chain to update its replica; delete the {what} once that run has finished",
-        backup_id=backup_id,
-        session_id=reading[0]["id"] if reading else None,
-    )
-    restoring = _sessions_reading_chain(points)
-    if restoring:
-        reader = restoring[0]
-        until = "that restore has finished" if reader.get("task_type") == "restore" else "that session is closed"
-        raise api_error(
-            409,
-            "backup_chain_in_use",
-            f"{CHAIN_READER_TYPES[str(reader.get('task_type'))]} {reader['id']} is reading the restore points of this "
-            f"backup chain; delete the {what} once {until}",
-            backup_id=backup_id,
-            session_id=reader["id"],
-        )
-
-
-def delete_backup_chain_request(
-    backup_id: str, *, segment_id: str | None = None, force: bool = False, wait: bool = True, user: str | None = None
-) -> dict[str, Any]:
-    chains = point_records.grouped_backup_points()
-    points = chains.get(backup_id)
-    if not points:
-        raise api_error(404, "backup_not_found", "Backup chain not found", backup_id=backup_id)
-    _ensure_chain_not_read(points, backup_id, segment_id)
-
-    task = _create_delete_session(backup_id, points)
-    task_id = str(task["id"])
-
-    if wait:
-        report = _run_delete_session(backup_id, task_id, segment_id=segment_id, force=force, user=user)
-        return {**report, "session_id": task_id}
-
-    thread = threading.Thread(
-        target=_run_delete_session,
-        args=(backup_id, task_id),
-        kwargs={"segment_id": segment_id, "force": force, "user": user},
-        name=f"delete-{task_id}",
-        daemon=True,
-    )
-    thread.start()
-    return {
-        "id": backup_id,
-        "session_id": task_id,
-        "state": common._session_state(task),
-        "deleted": False,
-        "restore_point_count": len(points),
-        "artifacts_removed": False,
-    }
-
-
-def _point_repository_holds_immutable_backups(point: dict[str, Any]) -> bool:
-    repository_id = str(point.get("repository_id") or "")
-    if not repository_id:
-        return False
-    try:
-        repository = common._find_by_id(catalog_records(REPOSITORIES), repository_id, label="Repository")
-    except ApiError:
-        return False
-    if not is_s3_repository(repository):
-        return False
-    return immutability_is_enabled(extract_s3_config(repository).get("immutability"))
-
-
-_ACTIVE_SESSION_STATES = {"queued", "running", "stopping"}
-
-
-def _chain_leftover_sessions(job_id: str, vm_id: str, repository: dict[str, Any]) -> list[dict[str, Any]]:
-    from python.srv.services.backup_catalog import (
-        _interrupted_task_output_location,
-        _task_output_is_registered,
-    )
-
-    leftovers: list[dict[str, Any]] = []
-    for task in catalog_records(TASKS):
-        parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
-        result = task.get("result") if isinstance(task.get("result"), dict) else {}
-        if (
-            str(task.get("task_type") or "") != "backup"
-            or str(task.get("job_id") or "") != job_id
-            or str(task.get("resource_external_id") or "") != vm_id
-            or str(parameters.get("repository_id") or "") != str(repository.get("id") or "")
-            or str(task.get("status") or "") in _ACTIVE_SESSION_STATES
-        ):
-            continue
-        if is_s3_repository(repository):
-            if result.get("failure_kind") != "interrupted":
-                continue
-        else:
-            location = _interrupted_task_output_location(task)
-            if location is None or not Path(location[1]).exists():
-                continue
-        if not _task_output_is_registered(str(task.get("id") or "")):
-            leftovers.append(task)
-    return leftovers
-
-
-def _remove_empty_chain_folders(folders: set[Path], repository: dict[str, Any]) -> None:
-    roots = point_storage._repository_storage_roots(repository)
-    for folder in sorted(folders, key=lambda item: len(item.parts), reverse=True):
-        current = folder
-        while any(root in current.parents for root in roots):
-            try:
-                if not current.is_dir() or any(current.iterdir()):
-                    break
-                current.rmdir()
-            except OSError:
-                break
-            LOGGER.info("Removed the empty folder %s that the deleted backup chain left in the repository.", current)
-            current = current.parent
-
-
-def _remove_emptied_point_folders(points: list[dict[str, Any]]) -> None:
-    folders: dict[str, set[Path]] = {}
-    for point in points:
-        chain_folder = point_storage._point_chain_parent_folder(point)
-        if chain_folder is not None:
-            folders.setdefault(str(point.get("repository_id") or ""), set()).add(chain_folder)
-
-    for repository_id, chain_folders in folders.items():
-        repository = REPOSITORIES.get(repository_id)
-        if isinstance(repository, dict) and not is_s3_repository(repository):
-            _remove_empty_chain_folders(chain_folders, repository)
-
-
-def _discard_chain_leftovers(points: list[dict[str, Any]]) -> None:
-    from python.srv.services.backup_catalog import (
-        _interrupted_task_output_location,
-        discard_unregistered_output,
-    )
-
-    first = points[0] if points else {}
-    repository = REPOSITORIES.get(str(first.get("repository_id") or ""))
-    job_id, vm_id = str(first.get("job_id") or ""), str(first.get("vm_id") or "")
-    if not isinstance(repository, dict) or not job_id or not vm_id:
-        return
-
-    folders: set[Path] = set()
-    for point in points:
-        chain_folder = point_storage._point_chain_parent_folder(point)
-        if chain_folder is not None:
-            folders.add(chain_folder)
-
-    for task in _chain_leftover_sessions(job_id, vm_id, repository):
-        location = _interrupted_task_output_location(task)
-        if location is not None and not is_s3_repository(repository):
-            folders.add(Path(location[1]).resolve().parent)
-        LOGGER.info(
-            "Discarding what session %s left in the repository: no restore point of the deleted chain records it.",
-            task.get("id"),
-        )
-        try:
-            discard_unregistered_output(task)
-        except Exception:
-            LOGGER.warning("Could not discard what session %s left in the repository.", task.get("id"), exc_info=True)
-
-    if not is_s3_repository(repository):
-        _remove_empty_chain_folders(folders, repository)
-
-
-def _mark_for_deletion(point_ids: list[str]) -> str | None:
-    requested_at = utc_now()
-    lock_dates: list[datetime] = []
-    for point_id in point_ids:
-        record = BACKUPS.get(point_id)
-        if not isinstance(record, dict):
-            continue
-        marked = dict(record)
-        marked["status"] = POINT_DELETING
-        marked["deletion_requested_at"] = record.get("deletion_requested_at") or requested_at
-        persist_backup(marked)
-        expires_at = str(marked.get("immutability_expires_at") or "").strip()
-        try:
-            if expires_at:
-                lock_dates.append(server_time._parse_dt(expires_at))
-        except (TypeError, ValueError):
-            continue
-    return max(lock_dates).isoformat() if lock_dates else None
-
-
-def _unmark_for_deletion(point: dict[str, Any]) -> None:
-    with CATALOG_LOCK:
-        current = BACKUPS.get(str(point.get("id") or ""))
-        if current is None or current.get("status") != POINT_DELETING:
-            return
-        persist_backup(
-            {
-                **current,
-                "status": point.get("status") or "available",
-                "deletion_requested_at": point.get("deletion_requested_at"),
-            }
-        )
-
-
-def _deleting_point_message(point: dict[str, Any]) -> str:
-    requested = point.get("deletion_requested_at")
-    if not str(point.get("immutability_expires_at") or "").strip():
-        return (
-            f"Restore point is being deleted: its removal started on {requested} and part of its data may already "
-            "be gone; the server finishes removing it"
-        )
-    return (
-        f"Restore point is waiting for deletion: abr backup delete asked for it on {requested}, and it is "
-        f"removed once its Object Lock expires ({point.get('immutability_expires_at')})"
-    )
-
-
-def _deletion_due(point: dict[str, Any], now: datetime) -> bool:
-    try:
-        return server_time._parse_dt(str(point.get("immutability_expires_at") or "")) <= now
-    except (TypeError, ValueError):
-        return True
-
-
-def sweep_deletions() -> None:
-    try:
-        purge_recycle_bin()
-    except Exception:
-        LOGGER.exception("Could not delete the restore points whose time in the recycle bin is up")
-    retry_pending_deletions()
-
-
-def retry_pending_deletions(now: datetime | None = None) -> int:
-    current = now or server_time._now_utc()
-    removed = 0
-    for chain_id, points in point_records.grouped_backup_points().items():
-        pending = [point for point in points if point.get("status") == POINT_DELETING]
-        if not pending:
-            continue
-        unmounted = point_storage._point_repository_unmounted(pending[-1])
-        if unmounted:
-            LOGGER.warning("Restore point(s) of backup chain %s waiting for deletion are kept: %s", chain_id, unmounted)
-            continue
-        removed_here = 0
-        held: list[str] = []
-        gone: list[dict[str, Any]] = []
-        for segment in point_records._segment_points(pending):
-            for point in reversed(segment):
-                point_id = str(point.get("id") or "")
-                if not _deletion_due(point, current):
-                    held.append(point_id)
-                    break
-                try:
-                    if point_storage._delete_backup_artifacts_from_point(point):
-                        delete_backup(point_id)
-                    elif _point_repository_holds_immutable_backups(point):
-                        held.append(point_id)
-                        break
-                    else:
-                        point_storage._delete_local_point_cache(point)
-                        delete_backup(point_id)
-                except Exception:
-                    LOGGER.exception("Could not remove restore point %s, which is waiting for deletion", point_id)
-                    held.append(point_id)
-                    break
-                gone.append(point)
-                removed_here += 1
-        _remove_emptied_point_folders(gone)
-        removed += removed_here
-        if removed_here:
-            LOGGER.info(
-                "Removed %d restore point(s) of backup chain %s that were waiting for deletion: their Object Lock "
-                "has expired",
-                removed_here,
-                chain_id,
-            )
-        refused = [point_id for point_id in held if _deletion_due(BACKUPS.get(point_id) or {}, current)]
-        if refused:
-            LOGGER.warning(
-                "Restore point(s) %s of backup chain %s are waiting for deletion, but the storage still refuses to "
-                "delete their data; they are tried again in %d s",
-                ", ".join(refused),
-                chain_id,
-                env_int("BACKUPSERVER_DELETE_RETRY_SECONDS"),
-            )
-    return removed
-
-
-_RECYCLE_BIN_LOCK = threading.RLock()
-
-
-def _move_to_recycle_bin(
-    backup_id: str,
-    points: list[dict[str, Any]],
-    days: int,
-    *,
-    segment_id: str | None,
-    gfs_overridden: bool,
-    user: str | None,
-    progress_callback: Callable[[dict[str, Any]], None] | None,
-) -> dict[str, Any]:
-    with _RECYCLE_BIN_LOCK:
-        purge_after = deleted_backups.move_to_bin(points, days, user=user)
-    LOGGER.info(
-        "Moved %d restore point(s) of backup chain %s to the recycle bin; they are deleted for good after %s",
-        len(points),
-        backup_id,
-        purge_after,
-    )
-    if progress_callback is not None:
-        progress_callback({"progress": 100, "message": f"Moved {len(points)} restore point(s) to the recycle bin"})
-    result: dict[str, Any] = {
-        "id": backup_id,
-        "deleted": True,
-        "restore_point_count": len(points),
-        "artifacts_removed": False,
-        "recycle_bin": {"restore_points": len(points), "keep_days": days, "purge_after": purge_after},
-        "message": (
-            f"Moved {len(points)} restore point(s) to the recycle bin. Their data stays in the repository until "
-            f"{purge_after}, when the server deletes it for good; until then they are not restored, copied, verified "
-            f"or used by a job. abr backup undelete --id {backup_id} brings them back; abr backup delete --id "
-            f"{backup_id} run again deletes them now."
-        ),
-    }
-    if segment_id is not None:
-        result["segment_id"] = segment_id
-    if gfs_overridden:
-        result["gfs_protection_overridden"] = True
-    return result
-
-
-def _undelete_conflicts(points: list[dict[str, Any]], binned: list[dict[str, Any]]) -> list[str]:
-    ids = {str(point.get("id") or "") for point in binned}
-
-    def misplaced(chosen: list[dict[str, Any]]) -> set[str]:
-        found: set[str] = set()
-        for segment in point_records._segment_points(chosen):
-            members = {str(point.get("id") or "") for point in segment}
-            found.update(
-                str(point.get("id") or "")
-                for point in segment
-                if str(point.get("execution_type") or "") == "Incremental"
-                and str(point.get("parent_point_id") or "")
-                and str(point.get("parent_point_id") or "") not in members
-            )
-        return found
-
-    live = [point for point in points if not deleted_backups.in_bin(point)]
-    after = [point for point in points if not deleted_backups.in_bin(point) or str(point.get("id") or "") in ids]
-    return sorted(misplaced(after) - misplaced(live) - ids)
-
-
-def undelete_backup_chain(backup_id: str, *, segment_id: str | None = None) -> dict[str, Any]:
-    with _RECYCLE_BIN_LOCK:
-        points = point_records.grouped_backup_points().get(backup_id)
-        if not points:
-            raise api_error(404, "backup_not_found", "Backup chain not found", backup_id=backup_id)
-        binned = [point for point in points if deleted_backups.in_bin(point)]
-        if segment_id is not None:
-            binned = next(
-                (segment for segment in point_records._segment_points(binned) if str(segment[0].get("id") or "") == segment_id), []
-            )
-        common._ensure(
-            bool(binned),
-            409,
-            "backup_not_in_recycle_bin",
-            (
-                f"Restore point {segment_id} does not start a segment of backup chain {backup_id} in the recycle bin"
-                if segment_id is not None
-                else f"Backup chain {backup_id} has no restore point in the recycle bin: it was deleted for good, "
-                "or it was never deleted"
-            ),
-            backup_id=backup_id,
-            segment_id=segment_id,
-        )
-        conflicts = _undelete_conflicts(points, binned)
-        common._ensure(
-            not conflicts,
-            409,
-            "backup_undelete_conflict",
-            f"Restore point(s) {', '.join(conflicts)} were taken after these restore points were deleted and build "
-            "on older ones; bringing these back would put them into one segment with those, which retention and "
-            "segment deletes then cut wrongly, so they stay in the recycle bin",
-            backup_id=backup_id,
-            restore_point_ids=conflicts,
-        )
-        brought = deleted_backups.bring_back(binned)
-    LOGGER.info("Brought %d restore point(s) of backup chain %s back from the recycle bin", brought, backup_id)
-    return {
-        "id": backup_id,
-        "undeleted_restore_points": brought,
-        "message": (
-            f"Brought {brought} restore point(s) back from the recycle bin: they can be restored again, and the job's "
-            "retention counts them again"
-        ),
-        "backup": backup_chain_to_dto(point_records.grouped_backup_points()[backup_id]),
-    }
-
-
-def purge_recycle_bin(now: datetime | None = None) -> int:
-    moment = now or server_time._now_utc()
-    due: dict[str, set[str]] = {}
-    for chain_id, points in point_records.grouped_backup_points().items():
-        for point in points:
-            if deleted_backups.purge_due(point, moment):
-                due.setdefault(chain_id, set()).add(str(point.get("id") or ""))
-    if not due:
-        return 0
-    block = clock_guard.retention_block()
-    if block:
-        LOGGER.warning("The recycle bin deleted nothing: %s", block)
-        return 0
-    purged = 0
-    for chain_id, point_ids in due.items():
-        with _RECYCLE_BIN_LOCK:
-            current = {
-                str(point.get("id") or "")
-                for point in point_records.grouped_backup_points().get(chain_id) or []
-                if deleted_backups.purge_due(point, moment)
-            }
-            ids = point_ids & current
-            if not ids:
-                continue
-            chain_points = [point for point in point_records.grouped_backup_points()[chain_id] if point["id"] in ids]
-            unmounted = point_storage._point_repository_unmounted(chain_points[-1])
-            if unmounted:
-                LOGGER.warning("Restore point(s) of backup chain %s due to leave the recycle bin are kept: %s", chain_id, unmounted)
-                continue
-            task = _create_delete_session(chain_id, chain_points)
-            persist_task({**task, "trigger": "recycle_bin"})
-            audit_service.record_server_start(
-                function_id="backup.delete",
-                target=audit_service.target_from_path({"backup_id": chain_id}),
-                trigger="recycle_bin",
-                session_ids=[task["id"]],
-                details={"restore_point_ids": sorted(ids)},
-            )
-            try:
-                report = _run_delete_session(
-                    chain_id, str(task["id"]), segment_id=None, force=True, permanently=True, point_ids=ids
-                )
-            except Exception:
-                LOGGER.exception("The recycle bin could not delete restore point(s) of backup chain %s", chain_id)
-                continue
-        purged += len(ids)
-        LOGGER.info(
-            "The recycle bin deleted %d restore point(s) of backup chain %s for good: %s",
-            len(ids),
-            chain_id,
-            report.get("message") or "their time in the recycle bin is up",
-        )
-    return purged
-
-
-def delete_backup_chain(
-    backup_id: str,
-    *,
-    segment_id: str | None = None,
-    force: bool = False,
-    progress_callback: Callable[[dict[str, Any]], None] | None = None,
-    permanently: bool = False,
-    user: str | None = None,
-    point_ids: set[str] | None = None,
-) -> dict[str, Any]:
-    chains = point_records.grouped_backup_points()
-    points = chains.get(backup_id)
-    if not points:
-        raise api_error(404, "backup_not_found", "Backup chain not found", backup_id=backup_id)
-    if point_ids is not None:
-        points = [point for point in points if str(point.get("id") or "") in point_ids]
-        if not points:
-            raise api_error(404, "backup_not_found", "Backup chain not found", backup_id=backup_id)
-    elif segment_id is not None:
-        # A segment is one full backup and the incrementals chained onto it —
-        # the same grouping `apply_retention_to_chain` uses, keyed by the id of
-        # the segment's oldest point (normally the full backup).
-        segment = next((seg for seg in point_records._segment_points(points) if seg[0]["id"] == segment_id), None)
-        if segment is None:
-            raise api_error(
-                404, "backup_segment_not_found", "Backup segment not found",
-                backup_id=backup_id, segment_id=segment_id,
-            )
-        points = segment
-    _ensure_chain_not_read(points, backup_id, segment_id)
-    in_use = [point for point in points if point.get("status") not in POINTS_LEAVING]
-    gfs_protected_point_ids = [point["id"] for point in in_use if bool(point.get("gfs_protected"))]
-    if gfs_protected_point_ids and not force:
-        raise api_error(409, "gfs_protected_backup", "Backup delete would violate GFS protection", backup_id=backup_id)
-    if gfs_protected_point_ids:
-        LOGGER.warning(
-            "Force-deleting GFS-protected backup chain: backup_id=%s segment_id=%s protected_points=%s",
-            backup_id,
-            segment_id,
-            gfs_protected_point_ids,
-        )
-    inconsistent = [
-        point["id"]
-        for point in points
-        if point["execution_type"] == "Incremental" and not point.get("parent_point_id")
-    ]
-    if inconsistent:
-        raise api_error(409, "inconsistent_backup_chain", "Repository/catalog state is inconsistent", restore_point_ids=inconsistent)
-    keep_days = 0 if permanently else deleted_backups.keep_days()
-    if keep_days and in_use:
-        return _move_to_recycle_bin(
-            backup_id,
-            in_use,
-            keep_days,
-            segment_id=segment_id,
-            gfs_overridden=bool(gfs_protected_point_ids),
-            user=user,
-            progress_callback=progress_callback,
-        )
-    for repository_id in dict.fromkeys(str(point.get("repository_id") or "") for point in points):
-        point_storage._ensure_share_mounted(REPOSITORIES.get(repository_id))
-
-    artifacts_removed = True
-    retained_points: list[str] = []
-
-    def _emit(progress: int, message: str) -> None:
-        if progress_callback is not None:
-            progress_callback({"progress": progress, "message": message})
-
-    kept_for_chain: list[str] = []
-    deleted_points: list[dict[str, Any]] = []
-    total_points = len(points)
-    _emit(0, f"Deleting {total_points} restore point(s)")
-    position = 0
-    for segment in point_records._segment_points(points):
-        held_point_id: str | None = None
-        for point in reversed(segment):
-            position += 1
-            _emit(
-                int((position - 1) * 100 / total_points) if total_points else 100,
-                f"Deleting restore point {position}/{total_points}",
-            )
-            point_id = str(point.get("id") or "")
-            if held_point_id is not None:
-                LOGGER.info(
-                    "Keeping restore point %s: restore point %s, which needs it to restore, is still held "
-                    "under Object Lock",
-                    point_id,
-                    held_point_id,
-                )
-                kept_for_chain.append(point_id)
-                continue
-            _mark_for_deletion([point_id])
-            if point_storage._delete_backup_artifacts_from_point(point):
-                delete_backup(point["id"])
-                deleted_points.append(point)
-                continue
-            artifacts_removed = False
-            if _point_repository_holds_immutable_backups(point):
-                LOGGER.error(
-                    "Object Lock refused the deletion of backup artifacts; keeping catalog entry for retry: "
-                    "point=%s repository=%s",
-                    point.get("id"),
-                    point.get("repository_id"),
-                )
-                retained_points.append(point_id)
-                held_point_id = point_id
-                continue
-            point_storage._delete_local_point_cache(point)
-            delete_backup(point["id"])
-
-    _remove_emptied_point_folders(deleted_points)
-    if segment_id is None and len(points) == len(chains.get(backup_id) or []):
-        _discard_chain_leftovers(points)
-
-    kept_points = len(retained_points) + len(kept_for_chain)
-    delete_after = _mark_for_deletion(retained_points + kept_for_chain) if retained_points else None
-    _emit(100, f"Deleted {total_points - kept_points} of {total_points} restore point(s)")
-    immutable_points = len(retained_points)
-    result = {
-        "id": backup_id,
-        "deleted": not kept_points,
-        "restore_point_count": len(points),
-        "artifacts_removed": artifacts_removed,
-    }
-    if segment_id is not None:
-        result["segment_id"] = segment_id
-    if gfs_protected_point_ids:
-        result["gfs_protection_overridden"] = True
-    if not artifacts_removed:
-        if immutable_points:
-            result["immutable_restore_points"] = immutable_points
-            result["retained_restore_point_ids"] = retained_points
-            result["pending_deletion_restore_point_ids"] = retained_points + kept_for_chain
-            result["delete_after"] = delete_after
-        if kept_for_chain:
-            result["kept_for_chain_restore_point_ids"] = kept_for_chain
-        result["message"] = (
-            (
-                f"{immutable_points} restore point(s) are still held under S3 Object Lock"
-                + (f" until {delete_after}" if delete_after else "")
-                + ", so the storage refused to delete their data. They are marked for deletion and removed "
-                "automatically once the lock expires; until then they cannot be restored or used by a job."
-                + (
-                    f" {len(kept_for_chain)} older restore point(s) they need to restore are marked with them."
-                    if kept_for_chain
-                    else ""
-                )
-            )
-            if immutable_points
-            else (
-                "Catalog entry removed. Some backup files were outside this repository's storage root "
-                "(e.g. an imported/reference chain) and were left untouched to avoid deleting another "
-                "repository's data."
-            )
-        )
-    return result
-
-
-# ---- importing session folders --------------------------------------------------------------------------------------
-#
-# Sessions are found and read through the disk tool alone, in file and S3 repositories alike: list --recursive
-# --metadata names every backup and metadata object under a folder, and a session is a folder that holds a manifest
-# or a disk backup. Its manifest is manifest.abrm, or the manifest.json of a session written by 26.11 and earlier
-# when the tool reports that there is no manifest.abrm.
-
-# Folders that hold no backup session: the server's own metadata, and the probes of repository checks
-_NOT_SESSION_FOLDERS = (".abr-catalog", IMMUTABILITY_PROBE_FOLDER)
-_LOCK_PROBE_PREFIX = "abr-lock-check-"
-
-
-class _ImportSession:
-    """One session folder found under the import path, with its manifest once it is read."""
-
-    def __init__(self, relative: str, abr_path: str, label: str) -> None:
-        self.relative = relative
-        self.abr_path = abr_path
-        self.label = label
-        self.manifest: dict[str, Any] | None = None
-        self.legacy_path = ""
-        self.error = ""
-
-    @property
-    def created_at(self) -> str:
-        return str((self.manifest or {}).get("created_at") or "")
-
-
-def _import_location(repository: dict[str, Any], path_value: str) -> tuple[str, str]:
-    """Where to look for sessions: the folder the disk tool takes, and how to name it in messages.
-
-    A file repository takes a folder of this server, a path relative to the repository or an absolute one. An S3
-    repository takes a key prefix relative to the repository's own prefix; an empty path is the whole repository.
-    """
-    value = str(path_value or "").strip()
-    for name in ("manifest.json", f"{MANIFEST_BACKUP_NAME}.abrm"):
-        if value.rstrip("/").endswith(f"/{name}") or value == name:
-            value = value.rstrip("/")[: -len(name)].rstrip("/")
-    if is_s3_repository(repository):
-        relative = value.replace("\\", "/").strip("/")
-        prefix = normalize_s3_prefix(extract_s3_config(repository).get("prefix"))
-        if prefix and (relative == prefix or relative.startswith(f"{prefix}/")):
-            relative = relative[len(prefix) :].strip("/")
-        abr_path = "/".join(part for part in (prefix, relative) if part)
-        bucket = str(extract_s3_config(repository).get("bucket") or "")
-        return abr_path, f"s3://{bucket}/{abr_path}".rstrip("/")
-    root = str(repository.get("path") or "")
-    folder = Path(value).expanduser() if value else Path(root)
-    if not folder.is_absolute():
-        folder = Path(root) / folder
-    return str(folder), str(folder)
-
-
-def _is_session_folder_name(relative: str) -> bool:
-    parts = [part for part in relative.split("/") if part]
-    if any(part in _NOT_SESSION_FOLDERS for part in parts):
-        return False
-    return not any(part.startswith(_LOCK_PROBE_PREFIX) for part in parts)
-
-
-def _sessions_under(repository: dict[str, Any], abr_path: str, label: str) -> list[_ImportSession]:
-    """The session folders the disk tool lists under abr_path: those that hold a manifest or a disk backup."""
-    try:
-        backups, metadata = list_repository_names(repository, abr_path, recursive=True)
-    except StorageToolError as exc:
-        raise api_error(
-            422, "invalid_import", f"The sessions under {label} cannot be listed: {exc}", path=label
-        ) from exc
-    folders: set[str] = set()
-    for name in [*backups, *metadata]:
-        folder, _, leaf = name.rpartition("/")
-        if name in metadata and leaf != MANIFEST_BACKUP_NAME and name not in backups:
-            # Metadata of its own, such as diagnostics, a marker or a configuration backup, makes no session
-            continue
-        if _is_session_folder_name(folder):
-            folders.add(folder)
-    sessions = []
-    for relative in sorted(folders):
-        session_path = f"{abr_path.rstrip('/')}/{relative}" if relative else abr_path
-        session_label = f"{label.rstrip('/')}/{relative}" if relative else label
-        sessions.append(_ImportSession(relative, session_path, session_label))
-    return sessions
-
-
-def _read_import_manifest(
-    repository: dict[str, Any], session: _ImportSession, blobs: dict[str, str | StorageToolError] | None = None
-) -> None:
-    from python.srv.services import session_manifests
-
-    try:
-        session.manifest = session_manifests.load_repository_manifest(
-            repository, session.abr_path, fetched=session_manifests.fetched_manifest(blobs, session.relative)
-        )
-    except session_manifests.ManifestNotFound:
-        session.error = f"{session.label} holds disk backups but no manifest, so it cannot be imported"
-        return
-    except session_manifests.ManifestUnreadable as exc:
-        session.error = str(exc)
-        return
-    if not is_s3_repository(repository) and not session.manifest.get("point_id"):
-        legacy = Path(session.abr_path) / "manifest.json"
-        if session.manifest.get("format_version") in (None, 1) and legacy.is_file():
-            session.legacy_path = str(legacy)
-
-
-def _same_folder(repository: dict[str, Any], first: str, second: str) -> bool:
-    if not first or not second:
-        return False
-    if is_s3_repository(repository):
-        return normalize_s3_prefix(first) == normalize_s3_prefix(second)
-    try:
-        return Path(first).resolve() == Path(second).resolve()
-    except OSError:
-        return first.rstrip("/") == second.rstrip("/")
-
-
-def _imported_point_at(repository: dict[str, Any], abr_path: str) -> dict[str, Any] | None:
-    from python.srv.services.session_manifests import point_storage_folder
-
-    for point in point_records.normalized_backup_points():
-        if str(point.get("repository_id") or "") != str(repository.get("id") or ""):
-            continue
-        if point.get("status") in POINTS_LEAVING:
-            continue
-        if _same_folder(repository, point_storage_folder(point, repository), abr_path):
-            return point
-    return None
-
-
-def _manifest_parent_folder(repository: dict[str, Any], session: _ImportSession) -> str:
-    """The folder of the session an incremental names as its parent, where the import found it."""
-    manifest = session.manifest or {}
-    chain_folder = session.abr_path.rstrip("/").rpartition("/")[0]
-    parent_session = str(manifest.get("parent_session") or "").strip("/")
-    if parent_session:
-        own = str(manifest.get("session") or "").strip("/")
-        # A session written into the same tree names its parent relative to the same root
-        if own and session.abr_path.rstrip("/").endswith(own):
-            root = session.abr_path.rstrip("/")[: -len(own)].rstrip("/")
-            return f"{root}/{parent_session}" if root else parent_session
-        return f"{chain_folder}/{parent_session.rpartition('/')[2]}"
-    candidates = [manifest.get("parent_manifest_path")]
-    candidates += [disk.get("parent_manifest_path") for disk in manifest.get("disks") or [] if isinstance(disk, dict)]
-    recorded = next((str(value).strip() for value in candidates if str(value or "").strip()), "")
-    if recorded:
-        return f"{chain_folder}/{PurePosixPath(recorded.replace(chr(92), '/')).parent.name}"
-    return ""
-
-
-def _previous_session_in_chain(
-    repository: dict[str, Any], session: _ImportSession, found: dict[str, _ImportSession]
-) -> str:
-    """The newest earlier session next to an incremental, for a manifest that names no parent."""
-    chain_folder = session.abr_path.rstrip("/").rpartition("/")[0]
-    siblings = [item for item in found.values() if item.abr_path.rstrip("/").rpartition("/")[0] == chain_folder]
-    if len(siblings) <= 1:
-        siblings = _sessions_under(repository, chain_folder, chain_folder)
-        for sibling in siblings:
-            if sibling.abr_path != session.abr_path:
-                _read_import_manifest(repository, sibling)
-    earlier = [
-        (item.created_at, item.abr_path)
-        for item in siblings
-        if item.abr_path != session.abr_path and item.manifest and item.created_at and item.created_at < session.created_at
-    ]
-    return max(earlier)[1] if earlier else ""
-
-
-def _imported_parent_point(
-    repository: dict[str, Any], session: _ImportSession, vm_id: str, found: dict[str, _ImportSession]
-) -> dict[str, Any]:
-    parent_folder = _manifest_parent_folder(repository, session) or _previous_session_in_chain(repository, session, found)
-    common._ensure(
-        bool(parent_folder),
-        422,
-        "invalid_import",
-        f"{session.label} is an incremental backup, and no backup it builds on is found next to it, so it cannot be "
-        "imported",
-        path=session.label,
-    )
-    parent = _imported_point_at(repository, parent_folder)
-    if parent is not None and str(parent.get("vm_id") or "") == vm_id:
-        return parent
-    raise api_error(
-        409,
-        "import_parent_missing",
-        f"{session.label} is an incremental backup on {parent_folder}, which is not imported into repository "
-        f"{repository.get('name')}; import {parent_folder} first",
-        path=session.label,
-        parent_path=parent_folder,
-    )
-
-
-def _import_session(
-    repository: dict[str, Any], session: _ImportSession, found: dict[str, _ImportSession]
-) -> dict[str, Any]:
-    """Register one session folder as a restore point under the IDs its manifest names.
-
-    The point keeps the restore point ID, the job ID and the session ID of its manifest, or for a manifest of 26.11
-    and earlier an ID derived from the repository and the session, and a job or inventory the catalog lacks is
-    recreated from the manifest, disabled, as the rebuild does.
-    """
-    # Imported at call time: catalog_rebuild imports this module, so a top-level import here would close the cycle.
-    from python.srv.services import catalog_rebuild, session_manifests
-
-    if session.manifest is None:
-        raise api_error(422, "invalid_import", session.error or f"{session.label} cannot be read", path=session.label)
-    already = _imported_point_at(repository, session.abr_path)
-    if already is not None:
-        raise api_error(
-            409,
-            "import_already_done",
-            f"{session.label} is already in repository {repository.get('name')} as restore point {already['id']}",
-            path=session.label,
-            point_id=already["id"],
-        )
-    payload = session.manifest
-    if not payload.get("vm_name") and not payload.get("name"):
-        payload = {**payload, "vm_name": PurePosixPath(session.relative or session.label).name}
-    vm_id = catalog_rebuild.manifest_vm_id(payload)
-    if not vm_id:
-        payload = {**payload, "vm_external_id": f"imported-{uuid4()}"}
-        vm_id = payload["vm_external_id"]
-    task_id = str(payload.get("task_id") or "") or PurePosixPath(session.abr_path.rstrip("/")).name
-    point_id, how = catalog_rebuild.recovered_point_id(payload, str(repository["id"]), task_id, set(BACKUPS))
-    incremental = catalog_rebuild.manifest_execution_type(payload) == "Incremental"
-    parent = None
-    if incremental:
-        named = BACKUPS.get(str(payload.get("parent_point_id") or ""))
-        if (
-            isinstance(named, dict)
-            and str(named.get("repository_id") or "") == str(repository["id"])
-            and str(named.get("vm_id") or "") == vm_id
-            and named.get("status") not in POINTS_LEAVING
-        ):
-            parent = point_records.normalize_backup_point(named)
-        else:
-            parent = _imported_parent_point(repository, session, vm_id, found)
-    recovered = {"by": "import", "at": utc_now(), "repository_id": repository["id"], "source": "manifest", "point_id_from": how}
-    point = catalog_rebuild.point_from_manifest(
-        payload,
-        repository=repository,
-        session_abr_path=session.abr_path,
-        point_id=point_id,
-        task_id=task_id,
-        parent=parent,
-        legacy_path=session.legacy_path,
-        recovered=recovered,
-    )
-    if incremental and parent is not None:
-        # The incremental continues the chain its parent is in, also one imported before jobs were kept
-        point["chain_id"] = parent.get("chain_id") or point["chain_id"]
-    records = catalog_rebuild.recreate_missing_records([(point, payload)], repository, recovered)
-    for job in records["jobs"]:
-        point["job_name"] = job.get("name") or point.get("job_name")
-    session_manifests.store_manifest(point["id"], payload)
-    persist_backup(point)
-    if task_id and task_id not in TASKS:
-        persist_task(catalog_rebuild.recovered_task(point, payload, session.label, recovered))
-    session_manifests.request_migration()
-    session_lock.request_lock_pass_for(point)
-    return point
-
-
-def import_backup_request(*, path_value: str, repo_name: str | None = None, repo_id: str | None = None) -> dict[str, Any]:
-    """Import the backup sessions of a folder this server did not write, in file and S3 repositories alike.
-
-    A session folder imports that session and answers its chain. Any other folder, a repository root or a job's or
-    VM's folder, imports every session under it, oldest first, so each incremental joins its full's chain.
-    """
-    from python.srv.services import session_manifests
-
-    repository = repository_records.stored_repository(name=repo_name, record_id=repo_id)
-    abr_path, label = _import_location(repository, path_value)
-    common._ensure(
-        is_s3_repository(repository) or Path(abr_path).exists(),
-        404,
-        "import_path_not_found",
-        "Import path not found",
-        path=label,
-    )
-    sessions = _sessions_under(repository, abr_path, label)
-    common._ensure(
-        bool(sessions),
-        422,
-        "invalid_import",
-        f"No backup session is found under {label}: a session is a folder that holds a manifest or a disk backup",
-        path=label,
-    )
-    blobs = session_manifests.fetch_repository_manifests(repository, abr_path) if len(sessions) > 1 else None
-    for session in sessions:
-        _read_import_manifest(repository, session, blobs)
-    single = len(sessions) == 1 and sessions[0].relative == ""
-    found = {session.abr_path: session for session in sessions}
-    if single:
-        point = _import_session(repository, sessions[0], found)
-        return get_backup_chain(point["chain_id"])
-
-    ordered = sorted(sessions, key=lambda session: (session.created_at, session.label))
-    results: list[dict[str, Any]] = []
-    for session in ordered:
-        entry: dict[str, Any] = {"path": session.label}
-        try:
-            point = _import_session(repository, session, found)
-            entry.update({"result": "imported", "restore_point_id": point.get("id"), "backup_id": point.get("chain_id")})
-        except ApiError as exc:
-            entry["result"] = "already_imported" if exc.code == "import_already_done" else "failed"
-            entry["message"] = exc.message
-            known = _imported_point_at(repository, session.abr_path) if entry["result"] == "already_imported" else None
-            if known is not None:
-                entry.update({"restore_point_id": known.get("id"), "backup_id": known.get("chain_id")})
-        results.append(entry)
-
-    counts = {result: sum(1 for entry in results if entry["result"] == result) for result in ("imported", "already_imported", "failed")}
-    LOGGER.info(
-        "Imported %d backup session(s) from %s into repository %s (%d already there, %d failed)",
-        counts["imported"],
-        label,
-        repository.get("name"),
-        counts["already_imported"],
-        counts["failed"],
-    )
-    return {
-        "path": label,
-        "repository_id": repository["id"],
-        "repository_name": repository["name"],
-        "sessions_found": len(results),
-        **counts,
-        "backup_ids": sorted({str(entry["backup_id"]) for entry in results if entry.get("backup_id")}),
-        "sessions": results,
-    }
-
-
-def import_backup_chain(*, path_value: str, repo_name: str | None = None, repo_id: str | None = None) -> dict[str, Any]:
-    """Import one session folder and answer its chain."""
-    repository = repository_records.stored_repository(name=repo_name, record_id=repo_id)
-    abr_path, label = _import_location(repository, path_value)
-    session = _ImportSession("", abr_path, label)
-    _read_import_manifest(repository, session)
-    if session.manifest is None and "holds disk backups but no manifest" in session.error:
-        raise api_error(404, "import_path_not_found", "Import path not found", path=label)
-    point = _import_session(repository, session, {session.abr_path: session})
-    return get_backup_chain(point["chain_id"])
-
-
-def sessions_not_in_catalog(repository: dict[str, Any]) -> list[str]:
-    """The session folders of a repository the catalog does not hold, as the disk tool lists them."""
-    from python.srv.services.session_manifests import point_storage_folder
-
-    abr_path, label = _import_location(repository, "")
-    if not abr_path:
-        return []
-    sessions = _sessions_under(repository, abr_path, label)
-    known = [
-        point_storage_folder(point, repository)
-        for point in point_records.normalized_backup_points()
-        if str(point.get("repository_id") or "") == str(repository.get("id") or "")
-    ]
-    return [
-        session.label
-        for session in sessions
-        if session.relative and not any(_same_folder(repository, folder, session.abr_path) for folder in known)
-    ]
-
-
 def _inventory_host_records(inventory_id: str) -> list[dict[str, Any]]:
     hosts = []
     for resource in RESOURCES_BY_HV.get(inventory_id, {}).values():
@@ -7091,7 +3806,7 @@ def get_restore_context(restore_point_id: str) -> dict[str, Any]:
             "backup_id": str(point.get("chain_id") or "") or None,
             "timestamp": point.get("created_at"),
             "type": point_records._restore_point_type(point),
-            "health": _normalize_backup_health(point.get("status")),
+            "health": backup_tree._normalize_backup_health(point.get("status")),
             "status": point.get("status"),
             "available": point_records._restore_point_is_available(point),
             "repository_id": point.get("repository_id"),
@@ -8271,11 +4986,11 @@ def ensure_restore_point_available(point: dict[str, Any]) -> None:
             "restore an earlier point"
         )
         if missing_ancestor
-        else _deleting_point_message(point)
+        else chain_deletion._deleting_point_message(point)
         if point.get("status") == POINT_DELETING
         else deleted_backups.restore_refusal(point)
         if deleted_backups.in_bin(point)
-        else corrupt_point_message(point)
+        else backup_tree.corrupt_point_message(point)
         if point.get("status") == POINT_CORRUPT
         else "Restore point is not available for restore",
         point_id=point_id,
@@ -8678,183 +5393,6 @@ def restore_start(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _imported_disk_folder(point: dict[str, Any], abr_path: str) -> str:
-    from python.srv.services import session_manifests
-
-    if not abr_path:
-        return abr_path
-    # The catalog's copy alone: a verify reads no manifest from the repository
-    manifest = session_manifests.stored_manifest(str(point.get("id") or ""))
-    return session_manifests.relocated_disk_folder(manifest, point, abr_path) if manifest else abr_path
-
-
-def _verify_disk_artifact(
-    point: dict[str, Any],
-    disk: dict[str, Any],
-    *,
-    encryption_key: str = "",
-    on_progress: Callable[[int, int], None] | None = None,
-) -> dict[str, Any]:
-    disk_key = disk.get("disk_key") or disk.get("index")
-
-    abr_backup_name = str(disk.get("abr_backup_name") or "").strip()
-    abr_path = str(disk.get("abr_path") or "").strip()
-
-    if not abr_backup_name:
-        destination_path = str(disk.get("destination_path") or "").strip()
-
-        if not destination_path:
-            return {"disk_key": disk_key, "status": "failed", "message": "No backup artifact recorded for this disk"}
-        
-        if not Path(destination_path).is_file():
-            return {"disk_key": disk_key, "status": "failed", "message": f"Backup file is missing: {destination_path}"}
-        
-        return {
-            "disk_key": disk_key,
-            "status": "ok",
-            "message": "Backup file present (existence check only; disk is not stored in .abr format)",
-        }
-
-    repository = REPOSITORIES.get(str(disk.get("repository_id") or "")) or REPOSITORIES.get(str(point.get("repository_id") or ""))
-    if not isinstance(repository, dict):
-        return {"disk_key": disk_key, "status": "failed", "message": "Repository not found for backup artifact"}
-    if not is_s3_repository(repository):
-        abr_path = _imported_disk_folder(point, abr_path)
-
-    # Cheap existence pre-check: skip the expensive block-level verify read
-    # entirely when the artifact is provably absent. A listing failure is
-    # inconclusive (not the same as "missing"), so it falls through to the
-    # normal verify attempt rather than being reported as a failure here.
-    try:
-        names = list_disk_tool_backups(repository, abr_path, timeout=30)
-    except StorageToolError:
-        names = None
-    if names is not None and abr_backup_name not in names:
-        return {"disk_key": disk_key, "status": "failed", "message": "Backup artifact not found in storage"}
-
-    try:
-        verify_disk_tool_backup(
-            repository,
-            abr_path,
-            abr_backup_name,
-            encryption_key=encryption_key,
-            timeout=VERIFY_ARTIFACT_TIMEOUT_SECONDS,
-            on_progress=on_progress,
-        )
-    except DiskToolCorruptBackup as exc:
-        return {
-            "disk_key": disk_key,
-            "status": "corrupt",
-            "message": str(exc),
-            "corrupt_ranges": exc.corrupt_ranges,
-            "data_ranges": exc.data_ranges,
-        }
-    except StorageToolError as exc:
-        return {"disk_key": disk_key, "status": "failed", "message": str(exc)}
-
-    return {"disk_key": disk_key, "status": "ok", "message": "Verified"}
-
-
-def _verify_repository_backup_health(repository_id: str, *, whole_chains: bool = False) -> dict[str, Any]:
-    from python.srv.services import session_manifests
-
-    repository_record = REPOSITORIES.get(repository_id)
-    pending = (
-        session_manifests.save_pending_manifests(repository_record)
-        if isinstance(repository_record, dict)
-        else {"saved": [], "failed": []}
-    )
-    migrated = (
-        session_manifests.migrate_legacy_manifests(repository_record)
-        if isinstance(repository_record, dict)
-        else {"saved": [], "failed": []}
-    )
-    health = _verified_backup_health(repository_id, whole_chains=whole_chains)
-    if pending["saved"] or pending["failed"]:
-        health["pending_manifests"] = pending
-    if migrated["saved"] or migrated["failed"]:
-        health["migrated_manifests"] = migrated
-    return health
-
-
-def _verified_backup_health(repository_id: str, *, whole_chains: bool = False) -> dict[str, Any]:
-    if whole_chains:
-        chains = point_records._repository_chain_points(repository_id)
-        checked_points = [point for chain in chains for point in chain]
-        chain_count = len(chains)
-    else:
-        checked_points = point_records._repository_latest_points(repository_id)
-        chain_count = len(checked_points)
-    work_items: list[tuple[dict[str, Any], dict[str, Any]]] = []
-
-    for point in checked_points:
-        artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-
-        for disk in artifact.get("disks", []):
-            if isinstance(disk, dict):
-                work_items.append((point, disk))
-
-    if not work_items:
-        return {
-            "status": "skipped",
-            "checked_chains": chain_count,
-            "checked_restore_points": len(checked_points),
-            "checked_artifacts": 0,
-            "errors": [],
-            "message": "No backup artifacts to verify",
-        }
-
-    errors: list[dict[str, Any]] = []
-    outcomes: dict[str, list[dict[str, Any]]] = {}
-    with ThreadPoolExecutor(max_workers=min(VERIFY_CONCURRENCY, len(work_items))) as pool:
-        futures = {pool.submit(_verify_disk_artifact, point, disk): 
-                   point for point, disk in work_items}
-
-        for future in as_completed(futures):
-            point = futures[future]
-
-            try:
-                result = future.result()
-            except Exception as exc:
-                result = {"disk_key": None, "status": "failed", "message": str(exc)}
-            outcomes.setdefault(str(point.get("id") or ""), []).append(result)
-
-            if result["status"] != "ok":
-                errors.append(
-                    {
-                        "chain_id": point.get("chain_id"),
-                        "point_id": point.get("id"),
-                        "disk_key": result.get("disk_key"),
-                        "message": result["message"],
-                        "damaged": result["status"] == "corrupt",
-                    }
-                )
-    corrupt = apply_verify_marks(outcomes, session_id=None, found_by="repo verify")
-
-    status = "failed" if errors else "ok"
-    covered = f"{len(checked_points)} restore point(s) across {chain_count} chain(s)"
-    if not whole_chains:
-        covered = f"the newest restore point of each of {chain_count} chain(s)"
-    message = (
-        f"{len(errors)} of {len(work_items)} backup artifact(s) of {covered} failed verification"
-        if errors
-        else f"Verified {len(work_items)} backup artifact(s) of {covered}"
-    )
-    health = {
-        "status": status,
-        "checked_chains": chain_count,
-        "checked_restore_points": len(checked_points),
-        "checked_artifacts": len(work_items),
-        "errors": errors,
-        "corrupt": corrupt,
-        "message": message,
-    }
-    from . import notification_detectors
-
-    notification_detectors.repository_verify_failed(REPOSITORIES.get(repository_id) or {"id": repository_id}, health)
-    return health
-
-
 _MOVED_TO = {
     "python.srv.services.engine.constants": (
         "BACKUP_KEEPING_JOB_TYPES",
@@ -9221,20 +5759,164 @@ _MOVED_TO = {
         "_stored_backup_is_absent",
         "_stored_backup_names",
     ),
+    "python.srv.services.engine.backup_tree": (
+        "_aggregate_backup_health",
+        "_chain_name",
+        "_corrupt_behind",
+        "_corruption_summary",
+        "_ensure_backup_tree_child",
+        "_finalize_backup_tree_node",
+        "_new_backup_tree_node",
+        "_normalize_backup_health",
+        "_pending_deletion_summary",
+        "_restore_candidate_from_point",
+        "_restore_disabled_reason_for_kind",
+        "_strip_backup_tree_internal_keys",
+        "backup_chain_to_dto",
+        "corrupt_point_message",
+        "get_backup_chain",
+        "list_backup_chains",
+        "list_backup_tree",
+    ),
+    "python.srv.services.engine.chain_deletion": (
+        "_ACTIVE_SESSION_STATES",
+        "_RECYCLE_BIN_LOCK",
+        "_chain_leftover_sessions",
+        "_create_delete_session",
+        "_deleting_point_message",
+        "_deletion_due",
+        "_discard_chain_leftovers",
+        "_ensure_chain_not_read",
+        "_mark_for_deletion",
+        "_move_to_recycle_bin",
+        "_point_repository_holds_immutable_backups",
+        "_remove_emptied_point_folders",
+        "_remove_empty_chain_folders",
+        "_run_delete_session",
+        "_sessions_reading_chain",
+        "_undelete_conflicts",
+        "_unmark_for_deletion",
+        "delete_backup_chain",
+        "delete_backup_chain_request",
+        "purge_recycle_bin",
+        "retry_pending_deletions",
+        "sweep_deletions",
+        "undelete_backup_chain",
+    ),
+    "python.srv.services.engine.chain_retention": (
+        "_RETENTION_LOCK_REPORTED",
+        "_job_chains",
+        "_keep_points_others_still_need",
+        "_missing_ancestor",
+        "_point_object_lock",
+        "_retention_dates",
+        "_store_gfs_marks",
+        "apply_retention_to_chain",
+        "chain_clock_anomalies",
+        "new_retention_report",
+        "reconcile_repository_points",
+        "run_job_retention",
+    ),
+    "python.srv.services.engine.chain_verify": (
+        "HEALTHY_POINT_STATUSES",
+        "VERIFY_ARTIFACT_TIMEOUT_SECONDS",
+        "VERIFY_CONCURRENCY",
+        "_VERIFY_RUNS",
+        "_VERIFY_RUNS_LOCK",
+        "_VerifyProgressTracker",
+        "_create_verify_session",
+        "_damaged_ancestor",
+        "_imported_disk_folder",
+        "_job_verify_targets",
+        "_record_job_verify",
+        "_run_job_verify",
+        "_run_verify_session",
+        "_verified_backup_health",
+        "_verify_artifact_progress_reporter",
+        "_verify_disk_artifact",
+        "_verify_report_summary",
+        "_verify_repository_backup_health",
+        "_verify_session_cancel_requested",
+        "apply_verify_marks",
+        "job_verify_running",
+        "newest_restore_path",
+        "run_job_verify",
+        "verify_backup_chain",
+        "verify_backup_chain_request",
+    ),
+    "python.srv.services.engine.repository_checks": (
+        "_assert_bucket_creation_is_sensible",
+        "_assert_repository_is_usable",
+        "_backup_folder_mode_problem",
+        "_ensure_appliance_folder",
+        "_ensure_mountable_share",
+        "_ensure_smb_repository_share",
+        "_reject_insecure_local_repository_path",
+        "_repository_backup_folders",
+        "_repository_connection_identity",
+        "_repository_registration_checks",
+        "_repository_storage_location_mismatch",
+        "_repository_verification_result",
+        "_stat_operator_path",
+        "_test_mounted_smb_share",
+        "_verification_summary",
+        "_verify_local_repository",
+        "_verify_remote_repository",
+        "_verify_s3_repository",
+        "_with_session_lock_check",
+        "_with_share_account",
+        "narrow_repository_folder",
+        "test_s3_connection",
+        "test_smb_connection",
+    ),
+    "python.srv.services.engine.chain_import": (
+        "_ImportSession",
+        "_LOCK_PROBE_PREFIX",
+        "_NOT_SESSION_FOLDERS",
+        "_import_location",
+        "_import_session",
+        "_imported_parent_point",
+        "_imported_point_at",
+        "_is_session_folder_name",
+        "_manifest_parent_folder",
+        "_previous_session_in_chain",
+        "_read_import_manifest",
+        "_same_folder",
+        "_sessions_under",
+        "import_backup_chain",
+        "import_backup_request",
+        "sessions_not_in_catalog",
+    ),
     "python.srv.core.credential_encryption": (
         "credential_key_problem",
     ),
+    "python.srv.core.mongo_db_wrapper": (
+        "BACKUPS",
+        "delete_backup",
+        "persist_backup",
+    ),
     "python.srv.core.storage_tool": (
+        "StorageToolError",
         "apply_repository_immutability",
         "disk_tool_supports_retention_till",
+        "list_disk_tool_backups",
+        "list_repository_names",
         "probe_repository_access",
+        "read_storage_backup_info",
         "remove_disk_tool_backup",
         "s3_endpoint_connect_error",
+        "verify_disk_tool_backup",
     ),
     "python.srv.core.subprocess_util": (
         "run_capped",
     ),
+    "python.srv.services": (
+        "audit_service",
+        "clock_guard",
+    ),
     "python.srv.services.share_mount": (
+        "read_mounts",
+        "share_mount_check",
         "unmounted_share_message",
     ),
 }

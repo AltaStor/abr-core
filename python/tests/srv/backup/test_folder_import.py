@@ -17,6 +17,7 @@ from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
 from python.srv.core.storage_tool import StorageToolError
 from python.srv.services import abr_v41, session_manifests
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import chain_import
 from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 
 FULL = "2026-11-01T01:00:00+00:00"
@@ -218,7 +219,7 @@ class FolderImportTests(unittest.TestCase):
         self._two_vms()
         refusal = StorageToolError(f"Directory '{self.root}' has permissions 755, expected 750 or stricter!")
 
-        with patch.object(abr_v41, "list_repository_names", side_effect=refusal):
+        with patch.object(chain_import, "list_repository_names", side_effect=refusal):
             result = abr_v41.rescan_repository("new")
 
         self.assertEqual(result["status"], "available")

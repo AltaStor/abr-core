@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.services import abr_v41
-from python.srv.services.engine import point_records, point_storage
+from python.srv.services.engine import chain_verify, point_records, point_storage
 
 
 class _Crash(BaseException):
@@ -103,7 +103,7 @@ class InterruptedDeleteTests(unittest.TestCase):
         with crash, self.assertRaises(_Crash):
             abr_v41.delete_backup_chain(self._chain_id())
 
-        with patch.object(abr_v41, "_verify_disk_artifact", return_value={"disk_key": 1, "status": "ok", "message": "ok"}) as checked:
+        with patch.object(chain_verify, "_verify_disk_artifact", return_value={"disk_key": 1, "status": "ok", "message": "ok"}) as checked:
             report = abr_v41.verify_backup_chain(self._chain_id())
 
         self.assertEqual(report["errors"], [])

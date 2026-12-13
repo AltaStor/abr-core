@@ -13,7 +13,12 @@ from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
 from python.srv.plugins.vcenter import vcenter_backup
 from python.srv.services import abr_v41, share_mount
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import point_records, point_storage, repository_records
+from python.srv.services.engine import (
+    chain_retention,
+    point_records,
+    point_storage,
+    repository_records,
+)
 
 UNMOUNTED = (
     "The share \\\\nas.example.test\\backups of repository Shared is not mounted at /mnt/hv: it is a folder on this "
@@ -113,7 +118,7 @@ class UnmountedShareTests(unittest.TestCase):
         self.assertIn("p1", BACKUPS)
 
     def test_a_rescan_does_not_mark_the_points_missing(self) -> None:
-        with patch.object(abr_v41, "reconcile_repository_points") as reconcile, self.assertRaises(ApiError) as caught:
+        with patch.object(chain_retention, "reconcile_repository_points") as reconcile, self.assertRaises(ApiError) as caught:
             abr_v41.rescan_repository("repo-1")
 
         self.assertEqual(caught.exception.code, "repository_share_not_mounted")

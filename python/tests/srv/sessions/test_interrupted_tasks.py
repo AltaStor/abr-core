@@ -711,7 +711,7 @@ class ChainDeleteLeftoverTests(SweepTestCase):
         super().setUp()
         for target, side_effect in (
             ("python.srv.services.engine.point_storage.remove_disk_tool_backup", _tool_remove),
-            ("python.srv.services.abr_v41.list_disk_tool_backups", _tool_list),
+            ("python.srv.services.engine.chain_verify.list_disk_tool_backups", _tool_list),
             ("python.srv.services.engine.point_storage.list_disk_tool_backups", _tool_list),
             ("python.srv.services.backup_catalog.remove_disk_tool_backup", _tool_remove),
             ("python.srv.services.backup_catalog.list_disk_tool_backups", _tool_list),
