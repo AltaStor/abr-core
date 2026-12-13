@@ -17,8 +17,8 @@ class RetentionKeepsWhatOthersRecordedTests(MinFullsCase):
     def race(self, point_id: str):
         apply_marks = abr_v41._apply_gfs_marks
 
-        def marks_while_the_lock_pass_records(points, gfs):
-            apply_marks(points, gfs)
+        def marks_while_the_lock_pass_records(points, gfs, **options):
+            apply_marks(points, gfs, **options)
             session_lock._record(point_id, dict(LOCKED))
 
         return patch.object(abr_v41, "_apply_gfs_marks", marks_while_the_lock_pass_records)

@@ -115,7 +115,7 @@ from python.srv.core.storage_tool import (
 from python.srv.core.share_accounts import missing_hosts_account
 from python.srv.core.time_zones import load_zone
 from python.srv.core.utils import utc_now
-from python.srv.services import config_backups
+from python.srv.services import config_backups, repository_catalog
 from python.srv.services.inventory_management import (
     INVENTORY_KIND_BY_TYPE,
     EsxHostInClusterError,
@@ -1177,13 +1177,20 @@ def repository_catalog_summary(repository_id: str) -> dict[str, int]:
     chains: set[str] = set()
     restore_points = 0
     used_bytes = 0
+    pending_manifests = 0
     for point in normalized_backup_points():
         if str(point.get("repository_id") or "") != repository_id:
             continue
         chains.add(str(point.get("chain_id") or ""))
         restore_points += 1
         used_bytes += _safe_int(point.get("size_bytes")) or 0
-    return {"backup_chains": len(chains), "restore_points": restore_points, "used_bytes": used_bytes}
+        pending_manifests += bool(point.get("manifest_pending"))
+    return {
+        "backup_chains": len(chains),
+        "restore_points": restore_points,
+        "used_bytes": used_bytes,
+        "pending_manifests": pending_manifests,
+    }
 
 
 def _jobs_referencing_repository_id(repository_id: str) -> list[dict[str, Any]]:
@@ -3129,6 +3136,14 @@ def _create_managed_smb_repository(
     refuse_unstorable_repository_secrets(probe, None)
     repository_mounts.mount(probe)
     try:
+        # The mount point is named by the repository ID, so a location with an ID of its own is mounted again under it
+        adopted = repository_catalog.id_to_adopt(
+            {**probe, "path": repository_mounts.mount_point(record_id)}, force=bool(payload.get("force"))
+        )
+        if adopted:
+            repository_mounts.unmount(probe)
+            record_id = probe["id"] = adopted
+            repository_mounts.mount(probe)
         return create_repository_record(
             {**payload, "path": repository_mounts.mount_point(record_id), "server": server, "share": share},
             metadata_flags={repository_mounts.MANAGED_MARK: True},
@@ -3263,9 +3278,20 @@ def create_repository_record(
         record["last_verify"] = registration_check
     if repo_type == "s3" and immutability_is_enabled(s3_config.get("immutability")):
         _assert_immutability_is_usable(s3_config)
+    found, found_warnings = repository_catalog.look_before_adding(record, force=bool(payload.get("force")))
+    if found and record_id is None:
+        # The location keeps the repository ID its sessions were written under
+        record["id"] = repository_catalog.adoptable_repository_id(found) or record["id"]
     persist_repository(record)
+    found_warnings = [*found_warnings, *repository_catalog.mark_repository(record)]
     created = normalize_repository_record(record)
-    created["warnings"] = [*created.get("warnings", []), *((registration_check or {}).get("warnings") or [])]
+    if found:
+        created["found"] = repository_catalog.found_report(found, record)
+    created["warnings"] = [
+        *created.get("warnings", []),
+        *((registration_check or {}).get("warnings") or []),
+        *found_warnings,
+    ]
     if bucket_was_missing:
         created["warnings"] = [
             *created.get("warnings", []),
@@ -4684,6 +4710,10 @@ def verify_repository(record_id: str) -> dict[str, Any]:
     persist_repository(stored)
     payload = normalize_repository_record(stored)
     payload.update(result)
+    if not failure and result.get("status") != "error" and is_abr_repository(stored):
+        problem = repository_catalog.ensure_marker(stored)
+        if problem:
+            payload["warnings"] = [*(payload.get("warnings") or []), f"The repository marker could not be written: {problem}"]
     return payload
 
 
@@ -4753,6 +4783,9 @@ def rescan_repository(record_id: str) -> dict[str, Any]:
     pending = session_manifests.save_pending_manifests(repository)
     if pending["saved"] or pending["failed"]:
         result["pending_manifests"] = pending
+    migrated = session_manifests.migrate_legacy_manifests(repository)
+    if migrated["saved"] or migrated["failed"]:
+        result["migrated_manifests"] = migrated
     return result
 
 
@@ -6432,10 +6465,21 @@ def _ensure_job_guest_consistency(job: dict[str, Any], requested: Any, stored: d
 
 
 def recovered_job_unconfirmed(job: dict[str, Any] | None) -> bool:
-    """A job a rebuild or an import recreated from the manifests, whose settings no admin has confirmed yet: it
-    stays disabled and its retention deletes nothing until it is enabled."""
+    """A job a rebuild or an import recreated from the manifests or the job definitions, whose settings no admin has
+    confirmed yet: it stays disabled and its retention deletes nothing until it is enabled."""
     recovered = job.get("recovered") if isinstance(job, dict) else None
-    return isinstance(recovered, dict) and recovered.get("source") == "manifest" and not recovered.get("confirmed")
+    return (
+        isinstance(recovered, dict)
+        and recovered.get("source") in {"manifest", "job-definitions"}
+        and not recovered.get("confirmed")
+    )
+
+
+def _recovered_from(job: dict[str, Any]) -> str:
+    """Where a recovered job's settings came from, for the refusals that name it."""
+    if (job.get("recovered") or {}).get("source") == "job-definitions":
+        return "from the job definitions of a repository"
+    return "from the manifests of its sessions"
 
 
 def _confirm_recovered_job(updated: dict[str, Any], payload: dict[str, Any], was_enabled: bool) -> None:
@@ -6454,7 +6498,7 @@ def _confirm_recovered_job(updated: dict[str, Any], payload: dict[str, Any], was
         isinstance(inventory, dict) and str(inventory.get("status") or "") != "placeholder",
         409,
         "recovered_job_not_ready",
-        f"Job {name} was recreated from the manifests of its sessions, and its inventory is not complete: give the "
+        f"Job {name} was recreated {_recovered_from(updated)}, and its inventory is not complete: give the "
         "inventory its address and credentials with abr inventory edit first",
         inventory_id=updated.get("inventory_id"),
     )
@@ -6470,7 +6514,7 @@ def _confirm_recovered_job(updated: dict[str, Any], payload: dict[str, Any], was
         not parameters.get("encryption_enabled") or bool(str(parameters.get("encryption_key") or "").strip()),
         409,
         "recovered_job_not_ready",
-        f"Job {name} was recreated from the manifests of its sessions and encrypts its backups: give it its current "
+        f"Job {name} was recreated {_recovered_from(updated)} and encrypts its backups: give it its current "
         "encryption key first",
     )
     recovered["confirmed"] = True
@@ -6954,7 +6998,10 @@ def _gfs_forced(point: dict[str, Any]) -> bool:
     return str(point.get("execution_reason") or "") in _GFS_FORCED_REASONS
 
 
-def _apply_gfs_marks(points: list[dict[str, Any]], gfs: dict[str, Any]) -> None:
+def _apply_gfs_marks(points: list[dict[str, Any]], gfs: dict[str, Any], *, kept_before: datetime | None = None) -> None:
+    """Mark the full backups the GFS policy keeps, one a period. A period keeps the point it marked before. Where none
+    is marked, a restore point a rebuild brought back that is older than kept_before, the retention window, is
+    preferred: the old catalog kept it on purpose."""
     enabled = _coerce_gfs_enabled(gfs.get("enabled"))
     was_marked: dict[tuple[str, str], bool] = {}
     for point in points:
@@ -6982,6 +7029,12 @@ def _apply_gfs_marks(points: list[dict[str, Any]], gfs: dict[str, Any]) -> None:
             bucket.sort(key=lambda item: (str(restore_point_taken_at(item) or ""), str(item.get("id") or "")))
             candidates = [item for item in bucket if not _gfs_forced(item)] or bucket
             marked = [item for item in candidates if was_marked.get((key, str(item.get("id") or "")))]
+            if not marked and kept_before is not None:
+                marked = [
+                    item
+                    for item in reversed(candidates)
+                    if item.get("recovered") and _parse_dt(restore_point_taken_at(item)) < kept_before
+                ]
             chosen.append((period_key, marked[0] if marked else candidates[-1]))
         chosen.sort(key=lambda item: item[0], reverse=True)
         keep_ids = {entry["id"] for _period_key, entry in chosen[:count]}
@@ -7105,6 +7158,9 @@ def _delete_backup_artifacts_from_point(point: dict[str, Any]) -> bool:
         value = artifact.get(key)
         if isinstance(value, str) and value:
             paths.append(Path(value))
+    session_folder = _point_session_folder(point, repository)
+    if session_folder is not None:
+        paths.append(session_folder)
     for disk in artifact.get("disks", []):
         if not isinstance(disk, dict):
             continue
@@ -7168,6 +7224,31 @@ def _delete_backup_artifacts_from_point(point: dict[str, Any]) -> bool:
     return _delete_local_point_paths(point, paths, storage_roots) and all_removed
 
 
+def _point_session_folder(point: dict[str, Any], repository: dict[str, Any] | None) -> Path | None:
+    """The session folder of a point in a file repository, from its record relative to the repository.
+
+    None without one, so a point of a folder outside the repository never stands for the repository's own root.
+    """
+    from python.srv.services.session_manifests import storage_session
+
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    session = str(artifact.get("session") or "").strip().strip("/")
+    if not isinstance(repository, dict) or is_s3_repository(repository) or not session or ".." in session.split("/"):
+        return None
+    return Path(storage_session(repository, session))
+
+
+def _point_chain_parent_folder(point: dict[str, Any]) -> Path | None:
+    """The chain folder a restore point's session lies in, on this server."""
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    repository = REPOSITORIES.get(str(point.get("repository_id") or ""))
+    folder = _point_session_folder(point, repository)
+    if folder is None:
+        backup_root = str(artifact.get("backup_root") or "").strip()
+        folder = Path(backup_root) if backup_root else None
+    return folder.resolve().parent if folder is not None else None
+
+
 def _delete_local_point_cache(point: dict[str, Any]) -> bool:
     artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
     repository = REPOSITORIES.get(str(point.get("repository_id") or ""))
@@ -7176,6 +7257,9 @@ def _delete_local_point_cache(point: dict[str, Any]) -> bool:
         for value in (artifact.get("backup_root"), artifact.get("manifest_path"))
         if isinstance(value, str) and value
     ]
+    session_folder = _point_session_folder(point, repository)
+    if session_folder is not None:
+        paths.append(session_folder)
     return _delete_local_point_paths(
         point, paths, _repository_storage_roots(repository if isinstance(repository, dict) else None)
     )
@@ -7558,7 +7642,7 @@ def apply_retention_to_chain(
     report["vm_name"] = points[-1].get("vm_name")
     if recovered_job_unconfirmed(job):
         report["skipped_reason"] = (
-            "the job was recreated from the manifests of its sessions and its retention is not confirmed yet; its "
+            f"the job was recreated {_recovered_from(job)} and its retention is not confirmed yet; its "
             "restore points are kept until an admin enables it"
         )
         return failures
@@ -7602,10 +7686,10 @@ def apply_retention_to_chain(
             clock_block,
         )
         return failures
-    _apply_gfs_marks(points, dict(job.get("gfs") or {}))
     now = _now_utc()
     retention_days = int(job.get("retention_days") or 0)
     cutoff = now - timedelta(days=retention_days)
+    _apply_gfs_marks(points, dict(job.get("gfs") or {}), kept_before=cutoff)
     retention_dates = _retention_dates(points)
 
     def expired(point: dict[str, Any]) -> bool:
@@ -8011,6 +8095,8 @@ def session_to_dto(task: dict[str, Any], *, include_logs: bool = True) -> dict[s
         dto["delete"] = result.get("delete")
     if str(task.get("task_type") or "") == "replication":
         dto["replication"] = _replication_report(task, result)
+    if str(task.get("task_type") or "") == "repository-rebuild":
+        dto["rebuild"] = result.get("report") if isinstance(result.get("report"), dict) else None
     if str(task.get("task_type") or "") == "file_browse":
         dto["file_browse"] = result.get("file_browse") if isinstance(result.get("file_browse"), dict) else {}
         dto["restore_point_id"] = parameters.get("point_id")
@@ -9530,10 +9616,9 @@ def _remove_empty_chain_folders(folders: set[Path], repository: dict[str, Any]) 
 def _remove_emptied_point_folders(points: list[dict[str, Any]]) -> None:
     folders: dict[str, set[Path]] = {}
     for point in points:
-        artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-        backup_root = str(artifact.get("backup_root") or "").strip()
-        if backup_root:
-            folders.setdefault(str(point.get("repository_id") or ""), set()).add(Path(backup_root).resolve().parent)
+        chain_folder = _point_chain_parent_folder(point)
+        if chain_folder is not None:
+            folders.setdefault(str(point.get("repository_id") or ""), set()).add(chain_folder)
 
     for repository_id, chain_folders in folders.items():
         repository = REPOSITORIES.get(repository_id)
@@ -9555,10 +9640,9 @@ def _discard_chain_leftovers(points: list[dict[str, Any]]) -> None:
 
     folders: set[Path] = set()
     for point in points:
-        artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-        backup_root = str(artifact.get("backup_root") or "").strip()
-        if backup_root:
-            folders.add(Path(backup_root).resolve().parent)
+        chain_folder = _point_chain_parent_folder(point)
+        if chain_folder is not None:
+            folders.add(chain_folder)
 
     for task in _chain_leftover_sessions(job_id, vm_id, repository):
         location = _interrupted_task_output_location(task)
@@ -10279,6 +10363,7 @@ def _import_session(
     persist_backup(point)
     if task_id and task_id not in TASKS:
         persist_task(catalog_rebuild.recovered_task(point, payload, session.label, recovered))
+    session_manifests.request_migration()
     session_lock.request_lock_pass_for(point)
     return point
 
@@ -10622,6 +10707,8 @@ def restore_point_to_dto(point: dict[str, Any]) -> dict[str, Any]:
         "session": _restore_point_artifact(point).get("session"),
         "server_id": point.get("server_id"),
         "job_type": point.get("job_type"),
+        "manifest_pending": bool(point.get("manifest_pending")),
+        "manifest_error": point.get("manifest_error") if point.get("manifest_pending") else None,
         "recovered": point.get("recovered") if isinstance(point.get("recovered"), dict) else None,
         "details": point.get("details") if isinstance(point.get("details"), dict) else None,
     }
@@ -12288,7 +12375,7 @@ def start_job_record(
         not recovered_job_unconfirmed(job),
         409,
         "recovered_job_not_ready",
-        f"Job {job.get('name')} was recreated from the manifests of its sessions: complete its inventory, give it its "
+        f"Job {job.get('name')} was recreated {_recovered_from(job)}: complete its inventory, give it its "
         "retention and enable it with abr job edit --enabled before it runs",
     )
     target_repository = None
@@ -13469,9 +13556,16 @@ def _verify_repository_backup_health(repository_id: str, *, whole_chains: bool =
         if isinstance(repository_record, dict)
         else {"saved": [], "failed": []}
     )
+    migrated = (
+        session_manifests.migrate_legacy_manifests(repository_record)
+        if isinstance(repository_record, dict)
+        else {"saved": [], "failed": []}
+    )
     health = _verified_backup_health(repository_id, whole_chains=whole_chains)
     if pending["saved"] or pending["failed"]:
         health["pending_manifests"] = pending
+    if migrated["saved"] or migrated["failed"]:
+        health["migrated_manifests"] = migrated
     return health
 
 

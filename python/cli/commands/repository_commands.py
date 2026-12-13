@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 from ..compact_help_formatter import CompactHelpFormatter
 from ..errors import CliStructuredError
 from ..exit_codes import INVALID_STATE, INVALID_USAGE
+from ..models.views import human_size
 from ..parsing.common_arguments import add_name_or_id_selector
 from ..parsing.secret_arguments import (
     REPO_HOST_PASSWORD_ENV_VAR,
@@ -263,12 +264,31 @@ def _print_rebuild_report(report: dict) -> None:
             f"Note: {count} session(s) of server {server_id} were skipped; if this server replaces it and holds no "
             f"restore points yet, run again with --adopt-server {server_id}"
         )
+    definitions = report.get("job_definitions") or {}
+    if definitions.get("used"):
+        print(f"Job definitions of server {definitions.get('server_id')}, written {definitions.get('created_at')}, were used")
+    for problem in definitions.get("problems") or []:
+        print(f"Warning: {problem}", file=sys.stderr)
+    states = report.get("restore_point_states") or {}
+    if states.get("gfs") or states.get("recycle_bin"):
+        print(
+            f"{states.get('gfs', 0)} restore point(s) {'would get' if dry else 'got'} their GFS marks back and "
+            f"{states.get('recycle_bin', 0)} went back to the recycle bin"
+        )
+    sources = {"config-backup": "the configuration backup", "job-definitions": "the job definitions"}
+    for hint in report.get("repository_settings") or []:
+        print(f"Note: {hint}")
     for job in report.get("jobs") or []:
-        source = "the configuration backup" if job.get("source") == "config-backup" else "the manifests"
+        source = sources.get(job.get("source"), "the manifests")
         print(f"Job {job.get('name')} ({job.get('id')}) {'would come' if dry else 'came'} back from {source}, disabled")
     for inventory in report.get("inventories") or []:
         if inventory.get("source") == "config-backup":
             print(f"Inventory {inventory.get('name')} ({inventory.get('id')}) came back from the configuration backup")
+        elif inventory.get("source") == "job-definitions":
+            print(
+                f"Inventory {inventory.get('name')} ({inventory.get('id')}, {inventory.get('kind')}) "
+                f"{'would be' if dry else 'is'} recreated without credentials: give them with abr inventory edit"
+            )
         else:
             print(
                 f"Inventory {inventory.get('name')} ({inventory.get('id')}, {inventory.get('kind')}) "
@@ -293,6 +313,57 @@ def _print_rebuild_report(report: dict) -> None:
             "Complete the inventories, give the jobs a full backup schedule, retention and keys, then enable them with "
             "abr job edit --enabled"
         )
+
+
+def _print_orphans(result: dict) -> None:
+    orphans = result.get("orphans") or []
+    print(f"Repository {result.get('repository_name')}: {len(orphans)} orphaned session folder(s)")
+    for item in orphans:
+        size = human_size(item.get("bytes")) if item.get("bytes") is not None else "size not known"
+        print(f"  {item.get('session')}: {len(item.get('disks') or [])} disk backup(s), {size}")
+    for item in result.get("kept") or []:
+        print(f"Kept {item.get('session')}: {item.get('reason')}", file=sys.stderr)
+
+
+def _print_job_definitions(result: dict) -> None:
+    """The newest job definitions of each server that wrote some into the repository."""
+    servers = result.get("servers") or []
+    if not servers:
+        print(f"Repository {result.get('repository_name')} holds no job definitions")
+        return
+    for server in servers:
+        document = server.get("newest") or {}
+        whose = "this server" if server.get("own") else f"server {server.get('server_id')}"
+        print(f"Job definitions of {whose}, written {document.get('created_at')} ({server.get('documents')} kept)")
+        inventories = {str(item.get("id")): item for item in document.get("inventories") or []}
+        repositories = {str(item.get("id")): item for item in document.get("repositories") or []}
+        for job in document.get("jobs") or []:
+            inventory = inventories.get(str(job.get("inventory_id"))) or {}
+            repository = repositories.get(str(job.get("repo_id"))) or {}
+            state = "enabled" if job.get("enabled") else "disabled"
+            print(
+                f"  Job {job.get('name')} ({job.get('job_type')}, {state}): "
+                f"{len(job.get('vm_ids') or [])} VM(s) of {inventory.get('name') or job.get('inventory_name') or '-'} "
+                f"to {repository.get('name') or job.get('repo_name') or '-'}, "
+                f"retention {job.get('retention_days', '-')} day(s)"
+            )
+        for inventory in document.get("inventories") or []:
+            print(f"  Inventory {inventory.get('name')} ({inventory.get('kind')}) at {inventory.get('address') or '-'}")
+
+
+def _print_manifest_outcomes(result: object) -> None:
+    """What a rescan or verify did about manifests the repository did not hold."""
+    if not isinstance(result, dict):
+        return
+    for key, what in (("pending_manifests", "pending manifest(s)"), ("migrated_manifests", "manifest(s) of older sessions")):
+        outcome = result.get(key)
+        if not isinstance(outcome, dict):
+            continue
+        if outcome.get("saved"):
+            print(f"Saved {len(outcome['saved'])} {what} into the repository", file=sys.stderr)
+        for item in outcome.get("failed") or []:
+            where = item.get("session") or item.get("point_id") or "the repository"
+            print(f"Warning: no manifest stored for {where}: {item.get('message')}", file=sys.stderr)
 
 
 def _print_repository_warnings(result: object) -> None:
@@ -399,6 +470,11 @@ class RepositoryCommands:
             add, "--host-password", env_var=REPO_HOST_PASSWORD_ENV_VAR, help_text="SMB: the host account's password"
         )
         add.add_argument("--description", help="Repository description: free text in any script, one line")
+        add.add_argument(
+            "--force",
+            action="store_true",
+            help="Add a location another server wrote into within the last two days, as when this server replaces it",
+        )
         add.add_argument("--bucket", help="S3 bucket name")
         add.add_argument("--prefix", help="S3 key prefix inside the bucket")
         add.add_argument("--region", help="S3 region")
@@ -598,6 +674,44 @@ class RepositoryCommands:
             help="A server without restore points goes on as this server ID, and takes its sessions as its own",
         )
         rebuild.set_defaults(handler=self.rebuild)
+
+        show_jobs = commands.add_parser(
+            "show-jobs",
+            help="Show the job definitions a repository holds: the jobs, inventories and repositories of its server.",
+            description=(
+                "Show the job definitions the server writes into every repository: its jobs with their VMs, schedules "
+                "and policies, its inventories and repositories, without keys, credentials or user names. abr repo "
+                "rebuild gives the jobs it recreates their settings from them.\n\n"
+                "Examples:\n"
+                '  abr repo show-jobs --name "SMB-Main"\n'
+                '  abr repo show-jobs --name "SMB-Main" --output json'
+            ),
+            formatter_class=CompactHelpFormatter,
+        )
+        add_name_or_id_selector(show_jobs, name_help="Repository name", id_help="Repository ID")
+        show_jobs.set_defaults(handler=self.show_jobs)
+
+        cleanup = commands.add_parser(
+            "cleanup",
+            help="Remove orphaned sessions: disk backup data that has no manifest.",
+            description=(
+                "Remove what an interrupted backup left in a repository: session folders that hold disk data and no "
+                "manifest. They are listed first, and the removal asks before it deletes, unless --yes.\n\n"
+                "A folder is removed only when it is named as a session is, holds no manifest.abrm or manifest.json, "
+                "no restore point refers to it, no queued or running session writes it and nothing in it changed for "
+                "a day. Nothing is removed while another server writes into the repository. A session whose manifest "
+                "cannot be read is never taken for an orphan.\n\n"
+                "Examples:\n"
+                '  abr repo cleanup --name "SMB-Main" --orphans --dry-run\n'
+                '  abr repo cleanup --name "SMB-Main" --orphans'
+            ),
+            formatter_class=CompactHelpFormatter,
+        )
+        add_name_or_id_selector(cleanup, name_help="Repository name", id_help="Repository ID")
+        cleanup.add_argument("--orphans", action="store_true", required=True, help="Remove orphaned sessions")
+        cleanup.add_argument("--dry-run", dest="dry_run", action="store_true", help="List them and remove nothing")
+        cleanup.add_argument("--yes", action="store_true", help="Remove without asking first")
+        cleanup.set_defaults(handler=self.cleanup)
 
         edit = commands.add_parser(
             "edit",
@@ -803,6 +917,8 @@ class RepositoryCommands:
         payload.update({k: v for k, v in _parse_remote_address(args.type, args.address).items() if payload.get(k) in {None, ""}})
         if getattr(args, "shared", None) is False:
             payload["shared"] = False
+        if getattr(args, "force", False):
+            payload["force"] = True
         if args.type == "s3":
             payload["s3"] = _build_s3_payload(args)
             if getattr(args, "create_bucket", None):
@@ -842,6 +958,8 @@ class RepositoryCommands:
             result = deps.context.api_client.post("api/v1/repositories", json=payload)
         deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("type", "TYPE"), ("path", "PATH"), ("status", "STATUS")])
         _print_repository_warnings(result)
+        if isinstance(result, dict) and isinstance(result.get("found"), dict):
+            print(f"Note: {result['found'].get('summary')}", file=sys.stderr)
         _print_immutability_effect(result)
         if isinstance(result, dict) and result.get("support_hyperv"):
             share = f"\\\\{result.get('server')}\\{result.get('share')}"
@@ -983,6 +1101,7 @@ class RepositoryCommands:
         deps = CommandDependencies(args)
         result = deps.context.api_client.post(f"api/v1/repositories/{self._resolve_id(deps, args)}/rescan")
         deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("status", "STATUS"), ("last_scan_at", "LAST SCAN")])
+        _print_manifest_outcomes(result)
         if isinstance(result, dict) and result.get("import_hint"):
             print(f"Note: {result['import_hint']}", file=sys.stderr)
         return 0
@@ -1027,6 +1146,65 @@ class RepositoryCommands:
                 status = INVALID_STATE
         return status
 
+    def cleanup(self, args: argparse.Namespace) -> int:
+        deps = CommandDependencies(args)
+        path = f"api/v1/repositories/{self._resolve_id(deps, args)}/cleanup"
+
+        def post(payload: dict) -> dict:
+            return run_with_elapsed_indicator(
+                lambda: deps.context.api_client.post(path, json=payload, timeout=REBUILD_TIMEOUT_SECONDS),
+                label="Looking for orphaned sessions" if payload["dry_run"] else "Removing orphaned sessions",
+            )
+
+        found = post({"orphans": True, "dry_run": True})
+        orphans = found.get("orphans") or []
+        if args.dry_run or not orphans:
+            self._print_cleanup(deps, found)
+            return 0
+        if not args.yes:
+            _print_orphans(found)
+            question = f"Remove {len(orphans)} orphaned session folder(s) for good?"
+            if not sys.stdin.isatty():
+                raise CliStructuredError(
+                    code="confirmation_required",
+                    message=f"{question} There is no terminal to ask in: add --yes to remove without asking",
+                    exit_code=INVALID_USAGE,
+                )
+            try:
+                answer = input(f"{question} [y/N] ")
+            except EOFError:
+                answer = ""
+            if answer.strip().lower() not in ("y", "yes"):
+                raise CliStructuredError(code="cancelled", message="Nothing was removed", exit_code=INVALID_USAGE)
+        result = post({"orphans": True, "dry_run": False, "sessions": [item["session"] for item in orphans]})
+        self._print_cleanup(deps, result)
+        return INVALID_STATE if result.get("failed") else 0
+
+    @staticmethod
+    def _print_cleanup(deps: CommandDependencies, result: dict) -> None:
+        if deps.context.output != "table":
+            deps.context.print_output(result, [("repository_name", "REPOSITORY")])
+            return
+        if result.get("dry_run"):
+            _print_orphans(result)
+            return
+        print(f"Removed {len(result.get('removed') or [])} orphaned session folder(s)")
+        for item in result.get("failed") or []:
+            print(f"Not removed: {item.get('session')}: {item.get('message')}", file=sys.stderr)
+
+    def show_jobs(self, args: argparse.Namespace) -> int:
+        deps = CommandDependencies(args)
+        repository_id = self._resolve_id(deps, args)
+        result = run_with_elapsed_indicator(
+            lambda: deps.context.api_client.get(f"api/v1/repositories/{repository_id}/job-definitions"),
+            label="Reading the job definitions",
+        )
+        if deps.context.output != "table":
+            deps.context.print_output(result, [("repository_name", "REPOSITORY")])
+            return 0
+        _print_job_definitions(result)
+        return 0
+
     def verify(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
         repository_id = self._resolve_id(deps, args)
@@ -1035,6 +1213,8 @@ class RepositoryCommands:
             label="Verifying repository",
         )
         deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("status", "STATUS"), ("message", "MESSAGE")])
+        _print_repository_warnings(result)
+        _print_manifest_outcomes(result)
         if isinstance(result, dict) and result.get("status") == "error":
             return INVALID_STATE
         return 0

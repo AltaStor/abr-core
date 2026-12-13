@@ -1,0 +1,772 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
+"""What the server keeps about itself in a repository, under .abr-catalog: the repository marker and the job
+definitions.
+
+The marker names the repository, its ID and the server that uses it, so a new server adds the repository under the ID
+its sessions were written with, and notices when another server is still writing there.
+
+The job definitions are the jobs, inventories and repositories of the catalog as plain JSON, together with the GFS
+marks and recycle bin states of restore points, which no manifest carries. A rebuild gives the jobs it recreates
+their schedules and policies from them. Every field is picked by name, so no key, credential or user name can reach
+the document: whoever can read the repository can read it.
+
+Both are metadata objects written, read and listed through the disk tool, in file and S3 repositories alike.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable
+from urllib.parse import urlsplit, urlunsplit
+
+from python.srv.core.mongo_db_wrapper import (
+    BACKUPS,
+    HYPERVISORS,
+    JOBS,
+    REPOSITORIES,
+    RESOURCES_BY_HV,
+    TASKS,
+    catalog_records,
+    load_system_state,
+    persist_system_state,
+)
+from python.srv.core.storage_tool import (
+    MetadataNotFound,
+    StorageToolError,
+    apply_repository_immutability,
+    disk_tool_lists_metadata,
+    extract_s3_config,
+    immutability_is_enabled,
+    is_abr_repository,
+    is_s3_repository,
+    join_s3_prefix,
+    list_repository_names,
+    load_metadata,
+    normalize_immutability_config,
+    normalize_s3_prefix,
+    remove_disk_tool_backup,
+    save_metadata,
+)
+from python.srv.core.utils import utc_now
+from python.srv.services import server_identity
+from python.srv.services.api_errors import api_error
+
+logger = logging.getLogger(__name__)
+
+CATALOG_FOLDER = ".abr-catalog"
+MARKER_NAME = "repository"
+MARKER_FORMAT = "altastor-repository"
+DEFINITIONS_PREFIX = "jobs-"
+DEFINITIONS_FORMAT = "altastor-job-definitions"
+FORMAT_VERSION = 1
+DEFINITIONS_KEPT = 14
+# Job definitions are written at most this often after backups, and at least this often without any
+WRITE_INTERVAL = timedelta(minutes=15)
+DAILY_INTERVAL = timedelta(days=1)
+# Another server that wrote into a repository this recently counts as using it
+LIVE_WINDOW = timedelta(hours=48)
+STATE_ID = "job_definitions"
+STAMP_FORMAT = "%Y%m%dT%H%M%S%fZ"
+_DEFINITIONS_NAME = re.compile(r"^\.abr-catalog/(?P<server>[^/]+)/(?P<name>jobs-(?P<stamp>\d{8}T\d{6,12}Z))$")
+
+# The fields of a job that go into the definitions; anything else, secrets above all, stays in the catalog
+JOB_FIELDS = (
+    "id",
+    "name",
+    "job_type",
+    "inventory_id",
+    "inventory_name",
+    "vm_ids",
+    "vm_names",
+    "repo_id",
+    "repo_name",
+    "schedule",
+    "active_full_schedule",
+    "synthetic_full_schedule",
+    "active_full_days",
+    "synthetic_full_days",
+    "verify_schedule",
+    "verify_whole_chain_every",
+    "retention_days",
+    "retention_min_fulls",
+    "gfs",
+    "enabled",
+    "source_job_id",
+    "source_job_name",
+    "source_job_ids",
+    "source_job_names",
+    "source_repository_ids",
+    "source_repository_names",
+    "copy_mode",
+    "run_after_job_id",
+    "run_after_job_name",
+    "retry_count",
+    "retry_interval_minutes",
+    "copy_window",
+    "created_at",
+)
+TASK_PARAMETER_FIELDS = ("compression_level", "encryption_enabled", "on_quiesce_failure", "vsphere_transport")
+REPLICATION_FIELDS = (
+    "source_job_id",
+    "source_job_name",
+    "source_vm_id",
+    "source_vm_name",
+    "target_inventory_id",
+    "target_inventory_name",
+    "target_host",
+    "target_host_name",
+    "target_datastore",
+    "target_datastore_name",
+    "network_map",
+    "replica_name",
+    "run_after_source",
+)
+
+_WRITE_LOCK = threading.Lock()
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_time(value: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+# ---- where the objects lie ----------------------------------------------------------------------------------------
+
+
+def catalog_path(repository: dict[str, Any], *parts: str) -> str:
+    """The folder under .abr-catalog as the disk tool takes it: a folder of this server, or a key prefix."""
+    if is_s3_repository(repository):
+        return join_s3_prefix(normalize_s3_prefix(extract_s3_config(repository).get("prefix")), CATALOG_FOLDER, *parts)
+    root = str(repository.get("path") or "").rstrip("/")
+    return "/".join([root, CATALOG_FOLDER, *parts])
+
+
+def _no_folder(repository: dict[str, Any], folder: str) -> bool:
+    """Whether a folder of a file repository is not there, which the tool refuses to open rather than finding empty."""
+    return not is_s3_repository(repository) and not Path(folder).is_dir()
+
+
+def definitions_in_listing(metadata: Iterable[str]) -> dict[str, list[str]]:
+    """The job definitions a listing of a repository's root names, newest first, by the server that wrote them."""
+    found: dict[str, list[tuple[str, str]]] = {}
+    for name in metadata:
+        match = _DEFINITIONS_NAME.match(name)
+        if match:
+            found.setdefault(match["server"], []).append((match["stamp"], match["name"]))
+    return {server: [name for _stamp, name in sorted(items, reverse=True)] for server, items in found.items()}
+
+
+def _stamp_time(name: str) -> datetime | None:
+    stamp = name.removeprefix(DEFINITIONS_PREFIX)
+    for pattern in (STAMP_FORMAT, "%Y%m%dT%H%M%SZ"):
+        try:
+            return datetime.strptime(stamp, pattern).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+# ---- the marker ---------------------------------------------------------------------------------------------------
+
+
+def read_marker(repository: dict[str, Any]) -> dict[str, Any] | None:
+    """The marker of a repository, or None when it has none. Raises StorageToolError when it cannot be read."""
+    folder = catalog_path(repository)
+    if _no_folder(repository, folder):
+        return None
+    try:
+        text = load_metadata(repository, folder, MARKER_NAME)
+    except MetadataNotFound:
+        return None
+    try:
+        marker = json.loads(text)
+    except ValueError as exc:
+        raise StorageToolError(f"the repository marker is not valid JSON: {exc}") from exc
+    return marker if isinstance(marker, dict) and marker.get("format") == MARKER_FORMAT else None
+
+
+def write_marker(repository: dict[str, Any]) -> dict[str, Any]:
+    marker = {
+        "format": MARKER_FORMAT,
+        "format_version": FORMAT_VERSION,
+        "repository_id": repository.get("id"),
+        "repository_name": repository.get("name"),
+        "repository_type": repository.get("type"),
+        "server_id": server_identity.server_id(),
+        "written_at": utc_now(),
+    }
+    save_metadata(repository, catalog_path(repository), MARKER_NAME, json.dumps(marker, indent=1), create_folder=True)
+    return marker
+
+
+def _catalog_usable(repository: dict[str, Any]) -> bool:
+    """Whether the repository and the disk tool can hold the server's own objects. A tool too old to list metadata
+    cannot, and the rebuild and the import refuse it."""
+    return is_abr_repository(repository) and disk_tool_lists_metadata()
+
+
+def ensure_marker(repository: dict[str, Any]) -> str | None:
+    """Write the marker when the repository has none. Answers why it could not, or None."""
+    if not _catalog_usable(repository):
+        return None
+    try:
+        if read_marker(repository) is None:
+            write_marker(repository)
+    except StorageToolError as exc:
+        return str(exc)
+    return None
+
+
+# ---- what a location holds, for repo add --------------------------------------------------------------------------
+
+
+def inspect_location(repository: dict[str, Any]) -> dict[str, Any] | None:
+    """What a location about to be added already holds: its marker, its sessions and the repository ID they were
+    written under. None for a location that holds nothing of a server.
+
+    Raises StorageToolError when the location cannot be listed.
+    """
+    from python.srv.services import catalog_rebuild
+    from python.srv.services.abr_v41 import _import_location
+
+    abr_path, label = _import_location(repository, "")
+    # The marker is read on its own, so a folder the tool will not list still says which server uses it
+    marker = read_marker(repository)
+    unlisted = ""
+    try:
+        backups, metadata = list_repository_names(repository, abr_path, recursive=True)
+    except StorageToolError as exc:
+        if marker is None:
+            raise
+        backups, metadata, unlisted = [], [], str(exc)
+    sessions = catalog_rebuild.found_sessions(abr_path, label, backups, metadata)
+    definitions = definitions_in_listing(metadata)
+    if not sessions and marker is None and not definitions:
+        return None
+    found: dict[str, Any] = {
+        "sessions": len(sessions),
+        "vms": len({relative.split("/")[-2] for relative in sessions if "/" in relative}),
+        "server_id": str((marker or {}).get("server_id") or "") or None,
+        "repository_id": str((marker or {}).get("repository_id") or "") or None,
+        "repository_name": (marker or {}).get("repository_name"),
+        "last_written_at": None,
+    }
+    if unlisted:
+        found["unlisted"] = unlisted
+    written = [_parse_time((marker or {}).get("written_at"))]
+    names = definitions.get(found["server_id"] or "") or []
+    if names:
+        written.append(_stamp_time(names[0]))
+    if any(written):
+        found["last_written_at"] = max(value for value in written if value).isoformat()
+    if found["repository_id"] is None and sessions:
+        found["repository_id"] = _manifest_repository_id(repository, abr_path, list(sessions.values()))
+    return found
+
+
+# A tool that reads one manifest a call reads this many of the newest sessions to learn the repository ID
+_MANIFEST_SAMPLE = 16
+
+
+def _manifest_repository_id(repository: dict[str, Any], abr_path: str, sessions: list[Any]) -> str | None:
+    """The repository ID the manifests of the sessions name, when they agree."""
+    from python.srv.services import catalog_rebuild, session_manifests
+
+    blobs = session_manifests.fetch_repository_manifests(repository, abr_path)
+    if blobs is None:
+        sessions = sorted(sessions, key=lambda session: session.leaf, reverse=True)[:_MANIFEST_SAMPLE]
+    catalog_rebuild.read_manifests(repository, sessions, blobs=blobs)
+    named = {str((session.manifest or {}).get("repository_id") or "") for session in sessions} - {""}
+    return named.pop() if len(named) == 1 else None
+
+
+def used_by_another_server(found: dict[str, Any]) -> bool:
+    server = str(found.get("server_id") or "")
+    written = _parse_time(found.get("last_written_at"))
+    return bool(server) and server != server_identity.server_id() and written is not None and _now() - written < LIVE_WINDOW
+
+
+def other_server_using(repository: dict[str, Any], metadata: list[str]) -> str | None:
+    """Another server that wrote into the repository within the last two days, by the marker and the job definitions
+    a listing of the repository names, or None."""
+    own = server_identity.server_id()
+    written = {server: _stamp_time(names[0]) for server, names in definitions_in_listing(metadata).items() if names}
+    try:
+        marker = read_marker(repository) or {}
+    except StorageToolError as exc:
+        logger.warning("The marker of repository %s cannot be read: %s", repository.get("name"), exc)
+        marker = {}
+    server = str(marker.get("server_id") or "")
+    marked = _parse_time(marker.get("written_at"))
+    if server and marked and (written.get(server) is None or marked > written[server]):
+        written[server] = marked
+    return next(
+        (server for server, moment in written.items() if server != own and moment and _now() - moment < LIVE_WINDOW), None
+    )
+
+
+def describe_location(found: dict[str, Any]) -> str:
+    text = f"holds {found['sessions']} backup session(s) of {found['vms']} VM(s)"
+    if found.get("server_id"):
+        text += f" written by server {found['server_id']}"
+    if found.get("repository_id"):
+        text += f", repository ID {found['repository_id']}"
+    return text
+
+
+def adoptable_repository_id(found: dict[str, Any]) -> str | None:
+    """The repository ID of what a location holds, when no repository of this catalog has it."""
+    repository_id = str(found.get("repository_id") or "")
+    if not repository_id or repository_id in REPOSITORIES:
+        return None
+    return repository_id
+
+
+def refuse_a_repository_in_use(found: dict[str, Any] | None, *, force: bool) -> None:
+    if force or found is None or not used_by_another_server(found):
+        return
+    raise api_error(
+        409,
+        "repository_used_by_another_server",
+        f"This location {describe_location(found)}, and that server wrote into it at {found['last_written_at']}. Force "
+        "the add only when that server no longer uses it",
+        server_id=found.get("server_id"),
+        last_written_at=found.get("last_written_at"),
+        sessions=found.get("sessions"),
+    )
+
+
+def _is_new_folder(repository: dict[str, Any]) -> bool:
+    """Whether a file repository is an empty folder, which holds nothing of any server."""
+    if is_s3_repository(repository):
+        return False
+    try:
+        with os.scandir(str(repository.get("path") or "")) as entries:
+            return next(entries, None) is None
+    except OSError:
+        return False
+
+
+def look_before_adding(repository: dict[str, Any], *, force: bool) -> tuple[dict[str, Any] | None, list[str]]:
+    """What repo add finds at a location, and what to warn about. Refuses a location another server uses, unless
+    forced."""
+    if not _catalog_usable(repository) or _is_new_folder(repository):
+        return None, []
+    try:
+        found = inspect_location(repository)
+    except StorageToolError as exc:
+        return None, [f"What the location already holds could not be read: {exc}"]
+    refuse_a_repository_in_use(found, force=force)
+    warnings = []
+    if found and found.get("unlisted"):
+        warnings.append(f"The sessions at the location could not be listed: {found['unlisted']}")
+    return found, warnings
+
+
+def id_to_adopt(repository: dict[str, Any], *, force: bool) -> str | None:
+    """The repository ID a location was written under, when the new record should take it."""
+    found, _warnings = look_before_adding(repository, force=force)
+    return adoptable_repository_id(found) if found else None
+
+
+def mark_repository(repository: dict[str, Any]) -> list[str]:
+    """Write the marker of a repository that was just added, which names this server as the one using it. Answers
+    what to warn about."""
+    if not _catalog_usable(repository):
+        return []
+    try:
+        write_marker(repository)
+    except StorageToolError as exc:
+        return [f"The repository marker could not be written: {exc}"]
+    return []
+
+
+def found_report(found: dict[str, Any], repository: dict[str, Any]) -> dict[str, Any]:
+    """What repo add says it found at the location."""
+    report = {key: value for key, value in found.items() if key != "unlisted"}
+    report["adopted"] = str(found.get("repository_id") or "") == str(repository.get("id") or "")
+    summary = f"The location {describe_location(found)}"
+    if report["adopted"]:
+        summary += "; the repository takes that ID"
+    if found.get("sessions"):
+        summary += f'. Register its sessions with: abr repo rebuild --name "{repository.get("name")}" --dry-run'
+    report["summary"] = summary
+    return report
+
+
+# ---- job definitions ----------------------------------------------------------------------------------------------
+
+
+def _without_userinfo(value: Any) -> Any:
+    """An address or URL without any user name or password written into it."""
+    text = str(value or "")
+    if "@" not in text:
+        return value
+    if "://" in text:
+        parts = urlsplit(text)
+        return urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
+    return text.rpartition("@")[2]
+
+
+def _job_definition(job: dict[str, Any]) -> dict[str, Any]:
+    definition = {key: job[key] for key in JOB_FIELDS if job.get(key) is not None}
+    parameters = job.get("task_parameters") if isinstance(job.get("task_parameters"), dict) else {}
+    definition["task_parameters"] = {key: parameters[key] for key in TASK_PARAMETER_FIELDS if key in parameters}
+    replication = job.get("replication")
+    if isinstance(replication, dict):
+        definition["replication"] = {key: replication[key] for key in REPLICATION_FIELDS if key in replication}
+    config_backup = job.get("config_backup")
+    if isinstance(config_backup, dict):
+        definition["config_backup"] = {"repository_ids": list(config_backup.get("repository_ids") or [])}
+    return definition
+
+
+def _inventory_definition(inventory: dict[str, Any]) -> dict[str, Any]:
+    nodes = sorted(
+        str(resource.get("name") or resource.get("external_id") or "")
+        for resource in RESOURCES_BY_HV.get(str(inventory.get("id") or ""), {}).values()
+        if str(resource.get("resource_type") or "") == "host"
+    )
+    metadata = inventory.get("metadata") if isinstance(inventory.get("metadata"), dict) else {}
+    return {
+        "id": inventory.get("id"),
+        "name": inventory.get("name"),
+        "kind": inventory.get("kind") or inventory.get("type"),
+        "address": _without_userinfo(inventory.get("address") or inventory.get("endpoint")),
+        "port": metadata.get("port"),
+        "nodes": [name for name in nodes if name],
+    }
+
+
+def _repository_definition(repository: dict[str, Any]) -> dict[str, Any]:
+    definition: dict[str, Any] = {key: repository.get(key) for key in ("id", "name", "type")}
+    metadata = repository.get("metadata") if isinstance(repository.get("metadata"), dict) else {}
+    if is_s3_repository(repository):
+        config = extract_s3_config(repository)
+        definition.update(
+            {
+                "bucket": config.get("bucket"),
+                "prefix": config.get("prefix"),
+                "endpoint_url": _without_userinfo(config.get("endpoint_url")),
+                "region": config.get("region"),
+                "immutability": normalize_immutability_config(config.get("immutability")),
+            }
+        )
+        return definition
+    definition["path"] = _without_userinfo(repository.get("path"))
+    if str(repository.get("type") or "").lower() == "smb":
+        definition.update(
+            {
+                "server": _without_userinfo(metadata.get("server")),
+                "share": metadata.get("share"),
+                # Whether the repository has a host account and a protected share, never the account itself
+                "has_host_account": bool(metadata.get("host_username")),
+                "share_protected": bool(metadata.get("share_protected")),
+            }
+        )
+    return definition
+
+
+def _point_states() -> list[dict[str, Any]]:
+    """The GFS marks and recycle bin states of restore points, which no manifest carries, by repository and session."""
+    states = []
+    for point in catalog_records(BACKUPS):
+        marks = point.get("gfs_marks") if isinstance(point.get("gfs_marks"), dict) else {}
+        marked = sorted(tier for tier, value in marks.items() if value)
+        in_bin = str(point.get("status") or "") == "deleted"
+        task_id = str((point.get("origin") or {}).get("task_id") or "")
+        if not task_id or not (marked or in_bin):
+            continue
+        state: dict[str, Any] = {"repository_id": point.get("repository_id"), "task_id": task_id}
+        if marked:
+            state["gfs"] = marked
+        if in_bin:
+            state.update({key: point.get(key) for key in ("deleted_at", "purge_after", "status_before_delete")})
+        states.append(state)
+    states.sort(key=lambda state: (str(state["repository_id"]), state["task_id"]))
+    return states
+
+
+def _is_unconfirmed(record: dict[str, Any]) -> bool:
+    recovered = record.get("recovered") if isinstance(record.get("recovered"), dict) else {}
+    return bool(recovered) and recovered.get("source") != "config-backup" and not recovered.get("confirmed")
+
+
+def _normalized_job(job: dict[str, Any]) -> dict[str, Any]:
+    """A job as the API shows it, or as it is stored when it cannot be shown: one odd record never stops the
+    definitions of all the others."""
+    from python.srv.services.abr_v41 import normalize_job_record
+
+    try:
+        return normalize_job_record(job)
+    except Exception:  # noqa: BLE001 - whatever is wrong with the record, its settings still belong in the document
+        logger.warning("The job definitions take job %s as it is stored", job.get("id"), exc_info=True)
+        return dict(job)
+
+
+def job_definitions() -> dict[str, Any]:
+    """The job definitions of the catalog as they are now.
+
+    Jobs a rebuild recreated and nobody confirmed yet, and inventories it left without credentials, are not the
+    admin's settings and are left out, so they never stand in for the definitions of the server that had them.
+    """
+    from python.srv.services.abr_v41 import PRODUCT_VERSION
+
+    jobs = [_normalized_job(job) for job in catalog_records(JOBS) if not _is_unconfirmed(job)]
+    inventories = [
+        inventory for inventory in catalog_records(HYPERVISORS) if str(inventory.get("status") or "") != "placeholder"
+    ]
+    return {
+        "format": DEFINITIONS_FORMAT,
+        "format_version": FORMAT_VERSION,
+        "server_id": server_identity.server_id(),
+        "product_version": PRODUCT_VERSION,
+        "created_at": utc_now(),
+        "jobs": sorted((_job_definition(job) for job in jobs), key=lambda job: str(job.get("id"))),
+        "inventories": sorted((_inventory_definition(item) for item in inventories), key=lambda item: str(item["id"])),
+        "repositories": sorted(
+            (_repository_definition(item) for item in catalog_records(REPOSITORIES)), key=lambda item: str(item["id"])
+        ),
+        "restore_points": _point_states(),
+    }
+
+
+def _definition_names(repository: dict[str, Any], server_id: str) -> list[str]:
+    """The job definitions one server wrote into a repository, newest first."""
+    folder = catalog_path(repository, server_id)
+    if _no_folder(repository, folder):
+        return []
+    _, metadata = list_repository_names(repository, folder, recursive=False)
+    return sorted((name for name in metadata if name.startswith(DEFINITIONS_PREFIX)), reverse=True)
+
+
+def load_definitions(repository: dict[str, Any], server_id: str, name: str) -> dict[str, Any]:
+    """One document of job definitions. Raises StorageToolError when it cannot be read."""
+    text = load_metadata(repository, catalog_path(repository, server_id), name, timeout=300)
+    try:
+        document = json.loads(text)
+    except ValueError as exc:
+        raise StorageToolError(f"the job definitions {name} are not valid JSON: {exc}") from exc
+    if not isinstance(document, dict) or document.get("format") != DEFINITIONS_FORMAT:
+        raise StorageToolError(f"{name} holds no job definitions")
+    return document
+
+
+def write_job_definitions(repository: dict[str, Any], document: dict[str, Any]) -> str:
+    """Store a document of job definitions, hold it as the repository holds backups, and drop the oldest beyond those
+    kept. Answers its name."""
+    name = f"{DEFINITIONS_PREFIX}{_now().strftime(STAMP_FORMAT)}"
+    folder = catalog_path(repository, str(document["server_id"]))
+    save_metadata(repository, folder, name, json.dumps(document, indent=1), timeout=300, create_folder=True)
+    if is_s3_repository(repository):
+        lock = normalize_immutability_config(extract_s3_config(repository).get("immutability"))
+        if immutability_is_enabled(lock):
+            apply_repository_immutability(
+                repository, folder, name, retention_days=int(lock["retention_days"]), timeout=300
+            )
+    for older in _definition_names(repository, str(document["server_id"]))[DEFINITIONS_KEPT:]:
+        try:
+            remove_disk_tool_backup(repository, folder, older, timeout=120)
+        except StorageToolError as exc:
+            # Held under Object Lock: it goes once its retention ends
+            logger.debug("Kept the job definitions %s of repository %s: %s", older, repository.get("name"), exc)
+    return name
+
+
+def _backups_finished_since(moment: datetime) -> bool:
+    for task in catalog_records(TASKS):
+        result = task.get("result") if isinstance(task.get("result"), dict) else {}
+        if not result.get("point_id"):
+            continue
+        finished = _parse_time(task.get("finished_at") or result.get("finished_at") or task.get("updated_at"))
+        if finished and finished > moment:
+            return True
+    return False
+
+
+def _abr_repositories() -> list[dict[str, Any]]:
+    return [
+        dict(repository)
+        for repository in catalog_records(REPOSITORIES)
+        if str(repository.get("type") or "").lower() in {"local", "smb", "s3"}
+    ]
+
+
+def due_repositories(now: datetime | None = None) -> list[dict[str, Any]]:
+    """The repositories whose job definitions are due: all of them after backups or a day, and new ones at once.
+
+    A server with no job writes none, so an empty or freshly recovered catalog never pushes out the definitions of
+    the server that had the jobs.
+    """
+    now = now or _now()
+    if not any(not _is_unconfirmed(job) for job in catalog_records(JOBS)) or not disk_tool_lists_metadata():
+        return []
+    state = load_system_state(STATE_ID) or {}
+    written = state.get("repositories") if isinstance(state.get("repositories"), dict) else {}
+    last = _parse_time(state.get("written_at"))
+    repositories = _abr_repositories()
+    if last is None or now - last >= DAILY_INTERVAL:
+        return repositories
+    if now - last >= WRITE_INTERVAL and _backups_finished_since(last):
+        return repositories
+    due = []
+    for repository in repositories:
+        entry = written.get(str(repository.get("id")))
+        if not isinstance(entry, dict):
+            due.append(repository)
+        elif entry.get("error") and now - (_parse_time(entry.get("at")) or now) >= WRITE_INTERVAL:
+            due.append(repository)
+    return due
+
+
+def write_due_job_definitions(now: datetime | None = None) -> dict[str, str | None]:
+    """Write the job definitions into every repository that is due, with its marker when it has none. Answers, by
+    repository ID, why a repository did not take them, or None."""
+    from python.srv.services.abr_v41 import unmounted_share_message
+
+    if not _WRITE_LOCK.acquire(blocking=False):
+        return {}
+    try:
+        now = now or _now()
+        repositories = due_repositories(now)
+        if not repositories:
+            return {}
+        document = job_definitions()
+        results: dict[str, str | None] = {}
+        for repository in repositories:
+            repository_id = str(repository.get("id"))
+            # A share that is not mounted would take the object into the empty folder under its mount point
+            problem = unmounted_share_message(repository)
+            if problem is None:
+                try:
+                    problem = ensure_marker(repository)
+                    write_job_definitions(repository, document)
+                except StorageToolError as exc:
+                    problem = str(exc)
+            results[repository_id] = problem
+            if problem:
+                logger.warning(
+                    "Could not write the job definitions into repository %s: %s", repository.get("name"), problem
+                )
+        state = load_system_state(STATE_ID) or {}
+        written = dict(state.get("repositories") if isinstance(state.get("repositories"), dict) else {})
+        for repository_id, problem in results.items():
+            written[repository_id] = {"at": now.isoformat(), "error": problem}
+        everything = len(repositories) == len(_abr_repositories())
+        persist_system_state(
+            {
+                "id": STATE_ID,
+                "written_at": now.isoformat() if everything else state.get("written_at") or now.isoformat(),
+                "repositories": {key: value for key, value in written.items() if key in REPOSITORIES},
+            }
+        )
+        return results
+    finally:
+        _WRITE_LOCK.release()
+
+
+class Definitions:
+    """What the job definitions in a repository say, the newest word of any server on each job and inventory.
+
+    Documents are read newest first, only as far as it takes to find what is asked for.
+    """
+
+    def __init__(self, repository: dict[str, Any], names_by_server: dict[str, list[str]]) -> None:
+        self.repository = repository
+        self._unread = sorted(
+            ((name, server) for server, names in names_by_server.items() for name in names), reverse=True
+        )
+        self.documents: list[dict[str, Any]] = []
+        self.problems: list[str] = []
+
+    def _documents(self) -> Iterable[dict[str, Any]]:
+        yield from list(self.documents)
+        while self._unread:
+            name, server = self._unread.pop(0)
+            try:
+                document = load_definitions(self.repository, server, name)
+            except StorageToolError as exc:
+                self.problems.append(f"{name} of server {server} cannot be read: {exc}")
+                continue
+            self.documents.append(document)
+            yield document
+
+    def _find(self, section: str, record_id: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        for document in self._documents():
+            for record in document.get(section) or []:
+                if isinstance(record, dict) and str(record.get("id") or "") == record_id:
+                    return record, document
+        return None
+
+    def job(self, job_id: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """The newest definition of a job, with the document that holds it."""
+        return self._find("jobs", job_id)
+
+    def inventory(self, inventory_id: str) -> dict[str, Any] | None:
+        found = self._find("inventories", inventory_id)
+        return found[0] if found else None
+
+    def newest(self) -> dict[str, Any] | None:
+        return next(iter(self._documents()), None)
+
+    def point_states(self) -> dict[str, dict[str, Any]]:
+        """The GFS marks and bin states by session, as the newest document of each server names them."""
+        states: dict[str, dict[str, Any]] = {}
+        seen: set[str] = set()
+        for document in self._documents():
+            server = str(document.get("server_id") or "")
+            if server in seen:
+                continue
+            seen.add(server)
+            for state in document.get("restore_points") or []:
+                if isinstance(state, dict) and state.get("task_id"):
+                    states.setdefault(str(state["task_id"]), state)
+            if not any(other not in seen for _name, other in self._unread):
+                break
+        return states
+
+
+def show_job_definitions(repository_id: str) -> dict[str, Any]:
+    """The newest job definitions of every server that wrote some into a repository."""
+    from python.srv.services.abr_v41 import _ensure_share_mounted, stored_repository
+
+    repository = stored_repository(record_id=repository_id)
+    _ensure_share_mounted(repository)
+    try:
+        folder = catalog_path(repository)
+        metadata = [] if _no_folder(repository, folder) else list_repository_names(repository, folder)[1]
+        by_server = definitions_in_listing(f"{CATALOG_FOLDER}/{name}" for name in metadata)
+        servers = []
+        for server, names in sorted(by_server.items()):
+            servers.append(
+                {
+                    "server_id": server,
+                    "own": server == server_identity.server_id(),
+                    "documents": len(names),
+                    "newest": load_definitions(repository, server, names[0]),
+                }
+            )
+    except StorageToolError as exc:
+        raise api_error(
+            502,
+            "repository_unreadable",
+            f"The job definitions of repository {repository.get('name')} cannot be read: {exc}",
+            repository_id=repository.get("id"),
+        ) from exc
+    servers.sort(key=lambda item: str(item["newest"].get("created_at") or ""), reverse=True)
+    return {"repository_id": repository.get("id"), "repository_name": repository.get("name"), "servers": servers}

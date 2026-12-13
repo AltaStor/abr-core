@@ -367,7 +367,10 @@ def share_new_repository(created: dict[str, Any]) -> dict[str, Any]:
         logger.warning("%s is added but not shared: %s", _name(stored), exc.message)
         warning = f"{exc.message}. {_name(stored)} is added as a local repository; share it later (abr repo share add)"
         return {**created, "share_error": exc.message, "warnings": [*(created.get("warnings") or []), warning]}
-    return {**abr_v41.resolve_repository(record_id=repository_id), "warnings": created.get("warnings") or []}
+    shared = {**abr_v41.resolve_repository(record_id=repository_id), "warnings": created.get("warnings") or []}
+    if created.get("found"):
+        shared["found"] = created["found"]
+    return shared
 
 
 def unshare_repository(record: dict[str, Any]) -> dict[str, Any]:

@@ -188,8 +188,24 @@ abr repo rebuild --all --dry-run
 abr repo rebuild --name <name> --adopt-server <server ID the dry run names>
 ```
 
-Then complete the inventories with `abr inventory edit`, give the jobs their
-schedules, retention and keys, and enable them with `abr job edit --enabled`.
+Then complete the inventories with `abr inventory edit`, give the jobs the keys
+of encrypted chains, and the schedules and retention that no job definitions
+held, and enable them with `abr job edit --enabled`.
+
+### What the server keeps in a repository
+
+Besides the sessions, every repository holds under `.abr-catalog`:
+
+- `repository`, the marker: the repository ID, name and type, and the server
+  that uses it. `abr repo add` writes it, and `abr repo verify` when it is
+  missing. A repository added again takes its ID from it, and a location
+  another server wrote into within the last two days needs `--force`.
+- `<server ID>/jobs-<UTC time>`, the job definitions: jobs, inventories,
+  repositories, and the GFS marks and recycle bin states of restore points, as
+  plain JSON. They are written after backups, at most every 15 minutes, and
+  once a day; the newest 14 are kept. `abr repo show-jobs` shows them. They
+  hold no key, credential or user name, but whoever can read the repository can
+  read the job and VM names, the schedules and the inventory addresses.
 
 ### Manifests
 
@@ -200,7 +216,18 @@ restores read the repository: `manifest.abrm`, or the `manifest.json` of a
 session written by 26.11 or earlier when it has no `manifest.abrm`. A
 repository that does not take a manifest when its session ends leaves the
 point marked `manifest_pending`; `abr repo verify` and `abr repo rescan` save
-it from the catalog's copy.
+it from the catalog's copy, and the dashboard names the repository until then.
+
+The server gives the sessions written by 26.11 or earlier their
+`manifest.abrm` after the upgrade: the disk tool reads their `manifest.json`,
+which stays where it is, and for an S3 session the bucket never took, the copy
+the server kept. The pass runs a minute after the start, once a day, soon after
+a rebuild or an import, and with `abr repo verify` and `abr repo rescan`, which
+name the sessions it could not give one.
+
+Restore points record their session folder relative to the repository, so they
+are found also when the repository moves; points recorded before get it at
+startup.
 
 The catalog keeps the useful part of each manifest with its restore point, in
 the same shape for vSphere, Hyper-V and Proxmox VE: `details` with the VM (its
@@ -251,13 +278,19 @@ repository, and a second run registers only what is still missing.
   one the tool cannot read, is listed and not registered.
 - Each point gets its backup session back under its own ID, marked as
   recovered, so session lists and reports show it.
-- A job or inventory the points refer to and the catalog lacks comes back as a
-  placeholder: the inventory without address and credentials, the job with the
-  name, VMs, compression and encryption of its sessions, no schedule, disabled.
-  Retention deletes none of its restore points, and it does not start, until an
-  admin enables it with `abr job edit --enabled`; that needs the inventory completed with
-  `abr inventory edit`, a full backup schedule, `--retention-days`, and the key
-  of an encrypted job.
+- A job or inventory the points refer to and the catalog lacks comes back from
+  the newest job definitions that name it: the job with its schedules, retention
+  and GFS policy, the inventory with its address. The restore points those list
+  get their GFS marks and recycle bin states back, and a point in the bin is
+  kept at least 7 more days, so it can still be undeleted.
+- What the definitions do not name comes back from the manifests: the inventory
+  without address, the job with the name, VMs, compression and encryption of
+  its sessions and no schedule.
+- Either way the job is disabled. Retention deletes none of its restore points,
+  and it does not start, until an admin enables it with `abr job edit --enabled`;
+  that needs the inventory completed with `abr inventory edit`, the key of an
+  encrypted job, and for a job no definitions named a full backup schedule and
+  `--retention-days`.
 - With `--use-config-backup` the password of the repository's configuration
   backup is asked for, or taken from `ABR_EXPORT_PASSWORD` (`--previous` opens
   the copy before it). The restore points, sessions, jobs and inventories it
@@ -272,6 +305,17 @@ repository, and a second run registers only what is still missing.
 - The sessions may name another repository ID, such as the one the repository
   had on the lost server; they are registered under the ID of the repository
   record being rebuilt.
+
+Without a configuration backup the keys of encrypted chains come back from you:
+`abr backup key add --id <chain>` or `abr job key add --name <job>` tries the
+keys on each restore point and keeps the one that opens it. An encrypted job
+also needs the key of its next backups (`abr job edit --set-encryption`). A
+Proxmox VE inventory gets its API token again when `abr inventory edit` gives it
+root's password. The rebuild report names the repositories that had a host
+account or a protected share, which you give again.
+
+`abr repo cleanup --name <name> --orphans` removes what interrupted backups
+left: session folders with disk data and no manifest.
 
 `abr repo rescan` names the sessions the catalog does not hold and suggests the
 rebuild. `abr backup import --path` registers the sessions of one folder the

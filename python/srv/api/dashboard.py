@@ -215,6 +215,24 @@ def get_dashboard_summary():
                 )
             )
 
+    pending_manifests: dict[str, int] = {}
+    for backup in catalog_records(BACKUPS):
+        if isinstance(backup, dict) and backup.get("manifest_pending"):
+            repo_id = str(backup.get("repository_id") or "")
+            pending_manifests[repo_id] = pending_manifests.get(repo_id, 0) + 1
+    for repo_id, count in sorted(pending_manifests.items()):
+        repo = REPOSITORIES.get(repo_id) or {}
+        problem_areas_list.append(
+            AlertItem(
+                id=f"repo_{repo_id}_manifests",
+                type="warning",
+                message=(
+                    f"Repository '{repo.get('name', repo_id)}' does not hold the manifest of {count} restore point(s) "
+                    "yet; verify or rescan the repository to store them."
+                ),
+            )
+        )
+
     for job_id, job in catalog_entries(JOBS):
         if job.get("last_status", "").lower() == "failed":
             problem_areas_list.append(

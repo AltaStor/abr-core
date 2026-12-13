@@ -17,24 +17,36 @@ import errno
 import json
 import logging
 import threading
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 from uuid import uuid4
 
 from pymongo.errors import PyMongoError
 
-from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, catalog_records, get_database
+from python.srv.core.mongo_db_wrapper import (
+    BACKUPS,
+    CATALOG_LOCK,
+    JOBS,
+    REPOSITORIES,
+    catalog_records,
+    get_database,
+)
 from python.srv.core.storage_tool import (
     MANIFEST_BACKUP_NAME,
     MetadataNotFound,
     StorageToolError,
     apply_repository_immutability,
+    disk_tool_lists_metadata,
     disk_tool_reads_recursively,
     extract_s3_config,
+    is_abr_repository,
     is_s3_repository,
+    list_repository_names,
     load_metadata,
     load_metadata_tree,
     normalize_s3_prefix,
+    retention_till_text,
     save_metadata,
 )
 from python.srv.core.utils import utc_now
@@ -215,6 +227,10 @@ def point_storage_folder(point: dict[str, Any], repository: dict[str, Any] | Non
         if disk_folder or repository is None:
             return disk_folder
         return storage_session(repository, session) if session else ""
+    session = str(artifact.get("session") or "").strip()
+    if session and repository is not None:
+        # Where the session lies in the repository now, also after the repository moved
+        return storage_session(repository, session)
     backup_root = str(artifact.get("backup_root") or "").strip()
     if backup_root:
         return backup_root
@@ -424,6 +440,147 @@ def save_pending_manifests(repository: dict[str, Any]) -> dict[str, Any]:
     if saved:
         logger.info("Saved the manifests of %d restore point(s) into repository %s", len(saved), repository.get("name"))
     return {"saved": saved, "failed": failed}
+
+
+# ---- sessions written by 26.11 and earlier -------------------------------------------------------------------------
+
+# Set when restore points of older sessions may have come in, so the pass runs soon instead of the next day
+MIGRATION_REQUESTED = threading.Event()
+
+
+def request_migration() -> None:
+    MIGRATION_REQUESTED.set()
+
+
+def _to_migrate(repository: dict[str, Any]) -> list[dict[str, Any]]:
+    """The restore points of a repository whose session may still lack manifest.abrm: those recorded with the
+    manifest.json of an older server, until the pass has seen their manifest.abrm."""
+    repository_id = str(repository.get("id") or "")
+    wanted = []
+    for point in catalog_records(BACKUPS):
+        artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+        if (
+            str(point.get("repository_id") or "") == repository_id
+            and str(artifact.get("manifest_path") or "").endswith(LEGACY_MANIFEST_FILE)
+            and not artifact.get("manifest_object")
+            and not point.get("manifest_pending")
+            and str(point.get("status") or "") != "deleting"
+        ):
+            wanted.append(point)
+    return wanted
+
+
+def _note_migrated(point_id: str) -> None:
+    from python.srv.core.mongo_db_wrapper import persist_backup
+
+    with CATALOG_LOCK:
+        current = BACKUPS.get(point_id)
+        if isinstance(current, dict):
+            artifact = current.get("artifact") if isinstance(current.get("artifact"), dict) else {}
+            persist_backup({**current, "artifact": {**artifact, "manifest_object": True}})
+
+
+def _sessions_with_manifests(repository: dict[str, Any]) -> set[str]:
+    """The session folders of an S3 repository that hold manifest.abrm, from one listing."""
+    prefix = normalize_s3_prefix(extract_s3_config(repository).get("prefix"))
+    _, metadata = list_repository_names(repository, prefix, recursive=True)
+    return {name.rpartition("/")[0] for name in metadata if name.rpartition("/")[2] == MANIFEST_BACKUP_NAME}
+
+
+def _hold_as_the_point(repository: dict[str, Any], abr_path: str, point: dict[str, Any]) -> None:
+    """Hold a manifest added to a session as long as the session's disk backups are held."""
+    expires = str(point.get("immutability_expires_at") or "").strip()
+    if not expires or not is_s3_repository(repository):
+        return
+    try:
+        moment = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+        if moment > datetime.now(timezone.utc):
+            apply_repository_immutability(
+                repository, abr_path, MANIFEST_BACKUP_NAME, retention_till=retention_till_text(moment), timeout=120
+            )
+    except (ValueError, StorageToolError) as exc:
+        logger.warning("Could not put the manifest in %s under Object Lock: %s", abr_path, exc)
+
+
+def migrate_legacy_manifests(repository: dict[str, Any]) -> dict[str, Any]:
+    """Store manifest.abrm for the sessions of a repository written by 26.11 and earlier, which have manifest.json
+    alone. The disk tool reads that file and writes the object, and the file stays where it is.
+
+    A session of an S3 repository whose bucket never took the manifest gets the copy the server kept of it.
+    Answers the restore points saved and those that could not be, each with the reason.
+    """
+    from python.srv.services.share_mount import unmounted_share_message
+
+    saved: list[str] = []
+    failed: list[dict[str, str]] = []
+    points = _to_migrate(repository)
+    if not points or not disk_tool_lists_metadata() or unmounted_share_message(repository):
+        return {"saved": saved, "failed": failed}
+    s3 = is_s3_repository(repository)
+    stored_sessions: set[str] = set()
+    if s3:
+        try:
+            stored_sessions = _sessions_with_manifests(repository)
+        except StorageToolError as exc:
+            return {"saved": saved, "failed": [{"point_id": "", "session": "", "message": str(exc)}]}
+    for point in points:
+        point_id = str(point.get("id") or "")
+        session = point_session(point)
+        abr_path = point_storage_folder(point, repository)
+        # A session outside the repository, as an import takes it, is another server's folder and is left alone
+        if not session or not abr_path or (not s3 and not Path(abr_path).is_dir()):
+            continue
+        if session in stored_sessions if s3 else (Path(abr_path) / f"{MANIFEST_BACKUP_NAME}.abrm").is_file():
+            _note_migrated(point_id)
+            continue
+        candidates = [] if s3 else [Path(abr_path) / LEGACY_MANIFEST_FILE]
+        candidates.append(Path(_legacy_path(point)).expanduser())
+        source = next((path for path in candidates if path.is_file()), None)
+        manifest = stored_manifest(point_id) if source is None else None
+        if source is None and manifest is None:
+            failed.append(
+                {"point_id": point_id, "session": session, "message": "no manifest.json of the session is left"}
+            )
+            continue
+        try:
+            save_metadata(
+                repository,
+                abr_path,
+                MANIFEST_BACKUP_NAME,
+                "" if source is not None else manifest_text(manifest),
+                source=source,
+            )
+        except StorageToolError as exc:
+            failed.append({"point_id": point_id, "session": session, "message": str(exc)})
+            continue
+        _hold_as_the_point(repository, abr_path, point)
+        _note_migrated(point_id)
+        saved.append(point_id)
+    if saved:
+        logger.info(
+            "Stored manifest.abrm for %d older session(s) of repository %s", len(saved), repository.get("name")
+        )
+    if failed:
+        logger.warning(
+            "%d older session(s) of repository %s have no manifest.abrm yet, for example %s: %s",
+            len(failed),
+            repository.get("name"),
+            failed[0]["session"],
+            failed[0]["message"],
+        )
+    return {"saved": saved, "failed": failed}
+
+
+def migrate_all_repositories() -> None:
+    """The migration pass over every repository."""
+    MIGRATION_REQUESTED.clear()
+    for repository in catalog_records(REPOSITORIES):
+        if not is_abr_repository(repository):
+            continue
+        try:
+            migrate_legacy_manifests(dict(repository))
+        except Exception:
+            logger.exception("The migration of the older sessions of repository %s failed", repository.get("name"))
 
 
 # ---- reading -----------------------------------------------------------------------------------------------------

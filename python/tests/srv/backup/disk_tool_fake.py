@@ -89,19 +89,37 @@ class FakeDiskTool:
         names = [path.relative_to(base).with_suffix("").as_posix() for path in sorted(base.rglob("*.abri"))]
         return {name: {"name": name, "status": "ok", **self.infos.get(name, {})} for name in names}
 
-    def save(self, repository: dict[str, Any], abr_path: str | None, name: str, text: str, **_kwargs: Any) -> None:
+    def save(self, repository: dict[str, Any], abr_path: str | None, name: str, text: str, **kwargs: Any) -> None:
         path = self.folder(repository, abr_path) / f"{name}.abrm"
         path.parent.mkdir(parents=True, exist_ok=True)
+        # With a source file the tool reads it itself
+        if kwargs.get("source") is not None:
+            text = Path(kwargs["source"]).read_text(encoding="utf-8")
         path.write_text(text, encoding="utf-8")
         self.saved[str(path)] = text
 
+    def remove(self, repository: dict[str, Any], abr_path: str | None, name: str, **_kwargs: Any) -> None:
+        path = self.folder(repository, abr_path) / f"{name}.abrm"
+        if not path.is_file():
+            raise StorageToolError(f"failed to open backup '{path.with_suffix('')}'")
+        path.unlink()
+
     @contextlib.contextmanager
     def installed(self):
-        """The fake in place of the tool for the import, the rebuild, the manifest loader and the manifest writer."""
+        """The fake in place of the tool for the import, the rebuild, the manifest loader and writer, and the server's
+        own objects."""
         # Looked up at each call, so a test can patch one of them on the fake
         manifests = "python.srv.services.session_manifests"
         rebuild = "python.srv.services.catalog_rebuild"
+        catalog = "python.srv.services.repository_catalog"
         with (
+            patch(f"{manifests}.disk_tool_lists_metadata", lambda *a, **kw: True),
+            patch(f"{manifests}.list_repository_names", lambda *a, **kw: self.list_names(*a, **kw)),
+            patch(f"{catalog}.disk_tool_lists_metadata", lambda *a, **kw: True),
+            patch(f"{catalog}.list_repository_names", lambda *a, **kw: self.list_names(*a, **kw)),
+            patch(f"{catalog}.load_metadata", lambda *a, **kw: self.load(*a, **kw)),
+            patch(f"{catalog}.save_metadata", lambda *a, **kw: self.save(*a, **kw)),
+            patch(f"{catalog}.remove_disk_tool_backup", lambda *a, **kw: self.remove(*a, **kw)),
             patch("python.srv.services.abr_v41.list_repository_names", lambda *a, **kw: self.list_names(*a, **kw)),
             patch("python.srv.services.catalog_rebuild.list_repository_names", lambda *a, **kw: self.list_names(*a, **kw)),
             patch("python.srv.services.session_manifests.load_metadata", lambda *a, **kw: self.load(*a, **kw)),

@@ -167,6 +167,9 @@ class RepositoryCatalogDTO(_LenientModel):
     backup_chains: DocInt = None
     restore_points: DocInt = None
     used_bytes: DocInt = None
+    pending_manifests: DocInt = Field(
+        default=None, description="Restore points whose manifest the repository did not take yet; verify and rescan save it"
+    )
 
 
 class StoragePermissionsDTO(_LenientModel):
@@ -485,6 +488,7 @@ class RepositoryCatalogSummaryDTO(_LenientModel):
     backup_chains: DocInt = None
     restore_points: DocInt = None
     used_bytes: DocInt = None
+    pending_manifests: DocInt = None
 
 
 class RestorePointReconcileDTO(_LenientModel):
@@ -608,6 +612,12 @@ class RepositoryErrorDTO(_LenientModel):
 
 
 REPOSITORY_REFUSALS = {
+    409: {
+        "description": (
+            "repository_used_by_another_server: another server wrote into the location within the last two days; add "
+            "it with force when that server no longer uses it. Also a name or a location another repository has."
+        ),
+    },
     422: {
         "model": RepositoryErrorDTO,
         "description": _SMB_MOUNT_REFUSED + (
@@ -820,6 +830,13 @@ class RepositoryDTO(_LenientModel):
         ),
     )
     share_error: DocStrOrNull = Field(default=None, description="On create only: why the new local repository could not be shared; it is added unshared")
+    found: DocObject = Field(
+        default=None,
+        description=(
+            "On create only, when the location already held something of a server: sessions, vms, server_id, "
+            "repository_id, adopted (the new repository took that ID), last_written_at and summary"
+        ),
+    )
     backup_chain_count: int = 0
     restore_point_count: int = 0
     can_delete: bool = True
@@ -884,6 +901,11 @@ class RestorePointDTO(_LenientModel):
     gfs_marks: GfsMarksDTO | DocObject = None
     gfs_protected: bool = False
     parent_point_id: str | None = None
+    manifest_pending: bool = Field(
+        default=False,
+        description="The repository did not take the session's manifest yet; it restores from the catalog's copy",
+    )
+    manifest_error: DocStrOrNull = Field(default=None, description="With manifest_pending: why the repository refused it")
     status: str | None = Field(default=None, description="available, missing, chain_broken, deleted: it is in the recycle bin (see purge_after), or deleting: a delete or retention pass is removing it (a pass cut short finishes on its own), or S3 Object Lock still holds it and it is removed once the lock expires; deleted and deleting points are not offered for restore")
     deletion_requested_at: DocStr = Field(default=None, description="With status deleting: when its removal was asked for")
     deleted_at: DocStr = Field(default=None, description="With status deleted: when abr backup delete moved it to the recycle bin")
@@ -1045,6 +1067,9 @@ class SessionDTO(_LenientModel):
     restore_point_id: DocStr = None
     failure_kind: DocStr = None
     verify: SessionVerifyDTO | DocObject = None
+    rebuild: DocObject = Field(
+        default=None, description="repository-rebuild sessions only: the report of the rebuild once it has finished"
+    )
     replication: DocObject = Field(default=None, description="Replication sessions only: mode (create, incremental, rebuild or up_to_date; null until the run ends), the source job, the restore point the replica was brought to and the incrementals applied, the target environment and host, the replica VM and the attempts made")
     file_browse: DocObject = Field(default=None, description="File-level restore sessions only: the session's own state (starting, ready, closing, ended or failed), its owner, the operating systems and volumes found, and its idle and lifetime limits; GET /restore/files/sessions/{id} documents it")
     logs: DocObjectArray = None
@@ -1333,6 +1358,13 @@ class CreateRepositoryRequest(_LenientModel):
         description=(
             "Local repositories only: a new local repository is shared over SMB from this server right away (left out "
             "or true); false adds it unshared. When sharing fails it is added unshared, with share_error"
+        ),
+    )
+    force: LaxBool | None = Field(
+        default=None,
+        description=(
+            "Add a location that another server wrote into within the last two days, as when this server replaces "
+            "it. Without it such a location is refused with repository_used_by_another_server"
         ),
     )
 
@@ -1685,6 +1717,32 @@ class StartRestoreNetworkMapping(_LenientModel):
 class VerifyBackupRequest(_LenientModel):
     encryption_key: LaxStr | None = None
 
+
+class AddEncryptionKeysRequest(_LenientModel):
+    encryption_keys: list[LaxStr] | None = Field(
+        default=None, description="The keys to try on each encrypted restore point that has none, at most 32"
+    )
+    encryption_key: LaxStr | None = Field(default=None, description="One key, instead of encryption_keys")
+
+
+class AddEncryptionKeysResult(_LenientModel):
+    backup_id: DocStr = None
+    job_id: DocStr = None
+    job_name: DocStr = None
+    needs_current_key: DocBool = Field(
+        default=None, description="A job's keys only: it encrypts and still needs the key of its next backups"
+    )
+    restore_points: DocInt = None
+    already_keyed: DocInt = Field(default=None, description="Encrypted restore points that had a key")
+    keyed: DocObjectArray = Field(
+        default=None,
+        description="Restore points a key opened: restore_point_id and key, the position of the key in the request from 1",
+    )
+    unmatched: DocStrArray = Field(default=None, description="Restore points no given key opens")
+    errors: DocObjectArray = Field(default=None, description="Restore points whose backups cannot be read, with why")
+    keyed_count: DocInt = None
+    unmatched_count: DocInt = None
+    errors_count: DocInt = None
 
 class StartRestoreRequest(_LenientModel):
     restore_point_id: LaxStr | None = Field(default=None, description=RESTORE_POINT_ID)
@@ -2253,6 +2311,38 @@ class BackupTreeResponse(_LenientModel):
     nodes: list[BackupTreeNodeDTO] | DocArray = None
 
 
+class RepositoryJobDefinitions(_LenientModel):
+    repository_id: DocStr = None
+    repository_name: DocStr = None
+    servers: DocObjectArray = Field(
+        default=None,
+        description=(
+            "The servers that wrote job definitions into the repository, the last written first: server_id, own, "
+            "documents (how many are kept) and newest, the newest document with its jobs, inventories, repositories "
+            "and restore point states"
+        ),
+    )
+
+
+class RepositoryCleanupRequest(_LenientModel):
+    orphans: bool | None = Field(default=None, description="Remove orphaned sessions: disk data without a manifest")
+    dry_run: bool | None = Field(default=None, description="true, the default, only names what would be removed")
+    sessions: list[str] | None = Field(
+        default=None, description="Remove only these session folders, as a dry run named them"
+    )
+
+
+class RepositoryCleanupResult(_LenientModel):
+    repository_id: DocStr = None
+    repository_name: DocStr = None
+    dry_run: DocBool = None
+    orphans: DocObjectArray = Field(default=None, description="Orphaned sessions: session, disks and bytes")
+    orphan_count: DocInt = None
+    kept: DocObjectArray = Field(default=None, description="Folders without a manifest that are kept, with why")
+    removed: DocStrArray = None
+    failed: DocObjectArray = None
+
+
 class RepositoryRebuildRequest(_LenientModel):
     dry_run: bool | None = Field(default=None, description="Say what the rebuild would register, and change nothing")
     config_backup_password: LaxStr | None = Field(
@@ -2296,7 +2386,9 @@ class RepositoryRebuildResult(_LenientModel):
     manifests_read: DocInt = None
     chains: DocInt = None
     point_ids: DocObject = Field(default=None, description="How the points from manifests got their IDs: manifest, derived or new")
-    jobs: DocObjectArray = Field(default=None, description="Jobs recreated, each with its source: config-backup or manifest; all disabled")
+    jobs: DocObjectArray = Field(
+        default=None, description="Jobs recreated, each with its source: config-backup, job-definitions or manifest; all disabled"
+    )
     inventories: DocObjectArray = Field(default=None, description="Inventories recreated, each with its source")
     sessions_recovered: DocInt = None
     encrypted_chains_without_keys: DocStrArray = None
@@ -2308,6 +2400,15 @@ class RepositoryRebuildResult(_LenientModel):
         default=None, description="Other repository IDs the manifests name; the points are registered under this repository's ID"
     )
     config_backup: DocObject = None
+    job_definitions: DocObject = Field(
+        default=None, description="Whether job definitions of the repository were used, of which server and from when"
+    )
+    repository_settings: DocStrArray = Field(
+        default=None, description="What the repository had before and an admin has to give again"
+    )
+    restore_point_states: DocObject = Field(
+        default=None, description="Restore points given their GFS marks (gfs) or recycle bin state (recycle_bin) back"
+    )
     seconds: DocNum = None
 
 
@@ -2322,7 +2423,14 @@ class RepositoryScanResult(_LenientModel):
         default=None,
         description="Backup session folders in the repository's folder that the catalog does not know (local and SMB repositories); absent when there are none",
     )
-    import_hint: DocStr = Field(default=None, description="The abr backup import command that registers them")
+    import_hint: DocStr = Field(default=None, description="The abr repo rebuild command that registers them")
+    pending_manifests: DocObject = Field(
+        default=None, description="Manifests the repository had not taken: the restore points saved and failed"
+    )
+    migrated_manifests: DocObject = Field(
+        default=None,
+        description="Sessions of 26.11 and earlier given their manifest.abrm: the restore points saved and failed",
+    )
 
 
 class S3TestResult(_LenientModel):

@@ -5,10 +5,12 @@ from __future__ import annotations
 
 from fastapi import Body, Query, Request
 
-from python.srv.services import abr_v41
+from python.srv.services import abr_v41, backup_keys
 
 from ._routing import build_router, register
 from .schemas import (
+    AddEncryptionKeysRequest,
+    AddEncryptionKeysResult,
     BackupChainDTO,
     BackupFolderImportResult,
     BackupDeleteResult,
@@ -100,6 +102,14 @@ def verify_backup(
     )
 
 
+def add_backup_keys(
+    backup_id: str, payload: AddEncryptionKeysRequest = Body(default_factory=AddEncryptionKeysRequest)
+) -> AddEncryptionKeysResult:
+    """Try keys on the encrypted restore points of a chain that have none, as after a rebuild of the catalog, and keep
+    each key with the points it opens."""
+    return backup_keys.add_chain_keys(backup_id, unset_excluded(payload))
+
+
 def import_backup(payload: ImportBackupRequest = Body(default_factory=ImportBackupRequest)) -> BackupChainDTO | BackupFolderImportResult:
     body = unset_excluded(payload)
     return abr_v41.import_backup_request(
@@ -116,5 +126,6 @@ register(router, [
     ("/{backup_id}", delete_backup, ["DELETE"], "backup.delete"),
     ("/{backup_id}/undelete", undelete_backup, ["POST"], "backup.undelete"),
     ("/{backup_id}/verify", verify_backup, ["POST"], "backup.verify"),
+    ("/{backup_id}/keys", add_backup_keys, ["POST"], "backup.import"),
     ("/import", import_backup, ["POST"], "backup.import"),
 ])

@@ -773,18 +773,20 @@ def save_metadata(
     *,
     timeout: int = 60,
     tool_path: Path | None = None,
+    create_folder: bool = False,
+    source: Path | None = None,
 ) -> None:
-    """Store text as the metadata blob name in the folder abr_path of a repository.
+    """Store text, or the content of the file source which the tool reads itself, as the metadata blob name in the
+    folder abr_path of a repository.
 
     The text goes to the tool on standard input, after the secrets, so the server writes no file of its own into
-    the repository for it.
+    the repository for it. create_folder has the tool make a folder of a file repository that is not there yet.
     """
-    run_disk_tool(
-        ["meta_save", "--name", name, *disk_tool_storage_args(repository, abr_path=abr_path)],
-        tool_path=tool_path,
-        timeout=timeout,
-        input_text=text,
-    )
+    create = create_folder and not is_s3_repository(repository)
+    command = ["meta_save", "--name", name, *disk_tool_storage_args(repository, abr_path=abr_path, create_folder=create)]
+    if source is not None:
+        command.extend(["--source", str(source)])
+    run_disk_tool(command, tool_path=tool_path, timeout=timeout, input_text=None if source is not None else text)
 
 
 def _not_found_answer(error: StorageToolError) -> bool:
@@ -966,6 +968,27 @@ def read_backup_info_tree(
         tool_path=tool_path,
     )
     return {str(entry.get("name") or ""): entry for entry in entries}
+
+
+def disk_tool_checks_keys(tool_path: Path | None = None) -> bool:
+    """Whether info takes --key and tells whether it decrypts a backup."""
+    return _disk_tool_help_mentions(tool_path, "info", "--key")
+
+
+def check_backup_key(
+    repository: dict[str, Any], abr_path: str | None, backup_name: str, key: str, *, timeout: int = 120
+) -> bool | None:
+    """Whether a key decrypts a stored backup, tried on its first chunk. None for a backup that stored no data.
+
+    The key goes to the tool on standard input with the other secrets.
+    """
+    document = run_disk_tool_json(
+        ["info", "--json", "--name", backup_name, "--key", key, *disk_tool_storage_args(repository, abr_path=abr_path)],
+        timeout=timeout,
+    )
+    if not document.get("key_checked"):
+        return None
+    return bool(document.get("key_matches"))
 
 
 def verify_disk_tool_backup(
