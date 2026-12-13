@@ -10,19 +10,15 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import HYPERVISORS, JOBS, TASKS
 from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
-from python.srv.services.internal.replication import replica_update
-from python.srv.services.internal.replication.replica_leftovers import (
-    clean_first_run_leftovers,
-    remove_replica_vms,
-    unfinished_marked_vm,
-)
-from python.srv.services.internal.replication.replication_session import (
-    ReplicationError,
+from python.srv.services.engine import (
+    replica_leftovers,
+    replica_update,
+    replication_session,
 )
 from python.tests.srv.jobs.test_replica_first_run import FakePlatform
 
 JOB_ID = "12345678-aaaa-bbbb-cccc-000000000009"
-UPDATE = "python.srv.services.internal.replication.replica_update"
+UPDATE = "python.srv.services.engine.replica_update"
 
 
 class DeletingPlatform(FakePlatform):
@@ -68,7 +64,7 @@ class RemoveReplicaVmsTests(unittest.TestCase):
         self.platform.vm("vm-on", "sql-01-replica-staging-22222222", marker=f"abr-replica:{JOB_ID}:s3", powered_on=True)
         self.platform.vm("vm-other", "other-replica", marker="abr-replica:another-job:s1")
 
-        result = remove_replica_vms(_job(), Node(), self.platform)
+        result = replica_leftovers.remove_replica_vms(_job(), Node(), self.platform)
 
         self.assertEqual(self.platform.destroyed, ["vm-r", "vm-s"])
         self.assertEqual(result["removed_vms"], ["sql-01-replica", "sql-01-replica-staging-11111111"])
@@ -78,7 +74,7 @@ class RemoveReplicaVmsTests(unittest.TestCase):
     def test_a_clone_of_the_replica_is_kept_and_named(self) -> None:
         self.platform.vm("vm-clone", "sql-01-replica-clone", marker=f"abr-replica:{JOB_ID}:first")
 
-        result = remove_replica_vms(_job(), Node(), self.platform)
+        result = replica_leftovers.remove_replica_vms(_job(), Node(), self.platform)
 
         self.assertEqual(self.platform.destroyed, ["vm-r"])
         self.assertEqual(result["kept_vms"], ["sql-01-replica-clone"])
@@ -90,7 +86,7 @@ class RemoveReplicaVmsTests(unittest.TestCase):
         self.platform.vm("vm-left", "sql-01-replica-staging-55555555", marker=f"abr-replica:{JOB_ID}:s5")
         TASKS["s5"] = {"id": "s5", "status": "failed"}
 
-        result = remove_replica_vms(_job(), Node(), self.platform)
+        result = replica_leftovers.remove_replica_vms(_job(), Node(), self.platform)
 
         self.assertEqual(self.platform.destroyed, ["vm-r", "vm-left"])
         self.assertEqual(result["kept_vms"], ["copy-made-later"])
@@ -99,27 +95,27 @@ class RemoveReplicaVmsTests(unittest.TestCase):
         self.platform.vms.pop("vm-r")
         self.platform.vm("vm-clone", "sql-01-replica-clone", marker=f"abr-replica:{JOB_ID}:first")
 
-        result = remove_replica_vms(_job(created_by_session="first"), Node(), self.platform)
+        result = replica_leftovers.remove_replica_vms(_job(created_by_session="first"), Node(), self.platform)
 
         self.assertEqual((self.platform.destroyed, result["kept_vms"]), ([], ["sql-01-replica-clone"]))
 
     def test_a_powered_on_replica_is_never_deleted(self) -> None:
         self.replica["powered_on"] = True
 
-        with self.assertRaisesRegex(ReplicationError, "is powered on, so it may be in use after a failover"):
-            remove_replica_vms(_job(), Node(), self.platform)
+        with self.assertRaisesRegex(replication_session.ReplicationError, "is powered on, so it may be in use after a failover"):
+            replica_leftovers.remove_replica_vms(_job(), Node(), self.platform)
 
         self.assertEqual(self.platform.destroyed, [])
 
     def test_a_replica_that_is_gone_is_reported_as_not_deleted(self) -> None:
         self.platform.vms.clear()
 
-        result = remove_replica_vms(_job(), Node(), self.platform)
+        result = replica_leftovers.remove_replica_vms(_job(), Node(), self.platform)
 
         self.assertEqual((result["replica_deleted"], result["replica_vm_name"], result["removed_vms"]), (False, "sql-01-replica", []))
 
     def test_the_folder_of_the_replica_itself_is_left_to_the_platform(self) -> None:
-        remove_replica_vms(_job(), Node(), self.platform)
+        replica_leftovers.remove_replica_vms(_job(), Node(), self.platform)
 
         self.assertEqual(self.platform.folders, [])
 
@@ -132,25 +128,25 @@ class UnfinishedMarkedVmTests(unittest.TestCase):
         return {"name": name, "marker_text": f"note\nabr-replica:{JOB_ID}:{session}"}
 
     def test_the_session_that_made_the_replica_marks_a_copy_even_without_its_record(self) -> None:
-        self.assertFalse(unfinished_marked_vm(self._vm("first"), JOB_ID, "first"))
+        self.assertFalse(replica_leftovers.unfinished_marked_vm(self._vm("first"), JOB_ID, "first"))
 
     def test_a_finished_session_marks_a_copy(self) -> None:
         TASKS["s2"] = {"id": "s2", "status": "completed"}
 
-        self.assertFalse(unfinished_marked_vm(self._vm("s2"), JOB_ID, "first"))
+        self.assertFalse(replica_leftovers.unfinished_marked_vm(self._vm("s2"), JOB_ID, "first"))
 
     def test_a_session_that_did_not_finish_or_is_unknown_marks_a_leftover(self) -> None:
         TASKS["s3"] = {"id": "s3", "status": "failed"}
 
-        self.assertTrue(unfinished_marked_vm(self._vm("s3"), JOB_ID, "first"))
-        self.assertTrue(unfinished_marked_vm(self._vm("99999999-aaaa", "sql-01-replica-staging-99999999"), JOB_ID, ""))
-        self.assertTrue(unfinished_marked_vm(self._vm(""), JOB_ID, ""))
+        self.assertTrue(replica_leftovers.unfinished_marked_vm(self._vm("s3"), JOB_ID, "first"))
+        self.assertTrue(replica_leftovers.unfinished_marked_vm(self._vm("99999999-aaaa", "sql-01-replica-staging-99999999"), JOB_ID, ""))
+        self.assertTrue(replica_leftovers.unfinished_marked_vm(self._vm(""), JOB_ID, ""))
 
     def test_a_vm_marked_by_a_session_no_longer_in_the_history_is_kept_unless_it_is_that_sessions_staging_vm(self) -> None:
-        self.assertFalse(unfinished_marked_vm(self._vm("77777777-aaaa"), JOB_ID, ""))
-        self.assertFalse(unfinished_marked_vm(self._vm("77777777-aaaa", "sql-01-replica-staging-88888888"), JOB_ID, ""))
-        self.assertFalse(unfinished_marked_vm(self._vm("77777777-aaaa", "sql-01-replica-staging-77777777-clone"), JOB_ID, ""))
-        self.assertTrue(unfinished_marked_vm(self._vm("77777777-aaaa", "sql-01-replica-staging-77777777"), JOB_ID, ""))
+        self.assertFalse(replica_leftovers.unfinished_marked_vm(self._vm("77777777-aaaa"), JOB_ID, ""))
+        self.assertFalse(replica_leftovers.unfinished_marked_vm(self._vm("77777777-aaaa", "sql-01-replica-staging-88888888"), JOB_ID, ""))
+        self.assertFalse(replica_leftovers.unfinished_marked_vm(self._vm("77777777-aaaa", "sql-01-replica-staging-77777777-clone"), JOB_ID, ""))
+        self.assertTrue(replica_leftovers.unfinished_marked_vm(self._vm("77777777-aaaa", "sql-01-replica-staging-77777777"), JOB_ID, ""))
 
 
 class RunCleanupKeepsCopiesTests(unittest.TestCase):
@@ -167,15 +163,15 @@ class RunCleanupKeepsCopiesTests(unittest.TestCase):
         self.platform.vm("vm-clone", "sql-01-replica-clone", marker=f"abr-replica:{JOB_ID}:first")
         self.platform.vm("vm-left", "sql-01-replica-staging-66666666", marker=f"abr-replica:{JOB_ID}:66666666-0000-4000-8000-000000000006")
 
-        clean_first_run_leftovers(self.job, {"target_datastore": "ds", "replica_name": "sql-01-replica"}, Node(), self.platform, None)
+        replica_leftovers.clean_first_run_leftovers(self.job, {"target_datastore": "ds", "replica_name": "sql-01-replica"}, Node(), self.platform, None)
 
         self.assertEqual(self.platform.destroyed, ["vm-left"])
 
     def test_a_copy_of_an_older_replica_survives_a_run_and_a_replica_delete_once_its_session_left_the_history(self) -> None:
         self.platform.vm("vm-old-copy", "sql-01-replica-before-move", marker=f"abr-replica:{JOB_ID}:44444444-0000-4000-8000-000000000004")
 
-        clean_first_run_leftovers(self.job, {"target_datastore": "ds", "replica_name": "sql-01-replica"}, Node(), self.platform, None)
-        result = remove_replica_vms(self.job, Node(), self.platform)
+        replica_leftovers.clean_first_run_leftovers(self.job, {"target_datastore": "ds", "replica_name": "sql-01-replica"}, Node(), self.platform, None)
+        result = replica_leftovers.remove_replica_vms(self.job, Node(), self.platform)
 
         self.assertEqual(self.platform.destroyed, ["vm-r"])
         self.assertEqual(result["kept_vms"], ["sql-01-replica-before-move"])
@@ -222,7 +218,7 @@ class DeleteReplicaTests(unittest.TestCase):
 
     def test_an_unreachable_target_is_refused(self) -> None:
         def unreachable(_inventory):
-            raise ReplicationError("The target environment vc-dr cannot be reached: [Errno 113] No route to host")
+            raise replication_session.ReplicationError("The target environment vc-dr cannot be reached: [Errno 113] No route to host")
 
         with patch(f"{UPDATE}._connect", unreachable):
             refusal = self._refusal(_job())
@@ -261,7 +257,7 @@ class DeleteJobRecordTests(unittest.TestCase):
         JOBS["nightly"] = abr_v41.normalize_job_record({"id": "nightly", "name": "Nightly", "job_type": "backup", "vm_ids": ["vm-9"], "vm_names": ["x"]})
         self.deleted: list[str] = []
         self.removed = {"replica_deleted": True, "replica_vm_name": "sql-01-replica", "removed_vms": ["sql-01-replica"], "files_left": []}
-        patcher = patch("python.srv.services.internal.replication.replica_update.delete_replica", self._delete_replica)
+        patcher = patch("python.srv.services.engine.replica_update.delete_replica", self._delete_replica)
         patcher.start()
         self.addCleanup(patcher.stop)
         for target in ("python.srv.services.engine.job_admin.delete_job",):
@@ -313,7 +309,7 @@ class DeleteJobRecordTests(unittest.TestCase):
         def refuse(_job):
             raise abr_v41.api_error(409, "replica_not_deleted", "Replica sql-01-replica is powered on")
 
-        with patch("python.srv.services.internal.replication.replica_update.delete_replica", refuse), self.assertRaises(ApiError):
+        with patch("python.srv.services.engine.replica_update.delete_replica", refuse), self.assertRaises(ApiError):
             abr_v41.delete_job_record(JOB_ID, delete_replica=True)
 
         self.assertEqual(self.deleted, [])

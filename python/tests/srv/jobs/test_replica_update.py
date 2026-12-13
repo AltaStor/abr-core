@@ -11,12 +11,7 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, TASKS
 from python.srv.core.task_executor import TaskStopRequested
-from python.srv.services.internal.replication import replica_update
-from python.srv.services.internal.replication.replica_update import run_replication
-from python.srv.services.internal.replication.replication_session import (
-    ReplicationError,
-    ReplicationValidationError,
-)
+from python.srv.services.engine import replica_update, replication_session
 from python.tests.srv.jobs.test_replica_first_run import POINT_CONFIG, ConfigFakes
 
 JOB_ID = "12345678-aaaa-bbbb-cccc-000000000002"
@@ -194,17 +189,16 @@ class _UpdateCase(unittest.TestCase):
         self.manifest = [dict(disk) for disk in MANIFEST]
         self.updates: list[dict[str, Any]] = []
         for target, value in (
-            ("python.srv.services.internal.replication.replica_update.retry_settings", lambda: (0, 0)),
-            ("python.srv.services.internal.replication.replica_config.point_config", lambda _point: copy.deepcopy(self.point_config)),
-            ("python.srv.services.internal.replication.replica_update._platform", lambda _inventory: self.platform),
-            ("python.srv.services.internal.replication.replica_update._connect", lambda _inventory: FakeNode()),
-            ("python.srv.services.internal.replication.replica_update.transport_problem", lambda _transport, **_options: None),
-            ("python.srv.services.internal.replication.replication_session.persist_job", lambda job: JOBS.__setitem__(job["id"], job)),
-            ("python.srv.services.internal.replication.replica_update.manifest_disks", lambda _point: self.manifest),
-            ("python.srv.services.internal.replication.replica_update._repository_and_key", lambda _point: ({"id": "repo", "type": "local"}, "")),
-            ("python.srv.services.internal.replication.replica_update.wait_seconds", lambda: 60),
-            ("python.srv.services.internal.replication.replica_leftovers.wait_seconds", lambda: 60),
-            ("python.srv.services.internal.replication.replica_leftovers.time.sleep", lambda _seconds: None),
+            ("python.srv.services.engine.replica_update.retry_settings", lambda: (0, 0)),
+            ("python.srv.services.engine.replica_config.point_config", lambda _point: copy.deepcopy(self.point_config)),
+            ("python.srv.services.engine.replica_update._platform", lambda _inventory: self.platform),
+            ("python.srv.services.engine.replica_update._connect", lambda _inventory: FakeNode()),
+            ("python.srv.services.engine.replica_update.transport_problem", lambda _transport, **_options: None),
+            ("python.srv.services.engine.replication_session.persist_job", lambda job: JOBS.__setitem__(job["id"], job)),
+            ("python.srv.services.engine.replica_changes.manifest_disks", lambda _point: self.manifest),
+            ("python.srv.services.engine.replica_changes._repository_and_key", lambda _point: ({"id": "repo", "type": "local"}, "")),
+            ("python.srv.services.engine.replication_session.wait_seconds", lambda: 60),
+            ("python.srv.services.engine.replica_leftovers.time.sleep", lambda _seconds: None),
             (
                 "python.srv.plugins.vcenter.vcenter_restore._resolve_abr_restore_layers",
                 lambda *, selected_point, selected_disk, disk_index, repository: [dict(layer) for layer in self.layers[disk_index]],
@@ -216,7 +210,7 @@ class _UpdateCase(unittest.TestCase):
 
     def _run(self) -> dict[str, Any]:
         TASKS[SESSION_ID] = {"id": SESSION_ID, "job_id": JOB_ID, "task_type": "replication", "status": "running", "created_at": "2026-11-09T00:00:00"}
-        return run_replication({"id": SESSION_ID, "job_id": JOB_ID}, progress_callback=self.updates.append)
+        return replica_update.run_replication({"id": SESSION_ID, "job_id": JOB_ID}, progress_callback=self.updates.append)
 
     def _replica(self) -> dict[str, Any]:
         return JOBS[JOB_ID]["replica"]
@@ -333,7 +327,7 @@ class UpdateTests(_UpdateCase):
         self.platform.write_increments = write_then_stop
         TASKS[SESSION_ID] = {"id": SESSION_ID, "job_id": JOB_ID, "task_type": "replication", "status": "running", "created_at": "2026-11-09T00:00:00"}
         with self.assertRaises(TaskStopRequested):
-            run_replication({"id": SESSION_ID, "job_id": JOB_ID}, progress_callback=callback)
+            replica_update.run_replication({"id": SESSION_ID, "job_id": JOB_ID}, progress_callback=callback)
 
         self.assertEqual(self.platform.calls[-1], ("revert", OUR_SNAPSHOT))
         self.assertEqual(self.platform.state["snapshots"], [])
@@ -342,7 +336,7 @@ class UpdateTests(_UpdateCase):
         self.platform.write_error = RuntimeError("tool failed")
         self.platform.revert_error = RuntimeError("vCenter busy")
 
-        with self.assertRaisesRegex(ReplicationError, "reverting sql-01-replica to snapshot .* failed too .*next run reverts it"):
+        with self.assertRaisesRegex(replication_session.ReplicationError, "reverting sql-01-replica to snapshot .* failed too .*next run reverts it"):
             self._run()
 
     def test_our_leftover_snapshot_is_reverted_first_and_the_fingerprint_is_not_held_against_it(self) -> None:
@@ -370,7 +364,7 @@ class UpdateTests(_UpdateCase):
     def test_a_changed_fingerprint_after_a_clean_run_is_a_changed_replica(self) -> None:
         self.platform.state["fingerprint"] = "cv-edited"
 
-        with self.assertRaisesRegex(ReplicationValidationError, "Replica was changed: the configuration or the disks .*Create a new Replication Job"):
+        with self.assertRaisesRegex(replication_session.ReplicationValidationError, "Replica was changed: the configuration or the disks .*Create a new Replication Job"):
             self._run()
         self.assertEqual(self.platform.calls, [])
 
@@ -386,19 +380,19 @@ class UpdateTests(_UpdateCase):
                 self.setUp()
                 self.platform = FakePlatform()
                 self.platform.state[field] = value
-                with self.assertRaisesRegex(ReplicationValidationError, f"Replica was changed: .*{text}"):
+                with self.assertRaisesRegex(replication_session.ReplicationValidationError, f"Replica was changed: .*{text}"):
                     self._run()
 
     def test_a_refused_replica_stays_refused_once_the_snapshot_is_removed(self) -> None:
         self.platform.state["snapshots"] = ["before-patch"]
-        with self.assertRaisesRegex(ReplicationValidationError, "before-patch that this job did not take"):
+        with self.assertRaisesRegex(replication_session.ReplicationValidationError, "before-patch that this job did not take"):
             self._run()
         recorded = self._replica()["changed"]
 
         self.platform.state["snapshots"] = []
         self.platform.calls.clear()
         for _ in range(2):
-            with self.assertRaisesRegex(ReplicationValidationError, "Replica was changed: .*before-patch .*found by the run of .*even once the change is undone"):
+            with self.assertRaisesRegex(replication_session.ReplicationValidationError, "Replica was changed: .*before-patch .*found by the run of .*even once the change is undone"):
                 self._run()
 
         self.assertIn("before-patch", recorded["reason"])
@@ -412,7 +406,7 @@ class UpdateTests(_UpdateCase):
     def test_a_power_on_between_runs_is_a_changed_replica(self) -> None:
         self.platform.powered_on_since_result = True
 
-        with self.assertRaisesRegex(ReplicationValidationError, "was powered on since the last run"):
+        with self.assertRaisesRegex(replication_session.ReplicationValidationError, "was powered on since the last run"):
             self._run()
 
     def test_a_hyperv_start_since_the_last_run_is_a_changed_replica(self) -> None:
@@ -421,7 +415,7 @@ class UpdateTests(_UpdateCase):
                 self.setUp()
                 JOBS[JOB_ID]["replica"]["start_marker"] = recorded
                 self.platform.state["start_marker"] = current
-                with self.assertRaisesRegex(ReplicationValidationError, "was powered on since the last run"):
+                with self.assertRaisesRegex(replication_session.ReplicationValidationError, "was powered on since the last run"):
                     self._run()
                 self.assertEqual(self.platform.calls, [])
 
@@ -444,7 +438,7 @@ class UpdateTests(_UpdateCase):
         JOBS[JOB_ID]["replica"]["start_marker"] = None
         self.platform.state["start_marker"] = 12
 
-        with self.assertRaisesRegex(ReplicationValidationError, "was powered on since the last run"):
+        with self.assertRaisesRegex(replication_session.ReplicationValidationError, "was powered on since the last run"):
             self._run()
 
     def test_a_replica_recorded_before_start_markers_existed_is_not_held_to_one(self) -> None:
@@ -455,7 +449,7 @@ class UpdateTests(_UpdateCase):
     def test_a_missing_replica_fails_with_the_advice(self) -> None:
         self.platform.state = None
 
-        with self.assertRaisesRegex(ReplicationError, "Replica not found. Create a new Replication Job"):
+        with self.assertRaisesRegex(replication_session.ReplicationError, "Replica not found. Create a new Replication Job"):
             self._run()
 
     def test_a_replica_on_another_host_is_updated_with_a_warning(self) -> None:
@@ -479,7 +473,7 @@ class UpdateTests(_UpdateCase):
     def test_a_task_that_never_ends_fails_with_its_name(self) -> None:
         self.platform.state["busy"] = True
         self.platform.state["busy_tasks"] = ["RemoveSnapshot_Task"]
-        with patch("python.srv.services.internal.replication.replica_leftovers.wait_seconds", lambda: 0), self.assertRaisesRegex(ReplicationError, "still busy with RemoveSnapshot_Task"):
+        with patch("python.srv.services.engine.replication_session.wait_seconds", lambda: 0), self.assertRaisesRegex(replication_session.ReplicationError, "still busy with RemoveSnapshot_Task"):
             self._run()
 
     def test_an_unfinished_consolidation_is_finished_first(self) -> None:
@@ -501,25 +495,25 @@ class UpdateTests(_UpdateCase):
             with self.subTest(label):
                 self.setUp()
                 change()
-                rebuild = patch("python.srv.services.internal.replication.replica_update._update_mode_two", side_effect=ReplicationError("rebuild chosen"))
-                with rebuild, self.assertRaisesRegex(ReplicationError, "rebuild chosen"):
+                rebuild = patch("python.srv.services.engine.replica_changes._update_mode_two", side_effect=replication_session.ReplicationError("rebuild chosen"))
+                with rebuild, self.assertRaisesRegex(replication_session.ReplicationError, "rebuild chosen"):
                     self._run()
                 self.assertEqual(self.platform.calls, [])
 
 
     def test_a_target_that_reads_and_writes_over_soap_is_always_rebuilt_and_says_why(self) -> None:
         TASKS[SESSION_ID] = {"id": SESSION_ID, "job_id": JOB_ID, "task_type": "replication", "status": "running", "created_at": "2026-11-09T00:00:00"}
-        rebuild = patch("python.srv.services.internal.replication.replica_update._update_mode_two", side_effect=ReplicationError("rebuild chosen"))
-        with rebuild, self.assertRaisesRegex(ReplicationError, "rebuild chosen"):
-            run_replication({"id": SESSION_ID, "job_id": JOB_ID, "parameters": {"vsphere_transport": "soap"}}, progress_callback=self.updates.append)
+        rebuild = patch("python.srv.services.engine.replica_changes._update_mode_two", side_effect=replication_session.ReplicationError("rebuild chosen"))
+        with rebuild, self.assertRaisesRegex(replication_session.ReplicationError, "rebuild chosen"):
+            replica_update.run_replication({"id": SESSION_ID, "job_id": JOB_ID, "parameters": {"vsphere_transport": "soap"}}, progress_callback=self.updates.append)
         self.assertEqual(self.platform.calls, [])
         self.assertTrue(any("over the vSphere SOAP API" in str(update.get("message")) for update in self.updates))
 
     def test_a_vddk_target_still_applies_incrementals(self) -> None:
         TASKS[SESSION_ID] = {"id": SESSION_ID, "job_id": JOB_ID, "task_type": "replication", "status": "running", "created_at": "2026-11-09T00:00:00"}
-        rebuild = patch("python.srv.services.internal.replication.replica_update._update_mode_two", side_effect=AssertionError("rebuild chosen"))
+        rebuild = patch("python.srv.services.engine.replica_changes._update_mode_two", side_effect=AssertionError("rebuild chosen"))
         with rebuild:
-            run_replication({"id": SESSION_ID, "job_id": JOB_ID, "parameters": {"vsphere_transport": "vddk"}}, progress_callback=self.updates.append)
+            replica_update.run_replication({"id": SESSION_ID, "job_id": JOB_ID, "parameters": {"vsphere_transport": "vddk"}}, progress_callback=self.updates.append)
         self.assertTrue(self.platform.calls)
 
     def test_a_transport_the_server_cannot_use_fails_the_run_before_the_target_is_touched(self) -> None:
@@ -538,13 +532,13 @@ class UpdateTests(_UpdateCase):
                 if replica is not None:
                     JOBS[JOB_ID]["replica"] = replica
                 with (
-                    patch("python.srv.services.internal.replication.replica_update.transport_problem", problem),
-                    patch("python.srv.services.internal.replication.replica_update._connect", lambda inventory: connected.append(inventory["id"])),
-                    self.assertRaisesRegex(ReplicationError, "The VDDK transport is not available") as caught,
+                    patch("python.srv.services.engine.replica_update.transport_problem", problem),
+                    patch("python.srv.services.engine.replica_update._connect", lambda inventory: connected.append(inventory["id"])),
+                    self.assertRaisesRegex(replication_session.ReplicationError, "The VDDK transport is not available") as caught,
                 ):
-                    run_replication({"id": SESSION_ID, "job_id": JOB_ID, "parameters": {}}, progress_callback=self.updates.append)
+                    replica_update.run_replication({"id": SESSION_ID, "job_id": JOB_ID, "parameters": {}}, progress_callback=self.updates.append)
                 self.assertEqual(asked, ["vddk"])
-                self.assertNotIsInstance(caught.exception, ReplicationValidationError)
+                self.assertNotIsInstance(caught.exception, replication_session.ReplicationValidationError)
                 self.assertFalse(replica_update.is_temporary(caught.exception))
         self.assertEqual(connected, [])
         self.assertEqual(self.platform.calls, [])
@@ -552,10 +546,10 @@ class UpdateTests(_UpdateCase):
     def test_the_transport_of_the_session_is_the_one_checked_and_hyper_v_targets_are_not_checked(self) -> None:
         TASKS[SESSION_ID] = {"id": SESSION_ID, "job_id": JOB_ID, "task_type": "replication", "status": "running", "created_at": "2026-11-09T00:00:00"}
         asked: list[str] = []
-        checked = patch("python.srv.services.internal.replication.replica_update.transport_problem", lambda transport, **_options: asked.append(transport))
-        rebuild = patch("python.srv.services.internal.replication.replica_update._update_mode_two", side_effect=ReplicationError("rebuild chosen"))
-        with checked, rebuild, self.assertRaisesRegex(ReplicationError, "rebuild chosen"):
-            run_replication({"id": SESSION_ID, "job_id": JOB_ID, "parameters": {"vsphere_transport": "soap"}}, progress_callback=self.updates.append)
+        checked = patch("python.srv.services.engine.replica_update.transport_problem", lambda transport, **_options: asked.append(transport))
+        rebuild = patch("python.srv.services.engine.replica_changes._update_mode_two", side_effect=replication_session.ReplicationError("rebuild chosen"))
+        with checked, rebuild, self.assertRaisesRegex(replication_session.ReplicationError, "rebuild chosen"):
+            replica_update.run_replication({"id": SESSION_ID, "job_id": JOB_ID, "parameters": {"vsphere_transport": "soap"}}, progress_callback=self.updates.append)
         self.assertEqual(asked, ["soap"])
 
         asked.clear()
@@ -567,7 +561,7 @@ class UpdateTests(_UpdateCase):
 
 class KeepaliveTests(_UpdateCase):
     def _run_on(self, node: KeptAliveNode) -> None:
-        with patch("python.srv.services.internal.replication.replica_update._connect", lambda _inventory: node):
+        with patch("python.srv.services.engine.replica_update._connect", lambda _inventory: node):
             self._run()
 
     def test_the_vcenter_session_is_kept_alive_for_the_whole_run(self) -> None:

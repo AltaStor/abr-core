@@ -21,12 +21,12 @@ from python.srv.services.engine import (
     inventory_tree,
     job_records,
     job_start,
+    replication_settings,
     schedules,
     server_time,
     session_records,
 )
 from python.srv.services.engine.point_records import CLOCK_SKEW_TOLERANCE
-from python.srv.services.internal.replication import replication_settings
 from python.srv.services.inventory_management import inventory_type_from_record
 
 RUN_RESULTS_WORST_FIRST = ("running", "failed", "stopped", "warning", "success")

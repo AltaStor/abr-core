@@ -15,12 +15,7 @@ from python.srv.core.mongo_db_wrapper import TASKS
 from python.srv.core.subprocess_util import ProcessCancelled
 from python.srv.core.task_executor import TaskStopRequested
 from python.srv.plugins.hyperv.hyperv import HyperVUnreachableError
-from python.srv.services.internal.replication import replica_update
-from python.srv.services.internal.replication.replica_update import run_replication
-from python.srv.services.internal.replication.replication_session import (
-    ReplicationError,
-    ReplicationValidationError,
-)
+from python.srv.services.engine import replica_update, replication_session
 from python.tests.srv.jobs import test_replica_rebuild
 from python.tests.srv.jobs.test_replica_update import (
     JOB_ID,
@@ -30,7 +25,7 @@ from python.tests.srv.jobs.test_replica_update import (
     _UpdateCase,
 )
 
-UPDATE = "python.srv.services.internal.replication.replica_update"
+UPDATE = "python.srv.services.engine.replica_update"
 
 
 def _caused_by(outer: BaseException, inner: BaseException) -> BaseException:
@@ -48,7 +43,7 @@ class TemporaryErrorTests(unittest.TestCase):
             "WinRM transport": WinRMTransportError("http", 503, "Service Unavailable"),
             "Hyper-V unreachable": HyperVUnreachableError("hv", [], "no node answered"),
             "vSphere host connect": vim.fault.HostConnectFault(msg="cannot contact the host"),
-            "target cannot be reached": ReplicationError("The target environment vc-dr cannot be reached: [Errno 113] No route to host"),
+            "target cannot be reached": replication_session.ReplicationError("The target environment vc-dr cannot be reached: [Errno 113] No route to host"),
             "VMware tool ended": RuntimeError("Updating disk [ds] r/01.vmdk failed: the data mover ended unexpectedly: abr-vmdk-tool was terminated by signal 9"),
             "Hyper-V tool ended": RuntimeError("abr-vhdx-tool on hv-01 ended unexpectedly (exit code -1073741510) while restoring disk 1"),
             "NBD network": RuntimeError("Restore failed: NBD_ERR_NETWORK_CONNECT"),
@@ -62,13 +57,13 @@ class TemporaryErrorTests(unittest.TestCase):
 
     def test_errors_a_retry_cannot_fix(self) -> None:
         cases = {
-            "replica changed": ReplicationValidationError("Replica was changed: et-test is powered on. Create a new Replication Job"),
-            "validation that mentions a timeout": ReplicationValidationError("the source point timed out of retention"),
-            "no point": ReplicationValidationError("Source backup job x has no restore point of vm that can be replicated"),
+            "replica changed": replication_session.ReplicationValidationError("Replica was changed: et-test is powered on. Create a new Replication Job"),
+            "validation that mentions a timeout": replication_session.ReplicationValidationError("the source point timed out of retention"),
+            "no point": replication_session.ReplicationValidationError("Source backup job x has no restore point of vm that can be replicated"),
             "stop": TaskStopRequested("Session stop requested"),
             "cancel of the tool": ProcessCancelled("cancellation requested"),
             "stop wrapping a network error": _caused_by(TaskStopRequested("Session stop requested"), ConnectionResetError()),
-            "busy replica": ReplicationError("et-test is still busy with RemoveSnapshot_Task on the target after 1800s"),
+            "busy replica": replication_session.ReplicationError("et-test is still busy with RemoveSnapshot_Task on the target after 1800s"),
             "tool reported a failure": RuntimeError("Updating disk failed: Error: the key does not decrypt backup 'disk.vmdk'"),
             "no space": RuntimeError("Restore failed: no space left on the datastore"),
         }
@@ -95,7 +90,7 @@ class RetryTests(_UpdateCase):
         def connect(_inventory):
             calls["n"] += 1
             if calls["n"] <= times:
-                raise ReplicationError("The target environment vc-dr cannot be reached: [Errno 113] No route to host")
+                raise replication_session.ReplicationError("The target environment vc-dr cannot be reached: [Errno 113] No route to host")
             return FakeNode()
 
         return patch(f"{UPDATE}._connect", connect), calls
@@ -122,7 +117,7 @@ class RetryTests(_UpdateCase):
     def test_a_target_that_stays_unreachable_fails_after_the_last_attempt(self) -> None:
         connect, calls = self._connect_failing(10)
 
-        with connect, self.assertRaisesRegex(ReplicationError, "cannot be reached"):
+        with connect, self.assertRaisesRegex(replication_session.ReplicationError, "cannot be reached"):
             self._run()
 
         self.assertEqual(calls["n"], 4)
@@ -132,7 +127,7 @@ class RetryTests(_UpdateCase):
     def test_a_check_that_fails_is_never_tried_again(self) -> None:
         self.platform.state["powered_on"] = True
 
-        with self.assertRaisesRegex(ReplicationValidationError, "Replica was changed"):
+        with self.assertRaisesRegex(replication_session.ReplicationValidationError, "Replica was changed"):
             self._run()
 
         self.assertEqual(self.waits, [])
@@ -161,7 +156,7 @@ class RetryTests(_UpdateCase):
     def test_no_retries_when_they_are_turned_off(self) -> None:
         connect, calls = self._connect_failing(1)
 
-        with connect, patch(f"{UPDATE}.retry_settings", lambda: (0, 10)), self.assertRaisesRegex(ReplicationError, "cannot be reached"):
+        with connect, patch(f"{UPDATE}.retry_settings", lambda: (0, 10)), self.assertRaisesRegex(replication_session.ReplicationError, "cannot be reached"):
             self._run()
 
         self.assertEqual(calls["n"], 1)
@@ -233,7 +228,7 @@ class RebuildRetryTests(test_replica_rebuild._RebuildCase):
             self.updates.append(update)
             TASKS[SESSION_ID]["result"].update({key: value for key, value in update.items() if key != "log_entry"})
 
-        return run_replication({"id": SESSION_ID, "job_id": JOB_ID}, progress_callback=report)
+        return replica_update.run_replication({"id": SESSION_ID, "job_id": JOB_ID}, progress_callback=report)
 
     def test_a_drop_after_the_switch_is_finished_by_the_next_attempt_from_its_own_plan(self) -> None:
         drops = [ConnectionResetError(104, "Connection reset by peer")]

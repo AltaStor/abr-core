@@ -10,7 +10,7 @@ from unittest.mock import patch
 from python.srv.core.job_scheduler import JobScheduler
 from python.srv.core.mongo_db_wrapper import JOBS, TASKS
 from python.srv.services import abr_v41, replication_service
-from python.srv.services.internal.replication import replication_session
+from python.srv.services.engine import replication_session
 from python.tests.srv.jobs import test_replication_job
 
 SOURCE_JOB_ID = "job-sql-nightly"
@@ -158,7 +158,7 @@ class SchedulerTests(_Triggers):
         self.addCleanup(patch.stopall)
         patch("python.srv.core.job_scheduler.persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)).start()
         patch(
-            "python.srv.services.internal.replication.replication_session.persist_task",
+            "python.srv.services.engine.replication_session.persist_task",
             side_effect=lambda task: TASKS.__setitem__(task["id"], task),
         ).start()
 

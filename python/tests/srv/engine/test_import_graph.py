@@ -7,10 +7,10 @@ import re
 import unittest
 
 from python.tests.srv.engine import source_graph
-from python.tests.srv.engine.engine_layers import ENGINE_LAYERS
+from python.tests.srv.engine.engine_layers import ENGINE_LAYERS, LAZY_BACK_EDGES
 
 REEXPORTS = ("python.srv.services.abr_v41", "python.srv.services.replication_service")
-ABR_V41_IMPORTERS = 144
+ABR_V41_IMPORTERS = 140
 CONSTANT_NAME = re.compile(r"_?[A-Z][A-Z0-9_]*")
 REWRITE_HINT = (
     'when the change is intended, rewrite the list with: .venv/bin/python -c '
@@ -60,12 +60,23 @@ class ImportGraphTests(unittest.TestCase):
         upward = []
         for edge in source_graph.import_edges():
             source, target = _engine_module(edge.source), _engine_module(edge.target)
+            if edge.lazy and f"{source} -> {target}" in LAZY_BACK_EDGES:
+                continue
             if source in rank and target in rank and rank[target] >= rank[source]:
                 upward.append(
                     f"{edge.where()}: {source} (layer {layer[source]}) imports {target} (layer {layer[target]}); "
                     "move the helper down or call it from a module listed after both"
                 )
         self.assertEqual(sorted(upward), [], "\n".join(sorted(upward)))
+
+    def test_the_lazy_back_edges_list_holds_only_live_lazy_imports(self) -> None:
+        live = set()
+        for edge in source_graph.import_edges():
+            source, target = _engine_module(edge.source), _engine_module(edge.target)
+            if edge.lazy and source and target:
+                live.add(f"{source} -> {target}")
+        stale = sorted(LAZY_BACK_EDGES - live)
+        self.assertEqual(stale, [], "these lazy back edges are gone, take them off LAZY_BACK_EDGES in engine_layers.py")
 
     def test_engine_modules_never_import_a_reexport_module(self) -> None:
         reaching = sorted(

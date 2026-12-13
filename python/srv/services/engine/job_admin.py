@@ -27,6 +27,8 @@ from python.srv.services.engine import (
     job_create,
     job_records,
     job_views,
+    replica_update,
+    replication_settings,
     repository_records,
     schedules,
     server_time,
@@ -40,10 +42,6 @@ from python.srv.services.engine.constants import (
 from python.srv.services.engine.job_records import (
     EXECUTION_SCHEDULE_FIELDS,
     VERIFY_SETTING_KEYS,
-)
-from python.srv.services.internal.replication import (
-    replica_update,
-    replication_settings,
 )
 
 

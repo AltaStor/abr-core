@@ -18,11 +18,7 @@ from python.srv.core.mongo_db_wrapper import (
     persist_task,
 )
 from python.srv.core.utils import utc_now
-from python.srv.services.internal.replication.replication_settings import (
-    REPLICATION_JOB_TYPE,
-    settings_of,
-    with_current_source_names,
-)
+from python.srv.services.engine import replication_settings
 
 logger = logging.getLogger(__name__)
 
@@ -69,15 +65,15 @@ def marker_session(marker_text: str, job_id: str) -> str:
 
 
 def _transport_parameters(inventory_id: str) -> dict[str, str]:
-    from python.srv.services.abr_v41 import session_transport_parameters
+    from python.srv.services.engine import job_records
 
-    return session_transport_parameters(HYPERVISORS.get(inventory_id))
+    return job_records.session_transport_parameters(HYPERVISORS.get(inventory_id))
 
 
 def create_replication_session(job: dict[str, Any], *, trigger: str, run_id: str) -> dict[str, Any]:
-    from python.srv.services.abr_v41 import _append_task_log
+    from python.srv.services.engine import session_records
 
-    settings = with_current_source_names(settings_of(job))
+    settings = replication_settings.with_current_source_names(replication_settings.settings_of(job))
     now = utc_now()
     task = {
         "id": str(uuid4()),
@@ -102,7 +98,7 @@ def create_replication_session(job: dict[str, Any], *, trigger: str, run_id: str
         "updated_at": now,
         "logs": [],
     }
-    _append_task_log(
+    session_records._append_task_log(
         task,
         level="info",
         message=(
@@ -113,7 +109,7 @@ def create_replication_session(job: dict[str, Any], *, trigger: str, run_id: str
     )
     served = _served_request(str(job["id"]))
     if served:
-        _append_task_log(
+        session_records._append_task_log(
             task,
             level="info",
             message=f"This run also serves the {served.get('trigger')} request of {served.get('since')}: {served.get('detail')}",
@@ -157,12 +153,12 @@ def report_quietly(progress_callback: ProgressCallback, progress: int, message: 
 
 
 def load_job(job_id: str) -> dict[str, Any]:
-    from python.srv.services.abr_v41 import normalize_job_record
+    from python.srv.services.engine import job_records
 
     stored = JOBS.get(job_id)
-    if not isinstance(stored, dict) or str(stored.get("job_type") or "") != REPLICATION_JOB_TYPE:
+    if not isinstance(stored, dict) or str(stored.get("job_type") or "") != replication_settings.REPLICATION_JOB_TYPE:
         raise ReplicationValidationError(f"Replication job {job_id} no longer exists")
-    return normalize_job_record(stored)
+    return job_records.normalize_job_record(stored)
 
 
 def save_replica(job_id: str, replica: dict[str, Any], *, renamed_to: str | None = None) -> None:
@@ -208,7 +204,7 @@ def active_sessions(job_id: str) -> list[dict[str, Any]]:
 def request_run(job_id: str, *, trigger: str, detail: str) -> bool:
     with CATALOG_LOCK:
         stored = JOBS.get(job_id)
-        if not isinstance(stored, dict) or str(stored.get("job_type") or "") != REPLICATION_JOB_TYPE:
+        if not isinstance(stored, dict) or str(stored.get("job_type") or "") != replication_settings.REPLICATION_JOB_TYPE:
             return False
         if stored.get("run_pending"):
             logger.info(
@@ -265,9 +261,9 @@ def drop_request(job_id: str, reason: str) -> None:
 def sessions_reading(source_job_id: str, vm_id: str) -> list[dict[str, Any]]:
     reading = []
     for job in catalog_records(JOBS):
-        if not isinstance(job, dict) or str(job.get("job_type") or "") != REPLICATION_JOB_TYPE:
+        if not isinstance(job, dict) or str(job.get("job_type") or "") != replication_settings.REPLICATION_JOB_TYPE:
             continue
-        settings = settings_of(job)
+        settings = replication_settings.settings_of(job)
         if settings["source_job_id"] != source_job_id or (vm_id and settings["source_vm_id"] != vm_id):
             continue
         reading.extend(active_sessions(str(job.get("id") or "")))
@@ -287,7 +283,7 @@ def _run_of(task: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def on_backup_session_finished(task: dict[str, Any]) -> None:
-    from python.srv.services.abr_v41 import normalize_job_record
+    from python.srv.services.engine import job_records
 
     if str(task.get("task_type") or "") != "backup":
         return
@@ -300,10 +296,10 @@ def on_backup_session_finished(task: dict[str, Any]) -> None:
     if not any((item.get("result") or {}).get("restore_point_id") for item in run):
         return
     for stored in catalog_records(JOBS):
-        if not isinstance(stored, dict) or str(stored.get("job_type") or "") != REPLICATION_JOB_TYPE:
+        if not isinstance(stored, dict) or str(stored.get("job_type") or "") != replication_settings.REPLICATION_JOB_TYPE:
             continue
-        job = normalize_job_record(stored)
-        settings = with_current_source_names(settings_of(job))
+        job = job_records.normalize_job_record(stored)
+        settings = replication_settings.with_current_source_names(replication_settings.settings_of(job))
         if settings["source_job_id"] != source_job_id or not settings["run_after_source"] or not job.get("enabled"):
             continue
         request_run(

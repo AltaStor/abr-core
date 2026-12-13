@@ -19,9 +19,13 @@ from python.srv.plugins.vcenter import disk_transport
 from python.srv.plugins.vcenter.vcenter_backup import QUIESCE_FAILURE_ACTIONS
 from python.srv.services import config_backups
 from python.srv.services.api_errors import api_error
-from python.srv.services.engine import common, schedules, server_time
+from python.srv.services.engine import (
+    common,
+    replication_settings,
+    schedules,
+    server_time,
+)
 from python.srv.services.engine.constants import JOB_TYPES
-from python.srv.services.internal.replication import replication_settings
 from python.srv.services.inventory_management import inventory_type_from_record
 
 DERIVED_FULL_SCHEDULE_TIME = "00:00"

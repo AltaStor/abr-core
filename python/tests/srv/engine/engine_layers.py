@@ -10,12 +10,14 @@ ENGINE_LAYERS: tuple[tuple[str, int], ...] = (
     ("schedules", 0),
     ("system_info", 0),
     ("vm_platforms", 0),
+    ("replication_settings", 1),
     ("inventory_records", 1),
     ("job_records", 1),
     ("point_records", 1),
     ("repository_records", 1),
     ("encryption_keys", 1),
     ("session_records", 1),
+    ("replication_session", 1),
     ("catalog_snapshots", 1),
     ("s3_probes", 2),
     ("object_lock", 2),
@@ -30,6 +32,10 @@ ENGINE_LAYERS: tuple[tuple[str, int], ...] = (
     ("inventory_admin", 4),
     ("job_start", 4),
     ("job_views", 4),
+    ("replica_leftovers", 4),
+    ("replica_config", 4),
+    ("replica_changes", 4),
+    ("replica_update", 4),
     ("job_create", 4),
     ("job_admin", 4),
     ("repository_admin", 4),
@@ -37,11 +43,23 @@ ENGINE_LAYERS: tuple[tuple[str, int], ...] = (
     ("restore_request", 4),
     ("restore_listing", 4),
     ("restore_start", 4),
-    ("replication_settings", 5),
-    ("replication_session", 5),
-    ("replica_config", 5),
-    ("replica_leftovers", 5),
-    ("replica_update", 5),
+)
+
+LAZY_BACK_EDGES: frozenset[str] = frozenset(
+    {
+        "replication_settings -> inventory_records",
+        "replication_settings -> inventory_tree",
+        "replication_settings -> job_records",
+        "replication_settings -> job_start",
+        "replication_settings -> point_records",
+        "replication_settings -> repository_records",
+        "replication_settings -> restore_start",
+        "replica_config -> restore_request",
+        "replica_config -> restore_targets",
+        "replica_changes -> restore_start",
+        "replica_changes -> restore_targets",
+        "replica_update -> restore_start",
+    }
 )
 
 MAX_ENGINE_MODULE_LINES = 900

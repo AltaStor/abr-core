@@ -32,14 +32,12 @@ from python.srv.services.engine import (
     inventory_tree,
     job_records,
     point_records,
+    replication_session,
+    replication_settings,
     repository_records,
     schedules,
     server_time,
     session_records,
-)
-from python.srv.services.internal.replication import (
-    replication_session,
-    replication_settings,
 )
 from python.srv.services.inventory_management import inventory_type_from_record
 

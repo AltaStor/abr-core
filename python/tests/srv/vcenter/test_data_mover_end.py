@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from python.srv.core.subprocess_util import describe_process_end
 from python.srv.plugins.vcenter import vcenter_backup, vcenter_restore
 from python.srv.plugins.vcenter.vcenter_backup import VCenterBackupError
-from python.srv.services.internal.replication.replica_update import is_temporary
+from python.srv.services.engine import replica_update
 
 INFO_LINE = "Disk '[ds] vm/vm.vmdk' opened using transport mode 'nbd'"
 REPOSITORY = {"id": "repo-1", "name": "Local", "type": "local", "path": "/backups"}
@@ -92,13 +92,13 @@ class RestoreFailureTests(unittest.TestCase):
         self.assertTrue(message.startswith(f".abr disk restore failed to {self.TARGET} from {self.SOURCE}: the data mover ended unexpectedly"))
         self.assertIn("terminated by signal 9 (SIGKILL)", message)
         self.assertTrue(message.endswith("Its last output: Restoring 40%"))
-        self.assertTrue(is_temporary(VCenterBackupError(message)))
+        self.assertTrue(replica_update.is_temporary(VCenterBackupError(message)))
 
     def test_an_error_the_tool_reported_stays_as_it_said_and_is_not_retried(self) -> None:
         message = self._failure(_ended(1, stderr="Error: failed to write disk data"))
 
         self.assertEqual(message, f".abr disk restore failed to {self.TARGET} from {self.SOURCE}: Error: failed to write disk data")
-        self.assertFalse(is_temporary(VCenterBackupError(message)))
+        self.assertFalse(replica_update.is_temporary(VCenterBackupError(message)))
 
     def test_a_silent_end_keeps_the_exit_code(self) -> None:
         self.assertTrue(self._failure(_ended(3)).endswith("abr-vmdk-tool exited with code 3. It printed nothing"))

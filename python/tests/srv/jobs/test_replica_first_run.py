@@ -15,14 +15,10 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services.internal.replication import replication_session
-from python.srv.services.internal.replication.replica_update import run_replication
-from python.srv.services.internal.replication.replication_session import (
-    ReplicationError,
-    ReplicationValidationError,
-)
-from python.srv.services.internal.replication.replication_settings import (
-    replication_view,
+from python.srv.services.engine import (
+    replica_update,
+    replication_session,
+    replication_settings,
 )
 
 JOB_ID = "12345678-aaaa-bbbb-cccc-000000000001"
@@ -228,16 +224,15 @@ class FirstRunTests(unittest.TestCase):
             original_save(job_id, replica, **kwargs)
 
         for target, value in (
-            ("python.srv.services.internal.replication.replica_update.retry_settings", lambda: (0, 0)),
-            ("python.srv.services.internal.replication.replica_config.point_config", lambda _point: copy.deepcopy(self.point_config)),
-            ("python.srv.services.internal.replication.replica_update._platform", lambda _inventory: self.platform),
-            ("python.srv.services.internal.replication.replica_update._connect", lambda _inventory: FakeNode()),
-            ("python.srv.services.internal.replication.replica_update.transport_problem", lambda _transport, **_options: None),
-            ("python.srv.services.internal.replication.replication_session.persist_job", lambda job: JOBS.__setitem__(job["id"], job)),
-            ("python.srv.services.internal.replication.replica_update.save_replica", record_save),
-            ("python.srv.services.internal.replication.replica_leftovers.save_replica", record_save),
+            ("python.srv.services.engine.replica_update.retry_settings", lambda: (0, 0)),
+            ("python.srv.services.engine.replica_config.point_config", lambda _point: copy.deepcopy(self.point_config)),
+            ("python.srv.services.engine.replica_update._platform", lambda _inventory: self.platform),
+            ("python.srv.services.engine.replica_update._connect", lambda _inventory: FakeNode()),
+            ("python.srv.services.engine.replica_update.transport_problem", lambda _transport, **_options: None),
+            ("python.srv.services.engine.replication_session.persist_job", lambda job: JOBS.__setitem__(job["id"], job)),
+            ("python.srv.services.engine.replication_session.save_replica", record_save),
             (
-                "python.srv.services.internal.replication.replica_update.manifest_disks",
+                "python.srv.services.engine.replica_changes.manifest_disks",
                 lambda _point: [{"index": 1, "uuid": "6000c29a-0001", "capacity_bytes": 1 << 30}],
             ),
             (
@@ -255,8 +250,11 @@ class FirstRunTests(unittest.TestCase):
 
     def _run(self, plugin: FakeRestorePlugin | None = None) -> dict[str, Any]:
         self.plugin = plugin or FakeRestorePlugin(self.platform)
-        with patch("python.srv.services.internal.replication.replica_update.build_hypervisor_plugin", return_value=self.plugin):
-            return run_replication({"id": SESSION_ID, "job_id": JOB_ID}, progress_callback=self.updates.append)
+        with (
+            patch("python.srv.services.engine.replica_update.build_hypervisor_plugin", return_value=self.plugin),
+            patch("python.srv.services.engine.replica_changes.build_hypervisor_plugin", return_value=self.plugin),
+        ):
+            return replica_update.run_replication({"id": SESSION_ID, "job_id": JOB_ID}, progress_callback=self.updates.append)
 
     def test_the_first_run_creates_the_replica_from_the_newest_point(self) -> None:
         result = self._run()
@@ -352,7 +350,7 @@ class FirstRunTests(unittest.TestCase):
         self.platform.vm("vm-old", "sql-01-replica", marker="someone edited the notes")
         JOBS[JOB_ID]["replica"] = {"vm_id": "vm-old"}
 
-        with self.assertRaisesRegex(ReplicationError, "Replica creation was not completed. Delete VM sql-01-replica and create a new Replication Job"):
+        with self.assertRaisesRegex(replication_session.ReplicationError, "Replica creation was not completed. Delete VM sql-01-replica and create a new Replication Job"):
             self._run()
 
         self.assertEqual(self.platform.destroyed, [])
@@ -361,7 +359,7 @@ class FirstRunTests(unittest.TestCase):
         self.platform.vm("vm-old", "sql-01-replica", marker=f"abr-replica:{JOB_ID}:old", powered_on=True)
         JOBS[JOB_ID]["replica"] = {"vm_id": "vm-old"}
 
-        with self.assertRaisesRegex(ReplicationError, "is powered on"):
+        with self.assertRaisesRegex(replication_session.ReplicationError, "is powered on"):
             self._run()
 
         self.assertEqual(self.platform.destroyed, [])
@@ -424,21 +422,21 @@ class FirstRunTests(unittest.TestCase):
     def test_a_source_vm_that_left_the_job_fails_with_its_reason(self) -> None:
         JOBS["src"]["vm_ids"] = ["vm-9"]
 
-        with self.assertRaisesRegex(ReplicationValidationError, "is no longer in source backup job"):
+        with self.assertRaisesRegex(replication_session.ReplicationValidationError, "is no longer in source backup job"):
             self._run()
 
     def test_a_reassigned_source_vm_fails_with_the_advice(self) -> None:
         JOBS["src"]["vm_ids"] = ["vm-9"]
         JOBS["src"]["vm_reassignments"] = [{"previous_vm_id": "vm-1", "vm_id": "vm-9"}]
 
-        with self.assertRaisesRegex(ReplicationValidationError, "now backs up another VM.*Create a new Replication Job"):
+        with self.assertRaisesRegex(replication_session.ReplicationValidationError, "now backs up another VM.*Create a new Replication Job"):
             self._run()
 
     def test_a_reassigned_source_vm_is_named_by_its_new_vm(self) -> None:
         JOBS["src"]["vm_ids"] = ["vm-9"]
         JOBS["src"]["vm_reassignments"] = [{"previous_vm_id": "vm-1", "vm_id": "vm-9", "vm_name": "sql-01-new"}]
 
-        with self.assertRaisesRegex(ReplicationValidationError, "under the name sql-01-new; this replica belongs to the old one"):
+        with self.assertRaisesRegex(replication_session.ReplicationValidationError, "under the name sql-01-new; this replica belongs to the old one"):
             self._run()
 
     def test_a_renamed_source_vm_and_job_are_named_as_they_are_now(self) -> None:
@@ -452,21 +450,21 @@ class FirstRunTests(unittest.TestCase):
         self.assertIn("of sql-01-renamed (backup job sql-nightly-v2)", result["message"])
         self.assertIn("of sql-01-renamed (backup job sql-nightly-v2) on vc-dr", session["logs"][0]["message"])
         self.assertEqual(JOBS[JOB_ID]["replication"]["source_vm_name"], "sql-01")
-        view = replication_view(JOBS[JOB_ID])
+        view = replication_settings.replication_view(JOBS[JOB_ID])
         self.assertEqual((view["source_vm"]["name"], view["source_job"]["name"]), ("sql-01-renamed", "sql-nightly-v2"))
 
     def test_no_valid_point_fails_with_its_reason(self) -> None:
         for point in BACKUPS.values():
             point["status"] = "deleting"
 
-        with self.assertRaisesRegex(ReplicationValidationError, "has no restore point of sql-01 that can be replicated"):
+        with self.assertRaisesRegex(replication_session.ReplicationValidationError, "has no restore point of sql-01 that can be replicated"):
             self._run()
 
     def test_an_unreachable_target_is_named(self) -> None:
         def refuse(_inventory: Any) -> Any:
-            raise ReplicationError("The target environment vc-dr cannot be reached: timed out")
+            raise replication_session.ReplicationError("The target environment vc-dr cannot be reached: timed out")
 
-        with patch("python.srv.services.internal.replication.replica_update._connect", refuse), self.assertRaisesRegex(ReplicationError, "cannot be reached"):
+        with patch("python.srv.services.engine.replica_update._connect", refuse), self.assertRaisesRegex(replication_session.ReplicationError, "cannot be reached"):
             self._run()
 
 

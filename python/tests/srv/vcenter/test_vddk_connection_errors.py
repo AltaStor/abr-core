@@ -10,7 +10,7 @@ from python.srv.plugins.vcenter.disk_transport import (
     is_connection_failure,
 )
 from python.srv.plugins.vcenter.vcenter_backup import _disk_failure_message
-from python.srv.services.internal.replication.replica_update import is_temporary
+from python.srv.services.engine import replica_update
 
 DISK = "[ds-02] replica/01-vm-000001.vmdk"
 
@@ -25,11 +25,11 @@ class VddkConnectionErrorTests(unittest.TestCase):
             for library, text in zip(("VMware VDDK", "LibreVDDK"), texts):
                 with self.subTest(code=code, library=library):
                     error = RuntimeError(f"Updating disk {DISK} of replica failed: {_tool_error(text)} (abr-vmdk-tool.sh restore --name)")
-                    self.assertTrue(is_temporary(error))
+                    self.assertTrue(replica_update.is_temporary(error))
 
     def test_the_ticket_wordings(self) -> None:
-        self.assertTrue(is_temporary(RuntimeError(_tool_error("The server refused the connection"))))
-        self.assertTrue(is_temporary(RuntimeError(_tool_error("The server refused connection"))))
+        self.assertTrue(replica_update.is_temporary(RuntimeError(_tool_error("The server refused the connection"))))
+        self.assertTrue(replica_update.is_temporary(RuntimeError(_tool_error("The server refused connection"))))
 
     def test_other_library_errors_stay_permanent(self) -> None:
         for text in (
@@ -42,7 +42,7 @@ class VddkConnectionErrorTests(unittest.TestCase):
         ):
             with self.subTest(text):
                 self.assertFalse(is_connection_failure(text))
-                self.assertFalse(is_temporary(RuntimeError(_tool_error(text))))
+                self.assertFalse(replica_update.is_temporary(RuntimeError(_tool_error(text))))
 
     def test_a_backup_names_the_lost_host_whichever_library_answered(self) -> None:
         for library, text in zip(("VMware VDDK", "LibreVDDK"), CONNECTION_FAILURES["VIX_E_HOST_NETWORK_CONN_REFUSED"]):

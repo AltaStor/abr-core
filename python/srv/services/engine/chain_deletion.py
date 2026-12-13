@@ -35,6 +35,7 @@ from python.srv.services.engine import (
     common,
     point_records,
     point_storage,
+    replication_session,
     server_time,
     session_records,
 )
@@ -43,7 +44,6 @@ from python.srv.services.engine.constants import (
     POINT_DELETING,
     POINTS_LEAVING,
 )
-from python.srv.services.internal.replication import replication_session
 
 LOGGER = logging.getLogger("python.srv.services.abr_v41")
 

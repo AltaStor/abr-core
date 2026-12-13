@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from python.srv.services.internal.replication import (
+from python.srv.services.engine import (
     replica_update,
     replication_session,
     replication_settings,

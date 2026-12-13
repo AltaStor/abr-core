@@ -9,13 +9,11 @@ from typing import Any
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, TASKS
-from python.srv.services.internal.replication import replication_settings
-from python.srv.services.internal.replication.replica_config import (
-    adapter_key,
-    hardware_changes,
-    plan_adapters,
+from python.srv.services.engine import (
+    replica_config,
+    replica_update,
+    replication_settings,
 )
-from python.srv.services.internal.replication.replica_update import run_replication
 from python.tests.srv.jobs.test_replica_update import (
     JOB_ID,
     SESSION_ID,
@@ -23,7 +21,7 @@ from python.tests.srv.jobs.test_replica_update import (
     _UpdateCase,
 )
 
-CONFIG = "python.srv.services.internal.replication.replica_config"
+CONFIG = "python.srv.services.engine.replica_config"
 
 
 def _source(label: str, network: str, *, connected: bool = True, **extra: Any) -> dict[str, Any]:
@@ -40,7 +38,7 @@ def _pairs(*items: tuple[str, str]) -> list[dict[str, str]]:
 
 class AdapterPlanTests(unittest.TestCase):
     def _plan(self, wanted, current, pairs, *, targets=None, available=("dr-lan",)):
-        return plan_adapters(wanted, current, pairs, dict(targets or {"lan": "dr-lan"}), set(available), "esx-dr-01")
+        return replica_config.plan_adapters(wanted, current, pairs, dict(targets or {"lan": "dr-lan"}), set(available), "esx-dr-01")
 
     def test_an_unchanged_adapter_needs_nothing(self) -> None:
         plan = self._plan([_source("Network adapter 1", "lan")], [_replica("4000", "Network adapter 1", "dr-lan")], _pairs(("label:network adapter 1", "4000")))
@@ -146,30 +144,30 @@ class AdapterPlanTests(unittest.TestCase):
         self.assertEqual(plan["add"][0]["label"], "Network Adapter")
 
     def test_adapter_keys(self) -> None:
-        self.assertEqual(adapter_key({"adapter_id": "ab-1", "label": "x"}, 0), "id:AB-1")
-        self.assertEqual(adapter_key({"label": "Network adapter 2"}, 1), "label:network adapter 2")
-        self.assertEqual(adapter_key({}, 3), "index:3")
+        self.assertEqual(replica_config.adapter_key({"adapter_id": "ab-1", "label": "x"}, 0), "id:AB-1")
+        self.assertEqual(replica_config.adapter_key({"label": "Network adapter 2"}, 1), "label:network adapter 2")
+        self.assertEqual(replica_config.adapter_key({}, 3), "index:3")
 
 
 class HardwareTests(unittest.TestCase):
     KEYS = ("num_cpu", "memory_mb", "dynamic_memory", "memory_minimum_mb", "memory_maximum_mb", "memory_buffer")
 
     def test_cpu_and_memory_changes_are_found(self) -> None:
-        changes = hardware_changes(self.KEYS, {"num_cpu": 2, "memory_mb": 4096}, {"num_cpu": 4, "memory_mb": 4096})
+        changes = replica_config.hardware_changes(self.KEYS, {"num_cpu": 2, "memory_mb": 4096}, {"num_cpu": 4, "memory_mb": 4096})
 
         self.assertEqual(changes, {"num_cpu": (2, 4)})
 
     def test_dynamic_memory_limits_count_only_when_the_source_uses_dynamic_memory(self) -> None:
         current = {"num_cpu": 2, "memory_mb": 2048, "dynamic_memory": False, "memory_minimum_mb": 2048, "memory_maximum_mb": 2048}
 
-        self.assertEqual(hardware_changes(self.KEYS, current, {**current, "memory_minimum_mb": 512}), {})
+        self.assertEqual(replica_config.hardware_changes(self.KEYS, current, {**current, "memory_minimum_mb": 512}), {})
         self.assertEqual(
-            hardware_changes(self.KEYS, current, {**current, "dynamic_memory": True, "memory_minimum_mb": 512}),
+            replica_config.hardware_changes(self.KEYS, current, {**current, "dynamic_memory": True, "memory_minimum_mb": 512}),
             {"dynamic_memory": (False, True), "memory_minimum_mb": (2048, 512)},
         )
 
     def test_a_setting_the_restore_point_does_not_record_is_left_alone(self) -> None:
-        self.assertEqual(hardware_changes(self.KEYS, {"num_cpu": 2}, {"memory_mb": None}), {})
+        self.assertEqual(replica_config.hardware_changes(self.KEYS, {"num_cpu": 2}, {"memory_mb": None}), {})
 
 
 class SettleTests(_UpdateCase):
@@ -191,7 +189,7 @@ class SettleTests(_UpdateCase):
         TASKS[SESSION_ID]["status"] = "completed"
         self.updates.clear()
         TASKS[session] = {"id": session, "job_id": JOB_ID, "task_type": "replication", "status": "running", "created_at": "2026-11-10T00:00:00"}
-        return run_replication({"id": session, "job_id": JOB_ID}, progress_callback=self.updates.append)
+        return replica_update.run_replication({"id": session, "job_id": JOB_ID}, progress_callback=self.updates.append)
 
     def test_cpu_and_memory_follow_the_new_point_and_the_next_run_trusts_the_replica(self) -> None:
         self.point_config.update(num_cpu=4, memory_mb=8192)
@@ -395,8 +393,8 @@ class SettleTests(_UpdateCase):
         self.platform.read_config = read
         self.point_config["num_cpu"] = 4
 
-        with patch("python.srv.services.internal.replication.replica_update.retry_settings", lambda: (1, 0)), patch(
-            "python.srv.services.internal.replication.replica_update._wait_before_retry", lambda *_args: None
+        with patch("python.srv.services.engine.replica_update.retry_settings", lambda: (1, 0)), patch(
+            "python.srv.services.engine.replica_update._wait_before_retry", lambda *_args: None
         ):
             result = self._run()
 

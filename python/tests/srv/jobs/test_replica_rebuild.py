@@ -9,9 +9,7 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import JOBS, TASKS
 from python.srv.core.task_executor import TaskStopRequested
 from python.srv.services.api_errors import ApiError
-from python.srv.services.internal.replication.replication_session import (
-    ReplicationError,
-)
+from python.srv.services.engine import replication_session
 from python.tests.srv.jobs.test_replica_update import (
     JOB_ID,
     SESSION_ID,
@@ -143,9 +141,10 @@ class _RebuildCase(_UpdateCase):
             )
 
         for target, value in (
-            ("python.srv.services.internal.replication.replica_update.retry_settings", lambda: (0, 0)),
+            ("python.srv.services.engine.replica_update.retry_settings", lambda: (0, 0)),
             ("python.srv.services.engine.restore_start.plan_restore_session", plan),
-            ("python.srv.services.internal.replication.replica_update.build_hypervisor_plugin", lambda _inventory: self.restorer),
+            ("python.srv.services.engine.replica_update.build_hypervisor_plugin", lambda _inventory: self.restorer),
+            ("python.srv.services.engine.replica_changes.build_hypervisor_plugin", lambda _inventory: self.restorer),
         ):
             patcher = patch(target, value)
             patcher.start()
@@ -267,17 +266,17 @@ class RebuildTests(_RebuildCase):
         self.assertEqual([disk["path"] for disk in self.platform.state["disks"]], ["[ds] r/01.vmdk", "[ds] r/02.vmdk"])
 
     def test_each_run_rebuilds_through_a_staging_vm_of_its_own_name(self) -> None:
-        from python.srv.services.internal.replication.replica_update import staging_name
+        from python.srv.services.engine import replica_changes
 
         settings = {"replica_name": "sql-01-replica"}
-        self.assertNotEqual(staging_name(settings, "aaaaaaaa-1"), staging_name(settings, "bbbbbbbb-2"))
-        self.assertLessEqual(len(staging_name({"replica_name": "x" * 200}, "aaaaaaaa-1")), 80)
+        self.assertNotEqual(replica_changes.staging_name(settings, "aaaaaaaa-1"), replica_changes.staging_name(settings, "bbbbbbbb-2"))
+        self.assertLessEqual(len(replica_changes.staging_name({"replica_name": "x" * 200}, "aaaaaaaa-1")), 80)
 
     def test_a_staging_name_that_is_the_folder_of_the_live_disks_is_refused_before_any_restore(self) -> None:
         for disk in self.platform.state["disks"]:
             disk["path"] = disk["path"].replace("[ds] r/", f"[ds] {STAGING}/")
 
-        with self.assertRaisesRegex(ReplicationError, "is the folder the disks of sql-01-replica live in"):
+        with self.assertRaisesRegex(replication_session.ReplicationError, "is the folder the disks of sql-01-replica live in"):
             self._run()
 
         self.assertEqual(self.restorer.tasks, [])
@@ -295,7 +294,7 @@ class RebuildTests(_RebuildCase):
     def test_not_enough_room_for_the_rebuild_is_named_and_changes_nothing(self) -> None:
         self.space_error = ApiError(409, "insufficient_space", "Datastore ds-dr has 2.0 GiB free, the restore needs 3.0 GiB")
 
-        with self.assertRaisesRegex(ReplicationError, "cannot be rebuilt next to the current ones: Datastore ds-dr has 2.0 GiB free"):
+        with self.assertRaisesRegex(replication_session.ReplicationError, "cannot be rebuilt next to the current ones: Datastore ds-dr has 2.0 GiB free"):
             self._run()
 
         self.assertEqual(self.restorer.tasks, [])

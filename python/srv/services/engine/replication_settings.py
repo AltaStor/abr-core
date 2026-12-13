@@ -142,9 +142,9 @@ def _given(payload: dict[str, Any], key: str) -> bool:
 
 
 def _refuse_foreign_keys(job: dict[str, Any], payload: dict[str, Any]) -> None:
-    from python.srv.services.abr_v41 import COPY_JOB_FIELDS
+    from python.srv.services.engine import constants
 
-    foreign = [key for key in (*BACKUP_ONLY_KEYS, *COPY_JOB_FIELDS) if _given(payload, key)]
+    foreign = [key for key in (*BACKUP_ONLY_KEYS, *constants.COPY_JOB_FIELDS) if _given(payload, key)]
     if foreign:
         raise api_error(
             422,
@@ -240,11 +240,11 @@ def apply_replication_settings(job: dict[str, Any], payload: dict[str, Any], *, 
 
 
 def source_points(source_job_id: str, vm_id: str) -> list[dict[str, Any]]:
-    from python.srv.services.abr_v41 import normalized_backup_points
+    from python.srv.services.engine import point_records
 
     return [
         point
-        for point in normalized_backup_points()
+        for point in point_records.normalized_backup_points()
         if str(point.get("job_id") or "") == source_job_id
         and str(point.get("vm_id") or "") == vm_id
         and str(point.get("status") or "available").lower() in AVAILABLE_STATUSES
@@ -257,14 +257,14 @@ def _require(value: str, message: str, field: str) -> None:
 
 
 def _source_job(settings: dict[str, Any]) -> dict[str, Any]:
-    from python.srv.services.abr_v41 import resolve_job
+    from python.srv.services.engine import job_records
 
     _require(
         settings["source_job_id"] or settings["source_job_name"],
         "A replication job needs a source backup job (--source-job)",
         "source_job",
     )
-    source = resolve_job(name=settings["source_job_name"] or None, record_id=settings["source_job_id"] or None)
+    source = job_records.resolve_job(name=settings["source_job_name"] or None, record_id=settings["source_job_id"] or None)
     kind = str(source.get("job_type") or "backup")
     if kind != "backup":
         label = "a backup copy job" if kind == "backup-copy" else "a replication job"
@@ -278,10 +278,10 @@ def _source_job(settings: dict[str, Any]) -> dict[str, Any]:
 
 
 def _source_vm(source: dict[str, Any], settings: dict[str, Any]) -> tuple[str, str]:
-    from python.srv.services.abr_v41 import _job_vm_current_names
+    from python.srv.services.engine import job_start
 
     vm_ids = [str(vm_id) for vm_id in source.get("vm_ids") or []]
-    names = _job_vm_current_names(source) if len(vm_ids) == len(source.get("vm_names") or []) else list(source.get("vm_names") or [])
+    names = job_start._job_vm_current_names(source) if len(vm_ids) == len(source.get("vm_names") or []) else list(source.get("vm_names") or [])
     if settings["source_vm_id"] and settings["source_vm_id"] in vm_ids:
         index = vm_ids.index(settings["source_vm_id"])
         return vm_ids[index], str(names[index] if index < len(names) else vm_ids[index])
@@ -338,10 +338,10 @@ REPLICA_PLATFORMS = ("vsphere", "hyper-v")
 
 def source_platform(point: dict[str, Any], source: dict[str, Any]) -> str:
     from python.srv.core.mongo_db_wrapper import HYPERVISORS
-    from python.srv.services.abr_v41 import _point_inventory_type
+    from python.srv.services.engine import vm_platforms
     from python.srv.services.inventory_management import inventory_type_from_record
 
-    source_type = _point_inventory_type(point)
+    source_type = vm_platforms._point_inventory_type(point)
     if not source_type:
         source_inventory = HYPERVISORS.get(str(source.get("inventory_id") or ""))
         source_type = inventory_type_from_record(source_inventory) if isinstance(source_inventory, dict) else ""
@@ -349,37 +349,37 @@ def source_platform(point: dict[str, Any], source: dict[str, Any]) -> str:
 
 
 def platform_unsupported(point: dict[str, Any], source: dict[str, Any]) -> str | None:
-    from python.srv.services.abr_v41 import _PLATFORM_LABELS
+    from python.srv.services.engine import vm_platforms
 
     source_type = source_platform(point, source)
     if not source_type or source_type in REPLICA_PLATFORMS:
         return None
-    label = _PLATFORM_LABELS.get(source_type, source_type)
+    label = vm_platforms._PLATFORM_LABELS.get(source_type, source_type)
     return f"Replication keeps replicas on VMware and Hyper-V only; {source.get('name')} backs up a {label} VM"
 
 
 def platform_mismatch(point: dict[str, Any], source: dict[str, Any], target_inventory: dict[str, Any]) -> str | None:
-    from python.srv.services.abr_v41 import _PLATFORM_LABELS
+    from python.srv.services.engine import vm_platforms
     from python.srv.services.inventory_management import inventory_type_from_record
 
     source_type = source_platform(point, source)
     target_type = inventory_type_from_record(target_inventory)
     if source_type and source_type == target_type:
         return None
-    source_label = _PLATFORM_LABELS.get(source_type or "", source_type or "unknown")
-    target_label = _PLATFORM_LABELS.get(target_type, str(target_inventory.get("type") or target_type or "unknown"))
+    source_label = vm_platforms._PLATFORM_LABELS.get(source_type or "", source_type or "unknown")
+    target_label = vm_platforms._PLATFORM_LABELS.get(target_type, str(target_inventory.get("type") or target_type or "unknown"))
     return f"Source VM platform ({source_label}) does not match target environment platform ({target_label})."
 
 
 def _target_inventory(settings: dict[str, Any]) -> dict[str, Any]:
-    from python.srv.services.abr_v41 import resolve_inventory
+    from python.srv.services.engine import inventory_records
 
     _require(
         settings["target_inventory_id"] or settings["target_inventory_name"],
         "A replication job needs a target environment (--target-inventory)",
         "target_inventory",
     )
-    return resolve_inventory(
+    return inventory_records.resolve_inventory(
         name=settings["target_inventory_name"] or None,
         record_id=settings["target_inventory_id"] or None,
         name_option="--target-inventory",
@@ -403,13 +403,12 @@ def restore_payload(settings: dict[str, Any], point_id: str) -> dict[str, Any]:
 
 
 def validate_replication_settings(job: dict[str, Any], settings: dict[str, Any], *, renamed: bool = False) -> dict[str, Any]:
-    from python.srv.services.abr_v41 import (
-        MAX_NAME_LENGTH,
-        _ensure_ascii_text,
-        _ensure_hosts_reach_repository,
-        _inventory_vm_name_exists,
-        plan_restore_session,
-        resolve_repository,
+    from python.srv.services.engine import (
+        common,
+        inventory_records,
+        inventory_tree,
+        repository_records,
+        restore_start,
     )
 
     source = _source_job(settings)
@@ -418,7 +417,7 @@ def validate_replication_settings(job: dict[str, Any], settings: dict[str, Any],
     _require(settings["target_host"], "A replication job needs a target host (--target-host)", "target_host")
     _require(settings["target_datastore"], "A replication job needs a target datastore (--datastore)", "target_datastore")
     _require(settings["replica_name"], "--replica-name is required", "replica_name")
-    _ensure_ascii_text(settings["replica_name"], field="Replica name", code="invalid_job", max_length=MAX_NAME_LENGTH)
+    common._ensure_ascii_text(settings["replica_name"], field="Replica name", code="invalid_job", max_length=common.MAX_NAME_LENGTH)
 
     point = _start_point(source, vm_id, vm_name, settings)
     unsupported = platform_unsupported(point, source)
@@ -441,7 +440,7 @@ def validate_replication_settings(job: dict[str, Any], settings: dict[str, Any],
         )
     repository_id = str(point.get("repository_id") or "")
     if repository_id:
-        _ensure_hosts_reach_repository(target_inventory["id"], resolve_repository(record_id=repository_id))
+        inventory_tree._ensure_hosts_reach_repository(target_inventory["id"], repository_records.resolve_repository(record_id=repository_id))
 
     resolved = dict(
         settings,
@@ -456,7 +455,7 @@ def validate_replication_settings(job: dict[str, Any], settings: dict[str, Any],
     )
 
     if replica_exists(job):
-        if renamed and _inventory_vm_name_exists(resolved["target_inventory_id"], resolved["replica_name"]):
+        if renamed and inventory_records._inventory_vm_name_exists(resolved["target_inventory_id"], resolved["replica_name"]):
             raise api_error(
                 409,
                 "target_vm_exists",
@@ -465,7 +464,7 @@ def validate_replication_settings(job: dict[str, Any], settings: dict[str, Any],
             )
         return resolved
 
-    task, _point, _summary = plan_restore_session(restore_payload(resolved, str(point["id"])))
+    task, _point, _summary = restore_start.plan_restore_session(restore_payload(resolved, str(point["id"])))
     parameters = task["parameters"]
     resolved["target_host_name"] = str(parameters.get("target_host_name") or resolved["target_host"])
     resolved["target_datastore_name"] = str(parameters.get("target_datastore_name") or resolved["target_datastore"])

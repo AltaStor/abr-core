@@ -34,10 +34,10 @@ from python.srv.services.engine import (
     common,
     inventory_records,
     job_records,
+    replication_settings,
     session_records,
 )
 from python.srv.services.engine.inventory_records import INVENTORY_TEXT_FIELDS
-from python.srv.services.internal.replication import replication_settings
 from python.srv.services.inventory_management import (
     INVENTORY_KIND_BY_TYPE,
     EsxHostInClusterError,

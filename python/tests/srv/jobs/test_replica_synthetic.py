@@ -8,9 +8,7 @@ from typing import Any
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS
-from python.srv.services.internal.replication.replication_session import (
-    ReplicationError,
-)
+from python.srv.services.engine import replication_session
 from python.tests.srv.jobs.test_replica_update import (
     JOB_ID,
     OUR_SNAPSHOT,
@@ -18,7 +16,7 @@ from python.tests.srv.jobs.test_replica_update import (
     _UpdateCase,
 )
 
-UPDATE = "python.srv.services.internal.replication.replica_update"
+UPDATE = "python.srv.services.engine.replica_update"
 RESTORE = "python.srv.plugins.vcenter.vcenter_restore"
 
 
@@ -96,8 +94,8 @@ class _SyntheticCase(_UpdateCase):
         return [call[2] for call in self.platform.calls if call[0] == "write"]
 
     def _assert_rebuild(self) -> None:
-        with patch(f"{UPDATE}._update_mode_two", side_effect=ReplicationError("rebuild chosen")), self.assertRaisesRegex(
-            ReplicationError, "rebuild chosen"
+        with patch("python.srv.services.engine.replica_changes._update_mode_two", side_effect=replication_session.ReplicationError("rebuild chosen")), self.assertRaisesRegex(
+            replication_session.ReplicationError, "rebuild chosen"
         ):
             self._run()
         self.assertEqual(self.platform.calls, [])

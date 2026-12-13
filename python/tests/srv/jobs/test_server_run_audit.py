@@ -204,7 +204,7 @@ class ReplicationRunAuditTests(_Audit, test_replication_triggers._Triggers):
     def setUp(self) -> None:
         super().setUp()
         self.addCleanup(patch.stopall)
-        for target in ("python.srv.core.job_scheduler.persist_task", "python.srv.services.internal.replication.replication_session.persist_task"):
+        for target in ("python.srv.core.job_scheduler.persist_task", "python.srv.services.engine.replication_session.persist_task"):
             patch(target, side_effect=lambda task: TASKS.__setitem__(task["id"], task)).start()
 
     def replication_records(self) -> list[dict]:

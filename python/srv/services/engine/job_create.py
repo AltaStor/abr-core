@@ -25,6 +25,7 @@ from python.srv.services.engine import (
     inventory_tree,
     job_records,
     job_views,
+    replication_settings,
     repository_records,
     schedules,
     server_time,
@@ -33,7 +34,6 @@ from python.srv.services.engine.job_records import (
     DEFAULT_RETENTION_MIN_FULLS,
     DEFAULT_VERIFY_WHOLE_CHAIN_EVERY,
 )
-from python.srv.services.internal.replication import replication_settings
 from python.srv.services.inventory_management import inventory_type_from_record
 
 

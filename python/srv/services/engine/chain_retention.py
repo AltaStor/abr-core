@@ -30,6 +30,7 @@ from python.srv.services.engine import (
     job_records,
     point_records,
     point_storage,
+    replication_session,
     server_time,
 )
 from python.srv.services.engine.constants import (
@@ -40,7 +41,6 @@ from python.srv.services.engine.constants import (
     POINTS_LEAVING,
 )
 from python.srv.services.engine.point_records import CLOCK_SKEW_TOLERANCE
-from python.srv.services.internal.replication import replication_session
 
 LOGGER = logging.getLogger("python.srv.services.abr_v41")
 
