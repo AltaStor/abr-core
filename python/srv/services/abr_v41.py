@@ -8095,6 +8095,8 @@ def session_to_dto(task: dict[str, Any], *, include_logs: bool = True) -> dict[s
         dto["delete"] = result.get("delete")
     if str(task.get("task_type") or "") == "replication":
         dto["replication"] = _replication_report(task, result)
+    if str(task.get("task_type") or "") == "repository-rebuild":
+        dto["rebuild"] = result.get("report") if isinstance(result.get("report"), dict) else None
     if str(task.get("task_type") or "") == "file_browse":
         dto["file_browse"] = result.get("file_browse") if isinstance(result.get("file_browse"), dict) else {}
         dto["restore_point_id"] = parameters.get("point_id")

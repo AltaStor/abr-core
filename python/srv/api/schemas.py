@@ -1067,6 +1067,9 @@ class SessionDTO(_LenientModel):
     restore_point_id: DocStr = None
     failure_kind: DocStr = None
     verify: SessionVerifyDTO | DocObject = None
+    rebuild: DocObject = Field(
+        default=None, description="repository-rebuild sessions only: the report of the rebuild once it has finished"
+    )
     replication: DocObject = Field(default=None, description="Replication sessions only: mode (create, incremental, rebuild or up_to_date; null until the run ends), the source job, the restore point the replica was brought to and the incrementals applied, the target environment and host, the replica VM and the attempts made")
     file_browse: DocObject = Field(default=None, description="File-level restore sessions only: the session's own state (starting, ready, closing, ended or failed), its owner, the operating systems and volumes found, and its idle and lifetime limits; GET /restore/files/sessions/{id} documents it")
     logs: DocObjectArray = None

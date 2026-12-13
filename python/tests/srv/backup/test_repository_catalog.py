@@ -276,6 +276,14 @@ class RebuildWithJobDefinitionsTests(_Catalog):
         self.assertEqual(report["jobs"][0]["source"], "job-definitions")
         self.assertEqual(report["job_definitions"]["server_id"], OLD_SERVER)
 
+    def test_the_rebuild_session_answers_with_the_report(self) -> None:
+        self.lost_catalog()
+
+        report = self.rebuild()
+
+        session = abr_v41.session_to_dto(TASKS[report["session_id"]], include_logs=False)
+        self.assertEqual(session["rebuild"]["registered"]["points"], 2)
+
     def test_a_job_the_newest_definitions_lack_comes_from_an_older_document(self) -> None:
         self.lost_catalog()
         newer = repository_catalog.job_definitions()
