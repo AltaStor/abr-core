@@ -6142,6 +6142,13 @@ def create_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
         name=payload.get("source") or payload.get("source_job"),
         record_id=payload.get("source_id") or payload.get("source_job_id"),
     )
+    _ensure(
+        not config_backups.is_config_backup_job(source_job),
+        422,
+        "invalid_job",
+        f"{source_job.get('name')} is a config-backup job, which is not copied: create another with "
+        "abr job create-config-backup",
+    )
     repository_selector_name = payload.get("repo") or payload.get("repository")
     repository_selector_id = payload.get("repo_id") or payload.get("repository_id")
     repository = resolve_repository(name=repository_selector_name, record_id=repository_selector_id) if (repository_selector_name or repository_selector_id) else None

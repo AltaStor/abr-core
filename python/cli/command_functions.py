@@ -59,7 +59,7 @@ COMMAND_FUNCTIONS: dict[str, str] = {
     "job create-copy": "job.create",
     "job create-backup-copy": "job.create",
     "job create-replication": "job.create",
-    "job create-config-backup": "job.create",
+    "job create-config-backup": "system.export",
     "job list": "job.view",
     "job info": "job.view",
     "job edit": "job.edit",

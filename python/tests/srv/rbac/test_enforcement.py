@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from python.srv.api._routing import function_id_of
 from python.srv.backup_server import app
-from python.srv.core.mongo_db_wrapper import AUDIT_RECORDS, JOBS, USERS
+from python.srv.core.mongo_db_wrapper import AUDIT_RECORDS, JOBS, REPOSITORIES, USERS
 from python.srv.services import audit_service, rbac
 
 from .rbac_case import ADMIN_PASSWORD, ROLE_USERS, USER_PASSWORD, RbacApiCase
@@ -157,6 +157,75 @@ class DeniedOperationTests(RbacApiCase):
         self.assertEqual(response.json()["error"]["details"]["reason"], "no_role")
         login = self.client.post("/api/v1/auth/login", json={"name": "olga", "password": USER_PASSWORD})
         self.assertEqual((login.status_code, login.json()["error"]["code"]), (403, "role_invalid"))
+
+
+class ConfigBackupPermissionTests(RbacApiCase):
+    """A config-backup job writes the whole catalog, its credentials and keys included, under the password it is
+    given, so only a role that may export the catalog makes or changes one."""
+
+    PASSWORD = "the administrator's own password"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.addCleanup(REPOSITORIES.clear)
+        for repository_id, name in (("r1", "Main"), ("r2", "Elsewhere")):
+            REPOSITORIES[repository_id] = {"id": repository_id, "name": name, "type": "local", "path": f"/nowhere/{name}"}
+
+    def create(self, role: str, name: str = "Catalog", password: str = PASSWORD):
+        body = {"name": name, "repos": ["Main"], "password": password}
+        return self.client.post("/api/v1/jobs/config-backup", json=body, headers=self.headers(role))
+
+    def assert_needs_export(self, response) -> None:
+        self.assertEqual(response.status_code, 403, response.text)
+        error = response.json()["error"]
+        self.assertEqual((error["code"], error["details"]["function_id"]), ("permission_denied", "system.export"))
+
+    def test_creating_one_needs_the_right_to_export(self) -> None:
+        self.assert_needs_export(self.create(rbac.BACKUP_ADMINISTRATOR))
+        self.assertEqual(len(JOBS), 0)
+        [entry] = self.audit(function_id="system.export")
+        self.assertEqual((entry["result"], entry["user"]), (audit_service.DENIED, "bart"))
+
+        self.assertEqual(self.create(rbac.ADMINISTRATOR).status_code, 200)
+
+    def test_changing_one_needs_the_right_to_export(self) -> None:
+        job_id = self.create(rbac.ADMINISTRATOR).json()["id"]
+        url = f"/api/v1/jobs/{job_id}"
+        AUDIT_RECORDS.clear()
+
+        for change in ({"password": "a password of my own"}, {"repos": ["Elsewhere"]}, {"enabled": False}):
+            with self.subTest(change=change):
+                self.assert_needs_export(
+                    self.client.patch(url, json=change, headers=self.headers(rbac.BACKUP_ADMINISTRATOR))
+                )
+        self.assertEqual(JOBS[job_id]["config_backup"]["encryption_key"], self.PASSWORD)
+        self.assertEqual(JOBS[job_id]["config_backup"]["repository_ids"], ["r1"])
+        self.assertEqual({entry["result"] for entry in self.audit(function_id="job.edit")}, {audit_service.DENIED})
+
+        changed = self.client.patch(url, json={"repos": ["Elsewhere"]}, headers=self.headers(rbac.ADMINISTRATOR))
+        self.assertEqual(changed.status_code, 200, changed.text)
+
+    def test_it_is_not_copied(self) -> None:
+        self.create(rbac.ADMINISTRATOR)
+
+        response = self.client.post(
+            "/api/v1/jobs/copy",
+            json={"name": "Mine", "source": "Catalog"},
+            headers=self.headers(rbac.BACKUP_ADMINISTRATOR),
+        )
+
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertIn("create-config-backup", response.json()["error"]["message"])
+        self.assertEqual([job["name"] for job in JOBS.values()], ["Catalog"])
+
+    def test_the_job_of_another_type_is_still_changed_by_the_backup_administrator(self) -> None:
+        JOBS["job-1"] = {"id": "job-1", "name": "nightly", "job_type": "backup"}
+
+        response = self.client.patch(
+            "/api/v1/jobs/job-1", json={"description": "kept"}, headers=self.headers(rbac.BACKUP_ADMINISTRATOR)
+        )
+
+        self.assertNotEqual(response.status_code, 403, response.text)
 
 
 class AuditLogTests(RbacApiCase):

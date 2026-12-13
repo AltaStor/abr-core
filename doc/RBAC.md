@@ -116,6 +116,11 @@ restore points. `restore.files_browse` opens a restore point's file systems, lis
 which come later. A file-level restore session is seen and used only by its owner and administrators. See
 [FileLevelRestore.md](./FileLevelRestore.md).
 
+A config-backup job writes the whole catalog, credentials and encryption keys included, under the password it is
+given. Creating one therefore needs `system.export`, as `abr system export` does, and changing one needs it besides
+`job.edit`; such a job is not copied. Starting and deleting one need `job.start` and `job.delete` like any other job,
+since neither changes its password or its repositories.
+
 The automated test `python/tests/srv/rbac/test_permission_matrix.py` holds the
 same matrix written out, so any change to a role has to be made in both places.
 

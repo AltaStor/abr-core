@@ -355,6 +355,7 @@ class JobCommands:
             help="Edit job settings.",
             description=(
                 "Edit job settings.\n\n"
+                "Changing a config-backup job also needs system.export, since it writes the whole catalog.\n\n"
                 "Examples:\n"
                 '  abr job edit --name "Job-SQL-Server" --schedule daily --time 03:00\n'
                 '  abr job edit --id <job-id> --new-name "Job-SQL-Server-Renamed" --retention-days 30'

@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
-from fastapi import Body, Query
+from fastapi import Body, Depends, Query
 
-from python.srv.services import abr_v41, backup_keys
+from python.srv.services import abr_v41, backup_keys, config_backups, rbac
 
 from ._routing import build_router, register
+from .auth_guard import require_session
 from .schemas import (
     AddEncryptionKeysRequest,
     AddEncryptionKeysResult,
@@ -66,7 +67,14 @@ def get_job(job_id: str) -> JobDTO:
     return abr_v41.job_to_dto(abr_v41.resolve_job(record_id=job_id))
 
 
-def patch_job(job_id: str, payload: UpdateJobRequest = Body(default_factory=UpdateJobRequest)) -> JobDTO:
+def patch_job(
+    job_id: str,
+    payload: UpdateJobRequest = Body(default_factory=UpdateJobRequest),
+    session: dict = Depends(require_session),
+) -> JobDTO:
+    """Changing a config-backup job needs system.export as well: it writes the whole catalog under its password."""
+    if config_backups.is_config_backup_job(abr_v41.resolve_job(record_id=job_id)):
+        rbac.require(session, "system.export")
     return abr_v41.edit_job_record(job_id, unset_excluded(payload))
 
 
@@ -111,7 +119,8 @@ register(router, [
     ("/copy", create_copy_job, ["POST"], "job.create"),
     ("/backup-copy", create_backup_copy_job, ["POST"], "job.create"),
     ("/replication", create_replication_job, ["POST"], "job.create"),
-    ("/config-backup", create_config_backup_job, ["POST"], "job.create"),
+    # Its copies hold the whole catalog under a password of the caller, so it takes the right to export it
+    ("/config-backup", create_config_backup_job, ["POST"], "system.export"),
     ("", list_jobs, ["GET"], "job.view"),
     ("/{job_id}", get_job, ["GET"], "job.view"),
     ("/{job_id}", patch_job, ["PATCH"], "job.edit"),

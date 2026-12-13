@@ -56,7 +56,9 @@ All notable changes to this project are documented in this file.
   bucket does not lock fails the backup (502 `config_backup_not_locked`).
 - Config-backup jobs: `abr job create-config-backup --name <name> --repo <name> [--repo ...] --schedule ...` exports the
   catalog into each of its repositories on its schedule. Its password is kept encrypted with the credential key and
-  never shown; `abr job edit --set-password` gives it again. API `POST /api/v1/jobs/config-backup`.
+  never shown; `abr job edit --set-password` gives it again. API `POST /api/v1/jobs/config-backup`. Creating one needs
+  `system.export`, and changing one needs it besides `job.edit`, since the job writes the whole catalog under its
+  password.
 - `abr backup import` finds sessions with the disk tool's `list --recursive --metadata` and reads their manifests with
   `meta_load`, so it works for S3 repositories as well; `abr repo rescan` counts the sessions S3 repositories hold that
   the catalog does not know. It needs abr-disk-tools with `list --metadata`.
