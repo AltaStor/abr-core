@@ -216,7 +216,18 @@ restores read the repository: `manifest.abrm`, or the `manifest.json` of a
 session written by 26.11 or earlier when it has no `manifest.abrm`. A
 repository that does not take a manifest when its session ends leaves the
 point marked `manifest_pending`; `abr repo verify` and `abr repo rescan` save
-it from the catalog's copy.
+it from the catalog's copy, and the dashboard names the repository until then.
+
+The server gives the sessions written by 26.11 or earlier their
+`manifest.abrm` after the upgrade: the disk tool reads their `manifest.json`,
+which stays where it is, and for an S3 session the bucket never took, the copy
+the server kept. The pass runs a minute after the start, once a day, soon after
+a rebuild or an import, and with `abr repo verify` and `abr repo rescan`, which
+name the sessions it could not give one.
+
+Restore points record their session folder relative to the repository, so they
+are found also when the repository moves; points recorded before get it at
+startup.
 
 The catalog keeps the useful part of each manifest with its restore point, in
 the same shape for vSphere, Hyper-V and Proxmox VE: `details` with the VM (its

@@ -87,7 +87,11 @@ def _registered_folders() -> set[str]:
     folders: set[str] = set()
     for point in catalog_records(BACKUPS):
         artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-        paths = [artifact.get("manifest_path"), *(disk.get("abr_path") for disk in artifact.get("disks") or [] if isinstance(disk, dict))]
+        paths = [
+            artifact.get("manifest_path"),
+            artifact.get("session"),
+            *(disk.get("abr_path") for disk in artifact.get("disks") or [] if isinstance(disk, dict)),
+        ]
         for path in paths:
             folders.update(re.split(r"[\\/]", str(path or "")))
     return folders

@@ -167,6 +167,9 @@ class RepositoryCatalogDTO(_LenientModel):
     backup_chains: DocInt = None
     restore_points: DocInt = None
     used_bytes: DocInt = None
+    pending_manifests: DocInt = Field(
+        default=None, description="Restore points whose manifest the repository did not take yet; verify and rescan save it"
+    )
 
 
 class StoragePermissionsDTO(_LenientModel):
@@ -485,6 +488,7 @@ class RepositoryCatalogSummaryDTO(_LenientModel):
     backup_chains: DocInt = None
     restore_points: DocInt = None
     used_bytes: DocInt = None
+    pending_manifests: DocInt = None
 
 
 class RestorePointReconcileDTO(_LenientModel):
@@ -897,6 +901,11 @@ class RestorePointDTO(_LenientModel):
     gfs_marks: GfsMarksDTO | DocObject = None
     gfs_protected: bool = False
     parent_point_id: str | None = None
+    manifest_pending: bool = Field(
+        default=False,
+        description="The repository did not take the session's manifest yet; it restores from the catalog's copy",
+    )
+    manifest_error: DocStrOrNull = Field(default=None, description="With manifest_pending: why the repository refused it")
     status: str | None = Field(default=None, description="available, missing, chain_broken, deleted: it is in the recycle bin (see purge_after), or deleting: a delete or retention pass is removing it (a pass cut short finishes on its own), or S3 Object Lock still holds it and it is removed once the lock expires; deleted and deleting points are not offered for restore")
     deletion_requested_at: DocStr = Field(default=None, description="With status deleting: when its removal was asked for")
     deleted_at: DocStr = Field(default=None, description="With status deleted: when abr backup delete moved it to the recycle bin")
@@ -2363,7 +2372,14 @@ class RepositoryScanResult(_LenientModel):
         default=None,
         description="Backup session folders in the repository's folder that the catalog does not know (local and SMB repositories); absent when there are none",
     )
-    import_hint: DocStr = Field(default=None, description="The abr backup import command that registers them")
+    import_hint: DocStr = Field(default=None, description="The abr repo rebuild command that registers them")
+    pending_manifests: DocObject = Field(
+        default=None, description="Manifests the repository had not taken: the restore points saved and failed"
+    )
+    migrated_manifests: DocObject = Field(
+        default=None,
+        description="Sessions of 26.11 and earlier given their manifest.abrm: the restore points saved and failed",
+    )
 
 
 class S3TestResult(_LenientModel):

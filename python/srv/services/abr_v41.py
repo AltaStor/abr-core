@@ -1177,13 +1177,20 @@ def repository_catalog_summary(repository_id: str) -> dict[str, int]:
     chains: set[str] = set()
     restore_points = 0
     used_bytes = 0
+    pending_manifests = 0
     for point in normalized_backup_points():
         if str(point.get("repository_id") or "") != repository_id:
             continue
         chains.add(str(point.get("chain_id") or ""))
         restore_points += 1
         used_bytes += _safe_int(point.get("size_bytes")) or 0
-    return {"backup_chains": len(chains), "restore_points": restore_points, "used_bytes": used_bytes}
+        pending_manifests += bool(point.get("manifest_pending"))
+    return {
+        "backup_chains": len(chains),
+        "restore_points": restore_points,
+        "used_bytes": used_bytes,
+        "pending_manifests": pending_manifests,
+    }
 
 
 def _jobs_referencing_repository_id(repository_id: str) -> list[dict[str, Any]]:
@@ -4776,6 +4783,9 @@ def rescan_repository(record_id: str) -> dict[str, Any]:
     pending = session_manifests.save_pending_manifests(repository)
     if pending["saved"] or pending["failed"]:
         result["pending_manifests"] = pending
+    migrated = session_manifests.migrate_legacy_manifests(repository)
+    if migrated["saved"] or migrated["failed"]:
+        result["migrated_manifests"] = migrated
     return result
 
 
@@ -7148,6 +7158,9 @@ def _delete_backup_artifacts_from_point(point: dict[str, Any]) -> bool:
         value = artifact.get(key)
         if isinstance(value, str) and value:
             paths.append(Path(value))
+    session_folder = _point_session_folder(point, repository)
+    if session_folder is not None:
+        paths.append(session_folder)
     for disk in artifact.get("disks", []):
         if not isinstance(disk, dict):
             continue
@@ -7211,6 +7224,31 @@ def _delete_backup_artifacts_from_point(point: dict[str, Any]) -> bool:
     return _delete_local_point_paths(point, paths, storage_roots) and all_removed
 
 
+def _point_session_folder(point: dict[str, Any], repository: dict[str, Any] | None) -> Path | None:
+    """The session folder of a point in a file repository, from its record relative to the repository.
+
+    None without one, so a point of a folder outside the repository never stands for the repository's own root.
+    """
+    from python.srv.services.session_manifests import storage_session
+
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    session = str(artifact.get("session") or "").strip().strip("/")
+    if not isinstance(repository, dict) or is_s3_repository(repository) or not session or ".." in session.split("/"):
+        return None
+    return Path(storage_session(repository, session))
+
+
+def _point_chain_parent_folder(point: dict[str, Any]) -> Path | None:
+    """The chain folder a restore point's session lies in, on this server."""
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    repository = REPOSITORIES.get(str(point.get("repository_id") or ""))
+    folder = _point_session_folder(point, repository)
+    if folder is None:
+        backup_root = str(artifact.get("backup_root") or "").strip()
+        folder = Path(backup_root) if backup_root else None
+    return folder.resolve().parent if folder is not None else None
+
+
 def _delete_local_point_cache(point: dict[str, Any]) -> bool:
     artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
     repository = REPOSITORIES.get(str(point.get("repository_id") or ""))
@@ -7219,6 +7257,9 @@ def _delete_local_point_cache(point: dict[str, Any]) -> bool:
         for value in (artifact.get("backup_root"), artifact.get("manifest_path"))
         if isinstance(value, str) and value
     ]
+    session_folder = _point_session_folder(point, repository)
+    if session_folder is not None:
+        paths.append(session_folder)
     return _delete_local_point_paths(
         point, paths, _repository_storage_roots(repository if isinstance(repository, dict) else None)
     )
@@ -9573,10 +9614,9 @@ def _remove_empty_chain_folders(folders: set[Path], repository: dict[str, Any]) 
 def _remove_emptied_point_folders(points: list[dict[str, Any]]) -> None:
     folders: dict[str, set[Path]] = {}
     for point in points:
-        artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-        backup_root = str(artifact.get("backup_root") or "").strip()
-        if backup_root:
-            folders.setdefault(str(point.get("repository_id") or ""), set()).add(Path(backup_root).resolve().parent)
+        chain_folder = _point_chain_parent_folder(point)
+        if chain_folder is not None:
+            folders.setdefault(str(point.get("repository_id") or ""), set()).add(chain_folder)
 
     for repository_id, chain_folders in folders.items():
         repository = REPOSITORIES.get(repository_id)
@@ -9598,10 +9638,9 @@ def _discard_chain_leftovers(points: list[dict[str, Any]]) -> None:
 
     folders: set[Path] = set()
     for point in points:
-        artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-        backup_root = str(artifact.get("backup_root") or "").strip()
-        if backup_root:
-            folders.add(Path(backup_root).resolve().parent)
+        chain_folder = _point_chain_parent_folder(point)
+        if chain_folder is not None:
+            folders.add(chain_folder)
 
     for task in _chain_leftover_sessions(job_id, vm_id, repository):
         location = _interrupted_task_output_location(task)
@@ -10322,6 +10361,7 @@ def _import_session(
     persist_backup(point)
     if task_id and task_id not in TASKS:
         persist_task(catalog_rebuild.recovered_task(point, payload, session.label, recovered))
+    session_manifests.request_migration()
     session_lock.request_lock_pass_for(point)
     return point
 
@@ -10665,6 +10705,8 @@ def restore_point_to_dto(point: dict[str, Any]) -> dict[str, Any]:
         "session": _restore_point_artifact(point).get("session"),
         "server_id": point.get("server_id"),
         "job_type": point.get("job_type"),
+        "manifest_pending": bool(point.get("manifest_pending")),
+        "manifest_error": point.get("manifest_error") if point.get("manifest_pending") else None,
         "recovered": point.get("recovered") if isinstance(point.get("recovered"), dict) else None,
         "details": point.get("details") if isinstance(point.get("details"), dict) else None,
     }
@@ -13512,9 +13554,16 @@ def _verify_repository_backup_health(repository_id: str, *, whole_chains: bool =
         if isinstance(repository_record, dict)
         else {"saved": [], "failed": []}
     )
+    migrated = (
+        session_manifests.migrate_legacy_manifests(repository_record)
+        if isinstance(repository_record, dict)
+        else {"saved": [], "failed": []}
+    )
     health = _verified_backup_health(repository_id, whole_chains=whole_chains)
     if pending["saved"] or pending["failed"]:
         health["pending_manifests"] = pending
+    if migrated["saved"] or migrated["failed"]:
+        health["migrated_manifests"] = migrated
     return health
 
 

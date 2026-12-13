@@ -493,7 +493,7 @@ abr repo remove --name <name> [--id <id>]
 
 abr repo rescan 
 
-Description: Refresh repository metadata and catalog state. A restore point whose stored data is gone is marked `missing`, and every restore point that builds on it is marked `chain_broken`; restore start refuses both. Once the data is back, the next rescan marks them `available` again. Rescan registers no backups by itself: it counts the session folders of the repository that the catalog does not know, as the disk tool lists them in file and S3 repositories alike, and when there are any it says how many and prints the command that registers them ("Note: ... abr repo rebuild --name <name>"); --output json gives them as sessions_not_in_catalog and import_hint. 
+Description: Refresh repository metadata and catalog state. A restore point whose stored data is gone is marked `missing`, and every restore point that builds on it is marked `chain_broken`; restore start refuses both. Once the data is back, the next rescan marks them `available` again. Rescan registers no backups by itself: it counts the session folders of the repository that the catalog does not know, as the disk tool lists them in file and S3 repositories alike, and when there are any it says how many and prints the command that registers them ("Note: ... abr repo rebuild --name <name>"); --output json gives them as sessions_not_in_catalog and import_hint. Rescan and verify also save the manifests the repository did not take when their sessions ended (pending_manifests), and give the sessions of 26.11 and earlier their manifest.abrm, which the disk tool writes from their manifest.json (migrated_manifests); the sessions that could not be are named. 
 
 abr repo rescan --name <name> [--id <id>] 
 

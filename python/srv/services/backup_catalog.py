@@ -600,6 +600,27 @@ def backfill_point_details() -> int:
     return updated
 
 
+def backfill_point_sessions() -> int:
+    """Restore points recorded before the catalog kept their session folder relative to the repository get it, so
+    everything that looks for a session finds it also when the repository moves."""
+    updated = 0
+    for record in catalog_records(BACKUPS):
+        artifact = record.get("artifact") if isinstance(record.get("artifact"), dict) else {}
+        if artifact.get("session"):
+            continue
+        repository = REPOSITORIES.get(str(record.get("repository_id") or ""))
+        if not isinstance(repository, dict):
+            continue
+        folder = session_manifests.point_storage_folder(record, repository)
+        relative = session_manifests.relative_session(repository, folder)
+        # A folder outside the repository, as an import takes it, has no session folder in it
+        if not relative:
+            continue
+        persist_backup({**record, "artifact": {**artifact, "session": relative}})
+        updated += 1
+    return updated
+
+
 def backfill_backup_encryption_keys() -> int:
     updated = 0
     for record in catalog_records(BACKUPS):
@@ -758,7 +779,7 @@ def _interrupted_task_output_location(task: dict[str, Any]) -> tuple[dict[str, A
 def _task_output_is_registered(task_id: str) -> bool:
     for point in catalog_records(BACKUPS):
         artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-        if task_id in str(artifact.get("manifest_path") or ""):
+        if task_id in str(artifact.get("manifest_path") or "") or task_id in str(artifact.get("session") or ""):
             return True
         for disk in artifact.get("disks") or []:
             if isinstance(disk, dict) and task_id in str(disk.get("abr_path") or ""):

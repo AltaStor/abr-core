@@ -877,7 +877,8 @@ def session_chain_folder(session: Path, job_id: Any) -> Path | None:
 
 def _point_chain_folder(point: dict[str, Any]) -> Path | None:
     artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
-    session = str(artifact.get("backup_root") or "").strip()
+    # The session folder relative to the repository, else the absolute one a record outside it keeps
+    session = str(artifact.get("session") or artifact.get("backup_root") or "").strip()
     manifest_path = str(artifact.get("manifest_path") or "").strip()
     if not session and manifest_path:
         session = str(Path(manifest_path).parent)

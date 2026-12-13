@@ -61,6 +61,10 @@ def _default_running_task_timeout_seconds() -> int:
     return env_int("BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS")
 
 
+MIGRATION_SECONDS = 86400
+MIGRATION_DELAY_SECONDS = 60
+
+
 class JobScheduler:
     def __init__(self, poll_interval_seconds: float = 5.0) -> None:
         if poll_interval_seconds <= 0:
@@ -74,6 +78,9 @@ class JobScheduler:
         self._deletion_sweep_at = float("-inf")
         self._definitions_writer: threading.Thread | None = None
         self._definitions_at = time.monotonic()
+        self._migration: threading.Thread | None = None
+        # The first pass over the older sessions runs shortly after the start, then once a day
+        self._migration_at = time.monotonic() - MIGRATION_SECONDS + MIGRATION_DELAY_SECONDS
         self._history_sweep: threading.Thread | None = None
         self._history_sweep_seconds = env_int("BACKUPSERVER_HISTORY_PURGE_SECONDS")
         self._history_sweep_at = (
@@ -132,6 +139,10 @@ class JobScheduler:
             except Exception:
                 logger.exception("Could not start the writing of the job definitions")
             try:
+                self._migrate_manifests()
+            except Exception:
+                logger.exception("Could not start the migration of older sessions")
+            try:
                 self._clean_history()
             except Exception:
                 logger.exception("Could not start the clean-up of old history")
@@ -187,6 +198,21 @@ class JobScheduler:
             target=repository_catalog.write_due_job_definitions, name="job-definitions", daemon=True
         )
         self._definitions_writer.start()
+
+    def _migrate_manifests(self) -> None:
+        """Give sessions written by older servers their manifest.abrm: daily, and soon after a rebuild or import."""
+        from python.srv.services import session_manifests
+
+        if self._migration is not None and self._migration.is_alive():
+            return
+        now = time.monotonic()
+        if not session_manifests.MIGRATION_REQUESTED.is_set() and now - self._migration_at < MIGRATION_SECONDS:
+            return
+        self._migration_at = now
+        self._migration = threading.Thread(
+            target=session_manifests.migrate_all_repositories, name="manifest-migration", daemon=True
+        )
+        self._migration.start()
 
     def _clean_history(self) -> None:
         from python.srv.services import history_retention

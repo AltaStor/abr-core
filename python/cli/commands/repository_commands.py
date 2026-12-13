@@ -338,6 +338,21 @@ def _print_job_definitions(result: dict) -> None:
             print(f"  Inventory {inventory.get('name')} ({inventory.get('kind')}) at {inventory.get('address') or '-'}")
 
 
+def _print_manifest_outcomes(result: object) -> None:
+    """What a rescan or verify did about manifests the repository did not hold."""
+    if not isinstance(result, dict):
+        return
+    for key, what in (("pending_manifests", "pending manifest(s)"), ("migrated_manifests", "manifest(s) of older sessions")):
+        outcome = result.get(key)
+        if not isinstance(outcome, dict):
+            continue
+        if outcome.get("saved"):
+            print(f"Saved {len(outcome['saved'])} {what} into the repository", file=sys.stderr)
+        for item in outcome.get("failed") or []:
+            where = item.get("session") or item.get("point_id") or "the repository"
+            print(f"Warning: no manifest stored for {where}: {item.get('message')}", file=sys.stderr)
+
+
 def _print_repository_warnings(result: object) -> None:
     if not isinstance(result, dict):
         return
@@ -1051,6 +1066,7 @@ class RepositoryCommands:
         deps = CommandDependencies(args)
         result = deps.context.api_client.post(f"api/v1/repositories/{self._resolve_id(deps, args)}/rescan")
         deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("status", "STATUS"), ("last_scan_at", "LAST SCAN")])
+        _print_manifest_outcomes(result)
         if isinstance(result, dict) and result.get("import_hint"):
             print(f"Note: {result['import_hint']}", file=sys.stderr)
         return 0
@@ -1117,6 +1133,7 @@ class RepositoryCommands:
         )
         deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("status", "STATUS"), ("message", "MESSAGE")])
         _print_repository_warnings(result)
+        _print_manifest_outcomes(result)
         if isinstance(result, dict) and result.get("status") == "error":
             return INVALID_STATE
         return 0

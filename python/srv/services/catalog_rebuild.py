@@ -1290,6 +1290,8 @@ class Rebuild:
         if not self.dry_run:
             self.progress(85, f"Registering {len(registered)} restore point(s)")
             self._persist(registered)
+            # Older sessions among them get their manifest.abrm from the migration pass
+            session_manifests.request_migration()
             if self.adopt_server_id and self.adopt_server_id != self.own_server_id and registered:
                 from python.srv.services import server_identity
 

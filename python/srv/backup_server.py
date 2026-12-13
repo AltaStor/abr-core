@@ -284,6 +284,12 @@ async def lifespan(_: FastAPI):
         except Exception:
             logger.exception("Restore point details backfill failed; continuing startup without it.")
         try:
+            placed = backup_catalog.backfill_point_sessions()
+            if placed:
+                logger.info("Recorded the session folder of %d restore point(s).", placed)
+        except Exception:
+            logger.exception("Session folder backfill failed; continuing startup without it.")
+        try:
             keyed = backup_catalog.backfill_backup_encryption_keys()
             if keyed:
                 logger.info("Backfilled the encryption key onto %d encrypted backup point(s).", keyed)

@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- Sessions of 26.11 and earlier get their `manifest.abrm` after the upgrade: a pass a minute after the start, daily,
+  after a rebuild or an import, and in `abr repo rescan` and `abr repo verify` has the disk tool store it from their
+  `manifest.json`, which stays in place, or from the copy the server kept of an S3 session the bucket never took.
+- Restore points record their session folder relative to the repository, older ones from the start of this server, and
+  retention, deletion, file-level restore and the writers find sessions by it, also in a repository that moved.
+- The restore point API names a manifest the repository has not taken (`manifest_pending`, `manifest_error`), the
+  repository counts them (`pending_manifests`) and the dashboard warns of them.
 - Every repository holds the job definitions of the server under `.abr-catalog/<server ID>/`: its jobs with their VMs,
   schedules, retention and GFS policy, its inventories and repositories, and the GFS marks and recycle bin states of
   restore points, as plain JSON without keys, credentials or user names. They are written after backups, at most every
