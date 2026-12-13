@@ -507,8 +507,16 @@ class JobCommands:
             "Repository name" if editing or for_copy
             else "Repository name (the default repository when neither this nor --repository-id is given)"
         )
-        parser.add_argument("--repository", "--repo", dest="repo", help=repository_help)
-        parser.add_argument("--repository-id", "--repo-id", dest="repo_id", help="Repository ID")
+        repository_id_help = "Repository ID"
+        if editing:
+            # A config-backup job has a list of repositories, so editing collects every one that is given
+            repository_help += "; repeat for a config-backup job, whose list it replaces"
+            repository_id_help += "; repeat for a config-backup job"
+        repository_action = "append" if editing else "store"
+        parser.add_argument("--repository", "--repo", dest="repo", action=repository_action, help=repository_help)
+        parser.add_argument(
+            "--repository-id", "--repo-id", dest="repo_id", action=repository_action, help=repository_id_help
+        )
         parser.add_argument(
             "--schedule",
             help=(

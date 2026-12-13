@@ -58,6 +58,12 @@ class JobService:
                 return value.strip()
         return None
 
+    @classmethod
+    def _given_strings(cls, value: Any) -> list[str]:
+        """The values of an option that may be repeated, without the blank ones."""
+        values = value if isinstance(value, list) else [value]
+        return [text for text in (cls._coalesce_string(item) for item in values) if text]
+
     @staticmethod
     def _normalize_name(value: Any, *, label: str) -> str:
         name = str(value or "")
@@ -729,11 +735,18 @@ class JobService:
             payload["inventory"] = inventory_name
             payload["inventory_id"] = inventory_id
 
-        repository_name = self._coalesce_string(getattr(args, "repository", None), getattr(args, "repo", None))
-        repository_id = self._coalesce_string(getattr(args, "repository_id", None), getattr(args, "repo_id", None))
-        if repository_name or repository_id:
-            payload["repo"] = repository_name
-            payload["repo_id"] = repository_id
+        repository_names = self._given_strings(getattr(args, "repo", None))
+        repository_ids = self._given_strings(getattr(args, "repo_id", None))
+        if job_type == "config-backup":
+            # The repositories given replace the job's whole list
+            if repository_names:
+                payload["repos"] = repository_names
+            if repository_ids:
+                payload["repo_ids"] = repository_ids
+        elif repository_names or repository_ids:
+            # Other jobs have one repository, so the last one given counts
+            payload["repo"] = repository_names[-1] if repository_names else None
+            payload["repo_id"] = repository_ids[-1] if repository_ids else None
 
         if self._has_vm_selection_input(args):
             vm_tokens = self._raw_vm_tokens(args)
@@ -790,6 +803,7 @@ class JobService:
         if task_parameter_updates:
             payload["task_parameters"] = task_parameter_updates
 
-        if not payload:
+        # --set-password alone is an edit too: the password is added once the job is known to take one
+        if not payload and not getattr(args, "set_password", False):
             raise ValueError("job edit requires at least one editable option")
         return payload
