@@ -30,6 +30,7 @@ from python.srv.plugins.vcenter.vcenter_backup import (
 from python.srv.plugins.vcenter.vcenter_restore import _build_abr_restore_command
 from python.srv.services import abr_v41, vsphere_access
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import inventory_admin
 
 
 def _launcher(root: Path, *, with_vddk: bool, takes_library_file: bool = False) -> Path:
@@ -169,7 +170,7 @@ class _Catalog(unittest.TestCase):
         for store in (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, SYSTEM_STATE, TASKS):
             store.clear()
             self.addCleanup(store.clear)
-        registrable = patch.object(abr_v41, "assert_inventory_registrable", return_value={})
+        registrable = patch.object(inventory_admin, "assert_inventory_registrable", return_value={})
         registrable.start()
         self.addCleanup(registrable.stop)
         available = patch.object(disk_transport, "transport_problem", return_value=None)
@@ -207,7 +208,7 @@ class InventoryTransportTests(_Catalog):
 
     def test_edit_switches_the_transport(self) -> None:
         inventory = self._vsphere()
-        with patch.object(abr_v41, "_recheck_inventory_connection", side_effect=AssertionError("no reconnect for a transport")):
+        with patch.object(inventory_admin, "_recheck_inventory_connection", side_effect=AssertionError("no reconnect for a transport")):
             edited = abr_v41.edit_inventory_record(inventory["id"], {"transport": "soap"})
         self.assertEqual(edited["transport"], "soap")
 

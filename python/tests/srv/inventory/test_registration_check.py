@@ -11,6 +11,7 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import HYPERVISORS, RESOURCES_BY_HV
 from python.srv.services import abr_v41, inventory_management
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import inventory_admin
 from python.srv.services.inventory_management import (
     EsxHostInClusterError,
     InventoryUnreachableError,
@@ -119,7 +120,7 @@ class RegistrationRefusesAnEndpointItCannotUseTests(unittest.TestCase):
         self.assertEqual(list(HYPERVISORS), [])
 
     def test_a_reachable_endpoint_is_registered_as_before(self) -> None:
-        with patch.object(abr_v41, "assert_inventory_registrable", return_value=None):
+        with patch.object(inventory_admin, "assert_inventory_registrable", return_value=None):
             created = abr_v41.create_inventory_record(dict(PAYLOAD))
 
         self.assertEqual(created["name"], "probe-fake")
@@ -170,7 +171,7 @@ class DirectEsxiRegistrationTests(unittest.TestCase):
         self.addCleanup(RESOURCES_BY_HV.clear)
         for patcher in (
             patch.object(inventory_management, "_endpoint_reachable", return_value=True),
-            patch.object(abr_v41, "AUTO_DISCOVER_ON_INVENTORY_ADD", False),
+            patch.object(inventory_admin, "AUTO_DISCOVER_ON_INVENTORY_ADD", False),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)

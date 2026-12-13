@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from python.cli.parsing.parser_builder import AltaStorParserBuilder
 from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS
 from python.srv.services import abr_v41
+from python.srv.services.engine import inventory_admin
 from python.srv.services.api_errors import ApiError
 
 
@@ -58,7 +59,7 @@ class CliHelpContractTests(unittest.TestCase):
 class InventoryDiscoveryAndJobStartEngineTests(unittest.TestCase):
     def setUp(self) -> None:
         registrable = patch(
-            "python.srv.services.abr_v41.assert_inventory_registrable", return_value=None
+            "python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None
         )
         registrable.start()
         self.addCleanup(registrable.stop)
@@ -193,7 +194,7 @@ class InventoryDiscoveryAndJobStartEngineTests(unittest.TestCase):
         # off discovery in the background so VM names are usable without a
         # manual rescan. The add call itself must not block on it.
         original = abr_v41.AUTO_DISCOVER_ON_INVENTORY_ADD
-        abr_v41.AUTO_DISCOVER_ON_INVENTORY_ADD = True
+        inventory_admin.AUTO_DISCOVER_ON_INVENTORY_ADD = True
         try:
             inventory = self._create_inventory()
             # Deterministically wait for the background scan instead of sleeping.
@@ -202,7 +203,7 @@ class InventoryDiscoveryAndJobStartEngineTests(unittest.TestCase):
                 if thread.name == f"inventory-discovery-{inventory['id']}":
                     thread.join(timeout=5)
         finally:
-            abr_v41.AUTO_DISCOVER_ON_INVENTORY_ADD = original
+            inventory_admin.AUTO_DISCOVER_ON_INVENTORY_ADD = original
 
         self.assertTrue(abr_v41._resolve_inventory_vm_records(str(inventory["id"])))
 

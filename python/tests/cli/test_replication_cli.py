@@ -259,7 +259,7 @@ class ApiRoundTripTests(_Cli):
         job = self._create().json()
         removed = {"replica_deleted": True, "replica_vm_name": "sql-01-replica", "removed_vms": ["sql-01-replica"], "files_left": []}
 
-        with patch("python.srv.services.replication_service.delete_replica", return_value=removed) as deleting:
+        with patch("python.srv.services.internal.replication.replica_update.delete_replica", return_value=removed) as deleting:
             response = self.client.delete(f"/api/v1/jobs/{job['id']}", params={"delete_replica": "true"})
 
         self.assertEqual(response.status_code, 200, response.text)
@@ -270,7 +270,7 @@ class ApiRoundTripTests(_Cli):
     def test_a_plain_delete_answers_as_before(self) -> None:
         job = self._create().json()
 
-        with patch("python.srv.services.replication_service.delete_replica") as deleting:
+        with patch("python.srv.services.internal.replication.replica_update.delete_replica") as deleting:
             response = self.client.delete(f"/api/v1/jobs/{job['id']}")
 
         self.assertEqual(response.json(), {"id": job["id"], "deleted": True})

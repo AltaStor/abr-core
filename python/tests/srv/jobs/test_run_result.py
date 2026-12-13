@@ -14,6 +14,7 @@ from python.cli.commands.job_commands import JobCommands, _last_run_issues, _las
 from python.srv.core.job_scheduler import JobScheduler
 from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS
 from python.srv.services import abr_v41
+from python.srv.services.engine import inventory_admin
 
 VMS = ("db-01", "web-01", "app-01")
 
@@ -31,8 +32,8 @@ class _Catalog(unittest.TestCase):
             "path": "/tmp/repo-1",
         }
         for patcher in (
-            patch.object(abr_v41, "assert_inventory_registrable", return_value={"identity": {}}),
-            patch.object(abr_v41, "AUTO_DISCOVER_ON_INVENTORY_ADD", False),
+            patch.object(inventory_admin, "assert_inventory_registrable", return_value={"identity": {}}),
+            patch.object(inventory_admin, "AUTO_DISCOVER_ON_INVENTORY_ADD", False),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)

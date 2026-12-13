@@ -319,7 +319,7 @@ class AuditLogTests(RbacApiCase):
     def test_the_session_a_command_starts_is_recorded(self) -> None:
         JOBS["job-1"] = {"id": "job-1", "name": "nightly"}
         started = {"items": [{"id": "sess-1", "state": "queued"}, {"id": "sess-2", "state": "queued"}]}
-        with patch("python.srv.api.jobs.abr_v41.start_job_record", return_value=started):
+        with patch("python.srv.services.engine.job_start.start_job_record", return_value=started):
             response = self.client.post("/api/v1/jobs/job-1/start", json={}, headers=self.headers(rbac.BACKUP_OPERATOR))
         self.assertEqual(response.status_code, 200, response.text)
         [entry] = self.audit(function_id="job.start")

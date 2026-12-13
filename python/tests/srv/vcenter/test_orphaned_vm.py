@@ -23,7 +23,7 @@ from python.srv.core.mongo_db_wrapper import (
 from python.srv.plugins.vcenter.vcenter import VCenterNode, vm_state_problem
 from python.srv.services import abr_v41
 from python.srv.services.discovery import build_vcenter_resources
-from python.srv.services.engine import inventory_records
+from python.srv.services.engine import inventory_admin, inventory_records, job_create
 from python.tests.srv.vcenter.test_node import _fake_healthy_vm, _FakeServiceInstance
 
 
@@ -127,9 +127,9 @@ class JobAndListTests(unittest.TestCase):
             store.clear()
             self.addCleanup(store.clear)
         for patcher in (
-            patch.object(abr_v41, "assert_inventory_registrable", return_value={"identity": {}}),
-            patch.object(abr_v41, "AUTO_DISCOVER_ON_INVENTORY_ADD", False),
-            patch.object(abr_v41, "_ensure_job_transport", lambda job: None),
+            patch.object(inventory_admin, "assert_inventory_registrable", return_value={"identity": {}}),
+            patch.object(inventory_admin, "AUTO_DISCOVER_ON_INVENTORY_ADD", False),
+            patch.object(job_create, "_ensure_job_transport", lambda job: None),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)

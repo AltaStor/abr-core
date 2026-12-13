@@ -21,6 +21,7 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.services import abr_v41, backup_catalog
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import inventory_admin
 
 
 def _completed_backup(**result: object) -> dict:
@@ -99,8 +100,8 @@ class QuiesceFailureOptionTests(_Stores):
     def setUp(self) -> None:
         super().setUp()
         for patcher in (
-            patch.object(abr_v41, "assert_inventory_registrable", return_value={"identity": {}}),
-            patch.object(abr_v41, "AUTO_DISCOVER_ON_INVENTORY_ADD", False),
+            patch.object(inventory_admin, "assert_inventory_registrable", return_value={"identity": {}}),
+            patch.object(inventory_admin, "AUTO_DISCOVER_ON_INVENTORY_ADD", False),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)

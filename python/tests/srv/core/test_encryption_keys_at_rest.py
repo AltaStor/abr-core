@@ -287,7 +287,7 @@ class UndecryptableKeyIsNeverUsedTests(_KeyFileTestCase):
 class RestoreKeyTests(_KeyFileTestCase):
     def setUp(self) -> None:
         super().setUp()
-        registrable = patch("python.srv.services.abr_v41.assert_inventory_registrable", return_value=None)
+        registrable = patch("python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None)
         registrable.start()
         self.addCleanup(registrable.stop)
         for store in (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS):

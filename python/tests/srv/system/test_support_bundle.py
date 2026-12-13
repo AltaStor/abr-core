@@ -29,6 +29,7 @@ from python.srv.backup_server import app
 from python.srv.services import support_bundle_service
 from python.srv.services.engine import (
     inventory_records,
+    job_views,
     repository_records,
     session_records,
     system_info,
@@ -179,7 +180,7 @@ class SupportBundleServiceUnitTests(unittest.TestCase):
         self.assertNotIn(b"SuperSecretValue999", archive_bytes)
         self.assertNotIn(b"au:ap@", archive_bytes)
 
-    @patch("python.srv.services.abr_v41.assert_inventory_registrable", return_value=None)
+    @patch("python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None)
     def test_inventory_token_is_redacted_in_the_catalog_section(self, _reachable) -> None:
         from python.srv.core.mongo_db_wrapper import HYPERVISORS
         from python.srv.services import abr_v41
@@ -898,7 +899,7 @@ class SupportBundleServiceUnitTests(unittest.TestCase):
 class CatalogCollectionTests(unittest.TestCase):
     _SOURCES = (
         (session_records, "list_sessions"),
-        (support_bundle_service.abr_v41, "list_jobs"),
+        (job_views, "list_jobs"),
         (repository_records, "list_repository_records"),
         (inventory_records, "list_inventory_records"),
         (support_bundle_service.abr_v41, "list_restore_points"),

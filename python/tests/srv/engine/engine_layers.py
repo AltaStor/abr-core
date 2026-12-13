@@ -30,6 +30,7 @@ ENGINE_LAYERS: tuple[tuple[str, int], ...] = (
     ("inventory_admin", 4),
     ("job_start", 4),
     ("job_views", 4),
+    ("job_create", 4),
     ("job_admin", 4),
     ("repository_admin", 4),
     ("restore_targets", 4),

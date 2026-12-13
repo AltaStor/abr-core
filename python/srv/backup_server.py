@@ -411,12 +411,12 @@ async def lifespan(_: FastAPI):
         # Discover VMs in the background as soon as an inventory is added, so VM
         # names are usable in `job create` without a manual `inventory rescan`.
         # Best-effort; disable with ABR_AUTO_DISCOVER_ON_ADD=0.
-        from python.srv.services import abr_v41
+        from python.srv.services.engine import inventory_admin
 
-        abr_v41.AUTO_DISCOVER_ON_INVENTORY_ADD = os.environ["ABR_AUTO_DISCOVER_ON_ADD"] != "0"
+        inventory_admin.AUTO_DISCOVER_ON_INVENTORY_ADD = os.environ["ABR_AUTO_DISCOVER_ON_ADD"] != "0"
         logger.info(
             "Auto-discovery on inventory add: %s",
-            "enabled" if abr_v41.AUTO_DISCOVER_ON_INVENTORY_ADD else "disabled",
+            "enabled" if inventory_admin.AUTO_DISCOVER_ON_INVENTORY_ADD else "disabled",
         )
         yield
     except Exception as exc:
@@ -426,9 +426,9 @@ async def lifespan(_: FastAPI):
         logger.info("BackupServer is shutting down. Cleaning up resources...")
         # Reset the process-global toggle so it does not leak across app
         # instances (e.g. TestClient lifespans sharing one interpreter).
-        from python.srv.services import abr_v41
+        from python.srv.services.engine import inventory_admin
 
-        abr_v41.AUTO_DISCOVER_ON_INVENTORY_ADD = False
+        inventory_admin.AUTO_DISCOVER_ON_INVENTORY_ADD = False
         if CERT_RENEWAL_TASK:
             logger.debug("Stopping TLS certificate renewal check...")
             CERT_RENEWAL_TASK.cancel()

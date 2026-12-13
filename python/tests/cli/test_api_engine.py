@@ -563,7 +563,7 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
 class AbrV41EngineTests(unittest.TestCase):
     def setUp(self) -> None:
         reachable = patch(
-            "python.srv.services.abr_v41.assert_inventory_registrable", return_value=None
+            "python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None
         )
         reachable.start()
         self.addCleanup(reachable.stop)
@@ -1830,7 +1830,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
     def test_create_inventory_rejects_clustered_esx_host(self) -> None:
         with patch(
-            "python.srv.services.abr_v41.assert_inventory_registrable",
+            "python.srv.services.engine.inventory_admin.assert_inventory_registrable",
             side_effect=EsxHostInClusterError("prod-cluster"),
         ):
             with self.assertRaises(ApiError) as ctx:
@@ -1866,7 +1866,7 @@ class AbrV41EngineTests(unittest.TestCase):
                 raise EsxHostInClusterError("prod-cluster")
 
         with patch(
-            "python.srv.services.abr_v41.InventoryProviderRegistry.resolve",
+            "python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve",
             return_value=_ClusteredProvider(),
         ):
             result = abr_v41.test_inventory(inventory["id"])
@@ -1891,7 +1891,7 @@ class AbrV41EngineTests(unittest.TestCase):
             def rescan(self, record: dict[str, object]) -> list[dict[str, object]]:
                 raise RuntimeError("invalid credentials")
 
-        with patch("python.srv.services.abr_v41.InventoryProviderRegistry.resolve", return_value=_FailingProvider()):
+        with patch("python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve", return_value=_FailingProvider()):
             with self.assertRaises(ApiError) as ctx:
                 abr_v41.rescan_inventory(inventory["id"])
 
@@ -1922,12 +1922,12 @@ class AbrV41EngineTests(unittest.TestCase):
             def rescan(self, record: dict[str, object]) -> list[dict[str, object]]:
                 return []
 
-        with patch("python.srv.services.abr_v41.InventoryProviderRegistry.resolve", return_value=_FailingProvider()):
+        with patch("python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve", return_value=_FailingProvider()):
             with self.assertRaises(ApiError):
                 abr_v41.rescan_inventory(inventory["id"])
         self.assertTrue(HYPERVISORS[inventory["id"]]["last_scan_error"])
 
-        with patch("python.srv.services.abr_v41.InventoryProviderRegistry.resolve", return_value=_WorkingProvider()):
+        with patch("python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve", return_value=_WorkingProvider()):
             abr_v41.rescan_inventory(inventory["id"])
 
         self.assertEqual(HYPERVISORS[inventory["id"]]["status"], "available")
@@ -1976,7 +1976,7 @@ class AbrV41EngineTests(unittest.TestCase):
                     },
                 ]
 
-        with patch("python.srv.services.abr_v41.InventoryProviderRegistry.resolve", return_value=_RenamedVmProvider()):
+        with patch("python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve", return_value=_RenamedVmProvider()):
             abr_v41.rescan_inventory(inventory_id)
 
         self.assertEqual(JOBS["job-inplace"]["vm_ids"], ["vm-uuid-new"])
@@ -2032,7 +2032,7 @@ class AbrV41EngineTests(unittest.TestCase):
                     },
                 ]
 
-        with patch("python.srv.services.abr_v41.InventoryProviderRegistry.resolve", return_value=_OneVmRenamedProvider()):
+        with patch("python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve", return_value=_OneVmRenamedProvider()):
             abr_v41.rescan_inventory(inventory_id)
 
         self.assertEqual(JOBS["job-multi"]["vm_ids"], ["vm-uuid-new", "vm-uuid-stable"])
@@ -2078,7 +2078,7 @@ class AbrV41EngineTests(unittest.TestCase):
                     }
                 ]
 
-        with patch("python.srv.services.abr_v41.InventoryProviderRegistry.resolve", return_value=_RenamedVmProvider()):
+        with patch("python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve", return_value=_RenamedVmProvider()):
             abr_v41.rescan_inventory(inventory_id)
 
         self.assertEqual(JOBS["job-copy"]["job_type"], "backup-copy")
@@ -2830,6 +2830,8 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "job_not_found")
 
     @patch("python.srv.services.engine.server_time.utc_now", lambda: "2026-05-24T23:30:00+00:00")
+    @patch("python.srv.services.engine.inventory_admin.utc_now", lambda: "2026-05-24T23:30:00+00:00")
+    @patch("python.srv.services.engine.job_create.utc_now", lambda: "2026-05-24T23:30:00+00:00")
     @patch("python.srv.services.abr_v41.utc_now", return_value="2026-05-24T23:30:00+00:00")
     @patch("python.srv.services.engine.server_time._server_timezone_name", return_value="America/New_York")
     def test_create_backup_job_daily_schedule_uses_canonical_local_timezone(

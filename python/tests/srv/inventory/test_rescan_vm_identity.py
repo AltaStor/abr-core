@@ -9,6 +9,7 @@ from unittest.mock import patch
 from python.srv.core import task_pool
 from python.srv.core.mongo_db_wrapper import HYPERVISORS, JOBS, RESOURCES_BY_HV, TASKS
 from python.srv.services import abr_v41
+from python.srv.services.engine import job_create
 
 
 def _vm(vm_id: str, name: str) -> dict:
@@ -25,7 +26,7 @@ class _Provider:
 
 class _RescanCase(unittest.TestCase):
     def setUp(self) -> None:
-        reachable = patch("python.srv.services.abr_v41.assert_inventory_registrable", return_value=None)
+        reachable = patch("python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None)
         reachable.start()
         self.addCleanup(reachable.stop)
         for store in (HYPERVISORS, JOBS, RESOURCES_BY_HV, TASKS):
@@ -53,7 +54,7 @@ class _RescanCase(unittest.TestCase):
         )
 
     def _rescan(self, *vms: dict) -> None:
-        with patch("python.srv.services.abr_v41.InventoryProviderRegistry.resolve", return_value=_Provider(list(vms))):
+        with patch("python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve", return_value=_Provider(list(vms))):
             abr_v41.rescan_inventory(self.inventory_id)
 
 
@@ -120,7 +121,7 @@ class RescanKeepsJobsOnTheirVmTests(_RescanCase):
         self._job("job-app", "vm-old")
         self._rescan(_vm("vm-new", "app"), _vm("vm-db", "db"))
 
-        with patch.object(abr_v41, "_resolve_vm_selection", return_value=(["vm-db"], ["db"])):
+        with patch.object(job_create, "_resolve_vm_selection", return_value=(["vm-db"], ["db"])):
             abr_v41.edit_job_record("job-app", {"vms": ["db"]})
 
         self.assertEqual(JOBS["job-app"]["vm_reassignments"], [])

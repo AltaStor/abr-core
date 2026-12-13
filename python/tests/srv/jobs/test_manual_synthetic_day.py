@@ -10,7 +10,12 @@ from python.srv.core import job_scheduler
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import job_records, schedules, session_records
+from python.srv.services.engine import (
+    job_records,
+    job_start,
+    schedules,
+    session_records,
+)
 
 JOB_ID = "job-1"
 VM_ID = "vm-1"
@@ -60,6 +65,7 @@ class ManualStartOnASyntheticDayTests(unittest.TestCase):
         BACKUPS["full-1"] = _point("full-1", "ActiveFull", "2026-10-18T08:00:00+00:00")
         for target in (
             patch.object(abr_v41, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)),
+            patch.object(job_start, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)),
             patch.object(session_records, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)),
             patch.object(job_records, "_persist_canonical_job", side_effect=lambda job: job),
         ):
@@ -106,7 +112,7 @@ class ManualStartOnASyntheticDayTests(unittest.TestCase):
     def test_a_forced_synthetic_still_merges_the_chain_as_it_stands(self) -> None:
         BACKUPS["inc-1"] = _point("inc-1", "Incremental", "2026-10-18T09:00:00+00:00")
 
-        with self._on("sun"), patch.object(abr_v41, "_ensure_chain_can_be_merged"):
+        with self._on("sun"), patch.object(job_start, "_ensure_chain_can_be_merged"):
             sessions = self._start(force_synthetic=True)
 
         self.assertEqual(self._decisions(sessions), [("SyntheticFull", "ForceSynthetic")])
@@ -138,7 +144,7 @@ class ManualStartOnASyntheticDayTests(unittest.TestCase):
             with self.subTest(name):
                 TASKS.clear()
                 self._encrypt(job_key=job_key, point_key=point_key)
-                with patch.object(abr_v41, "_ensure_chain_can_be_merged"), self.assertRaises(ApiError) as caught:
+                with patch.object(job_start, "_ensure_chain_can_be_merged"), self.assertRaises(ApiError) as caught:
                     self._start(force_synthetic=True)
                 self.assertEqual((caught.exception.status_code, caught.exception.code), (422, "chain_cannot_be_merged"))
                 self.assertIn("The encryption of job j1 changed since its last backup of this VM (restore point inc-1)", caught.exception.message)
@@ -148,7 +154,7 @@ class ManualStartOnASyntheticDayTests(unittest.TestCase):
     def test_a_forced_synthetic_with_the_key_the_chain_was_written_with_still_merges(self) -> None:
         self._encrypt(job_key="placeholder-key-one", point_key="placeholder-key-one")
 
-        with patch.object(abr_v41, "_ensure_chain_can_be_merged"):
+        with patch.object(job_start, "_ensure_chain_can_be_merged"):
             sessions = self._start(force_synthetic=True)
 
         self.assertEqual(self._decisions(sessions), [("SyntheticFull", "ForceSynthetic")])

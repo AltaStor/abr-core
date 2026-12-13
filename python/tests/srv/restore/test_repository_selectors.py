@@ -25,7 +25,7 @@ MISSING_ID = "11111111-2222-3333-4444-555555555555"
 class RestoreRepositorySelectorTests(unittest.TestCase):
     def setUp(self) -> None:
         reachable = patch(
-            "python.srv.services.abr_v41.assert_inventory_registrable", return_value=None
+            "python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None
         )
         reachable.start()
         self.addCleanup(reachable.stop)

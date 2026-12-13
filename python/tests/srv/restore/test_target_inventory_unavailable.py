@@ -36,7 +36,7 @@ KEY_REFUSED = (
 
 class TargetInventoryUnavailableTests(unittest.TestCase):
     def setUp(self) -> None:
-        reachable = patch("python.srv.services.abr_v41.assert_inventory_registrable", return_value=None)
+        reachable = patch("python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None)
         reachable.start()
         self.addCleanup(reachable.stop)
         for catalog in CATALOGS:

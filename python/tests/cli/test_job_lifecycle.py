@@ -1012,7 +1012,7 @@ class JobPayloadBuilderTests(unittest.TestCase):
 class JobEngineLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
         registrable = patch(
-            "python.srv.services.abr_v41.assert_inventory_registrable", return_value=None
+            "python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None
         )
         registrable.start()
         self.addCleanup(registrable.stop)

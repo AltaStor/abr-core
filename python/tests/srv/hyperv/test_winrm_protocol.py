@@ -21,6 +21,7 @@ from python.srv.plugins.hyperv.hyperv import (
 )
 from python.srv.services import abr_v41, inventory_management
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import inventory_admin
 from python.srv.services.inventory_management import apply_inventory_updates
 
 HOST = "192.0.2.90"
@@ -218,7 +219,7 @@ class _CatalogTestCase(unittest.TestCase):
         RESOURCES_BY_HV.clear()
         self.addCleanup(HYPERVISORS.clear)
         self.addCleanup(RESOURCES_BY_HV.clear)
-        discovery = patch.object(abr_v41, "AUTO_DISCOVER_ON_INVENTORY_ADD", False)
+        discovery = patch.object(inventory_admin, "AUTO_DISCOVER_ON_INVENTORY_ADD", False)
         discovery.start()
         self.addCleanup(discovery.stop)
 

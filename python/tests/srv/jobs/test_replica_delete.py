@@ -261,10 +261,10 @@ class DeleteJobRecordTests(unittest.TestCase):
         JOBS["nightly"] = abr_v41.normalize_job_record({"id": "nightly", "name": "Nightly", "job_type": "backup", "vm_ids": ["vm-9"], "vm_names": ["x"]})
         self.deleted: list[str] = []
         self.removed = {"replica_deleted": True, "replica_vm_name": "sql-01-replica", "removed_vms": ["sql-01-replica"], "files_left": []}
-        patcher = patch("python.srv.services.replication_service.delete_replica", self._delete_replica)
+        patcher = patch("python.srv.services.internal.replication.replica_update.delete_replica", self._delete_replica)
         patcher.start()
         self.addCleanup(patcher.stop)
-        for target in ("python.srv.services.abr_v41.delete_job",):
+        for target in ("python.srv.services.engine.job_admin.delete_job",):
             patcher = patch(target, lambda job_id: self.deleted.append(job_id) or JOBS.pop(job_id, None))
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -313,7 +313,7 @@ class DeleteJobRecordTests(unittest.TestCase):
         def refuse(_job):
             raise abr_v41.api_error(409, "replica_not_deleted", "Replica sql-01-replica is powered on")
 
-        with patch("python.srv.services.replication_service.delete_replica", refuse), self.assertRaises(ApiError):
+        with patch("python.srv.services.internal.replication.replica_update.delete_replica", refuse), self.assertRaises(ApiError):
             abr_v41.delete_job_record(JOB_ID, delete_replica=True)
 
         self.assertEqual(self.deleted, [])

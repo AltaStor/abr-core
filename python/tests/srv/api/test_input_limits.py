@@ -15,6 +15,7 @@ from python.srv.core.job_scheduler import JobScheduler
 from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, SESSIONS, TASKS, USERS
 from python.srv.core.time_zones import RENAMED_ZONES, load_zone
 from python.srv.services import abr_v41, auth_service
+from python.srv.services.engine import inventory_admin
 from python.srv.services.engine import server_time
 from python.srv.services.api_errors import ApiError
 
@@ -93,7 +94,7 @@ class ChangePasswordTests(_Api):
 class JobFieldTests(_Api):
     def setUp(self) -> None:
         super().setUp()
-        registrable = patch.object(abr_v41, "assert_inventory_registrable", return_value={})
+        registrable = patch.object(inventory_admin, "assert_inventory_registrable", return_value={})
         registrable.start()
         self.addCleanup(registrable.stop)
         REPOSITORIES["repo-1"] = {

@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import JOBS
 from python.srv.services import abr_v41
+from python.srv.services.engine import inventory_tree
 from python.tests.srv.jobs.test_guest_consistency_scope import (
     GuestConsistencyScopeTests,
 )
@@ -41,7 +42,7 @@ class KeepFallbackTests(GuestConsistencyScopeTests):
             ("load_system_state", lambda state_id: self.state.get(state_id)),
             ("persist_system_state", lambda record: self.state.__setitem__(record["id"], record)),
         ):
-            patcher = patch.object(abr_v41, name, side_effect=effect)
+            patcher = patch.object(inventory_tree, name, side_effect=effect)
             patcher.start()
             self.addCleanup(patcher.stop)
 

@@ -16,6 +16,7 @@ from python.srv.plugins.pve.pve_api import PveAuthError, PveUnreachableError
 from python.srv.plugins.pve.setup import PveSetupError
 from python.srv.plugins.pve.ssh import SshAuthError, SshError, SshHostKeyError, SshUnreachableError
 from python.srv.services import abr_v41, discovery, inventory_management
+from python.srv.services.engine import inventory_admin
 
 PAYLOAD = {
     "name": "PVE-Cluster",
@@ -71,7 +72,7 @@ class RegistrationTests(unittest.TestCase):
         self.set_up = FakeSetUp()
         self.enterContext(patch.object(pve_inventory, "set_up_cluster", self.set_up))
         self.enterContext(patch.object(pve_inventory, "package_path", return_value=None))
-        self.enterContext(patch.object(abr_v41, "AUTO_DISCOVER_ON_INVENTORY_ADD", False))
+        self.enterContext(patch.object(inventory_admin, "AUTO_DISCOVER_ON_INVENTORY_ADD", False))
 
     def add(self, **changes) -> dict:
         return abr_v41.create_inventory_record({**PAYLOAD, **changes})

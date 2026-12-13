@@ -36,7 +36,7 @@ from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 class BackupServerApiFlowTests(unittest.TestCase):
     def setUp(self) -> None:
         reachable = patch(
-            "python.srv.services.abr_v41.assert_inventory_registrable", return_value=None
+            "python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None
         )
         reachable.start()
         self.addCleanup(reachable.stop)

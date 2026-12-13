@@ -35,6 +35,7 @@ from python.srv.plugins.pve.pve_restore import (
     run_pve_restore,
 )
 from python.srv.services import abr_v41, backup_catalog
+from python.srv.services.engine import inventory_admin
 
 ENV = {"ALTASTOR_PVE_RUN_FILE_MINUTES": "60", "ALTASTOR_S3_READ_THREADS": "8", "ALTASTOR_S3_READ_AHEAD": "16"}
 NODE = "node1"
@@ -646,7 +647,7 @@ class SessionTests(unittest.TestCase):
         self.enterContext(patch.object(pve_restore.time, "sleep", lambda seconds: None))
         self.enterContext(
             patch.object(
-                abr_v41, "schedule_inventory_discovery", lambda inventory, force: self.rescans.append(inventory)
+                inventory_admin, "schedule_inventory_discovery", lambda inventory, force: self.rescans.append(inventory)
             )
         )
         self.enterContext(patch.dict("os.environ", ENV))

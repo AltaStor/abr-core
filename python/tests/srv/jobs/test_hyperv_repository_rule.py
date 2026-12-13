@@ -24,7 +24,7 @@ FULL = {"type": "weekly", "days": ["sunday"], "time": "02:00"}
 
 class HyperVRepositoryRuleTests(unittest.TestCase):
     def setUp(self) -> None:
-        registrable = patch("python.srv.services.abr_v41.assert_inventory_registrable", return_value=None)
+        registrable = patch("python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None)
         registrable.start()
         self.addCleanup(registrable.stop)
         for store in (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS):
