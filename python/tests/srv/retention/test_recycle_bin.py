@@ -23,6 +23,7 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.services import abr_v41, deleted_backups
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import point_storage
 
 
 class RecycleBinTests(unittest.TestCase):
@@ -42,9 +43,9 @@ class RecycleBinTests(unittest.TestCase):
             self.removed.append(str(point["id"]))
             return True
 
-        self.enterContext(patch.object(abr_v41, "_delete_backup_artifacts_from_point", side_effect=remove))
-        self.enterContext(patch.object(abr_v41, "_ensure_share_mounted", return_value=None))
-        self.enterContext(patch.object(abr_v41, "_point_repository_unmounted", return_value=None))
+        self.enterContext(patch.object(point_storage, "_delete_backup_artifacts_from_point", side_effect=remove))
+        self.enterContext(patch.object(point_storage, "_ensure_share_mounted", return_value=None))
+        self.enterContext(patch.object(point_storage, "_point_repository_unmounted", return_value=None))
         self.enterContext(patch.object(abr_v41.clock_guard, "retention_block", return_value=None))
         self.enterContext(patch.object(abr_v41.audit_service, "record_server_start", return_value=None))
 

@@ -10,7 +10,7 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.core.storage_tool import StorageToolError
 from python.srv.services import abr_v41, backup_catalog
-from python.srv.services.engine import server_time
+from python.srv.services.engine import object_lock, server_time
 
 NOW = datetime(2026, 11, 21, 14, 47, tzinfo=timezone.utc)
 FULL_END = "2026-11-22T14:46:00+00:00"
@@ -57,8 +57,8 @@ class ReadBackTests(unittest.TestCase):
         self.read: list[tuple[str, str]] = []
         self.answers: dict[str, dict | Exception] = {}
         for owner, name, effect in (
-            (abr_v41, "apply_repository_immutability", self._apply),
-            (abr_v41, "read_storage_backup_info", self._read),
+            (object_lock, "apply_repository_immutability", self._apply),
+            (object_lock, "read_storage_backup_info", self._read),
             (server_time, "_now_utc", lambda: NOW),
         ):
             patcher = patch.object(owner, name, side_effect=effect)
@@ -220,7 +220,7 @@ class SessionWarningTests(unittest.TestCase):
 
     def _register(self, **patches) -> dict:
         task = _task(datetime.now(timezone.utc))
-        with patch.multiple(abr_v41, **patches), self.assertLogs(backup_catalog.logger, level="WARNING"):
+        with patch.multiple(object_lock, **patches), self.assertLogs(backup_catalog.logger, level="WARNING"):
             backup_catalog.register_backup_from_completed_task(task)
         return task
 

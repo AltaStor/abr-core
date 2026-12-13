@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.services import abr_v41
-from python.srv.services.engine import point_records
+from python.srv.services.engine import point_records, point_storage
 
 
 class _Crash(BaseException):
@@ -64,7 +64,7 @@ class InterruptedDeleteTests(unittest.TestCase):
                 raise _Crash()
             return True
 
-        return patch.object(abr_v41, "_delete_backup_artifacts_from_point", side_effect=delete), seen
+        return patch.object(point_storage, "_delete_backup_artifacts_from_point", side_effect=delete), seen
 
     def test_a_chain_delete_marks_each_point_deleting_before_removing_its_data(self) -> None:
         crash, seen = self._crash_on("inc-1")
@@ -119,7 +119,7 @@ class InterruptedDeleteTests(unittest.TestCase):
         with crash, self.assertRaises(_Crash):
             abr_v41.delete_backup_chain(self._chain_id())
 
-        with patch.object(abr_v41, "_delete_backup_artifacts_from_point", return_value=True):
+        with patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=True):
             removed = abr_v41.retry_pending_deletions(datetime.now(timezone.utc))
 
         self.assertEqual(removed, 1)
@@ -127,7 +127,7 @@ class InterruptedDeleteTests(unittest.TestCase):
         self.assertEqual({BACKUPS[point_id]["status"] for point_id in BACKUPS}, {"success"})
 
     def test_an_uninterrupted_delete_and_retention_still_remove_everything(self) -> None:
-        with patch.object(abr_v41, "_delete_backup_artifacts_from_point", return_value=True):
+        with patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=True):
             result = abr_v41.delete_backup_chain(self._chain_id())
 
         self.assertTrue(result["deleted"])

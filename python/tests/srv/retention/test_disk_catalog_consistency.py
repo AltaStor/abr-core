@@ -57,7 +57,7 @@ class ApplyRetentionKeepsCatalogInSyncWithDiskTests(unittest.TestCase):
         BACKUPS[point["id"]] = point
         job = _retention_job()
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=False):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=False):
             with patch("python.srv.services.abr_v41.delete_backup") as delete_backup_mock:
                 abr_v41.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1")
 
@@ -69,7 +69,7 @@ class ApplyRetentionKeepsCatalogInSyncWithDiskTests(unittest.TestCase):
         BACKUPS[point["id"]] = point
         job = _retention_job()
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             abr_v41.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1")
 
         self.assertNotIn(point["id"], BACKUPS)
@@ -108,7 +108,7 @@ class ApplyRetentionKeepsChainIntegrityWithinASegmentTests(unittest.TestCase):
         def fake_delete(point: dict) -> bool:
             return point["id"] == "full-1"  # full's own artifacts would delete fine; the incremental's don't
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", side_effect=fake_delete):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", side_effect=fake_delete):
             abr_v41.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1")
 
         self.assertIn("incr-1", BACKUPS, "the incremental whose own deletion failed must stay")
@@ -127,7 +127,7 @@ class ApplyRetentionKeepsChainIntegrityWithinASegmentTests(unittest.TestCase):
         BACKUPS[incr["id"]] = incr
         job = _retention_job()
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             abr_v41.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1")
 
         self.assertNotIn("full-1", BACKUPS)
@@ -144,7 +144,7 @@ class ApplyRetentionKeepsChainIntegrityWithinASegmentTests(unittest.TestCase):
         def fake_delete(point: dict) -> bool:
             return point["id"] != "incr-1"
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", side_effect=fake_delete):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", side_effect=fake_delete):
             abr_v41.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1")
 
         self.assertNotIn("incr-2", BACKUPS, "nothing depends on the newest point, so it can be reclaimed")
@@ -180,7 +180,7 @@ class DeleteBackupArtifactsTracksRealFailuresTests(unittest.TestCase):
             }
         )
 
-        with patch("python.srv.services.abr_v41.shutil.rmtree", side_effect=OSError("Operation not permitted")):
+        with patch("python.srv.services.engine.point_storage.shutil.rmtree", side_effect=OSError("Operation not permitted")):
             all_removed = abr_v41._delete_backup_artifacts_from_point(point)
 
         self.assertFalse(all_removed, "a failed rmtree must not be reported as a successful deletion")
@@ -222,7 +222,7 @@ class DeleteBackupArtifactsAcceptsAlreadyGoneDataTests(unittest.TestCase):
         point = self._point("session-gone")
 
         with patch(
-            "python.srv.services.abr_v41.remove_disk_tool_backup",
+            "python.srv.services.engine.point_storage.remove_disk_tool_backup",
             side_effect=StorageToolError("failed to initialize 'file' backup storage"),
         ):
             all_removed = abr_v41._delete_backup_artifacts_from_point(point)
@@ -235,10 +235,10 @@ class DeleteBackupArtifactsAcceptsAlreadyGoneDataTests(unittest.TestCase):
         point = self._point("session-there")
 
         with patch(
-            "python.srv.services.abr_v41.remove_disk_tool_backup",
+            "python.srv.services.engine.point_storage.remove_disk_tool_backup",
             side_effect=StorageToolError("permission denied"),
         ), patch(
-            "python.srv.services.abr_v41.list_disk_tool_backups",
+            "python.srv.services.engine.point_storage.list_disk_tool_backups",
             return_value={"01-disk.vmdk"},
         ):
             all_removed = abr_v41._delete_backup_artifacts_from_point(point)
@@ -251,10 +251,10 @@ class DeleteBackupArtifactsAcceptsAlreadyGoneDataTests(unittest.TestCase):
         point = self._point("session-unreadable")
 
         with patch(
-            "python.srv.services.abr_v41.remove_disk_tool_backup",
+            "python.srv.services.engine.point_storage.remove_disk_tool_backup",
             side_effect=StorageToolError("permission denied"),
         ), patch(
-            "python.srv.services.abr_v41.list_disk_tool_backups",
+            "python.srv.services.engine.point_storage.list_disk_tool_backups",
             side_effect=StorageToolError("cannot list"),
         ):
             all_removed = abr_v41._delete_backup_artifacts_from_point(point)
@@ -359,7 +359,7 @@ class RescanMarksRestorePointsWithoutDataTests(unittest.TestCase):
         (self.repo_path / "vm-1" / "session-there").mkdir(parents=True)
         self._store("point-there", "session-there")
 
-        with patch("python.srv.services.abr_v41.list_disk_tool_backups", return_value={"01-disk.vmdk"}):
+        with patch("python.srv.services.engine.point_storage.list_disk_tool_backups", return_value={"01-disk.vmdk"}):
             summary = abr_v41.reconcile_repository_points(self.repository)
 
         self.assertEqual(summary["marked_missing"], 0)
@@ -369,7 +369,7 @@ class RescanMarksRestorePointsWithoutDataTests(unittest.TestCase):
         (self.repo_path / "vm-1" / "session-unreadable").mkdir(parents=True)
         self._store("point-unreadable", "session-unreadable")
 
-        with patch("python.srv.services.abr_v41.list_disk_tool_backups", side_effect=StorageToolError("cannot list")):
+        with patch("python.srv.services.engine.point_storage.list_disk_tool_backups", side_effect=StorageToolError("cannot list")):
             summary = abr_v41.reconcile_repository_points(self.repository)
 
         self.assertEqual(summary["unreadable"], 1)
@@ -380,7 +380,7 @@ class RescanMarksRestorePointsWithoutDataTests(unittest.TestCase):
         (self.repo_path / "vm-1" / "session-back").mkdir(parents=True)
         self._store("point-back", "session-back", status="missing")
 
-        with patch("python.srv.services.abr_v41.list_disk_tool_backups", return_value={"01-disk.vmdk"}):
+        with patch("python.srv.services.engine.point_storage.list_disk_tool_backups", return_value={"01-disk.vmdk"}):
             summary = abr_v41.reconcile_repository_points(self.repository)
 
         self.assertEqual(summary["restored"], 1)
@@ -403,7 +403,7 @@ class RescanMarksPointsBuiltOnMissingDataTests(RescanMarksRestorePointsWithoutDa
                 raise StorageToolError("cannot list")
             return {"01-disk.vmdk"}
 
-        with patch("python.srv.services.abr_v41.list_disk_tool_backups", side_effect=listing):
+        with patch("python.srv.services.engine.point_storage.list_disk_tool_backups", side_effect=listing):
             return abr_v41.reconcile_repository_points(self.repository)
 
     def _statuses(self) -> dict:
@@ -583,7 +583,7 @@ class RetentionAcrossASyntheticFullTests(unittest.TestCase):
             BACKUPS[point["id"]] = point
         job = _retention_job(retention_days=0)
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             abr_v41.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1")
 
         self.assertNotIn("old-full", BACKUPS)
@@ -605,7 +605,7 @@ class RetentionAcrossASyntheticFullTests(unittest.TestCase):
             BACKUPS[point["id"]] = point
         job = _retention_job(retention_days=7)
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             abr_v41.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1")
 
         self.assertNotIn("old-full", BACKUPS)
@@ -625,7 +625,7 @@ class RetentionAcrossASyntheticFullTests(unittest.TestCase):
             BACKUPS[point["id"]] = point
         job = _retention_job(retention_days=0)
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             abr_v41.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1")
 
         self.assertEqual(BACKUPS, {}, "every segment was expired, so none may survive")
@@ -646,7 +646,7 @@ class RetentionAcrossASyntheticFullTests(unittest.TestCase):
             BACKUPS[point["id"]] = point
         job = _retention_job(retention_days=7)
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             abr_v41.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1")
 
         self.assertEqual(sorted(BACKUPS), ["incr-3", "synth-2"])
@@ -667,7 +667,7 @@ class RetentionAcrossASyntheticFullTests(unittest.TestCase):
             BACKUPS[point["id"]] = point
         job = _retention_job(retention_days=7)
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             abr_v41.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1")
 
         chain = vcenter_restore._resolve_point_chain(BACKUPS["incr-2"])
@@ -687,7 +687,7 @@ class RetentionAcrossASyntheticFullTests(unittest.TestCase):
             ):
                 BACKUPS[point["id"]] = point
             with patch(
-                "python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True
+                "python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True
             ):
                 abr_v41.apply_retention_to_chain(
                     _retention_job(retention_days=7), vm_id="vm-1", repository_id="repo-1"
@@ -706,7 +706,7 @@ class RetentionAcrossASyntheticFullTests(unittest.TestCase):
             BACKUPS[point["id"]] = point
         job = _retention_job(retention_days=0, gfs={"weekly": 4, "monthly": 0, "yearly": 0, "enabled": True})
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             abr_v41.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1")
 
         self.assertEqual(sorted(BACKUPS), ["synth-1"])
@@ -721,7 +721,7 @@ class RetentionAcrossASyntheticFullTests(unittest.TestCase):
             BACKUPS[point["id"]] = point
         job = _retention_job(retention_days=0, gfs={"weekly": 4, "monthly": 0, "yearly": 0, "enabled": True})
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             abr_v41.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1")
 
         self.assertIn("old-full", BACKUPS, "a GFS keeper must survive even after a synthetic full replaced it as the base")

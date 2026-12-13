@@ -10,6 +10,7 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.core.storage_tool import StorageToolError
 from python.srv.services import abr_v41, backup_catalog
+from python.srv.services.engine import object_lock, point_storage
 
 REASON = "putObjectRetention: 'prefix/job-1/vm-1/f1/01-vm.vmdk.abri': NoSuchKey: The specified key does not exist."
 
@@ -80,13 +81,14 @@ class FailedLockExtensionTests(unittest.TestCase):
         BACKUPS["f1"] = _point("f1", "2020-06-01T00:00:00+00:00", full=True, segment="f1")
         BACKUPS["i1"] = _point("i1", "2020-06-01T01:00:00+00:00", full=False, segment="f1", parent="f1")
         self.locked: list[tuple[str, str]] = []
-        for name, kwargs in (
-            ("apply_repository_immutability", {"side_effect": self._lock}),
-            ("read_storage_backup_info", {"return_value": {"immutability": "none", "retention_days": 0}}),
-            ("_delete_backup_artifacts_from_point", {"return_value": True}),
-            ("delete_backup", {}),
+        for owner, name, kwargs in (
+            (object_lock, "apply_repository_immutability", {"side_effect": self._lock}),
+            (object_lock, "read_storage_backup_info", {"return_value": {"immutability": "none", "retention_days": 0}}),
+            (abr_v41, "read_storage_backup_info", {"return_value": {"immutability": "none", "retention_days": 0}}),
+            (point_storage, "_delete_backup_artifacts_from_point", {"return_value": True}),
+            (abr_v41, "delete_backup", {}),
         ):
-            patcher = patch.object(abr_v41, name, **kwargs)
+            patcher = patch.object(owner, name, **kwargs)
             setattr(self, name, patcher.start())
             self.addCleanup(patcher.stop)
 

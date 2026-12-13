@@ -15,6 +15,7 @@ from python.srv.core.s3_diagnosis import S3Reply
 from python.srv.core.storage_tool import StorageToolError, with_smb_type
 from python.srv.services import abr_v41, share_mount
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import object_lock, s3_probes
 
 S3_PAYLOAD = {
     "name": "ObjectRepo",
@@ -38,7 +39,7 @@ NO_RESPONSE_BODY = (
 
 
 def _reachable_endpoint():
-    return patch.object(abr_v41, "s3_endpoint_connect_error", return_value=None)
+    return patch.object(s3_probes, "s3_endpoint_connect_error", return_value=None)
 
 
 class S3RegistrationValidationTests(unittest.TestCase):
@@ -47,13 +48,13 @@ class S3RegistrationValidationTests(unittest.TestCase):
         self._reachable = _reachable_endpoint()
         self._reachable.start()
         self.addCleanup(self._reachable.stop)
-        self._bucket = patch.object(abr_v41, "s3_bucket_open_error", return_value=None)
+        self._bucket = patch.object(s3_probes, "s3_bucket_open_error", return_value=None)
         self._bucket.start()
         self.addCleanup(self._bucket.stop)
         self._ask = patch("python.srv.core.s3_diagnosis.ask_bucket", return_value=None)
         self._ask.start()
         self.addCleanup(self._ask.stop)
-        self._lock = patch.object(abr_v41, "_s3_immutability_checks", return_value=([], None))
+        self._lock = patch.object(object_lock, "_s3_immutability_checks", return_value=([], None))
         self._lock.start()
         self.addCleanup(self._lock.stop)
 
@@ -64,8 +65,8 @@ class S3RegistrationValidationTests(unittest.TestCase):
         self._reachable.stop()
         self.addCleanup(self._reachable.start)
         with patch.object(
-            abr_v41, "s3_endpoint_connect_error", return_value="connection refused"
-        ), patch.object(abr_v41, "probe_repository_access") as probe:
+            s3_probes, "s3_endpoint_connect_error", return_value="connection refused"
+        ), patch.object(s3_probes, "probe_repository_access") as probe:
             with self.assertRaises(ApiError) as caught:
                 abr_v41.create_repository_record(dict(S3_PAYLOAD))
 
@@ -76,7 +77,7 @@ class S3RegistrationValidationTests(unittest.TestCase):
 
     def test_an_unusable_target_is_refused_and_nothing_is_created(self) -> None:
         with patch.object(
-            abr_v41, "probe_repository_access", side_effect=StorageToolError("InvalidAccessKeyId")
+            s3_probes, "probe_repository_access", side_effect=StorageToolError("InvalidAccessKeyId")
         ):
             with self.assertRaises(ApiError) as caught:
                 abr_v41.create_repository_record(dict(S3_PAYLOAD))
@@ -87,7 +88,7 @@ class S3RegistrationValidationTests(unittest.TestCase):
 
     def test_the_refusal_names_the_check_that_failed(self) -> None:
         with patch.object(
-            abr_v41, "probe_repository_access", side_effect=StorageToolError("InvalidAccessKeyId")
+            s3_probes, "probe_repository_access", side_effect=StorageToolError("InvalidAccessKeyId")
         ):
             with self.assertRaises(ApiError) as caught:
                 abr_v41.create_repository_record(dict(S3_PAYLOAD))
@@ -100,7 +101,7 @@ class S3RegistrationValidationTests(unittest.TestCase):
         self.assertEqual(caught.exception.message, failed[-1].get("message"))
 
     def test_a_usable_target_is_created_and_records_the_check(self) -> None:
-        with patch.object(abr_v41, "probe_repository_access"):
+        with patch.object(s3_probes, "probe_repository_access"):
             repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
 
         self.assertEqual(repository["status"], "available")
@@ -110,11 +111,11 @@ class S3RegistrationValidationTests(unittest.TestCase):
         self.assertEqual(stored["last_verify"]["status"], "success")
 
     def test_a_failed_verify_is_remembered_on_the_record(self) -> None:
-        with patch.object(abr_v41, "probe_repository_access"):
+        with patch.object(s3_probes, "probe_repository_access"):
             repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
 
         with patch.object(
-            abr_v41, "probe_repository_access", side_effect=StorageToolError("connection refused")
+            s3_probes, "probe_repository_access", side_effect=StorageToolError("connection refused")
         ):
             verified = abr_v41.verify_repository(repository["id"])
 
@@ -125,13 +126,13 @@ class S3RegistrationValidationTests(unittest.TestCase):
         self.assertIn("connection refused", str(again["storage"]["error"]))
 
     def test_a_repository_that_recovers_goes_back_to_available(self) -> None:
-        with patch.object(abr_v41, "probe_repository_access"):
+        with patch.object(s3_probes, "probe_repository_access"):
             repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
         with patch.object(
-            abr_v41, "probe_repository_access", side_effect=StorageToolError("connection refused")
+            s3_probes, "probe_repository_access", side_effect=StorageToolError("connection refused")
         ):
             abr_v41.verify_repository(repository["id"])
-        with patch.object(abr_v41, "probe_repository_access"):
+        with patch.object(s3_probes, "probe_repository_access"):
             abr_v41.verify_repository(repository["id"])
 
         again = abr_v41.resolve_repository(record_id=repository["id"])
@@ -140,11 +141,11 @@ class S3RegistrationValidationTests(unittest.TestCase):
         self.assertIsNone(again["storage"]["error"])
 
     def test_editing_onto_a_broken_target_is_refused(self) -> None:
-        with patch.object(abr_v41, "probe_repository_access"):
+        with patch.object(s3_probes, "probe_repository_access"):
             repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
 
         with patch.object(
-            abr_v41, "probe_repository_access", side_effect=StorageToolError("NoSuchBucket")
+            s3_probes, "probe_repository_access", side_effect=StorageToolError("NoSuchBucket")
         ):
             with self.assertRaises(ApiError) as caught:
                 abr_v41.edit_repository_record(repository["id"], {"bucket": "gone"})
@@ -153,10 +154,10 @@ class S3RegistrationValidationTests(unittest.TestCase):
         self.assertEqual(REPOSITORIES[repository["id"]]["metadata"]["s3"]["bucket"], "altastor-backups")
 
     def test_editing_a_description_does_not_reprobe_the_storage(self) -> None:
-        with patch.object(abr_v41, "probe_repository_access"):
+        with patch.object(s3_probes, "probe_repository_access"):
             repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
 
-        with patch.object(abr_v41, "probe_repository_access") as probe:
+        with patch.object(s3_probes, "probe_repository_access") as probe:
             abr_v41.edit_repository_record(repository["id"], {"description": "renamed"})
 
         probe.assert_not_called()
@@ -168,7 +169,7 @@ class S3IdempotentEditTests(unittest.TestCase):
 
     def _repository(self) -> dict:
         payload = {**S3_PAYLOAD, "s3": {**S3_PAYLOAD["s3"], "description": "kept"}}
-        with patch.object(abr_v41, "probe_repository_access"):
+        with patch.object(s3_probes, "probe_repository_access"):
             return abr_v41.create_repository_record(payload)
 
     def test_an_option_given_with_its_current_value_is_an_edit_that_changes_nothing(self) -> None:
@@ -176,7 +177,7 @@ class S3IdempotentEditTests(unittest.TestCase):
         current = REPOSITORIES[repository["id"]]["metadata"]["s3"]
         for field in ("bucket", "prefix", "region", "endpoint_url", "access_key", "path_style", "description"):
             for payload in ({field: current[field]}, {"s3": {field: current[field]}}):
-                with self.subTest(payload=payload), patch.object(abr_v41, "probe_repository_access") as probe:
+                with self.subTest(payload=payload), patch.object(s3_probes, "probe_repository_access") as probe:
                     before = abr_v41._json_clone(REPOSITORIES[repository["id"]])
                     abr_v41.edit_repository_record(repository["id"], payload)
 
@@ -188,7 +189,7 @@ class S3IdempotentEditTests(unittest.TestCase):
         repository = self._repository()
         current = REPOSITORIES[repository["id"]]["metadata"]["s3"]
         payload = {field: current[field] for field in ("bucket", "prefix", "region", "endpoint_url", "access_key", "path_style", "description")}
-        with patch.object(abr_v41, "probe_repository_access"):
+        with patch.object(s3_probes, "probe_repository_access"):
             self.assertEqual(abr_v41.edit_repository_record(repository["id"], payload)["name"], repository["name"])
 
     def test_no_option_at_all_is_still_refused(self) -> None:
@@ -205,7 +206,7 @@ class S3OverlapTests(unittest.TestCase):
 
     def _add(self, name: str, **s3) -> dict:
         payload = {**S3_PAYLOAD, "name": name, "s3": {**S3_PAYLOAD["s3"], **s3}}
-        with patch.object(abr_v41, "probe_repository_access"):
+        with patch.object(s3_probes, "probe_repository_access"):
             return abr_v41.create_repository_record(payload)
 
     def _refused(self, call) -> ApiError:
@@ -238,7 +239,7 @@ class S3OverlapTests(unittest.TestCase):
         self._add("A", prefix="x/a")
         moved = self._add("B", prefix="y")
 
-        with patch.object(abr_v41, "probe_repository_access"):
+        with patch.object(s3_probes, "probe_repository_access"):
             error = self._refused(lambda: abr_v41.edit_repository_record(moved["id"], {"prefix": "x/a/inner"}))
             abr_v41.edit_repository_record(moved["id"], {"description": "kept"})
 
@@ -257,9 +258,9 @@ class BucketProvisioningTests(unittest.TestCase):
         REPOSITORIES.clear()
 
     def test_a_missing_bucket_is_refused_without_the_flag(self) -> None:
-        with patch.object(abr_v41, "s3_bucket_open_error", return_value=NO_RESPONSE_BODY), patch(
+        with patch.object(s3_probes, "s3_bucket_open_error", return_value=NO_RESPONSE_BODY), patch(
             "python.srv.core.s3_diagnosis.ask_bucket", return_value=S3Reply(404, "NoSuchBucket", "", "")
-        ), patch.object(abr_v41, "probe_repository_access") as probe:
+        ), patch.object(s3_probes, "probe_repository_access") as probe:
             with self.assertRaises(ApiError) as caught:
                 abr_v41.create_repository_record(dict(S3_PAYLOAD))
 
@@ -273,9 +274,9 @@ class BucketProvisioningTests(unittest.TestCase):
         self.assertEqual(list(REPOSITORIES), [])
 
     def test_the_flag_provisions_the_bucket_and_says_so(self) -> None:
-        with patch.object(abr_v41, "s3_bucket_is_reachable", return_value=False), patch.object(
-            abr_v41, "probe_repository_access"
-        ) as probe, patch.object(abr_v41, "_s3_immutability_checks", return_value=([], None)):
+        with patch.object(s3_probes, "s3_bucket_is_reachable", return_value=False), patch.object(
+            s3_probes, "probe_repository_access"
+        ) as probe, patch.object(object_lock, "_s3_immutability_checks", return_value=([], None)):
             repository = abr_v41.create_repository_record(dict(S3_PAYLOAD, create_bucket=True))
 
         self.assertEqual(probe.call_args.kwargs["create_folder"], True)
@@ -284,9 +285,9 @@ class BucketProvisioningTests(unittest.TestCase):
         self.assertTrue(any("immutable backups" in w for w in repository["warnings"]))
 
     def test_an_existing_bucket_is_not_announced_as_created(self) -> None:
-        with patch.object(abr_v41, "s3_bucket_is_reachable", return_value=True), patch.object(
-            abr_v41, "probe_repository_access"
-        ), patch.object(abr_v41, "_s3_immutability_checks", return_value=([], None)):
+        with patch.object(s3_probes, "s3_bucket_is_reachable", return_value=True), patch.object(
+            s3_probes, "probe_repository_access"
+        ), patch.object(object_lock, "_s3_immutability_checks", return_value=([], None)):
             repository = abr_v41.create_repository_record(dict(S3_PAYLOAD, create_bucket=True))
 
         self.assertEqual(repository["warnings"], [])
@@ -295,7 +296,7 @@ class BucketProvisioningTests(unittest.TestCase):
         payload = dict(S3_PAYLOAD, create_bucket=True)
         payload["s3"] = dict(payload["s3"], immutability={"mode": "governance", "retention_days": 30})
 
-        with patch.object(abr_v41, "probe_repository_access") as probe:
+        with patch.object(s3_probes, "probe_repository_access") as probe:
             with self.assertRaises(ApiError) as caught:
                 abr_v41.create_repository_record(payload)
 
@@ -595,7 +596,7 @@ class S3FailureNamingTests(unittest.TestCase):
 
     def test_test_and_add_name_the_same_check_for_the_same_cause(self) -> None:
         refusal = "Failed to create S3 bucket 'altastor-backups': The request signature we calculated does not match"
-        with patch.object(abr_v41, "s3_bucket_open_error", return_value=refusal):
+        with patch.object(s3_probes, "s3_bucket_open_error", return_value=refusal):
             tested = self._test()
             refused = self._add_refusal(dict(S3_PAYLOAD))
 
@@ -607,8 +608,8 @@ class S3FailureNamingTests(unittest.TestCase):
         self.assertNotIn("create", tested["message"].lower())
 
     def test_test_connection_never_creates_the_bucket(self) -> None:
-        with patch.object(abr_v41, "s3_bucket_open_error", return_value=None) as opened, patch.object(
-            abr_v41, "probe_repository_access"
+        with patch.object(s3_probes, "s3_bucket_open_error", return_value=None) as opened, patch.object(
+            s3_probes, "probe_repository_access"
         ) as probe:
             result = self._test()
 
@@ -617,12 +618,12 @@ class S3FailureNamingTests(unittest.TestCase):
         self.assertEqual(result["status"], "success")
 
     def test_a_verify_never_creates_a_bucket_that_disappeared(self) -> None:
-        with patch.object(abr_v41, "s3_bucket_open_error", return_value=None), patch.object(
-            abr_v41, "probe_repository_access"
+        with patch.object(s3_probes, "s3_bucket_open_error", return_value=None), patch.object(
+            s3_probes, "probe_repository_access"
         ):
             repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
-        with patch.object(abr_v41, "s3_bucket_open_error", return_value="NoSuchBucket"), patch.object(
-            abr_v41, "probe_repository_access"
+        with patch.object(s3_probes, "s3_bucket_open_error", return_value="NoSuchBucket"), patch.object(
+            s3_probes, "probe_repository_access"
         ) as probe:
             verified = abr_v41.verify_repository(repository["id"])
 
@@ -635,12 +636,12 @@ class S3FailureNamingTests(unittest.TestCase):
         self.assertEqual(abr_v41.resolve_repository(record_id=repository["id"])["status"], "unavailable")
 
     def test_a_verify_of_a_present_bucket_writes_without_bucket_creation(self) -> None:
-        with patch.object(abr_v41, "s3_bucket_open_error", return_value=None), patch.object(
-            abr_v41, "probe_repository_access"
+        with patch.object(s3_probes, "s3_bucket_open_error", return_value=None), patch.object(
+            s3_probes, "probe_repository_access"
         ):
             repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
-        with patch.object(abr_v41, "s3_bucket_open_error", return_value=None), patch.object(
-            abr_v41, "probe_repository_access"
+        with patch.object(s3_probes, "s3_bucket_open_error", return_value=None), patch.object(
+            s3_probes, "probe_repository_access"
         ) as probe:
             verified = abr_v41.verify_repository(repository["id"])
 
@@ -648,11 +649,11 @@ class S3FailureNamingTests(unittest.TestCase):
         self.assertEqual(probe.call_args.kwargs["create_folder"], False)
 
     def test_region_and_bucket_say_ok_only_once_the_server_took_them(self) -> None:
-        with patch.object(abr_v41, "s3_bucket_open_error", return_value=None), patch.object(
-            abr_v41, "probe_repository_access"
+        with patch.object(s3_probes, "s3_bucket_open_error", return_value=None), patch.object(
+            s3_probes, "probe_repository_access"
         ):
             passed = self._test()
-        with patch.object(abr_v41, "s3_bucket_open_error", return_value="AuthorizationHeaderMalformed expecting 'garage'"):
+        with patch.object(s3_probes, "s3_bucket_open_error", return_value="AuthorizationHeaderMalformed expecting 'garage'"):
             refused = self._test()
 
         statuses = {c["name"]: c["status"] for c in passed["checks"]}
@@ -665,8 +666,8 @@ class S3FailureNamingTests(unittest.TestCase):
         from python.srv.core.storage_tool import ProbeStepError
 
         error = ProbeStepError("delete", "repo-probe-1", StorageToolError("Error: deleteObject: AccessDenied: Access Denied"))
-        with patch.object(abr_v41, "s3_bucket_open_error", return_value=None), patch.object(
-            abr_v41, "probe_repository_access", side_effect=error
+        with patch.object(s3_probes, "s3_bucket_open_error", return_value=None), patch.object(
+            s3_probes, "probe_repository_access", side_effect=error
         ):
             refused = self._add_refusal(dict(S3_PAYLOAD))
 
@@ -677,7 +678,7 @@ class S3FailureNamingTests(unittest.TestCase):
         payload = dict(S3_PAYLOAD)
         payload["s3"] = dict(payload["s3"], immutability={"mode": "governance", "retention_days": 1})
         with patch.object(
-            abr_v41, "_s3_object_lock_snapshot", side_effect=StorageToolError("InvalidAccessKeyId: no such key")
+            object_lock, "_s3_object_lock_snapshot", side_effect=StorageToolError("InvalidAccessKeyId: no such key")
         ):
             refused = self._add_refusal(payload)
 
@@ -687,7 +688,7 @@ class S3FailureNamingTests(unittest.TestCase):
     def test_an_immutable_add_on_a_bucket_without_object_lock_keeps_its_code(self) -> None:
         payload = dict(S3_PAYLOAD)
         payload["s3"] = dict(payload["s3"], immutability={"mode": "governance", "retention_days": 1})
-        with patch.object(abr_v41, "_s3_object_lock_snapshot", side_effect=StorageToolError("curlCode: 28, Timeout was reached")):
+        with patch.object(object_lock, "_s3_object_lock_snapshot", side_effect=StorageToolError("curlCode: 28, Timeout was reached")):
             refused = self._add_refusal(payload)
 
         self.assertEqual(refused.code, "repository_immutability_unsupported")
@@ -699,8 +700,8 @@ class S3NameRuleTests(unittest.TestCase):
         REPOSITORIES.clear()
         for patcher in (
             _reachable_endpoint(),
-            patch.object(abr_v41, "s3_bucket_open_error", return_value=None),
-            patch.object(abr_v41, "probe_repository_access"),
+            patch.object(s3_probes, "s3_bucket_open_error", return_value=None),
+            patch.object(s3_probes, "probe_repository_access"),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -710,7 +711,7 @@ class S3NameRuleTests(unittest.TestCase):
 
     def test_bucket_names_outside_the_s3_rules_are_refused_before_any_call(self) -> None:
         for name in ("UPPER_case!", "ab", "-start", "end-", "two..dots", "192.168.13.132", "a" * 64):
-            with self.subTest(name=name), patch.object(abr_v41, "s3_bucket_open_error") as opened:
+            with self.subTest(name=name), patch.object(s3_probes, "s3_bucket_open_error") as opened:
                 with self.assertRaises(ApiError) as caught:
                     abr_v41.test_s3_connection({"type": "s3", "s3": dict(S3_PAYLOAD["s3"], bucket=name)})
                 self.assertEqual(caught.exception.status_code, 422)

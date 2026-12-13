@@ -567,7 +567,7 @@ class AbrV41EngineTests(unittest.TestCase):
         )
         reachable.start()
         self.addCleanup(reachable.stop)
-        mounted = patch("python.srv.services.abr_v41.unmounted_share_message", return_value=None)
+        mounted = patch("python.srv.services.engine.point_storage.unmounted_share_message", return_value=None)
         mounted.start()
         self.addCleanup(mounted.stop)
         listed_mounted = patch("python.srv.services.engine.repository_records.unmounted_share_message", return_value=None)
@@ -2707,8 +2707,8 @@ class AbrV41EngineTests(unittest.TestCase):
 
         self.assertEqual(updated["path"], new_path)
 
-    @patch("python.srv.services.abr_v41.s3_bucket_open_error", return_value=None)
-    @patch("python.srv.services.abr_v41.probe_repository_access")
+    @patch("python.srv.services.engine.s3_probes.s3_bucket_open_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.probe_repository_access")
     def test_edit_repository_record_blocks_s3_bucket_change_when_backups_exist(self, _probe, _bucket) -> None:
         REPOSITORIES.clear()
         BACKUPS.clear()

@@ -9,6 +9,7 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
 from python.srv.core.storage_tool import StorageToolError
 from python.srv.services import abr_v41
+from python.srv.services.engine import point_storage
 
 LOCKED = {"immutability": "governance", "retention_days": 1}
 UNLOCKED = {"immutability": "none", "retention_days": 0}
@@ -76,7 +77,7 @@ class RetentionUnderObjectLockTests(unittest.TestCase):
             return deleted
 
         with patch.object(abr_v41, "read_storage_backup_info", side_effect=info) as asked, patch.object(
-            abr_v41, "_delete_backup_artifacts_from_point", side_effect=delete
+            point_storage, "_delete_backup_artifacts_from_point", side_effect=delete
         ):
             failures = abr_v41.apply_retention_to_chain(_job(), vm_id="vm-1", repository_id="repo-1")
         return failures, attempted, [call.args[1] for call in asked.call_args_list]

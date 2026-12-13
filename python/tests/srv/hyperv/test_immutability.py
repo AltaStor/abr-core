@@ -12,6 +12,7 @@ from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
 from python.srv.core.storage_tool import RETENTION_TILL_KEY
 from python.srv.plugins.hyperv import hyperv_backup, vhdx_tool
 from python.srv.services import abr_v41
+from python.srv.services.engine import point_storage
 
 
 DISK = {
@@ -177,7 +178,7 @@ class HyperVRetentionUnderObjectLockTests(unittest.TestCase):
     def test_expired_points_still_under_lock_are_held_and_never_deleted(self) -> None:
         report = abr_v41.new_retention_report(JOBS["job-1"], "vm-1", "repo-1")
         locked = {"immutability": "governance", "retention_days": 30}
-        with patch.object(abr_v41, "remove_disk_tool_backup") as remove, patch.object(abr_v41, "persist_backup"), patch.object(
+        with patch.object(point_storage, "remove_disk_tool_backup") as remove, patch.object(abr_v41, "persist_backup"), patch.object(
             abr_v41, "read_storage_backup_info", return_value=locked
         ) as asked:
             failures = abr_v41.apply_retention_to_chain(JOBS["job-1"], vm_id="vm-1", repository_id="repo-1", report=report)

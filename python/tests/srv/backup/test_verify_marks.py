@@ -23,7 +23,7 @@ from python.srv.core.storage_tool import (
 from python.srv.core.subprocess_util import CompletedProcess
 from python.srv.services import abr_v41, backup_copy, notification_detectors
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import repository_records
+from python.srv.services.engine import point_storage, repository_records
 
 CORRUPT_RESULT = {
     "command": "verify",
@@ -494,7 +494,7 @@ class CorruptRetentionTests(_Catalog):
         self.mark({"inc-a1": "corrupt"})
         JOBS["job-1"].update({"retention_days": 7, "retention_min_fulls": 0, "gfs": {}})
 
-        with patch.object(abr_v41, "_delete_backup_artifacts_from_point", return_value=True), patch.object(
+        with patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=True), patch.object(
             abr_v41.clock_guard, "retention_block", return_value=None
         ):
             abr_v41.run_job_retention("job-1")

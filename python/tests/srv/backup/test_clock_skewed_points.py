@@ -161,7 +161,7 @@ class RetentionWithAPointAheadOfTheClockTests(unittest.TestCase):
 
     @staticmethod
     def _run_retention() -> None:
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             abr_v41.apply_retention_to_chain(_job(), vm_id="vm-1", repository_id="repo-1")
 
     def test_a_full_dated_ahead_expires_with_the_backups_that_chain_onto_it(self) -> None:
@@ -210,7 +210,7 @@ class RetentionWithAPointAheadOfTheClockTests(unittest.TestCase):
             _point("incr-1", _stamp(-timedelta(days=10)), full=False, parent_point_id="full-1"),
         )
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             abr_v41.apply_retention_to_chain(
                 _job(gfs={"enabled": True, "weekly": 1, "monthly": 0, "yearly": 0}),
                 vm_id="vm-1",
@@ -269,7 +269,7 @@ class APointAheadOfTheClockReachesTheSessionTests(unittest.TestCase):
 
     @staticmethod
     def _register(task: dict) -> None:
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             backup_catalog.register_backup_from_completed_task(task)
 
     def test_the_session_and_the_journal_both_name_the_future_dated_point(self) -> None:

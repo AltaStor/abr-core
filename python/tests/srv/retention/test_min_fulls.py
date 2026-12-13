@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, SYSTEM_STATE, TASKS
 from python.srv.services import abr_v41, clock_guard
+from python.srv.services.engine import point_storage
 
 
 def _stamp(age: timedelta) -> str:
@@ -42,7 +43,7 @@ class MinFullsCase(unittest.TestCase):
             store.clear()
         clock_guard.forget()
         self.addCleanup(lambda: [store.clear() for store in (BACKUPS, JOBS, TASKS, SYSTEM_STATE)])
-        deleter = patch.object(abr_v41, "_delete_backup_artifacts_from_point", return_value=True)
+        deleter = patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=True)
         deleter.start()
         self.addCleanup(deleter.stop)
 

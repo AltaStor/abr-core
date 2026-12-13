@@ -55,7 +55,7 @@ class DeleteBackupChainGfsOverrideTests(unittest.TestCase):
         BACKUPS[point["id"]] = point
         chain_id = point["chain_id"]
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             result = abr_v41.delete_backup_chain(chain_id, force=True)
 
         self.assertTrue(result["deleted"])
@@ -77,7 +77,7 @@ class DeleteBackupChainGfsOverrideTests(unittest.TestCase):
         BACKUPS[point["id"]] = point
         chain_id = point["chain_id"]
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             result = abr_v41.delete_backup_chain(chain_id, force=True)
 
         self.assertTrue(result["deleted"])
@@ -111,7 +111,7 @@ class DeleteBackupChainGfsOverrideTests(unittest.TestCase):
         with self.assertRaises(ApiError):
             abr_v41.remove_repository_record("repo-1")
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             abr_v41.delete_backup_chain(chain_id, force=True)
 
         removal = abr_v41.remove_repository_record("repo-1")
@@ -135,7 +135,7 @@ class DeleteBackupApiForceParamTests(unittest.TestCase):
         BACKUPS[point["id"]] = point
         chain_id = point["chain_id"]
 
-        with patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", return_value=True):
+        with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
             result = delete_backup(SimpleNamespace(state=SimpleNamespace()), chain_id, segment=None, force=True)
 
         self.assertTrue(result["gfs_protection_overridden"])

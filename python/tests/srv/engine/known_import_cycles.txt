@@ -108,7 +108,9 @@ srv.services.abr_v41 -> srv.services.engine.constants
 srv.services.abr_v41 -> srv.services.engine.encryption_keys
 srv.services.abr_v41 -> srv.services.engine.inventory_records
 srv.services.abr_v41 -> srv.services.engine.job_records
+srv.services.abr_v41 -> srv.services.engine.object_lock
 srv.services.abr_v41 -> srv.services.engine.point_records
+srv.services.abr_v41 -> srv.services.engine.point_storage
 srv.services.abr_v41 -> srv.services.engine.repository_records
 srv.services.abr_v41 -> srv.services.engine.schedules
 srv.services.abr_v41 -> srv.services.engine.session_records
@@ -200,6 +202,13 @@ srv.services.engine.job_records -> srv.services.engine.constants
 srv.services.engine.job_records -> srv.services.engine.schedules
 srv.services.engine.job_records -> srv.services.internal.replication.replication_settings
 srv.services.engine.job_records -> srv.services.inventory_management
+srv.services.engine.object_lock -> srv.core.mongo_db_wrapper
+srv.services.engine.object_lock -> srv.services.backup_mode
+srv.services.engine.object_lock -> srv.services.engine.common
+srv.services.engine.object_lock -> srv.services.engine.constants
+srv.services.engine.object_lock -> srv.services.engine.job_records
+srv.services.engine.object_lock -> srv.services.engine.point_records
+srv.services.engine.object_lock -> srv.services.engine.repository_records
 srv.services.engine.point_records -> srv.core.mongo_db_wrapper
 srv.services.engine.point_records -> srv.plugins.vcenter.vcenter_backup
 srv.services.engine.point_records -> srv.services.backup_mode
@@ -207,6 +216,11 @@ srv.services.engine.point_records -> srv.services.engine.common
 srv.services.engine.point_records -> srv.services.engine.constants
 srv.services.engine.point_records -> srv.services.engine.job_records
 srv.services.engine.point_records -> srv.services.session_manifests
+srv.services.engine.point_storage -> srv.core.mongo_db_wrapper
+srv.services.engine.point_storage -> srv.services.engine.common
+srv.services.engine.point_storage -> srv.services.engine.repository_records
+srv.services.engine.point_storage -> srv.services.session_manifests
+srv.services.engine.point_storage -> srv.services.share_mount
 srv.services.engine.repository_records -> srv.core.mongo_db_wrapper
 srv.services.engine.repository_records -> srv.services.engine.common
 srv.services.engine.repository_records -> srv.services.engine.constants

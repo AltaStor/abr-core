@@ -18,7 +18,7 @@ ENGINE_LAYERS: tuple[tuple[str, int], ...] = (
     ("session_records", 1),
     ("catalog_snapshots", 1),
     ("s3_probes", 2),
-    ("immutability", 2),
+    ("object_lock", 2),
     ("point_storage", 2),
     ("backup_tree", 3),
     ("chain_deletion", 3),

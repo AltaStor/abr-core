@@ -31,7 +31,7 @@ class EmptiedFoldersTests(unittest.TestCase):
         self.root.mkdir()
         REPOSITORIES["repo-1"] = {"id": "repo-1", "name": "Local", "type": "local", "path": str(self.root)}
         self.job = {"id": "job-1", "name": "Nightly", "job_type": "backup", "repo_id": "repo-1", "retention_days": 1, "gfs": {}}
-        deleting = patch("python.srv.services.abr_v41._delete_backup_artifacts_from_point", side_effect=_remove_session)
+        deleting = patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", side_effect=_remove_session)
         deleting.start()
         self.addCleanup(deleting.stop)
 

@@ -13,7 +13,7 @@ from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
 from python.srv.plugins.vcenter import vcenter_backup
 from python.srv.services import abr_v41, share_mount
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import point_records, repository_records
+from python.srv.services.engine import point_records, point_storage, repository_records
 
 UNMOUNTED = (
     "The share \\\\nas.example.test\\backups of repository Shared is not mounted at /mnt/hv: it is a folder on this "
@@ -48,7 +48,7 @@ class UnmountedShareTests(unittest.TestCase):
             "artifact": {"disks": [{"abr_path": str(self.path / "vm" / "t1"), "abr_backup_name": "01-disk0.vhdx"}]},
         }
         JOBS["job-1"] = {"id": "job-1", "name": "Job", "job_type": "backup", "repo_id": "repo-1", "retention_days": 1}
-        unmounted = patch.object(abr_v41, "unmounted_share_message", return_value=UNMOUNTED)
+        unmounted = patch.object(point_storage, "unmounted_share_message", return_value=UNMOUNTED)
         self.unmounted = unmounted.start()
         self.addCleanup(unmounted.stop)
         listed = patch.object(repository_records, "unmounted_share_message", self.unmounted)
@@ -84,7 +84,7 @@ class UnmountedShareTests(unittest.TestCase):
         self.assertIsInstance(item["storage"]["backup_bytes"], int)
 
     def test_a_delete_is_refused_and_the_points_stay(self) -> None:
-        with patch.object(abr_v41, "_delete_backup_artifacts_from_point") as remove, self.assertRaises(ApiError) as caught:
+        with patch.object(point_storage, "_delete_backup_artifacts_from_point") as remove, self.assertRaises(ApiError) as caught:
             abr_v41.delete_backup_chain(self._chain_id())
 
         self.assertEqual((caught.exception.status_code, caught.exception.code), (409, "repository_share_not_mounted"))
@@ -93,7 +93,7 @@ class UnmountedShareTests(unittest.TestCase):
         self.assertIn("p1", BACKUPS)
 
     def test_retention_leaves_the_chain_and_names_the_cause(self) -> None:
-        with patch.object(abr_v41, "_delete_backup_artifacts_from_point") as remove, self.assertLogs(abr_v41.LOGGER, "WARNING"):
+        with patch.object(point_storage, "_delete_backup_artifacts_from_point") as remove, self.assertLogs(abr_v41.LOGGER, "WARNING"):
             result = abr_v41.run_job_retention("job-1")
 
         chain = result["chains"][0]
@@ -105,7 +105,7 @@ class UnmountedShareTests(unittest.TestCase):
     def test_points_waiting_for_deletion_wait_for_the_share(self) -> None:
         BACKUPS["p1"]["status"] = "deleting"
 
-        with patch.object(abr_v41, "_delete_backup_artifacts_from_point") as remove, self.assertLogs(abr_v41.LOGGER, "WARNING"):
+        with patch.object(point_storage, "_delete_backup_artifacts_from_point") as remove, self.assertLogs(abr_v41.LOGGER, "WARNING"):
             removed = abr_v41.retry_pending_deletions()
 
         self.assertEqual(removed, 0)

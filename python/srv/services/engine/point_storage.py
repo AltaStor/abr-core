@@ -1,0 +1,332 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+from pathlib import Path
+from typing import Any
+
+from python.srv.core.mongo_db_wrapper import REPOSITORIES, catalog_entries
+from python.srv.core.storage_tool import (
+    StorageToolError,
+    extract_s3_config,
+    is_s3_repository,
+    list_disk_tool_backups,
+    remove_disk_tool_backup,
+)
+from python.srv.services.api_errors import api_error
+from python.srv.services.engine import common, repository_records
+from python.srv.services.share_mount import mount_if_managed, unmounted_share_message
+
+LOGGER = logging.getLogger("python.srv.services.abr_v41")
+
+
+def _ensure_share_mounted(repository: dict[str, Any] | None) -> None:
+    failure = mount_if_managed(repository) if isinstance(repository, dict) else None
+    common._ensure(
+        not failure,
+        409,
+        "repository_share_not_mounted",
+        str(failure),
+        repository=(repository or {}).get("name"),
+        path=(repository or {}).get("path"),
+    )
+    message = unmounted_share_message(repository) if isinstance(repository, dict) else None
+    common._ensure(
+        not message,
+        409,
+        "repository_share_not_mounted",
+        str(message),
+        repository=(repository or {}).get("name"),
+        path=(repository or {}).get("path"),
+    )
+
+
+def _point_repository_unmounted(point: dict[str, Any]) -> str | None:
+    repository = REPOSITORIES.get(str(point.get("repository_id") or ""))
+    return unmounted_share_message(repository) if isinstance(repository, dict) else None
+
+
+def _repository_storage_roots(repository: dict[str, Any] | None) -> list[Path]:
+    if not isinstance(repository, dict):
+        return []
+    
+    repo_type = str(repository.get("type") or "").strip().lower()
+
+    if repo_type == "s3":
+        return []
+    
+    roots: list[Path] = []
+    repo_path_value = repository.get("path")
+
+    if isinstance(repo_path_value, str) and repo_path_value:
+        try:
+            roots.append(Path(repo_path_value).expanduser().resolve())
+        except OSError:
+            pass
+
+    return roots
+
+
+def _find_overlapping_repository(candidate_path: str, *, exclude_id: str | None = None) -> dict[str, Any] | None:
+    try:
+        candidate = Path(candidate_path).expanduser().resolve()
+    except OSError:
+        return None
+    
+    for repo_id, repo in catalog_entries(REPOSITORIES):
+        if repo_id == exclude_id:
+            continue
+
+        for root in _repository_storage_roots(repo):
+            if candidate == root or root in candidate.parents or candidate in root.parents:
+                return repo
+    return None
+
+
+def _s3_storage_key(config: dict[str, Any]) -> tuple[str, str, tuple[str, ...]]:
+    endpoint = str(config.get("endpoint_url") or "").strip().rstrip("/").lower()
+    prefix = str(config.get("prefix") or "").replace("\\", "/")
+    return endpoint, str(config.get("bucket") or "").strip().lower(), tuple(part for part in prefix.split("/") if part)
+
+
+def _find_overlapping_s3_repository(config: dict[str, Any], *, exclude_id: str | None = None) -> dict[str, Any] | None:
+    endpoint, bucket, parts = _s3_storage_key(config)
+    for repo_id, repo in catalog_entries(REPOSITORIES):
+        if repo_id == exclude_id or str(repo.get("type") or "").lower() != "s3":
+            continue
+        other_endpoint, other_bucket, other_parts = _s3_storage_key(extract_s3_config(repo))
+        if (other_endpoint, other_bucket) != (endpoint, bucket):
+            continue
+        shorter = min(len(parts), len(other_parts))
+        if parts[:shorter] == other_parts[:shorter]:
+            return repo
+    return None
+
+
+def _refuse_overlapping_s3_repository(config: dict[str, Any], *, exclude_id: str | None = None) -> None:
+    conflict = _find_overlapping_s3_repository(config, exclude_id=exclude_id)
+    if conflict is not None:
+        raise api_error(
+            409,
+            "repository_path_overlaps",
+            f"Bucket {config.get('bucket')} and prefix {config.get('prefix') or '(none)'} overlap with the storage of "
+            f"repository {conflict.get('name')}: one is the same as or inside the other",
+            conflicting_repository=conflict.get("name"),
+            path=repository_records._build_s3_repository_path(config),
+        )
+
+
+def _resolve_owning_repository_id(path: Path) -> str | None:
+    best_id: str | None = None
+    best_depth = -1
+
+    for repo_id, repo in catalog_entries(REPOSITORIES):
+        for root in _repository_storage_roots(repo):
+            if path == root or root in path.parents:
+                depth = len(root.parts)
+
+                if depth > best_depth:
+                    best_depth = depth
+                    best_id = repo_id
+    return best_id
+
+
+def _path_is_within_repository(path: Path, storage_roots: list[Path], repository_id: str | None) -> bool:
+    if not storage_roots:
+        return True
+    
+    if not any(path == root or root in path.parents for root in storage_roots):
+        return False
+    
+    owner_id = _resolve_owning_repository_id(path)
+    return owner_id is None or owner_id == repository_id
+
+
+def _delete_backup_artifacts_from_point(point: dict[str, Any]) -> bool:
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    point_repository_id = str(point.get("repository_id") or "")
+    repository = REPOSITORIES.get(point_repository_id)
+
+    if not isinstance(repository, dict):
+        repository = None
+
+    storage_roots = _repository_storage_roots(repository)
+    paths = []
+    manifest_abr_paths: set[str] = set()
+    all_removed = True
+    storage_refused = False
+
+    for key in ("backup_root", "manifest_path"):
+        value = artifact.get(key)
+        if isinstance(value, str) and value:
+            paths.append(Path(value))
+    session_folder = _point_session_folder(point, repository)
+    if session_folder is not None:
+        paths.append(session_folder)
+    for disk in artifact.get("disks", []):
+        if not isinstance(disk, dict):
+            continue
+        abr_path = str(disk.get("abr_path") or "").strip()
+        abr_backup_name = str(disk.get("abr_backup_name") or "").strip()
+        if repository is not None and abr_path and abr_backup_name:
+            # Covers both local and S3 disks -- both are stored in the .abr
+            # artifact format (see storage_tool.is_abr_repository). For local
+            # disks this duplicates the backup_root rmtree below, which is
+            # harmless; it's required for S3, where there is no local folder
+            # to wipe.
+            if not _path_is_within_repository(Path(abr_path).resolve(), storage_roots, point_repository_id):
+                all_removed = False
+                LOGGER.warning(
+                    "Refusing to delete backup artifact outside repository storage root: point=%s repository_id=%s path=%s",
+                    point.get("id"),
+                    point.get("repository_id"),
+                    abr_path,
+                )
+                continue
+            manifest_abr_paths.add(abr_path)
+            try:
+                remove_disk_tool_backup(repository, abr_path, abr_backup_name, timeout=120)
+            except StorageToolError:
+                if _stored_backup_is_absent(repository, abr_path, abr_backup_name):
+                    LOGGER.info(
+                        "Backup artifact was already gone, counting it as deleted: point=%s path=%s name=%s",
+                        point.get("id"),
+                        abr_path,
+                        abr_backup_name,
+                    )
+                else:
+                    all_removed = False
+                    storage_refused = True
+                    LOGGER.warning(
+                        "Failed to delete remote backup artifact: point=%s path=%s name=%s",
+                        point.get("id"),
+                        abr_path,
+                        abr_backup_name,
+                        exc_info=True,
+                    )
+            continue
+        destination_path = disk.get("destination_path")
+        if isinstance(destination_path, str) and destination_path:
+            paths.append(Path(destination_path))
+
+    if storage_refused and is_s3_repository(repository):
+        return False
+
+    for abr_path in manifest_abr_paths:
+        try:
+            remove_disk_tool_backup(repository, abr_path, "manifest", timeout=120)
+        except StorageToolError:
+            LOGGER.debug(
+                "Ignoring manifest metadata cleanup failure for point %s path=%s",
+                point.get("id"),
+                abr_path,
+                exc_info=True,
+            )
+
+    return _delete_local_point_paths(point, paths, storage_roots) and all_removed
+
+
+def _point_session_folder(point: dict[str, Any], repository: dict[str, Any] | None) -> Path | None:
+    """The session folder of a point in a file repository, from its record relative to the repository.
+
+    None without one, so a point of a folder outside the repository never stands for the repository's own root.
+    """
+    from python.srv.services.session_manifests import storage_session
+
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    session = str(artifact.get("session") or "").strip().strip("/")
+    if not isinstance(repository, dict) or is_s3_repository(repository) or not session or ".." in session.split("/"):
+        return None
+    return Path(storage_session(repository, session))
+
+
+def _point_chain_parent_folder(point: dict[str, Any]) -> Path | None:
+    """The chain folder a restore point's session lies in, on this server."""
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    repository = REPOSITORIES.get(str(point.get("repository_id") or ""))
+    folder = _point_session_folder(point, repository)
+    if folder is None:
+        backup_root = str(artifact.get("backup_root") or "").strip()
+        folder = Path(backup_root) if backup_root else None
+    return folder.resolve().parent if folder is not None else None
+
+
+def _delete_local_point_cache(point: dict[str, Any]) -> bool:
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    repository = REPOSITORIES.get(str(point.get("repository_id") or ""))
+    paths = [
+        Path(value)
+        for value in (artifact.get("backup_root"), artifact.get("manifest_path"))
+        if isinstance(value, str) and value
+    ]
+    session_folder = _point_session_folder(point, repository)
+    if session_folder is not None:
+        paths.append(session_folder)
+    return _delete_local_point_paths(
+        point, paths, _repository_storage_roots(repository if isinstance(repository, dict) else None)
+    )
+
+
+def _delete_local_point_paths(point: dict[str, Any], paths: list[Path], storage_roots: Any) -> bool:
+    point_repository_id = str(point.get("repository_id") or "")
+    all_removed = True
+    for candidate in sorted({path.resolve() for path in paths if path.exists()}, key=lambda item: len(str(item)), reverse=True):
+        if not _path_is_within_repository(candidate, storage_roots, point_repository_id):
+            all_removed = False
+            LOGGER.warning(
+                "Refusing to delete backup artifact outside repository storage root: point=%s repository_id=%s path=%s",
+                point.get("id"),
+                point.get("repository_id"),
+                candidate,
+            )
+            continue
+        try:
+            if candidate.is_dir():
+                shutil.rmtree(candidate)
+            else:
+                candidate.unlink()
+        except OSError:
+            all_removed = False
+            LOGGER.warning(
+                "Failed to delete backup artifact: point=%s repository_id=%s path=%s",
+                point.get("id"),
+                point.get("repository_id"),
+                candidate,
+                exc_info=True,
+            )
+    return all_removed
+
+
+def _stored_backup_names(repository: dict[str, Any], abr_path: str) -> set[str] | None:
+    if not is_s3_repository(repository):
+        location = Path(abr_path)
+        if not location.exists():
+            return set()
+        if not os.access(location, os.R_OK | os.X_OK):
+            return None
+    try:
+        return list_disk_tool_backups(repository, abr_path, timeout=60)
+    except StorageToolError:
+        return None
+
+
+def _stored_backup_is_absent(repository: dict[str, Any], abr_path: str, backup_name: str) -> bool:
+    names = _stored_backup_names(repository, abr_path)
+    return names is not None and backup_name not in names
+
+
+def _point_artifact_locations(point: dict[str, Any]) -> list[tuple[str, str]]:
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    locations: list[tuple[str, str]] = []
+    for disk in artifact.get("disks", []):
+        if not isinstance(disk, dict):
+            continue
+        abr_path = str(disk.get("abr_path") or "").strip()
+        backup_name = str(disk.get("abr_backup_name") or "").strip()
+        if abr_path and backup_name:
+            locations.append((abr_path, backup_name))
+    return locations

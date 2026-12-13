@@ -11,6 +11,7 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
 from python.srv.core.storage_tool import StorageToolError
 from python.srv.services import abr_v41
+from python.srv.services.engine import point_storage
 from python.srv.services.engine import point_records
 
 
@@ -80,8 +81,8 @@ class ImmutableChainDeletionTests(unittest.TestCase):
         inc_folder = self._point("inc-1", "2026-01-02T00:00:00Z", full=False, parent="full-1")
         remove, removed = self._refuse({"prefix/vm/inc-1"})
 
-        with patch.object(abr_v41, "remove_disk_tool_backup", side_effect=remove), patch.object(
-            abr_v41, "_stored_backup_is_absent", return_value=False
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove), patch.object(
+            point_storage, "_stored_backup_is_absent", return_value=False
         ):
             result = abr_v41.delete_backup_chain(self._chain_id())
 
@@ -100,8 +101,8 @@ class ImmutableChainDeletionTests(unittest.TestCase):
         folder = self._point("full-1", "2026-01-01T00:00:00Z", full=True)
         remove, removed = self._refuse({"prefix/vm/full-1"})
 
-        with patch.object(abr_v41, "remove_disk_tool_backup", side_effect=remove), patch.object(
-            abr_v41, "_stored_backup_is_absent", return_value=False
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove), patch.object(
+            point_storage, "_stored_backup_is_absent", return_value=False
         ):
             result = abr_v41.delete_backup_chain(self._chain_id())
 
@@ -116,7 +117,7 @@ class ImmutableChainDeletionTests(unittest.TestCase):
         inc_folder = self._point("inc-1", "2026-01-02T00:00:00Z", full=False, parent="full-1")
         remove, removed = self._refuse(set())
 
-        with patch.object(abr_v41, "remove_disk_tool_backup", side_effect=remove):
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove):
             result = abr_v41.delete_backup_chain(self._chain_id())
 
         self.assertTrue(result["deleted"])
@@ -134,8 +135,8 @@ class ImmutableChainDeletionTests(unittest.TestCase):
         folder = self._point("full-1", "2026-01-01T00:00:00Z", full=True)
         remove, _ = self._refuse({"prefix/vm/full-1"})
 
-        with patch.object(abr_v41, "remove_disk_tool_backup", side_effect=remove), patch.object(
-            abr_v41, "_stored_backup_is_absent", return_value=False
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove), patch.object(
+            point_storage, "_stored_backup_is_absent", return_value=False
         ):
             result = abr_v41.delete_backup_chain(self._chain_id())
 
@@ -149,8 +150,8 @@ class ImmutableChainDeletionTests(unittest.TestCase):
         BACKUPS["full-1"]["artifact"]["disks"][0]["abr_path"] = str(folder)
         remove, _ = self._refuse({str(folder)})
 
-        with patch.object(abr_v41, "remove_disk_tool_backup", side_effect=remove), patch.object(
-            abr_v41, "_stored_backup_is_absent", return_value=False
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove), patch.object(
+            point_storage, "_stored_backup_is_absent", return_value=False
         ):
             removed_everything = abr_v41._delete_backup_artifacts_from_point(abr_v41.normalize_backup_point(BACKUPS["full-1"]))
 
@@ -169,15 +170,15 @@ class PendingDeletionTests(ImmutableChainDeletionTests):
 
     def _delete(self, refused: set[str]) -> dict:
         remove, _ = self._refuse(refused)
-        with patch.object(abr_v41, "remove_disk_tool_backup", side_effect=remove), patch.object(
-            abr_v41, "_stored_backup_is_absent", return_value=False
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove), patch.object(
+            point_storage, "_stored_backup_is_absent", return_value=False
         ):
             return abr_v41.delete_backup_chain(self._chain_id())
 
     def _retry(self, now: str, refused: set[str]) -> tuple[int, list[tuple[str, str]]]:
         remove, removed = self._refuse(refused)
-        with patch.object(abr_v41, "remove_disk_tool_backup", side_effect=remove), patch.object(
-            abr_v41, "_stored_backup_is_absent", return_value=False
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove), patch.object(
+            point_storage, "_stored_backup_is_absent", return_value=False
         ):
             count = abr_v41.retry_pending_deletions(abr_v41._parse_dt(now))
         return count, [path for path, name in removed if name != "manifest"]
@@ -277,7 +278,7 @@ class PendingDeletionTests(ImmutableChainDeletionTests):
         self._held_chain()
         self._delete({"prefix/vm/inc-1"})
 
-        with patch.object(abr_v41, "_stored_backup_names", return_value=set()):
+        with patch.object(point_storage, "_stored_backup_names", return_value=set()):
             summary = abr_v41.reconcile_repository_points(REPOSITORIES["repo-1"])
 
         self.assertEqual(summary["marked_missing"], 0)

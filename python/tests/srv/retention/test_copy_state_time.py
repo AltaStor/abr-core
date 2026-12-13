@@ -14,6 +14,7 @@ from python.srv.services.backup_mode import (
     restore_point_copied_at,
     restore_point_taken_at,
 )
+from python.srv.services.engine import point_storage
 
 
 def _stamp(days: float) -> str:
@@ -78,7 +79,7 @@ class CopyRetentionTests(unittest.TestCase):
             store.clear()
         clock_guard.forget()
         self.addCleanup(lambda: [store.clear() for store in (BACKUPS, JOBS, TASKS, SYSTEM_STATE)])
-        deleter = patch.object(abr_v41, "_delete_backup_artifacts_from_point", return_value=True)
+        deleter = patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=True)
         deleter.start()
         self.addCleanup(deleter.stop)
 

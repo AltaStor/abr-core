@@ -33,6 +33,7 @@ from python.srv.core.storage_tool import (
 from python.srv.core.subprocess_util import CompletedProcess
 from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import s3_probes
 
 
 def _disk_tool_stub(*backup_names: str):
@@ -77,9 +78,9 @@ class S3RepositorySupportTests(unittest.TestCase):
         path.mkdir(parents=True, exist_ok=True)
         return str(path)
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
-    @patch("python.srv.services.abr_v41.s3_bucket_open_error", return_value=None)
-    @patch("python.srv.services.abr_v41.probe_repository_access")
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_bucket_open_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.probe_repository_access")
     def test_create_s3_repository_masks_secrets_in_response(self, _probe, _bucket, _connect) -> None:
         repository = abr_v41.create_repository_record(
             {
@@ -114,9 +115,9 @@ class S3RepositorySupportTests(unittest.TestCase):
         stored = REPOSITORIES[repository["id"]]
         self.assertEqual(extract_s3_config(stored)["secret_key"], "super-secret-key")
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
-    @patch("python.srv.services.abr_v41.s3_bucket_open_error", return_value=None)
-    @patch("python.srv.services.abr_v41.probe_repository_access")
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_bucket_open_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.probe_repository_access")
     def test_resolve_s3_repository_keeps_stored_credentials_while_masking_response(
         self, _probe, _bucket, _connect
     ) -> None:
@@ -196,8 +197,8 @@ class S3RepositorySupportTests(unittest.TestCase):
 
         self.assertIsNone(repository["metadata"].get("password"))
 
-    @patch("python.srv.services.abr_v41.s3_endpoint_connect_error", return_value=None)
-    @patch("python.srv.services.abr_v41.s3_bucket_open_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_endpoint_connect_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_bucket_open_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_verify_s3_repository_uses_native_disk_tool(
         self, run_disk_tool_mock: object, _bucket: object, _connect_probe: object
@@ -233,7 +234,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         self.assertIn("--force", commands[2])
         self.assertEqual(commands[0][commands[0].index("--name") + 1], commands[2][commands[2].index("--name") + 1])
 
-    @patch("python.srv.services.abr_v41.s3_bucket_open_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_bucket_open_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_delete_backup_artifacts_from_s3_point_deletes_remote_and_local_cache(
         self, run_disk_tool_mock: object, _bucket: object
@@ -1009,12 +1010,12 @@ class S3EndpointReachabilityTests(unittest.TestCase):
         self.assertEqual(clock[0] - 1000.0, float(budget))
         self.assertEqual(granted, [float(budget)])
 
-    @patch("python.srv.services.abr_v41.s3_bucket_open_error", return_value=None)
+    @patch("python.srv.services.engine.s3_probes.s3_bucket_open_error", return_value=None)
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_verify_fails_fast_without_handing_a_dead_endpoint_to_the_mover(
         self, run_disk_tool_mock: object, _bucket: object
     ) -> None:
-        with patch.object(abr_v41, "s3_endpoint_connect_error", return_value=None):
+        with patch.object(s3_probes, "s3_endpoint_connect_error", return_value=None):
             repository = abr_v41.create_repository_record(
             {
                 "name": "DeadObjectRepo",
@@ -1074,7 +1075,7 @@ class S3EndpointReachabilityTests(unittest.TestCase):
         )
 
         with patch(
-            "python.srv.services.abr_v41.s3_endpoint_connect_error"
+            "python.srv.services.engine.s3_probes.s3_endpoint_connect_error"
         ) as connect_probe:
             payload = abr_v41.verify_repository(repository["id"])
 
@@ -1110,7 +1111,9 @@ class DiskToolTimeoutTests(unittest.TestCase):
 
 class S3BackupStorageLayoutTests(unittest.TestCase):
     def _abr_path(self, prefix: object) -> str:
-        from python.srv.plugins.vcenter.vcenter_backup import _resolve_backup_storage_layout
+        from python.srv.plugins.vcenter.vcenter_backup import (
+            _resolve_backup_storage_layout,
+        )
 
         repository = {"type": "s3", "id": "repo-1", "s3": {"bucket": "altastor-backups", "prefix": prefix}}
         _, _, abr_path = _resolve_backup_storage_layout(

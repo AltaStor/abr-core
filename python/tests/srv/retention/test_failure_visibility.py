@@ -78,7 +78,7 @@ class RetentionFailureReachesTheSessionTests(unittest.TestCase):
     @staticmethod
     def _run(task: dict, *, deletes: bool) -> None:
         with patch(
-            "python.srv.services.abr_v41._delete_backup_artifacts_from_point",
+            "python.srv.services.engine.point_storage._delete_backup_artifacts_from_point",
             return_value=deletes,
         ):
             backup_catalog.register_backup_from_completed_task(task)
@@ -176,7 +176,7 @@ class ApplyRetentionReportsItsFailuresTests(unittest.TestCase):
 
     def test_the_points_it_could_not_delete_are_returned(self) -> None:
         with patch(
-            "python.srv.services.abr_v41._delete_backup_artifacts_from_point",
+            "python.srv.services.engine.point_storage._delete_backup_artifacts_from_point",
             return_value=False,
         ):
             failures = abr_v41.apply_retention_to_chain(
@@ -188,7 +188,7 @@ class ApplyRetentionReportsItsFailuresTests(unittest.TestCase):
 
     def test_a_clean_pass_returns_nothing(self) -> None:
         with patch(
-            "python.srv.services.abr_v41._delete_backup_artifacts_from_point",
+            "python.srv.services.engine.point_storage._delete_backup_artifacts_from_point",
             return_value=True,
         ):
             with patch("python.srv.services.abr_v41.delete_backup"):

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS
 from python.srv.services import abr_v41, session_lock
-from python.srv.services.engine import point_records
+from python.srv.services.engine import point_records, point_storage
 from python.tests.srv.retention.test_min_fulls import MinFullsCase, _job, _point
 
 LOCKED = {"state": "locked", "locked_at": "2026-12-08T17:11:15+00:00", "items": 5, "seconds": 0.0}
@@ -47,7 +47,7 @@ class RetentionKeepsWhatOthersRecordedTests(MinFullsCase):
     def test_a_point_whose_delete_failed_is_back_to_its_status_and_tried_again(self) -> None:
         self.store(_point("full-a", 40, full=True), _point("incr-a", 39, full=False, parent="full-a"))
 
-        with patch.object(abr_v41, "_delete_backup_artifacts_from_point", return_value=False) as deleter, self.assertLogs(
+        with patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=False) as deleter, self.assertLogs(
             "python.srv.services.abr_v41", "ERROR"
         ):
             first = self.retain(_job())

@@ -15,6 +15,7 @@ from python.srv.services import (
     clock_guard,
     rbac,
 )
+from python.srv.services.engine import point_storage
 from python.tests.srv.rbac.rbac_case import RbacApiCase
 
 START = datetime(2026, 10, 20, 8, 0, tzinfo=timezone.utc)
@@ -188,7 +189,7 @@ class RetentionCase(unittest.TestCase):
             _point("full-new", timedelta(days=1), full=True),
         ):
             BACKUPS[point["id"]] = point
-        deleter = patch.object(abr_v41, "_delete_backup_artifacts_from_point", return_value=True)
+        deleter = patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=True)
         deleter.start()
         self.addCleanup(deleter.stop)
 

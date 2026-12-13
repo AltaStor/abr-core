@@ -25,7 +25,7 @@ from python.srv.core.storage_tool import (
 from python.srv.plugins.vcenter import vcenter_backup
 from python.srv.services import abr_v41
 from python.srv.services.backup_mode import object_lock_expiry
-from python.srv.services.engine import server_time
+from python.srv.services.engine import object_lock, server_time
 
 FULL_STARTED = "2026-10-19T23:56:27Z"
 INCREMENTAL_STARTED = "2026-10-20T00:00:14Z"
@@ -182,7 +182,7 @@ class ChainDateTests(unittest.TestCase):
         )
         later = (datetime.now(timezone.utc) + timedelta(days=9, microseconds=500)).isoformat()
 
-        with patch.object(abr_v41, "apply_repository_immutability", return_value={"status": "ok"}) as apply:
+        with patch.object(object_lock, "apply_repository_immutability", return_value={"status": "ok"}) as apply:
             abr_v41.extend_segment_object_lock("segment-1", expires_at=later)
 
         tills = {call.kwargs["retention_till"] for call in apply.call_args_list}
@@ -213,8 +213,8 @@ class ApplyImmutabilityChainDateTests(unittest.TestCase):
         moment = datetime(2026, 10, 20, 23, 59, 50, tzinfo=timezone.utc)
         with (
             patch.object(server_time, "_now_utc", return_value=moment),
-            patch.object(abr_v41, "disk_tool_supports_retention_till", return_value=takes_date),
-            patch.object(abr_v41, "apply_repository_immutability", return_value={"status": "ok"}) as apply,
+            patch.object(object_lock, "disk_tool_supports_retention_till", return_value=takes_date),
+            patch.object(object_lock, "apply_repository_immutability", return_value={"status": "ok"}) as apply,
         ):
             result = abr_v41.apply_immutability_to_existing_backups("repo-1")
         self.assertEqual(result["status"], "success")
