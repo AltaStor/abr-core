@@ -65,12 +65,13 @@ def run_task(
         logger.error("Task '%s' rejected: status is '%s', not 'queued'.", task_id, task.get("status"))
         raise TaskExecutionError("Only queued tasks can be executed")
 
-    from python.srv.services import backup_retries, config_backups, replication_service
+    from python.srv.services import backup_retries, config_backups
     from python.srv.services.backup_copy import (
         BackupCopyValidationError,
         is_backup_copy_task,
         run_backup_copy,
     )
+    from python.srv.services.engine import replica_update, replication_session
     from python.srv.services.synthetic_full import (
         SyntheticFullValidationError,
         is_synthetic_full_task,
@@ -83,7 +84,7 @@ def run_task(
     hypervisor_kind = str(hypervisor.get("kind", ""))
     backup_copy = is_backup_copy_task(task)
     synthetic_full = task_type == "backup" and not backup_copy and is_synthetic_full_task(task)
-    replication = replication_service.is_replication_task(task)
+    replication = replication_session.is_replication_task(task)
     config_backup = config_backups.is_config_backup_task(task)
     plugin = None if synthetic_full or backup_copy or replication or config_backup else build_hypervisor_plugin(hypervisor)
     worker_mode = (
@@ -104,7 +105,7 @@ def run_task(
         if backup_copy:
             result = run_backup_copy(task, progress_callback=progress_callback)
         elif replication:
-            result = replication_service.run_replication(task, progress_callback=progress_callback)
+            result = replica_update.run_replication(task, progress_callback=progress_callback)
         elif config_backup:
             result = config_backups.run_config_backup(task, progress_callback=progress_callback)
         elif synthetic_full:
@@ -141,7 +142,7 @@ def run_task(
                 "error_type": type(exc).__name__,
                 "failure_kind": (
                     "validation"
-                    if isinstance(exc, (SyntheticFullValidationError, BackupCopyValidationError, replication_service.ReplicationValidationError))
+                    if isinstance(exc, (SyntheticFullValidationError, BackupCopyValidationError, replication_session.ReplicationValidationError))
                     else backup_retries.REFUSED
                     if backup_retries.refused_failure(exc)
                     else "runtime"

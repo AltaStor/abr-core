@@ -34,7 +34,13 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 from uuid import uuid4
 
-from python.srv.core.mongo_db_wrapper import REPOSITORIES, TASK_LOCK, TASKS, catalog_records, persist_task
+from python.srv.core.mongo_db_wrapper import (
+    REPOSITORIES,
+    TASK_LOCK,
+    TASKS,
+    catalog_records,
+    persist_task,
+)
 from python.srv.core.server_defaults import env_int
 from python.srv.core.utils import utc_now
 from python.srv.services import rbac
@@ -47,7 +53,11 @@ from python.srv.services.flr_worker import (
     remove_leftovers,
     worker_disks,
 )
-from python.srv.services.restore_chains import RestoreChainError, disk_chains, plugin_arguments
+from python.srv.services.restore_chains import (
+    RestoreChainError,
+    disk_chains,
+    plugin_arguments,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -229,14 +239,14 @@ def installed_problem(settings: WorkerSettings) -> str | None:
 def _repository_of(point: Mapping[str, Any], payload: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
     """The repository the session reads the point from, a backup copy's when one is given, and the manifest of the
     point there when that is not the one the point records."""
-    from python.srv.services import abr_v41
+    from python.srv.services.engine import point_records, repository_records
 
     given_id = str(payload.get("repository_id") or "").strip()
     given_name = str(payload.get("repository") or payload.get("repository_name") or "").strip()
     chosen = None
     if given_id or given_name:
-        chosen = abr_v41.resolve_repository(name=given_name or None, record_id=given_id or None)
-    placement = abr_v41._select_restore_point_placement(dict(point), chosen)
+        chosen = repository_records.resolve_repository(name=given_name or None, record_id=given_id or None)
+    placement = point_records._select_restore_point_placement(dict(point), chosen)
     repository_id = str(
         (placement or {}).get("repository_id") or (chosen or {}).get("id") or point.get("repository_id") or ""
     )
@@ -248,7 +258,7 @@ def _repository_of(point: Mapping[str, Any], payload: Mapping[str, Any]) -> tupl
             repository_id=repository_id,
         )
     own = repository_id == str(point.get("repository_id") or "") and placement is None
-    manifest_path = "" if own else abr_v41._resolve_restore_manifest_path(dict(point), placement)
+    manifest_path = "" if own else point_records._resolve_restore_manifest_path(dict(point), placement)
     return repository, manifest_path
 
 
@@ -276,7 +286,7 @@ def open_session(
     """Opens a restore point for browsing: answers at once with the session, which is ready once its worker found
     the volumes. payload names the point (restore_point_id), and may give a backup copy's repository and the
     encryption key."""
-    from python.srv.services import abr_v41
+    from python.srv.services.engine import encryption_keys, point_records, restore_start
 
     settings = settings or WorkerSettings.from_environment()
     problem = installed_problem(settings)
@@ -286,11 +296,11 @@ def open_session(
             f"File-level restore is not installed on this server: {problem}. Install the altastor-backup-file-restore "
             "package",
         )
-    point = abr_v41._resolve_restore_source_point(dict(payload))
+    point = point_records._resolve_restore_source_point(dict(payload))
     point_id = str(point.get("id") or "")
-    abr_v41.ensure_restore_point_available(point)
+    restore_start.ensure_restore_point_available(point)
     repository, manifest_path = _repository_of(point, payload)
-    key = abr_v41.restore_point_key(point, str(payload.get("encryption_key") or ""))
+    key = encryption_keys.restore_point_key(point, str(payload.get("encryption_key") or ""))
     try:
         chains = disk_chains(point, repository, manifest_path=manifest_path)
         disks = worker_disks(chains, plugin_arguments(repository, chains, key=key))
@@ -530,9 +540,9 @@ def _record(session_id: str, user: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _view(task: Mapping[str, Any]) -> dict[str, Any]:
-    from python.srv.services import abr_v41
+    from python.srv.services.engine import session_records
 
-    dto = abr_v41.session_to_dto(dict(task), include_logs=False)
+    dto = session_records.session_to_dto(dict(task), include_logs=False)
     if isinstance(dto.get("file_browse"), dict):
         # What holds the session lives in this process only: it is never written to the catalog.
         dto["file_browse"] = {**dto["file_browse"], "busy": _busy_of(LIVE.get(str(task.get("id") or "")))}

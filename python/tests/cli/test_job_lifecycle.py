@@ -14,16 +14,31 @@ from unittest.mock import patch
 
 from python.cli.cli_context import CliContext
 from python.cli.cli_output_renderer import CliOutputRenderer
-from python.cli.errors import CliStructuredError
 from python.cli.commands.job_commands import JobCommands
+from python.cli.errors import CliStructuredError
 from python.cli.exit_codes import INVALID_STATE
 from python.cli.parsing.parser_builder import AltaStorParserBuilder
 from python.cli.services.job_service import JobService
 from python.srv.core.job_scheduler import JobScheduler
-from python.srv.core.mongo_db_wrapper import HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS
+from python.srv.core.mongo_db_wrapper import (
+    HYPERVISORS,
+    JOBS,
+    REPOSITORIES,
+    RESOURCES_BY_HV,
+    TASKS,
+)
 from python.srv.core.storage_tool import SECRET_MASK
-from python.srv.services import abr_v41
 from python.srv.plugins.vcenter.vcenter_backup import DEFAULT_COMPRESSION_LEVEL
+from python.srv.services import api_errors
+from python.srv.services.engine import (
+    inventory_admin,
+    job_admin,
+    job_create,
+    job_records,
+    job_start,
+    job_views,
+    point_records,
+)
 
 
 class _FakeResponse:
@@ -1035,7 +1050,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
             "metadata": {"server": "nas.example", "share": "backups", "username": "NAS\\backup", "password": "secret"},
             "path": "/tmp/repo-2",
         }
-        self.inventory = abr_v41.create_inventory_record(
+        self.inventory = inventory_admin.create_inventory_record(
             {
                 "name": "vcenter-main",
                 "type": "hyper-v",
@@ -1063,7 +1078,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         }
 
     def test_create_jobs_support_all_requested_schedule_types(self) -> None:
-        daily = abr_v41.create_backup_job(
+        daily = job_create.create_backup_job(
             {
                 "name": "Daily Backup",
                 "vms": ["web-01", "/Production/db-01"],
@@ -1073,7 +1088,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
                 "schedule": {"type": "daily", "time": "22:30", "enabled": True},
             }
         )
-        weekly = abr_v41.create_backup_job(
+        weekly = job_create.create_backup_job(
             {
                 "name": "Weekly Backup",
                 "vms": ["web-01"],
@@ -1083,7 +1098,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
                 "schedule": {"type": "weekly", "days": ["monday", "friday"], "time": "23:00", "enabled": True},
             }
         )
-        monthly = abr_v41.create_backup_job(
+        monthly = job_create.create_backup_job(
             {
                 "name": "Monthly Backup",
                 "vms": ["web-01"],
@@ -1093,7 +1108,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
                 "schedule": {"type": "monthly", "day_of_month": 1, "time": "01:00", "enabled": True},
             }
         )
-        periodic = abr_v41.create_backup_job(
+        periodic = job_create.create_backup_job(
             {
                 "name": "Periodic Backup",
                 "vms": ["web-01"],
@@ -1110,7 +1125,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertEqual(periodic["schedule"]["every"], "6h")
 
     def _job_created_switched_off(self, name: str) -> dict[str, Any]:
-        return abr_v41.create_backup_job(
+        return job_create.create_backup_job(
             {
                 "name": name,
                 "vms": ["web-01"],
@@ -1127,7 +1142,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertFalse(job["enabled"])
         self.assertFalse(job["schedule"]["enabled"])
 
-        resumed = abr_v41.edit_job_record(job["id"], {"enabled": True})
+        resumed = job_admin.edit_job_record(job["id"], {"enabled": True})
 
         self.assertTrue(resumed["enabled"])
         self.assertTrue(resumed["schedule"]["enabled"])
@@ -1135,7 +1150,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertIsNotNone(resumed["next_incremental_run_at"])
 
     def test_switching_a_job_off_also_stops_its_schedule(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Created Running",
                 "vms": ["web-01"],
@@ -1146,19 +1161,19 @@ class JobEngineLifecycleTests(unittest.TestCase):
             }
         )
 
-        stopped = abr_v41.edit_job_record(job["id"], {"enabled": False})
+        stopped = job_admin.edit_job_record(job["id"], {"enabled": False})
 
         self.assertFalse(stopped["enabled"])
         self.assertFalse(stopped["schedule"]["enabled"])
         self.assertIsNone(stopped["next_incremental_run_at"])
 
-        resumed = abr_v41.edit_job_record(job["id"], {"enabled": True})
+        resumed = job_admin.edit_job_record(job["id"], {"enabled": True})
 
         self.assertTrue(resumed["schedule"]["enabled"])
         self.assertIsNotNone(resumed["next_incremental_run_at"])
 
     def test_switching_a_job_on_leaves_a_job_without_a_schedule_alone(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Manual Only",
                 "vms": ["web-01"],
@@ -1169,27 +1184,27 @@ class JobEngineLifecycleTests(unittest.TestCase):
             }
         )
 
-        resumed = abr_v41.edit_job_record(job["id"], {"enabled": True})
+        resumed = job_admin.edit_job_record(job["id"], {"enabled": True})
 
         self.assertTrue(resumed["enabled"])
         self.assertIsNone(resumed["schedule"])
 
     def test_restating_a_schedule_does_not_switch_the_job_off(self) -> None:
         job = self._job_created_switched_off("Restated Schedule")
-        mismatched = abr_v41.edit_job_record(
+        mismatched = job_admin.edit_job_record(
             job["id"], {"enabled": True, "schedule": {"type": "daily", "time": "06:00", "enabled": False}}
         )
 
         self.assertTrue(mismatched["enabled"])
 
-        restated = abr_v41.edit_job_record(
+        restated = job_admin.edit_job_record(
             job["id"], {"schedule": {"type": "daily", "time": "06:00", "enabled": False}}
         )
 
         self.assertTrue(restated["enabled"])
 
     def test_a_schedule_that_changes_state_still_drives_the_job_switch(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Schedule Driven",
                 "vms": ["web-01"],
@@ -1200,13 +1215,13 @@ class JobEngineLifecycleTests(unittest.TestCase):
             }
         )
 
-        stopped = abr_v41.edit_job_record(
+        stopped = job_admin.edit_job_record(
             job["id"], {"schedule": {"type": "daily", "time": "06:00", "enabled": False}}
         )
 
         self.assertFalse(stopped["enabled"])
 
-        resumed = abr_v41.edit_job_record(
+        resumed = job_admin.edit_job_record(
             job["id"], {"schedule": {"type": "daily", "time": "06:00", "enabled": True}}
         )
 
@@ -1215,8 +1230,8 @@ class JobEngineLifecycleTests(unittest.TestCase):
     def test_create_refuses_days_whose_schedule_is_asked_to_stay_off(self) -> None:
         before = len(JOBS)
 
-        with self.assertRaises(abr_v41.ApiError) as ctx:
-            abr_v41.create_backup_job(
+        with self.assertRaises(api_errors.ApiError) as ctx:
+            job_create.create_backup_job(
                 {
                     "name": "Suspended Active Full",
                     "vms": ["web-01"],
@@ -1233,7 +1248,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertEqual(len(JOBS), before)
 
     def test_create_keeps_a_suspended_full_schedule_when_another_one_runs(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Suspended Beside A Synthetic",
                 "vms": ["web-01"],
@@ -1252,7 +1267,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertIsNotNone(job["synthetic_full_next_run_at"])
 
     def test_edit_suspends_a_schedule_that_only_legacy_days_describe(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Days Only Job",
                 "vms": ["web-01"],
@@ -1262,7 +1277,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
             }
         )
 
-        updated = abr_v41.edit_job_record(
+        updated = job_admin.edit_job_record(
             job["id"], {"active_full_days": ["wednesday"], "active_full_enabled": False}
         )
 
@@ -1270,14 +1285,14 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertFalse(updated["active_full_schedule"]["enabled"])
         self.assertIsNone(updated["active_full_next_run_at"])
 
-        resumed = abr_v41.edit_job_record(job["id"], {"active_full_enabled": True})
+        resumed = job_admin.edit_job_record(job["id"], {"active_full_enabled": True})
 
         self.assertTrue(resumed["active_full_schedule"]["enabled"])
         self.assertEqual(resumed["active_full_schedule"]["days"], ["wednesday"])
         self.assertIsNotNone(resumed["active_full_next_run_at"])
 
     def test_edit_refuses_to_suspend_the_only_full_schedule(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Only Active Full",
                 "vms": ["web-01"],
@@ -1287,15 +1302,15 @@ class JobEngineLifecycleTests(unittest.TestCase):
             }
         )
 
-        with self.assertRaises(abr_v41.ApiError) as ctx:
-            abr_v41.edit_job_record(job["id"], {"active_full_enabled": False})
+        with self.assertRaises(api_errors.ApiError) as ctx:
+            job_admin.edit_job_record(job["id"], {"active_full_enabled": False})
 
         self.assertEqual(ctx.exception.status_code, 422)
         self.assertIn("at least one full backup schedule", ctx.exception.message)
-        self.assertTrue(abr_v41.resolve_job(record_id=job["id"])["active_full_schedule"]["enabled"])
+        self.assertTrue(job_records.resolve_job(record_id=job["id"])["active_full_schedule"]["enabled"])
 
     def test_create_copy_clones_existing_job_configuration(self) -> None:
-        source = abr_v41.create_backup_job(
+        source = job_create.create_backup_job(
             {
                 "name": "Source Job",
                 "vms": ["web-01", "db-01"],
@@ -1308,7 +1323,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
             }
         )
 
-        copied = abr_v41.create_copy_job({"name": "Copied Job", "source_id": source["id"]})
+        copied = job_create.create_copy_job({"name": "Copied Job", "source_id": source["id"]})
 
         self.assertNotEqual(copied["id"], source["id"])
         self.assertEqual(copied["name"], "Copied Job")
@@ -1320,7 +1335,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertEqual(copied["backup_options"], source["backup_options"])
 
     def test_edit_updates_schedule_and_repository(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Editable Job",
                 "vms": ["web-01"],
@@ -1331,7 +1346,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
             }
         )
 
-        updated = abr_v41.edit_job_record(
+        updated = job_admin.edit_job_record(
             job["id"],
             {
                 "repo_id": "repo-2",
@@ -1347,7 +1362,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertEqual(updated["status"], "disabled")
 
     def test_gfs_disable_suspends_protection_without_discarding_configured_counts(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "GFS Job",
                 "vms": ["web-01"],
@@ -1359,10 +1374,10 @@ class JobEngineLifecycleTests(unittest.TestCase):
         )
         self.assertEqual(job["gfs"], {"weekly": 8, "monthly": 6, "yearly": 2, "enabled": True})
 
-        disabled = abr_v41.edit_job_record(job["id"], {"gfs_enabled": False})
+        disabled = job_admin.edit_job_record(job["id"], {"gfs_enabled": False})
         self.assertEqual(disabled["gfs"], {"weekly": 8, "monthly": 6, "yearly": 2, "enabled": False})
 
-        point = abr_v41.normalize_backup_point(
+        point = point_records.normalize_backup_point(
             {
                 "id": "p1",
                 "job_id": job["id"],
@@ -1373,17 +1388,17 @@ class JobEngineLifecycleTests(unittest.TestCase):
             }
         )
         points = [point]
-        abr_v41._apply_gfs_marks(points, dict(JOBS[job["id"]]["gfs"]))
+        point_records._apply_gfs_marks(points, dict(JOBS[job["id"]]["gfs"]))
         self.assertFalse(points[0]["gfs_protected"])
 
         # Re-enabling must restore protection without the administrator retyping counts.
-        reenabled = abr_v41.edit_job_record(job["id"], {"gfs_enabled": True})
+        reenabled = job_admin.edit_job_record(job["id"], {"gfs_enabled": True})
         self.assertEqual(reenabled["gfs"], {"weekly": 8, "monthly": 6, "yearly": 2, "enabled": True})
-        abr_v41._apply_gfs_marks(points, dict(JOBS[job["id"]]["gfs"]))
+        point_records._apply_gfs_marks(points, dict(JOBS[job["id"]]["gfs"]))
         self.assertTrue(points[0]["gfs_protected"])
 
     def test_an_ad_hoc_full_takes_a_gfs_mark_only_in_a_week_without_a_scheduled_full(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "GFS Reasons Job",
                 "vms": ["web-01"],
@@ -1395,7 +1410,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         )
 
         def point(point_id: str, execution_type: str, reason: str, weeks_ago: int) -> dict:
-            return abr_v41.normalize_backup_point(
+            return point_records.normalize_backup_point(
                 {
                     "id": point_id,
                     "job_id": job["id"],
@@ -1415,7 +1430,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
             point("manual-active", "ActiveFull", "ForceFull", 2),
             point("manual-synthetic", "SyntheticFull", "ForceSynthetic", 0),
         ]
-        abr_v41._apply_gfs_marks(points, dict(JOBS[job["id"]]["gfs"]))
+        point_records._apply_gfs_marks(points, dict(JOBS[job["id"]]["gfs"]))
         protection = {item["id"]: bool(item["gfs_protected"]) for item in points}
 
         self.assertTrue(protection["scheduled-active"])
@@ -1424,7 +1439,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertTrue(protection["manual-synthetic"])
 
     def test_gfs_count_edit_while_disabled_leaves_policy_suspended(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "GFS Job Two",
                 "vms": ["web-01"],
@@ -1434,14 +1449,14 @@ class JobEngineLifecycleTests(unittest.TestCase):
                 "gfs": {"weekly": 8, "monthly": 6, "yearly": 2},
             }
         )
-        abr_v41.edit_job_record(job["id"], {"gfs_enabled": False})
+        job_admin.edit_job_record(job["id"], {"gfs_enabled": False})
 
-        updated = abr_v41.edit_job_record(job["id"], {"gfs_weekly": 3})
+        updated = job_admin.edit_job_record(job["id"], {"gfs_weekly": 3})
 
         self.assertEqual(updated["gfs"], {"weekly": 3, "monthly": 6, "yearly": 2, "enabled": False})
 
     def test_create_job_defaults_compression_and_encryption_when_unset(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {"name": "Defaults Job", "vms": ["web-01"], "inventory_id": self.inventory["id"], "repo_id": "repo-1", "active_full_schedule": {"type": "weekly", "days": ["sunday"], "time": "02:00"}}
         )
 
@@ -1450,7 +1465,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertEqual(job["encryption"]["key_set"], False)
 
     def test_create_job_stores_compression_and_masks_encryption_key(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Encrypted Job",
                 "vms": ["web-01"],
@@ -1472,8 +1487,8 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertEqual(stored["task_parameters"]["encryption_key"], "S3cr3t-key-01")
 
     def test_create_job_rejects_out_of_range_compression_level(self) -> None:
-        with self.assertRaises(abr_v41.ApiError):
-            abr_v41.create_backup_job(
+        with self.assertRaises(api_errors.ApiError):
+            job_create.create_backup_job(
                 {
                     "name": "Bad Compression",
                     "vms": ["web-01"],
@@ -1487,8 +1502,8 @@ class JobEngineLifecycleTests(unittest.TestCase):
     def test_create_job_refuses_encryption_without_a_key(self) -> None:
         before = len(JOBS)
 
-        with self.assertRaises(abr_v41.ApiError) as ctx:
-            abr_v41.create_backup_job(
+        with self.assertRaises(api_errors.ApiError) as ctx:
+            job_create.create_backup_job(
                 {
                     "name": "Default Encryption",
                     "vms": ["web-01"],
@@ -1504,7 +1519,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertEqual(len(JOBS), before)
 
     def test_turning_encryption_on_by_edit_refuses_without_a_key(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Later Encryption",
                 "vms": ["web-01"],
@@ -1514,8 +1529,8 @@ class JobEngineLifecycleTests(unittest.TestCase):
             }
         )
 
-        with self.assertRaises(abr_v41.ApiError) as ctx:
-            abr_v41.edit_job_record(job["id"], {"task_parameters": {"encryption_enabled": True}})
+        with self.assertRaises(api_errors.ApiError) as ctx:
+            job_admin.edit_job_record(job["id"], {"task_parameters": {"encryption_enabled": True}})
 
         self.assertEqual(ctx.exception.status_code, 422)
         self.assertEqual(ctx.exception.code, "encryption_key_required")
@@ -1523,7 +1538,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertNotIn("encryption_key", JOBS[job["id"]]["task_parameters"])
 
     def test_reaffirming_encryption_without_a_key_keeps_the_stored_one(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Reaffirmed Encryption",
                 "vms": ["web-01"],
@@ -1534,14 +1549,14 @@ class JobEngineLifecycleTests(unittest.TestCase):
             }
         )
 
-        edited = abr_v41.edit_job_record(job["id"], {"task_parameters": {"encryption_enabled": True}})
+        edited = job_admin.edit_job_record(job["id"], {"task_parameters": {"encryption_enabled": True}})
 
         self.assertEqual(edited["encryption"]["enabled"], True)
         self.assertEqual(edited["encryption"]["key_set"], True)
         self.assertEqual(JOBS[job["id"]]["task_parameters"]["encryption_key"], "S3cr3t-key-01")
 
     def test_turning_encryption_off_drops_the_stored_key(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Toggled Encryption",
                 "vms": ["web-01"],
@@ -1552,7 +1567,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
             }
         )
 
-        disabled = abr_v41.edit_job_record(
+        disabled = job_admin.edit_job_record(
             job["id"], {"task_parameters": {"encryption_enabled": False, "encryption_key": None}}
         )
 
@@ -1561,16 +1576,16 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertNotIn("encryption_key", JOBS[job["id"]]["task_parameters"])
 
     def test_edit_job_updates_compression_level_and_sets_encryption(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {"name": "Editable Options Job", "vms": ["web-01"], "inventory_id": self.inventory["id"], "repo_id": "repo-1", "active_full_schedule": {"type": "weekly", "days": ["sunday"], "time": "02:00"}}
         )
 
-        updated = abr_v41.edit_job_record(job["id"], {"task_parameters": {"compression_level": 9}})
+        updated = job_admin.edit_job_record(job["id"], {"task_parameters": {"compression_level": 9}})
         self.assertEqual(updated["compression_level"], 9)
         self.assertEqual(updated["encryption"]["enabled"], False)
         self.assertEqual(updated["encryption"]["key_set"], False)
 
-        encrypted = abr_v41.edit_job_record(
+        encrypted = job_admin.edit_job_record(
             job["id"],
             {"task_parameters": {"encryption_enabled": True, "encryption_key": "Top-secret-01"}},
         )
@@ -1579,13 +1594,13 @@ class JobEngineLifecycleTests(unittest.TestCase):
         # Compression level set by the earlier edit must survive an unrelated update.
         self.assertEqual(encrypted["compression_level"], 9)
 
-        reset = abr_v41.edit_job_record(job["id"], {"task_parameters": {"encryption_enabled": None, "encryption_key": None}})
+        reset = job_admin.edit_job_record(job["id"], {"task_parameters": {"encryption_enabled": None, "encryption_key": None}})
         self.assertEqual(reset["encryption"]["enabled"], False)
         self.assertEqual(reset["encryption"]["key_set"], False)
         self.assertNotIn("encryption_key", JOBS[job["id"]]["task_parameters"])
 
     def test_start_job_forwards_compression_and_encryption_into_session_parameters(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Wired Job",
                 "vms": ["web-01"],
@@ -1596,7 +1611,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
             }
         )
 
-        abr_v41.start_job_record(job["id"], force_full=True)
+        job_start.start_job_record(job["id"], force_full=True)
 
         tasks = [task for task in TASKS.values() if task.get("job_id") == job["id"]]
         self.assertEqual(len(tasks), 1)
@@ -1608,7 +1623,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertEqual(parameters["resolved_backup_type"], "ActiveFull")
 
     def test_start_manual_run_works_when_schedule_is_disabled(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Disabled Schedule Job",
                 "vms": ["web-01"],
@@ -1619,7 +1634,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
             }
         )
 
-        started = abr_v41.start_job_record(job["id"], force_full=True)
+        started = job_start.start_job_record(job["id"], force_full=True)
 
         self.assertEqual(started["job"]["id"], job["id"])
         self.assertEqual(len(started["items"]), 1)
@@ -1632,7 +1647,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         # next_incremental_run_at forward the same way the scheduler's own dispatch does,
         # or the very next scheduler poll sees the stale, still-due
         # next_incremental_run_at and fires the job again right behind the manual run.
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Overdue Periodic Job",
                 "vms": ["web-01"],
@@ -1646,7 +1661,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         overdue_at = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
         JOBS[job["id"]]["next_incremental_run_at"] = overdue_at
 
-        started = abr_v41.start_job_record(job["id"])
+        started = job_start.start_job_record(job["id"])
         self.assertEqual(len(started["items"]), 1)
 
         # next_incremental_run_at must have moved into the future...
@@ -1660,7 +1675,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
         self.assertEqual(len(tasks), 1)
 
     def test_delete_removes_job_record(self) -> None:
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Delete Me",
                 "vms": ["web-01"],
@@ -1670,7 +1685,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
             }
         )
 
-        deleted = abr_v41.delete_job_record(job["id"])
+        deleted = job_admin.delete_job_record(job["id"])
 
         self.assertTrue(deleted["deleted"])
         self.assertNotIn(job["id"], JOBS)
@@ -1947,7 +1962,7 @@ class JobCurrentVmNameTests(unittest.TestCase):
         RESOURCES_BY_HV["inv-1"] = {
             ("virtual_machine", "vm-uuid-1"): {"resource_type": "virtual_machine", "external_id": "vm-uuid-1", "name": "web01-renamed"},
         }
-        self.job = abr_v41.normalize_job_record(
+        self.job = job_records.normalize_job_record(
             {
                 "id": "job-1",
                 "name": "Nightly",
@@ -1958,14 +1973,14 @@ class JobCurrentVmNameTests(unittest.TestCase):
         )
 
     def test_a_renamed_vm_is_shown_under_its_current_name(self) -> None:
-        dto = abr_v41.job_to_dto(self.job)
+        dto = job_views.job_to_dto(self.job)
         self.assertEqual(dto["vm_ids"], ["vm-uuid-1", "vm-uuid-gone"])
         self.assertEqual(dto["vm_names"], ["web01-renamed", "db01"])
         self.assertEqual(dto["vms"], [{"id": "vm-uuid-1", "name": "web01-renamed"}, {"id": "vm-uuid-gone", "name": "db01"}])
 
     def test_a_vm_missing_from_the_inventory_keeps_its_stored_name(self) -> None:
         RESOURCES_BY_HV.clear()
-        self.assertEqual(abr_v41._job_vm_current_names(self.job), ["web01", "db01"])
+        self.assertEqual(job_start._job_vm_current_names(self.job), ["web01", "db01"])
 
 
 if __name__ == "__main__":

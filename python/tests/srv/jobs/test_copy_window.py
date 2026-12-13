@@ -18,8 +18,9 @@ from python.srv.core.mongo_db_wrapper import (
     TASKS,
 )
 from python.srv.core.task_executor import TaskStopRequested
-from python.srv.services import abr_v41, backup_copy
+from python.srv.services import backup_copy
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import job_admin, job_create, job_records, point_records
 
 FULL = {"type": "weekly", "days": ["sunday"], "time": "02:00"}
 VM = "vm-1"
@@ -112,7 +113,7 @@ class _Catalog(unittest.TestCase):
         HYPERVISORS["vc"] = {"id": "vc", "name": "vCenter", "kind": "vcenter", "type": "vsphere"}
         REPOSITORIES["src"] = {"id": "src", "name": "Source", "type": "local", "path": tempfile.mkdtemp()}
         REPOSITORIES["dst"] = {"id": "dst", "name": "Offsite", "type": "local", "path": tempfile.mkdtemp()}
-        JOBS["nightly"] = abr_v41.normalize_job_record(
+        JOBS["nightly"] = job_records.normalize_job_record(
             {
                 "id": "nightly",
                 "name": "Nightly",
@@ -125,7 +126,7 @@ class _Catalog(unittest.TestCase):
                 "task_parameters": {},
             }
         )
-        BACKUPS["f1"] = abr_v41.normalize_backup_point(
+        BACKUPS["f1"] = point_records.normalize_backup_point(
             {
                 "id": "f1",
                 "status": "available",
@@ -143,7 +144,7 @@ class _Catalog(unittest.TestCase):
                 "artifact": {"disks": [{"index": 0, "abr_backup_name": "disk-0.vmdk", "abr_path": "/r/f1"}]},
             }
         )
-        self.copy = abr_v41.create_backup_copy_job(
+        self.copy = job_create.create_backup_copy_job(
             {
                 "name": "Offsite copy",
                 "source_jobs": ["Nightly"],
@@ -160,12 +161,12 @@ class CopyWindowJobTests(_Catalog):
 
         self.assertEqual(view["copy_window_summary"], "Mon 22:00-23:00")
         self.assertEqual(
-            abr_v41.edit_job_record(self.copy["id"], {"copy_window": None})["backup_copy"]["copy_window_summary"], "any time"
+            job_admin.edit_job_record(self.copy["id"], {"copy_window": None})["backup_copy"]["copy_window_summary"], "any time"
         )
 
     def test_a_bad_window_is_refused_and_the_job_is_kept(self) -> None:
         with self.assertRaises(ApiError) as caught:
-            abr_v41.edit_job_record(self.copy["id"], {"copy_window": ["thu,mon 22:00-23:00"]})
+            job_admin.edit_job_record(self.copy["id"], {"copy_window": ["thu,mon 22:00-23:00"]})
 
         self.assertEqual(caught.exception.code, "invalid_copy_window")
         self.assertEqual(JOBS[self.copy["id"]]["copy_window"][0]["days"], ["Mon"])
@@ -212,7 +213,7 @@ class CopyWindowJobTests(_Catalog):
         self.assertEqual([task["trigger"] for task in sessions], ["copy-window"])
 
     def test_a_cut_copy_of_a_switched_off_job_is_still_finished(self) -> None:
-        abr_v41.edit_job_record(self.copy["id"], {"enabled": False})
+        job_admin.edit_job_record(self.copy["id"], {"enabled": False})
 
         backup_copy.on_session_finished(
             {
@@ -269,10 +270,10 @@ class WindowChangedWhileCopyingTests(_Catalog):
         self.addCleanup(clock.stop)
 
     def _edit(self, *rules: str) -> None:
-        abr_v41.edit_job_record(self.copy["id"], {"copy_window": list(rules)})
+        job_admin.edit_job_record(self.copy["id"], {"copy_window": list(rules)})
 
     def _snapshot(self) -> dict:
-        return abr_v41.normalize_job_record(JOBS[self.copy["id"]])
+        return job_records.normalize_job_record(JOBS[self.copy["id"]])
 
     def test_a_running_copy_stops_when_the_window_is_changed_so_that_now_is_outside_it(self) -> None:
         self._edit("mon 10:00-16:00")

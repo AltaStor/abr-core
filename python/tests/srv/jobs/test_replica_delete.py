@@ -8,9 +8,11 @@ from typing import Any
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import HYPERVISORS, JOBS, TASKS
-from python.srv.services import abr_v41
+from python.srv.services import api_errors
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import (
+    job_admin,
+    job_records,
     replica_leftovers,
     replica_update,
     replication_session,
@@ -253,8 +255,8 @@ class DeleteJobRecordTests(unittest.TestCase):
         for store in (JOBS, TASKS):
             store.clear()
         self.addCleanup(lambda: [store.clear() for store in (JOBS, TASKS)])
-        JOBS[JOB_ID] = abr_v41.normalize_job_record(_job())
-        JOBS["nightly"] = abr_v41.normalize_job_record({"id": "nightly", "name": "Nightly", "job_type": "backup", "vm_ids": ["vm-9"], "vm_names": ["x"]})
+        JOBS[JOB_ID] = job_records.normalize_job_record(_job())
+        JOBS["nightly"] = job_records.normalize_job_record({"id": "nightly", "name": "Nightly", "job_type": "backup", "vm_ids": ["vm-9"], "vm_names": ["x"]})
         self.deleted: list[str] = []
         self.removed = {"replica_deleted": True, "replica_vm_name": "sql-01-replica", "removed_vms": ["sql-01-replica"], "files_left": []}
         patcher = patch("python.srv.services.engine.replica_update.delete_replica", self._delete_replica)
@@ -271,13 +273,13 @@ class DeleteJobRecordTests(unittest.TestCase):
         return dict(self.removed)
 
     def test_without_the_flag_the_replica_is_kept(self) -> None:
-        result = abr_v41.delete_job_record(JOB_ID)
+        result = job_admin.delete_job_record(JOB_ID)
 
         self.assertEqual(result, {"id": JOB_ID, "deleted": True})
         self.assertEqual((self.asked, self.deleted), ([], [JOB_ID]))
 
     def test_with_the_flag_the_replica_goes_first_and_the_answer_says_so(self) -> None:
-        result = abr_v41.delete_job_record(JOB_ID, delete_replica=True)
+        result = job_admin.delete_job_record(JOB_ID, delete_replica=True)
 
         self.assertEqual((self.asked, self.deleted), ([JOB_ID], [JOB_ID]))
         self.assertEqual(result["message"], "Deleted the job and its replica sql-01-replica")
@@ -286,14 +288,14 @@ class DeleteJobRecordTests(unittest.TestCase):
     def test_a_replica_that_was_gone_is_named(self) -> None:
         self.removed.update(replica_deleted=False, removed_vms=[])
 
-        result = abr_v41.delete_job_record(JOB_ID, delete_replica=True)
+        result = job_admin.delete_job_record(JOB_ID, delete_replica=True)
 
         self.assertEqual(result["message"], "Deleted the job; its replica sql-01-replica was not on the target any more")
 
     def test_kept_copies_are_named(self) -> None:
         self.removed["kept_vms"] = ["sql-01-replica-clone"]
 
-        result = abr_v41.delete_job_record(JOB_ID, delete_replica=True)
+        result = job_admin.delete_job_record(JOB_ID, delete_replica=True)
 
         self.assertIn("Kept sql-01-replica-clone: it carries this job's mark but is a copy of the finished replica", result["message"])
         self.assertEqual(result["kept_vms"], ["sql-01-replica-clone"])
@@ -301,16 +303,16 @@ class DeleteJobRecordTests(unittest.TestCase):
     def test_files_that_could_not_be_removed_are_named(self) -> None:
         self.removed["files_left"] = ["[ds] r/01.vmdk"]
 
-        result = abr_v41.delete_job_record(JOB_ID, delete_replica=True)
+        result = job_admin.delete_job_record(JOB_ID, delete_replica=True)
 
         self.assertTrue(result["message"].endswith("Could not delete [ds] r/01.vmdk; remove them by hand"))
 
     def test_a_refused_replica_deletion_keeps_the_job(self) -> None:
         def refuse(_job):
-            raise abr_v41.api_error(409, "replica_not_deleted", "Replica sql-01-replica is powered on")
+            raise api_errors.api_error(409, "replica_not_deleted", "Replica sql-01-replica is powered on")
 
         with patch("python.srv.services.engine.replica_update.delete_replica", refuse), self.assertRaises(ApiError):
-            abr_v41.delete_job_record(JOB_ID, delete_replica=True)
+            job_admin.delete_job_record(JOB_ID, delete_replica=True)
 
         self.assertEqual(self.deleted, [])
         self.assertIn(JOB_ID, JOBS)
@@ -319,14 +321,14 @@ class DeleteJobRecordTests(unittest.TestCase):
         TASKS["s1"] = {"id": "s1", "job_id": JOB_ID, "task_type": "replication", "status": "running"}
 
         with self.assertRaises(ApiError) as caught:
-            abr_v41.delete_job_record(JOB_ID, delete_replica=True)
+            job_admin.delete_job_record(JOB_ID, delete_replica=True)
 
         self.assertEqual(caught.exception.code, "job_has_active_sessions")
         self.assertEqual(self.asked, [])
 
     def test_the_flag_is_refused_on_other_jobs(self) -> None:
         with self.assertRaises(ApiError) as caught:
-            abr_v41.delete_job_record("nightly", delete_replica=True)
+            job_admin.delete_job_record("nightly", delete_replica=True)
 
         self.assertEqual((caught.exception.status_code, caught.exception.code), (422, "invalid_job"))
         self.assertIn("--delete-replica applies to replication jobs only", caught.exception.message)

@@ -8,7 +8,14 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, TASKS
-from python.srv.services import abr_v41, backup_catalog
+from python.srv.services import backup_catalog
+from python.srv.services.engine import (
+    chain_retention,
+    job_records,
+    job_views,
+    point_records,
+    session_records,
+)
 
 CHAIN_ID = "backup::job-1::vm-1::repo-1"
 
@@ -22,7 +29,7 @@ def _stamp(delta: timedelta) -> str:
 
 
 def _point(point_id: str, created_at: str, *, full: bool, parent_point_id: str | None = None) -> dict:
-    return abr_v41.normalize_backup_point(
+    return point_records.normalize_backup_point(
         {
             "id": point_id,
             "job_id": "job-1",
@@ -65,7 +72,7 @@ class ChainClockAnomalyTests(unittest.TestCase):
     def test_a_point_dated_ahead_of_the_server_is_reported(self) -> None:
         _store(_point("full-1", _stamp(timedelta(days=30)), full=True))
 
-        anomalies = abr_v41.chain_clock_anomalies(CHAIN_ID)
+        anomalies = chain_retention.chain_clock_anomalies(CHAIN_ID)
 
         self.assertEqual([item["kind"] for item in anomalies], ["ahead_of_server_clock"])
         self.assertEqual(anomalies[0]["point_id"], "full-1")
@@ -74,7 +81,7 @@ class ChainClockAnomalyTests(unittest.TestCase):
     def test_a_point_a_few_seconds_ahead_is_not_reported(self) -> None:
         _store(_point("full-1", _stamp(timedelta(seconds=30)), full=True))
 
-        self.assertEqual(abr_v41.chain_clock_anomalies(CHAIN_ID), [])
+        self.assertEqual(chain_retention.chain_clock_anomalies(CHAIN_ID), [])
 
     def test_an_incremental_older_than_its_parent_is_reported(self) -> None:
         _store(
@@ -82,7 +89,7 @@ class ChainClockAnomalyTests(unittest.TestCase):
             _point("incr-1", _stamp(-timedelta(minutes=5)), full=False, parent_point_id="full-1"),
         )
 
-        anomalies = abr_v41.chain_clock_anomalies(CHAIN_ID)
+        anomalies = chain_retention.chain_clock_anomalies(CHAIN_ID)
 
         kinds = sorted(item["kind"] for item in anomalies)
         self.assertEqual(kinds, ["ahead_of_server_clock", "older_than_its_parent"])
@@ -97,10 +104,10 @@ class ChainClockAnomalyTests(unittest.TestCase):
             _point("incr-2", _stamp(-timedelta(hours=1)), full=False, parent_point_id="incr-1"),
         )
 
-        self.assertEqual(abr_v41.chain_clock_anomalies(CHAIN_ID), [])
+        self.assertEqual(chain_retention.chain_clock_anomalies(CHAIN_ID), [])
 
     def test_an_unknown_chain_reports_nothing(self) -> None:
-        self.assertEqual(abr_v41.chain_clock_anomalies("backup::nope::nope::nope"), [])
+        self.assertEqual(chain_retention.chain_clock_anomalies("backup::nope::nope::nope"), [])
 
 
 class JobClockAnomalyTests(unittest.TestCase):
@@ -114,7 +121,7 @@ class JobClockAnomalyTests(unittest.TestCase):
         }
 
     def test_a_last_run_dated_ahead_of_the_server_is_reported(self) -> None:
-        anomalies = abr_v41.job_clock_anomalies(self._job(_stamp(timedelta(days=4))))
+        anomalies = job_views.job_clock_anomalies(self._job(_stamp(timedelta(days=4))))
 
         self.assertEqual([item["kind"] for item in anomalies], ["last_run_ahead_of_server_clock"])
         self.assertTrue(anomalies[0]["server_time"])
@@ -122,16 +129,16 @@ class JobClockAnomalyTests(unittest.TestCase):
         self.assertIn(anomalies[0]["server_time"], anomalies[0]["message"])
 
     def test_a_last_run_that_is_not_a_date_reports_nothing(self) -> None:
-        self.assertEqual(abr_v41.job_clock_anomalies(self._job("not-a-date")), [])
+        self.assertEqual(job_views.job_clock_anomalies(self._job("not-a-date")), [])
 
     def test_a_last_run_a_few_seconds_ahead_is_not_reported(self) -> None:
-        self.assertEqual(abr_v41.job_clock_anomalies(self._job(_stamp(timedelta(seconds=20)))), [])
+        self.assertEqual(job_views.job_clock_anomalies(self._job(_stamp(timedelta(seconds=20)))), [])
 
     def test_an_ordinary_last_run_reports_nothing(self) -> None:
-        self.assertEqual(abr_v41.job_clock_anomalies(self._job(_stamp(timedelta(hours=-3)))), [])
+        self.assertEqual(job_views.job_clock_anomalies(self._job(_stamp(timedelta(hours=-3)))), [])
 
     def test_a_job_that_never_ran_reports_nothing(self) -> None:
-        self.assertEqual(abr_v41.job_clock_anomalies(self._job(None)), [])
+        self.assertEqual(job_views.job_clock_anomalies(self._job(None)), [])
 
     def test_the_job_dto_carries_the_anomaly(self) -> None:
         JOBS.clear()
@@ -147,7 +154,7 @@ class JobClockAnomalyTests(unittest.TestCase):
             "last_run_at": _stamp(timedelta(days=4)),
         }
 
-        dto = abr_v41.job_to_dto(abr_v41.normalize_job_record(JOBS["job-1"]))
+        dto = job_views.job_to_dto(job_records.normalize_job_record(JOBS["job-1"]))
 
         self.assertEqual([item["kind"] for item in dto["clock_anomalies"]], ["last_run_ahead_of_server_clock"])
 
@@ -162,7 +169,7 @@ class RetentionWithAPointAheadOfTheClockTests(unittest.TestCase):
     @staticmethod
     def _run_retention() -> None:
         with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
-            abr_v41.apply_retention_to_chain(_job(), vm_id="vm-1", repository_id="repo-1")
+            chain_retention.apply_retention_to_chain(_job(), vm_id="vm-1", repository_id="repo-1")
 
     def test_a_full_dated_ahead_expires_with_the_backups_that_chain_onto_it(self) -> None:
         _store(
@@ -211,7 +218,7 @@ class RetentionWithAPointAheadOfTheClockTests(unittest.TestCase):
         )
 
         with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
-            abr_v41.apply_retention_to_chain(
+            chain_retention.apply_retention_to_chain(
                 _job(gfs={"enabled": True, "weekly": 1, "monthly": 0, "yearly": 0}),
                 vm_id="vm-1",
                 repository_id="repo-1",
@@ -279,7 +286,7 @@ class APointAheadOfTheClockReachesTheSessionTests(unittest.TestCase):
         with self.assertLogs("python.srv.services.backup_catalog", level="WARNING") as captured:
             self._register(task)
 
-        session = abr_v41.session_to_dto(task)
+        session = session_records.session_to_dto(task)
         messages = [str(item.get("message") or "") for item in session["warnings"]]
         self.assertTrue(any("full-1" in message and "ahead of this server" in message for message in messages), messages)
         self.assertTrue(any(item.get("kind") == "ahead_of_server_clock" for item in session["warnings"]))
@@ -293,7 +300,7 @@ class APointAheadOfTheClockReachesTheSessionTests(unittest.TestCase):
         with self.assertLogs("python.srv.services.backup_catalog", level="WARNING"):
             self._register(task)
 
-        session = abr_v41.session_to_dto(task)
+        session = session_records.session_to_dto(task)
         reported = [item for item in session["warnings"] if item.get("kind") == "older_than_its_parent"]
         self.assertTrue(reported, session["warnings"])
         self.assertEqual(reported[0]["parent_point_id"], "full-1")
@@ -307,7 +314,7 @@ class APointAheadOfTheClockReachesTheSessionTests(unittest.TestCase):
         with self.assertLogs("python.srv.services.backup_catalog", level="WARNING"):
             self._register(task)
 
-        session = abr_v41.session_to_dto(task)
+        session = session_records.session_to_dto(task)
         entries = [
             entry
             for entry in (session.get("logs") or [])
@@ -321,6 +328,6 @@ class APointAheadOfTheClockReachesTheSessionTests(unittest.TestCase):
 
         self._register(task)
 
-        session = abr_v41.session_to_dto(task)
+        session = session_records.session_to_dto(task)
         self.assertEqual(session["warnings"], [])
         self.assertEqual(session["state"], "completed")

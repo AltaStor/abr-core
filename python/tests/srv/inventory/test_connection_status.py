@@ -9,14 +9,14 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import HYPERVISORS, RESOURCES_BY_HV
 from python.srv.plugins import build_hypervisor_plugin
-from python.srv.services import abr_v41, inventory_management
+from python.srv.services import api_errors, inventory_management
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import inventory_admin, inventory_records
 from python.srv.services.inventory_management import (
     HyperVAuthError,
     HyperVCertificateError,
     HyperVUnreachableError,
 )
-
 
 HYPERV_HOST = os.getenv("ABR_TEST_HYPERV_HOST", "192.0.2.10")
 HYPERV_CLUSTER_HOST = os.getenv("ABR_TEST_HYPERV_CLUSTER_HOST", "192.0.2.11")
@@ -75,7 +75,7 @@ class InventoryStatusAfterRegistrationTests(unittest.TestCase):
         with patch.object(
             inventory_management.HyperVInventoryProvider, "test_connection", return_value=None
         ):
-            created = abr_v41.create_inventory_record(dict(HYPERV_PAYLOAD))
+            created = inventory_admin.create_inventory_record(dict(HYPERV_PAYLOAD))
 
         self.assertEqual(created["status"], "available")
         self.assertTrue(created["status_checked_at"])
@@ -86,7 +86,7 @@ class InventoryStatusAfterRegistrationTests(unittest.TestCase):
         with patch.object(inventory_management, "_endpoint_reachable", return_value=True), patch.object(
             inventory_management.VsphereInventoryProvider, "test_connection", return_value=None
         ):
-            created = abr_v41.create_inventory_record(dict(VSPHERE_PAYLOAD))
+            created = inventory_admin.create_inventory_record(dict(VSPHERE_PAYLOAD))
 
         self.assertEqual(created["status"], "available")
         self.assertTrue(created["status_checked_at"])
@@ -94,7 +94,7 @@ class InventoryStatusAfterRegistrationTests(unittest.TestCase):
     def test_a_type_the_server_cannot_prove_stays_unknown(self) -> None:
         payload = {"name": "xcp-01", "type": "xcp-ng", "address": "10.0.0.5", "token": "t"}
 
-        created = abr_v41.create_inventory_record(payload)
+        created = inventory_admin.create_inventory_record(payload)
 
         self.assertEqual(created["status"], "unknown")
         self.assertIsNone(created["status_checked_at"])
@@ -105,8 +105,8 @@ class InventoryStatusAfterRegistrationTests(unittest.TestCase):
             "test_connection",
             side_effect=HyperVAuthError(HYPERV_HOST, HYPERV_USERNAME, "401"),
         ):
-            with self.assertRaises(abr_v41.ApiError) as caught:
-                abr_v41.create_inventory_record(dict(HYPERV_PAYLOAD))
+            with self.assertRaises(api_errors.ApiError) as caught:
+                inventory_admin.create_inventory_record(dict(HYPERV_PAYLOAD))
 
         self.assertEqual(caught.exception.details.get("reason"), "auth")
         self.assertEqual(list(HYPERVISORS), [])
@@ -119,7 +119,7 @@ class InventoryStatusAfterAnEditTests(unittest.TestCase):
         with patch.object(
             inventory_management.HyperVInventoryProvider, "test_connection", return_value=None
         ):
-            self.created = abr_v41.create_inventory_record(dict(HYPERV_PAYLOAD))
+            self.created = inventory_admin.create_inventory_record(dict(HYPERV_PAYLOAD))
         self.inventory_id = self.created["id"]
 
     def tearDown(self) -> None:
@@ -130,7 +130,7 @@ class InventoryStatusAfterAnEditTests(unittest.TestCase):
         with patch.object(
             inventory_management.HyperVInventoryProvider, "test_connection", return_value=None
         ) as check:
-            edited = abr_v41.edit_inventory_record(self.inventory_id, {"password": "new-secret"})
+            edited = inventory_admin.edit_inventory_record(self.inventory_id, {"password": "new-secret"})
 
         check.assert_called_once()
         self.assertEqual(edited["status"], "available")
@@ -142,7 +142,7 @@ class InventoryStatusAfterAnEditTests(unittest.TestCase):
             "test_connection",
             side_effect=HyperVAuthError(HYPERV_HOST, HYPERV_USERNAME, "401"),
         ):
-            edited = abr_v41.edit_inventory_record(self.inventory_id, {"password": "wrong"})
+            edited = inventory_admin.edit_inventory_record(self.inventory_id, {"password": "wrong"})
 
         self.assertEqual(edited["status"], "unavailable")
         self.assertIn("rejected the credentials", edited["status_error"])
@@ -158,7 +158,7 @@ class InventoryStatusAfterAnEditTests(unittest.TestCase):
             "test_connection",
             side_effect=HyperVUnreachableError(HYPERV_SECOND_HOST, [5986, 5985]),
         ):
-            edited = abr_v41.edit_inventory_record(self.inventory_id, {"address": HYPERV_SECOND_HOST})
+            edited = inventory_admin.edit_inventory_record(self.inventory_id, {"address": HYPERV_SECOND_HOST})
 
         self.assertEqual(edited["status"], "unavailable")
         self.assertIn("did not answer WinRM", edited["status_error"])
@@ -167,7 +167,7 @@ class InventoryStatusAfterAnEditTests(unittest.TestCase):
         with patch.object(
             inventory_management.HyperVInventoryProvider, "test_connection"
         ) as check:
-            edited = abr_v41.edit_inventory_record(self.inventory_id, {"name": "HyperV-01-renamed"})
+            edited = inventory_admin.edit_inventory_record(self.inventory_id, {"name": "HyperV-01-renamed"})
 
         check.assert_not_called()
         self.assertEqual(edited["name"], "HyperV-01-renamed")
@@ -177,7 +177,7 @@ class InventoryStatusAfterAnEditTests(unittest.TestCase):
         with patch.object(
             inventory_management.HyperVInventoryProvider, "test_connection"
         ) as check:
-            abr_v41.edit_inventory_record(self.inventory_id, {"description": "lab cluster"})
+            inventory_admin.edit_inventory_record(self.inventory_id, {"description": "lab cluster"})
 
         check.assert_not_called()
 
@@ -189,7 +189,7 @@ class InventoryStatusFromAnExplicitTestTests(unittest.TestCase):
         with patch.object(
             inventory_management.HyperVInventoryProvider, "test_connection", return_value=None
         ):
-            self.inventory_id = abr_v41.create_inventory_record(dict(HYPERV_PAYLOAD))["id"]
+            self.inventory_id = inventory_admin.create_inventory_record(dict(HYPERV_PAYLOAD))["id"]
 
     def tearDown(self) -> None:
         HYPERVISORS.clear()
@@ -201,7 +201,7 @@ class InventoryStatusFromAnExplicitTestTests(unittest.TestCase):
             "test_connection",
             side_effect=HyperVUnreachableError(HYPERV_HOST, [5986, 5985]),
         ):
-            result = abr_v41.test_inventory(self.inventory_id)
+            result = inventory_admin.test_inventory(self.inventory_id)
 
         self.assertEqual(result["status"], "error")
         record = HYPERVISORS[self.inventory_id]
@@ -215,11 +215,11 @@ class InventoryStatusFromAnExplicitTestTests(unittest.TestCase):
             "test_connection",
             side_effect=HyperVUnreachableError(HYPERV_HOST, [5986, 5985]),
         ):
-            abr_v41.test_inventory(self.inventory_id)
+            inventory_admin.test_inventory(self.inventory_id)
         with patch.object(
             inventory_management.HyperVInventoryProvider, "test_connection", return_value=None
         ):
-            result = abr_v41.test_inventory(self.inventory_id)
+            result = inventory_admin.test_inventory(self.inventory_id)
 
         self.assertEqual(result["status"], "success")
         record = HYPERVISORS[self.inventory_id]
@@ -227,7 +227,7 @@ class InventoryStatusFromAnExplicitTestTests(unittest.TestCase):
         self.assertIsNone(record["status_error"])
 
     def test_the_inventory_dto_carries_the_status_and_when_it_was_checked(self) -> None:
-        item = abr_v41.normalize_inventory_record(HYPERVISORS[self.inventory_id])
+        item = inventory_records.normalize_inventory_record(HYPERVISORS[self.inventory_id])
 
         self.assertIn("status_checked_at", item)
         self.assertIn("status_error", item)
@@ -245,7 +245,7 @@ def _add_hyperv(name: str, address: str, identity: dict) -> dict:
     with patch.object(
         inventory_management.HyperVInventoryProvider, "test_connection", return_value=identity
     ):
-        return abr_v41.create_inventory_record(payload)
+        return inventory_admin.create_inventory_record(payload)
 
 
 class OneClusterIsRegisteredOnceTests(unittest.TestCase):
@@ -267,7 +267,7 @@ class OneClusterIsRegisteredOnceTests(unittest.TestCase):
     def test_the_same_cluster_under_its_cluster_address_is_refused(self) -> None:
         _add_hyperv("node-01", HYPERV_HOST, CLUSTER_IDENTITY)
 
-        with self.assertRaises(abr_v41.ApiError) as caught:
+        with self.assertRaises(api_errors.ApiError) as caught:
             _add_hyperv("cluster", HYPERV_CLUSTER_HOST, OTHER_NODE_IDENTITY)
 
         self.assertEqual(caught.exception.status_code, 409)
@@ -286,7 +286,7 @@ class OneClusterIsRegisteredOnceTests(unittest.TestCase):
     def test_the_same_standalone_host_twice_is_refused_by_its_computer_name(self) -> None:
         _add_hyperv("solo", "10.0.0.7", STANDALONE_IDENTITY)
 
-        with self.assertRaises(abr_v41.ApiError) as caught:
+        with self.assertRaises(api_errors.ApiError) as caught:
             _add_hyperv("solo-again", "10.0.0.8", STANDALONE_IDENTITY)
 
         self.assertEqual(caught.exception.details.get("scope"), "host")
@@ -316,8 +316,8 @@ class OneClusterIsRegisteredOnceTests(unittest.TestCase):
             "test_connection",
             return_value=OTHER_NODE_IDENTITY,
         ):
-            with self.assertRaises(abr_v41.ApiError) as caught:
-                abr_v41.edit_inventory_record(other["id"], {"address": HYPERV_CLUSTER_HOST})
+            with self.assertRaises(api_errors.ApiError) as caught:
+                inventory_admin.edit_inventory_record(other["id"], {"address": HYPERV_CLUSTER_HOST})
 
         self.assertEqual(caught.exception.code, "inventory_already_registered")
         self.assertEqual(HYPERVISORS[other["id"]]["metadata"]["cluster_name"], "other-cluster")
@@ -330,7 +330,7 @@ class OneClusterIsRegisteredOnceTests(unittest.TestCase):
             "test_connection",
             return_value=OTHER_NODE_IDENTITY,
         ):
-            edited = abr_v41.edit_inventory_record(created["id"], {"address": HYPERV_CLUSTER_HOST})
+            edited = inventory_admin.edit_inventory_record(created["id"], {"address": HYPERV_CLUSTER_HOST})
 
         self.assertEqual(edited["status"], "available")
         self.assertEqual(HYPERVISORS[created["id"]]["metadata"]["computer_name"], HYPERV_NODE_B.upper())
@@ -374,7 +374,7 @@ class InventoryEditTlsTests(unittest.TestCase):
 
     def _vcenter(self, *, insecure: bool = True) -> dict:
         with patch.object(inventory_management.VsphereInventoryProvider, "test_connection", return_value=None):
-            return abr_v41.create_inventory_record({**VSPHERE_PAYLOAD, "insecure": insecure})
+            return inventory_admin.create_inventory_record({**VSPHERE_PAYLOAD, "insecure": insecure})
 
     def _untrusted(self):
         return patch.object(
@@ -388,7 +388,7 @@ class InventoryEditTlsTests(unittest.TestCase):
         before = dict(HYPERVISORS[created["id"]])
 
         with self._untrusted(), self.assertRaises(ApiError) as caught:
-            abr_v41.edit_inventory_record(created["id"], {"insecure": False})
+            inventory_admin.edit_inventory_record(created["id"], {"insecure": False})
 
         self.assertEqual((caught.exception.status_code, caught.exception.code), (422, "inventory_unreachable"))
         self.assertEqual(caught.exception.details["reason"], "certificate")
@@ -402,7 +402,7 @@ class InventoryEditTlsTests(unittest.TestCase):
         created = self._vcenter()
 
         with patch.object(inventory_management.VsphereInventoryProvider, "test_connection", return_value=None):
-            edited = abr_v41.edit_inventory_record(created["id"], {"insecure": False})
+            edited = inventory_admin.edit_inventory_record(created["id"], {"insecure": False})
 
         self.assertEqual(edited["status"], "available")
         self.assertTrue(HYPERVISORS[created["id"]]["metadata"]["verify_ssl"])
@@ -411,7 +411,7 @@ class InventoryEditTlsTests(unittest.TestCase):
         created = self._vcenter(insecure=False)
 
         with self._untrusted(), self.assertRaises(ApiError) as caught:
-            abr_v41.edit_inventory_record(created["id"], {"address": "192.0.2.21"})
+            inventory_admin.edit_inventory_record(created["id"], {"address": "192.0.2.21"})
 
         self.assertEqual(caught.exception.details["reason"], "certificate")
         self.assertEqual(HYPERVISORS[created["id"]]["metadata"]["host"], VCENTER_HOST)
@@ -420,7 +420,7 @@ class InventoryEditTlsTests(unittest.TestCase):
         created = self._vcenter(insecure=False)
 
         with self._untrusted():
-            edited = abr_v41.edit_inventory_record(created["id"], {"password": "new-test-password"})
+            edited = inventory_admin.edit_inventory_record(created["id"], {"password": "new-test-password"})
 
         self.assertEqual(edited["status"], "unavailable")
         self.assertIn("certificate", HYPERVISORS[created["id"]]["status_error"])
@@ -429,18 +429,18 @@ class InventoryEditTlsTests(unittest.TestCase):
         created = self._vcenter(insecure=False)
 
         with patch.object(inventory_management.VsphereInventoryProvider, "test_connection", return_value=None):
-            edited = abr_v41.edit_inventory_record(created["id"], {"insecure": True})
+            edited = inventory_admin.edit_inventory_record(created["id"], {"insecure": True})
 
         self.assertEqual(edited["status"], "available")
         self.assertFalse(HYPERVISORS[created["id"]]["metadata"]["verify_ssl"])
 
     def test_a_hyperv_host_whose_certificate_is_not_trusted_keeps_its_setting_with_its_own_reason(self) -> None:
         with patch.object(inventory_management.HyperVInventoryProvider, "test_connection", return_value=None):
-            created = abr_v41.create_inventory_record(dict(HYPERV_PAYLOAD))
+            created = inventory_admin.create_inventory_record(dict(HYPERV_PAYLOAD))
         refused = HyperVCertificateError(HYPERV_HOST, 5986, "self-signed certificate")
 
         with patch.object(inventory_management.HyperVInventoryProvider, "test_connection", side_effect=refused), self.assertRaises(ApiError) as caught:
-            abr_v41.edit_inventory_record(created["id"], {"insecure": False})
+            inventory_admin.edit_inventory_record(created["id"], {"insecure": False})
 
         self.assertIn(f"The TLS certificate of Hyper-V host {HYPERV_HOST}:5986 was not trusted", caught.exception.message)
         self.assertIn("is left as it was", caught.exception.message)

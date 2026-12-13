@@ -26,7 +26,6 @@ from python.srv.core.mongo_db_wrapper import (
     catalog_records,
     persist_task,
 )
-from python.srv.core.time_zones import RENAMED_ZONES
 from python.srv.core.storage_tool import (
     DISK_TOOL_INTERRUPTED,
     DISK_TOOL_NAME,
@@ -42,6 +41,7 @@ from python.srv.core.storage_tool import (
     s3_block_generation_days,
 )
 from python.srv.core.subprocess_util import ProcessCancelled
+from python.srv.core.time_zones import RENAMED_ZONES
 from python.srv.core.utils import utc_now
 from python.srv.services import audit_service
 from python.srv.services.api_errors import ApiError, api_error
@@ -176,7 +176,7 @@ def _copy_source(point: dict[str, Any]) -> dict[str, Any]:
 
 
 def source_points(job: dict[str, Any]) -> list[dict[str, Any]]:
-    from python.srv.services.abr_v41 import normalized_backup_points
+    from python.srv.services.engine import point_records
 
     copy_job_id = str(job.get("id") or "")
     jobs = set(source_job_ids(job))
@@ -184,7 +184,7 @@ def source_points(job: dict[str, Any]) -> list[dict[str, Any]]:
     wanted_vms = {str(value) for value in job.get("vm_ids") or [] if str(value or "").strip()}
 
     selected = []
-    for point in normalized_backup_points():
+    for point in point_records.normalized_backup_points():
         point_job_id = str(point.get("job_id") or "")
         if (point_job_id and point_job_id == copy_job_id) or not _available(point):
             continue
@@ -212,16 +212,16 @@ def copy_targets(job: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def destination_points(job: dict[str, Any], vm_id: str) -> list[dict[str, Any]]:
-    from python.srv.services.abr_v41 import _points_for_job_vm_repo
+    from python.srv.services.engine import point_records
 
-    points = _points_for_job_vm_repo(str(job.get("id") or ""), vm_id, str(job.get("repo_id") or "") or None)
+    points = point_records._points_for_job_vm_repo(str(job.get("id") or ""), vm_id, str(job.get("repo_id") or "") or None)
     return [point for point in points if _available(point)]
 
 
 def _segments(points: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    from python.srv.services.abr_v41 import _segment_points
+    from python.srv.services.engine import point_records
 
-    return _segment_points(points)
+    return point_records._segment_points(points)
 
 
 def _vm_source_chains(job: dict[str, Any], vm_id: str) -> dict[str, list[dict[str, Any]]]:
@@ -281,7 +281,7 @@ def other_jobs_note(vm_name: str, others: list[str]) -> str:
 
 
 def plan_copy(job: dict[str, Any], vm_id: str, *, requested_type: str = "Incremental") -> dict[str, Any] | None:
-    from python.srv.services.abr_v41 import damaged_chain_points
+    from python.srv.services.engine import point_records
 
     previous_points = destination_points(job, vm_id)
     previous = previous_points[-1] if previous_points else None
@@ -290,7 +290,7 @@ def plan_copy(job: dict[str, Any], vm_id: str, *, requested_type: str = "Increme
     if not chain:
         return None
 
-    damaged = bool(damaged_chain_points(str(job.get("id") or ""), vm_id, str(job.get("repo_id") or "") or None))
+    damaged = bool(point_records.damaged_chain_points(str(job.get("id") or ""), vm_id, str(job.get("repo_id") or "") or None))
     full_requested = requested_type in FULL_EXECUTION_TYPES or damaged
     copied_id = str(_copy_source(marker or {}).get("point_id") or "")
     position = {str(point.get("id") or ""): index for index, point in enumerate(chain)}
@@ -407,14 +407,9 @@ def create_copy_sessions(
     scheduled_type: str | None = None,
     include_idle: bool = False,
 ) -> list[dict[str, Any]]:
-    from python.srv.services.abr_v41 import (
-        _append_task_log,
-        execution_phases,
-        normalize_job_record,
-        resolve_job_execution,
-    )
+    from python.srv.services.engine import job_records, job_start, session_records
 
-    normalized = normalize_job_record(job)
+    normalized = job_records.normalize_job_record(job)
     job_id = str(normalized.get("id") or "")
     wanted = {str(value) for value in vm_ids} if vm_ids else None
     run_id = run_id or str(uuid4())
@@ -439,7 +434,7 @@ def create_copy_sessions(
             logger.info("Backup copy job %s already has a session queued for VM %s; not adding another", job_id, vm_id)
             continue
 
-        execution_type, execution_reason = resolve_job_execution(
+        execution_type, execution_reason = job_start.resolve_job_execution(
             normalized,
             vm_id=vm_id,
             force_full=force_full,
@@ -452,7 +447,7 @@ def create_copy_sessions(
 
         requires_task_id = None
         chain_unchanged = True
-        for phase_type, phase_reason in execution_phases(execution_type, execution_reason):
+        for phase_type, phase_reason in job_start.execution_phases(execution_type, execution_reason):
             synthetic = phase_type == "SyntheticFull"
             parameters = dict(normalized.get("task_parameters") or {})
             parameters.update(
@@ -493,7 +488,7 @@ def create_copy_sessions(
 
             if missing_warning is not None:
                 task["warnings"] = [dict(missing_warning)]
-                _append_task_log(task, level="warn", message=missing_warning["message"], component="session")
+                session_records._append_task_log(task, level="warn", message=missing_warning["message"], component="session")
 
             announced_type, announced_reason = _announced_phase(phase_type, phase_reason, plan)
             idle = chain_unchanged and _nothing_to_do(normalized, vm_id, phase_type, plan if execution_type == "Incremental" else None)
@@ -506,7 +501,7 @@ def create_copy_sessions(
             what = "synthetic full of the copied chain" if synthetic else "backup copy"
             window = copy_window_state(normalized)
             if not window["open"]:
-                _append_task_log(
+                session_records._append_task_log(
                     task,
                     level="info",
                     message=(
@@ -515,7 +510,7 @@ def create_copy_sessions(
                     ),
                     component="session",
                 )
-            _append_task_log(
+            session_records._append_task_log(
                 task,
                 level="info",
                 message=(
@@ -551,9 +546,9 @@ def _run_finished(task: dict[str, Any]) -> bool:
 
 
 def _copy_jobs() -> list[dict[str, Any]]:
-    from python.srv.services.abr_v41 import normalize_job_record
+    from python.srv.services.engine import job_records
 
-    jobs = [normalize_job_record(job) for job in catalog_records(JOBS)]
+    jobs = [job_records.normalize_job_record(job) for job in catalog_records(JOBS)]
     return [job for job in jobs if job.get("job_type") == "backup-copy" and job.get("enabled")]
 
 
@@ -561,7 +556,7 @@ def _start_and_record(
     job: dict[str, Any], *, trigger: str, vm_ids: list[str] | None = None, include_idle: bool = False
 ) -> list[dict[str, Any]]:
     from python.srv.core.mongo_db_wrapper import persist_job
-    from python.srv.services.abr_v41 import job_run_record
+    from python.srv.services.engine import job_records
 
     run_id = str(uuid4())
     sessions = create_copy_sessions(job, trigger=trigger, run_id=run_id, vm_ids=vm_ids, include_idle=include_idle)
@@ -572,7 +567,7 @@ def _start_and_record(
         stored["last_run_at"] = sessions[0]["created_at"]
         stored["last_session_id"] = sessions[-1]["id"]
         stored["last_task_id"] = sessions[-1]["id"]
-        stored["last_run"] = job_run_record(
+        stored["last_run"] = job_records.job_run_record(
             run_id, trigger=trigger, started_at=sessions[0]["created_at"], session_ids=[task["id"] for task in sessions]
         )
         stored["updated_at"] = utc_now()
@@ -592,17 +587,17 @@ def on_session_finished(task: dict[str, Any]) -> None:
     finished_job = JOBS.get(job_id) or {}
 
     if is_backup_copy_task(task) and status == "completed" and vm_id:
-        from python.srv.services.abr_v41 import normalize_job_record
+        from python.srv.services.engine import job_records
 
-        copy_job = normalize_job_record(finished_job) if finished_job else {}
+        copy_job = job_records.normalize_job_record(finished_job) if finished_job else {}
         if copy_job.get("enabled") and copy_job.get("copy_mode") == "immediate" and pending_copy(copy_job, vm_id):
             _start_and_record(copy_job, trigger="copy-backlog", vm_ids=[vm_id])
         return
     result = task.get("result") if isinstance(task.get("result"), dict) else {}
     if is_backup_copy_task(task) and status == "stopped" and result.get("stop_reason") == WINDOW_STOP_REASON:
-        from python.srv.services.abr_v41 import normalize_job_record
+        from python.srv.services.engine import job_records
 
-        copy_job = normalize_job_record(finished_job) if finished_job else {}
+        copy_job = job_records.normalize_job_record(finished_job) if finished_job else {}
         if copy_job and vm_id:
             _start_and_record(copy_job, trigger="copy-window", vm_ids=[vm_id])
         return
@@ -630,14 +625,14 @@ def on_session_finished(task: dict[str, Any]) -> None:
 
 
 def _source_encryption_key(points: list[dict[str, Any]]) -> str:
-    from python.srv.services.abr_v41 import _resolve_restore_encryption_key
+    from python.srv.services.engine import encryption_keys
 
     keys: list[str] = []
     for point in points:
         if not point.get("encryption_enabled"):
             keys.append("")
             continue
-        key = str(_resolve_restore_encryption_key(point) or "")
+        key = str(encryption_keys._resolve_restore_encryption_key(point) or "")
         if is_encrypted(key):
             raise BackupCopyValidationError(unreadable_encryption_key_message(f"of restore point {point.get('id')}"))
         if not key:
@@ -699,7 +694,7 @@ def _copy_once(
         chain_layout,
         disk_entry_timeout_seconds,
     )
-    from python.srv.services.abr_v41 import repository_actual_retention_days
+    from python.srv.services.engine import object_lock
 
     task_id = str(task.get("id") or "")
     parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
@@ -772,7 +767,7 @@ def _copy_once(
     if is_s3_repository(repository):
         immutability = extract_s3_config(repository).get("immutability") or {}
         started_at = datetime.now(timezone.utc)
-        computed = repository_actual_retention_days(job, immutability)
+        computed = object_lock.repository_actual_retention_days(job, immutability)
         retention_days = computed or None
         if retention_days:
             generation = object_lock_generation_plan(
@@ -1007,7 +1002,7 @@ def run_backup_copy(
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     from python.srv.core.task_executor import TaskStopRequested, cancel_requested
-    from python.srv.services.abr_v41 import normalize_job_record
+    from python.srv.services.engine import job_records
 
     started = time.time()
     task_id = str(task.get("id") or "")
@@ -1017,7 +1012,7 @@ def run_backup_copy(
     if not isinstance(stored_job, dict):
         raise BackupCopyValidationError("The backup copy job this session belongs to no longer exists")
 
-    job = normalize_job_record(stored_job)
+    job = job_records.normalize_job_record(stored_job)
     destination = REPOSITORIES.get(str(job.get("repo_id") or "")) or {}
     retries, interval = retry_settings(job)
     vm_name = str(parameters.get("vm_name") or vm_id)
@@ -1095,11 +1090,11 @@ def run_backup_copy(
 
 
 def _tokens(value: Any) -> list[str]:
-    from python.srv.services.abr_v41 import _split_csv
+    from python.srv.services.engine import common
 
     if value is None:
         return []
-    items = value if isinstance(value, list) else _split_csv(str(value))
+    items = value if isinstance(value, list) else common._split_csv(str(value))
     return [str(item).strip() for item in items if str(item or "").strip()]
 
 
@@ -1113,23 +1108,19 @@ def _resolve_named(resolve: Any, label: str, *, name: str | None = None, record_
 
 
 def _resolve_sources(payload: dict[str, Any], current: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    from python.srv.services.abr_v41 import (
-        normalize_job_record,
-        resolve_job,
-        resolve_repository,
-    )
+    from python.srv.services.engine import job_records, repository_records
 
     jobs_given = any(key in payload for key in ("source_jobs", "source_job_ids"))
     repositories_given = any(key in payload for key in ("source_repositories", "source_repository_ids"))
     if jobs_given:
-        jobs = [_resolve_named(resolve_job, "Job", name=token) for token in _tokens(payload.get("source_jobs"))]
-        jobs += [_resolve_named(resolve_job, "Job", record_id=token) for token in _tokens(payload.get("source_job_ids"))]
+        jobs = [_resolve_named(job_records.resolve_job, "Job", name=token) for token in _tokens(payload.get("source_jobs"))]
+        jobs += [_resolve_named(job_records.resolve_job, "Job", record_id=token) for token in _tokens(payload.get("source_job_ids"))]
     else:
-        jobs = [normalize_job_record(JOBS[job_id]) for job_id in source_job_ids(current) if job_id in JOBS]
+        jobs = [job_records.normalize_job_record(JOBS[job_id]) for job_id in source_job_ids(current) if job_id in JOBS]
 
     if repositories_given:
-        repositories = [_resolve_named(resolve_repository, "Repository", name=token) for token in _tokens(payload.get("source_repositories"))]
-        repositories += [_resolve_named(resolve_repository, "Repository", record_id=token) for token in _tokens(payload.get("source_repository_ids"))]
+        repositories = [_resolve_named(repository_records.resolve_repository, "Repository", name=token) for token in _tokens(payload.get("source_repositories"))]
+        repositories += [_resolve_named(repository_records.resolve_repository, "Repository", record_id=token) for token in _tokens(payload.get("source_repository_ids"))]
     else:
         repositories = [REPOSITORIES[repo_id] for repo_id in source_repository_ids(current) if repo_id in REPOSITORIES]
 
@@ -1139,7 +1130,7 @@ def _resolve_sources(payload: dict[str, Any], current: dict[str, Any]) -> tuple[
 
 
 def _known_vms(jobs: list[dict[str, Any]], repositories: list[dict[str, Any]]) -> dict[str, str]:
-    from python.srv.services.abr_v41 import normalized_backup_points
+    from python.srv.services.engine import point_records
 
     known: dict[str, str] = {}
     for job in jobs:
@@ -1148,7 +1139,7 @@ def _known_vms(jobs: list[dict[str, Any]], repositories: list[dict[str, Any]]) -
 
     job_ids = {str(job["id"]) for job in jobs}
     repository_ids = {str(repo["id"]) for repo in repositories}
-    for point in normalized_backup_points():
+    for point in point_records.normalized_backup_points():
         if str(point.get("job_id") or "") in job_ids or str(point.get("repository_id") or "") in repository_ids:
             known.setdefault(str(point.get("vm_id") or ""), str(point.get("vm_name") or point.get("vm_id") or ""))
     known.pop("", None)
@@ -1156,7 +1147,7 @@ def _known_vms(jobs: list[dict[str, Any]], repositories: list[dict[str, Any]]) -
 
 
 def _resolve_vms(tokens: list[str], known: dict[str, str]) -> tuple[list[str], list[str]]:
-    from python.srv.services.abr_v41 import _ensure
+    from python.srv.services.engine import common
 
     by_name: dict[str, list[str]] = {}
     for vm_id, vm_name in known.items():
@@ -1168,7 +1159,7 @@ def _resolve_vms(tokens: list[str], known: dict[str, str]) -> tuple[list[str], l
             vm_ids.append(token)
             continue
         matches = by_name.get(token.lower(), [])
-        _ensure(
+        common._ensure(
             len(matches) == 1,
             422,
             "invalid_job",
@@ -1186,7 +1177,7 @@ def _resolve_vms(tokens: list[str], known: dict[str, str]) -> tuple[list[str], l
 
 
 def _validate_retries(payload: dict[str, Any], current: dict[str, Any]) -> tuple[int | None, int | None]:
-    from python.srv.services.abr_v41 import _ensure
+    from python.srv.services.engine import common
 
     values = []
     for key, upper in (("retry_count", MAX_RETRY_COUNT), ("retry_interval_minutes", MAX_RETRY_INTERVAL_MINUTES)):
@@ -1198,7 +1189,7 @@ def _validate_retries(payload: dict[str, Any], current: dict[str, Any]) -> tuple
             number = int(raw)
         except (TypeError, ValueError):
             number = -1
-        _ensure(
+        common._ensure(
             0 <= number <= upper and not isinstance(raw, bool) and str(raw).strip().lstrip("+").isdigit(),
             422,
             "invalid_job",
@@ -1210,12 +1201,9 @@ def _validate_retries(payload: dict[str, Any], current: dict[str, Any]) -> tuple
 
 
 def _hyperv_sources(jobs: list[dict[str, Any]], repositories: list[dict[str, Any]], vm_ids: list[str]) -> bool:
-    from python.srv.services.abr_v41 import (
-        _inventory_is_hyperv,
-        normalized_backup_points,
-    )
+    from python.srv.services.engine import inventory_tree, point_records
 
-    if any(_inventory_is_hyperv(job.get("inventory_id")) for job in jobs):
+    if any(inventory_tree._inventory_is_hyperv(job.get("inventory_id")) for job in jobs):
         return True
 
     repository_ids = {str(repo["id"]) for repo in repositories}
@@ -1224,12 +1212,12 @@ def _hyperv_sources(jobs: list[dict[str, Any]], repositories: list[dict[str, Any
         str(point.get("repository_id") or "") in repository_ids
         and (not wanted or str(point.get("vm_id") or "") in wanted)
         and str(point.get("hypervisor_kind") or "").lower().replace("_", "-") in {"hyperv", "hyper-v"}
-        for point in normalized_backup_points()
+        for point in point_records.normalized_backup_points()
     )
 
 
 def _encrypted_sources(jobs: list[dict[str, Any]], repositories: list[dict[str, Any]], vm_ids: list[str]) -> bool:
-    from python.srv.services.abr_v41 import normalized_backup_points
+    from python.srv.services.engine import point_records
 
     if any((job.get("task_parameters") or {}).get("encryption_enabled") for job in jobs):
         return True
@@ -1240,12 +1228,12 @@ def _encrypted_sources(jobs: list[dict[str, Any]], repositories: list[dict[str, 
         str(point.get("repository_id") or "") in repository_ids
         and (not wanted or str(point.get("vm_id") or "") in wanted)
         and point.get("encryption_enabled")
-        for point in normalized_backup_points()
+        for point in point_records.normalized_backup_points()
     )
 
 
 def apply_copy_settings(job: dict[str, Any], payload: dict[str, Any], *, creating: bool) -> bool:
-    from python.srv.services.abr_v41 import _ensure, resolve_job, resolve_repository
+    from python.srv.services.engine import common, job_records, repository_records
 
     current = dict(job)
     payload = dict(payload)
@@ -1257,7 +1245,7 @@ def apply_copy_settings(job: dict[str, Any], payload: dict[str, Any], *, creatin
     changed = False
     if creating or payload.get("copy_mode") is not None:
         mode = str(payload.get("copy_mode") or "periodic").strip().lower()
-        _ensure(mode in COPY_MODES, 422, "invalid_job", "copy-mode must be periodic or immediate", copy_mode=payload.get("copy_mode"))
+        common._ensure(mode in COPY_MODES, 422, "invalid_job", "copy-mode must be periodic or immediate", copy_mode=payload.get("copy_mode"))
         job["copy_mode"] = mode
         changed = True
 
@@ -1267,20 +1255,20 @@ def apply_copy_settings(job: dict[str, Any], payload: dict[str, Any], *, creatin
     jobs, repositories = _resolve_sources(payload if sources_given else {}, current)
 
     if creating or sources_given:
-        _ensure(
+        common._ensure(
             bool(jobs or repositories),
             422,
             "invalid_job",
             "A backup copy job needs at least one source job or source repository",
         )
         for source in jobs:
-            _ensure(
+            common._ensure(
                 str(source.get("id") or "") != str(job.get("id") or ""),
                 422,
                 "invalid_job",
                 "A backup copy job cannot copy its own restore points",
             )
-            _ensure(
+            common._ensure(
                 source.get("job_type") in ("backup", "backup-copy"),
                 422,
                 "invalid_job",
@@ -1300,7 +1288,7 @@ def apply_copy_settings(job: dict[str, Any], payload: dict[str, Any], *, creatin
         changed = changed or payload.get("vms") is not None
 
     if creating or "repo" in payload or "repo_id" in payload:
-        repository = resolve_repository(name=payload.get("repo"), record_id=payload.get("repo_id"))
+        repository = repository_records.resolve_repository(name=payload.get("repo"), record_id=payload.get("repo_id"))
         job["repo_id"] = repository["id"]
         job["repo_name"] = repository["name"]
         changed = True
@@ -1309,8 +1297,8 @@ def apply_copy_settings(job: dict[str, Any], payload: dict[str, Any], *, creatin
         name = payload.get("run_after_job")
         record_id = payload.get("run_after_job_id")
         if name or record_id:
-            other = _resolve_named(resolve_job, "Job", name=name, record_id=record_id)
-            _ensure(
+            other = _resolve_named(job_records.resolve_job, "Job", name=name, record_id=record_id)
+            common._ensure(
                 str(other.get("id") or "") != str(job.get("id") or ""),
                 422,
                 "invalid_job",
@@ -1383,7 +1371,7 @@ def validate_copy_job(
         VhdxToolError,
         ensure_hyperv_repository,
     )
-    from python.srv.services.abr_v41 import _ensure
+    from python.srv.services.engine import common
 
     destination_id = str(job.get("repo_id") or "")
     destination = REPOSITORIES.get(destination_id) or {}
@@ -1391,7 +1379,7 @@ def validate_copy_job(
     clashing = [repo for repo in repositories if str(repo["id"]) == destination_id]
     clashing_jobs = [source for source in jobs if str(source.get("repo_id") or "") == destination_id]
 
-    _ensure(
+    common._ensure(
         not clashing and not clashing_jobs,
         422,
         "backup_copy_same_repository",
@@ -1402,14 +1390,14 @@ def validate_copy_job(
         ),
         repository=destination_name,
     )
-    _ensure(
+    common._ensure(
         is_abr_repository(destination),
         422,
         "invalid_job",
         f"Repository {destination_name} is of type '{destination.get('type')}', which cannot hold backup copies",
     )
     cycle = copy_cycle(job) if check_cycle else None
-    _ensure(
+    common._ensure(
         not cycle,
         422,
         "backup_copy_cycle",
@@ -1419,14 +1407,14 @@ def validate_copy_job(
 
     mode = str(job.get("copy_mode") or "periodic")
     if mode == "immediate":
-        _ensure(
+        common._ensure(
             not job.get("schedule"),
             422,
             "invalid_job",
             "An immediate backup copy job copies every new restore point as soon as it appears, so it takes no schedule; "
             "use copy-mode periodic to copy on a schedule",
         )
-        _ensure(
+        common._ensure(
             not job.get("run_after_job_id"),
             422,
             "invalid_job",
@@ -1448,7 +1436,7 @@ def validate_copy_job(
 
     parameters = job.get("task_parameters") if isinstance(job.get("task_parameters"), dict) else {}
     keyed = bool(parameters.get("encryption_enabled")) and bool(str(parameters.get("encryption_key") or "").strip())
-    _ensure(
+    common._ensure(
         keyed or not _encrypted_sources(jobs, repositories, list(job.get("vm_ids") or [])),
         422,
         "invalid_job",
@@ -1574,38 +1562,38 @@ def _window_error(message: str, **details: Any) -> Exception:
 
 
 def _window_days(tokens: list[str], rule: str) -> list[str]:
-    from python.srv.services.abr_v41 import DAY_ORDER, _title_day
+    from python.srv.services.engine import schedules
 
     days: list[str] = []
     for token in tokens:
         if "-" in token:
             first, _, last = token.partition("-")
-            begin = DAY_ORDER.index(_title_day(first))
-            span = (DAY_ORDER.index(_title_day(last)) - begin) % len(DAY_ORDER)
-            covered = sorted((begin + step) % len(DAY_ORDER) for step in range(span + 1))
-            listed = ",".join(DAY_ORDER[position].lower() for position in covered)
+            begin = schedules.DAY_ORDER.index(schedules._title_day(first))
+            span = (schedules.DAY_ORDER.index(schedules._title_day(last)) - begin) % len(schedules.DAY_ORDER)
+            covered = sorted((begin + step) % len(schedules.DAY_ORDER) for step in range(span + 1))
+            listed = ",".join(schedules.DAY_ORDER[position].lower() for position in covered)
             raise _window_error(
                 f"Copy window rule '{rule}' gives days as a range ({token}); list them separated by commas, as in {listed}",
                 rule=rule,
             )
-        day = _title_day(token)
+        day = schedules._title_day(token)
         if day in days:
             raise _window_error(f"{day} is given more than once in copy window rule '{rule}'", rule=rule, day=day)
-        if days and DAY_ORDER.index(day) < DAY_ORDER.index(days[-1]):
-            in_order = ",".join(item.lower() for item in sorted([*days, day], key=DAY_ORDER.index))
+        if days and schedules.DAY_ORDER.index(day) < schedules.DAY_ORDER.index(days[-1]):
+            in_order = ",".join(item.lower() for item in sorted([*days, day], key=schedules.DAY_ORDER.index))
             raise _window_error(
                 f"Days in copy window rule '{rule}' must go in week order, Monday to Sunday, as in {in_order}",
                 rule=rule,
             )
         days.append(day)
 
-    return days or list(DAY_ORDER)
+    return days or list(schedules.DAY_ORDER)
 
 
 def _days_label(days: list[str]) -> str:
-    from python.srv.services.abr_v41 import DAY_ORDER
+    from python.srv.services.engine import schedules
 
-    return "every day" if len(days) == len(DAY_ORDER) else ", ".join(days)
+    return "every day" if len(days) == len(schedules.DAY_ORDER) else ", ".join(days)
 
 
 def _window_minutes(value: str, rule: str) -> int:
@@ -1616,7 +1604,7 @@ def _window_minutes(value: str, rule: str) -> int:
 
 
 def _window_rule(rule: Any) -> dict[str, Any]:
-    from python.srv.services.abr_v41 import _server_timezone_name
+    from python.srv.services.engine import server_time
 
     if isinstance(rule, dict):
         raw_days = rule.get("days")
@@ -1651,7 +1639,7 @@ def _window_rule(rule: Any) -> dict[str, Any]:
             # browser is kept as "Europe/Kyiv".
             RENAMED_ZONES.get(str(rule["timezone"]), str(rule["timezone"]))
             if isinstance(rule, dict) and rule.get("timezone")
-            else _server_timezone_name()
+            else server_time._server_timezone_name()
         ),
     }
 
@@ -1665,17 +1653,17 @@ def parse_copy_window(value: Any) -> list[dict[str, Any]]:
 
 
 def _window_intervals(rules: list[dict[str, Any]], around: datetime) -> list[tuple[datetime, datetime]]:
-    from python.srv.services.abr_v41 import DAY_ORDER, _load_timezone
+    from python.srv.services.engine import schedules, server_time
 
     intervals = []
     for rule in rules:
-        zone = _load_timezone(rule.get("timezone"))
+        zone = server_time._load_timezone(rule.get("timezone"))
         local = around.astimezone(zone)
         start = _window_minutes(str(rule["start"]), "")
         end = _window_minutes(str(rule["end"]), "")
         for offset in range(-1, 9):
             day = (local + timedelta(days=offset)).date()
-            if DAY_ORDER[day.weekday()] not in rule["days"]:
+            if schedules.DAY_ORDER[day.weekday()] not in rule["days"]:
                 continue
             midnight = datetime(day.year, day.month, day.day, tzinfo=zone)
             opens = midnight + timedelta(minutes=start)
@@ -1713,22 +1701,22 @@ def describe_copy_window(rules: list[dict[str, Any]]) -> str:
 
 
 def _local_text(moment: datetime | None, job: dict[str, Any]) -> str:
-    from python.srv.services.abr_v41 import _load_timezone
+    from python.srv.services.engine import server_time
 
     if moment is None:
         return "never"
     rules = job.get("copy_window") or [{}]
-    zone = _load_timezone(rules[0].get("timezone"))
+    zone = server_time._load_timezone(rules[0].get("timezone"))
     return moment.astimezone(zone).strftime("%a %Y-%m-%d %H:%M %Z")
 
 
 def waits_for_window(task: dict[str, Any]) -> bool:
-    from python.srv.services.abr_v41 import normalize_job_record
+    from python.srv.services.engine import job_records
 
     stored = JOBS.get(str(task.get("job_id") or ""))
     if str(task.get("task_type") or "") != "backup" or not isinstance(stored, dict):
         return False
-    job = normalize_job_record(stored)
+    job = job_records.normalize_job_record(stored)
     return job.get("job_type") == "backup-copy" and not copy_window_state(job)["open"]
 
 

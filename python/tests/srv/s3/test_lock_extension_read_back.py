@@ -9,8 +9,15 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.core.storage_tool import StorageToolError
-from python.srv.services import abr_v41, backup_catalog
-from python.srv.services.engine import object_lock, server_time
+from python.srv.services import backup_catalog
+from python.srv.services.engine import (
+    chain_retention,
+    object_lock,
+    point_records,
+    server_time,
+    session_records,
+)
+from python.srv.services.engine import object_lock as engine_object_lock
 
 NOW = datetime(2026, 11, 21, 14, 47, tzinfo=timezone.utc)
 FULL_END = "2026-11-22T14:46:00+00:00"
@@ -18,7 +25,7 @@ INCREMENTAL_END = "2026-11-24T14:47:00+00:00"
 
 
 def _point(point_id: str, *, full: bool, disks: int = 1) -> dict:
-    return abr_v41.normalize_backup_point(
+    return point_records.normalize_backup_point(
         {
             "id": point_id,
             "job_id": "job-1",
@@ -77,7 +84,7 @@ class ReadBackTests(unittest.TestCase):
         return answer
 
     def _extend(self, until: str = INCREMENTAL_END) -> dict:
-        return abr_v41.extend_segment_object_lock("f1", expires_at=until, skip_point_ids={"new"})
+        return engine_object_lock.extend_segment_object_lock("f1", expires_at=until, skip_point_ids={"new"})
 
     def test_a_full_the_storage_still_holds_for_one_day_is_reported_and_keeps_its_real_date(self) -> None:
         self.answers["f1"] = held(1)
@@ -208,7 +215,7 @@ class SessionWarningTests(unittest.TestCase):
         for store in (BACKUPS, JOBS, REPOSITORIES, TASKS):
             store.clear()
             self.addCleanup(store.clear)
-        abr_v41._RETENTION_LOCK_REPORTED.clear()
+        chain_retention._RETENTION_LOCK_REPORTED.clear()
         REPOSITORIES["repo-1"] = {
             "id": "repo-1",
             "name": "WORM",
@@ -230,7 +237,7 @@ class SessionWarningTests(unittest.TestCase):
             read_storage_backup_info=lambda *args, **kwargs: held(1),
         )
 
-        warning = abr_v41.session_to_dto(task)["warnings"][0]
+        warning = session_records.session_to_dto(task)["warnings"][0]
         self.assertEqual(warning["restore_point_id"], "f1")
         self.assertIn("only 1 more day(s)", warning["message"])
         self.assertIn('abr repo apply-immutability --name "WORM"', warning["message"])
@@ -239,12 +246,12 @@ class SessionWarningTests(unittest.TestCase):
     def test_an_unexpected_error_of_the_extension_reaches_the_session_too(self) -> None:
         task = _task(datetime.now(timezone.utc))
         with (
-            patch.object(backup_catalog, "extend_segment_object_lock", side_effect=OSError("No such file or directory: 'abr-vmdk-tool'")),
+            patch.object(object_lock, "extend_segment_object_lock", side_effect=OSError("No such file or directory: 'abr-vmdk-tool'")),
             self.assertLogs(backup_catalog.logger, level="WARNING"),
         ):
             backup_catalog.register_backup_from_completed_task(task)
 
-        warning = abr_v41.session_to_dto(task)["warnings"][0]
+        warning = session_records.session_to_dto(task)["warnings"][0]
         self.assertIn("could not be extended", warning["message"])
         self.assertIn("No such file or directory", warning["message"])
         self.assertIn('abr repo apply-immutability --name "WORM"', warning["message"])
@@ -255,7 +262,7 @@ class SessionWarningTests(unittest.TestCase):
 
         task = self._register(apply_repository_immutability=refused)
 
-        warning = abr_v41.session_to_dto(task)["warnings"][0]
+        warning = session_records.session_to_dto(task)["warnings"][0]
         self.assertIn("AccessDenied", warning["message"])
         self.assertIn("apply-immutability", warning["message"])
 

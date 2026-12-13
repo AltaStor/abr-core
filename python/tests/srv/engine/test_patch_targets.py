@@ -9,9 +9,6 @@ from functools import cache
 
 from python.tests.srv.engine import source_graph
 
-ABR_V41 = "python.srv.services.abr_v41"
-FORWARDING_TEST = "python.tests.srv.engine.test_abr_v41_forwarding"
-
 
 @cache
 def looked_up() -> set[tuple[str, str]]:
@@ -31,8 +28,6 @@ def looked_up() -> set[tuple[str, str]]:
         for origin, imported, _line, lazy in source_graph.imported_modules(name, path):
             if lazy and imported and origin in modules:
                 found.add((origin, imported))
-    moved = forwarded_names()
-    found |= {(moved[attribute], attribute) for owner, attribute in found if owner == ABR_V41 and attribute in moved}
     return found
 
 
@@ -117,20 +112,6 @@ def _owner_module(node: ast.AST, aliases: dict[str, str]) -> str | None:
     return owner if rest else None
 
 
-def forwarded_names() -> dict[str, str]:
-    tree = source_graph.parsed(source_graph.production_modules()[ABR_V41])
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["_MOVED_TO"] and isinstance(node.value, ast.Dict):
-            return {
-                element.value: key.value
-                for key, names in zip(node.value.keys, node.value.values)
-                if isinstance(key, ast.Constant) and isinstance(names, ast.Tuple)
-                for element in names.elts
-                if isinstance(element, ast.Constant)
-            }
-    return {}
-
-
 def _keyword_names_of_calls(tree: ast.Module) -> dict[int, list[str]]:
     callers: dict[str, set[str]] = {}
     for node in ast.walk(tree):
@@ -213,18 +194,9 @@ class PatchTargetTests(unittest.TestCase):
             f"{source_graph.module_path(test)}:{line} patches {owner}.{attribute}, but nothing looks {attribute} up there"
             f"; patch the module whose code reads {attribute}"
             for test, line, owner, attribute in patch_targets()
-            if (owner, attribute) not in reads and test != FORWARDING_TEST
+            if (owner, attribute) not in reads
         )
         self.assertEqual(idle, [], "these patches change nothing the code under test reads:\n" + "\n".join(idle))
-
-    def test_no_patch_replaces_a_name_abr_v41_only_forwards(self) -> None:
-        moved = forwarded_names()
-        forwarded = sorted(
-            f"{source_graph.module_path(test)}:{line} patches abr_v41.{attribute}, which moved to {moved[attribute]}; patch it there"
-            for test, line, owner, attribute in patch_targets()
-            if owner == ABR_V41 and attribute in moved and test != FORWARDING_TEST
-        )
-        self.assertEqual(forwarded, [], "abr_v41 refuses these patches at run time:\n" + "\n".join(forwarded))
 
     def test_every_patch_on_production_code_names_its_attribute_where_the_finder_reads_it(self) -> None:
         unresolved = sorted(_patch_sites()[1])

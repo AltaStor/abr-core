@@ -40,12 +40,14 @@ API_VERSION_HEADER = "X-ABR-API-Version"
 
 import uvicorn
 
+from python.srv.services.engine import inventory_tree, system_info
+
 from .api import audit as audit_api
 from .api import auth as auth_api
 from .api import backups as backups_api
 from .api import inventories as inventories_api
-from .api import notifications as notifications_api
 from .api import jobs as jobs_api
+from .api import notifications as notifications_api
 from .api import repositories as repositories_api
 from .api import restore as restore_api
 from .api import restore_files as restore_files_api
@@ -79,6 +81,8 @@ from .core.mongo_db_wrapper import (
     load_tasks,
     load_users,
 )
+from .core.server_defaults import env_int
+from .core.task_pool import TaskProcessPool
 from .services import (
     auth_service,
     backup_catalog,
@@ -92,18 +96,14 @@ from .services import (
     server_identity,
     session_lock,
     tls_certificate_service,
+    vsphere_access,
 )
-from .services.abr_v41 import PRODUCT_NAME, keep_hyperv_jobs_falling_back, product_version
-from .services import vsphere_access
-from .core.server_defaults import env_int
-from .core.task_pool import TaskProcessPool
 from .services.api_errors import (
     ApiError,
     api_error,
     normalize_http_exception,
     validation_error_payload,
 )
-
 
 # Total worker threads in the task pool. Backups among them are further capped by
 # MAX_CONCURRENT_BACKUPS so a small, MongoDB-co-located host stays responsive.
@@ -341,7 +341,7 @@ async def lifespan(_: FastAPI):
         except Exception:
             logger.exception("User role backfill failed; continuing startup without it.")
         try:
-            keep_hyperv_jobs_falling_back()
+            inventory_tree.keep_hyperv_jobs_falling_back()
         except Exception:
             logger.exception("Could not keep the crash-consistent fallback of the Hyper-V jobs; continuing startup.")
         SESSIONS.clear()
@@ -480,10 +480,10 @@ def security_headers_for(scheme: str) -> dict[str, str]:
 
 
 app = FastAPI(
-    title=PRODUCT_NAME,
-    version=product_version(),
+    title=system_info.PRODUCT_NAME,
+    version=system_info.product_version(),
     description=(
-        f"{PRODUCT_NAME} {product_version()}. Backup, replication and restore of virtual "
+        f"{system_info.PRODUCT_NAME} {system_info.product_version()}. Backup, replication and restore of virtual "
         f"machines. API v{SERVER_API_MAJOR}.{SERVER_API_MINOR}, served under "
         f"/api/v{SERVER_API_MAJOR} and answered with the {API_VERSION_HEADER} header."
     ),

@@ -19,8 +19,13 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    inventory_admin,
+    point_records,
+    repository_admin,
+    restore_start,
+)
 
 CATALOGS = (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS)
 TOKEN_REFUSED = (
@@ -46,7 +51,7 @@ class TargetInventoryUnavailableTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, folder, True)
         repository_folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, repository_folder, True)
-        self.inventory = abr_v41.create_inventory_record(
+        self.inventory = inventory_admin.create_inventory_record(
             {"name": "esxi", "type": "vsphere", "address": "192.0.2.37", "username": "root", "password": "secret"}
         )
         RESOURCES_BY_HV[self.inventory["id"]][("host", "esx-01.local")] = {
@@ -56,10 +61,10 @@ class TargetInventoryUnavailableTests(unittest.TestCase):
             "payload": {"datastores": ["tstds"]},
             "discovered_at": datetime.now(timezone.utc).isoformat(),
         }
-        repository = abr_v41.create_repository_record({"name": "RepoA", "type": "local", "path": repository_folder})
+        repository = repository_admin.create_repository_record({"name": "RepoA", "type": "local", "path": repository_folder})
         manifest = folder / "manifest.json"
         manifest.write_text(json.dumps({"vm_config": {"name": "web-01"}}), encoding="utf-8")
-        BACKUPS["rp-1"] = abr_v41.normalize_backup_point(
+        BACKUPS["rp-1"] = point_records.normalize_backup_point(
             {
                 "id": "rp-1",
                 "chain_id": "chain-1",
@@ -80,7 +85,7 @@ class TargetInventoryUnavailableTests(unittest.TestCase):
     def refusal(self, **fields: object) -> ApiError:
         HYPERVISORS[self.inventory["id"]] = {**HYPERVISORS[self.inventory["id"]], "status": "unavailable", **fields}
         with self.assertRaises(ApiError) as caught:
-            abr_v41.plan_restore_session(
+            restore_start.plan_restore_session(
                 {
                     "restore_point_id": "rp-1",
                     "target": {"inventory_id": self.inventory["id"], "host_id": "esx-01.local", "datastore_id": "tstds", "vm_name": "x"},

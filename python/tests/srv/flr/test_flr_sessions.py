@@ -14,9 +14,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
-from python.srv.services import abr_v41, flr_sessions, repository_shares
+from python.srv.services import flr_sessions, repository_shares
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import encryption_keys
+from python.srv.services.engine import (
+    chain_deletion,
+    encryption_keys,
+    point_records,
+    repository_admin,
+    session_records,
+)
 from python.srv.services.flr_worker import FlrWorkerError, WorkerSettings
 from python.srv.services.restore_chains import ChainLayer, DiskChain, PluginArguments
 
@@ -149,9 +155,9 @@ class SessionsFixture(unittest.TestCase):
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.repository = abr_v41.create_repository_record({"name": "repo", "type": "local", "path": self.folder.name})
+        self.repository = repository_admin.create_repository_record({"name": "repo", "type": "local", "path": self.folder.name})
         for point_id, created in (("rp-1", "2026-12-01T01:00:00+00:00"), ("rp-2", "2026-12-02T01:00:00+00:00")):
-            BACKUPS[point_id] = abr_v41.normalize_backup_point({
+            BACKUPS[point_id] = point_records.normalize_backup_point({
                 "id": point_id, "job_id": "job-nightly", "job_name": "nightly", "vm_id": "vm-1", "vm_name": "sql-01",
                 "inventory_id": "inv-1", "inventory_name": "pve", "repository_id": self.repository["id"],
                 "repository_name": "repo", "execution_type": "ActiveFull" if point_id == "rp-1" else "Incremental",
@@ -377,13 +383,13 @@ class EndTests(SessionsFixture):
     def test_close_ends_the_session_and_frees_the_chain(self) -> None:
         session = self.open()
         self.wait_state(session["id"], "ready")
-        self.assertTrue(abr_v41._sessions_reading_chain([BACKUPS["rp-1"], BACKUPS["rp-2"]]))
+        self.assertTrue(chain_deletion._sessions_reading_chain([BACKUPS["rp-1"], BACKUPS["rp-2"]]))
         closed = flr_sessions.close_session(session["id"], OWNER)
         self.assertEqual((closed["state"], closed["file_browse"]["state"]), ("completed", "ended"))
         self.assertEqual(closed["message"], "Closed by ann")
         self.assertTrue(FakeWorker.instances[0].closed)
         self.assertNotIn(session["id"], flr_sessions.LIVE)
-        self.assertEqual(abr_v41._sessions_reading_chain([BACKUPS["rp-1"], BACKUPS["rp-2"]]), [])
+        self.assertEqual(chain_deletion._sessions_reading_chain([BACKUPS["rp-1"], BACKUPS["rp-2"]]), [])
         with self.assertRaises(ApiError) as caught:
             flr_sessions.volumes(session["id"], OWNER)
         self.assertEqual((caught.exception.status_code, caught.exception.code), (410, "flr_session_ended"))
@@ -411,7 +417,7 @@ class EndTests(SessionsFixture):
         now = time.monotonic()
         idle.used_at = now - 31 * 60
         old.opened_at = now - 9 * 3600
-        abr_v41.stop_session(stopped.id)
+        session_records.stop_session(stopped.id)
         dead.worker.died = True
         busy.used_at, busy.commands = now - 31 * 60, 1
 
@@ -452,7 +458,7 @@ class HoldTests(SessionsFixture):
         self.wait_state(session["id"], "ready")
         chain = str(BACKUPS["rp-2"]["chain_id"])
         with self.assertRaises(ApiError) as caught:
-            abr_v41.delete_backup_chain_request(chain, wait=False)
+            chain_deletion.delete_backup_chain_request(chain, wait=False)
         self.assertEqual((caught.exception.status_code, caught.exception.code), (409, "backup_chain_in_use"))
         self.assertIn(f"File-level restore session {session['id']} is reading the restore points", caught.exception.message)
         self.assertIn("once that session is closed", caught.exception.message)
@@ -462,7 +468,7 @@ class HoldTests(SessionsFixture):
     def test_the_session_list_shows_file_level_sessions(self) -> None:
         session = self.open()
         self.wait_state(session["id"], "ready")
-        listed = abr_v41.list_sessions(session_type="file_browse", include_logs=False)
+        listed = session_records.list_sessions(session_type="file_browse", include_logs=False)
         self.assertEqual([item["id"] for item in listed], [session["id"]])
         self.assertEqual(listed[0]["file_browse"]["state"], "ready")
 

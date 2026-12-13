@@ -9,13 +9,14 @@ from unittest.mock import patch
 
 from python.srv.core import task_pool as tp_mod
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
-from python.srv.services import abr_v41
 from python.srv.services.engine import (
     job_start,
+    point_records,
     restore_start,
     schedules,
     session_records,
 )
+from python.srv.services.engine import job_start as engine_job_start
 
 JOB_ID = "job-1"
 VM_ID = "vm-1"
@@ -70,7 +71,7 @@ class RefreshQueuedBackupDecisionTests(unittest.TestCase):
             store.clear()
 
     def _seed_full(self) -> None:
-        BACKUPS["full-1"] = abr_v41.normalize_backup_point(
+        BACKUPS["full-1"] = point_records.normalize_backup_point(
             {
                 "id": "full-1",
                 "job_id": JOB_ID,
@@ -88,7 +89,7 @@ class RefreshQueuedBackupDecisionTests(unittest.TestCase):
     def test_a_first_run_queued_behind_the_first_full_runs_as_an_incremental(self) -> None:
         self._seed_full()
 
-        task = abr_v41.refresh_queued_backup_decision(_task("ActiveFull", "FirstRun"))
+        task = engine_job_start.refresh_queued_backup_decision(_task("ActiveFull", "FirstRun"))
 
         parameters = task["parameters"]
         self.assertEqual((parameters["resolved_backup_type"], parameters["resolved_backup_reason"]), ("Incremental", "StandardIncremental"))
@@ -104,7 +105,7 @@ class RefreshQueuedBackupDecisionTests(unittest.TestCase):
         JOBS[JOB_ID]["active_full_days"] = ["sun"]
 
         with patch.object(schedules, "schedule_today_matches_days", side_effect=lambda job, days, now=None: bool(days)):
-            task = abr_v41.refresh_queued_backup_decision(_task("ActiveFull", "FirstRun"))
+            task = engine_job_start.refresh_queued_backup_decision(_task("ActiveFull", "FirstRun"))
 
         self.assertEqual(task["parameters"]["resolved_backup_reason"], "ActiveFullWindow")
 
@@ -113,12 +114,12 @@ class RefreshQueuedBackupDecisionTests(unittest.TestCase):
         JOBS[JOB_ID]["synthetic_full_days"] = ["mon"]
 
         with patch.object(schedules, "schedule_today_matches_days", side_effect=lambda job, days, now=None: bool(days)):
-            task = abr_v41.refresh_queued_backup_decision(_task("ActiveFull", "FirstRun"))
+            task = engine_job_start.refresh_queued_backup_decision(_task("ActiveFull", "FirstRun"))
 
         self.assertEqual(task["parameters"]["resolved_backup_type"], "Incremental")
 
     def test_an_incremental_with_no_base_left_runs_as_the_first_full(self) -> None:
-        task = abr_v41.refresh_queued_backup_decision(_task("Incremental", "StandardIncremental"))
+        task = engine_job_start.refresh_queued_backup_decision(_task("Incremental", "StandardIncremental"))
 
         self.assertEqual((task["parameters"]["resolved_backup_type"], task["parameters"]["resolved_backup_reason"]), ("ActiveFull", "FirstRun"))
         self.assertTrue(task["parameters"]["active_full"])
@@ -133,7 +134,7 @@ class RefreshQueuedBackupDecisionTests(unittest.TestCase):
         ]
         for task in cases:
             before = (task["parameters"]["resolved_backup_type"], task["parameters"]["resolved_backup_reason"])
-            refreshed = abr_v41.refresh_queued_backup_decision(task)
+            refreshed = engine_job_start.refresh_queued_backup_decision(task)
             self.assertEqual(
                 (refreshed["parameters"]["resolved_backup_type"], refreshed["parameters"]["resolved_backup_reason"]),
                 before,
@@ -143,7 +144,7 @@ class RefreshQueuedBackupDecisionTests(unittest.TestCase):
     def test_a_copy_session_queued_as_a_first_run_starts_as_an_incremental_once_a_copy_is_there(self) -> None:
         self._seed_full()
 
-        task = abr_v41.refresh_queued_backup_decision(_task("ActiveFull", "FirstRun", copy_job=True))
+        task = engine_job_start.refresh_queued_backup_decision(_task("ActiveFull", "FirstRun", copy_job=True))
 
         self.assertEqual(
             (task["parameters"]["resolved_backup_type"], task["parameters"]["resolved_backup_reason"], task["parameters"]["backup_mode_request"]),
@@ -155,14 +156,14 @@ class RefreshQueuedBackupDecisionTests(unittest.TestCase):
         self._seed_full()
         for queued in (("ActiveFull", "ForceFull"), ("Incremental", "StandardIncremental"), ("ActiveFull", "ActiveFullSchedule")):
             with self.subTest(queued=queued):
-                task = abr_v41.refresh_queued_backup_decision(_task(*queued, copy_job=True))
+                task = engine_job_start.refresh_queued_backup_decision(_task(*queued, copy_job=True))
                 self.assertEqual((task["parameters"]["resolved_backup_type"], task["parameters"]["resolved_backup_reason"]), queued)
                 self.assertEqual(task["logs"], [])
 
     def test_a_first_run_with_the_chain_still_empty_stays_a_first_run(self) -> None:
         for extra in ({}, {"copy_job": True}):
             with self.subTest(extra=extra):
-                task = abr_v41.refresh_queued_backup_decision(_task("ActiveFull", "FirstRun", **extra))
+                task = engine_job_start.refresh_queued_backup_decision(_task("ActiveFull", "FirstRun", **extra))
 
                 self.assertEqual(task["parameters"]["resolved_backup_reason"], "FirstRun")
                 self.assertEqual(task["logs"], [])
@@ -171,8 +172,8 @@ class RefreshQueuedBackupDecisionTests(unittest.TestCase):
         restore = {"id": "r1", "task_type": "restore", "parameters": {"point_id": "p"}}
         orphan = {**_task("ActiveFull", "FirstRun"), "job_id": None}
 
-        self.assertIs(abr_v41.refresh_queued_backup_decision(restore), restore)
-        self.assertEqual(abr_v41.refresh_queued_backup_decision(orphan)["parameters"]["resolved_backup_reason"], "FirstRun")
+        self.assertIs(engine_job_start.refresh_queued_backup_decision(restore), restore)
+        self.assertEqual(engine_job_start.refresh_queued_backup_decision(orphan)["parameters"]["resolved_backup_reason"], "FirstRun")
 
 
 class PoolDispatchTests(unittest.TestCase):

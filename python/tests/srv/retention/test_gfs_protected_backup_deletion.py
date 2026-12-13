@@ -8,12 +8,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import chain_deletion, point_records, repository_admin
 
 
 def _gfs_point(point_id: str, *, repository_id: str = "repo-1", **overrides) -> dict:
-    point = abr_v41.normalize_backup_point(
+    point = point_records.normalize_backup_point(
         {
             "id": point_id,
             "job_id": "job-1",
@@ -45,7 +45,7 @@ class DeleteBackupChainGfsOverrideTests(unittest.TestCase):
         chain_id = point["chain_id"]
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.delete_backup_chain(chain_id)
+            chain_deletion.delete_backup_chain(chain_id)
 
         self.assertEqual(ctx.exception.code, "gfs_protected_backup")
         self.assertIn(point["id"], BACKUPS, "the refusal must not have touched the catalog entry")
@@ -56,14 +56,14 @@ class DeleteBackupChainGfsOverrideTests(unittest.TestCase):
         chain_id = point["chain_id"]
 
         with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
-            result = abr_v41.delete_backup_chain(chain_id, force=True)
+            result = chain_deletion.delete_backup_chain(chain_id, force=True)
 
         self.assertTrue(result["deleted"])
         self.assertTrue(result["gfs_protection_overridden"])
         self.assertNotIn(point["id"], BACKUPS)
 
     def test_force_on_a_chain_with_no_gfs_marks_is_a_plain_delete(self) -> None:
-        point = abr_v41.normalize_backup_point(
+        point = point_records.normalize_backup_point(
             {
                 "id": "p-plain",
                 "job_id": "job-1",
@@ -78,7 +78,7 @@ class DeleteBackupChainGfsOverrideTests(unittest.TestCase):
         chain_id = point["chain_id"]
 
         with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
-            result = abr_v41.delete_backup_chain(chain_id, force=True)
+            result = chain_deletion.delete_backup_chain(chain_id, force=True)
 
         self.assertTrue(result["deleted"])
         self.assertNotIn("gfs_protection_overridden", result)
@@ -88,7 +88,7 @@ class DeleteBackupChainGfsOverrideTests(unittest.TestCase):
         BACKUPS[point["id"]] = point
         chain_id = point["chain_id"]
 
-        result = abr_v41.delete_backup_chain(chain_id, force=True)
+        result = chain_deletion.delete_backup_chain(chain_id, force=True)
 
         self.assertTrue(result["deleted"])
         self.assertNotIn(point["id"], BACKUPS)
@@ -99,7 +99,7 @@ class DeleteBackupChainGfsOverrideTests(unittest.TestCase):
         chain_id = point["chain_id"]
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.delete_backup_chain(chain_id, force=True)
+            chain_deletion.delete_backup_chain(chain_id, force=True)
 
         self.assertEqual(ctx.exception.code, "inconsistent_backup_chain")
 
@@ -109,12 +109,12 @@ class DeleteBackupChainGfsOverrideTests(unittest.TestCase):
         chain_id = point["chain_id"]
 
         with self.assertRaises(ApiError):
-            abr_v41.remove_repository_record("repo-1")
+            repository_admin.remove_repository_record("repo-1")
 
         with patch("python.srv.services.engine.point_storage._delete_backup_artifacts_from_point", return_value=True):
-            abr_v41.delete_backup_chain(chain_id, force=True)
+            chain_deletion.delete_backup_chain(chain_id, force=True)
 
-        removal = abr_v41.remove_repository_record("repo-1")
+        removal = repository_admin.remove_repository_record("repo-1")
         self.assertTrue(removal["removed"])
 
 

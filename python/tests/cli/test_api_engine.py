@@ -8,18 +8,39 @@ import json
 import shutil
 import socket
 import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
-from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
 from python.cli.exit_codes import INVALID_STATE
 from python.cli.parsing.parser_builder import AltaStorParserBuilder, RepositoryCommands
-from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS
-from python.srv.services import abr_v41
+from python.srv.core.mongo_db_wrapper import (
+    BACKUPS,
+    HYPERVISORS,
+    JOBS,
+    REPOSITORIES,
+    RESOURCES_BY_HV,
+    TASKS,
+)
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    backup_tree,
+    inventory_admin,
+    inventory_records,
+    job_admin,
+    job_create,
+    job_records,
+    job_start,
+    point_records,
+    repository_admin,
+    restore_listing,
+    restore_start,
+    schedules,
+    system_info,
+)
 from python.srv.services.inventory_management import EsxHostInClusterError
 
 
@@ -613,39 +634,39 @@ class AbrV41EngineTests(unittest.TestCase):
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
         base.update(overrides)
-        return abr_v41.normalize_job_record(base)
+        return job_records.normalize_job_record(base)
 
     def test_first_run_and_force_full_resolution(self) -> None:
-        self.assertEqual(abr_v41.resolve_job_execution(self._job(), vm_id="vm-1", force_full=False), ("ActiveFull", "FirstRun"))
-        BACKUPS["p1"] = abr_v41.normalize_backup_point({"id": "p1", "job_id": "job-1", "vm_id": "vm-1", "repository_id": "repo-1", "execution_type": "ActiveFull"})
-        self.assertEqual(abr_v41.resolve_job_execution(self._job(), vm_id="vm-1", force_full=False), ("Incremental", "StandardIncremental"))
-        self.assertEqual(abr_v41.resolve_job_execution(self._job(), vm_id="vm-1", force_full=True), ("ActiveFull", "ForceFull"))
+        self.assertEqual(job_start.resolve_job_execution(self._job(), vm_id="vm-1", force_full=False), ("ActiveFull", "FirstRun"))
+        BACKUPS["p1"] = point_records.normalize_backup_point({"id": "p1", "job_id": "job-1", "vm_id": "vm-1", "repository_id": "repo-1", "execution_type": "ActiveFull"})
+        self.assertEqual(job_start.resolve_job_execution(self._job(), vm_id="vm-1", force_full=False), ("Incremental", "StandardIncremental"))
+        self.assertEqual(job_start.resolve_job_execution(self._job(), vm_id="vm-1", force_full=True), ("ActiveFull", "ForceFull"))
 
     def test_active_synthetic_priority_and_escalation(self) -> None:
-        BACKUPS["p1"] = abr_v41.normalize_backup_point({"id": "p1", "job_id": "job-1", "vm_id": "vm-1", "repository_id": "repo-1", "execution_type": "ActiveFull"})
-        today = abr_v41.DAY_ORDER[datetime.now(timezone.utc).weekday()]
+        BACKUPS["p1"] = point_records.normalize_backup_point({"id": "p1", "job_id": "job-1", "vm_id": "vm-1", "repository_id": "repo-1", "execution_type": "ActiveFull"})
+        today = schedules.DAY_ORDER[datetime.now(timezone.utc).weekday()]
         self.assertEqual(
-            abr_v41.resolve_job_execution(self._job(active_full_days=[today], synthetic_full_days=[today]), vm_id="vm-1", force_full=False),
+            job_start.resolve_job_execution(self._job(active_full_days=[today], synthetic_full_days=[today]), vm_id="vm-1", force_full=False),
             ("ActiveFull", "ActiveOverridesSynthetic"),
         )
         self.assertEqual(
-            abr_v41.resolve_job_execution(self._job(synthetic_full_days=[today]), vm_id="vm-1", force_full=False),
+            job_start.resolve_job_execution(self._job(synthetic_full_days=[today]), vm_id="vm-1", force_full=False),
             ("SyntheticFull", "SyntheticFullWindow"),
         )
-        BACKUPS["p2"] = abr_v41.normalize_backup_point({"id": "p2", "job_id": "job-1", "vm_id": "vm-1", "repository_id": "repo-2", "execution_type": "ActiveFull"})
+        BACKUPS["p2"] = point_records.normalize_backup_point({"id": "p2", "job_id": "job-1", "vm_id": "vm-1", "repository_id": "repo-2", "execution_type": "ActiveFull"})
         self.assertEqual(
-            abr_v41.resolve_job_execution(self._job(repo_id="repo-2", repo_name="NoSynth", synthetic_full_days=[today]), vm_id="vm-1", force_full=False),
+            job_start.resolve_job_execution(self._job(repo_id="repo-2", repo_name="NoSynth", synthetic_full_days=[today]), vm_id="vm-1", force_full=False),
             ("ActiveFull", "RepositorySyntheticUnsupportedEscalatedToActive"),
         )
 
     def test_restore_force_rejected_outside_in_place(self) -> None:
-        BACKUPS["p1"] = abr_v41.normalize_backup_point({"id": "p1", "job_id": "job-1", "vm_id": "vm-1", "repository_id": "repo-1", "execution_type": "ActiveFull"})
+        BACKUPS["p1"] = point_records.normalize_backup_point({"id": "p1", "job_id": "job-1", "vm_id": "vm-1", "repository_id": "repo-1", "execution_type": "ActiveFull"})
         with self.assertRaises(ApiError):
-            abr_v41.restore_start({"point_id": "p1", "name": "Restored", "target_inventory": "missing", "force": True})
+            restore_start.restore_start({"point_id": "p1", "name": "Restored", "target_inventory": "missing", "force": True})
 
     def test_restore_start_takes_a_point_without_a_manifest_path(self) -> None:
         # A point of 26.12 records no manifest.json: the restore reads its manifest.abrm through the disk tool
-        BACKUPS["p1"] = abr_v41.normalize_backup_point(
+        BACKUPS["p1"] = point_records.normalize_backup_point(
             {
                 "id": "p1",
                 "vm_id": "vm-1",
@@ -659,13 +680,13 @@ class AbrV41EngineTests(unittest.TestCase):
         )
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.restore_start({"point_id": "p1"})
+            restore_start.restore_start({"point_id": "p1"})
 
         self.assertEqual(ctx.exception.code, "invalid_restore")
         self.assertIn("target inventory", ctx.exception.message)
 
     def test_restore_point_catalog_filters_by_vm_backup_and_inventory(self) -> None:
-        BACKUPS["rp-older"] = abr_v41.normalize_backup_point(
+        BACKUPS["rp-older"] = point_records.normalize_backup_point(
             {
                 "id": "rp-older",
                 "chain_id": "backup-1",
@@ -682,7 +703,7 @@ class AbrV41EngineTests(unittest.TestCase):
                 "status": "available",
             }
         )
-        BACKUPS["rp-latest"] = abr_v41.normalize_backup_point(
+        BACKUPS["rp-latest"] = point_records.normalize_backup_point(
             {
                 "id": "rp-latest",
                 "chain_id": "backup-1",
@@ -699,7 +720,7 @@ class AbrV41EngineTests(unittest.TestCase):
                 "status": "available",
             }
         )
-        BACKUPS["rp-other"] = abr_v41.normalize_backup_point(
+        BACKUPS["rp-other"] = point_records.normalize_backup_point(
             {
                 "id": "rp-other",
                 "chain_id": "backup-2",
@@ -717,7 +738,7 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        items = abr_v41.list_restore_points(vm="Ubuntu-VM", backup_id="backup-1", inventory="blackdog")
+        items = restore_listing.list_restore_points(vm="Ubuntu-VM", backup_id="backup-1", inventory="blackdog")
 
         self.assertEqual([item["id"] for item in items], ["rp-latest", "rp-older"])
         self.assertEqual(items[0]["backup_id"], "backup-1")
@@ -725,7 +746,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(items[0]["point_type"], "incremental")
 
     def test_backup_tree_groups_hierarchy_and_uses_latest_valid_restore_point(self) -> None:
-        BACKUPS["rp-full"] = abr_v41.normalize_backup_point(
+        BACKUPS["rp-full"] = point_records.normalize_backup_point(
             {
                 "id": "rp-full",
                 "chain_id": "backup-1",
@@ -742,7 +763,7 @@ class AbrV41EngineTests(unittest.TestCase):
                 "status": "available",
             }
         )
-        BACKUPS["rp-inc"] = abr_v41.normalize_backup_point(
+        BACKUPS["rp-inc"] = point_records.normalize_backup_point(
             {
                 "id": "rp-inc",
                 "chain_id": "backup-1",
@@ -759,7 +780,7 @@ class AbrV41EngineTests(unittest.TestCase):
                 "status": "available",
             }
         )
-        BACKUPS["rp-invalid"] = abr_v41.normalize_backup_point(
+        BACKUPS["rp-invalid"] = point_records.normalize_backup_point(
             {
                 "id": "rp-invalid",
                 "chain_id": "backup-1",
@@ -777,7 +798,7 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        nodes = abr_v41.list_backup_tree()
+        nodes = backup_tree.list_backup_tree()
 
         self.assertEqual(len(nodes), 1)
         repository_node = nodes[0]
@@ -808,7 +829,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(restore_point_nodes[1]["restore_payload"]["point_id"], "rp-inc")
 
     def test_restore_start_resolves_latest_point_from_backup_chain(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "esxi",
                 "type": "vsphere",
@@ -824,7 +845,7 @@ class AbrV41EngineTests(unittest.TestCase):
             "payload": {"datastores": ["tstds"]},
             "discovered_at": datetime.now(timezone.utc).isoformat(),
         }
-        BACKUPS["rp-older"] = abr_v41.normalize_backup_point(
+        BACKUPS["rp-older"] = point_records.normalize_backup_point(
             {
                 "id": "rp-older",
                 "chain_id": "backup-1",
@@ -841,7 +862,7 @@ class AbrV41EngineTests(unittest.TestCase):
                 "status": "available",
             }
         )
-        BACKUPS["rp-latest"] = abr_v41.normalize_backup_point(
+        BACKUPS["rp-latest"] = point_records.normalize_backup_point(
             {
                 "id": "rp-latest",
                 "chain_id": "backup-1",
@@ -859,7 +880,7 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        session = abr_v41.restore_start(
+        session = restore_start.restore_start(
             {
                 "backup": "backup-1",
                 "vm": "tstvm",
@@ -875,7 +896,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(TASKS[session["id"]]["parameters"]["point_id"], "rp-latest")
 
     def test_restore_start_resolves_encryption_key_from_source_job(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "esxi",
                 "type": "vsphere",
@@ -899,7 +920,7 @@ class AbrV41EngineTests(unittest.TestCase):
             "discovered_at": datetime.now(timezone.utc).isoformat(),
         }
 
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Encrypted Nightly",
                 "vms": "vm-1",
@@ -910,7 +931,7 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        BACKUPS["rp-encrypted"] = abr_v41.normalize_backup_point(
+        BACKUPS["rp-encrypted"] = point_records.normalize_backup_point(
             {
                 "id": "rp-encrypted",
                 "job_id": job["id"],
@@ -929,7 +950,7 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        session = abr_v41.restore_start(
+        session = restore_start.restore_start(
             {
                 "point_id": "rp-encrypted",
                 "name": "restoredtstvm",
@@ -942,7 +963,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(TASKS[session["id"]]["parameters"]["encryption_key"], "Hunter2-key-01")
 
     def _job_with_key(self, name: str, key: str, address: str):
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": name,
                 "type": "hyper-v",
@@ -958,7 +979,7 @@ class AbrV41EngineTests(unittest.TestCase):
             "payload": {},
             "discovered_at": datetime.now(timezone.utc).isoformat(),
         }
-        return abr_v41.create_backup_job(
+        return job_create.create_backup_job(
             {
                 "name": name,
                 "vms": "vm-1",
@@ -999,7 +1020,7 @@ class AbrV41EngineTests(unittest.TestCase):
         job = self._job_with_key("Edit Short Key", "Long-enough-key1", "192.0.2.81")
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.edit_job_record(
+            job_admin.edit_job_record(
                 job["id"], {"task_parameters": {"encryption_enabled": True, "encryption_key": "weakkey1"}}
             )
 
@@ -1011,13 +1032,13 @@ class AbrV41EngineTests(unittest.TestCase):
         job = self._job_with_key("Legacy Key", "Long-enough-key1", "192.0.2.85")
         JOBS[job["id"]]["task_parameters"]["encryption_key"] = "abcd1234"
 
-        edited = abr_v41.edit_job_record(job["id"], {"task_parameters": {"encryption_enabled": True, "encryption_key": "abcd1234"}})
+        edited = job_admin.edit_job_record(job["id"], {"task_parameters": {"encryption_enabled": True, "encryption_key": "abcd1234"}})
 
         self.assertEqual(edited["encryption"]["enabled"], True)
         self.assertEqual(JOBS[job["id"]]["task_parameters"]["encryption_key"], "abcd1234")
 
     def test_encryption_without_a_key_is_refused_rather_than_generated(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "Generated Key",
                 "type": "hyper-v",
@@ -1035,7 +1056,7 @@ class AbrV41EngineTests(unittest.TestCase):
         }
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.create_backup_job(
+            job_create.create_backup_job(
                 {
                     "name": "Generated Key",
                     "vms": "vm-1",
@@ -1054,13 +1075,13 @@ class AbrV41EngineTests(unittest.TestCase):
         job = self._job_with_key("Legacy Short Key", "Long-enough-key1", "192.0.2.83")
         JOBS[job["id"]]["task_parameters"]["encryption_key"] = "old"
 
-        edited = abr_v41.edit_job_record(job["id"], {"task_parameters": {"compression_level": 5}})
+        edited = job_admin.edit_job_record(job["id"], {"task_parameters": {"compression_level": 5}})
 
         self.assertEqual(edited["compression_level"], 5)
         self.assertEqual(JOBS[job["id"]]["task_parameters"]["encryption_key"], "old")
 
     def _encrypted_setup(self, address: str, key: str = "Hunter2-key-01"):
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "esxi",
                 "type": "vsphere",
@@ -1083,7 +1104,7 @@ class AbrV41EngineTests(unittest.TestCase):
             "payload": {},
             "discovered_at": datetime.now(timezone.utc).isoformat(),
         }
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Encrypted Nightly",
                 "vms": "vm-1",
@@ -1115,11 +1136,11 @@ class AbrV41EngineTests(unittest.TestCase):
         }
         if point_key is not None:
             record["encryption_key"] = point_key
-        BACKUPS["rp-encrypted"] = abr_v41.normalize_backup_point(record)
+        BACKUPS["rp-encrypted"] = point_records.normalize_backup_point(record)
         return BACKUPS["rp-encrypted"]
 
     def _start_encrypted_restore(self, inventory, **extra):
-        return abr_v41.restore_start(
+        return restore_start.restore_start(
             {
                 "point_id": "rp-encrypted",
                 "name": "restoredtstvm",
@@ -1134,7 +1155,7 @@ class AbrV41EngineTests(unittest.TestCase):
         inventory, job = self._encrypted_setup("192.0.2.37")
         self._encrypted_point(inventory, job, point_key="Hunter2-key-01")
 
-        abr_v41.delete_job_record(job["id"])
+        job_admin.delete_job_record(job["id"])
         session = self._start_encrypted_restore(inventory)
 
         self.assertEqual(TASKS[session["id"]]["parameters"]["encryption_key"], "Hunter2-key-01")
@@ -1142,7 +1163,7 @@ class AbrV41EngineTests(unittest.TestCase):
     def test_the_points_own_key_wins_over_a_rotated_job_key(self) -> None:
         inventory, job = self._encrypted_setup("192.0.2.37")
         self._encrypted_point(inventory, job, point_key="written-with-this")
-        abr_v41.edit_job_record(
+        job_admin.edit_job_record(
             job["id"], {"task_parameters": {"encryption_enabled": True, "encryption_key": "Rotated-later-01"}}
         )
 
@@ -1191,13 +1212,13 @@ class AbrV41EngineTests(unittest.TestCase):
         inventory, job = self._encrypted_setup("192.0.2.37")
         point = self._encrypted_point(inventory, job, point_key="Hunter2-key-01")
 
-        dto = abr_v41.restore_point_to_dto(point)
+        dto = point_records.restore_point_to_dto(point)
 
         self.assertNotIn("encryption_key", dto)
         self.assertNotIn("Hunter2-key-01", json.dumps(dto))
 
     def test_restore_start_rejects_duplicate_target_vm_name(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "esxi",
                 "type": "vsphere",
@@ -1220,7 +1241,7 @@ class AbrV41EngineTests(unittest.TestCase):
             "payload": {},
             "discovered_at": datetime.now(timezone.utc).isoformat(),
         }
-        BACKUPS["p1"] = abr_v41.normalize_backup_point(
+        BACKUPS["p1"] = point_records.normalize_backup_point(
             {
                 "id": "p1",
                 "vm_id": "vm-1",
@@ -1237,7 +1258,7 @@ class AbrV41EngineTests(unittest.TestCase):
         )
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.restore_start(
+            restore_start.restore_start(
                 {
                     "point_id": "p1",
                     "name": "restoredtstvm",
@@ -1266,7 +1287,7 @@ class AbrV41EngineTests(unittest.TestCase):
         original_host/original_datastore actually resolve, giving
         supports_in_place_restore a real True instead of falling back to
         restore_mode_unsupported before the behavior under test is reached."""
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": f"vc-inplace-{len(HYPERVISORS)}",
                 "type": "vsphere",
@@ -1323,7 +1344,7 @@ class AbrV41EngineTests(unittest.TestCase):
             else {}
         )
         point_id = f"p-ip-{len(BACKUPS)}"
-        BACKUPS[point_id] = abr_v41.normalize_backup_point(
+        BACKUPS[point_id] = point_records.normalize_backup_point(
             {
                 "id": point_id,
                 "chain_id": f"backup-{point_id}",
@@ -1345,7 +1366,7 @@ class AbrV41EngineTests(unittest.TestCase):
         _inventory, point_id = self._register_in_place_fixture()
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.restore_start({"restore_point_id": point_id, "restore_mode": "in_place"})
+            restore_start.restore_start({"restore_point_id": point_id, "restore_mode": "in_place"})
 
         self.assertEqual(ctx.exception.code, "force_required")
 
@@ -1353,14 +1374,14 @@ class AbrV41EngineTests(unittest.TestCase):
         _inventory, point_id = self._register_in_place_fixture(register_source_vm=False)
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.restore_start({"restore_point_id": point_id, "restore_mode": "in_place", "force": True})
+            restore_start.restore_start({"restore_point_id": point_id, "restore_mode": "in_place", "force": True})
 
         self.assertEqual(ctx.exception.code, "in_place_source_vm_not_found")
 
     def test_restore_start_in_place_ignores_target_overrides(self) -> None:
         inventory, point_id = self._register_in_place_fixture()
 
-        session = abr_v41.restore_start(
+        session = restore_start.restore_start(
             {
                 "restore_point_id": point_id,
                 "restore_mode": "in_place",
@@ -1391,14 +1412,14 @@ class AbrV41EngineTests(unittest.TestCase):
             {"network_mappings": [{"source_nic_id": "nic-1", "target_network_id": "net-1"}]},
         ):
             with self.subTest(selection=selection), self.assertRaises(ApiError) as ctx:
-                abr_v41.restore_start({"restore_point_id": point_id, "restore_mode": "in_place", "force": True, **selection})
+                restore_start.restore_start({"restore_point_id": point_id, "restore_mode": "in_place", "force": True, **selection})
             self.assertEqual((ctx.exception.code, ctx.exception.status_code), ("invalid_restore", 422))
             self.assertIn("In-place restore", ctx.exception.message)
         self.assertEqual(TASKS, {})
 
     def test_restore_start_in_place_without_a_network_mapping_still_starts(self) -> None:
         _inventory, point_id = self._register_in_place_fixture()
-        session = abr_v41.restore_start(
+        session = restore_start.restore_start(
             {"restore_point_id": point_id, "restore_mode": "in_place", "force": True, "network_map": [], "nic_network_map": []}
         )
         self.assertEqual(TASKS[session["id"]]["parameters"]["restore_mode"], "in_place")
@@ -1406,7 +1427,7 @@ class AbrV41EngineTests(unittest.TestCase):
     def test_restore_session_dto_names_the_restored_vm(self) -> None:
         _inventory, point_id = self._register_in_place_fixture()
 
-        session = abr_v41.restore_start(
+        session = restore_start.restore_start(
             {
                 "restore_point_id": point_id,
                 "restore_mode": "new_vm",
@@ -1428,7 +1449,7 @@ class AbrV41EngineTests(unittest.TestCase):
         # not the second.
         _inventory, point_id = self._register_in_place_fixture(free_bytes=50_000_000_000)
 
-        session = abr_v41.restore_start(
+        session = restore_start.restore_start(
             {
                 "restore_point_id": point_id,
                 "restore_mode": "new_vm",
@@ -1438,7 +1459,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(session["restore_mode"], "new_vm")
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.restore_start({"restore_point_id": point_id, "restore_mode": "in_place", "force": True})
+            restore_start.restore_start({"restore_point_id": point_id, "restore_mode": "in_place", "force": True})
 
         self.assertEqual(ctx.exception.code, "insufficient_datastore_space")
 
@@ -1449,7 +1470,7 @@ class AbrV41EngineTests(unittest.TestCase):
             logical_bytes=2_000_000_000,
         )
 
-        session = abr_v41.restore_start(
+        session = restore_start.restore_start(
             {
                 "restore_point_id": point_id,
                 "restore_mode": "new_vm",
@@ -1467,7 +1488,7 @@ class AbrV41EngineTests(unittest.TestCase):
         )
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.restore_start(
+            restore_start.restore_start(
                 {
                     "restore_point_id": point_id,
                     "restore_mode": "new_vm",
@@ -1487,7 +1508,7 @@ class AbrV41EngineTests(unittest.TestCase):
         )
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.restore_start(
+            restore_start.restore_start(
                 {
                     "restore_point_id": point_id,
                     "restore_mode": "new_vm",
@@ -1506,7 +1527,7 @@ class AbrV41EngineTests(unittest.TestCase):
         )
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.restore_start(
+            restore_start.restore_start(
                 {
                     "restore_point_id": point_id,
                     "restore_mode": "new_vm",
@@ -1524,7 +1545,7 @@ class AbrV41EngineTests(unittest.TestCase):
             logical_bytes=2_000_000_000,
         )
 
-        session = abr_v41.restore_start(
+        session = restore_start.restore_start(
             {
                 "restore_point_id": point_id,
                 "restore_mode": "new_vm",
@@ -1543,7 +1564,7 @@ class AbrV41EngineTests(unittest.TestCase):
             backup_mode="incremental",
         )
 
-        session = abr_v41.restore_start(
+        session = restore_start.restore_start(
             {
                 "restore_point_id": point_id,
                 "restore_mode": "new_vm",
@@ -1554,7 +1575,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(session["restore_mode"], "new_vm")
 
     def _start_new_vm(self, point_id: str) -> dict:
-        return abr_v41.restore_start({"restore_point_id": point_id, "restore_mode": "new_vm", "target_vm_name": "restoredtstvm"})
+        return restore_start.restore_start({"restore_point_id": point_id, "restore_mode": "new_vm", "target_vm_name": "restoredtstvm"})
 
     def test_a_dynamic_disk_is_measured_by_what_it_took_on_the_host_not_by_its_data(self) -> None:
         _inventory, point_id = self._register_in_place_fixture(
@@ -1581,7 +1602,7 @@ class AbrV41EngineTests(unittest.TestCase):
             disk_type_name="dynamic", logical_bytes=4 * 1024**2, allocated_bytes=36 * 1024**2
         )
 
-        disk = abr_v41.get_restore_context(point_id)["source_vm"]["disks"][0]
+        disk = restore_listing.get_restore_context(point_id)["source_vm"]["disks"][0]
 
         self.assertEqual((disk["used_bytes"], disk["used_bytes_on_host"]), (36 * 1024**2, True))
 
@@ -1603,7 +1624,7 @@ class AbrV41EngineTests(unittest.TestCase):
             free_bytes=20 * 1024**2, disk_type_name="dynamic", logical_bytes=4 * 1024**2
         )
 
-        disk = abr_v41.get_restore_context(point_id)["source_vm"]["disks"][0]
+        disk = restore_listing.get_restore_context(point_id)["source_vm"]["disks"][0]
 
         self.assertEqual((disk["used_bytes"], disk["used_bytes_on_host"]), (4 * 1024**2, False))
         self.assertEqual(self._start_new_vm(point_id)["restore_mode"], "new_vm")
@@ -1633,7 +1654,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(ctx.exception.details["required_bytes"], 36 * 1024**2)
 
     def test_inventory_test_success_persists_available_status(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "Lab Hyper-V",
                 "type": "hyper-v",
@@ -1649,13 +1670,13 @@ class AbrV41EngineTests(unittest.TestCase):
             "python.srv.services.inventory_management.HyperVInventoryProvider.test_connection",
             return_value=None,
         ):
-            result = abr_v41.test_inventory(inventory["id"])
+            result = inventory_admin.test_inventory(inventory["id"])
 
         self.assertEqual(result["status"], "success")
         self.assertEqual(HYPERVISORS[inventory["id"]]["status"], "available")
 
     def test_inventory_test_failure_persists_unavailable_status(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "Broken Hyper-V",
                 "type": "hyper-v",
@@ -1666,13 +1687,13 @@ class AbrV41EngineTests(unittest.TestCase):
         )
         HYPERVISORS[inventory["id"]]["metadata"]["credentials"]["password"] = None
 
-        result = abr_v41.test_inventory(inventory["id"])
+        result = inventory_admin.test_inventory(inventory["id"])
 
         self.assertEqual(result["status"], "error")
         self.assertEqual(HYPERVISORS[inventory["id"]]["status"], "unavailable")
 
     def test_create_inventory_rejects_duplicate_name(self) -> None:
-        abr_v41.create_inventory_record(
+        inventory_admin.create_inventory_record(
             {
                 "name": "Lab vCenter",
                 "type": "vsphere",
@@ -1683,7 +1704,7 @@ class AbrV41EngineTests(unittest.TestCase):
         )
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.create_inventory_record(
+            inventory_admin.create_inventory_record(
                 {
                     "name": "lab vcenter",  # same name, different case
                     "type": "vsphere",
@@ -1698,7 +1719,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(len(HYPERVISORS), 1)
 
     def test_create_inventory_rejects_duplicate_address(self) -> None:
-        first = abr_v41.create_inventory_record(
+        first = inventory_admin.create_inventory_record(
             {
                 "name": "Lab vCenter",
                 "type": "vsphere",
@@ -1709,7 +1730,7 @@ class AbrV41EngineTests(unittest.TestCase):
         )
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.create_inventory_record(
+            inventory_admin.create_inventory_record(
                 {
                     "name": "Lab vCenter Copy",  # distinct name, same box
                     "type": "vsphere",
@@ -1728,7 +1749,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(len(HYPERVISORS), 1)
 
     def test_create_inventory_duplicate_address_matches_across_url_forms(self) -> None:
-        abr_v41.create_inventory_record(
+        inventory_admin.create_inventory_record(
             {
                 "name": "Lab vCenter",
                 "type": "vsphere",
@@ -1739,7 +1760,7 @@ class AbrV41EngineTests(unittest.TestCase):
         )
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.create_inventory_record(
+            inventory_admin.create_inventory_record(
                 {
                     "name": "Lab vCenter 2",
                     "type": "vsphere",
@@ -1752,7 +1773,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "inventory_address_exists")
 
     def test_create_inventory_allows_same_host_on_a_different_port(self) -> None:
-        abr_v41.create_inventory_record(
+        inventory_admin.create_inventory_record(
             {
                 "name": "Lab vCenter",
                 "type": "vsphere",
@@ -1761,7 +1782,7 @@ class AbrV41EngineTests(unittest.TestCase):
                 "password": "secret",
             }
         )
-        abr_v41.create_inventory_record(
+        inventory_admin.create_inventory_record(
             {
                 "name": "Lab vCenter alt port",
                 "type": "vsphere",
@@ -1775,7 +1796,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(len(HYPERVISORS), 2)
 
     def test_create_inventory_masks_the_token_in_the_response_like_the_password(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "probe-token",
                 "type": "vsphere",
@@ -1795,7 +1816,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertNotIn("Canary-Password-8c07", serialized)
 
     def test_list_and_lookup_also_mask_the_token_not_just_create(self) -> None:
-        created = abr_v41.create_inventory_record(
+        created = inventory_admin.create_inventory_record(
             {
                 "name": "probe-token-2",
                 "type": "vsphere",
@@ -1807,15 +1828,15 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        listed = abr_v41.list_inventory_records()
-        looked_up = abr_v41.resolve_inventory(record_id=created["id"])
+        listed = inventory_records.list_inventory_records()
+        looked_up = inventory_records.resolve_inventory(record_id=created["id"])
 
         for record in (listed[0], looked_up):
             self.assertEqual(record["metadata"]["token"], "********")
             self.assertNotIn("Canary-Token-2", json.dumps(record))
 
     def test_inventory_without_a_token_reports_it_absent_not_masked(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "no-token",
                 "type": "vsphere",
@@ -1834,7 +1855,7 @@ class AbrV41EngineTests(unittest.TestCase):
             side_effect=EsxHostInClusterError("prod-cluster"),
         ):
             with self.assertRaises(ApiError) as ctx:
-                abr_v41.create_inventory_record(
+                inventory_admin.create_inventory_record(
                     {
                         "name": "Clustered ESX",
                         "type": "vsphere",
@@ -1851,7 +1872,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertFalse(HYPERVISORS)
 
     def test_inventory_test_reports_clustered_esx_host(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "Lab ESX",
                 "type": "vsphere",
@@ -1869,7 +1890,7 @@ class AbrV41EngineTests(unittest.TestCase):
             "python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve",
             return_value=_ClusteredProvider(),
         ):
-            result = abr_v41.test_inventory(inventory["id"])
+            result = inventory_admin.test_inventory(inventory["id"])
 
         self.assertEqual(result["status"], "error")
         self.assertEqual(result["code"], "esx_host_in_cluster")
@@ -1877,7 +1898,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(HYPERVISORS[inventory["id"]]["status"], "unavailable")
 
     def test_inventory_rescan_failure_persists_unavailable_status_and_returns_api_error(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "Broken vCenter",
                 "type": "vsphere",
@@ -1893,18 +1914,18 @@ class AbrV41EngineTests(unittest.TestCase):
 
         with patch("python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve", return_value=_FailingProvider()):
             with self.assertRaises(ApiError) as ctx:
-                abr_v41.rescan_inventory(inventory["id"])
+                inventory_admin.rescan_inventory(inventory["id"])
 
         self.assertEqual(ctx.exception.status_code, 502)
         self.assertEqual(ctx.exception.code, "inventory_rescan_failed")
         self.assertEqual(ctx.exception.details["inventory_id"], inventory["id"])
         self.assertEqual(HYPERVISORS[inventory["id"]]["status"], "unavailable")
         self.assertEqual(HYPERVISORS[inventory["id"]]["last_scan_error"], "invalid credentials")
-        normalized = abr_v41.normalize_inventory_record(HYPERVISORS[inventory["id"]])
+        normalized = inventory_records.normalize_inventory_record(HYPERVISORS[inventory["id"]])
         self.assertEqual(normalized["discovery"]["last_scan_error"], "invalid credentials")
 
     def test_inventory_rescan_success_clears_a_previous_failure_reason(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "Flaky vCenter",
                 "type": "vsphere",
@@ -1924,19 +1945,19 @@ class AbrV41EngineTests(unittest.TestCase):
 
         with patch("python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve", return_value=_FailingProvider()):
             with self.assertRaises(ApiError):
-                abr_v41.rescan_inventory(inventory["id"])
+                inventory_admin.rescan_inventory(inventory["id"])
         self.assertTrue(HYPERVISORS[inventory["id"]]["last_scan_error"])
 
         with patch("python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve", return_value=_WorkingProvider()):
-            abr_v41.rescan_inventory(inventory["id"])
+            inventory_admin.rescan_inventory(inventory["id"])
 
         self.assertEqual(HYPERVISORS[inventory["id"]]["status"], "available")
         self.assertIsNone(HYPERVISORS[inventory["id"]]["last_scan_error"])
-        normalized = abr_v41.normalize_inventory_record(HYPERVISORS[inventory["id"]])
+        normalized = inventory_records.normalize_inventory_record(HYPERVISORS[inventory["id"]])
         self.assertIsNone(normalized["discovery"]["last_scan_error"])
 
     def test_inventory_rescan_reconciles_job_after_vm_reappears_with_a_new_id(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "Restore-prone vCenter",
                 "type": "vsphere",
@@ -1977,14 +1998,14 @@ class AbrV41EngineTests(unittest.TestCase):
                 ]
 
         with patch("python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve", return_value=_RenamedVmProvider()):
-            abr_v41.rescan_inventory(inventory_id)
+            inventory_admin.rescan_inventory(inventory_id)
 
         self.assertEqual(JOBS["job-inplace"]["vm_ids"], ["vm-uuid-new"])
         self.assertEqual(JOBS["job-inplace"]["vm_names"], ["demo-vm"])
         self.assertEqual(JOBS["job-untouched"]["vm_ids"], ["vm-uuid-other"])
 
     def test_inventory_rescan_reconciles_only_the_renamed_vm_in_a_multi_vm_job(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "Restore-prone vCenter",
                 "type": "vsphere",
@@ -2033,13 +2054,13 @@ class AbrV41EngineTests(unittest.TestCase):
                 ]
 
         with patch("python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve", return_value=_OneVmRenamedProvider()):
-            abr_v41.rescan_inventory(inventory_id)
+            inventory_admin.rescan_inventory(inventory_id)
 
         self.assertEqual(JOBS["job-multi"]["vm_ids"], ["vm-uuid-new", "vm-uuid-stable"])
         self.assertEqual(JOBS["job-multi"]["vm_names"], ["demo-vm", "other-vm"])
 
     def test_inventory_rescan_reconciles_a_backup_copy_job_the_same_as_a_backup_job(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "Restore-prone vCenter",
                 "type": "vsphere",
@@ -2079,13 +2100,13 @@ class AbrV41EngineTests(unittest.TestCase):
                 ]
 
         with patch("python.srv.services.engine.inventory_admin.InventoryProviderRegistry.resolve", return_value=_RenamedVmProvider()):
-            abr_v41.rescan_inventory(inventory_id)
+            inventory_admin.rescan_inventory(inventory_id)
 
         self.assertEqual(JOBS["job-copy"]["job_type"], "backup-copy")
         self.assertEqual(JOBS["job-copy"]["vm_ids"], ["vm-uuid-new"])
 
     def _inventory_with_vm(self, name: str, address: str) -> dict:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": name,
                 "type": "hyper-v",
@@ -2107,7 +2128,7 @@ class AbrV41EngineTests(unittest.TestCase):
         inventory = self._inventory_with_vm("No Full", "192.0.2.50")
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.create_backup_job(
+            job_create.create_backup_job(
                 {
                     "name": "No Full",
                     "vms": "vm-1",
@@ -2125,7 +2146,7 @@ class AbrV41EngineTests(unittest.TestCase):
     def test_create_backup_job_accepts_an_active_full_schedule(self) -> None:
         inventory = self._inventory_with_vm("Active Full", "192.0.2.51")
 
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Active Full",
                 "vms": "vm-1",
@@ -2143,7 +2164,7 @@ class AbrV41EngineTests(unittest.TestCase):
     def test_create_backup_job_accepts_a_synthetic_full_schedule(self) -> None:
         inventory = self._inventory_with_vm("Synthetic Full", "192.0.2.52")
 
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Synthetic Full",
                 "vms": "vm-1",
@@ -2161,7 +2182,7 @@ class AbrV41EngineTests(unittest.TestCase):
     def test_create_backup_job_accepts_legacy_full_days(self) -> None:
         inventory = self._inventory_with_vm("Legacy Days", "192.0.2.53")
 
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Legacy Days",
                 "vms": "vm-1",
@@ -2179,7 +2200,7 @@ class AbrV41EngineTests(unittest.TestCase):
         inventory = self._inventory_with_vm("Disabled Full", "192.0.2.54")
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.create_backup_job(
+            job_create.create_backup_job(
                 {
                     "name": "Disabled Full",
                     "vms": "vm-1",
@@ -2195,7 +2216,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
     def test_edit_job_record_rejects_dropping_the_only_full_schedule(self) -> None:
         inventory = self._inventory_with_vm("Drop Only Full", "192.0.2.55")
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Drop Only Full",
                 "vms": "vm-1",
@@ -2207,12 +2228,12 @@ class AbrV41EngineTests(unittest.TestCase):
         )
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.edit_job_record(job["id"], {"active_full_schedule": None})
+            job_admin.edit_job_record(job["id"], {"active_full_schedule": None})
 
         self.assertEqual(ctx.exception.code, "invalid_job")
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.edit_job_record(
+            job_admin.edit_job_record(
                 job["id"],
                 {"active_full_schedule": {"type": "weekly", "days": ["sunday"], "time": "03:00", "enabled": False}},
             )
@@ -2221,7 +2242,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
     def test_edit_job_record_rejects_suspending_the_only_full_schedule_with_legacy_days(self) -> None:
         inventory = self._inventory_with_vm("Suspend Only Full", "192.0.2.58")
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Suspend Only Full",
                 "vms": "vm-1",
@@ -2234,7 +2255,7 @@ class AbrV41EngineTests(unittest.TestCase):
         )
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.edit_job_record(
+            job_admin.edit_job_record(
                 job["id"],
                 {"active_full_schedule": {"type": "weekly", "days": ["sunday"], "time": "03:00", "enabled": False}},
             )
@@ -2243,7 +2264,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
     def test_edit_job_record_allows_dropping_one_of_two_full_schedules(self) -> None:
         inventory = self._inventory_with_vm("Drop One Full", "192.0.2.56")
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Drop One Full",
                 "vms": "vm-1",
@@ -2255,14 +2276,14 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        edited = abr_v41.edit_job_record(job["id"], {"active_full_schedule": None})
+        edited = job_admin.edit_job_record(job["id"], {"active_full_schedule": None})
 
         self.assertIsNone(edited["active_full_schedule"])
         self.assertEqual(edited["synthetic_full_schedule"]["days"], ["wednesday"])
 
     def test_edit_job_record_leaves_a_job_without_full_schedules_editable(self) -> None:
         inventory = self._inventory_with_vm("Legacy Record", "192.0.2.57")
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Legacy Record",
                 "vms": "vm-1",
@@ -2274,18 +2295,18 @@ class AbrV41EngineTests(unittest.TestCase):
         )
         JOBS[job["id"]]["active_full_schedule"] = None
 
-        renamed = abr_v41.edit_job_record(job["id"], {"name": "Legacy Record Renamed"})
+        renamed = job_admin.edit_job_record(job["id"], {"name": "Legacy Record Renamed"})
 
         self.assertEqual(renamed["name"], "Legacy Record Renamed")
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.edit_job_record(job["id"], {"retention_days": 45})
+            job_admin.edit_job_record(job["id"], {"retention_days": 45})
 
         self.assertEqual(ctx.exception.code, "invalid_job")
 
     def test_disabling_a_job_parks_the_full_schedules_and_enabling_revives_them(self) -> None:
         inventory = self._inventory_with_vm("Park Full Schedules", "192.0.2.59")
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Park Full Schedules",
                 "vms": "vm-1",
@@ -2299,20 +2320,20 @@ class AbrV41EngineTests(unittest.TestCase):
 
         self.assertIsNotNone(job["active_full_next_run_at"])
 
-        disabled = abr_v41.edit_job_record(job["id"], {"schedule": {"type": "daily", "time": "20:00", "enabled": False}})
+        disabled = job_admin.edit_job_record(job["id"], {"schedule": {"type": "daily", "time": "20:00", "enabled": False}})
 
         self.assertIsNone(disabled["next_run_at"])
         self.assertIsNone(disabled["active_full_next_run_at"])
         self.assertEqual(disabled["active_full_schedule"]["days"], ["sunday"])
 
-        enabled = abr_v41.edit_job_record(job["id"], {"schedule": {"type": "daily", "time": "20:00", "enabled": True}})
+        enabled = job_admin.edit_job_record(job["id"], {"schedule": {"type": "daily", "time": "20:00", "enabled": True}})
 
         self.assertIsNotNone(enabled["next_run_at"])
         self.assertIsNotNone(enabled["active_full_next_run_at"])
 
     def test_a_new_active_full_schedule_drops_the_weekday_list_it_replaces(self) -> None:
         inventory = self._inventory_with_vm("Replace Weekdays", "192.0.2.61")
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Replace Weekdays",
                 "vms": "vm-1",
@@ -2325,7 +2346,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
         self.assertEqual(job["active_full_days"], ["Tue"])
 
-        moved = abr_v41.edit_job_record(
+        moved = job_admin.edit_job_record(
             job["id"],
             {"active_full_schedule": {"type": "monthly", "day_of_month": 9, "time": "06:00"}},
         )
@@ -2335,7 +2356,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
     def test_a_new_synthetic_full_schedule_drops_the_weekday_list_it_replaces(self) -> None:
         inventory = self._inventory_with_vm("Replace Synthetic Weekdays", "192.0.2.62")
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Replace Synthetic Weekdays",
                 "vms": "vm-1",
@@ -2346,7 +2367,7 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        moved = abr_v41.edit_job_record(
+        moved = job_admin.edit_job_record(
             job["id"],
             {"synthetic_full_schedule": {"type": "periodic", "every": "2d"}},
         )
@@ -2356,7 +2377,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
     def test_a_new_weekly_schedule_carries_its_own_weekdays_into_the_list(self) -> None:
         inventory = self._inventory_with_vm("Weekly Carries Days", "192.0.2.63")
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Weekly Carries Days",
                 "vms": "vm-1",
@@ -2367,7 +2388,7 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        moved = abr_v41.edit_job_record(
+        moved = job_admin.edit_job_record(
             job["id"],
             {"active_full_schedule": {"type": "weekly", "days": ["monday"], "time": "05:00"}},
         )
@@ -2376,7 +2397,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
     def test_an_edit_that_leaves_the_schedules_alone_keeps_the_weekday_list(self) -> None:
         inventory = self._inventory_with_vm("Keep Weekdays", "192.0.2.64")
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Keep Weekdays",
                 "vms": "vm-1",
@@ -2387,14 +2408,14 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        edited = abr_v41.edit_job_record(job["id"], {"retention_days": 45})
+        edited = job_admin.edit_job_record(job["id"], {"retention_days": 45})
 
         self.assertEqual(edited["active_full_days"], ["Tue"])
         self.assertEqual(edited["retention_days"], 45)
 
     def test_creating_with_a_monthly_schedule_stores_no_weekday_list(self) -> None:
         inventory = self._inventory_with_vm("Monthly No Weekdays", "192.0.2.65")
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Monthly No Weekdays",
                 "vms": "vm-1",
@@ -2410,7 +2431,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
     def test_edit_job_record_recomputes_full_schedule_next_runs(self) -> None:
         inventory = self._inventory_with_vm("Full Next Run", "192.0.2.57")
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Full Next Run",
                 "vms": "vm-1",
@@ -2424,7 +2445,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
         self.assertIsNotNone(job["active_full_next_run_at"])
 
-        edited = abr_v41.edit_job_record(
+        edited = job_admin.edit_job_record(
             job["id"],
             {"active_full_schedule": {"type": "weekly", "days": ["saturday"], "time": "04:00"}},
         )
@@ -2434,7 +2455,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
     def test_editing_the_day_list_retunes_the_weekly_full_schedule(self) -> None:
         inventory = self._inventory_with_vm("Retune Days", "192.0.2.60")
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Retune Days",
                 "vms": "vm-1",
@@ -2449,12 +2470,12 @@ class AbrV41EngineTests(unittest.TestCase):
 
         self.assertEqual(job["active_full_schedule"]["days"], ["sunday"])
 
-        moved = abr_v41.edit_job_record(job["id"], {"active_full_days": ["saturday"]})
+        moved = job_admin.edit_job_record(job["id"], {"active_full_days": ["saturday"]})
 
         self.assertEqual(moved["active_full_schedule"]["days"], ["saturday"])
         self.assertEqual(moved["active_full_days"], ["Sat"])
 
-        cleared = abr_v41.edit_job_record(job["id"], {"active_full_days": []})
+        cleared = job_admin.edit_job_record(job["id"], {"active_full_days": []})
 
         self.assertIsNone(cleared["active_full_schedule"])
         self.assertIsNone(cleared["active_full_next_run_at"])
@@ -2462,7 +2483,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
     def test_clearing_the_day_list_of_the_only_full_schedule_is_rejected(self) -> None:
         inventory = self._inventory_with_vm("Clear Only Full Days", "192.0.2.62")
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Clear Only Full Days",
                 "vms": "vm-1",
@@ -2475,13 +2496,13 @@ class AbrV41EngineTests(unittest.TestCase):
         )
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.edit_job_record(job["id"], {"active_full_days": []})
+            job_admin.edit_job_record(job["id"], {"active_full_days": []})
 
         self.assertEqual(ctx.exception.code, "invalid_job")
 
     def test_editing_the_day_list_leaves_a_monthly_full_schedule_alone(self) -> None:
         inventory = self._inventory_with_vm("Monthly Untouched", "192.0.2.61")
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Monthly Untouched",
                 "vms": "vm-1",
@@ -2493,14 +2514,14 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        edited = abr_v41.edit_job_record(job["id"], {"active_full_days": ["saturday"]})
+        edited = job_admin.edit_job_record(job["id"], {"active_full_days": ["saturday"]})
 
         self.assertEqual(edited["active_full_schedule"]["type"], "monthly")
         self.assertEqual(edited["active_full_days"], ["Sat"])
 
     def test_edit_job_record_clearing_a_full_schedule_clears_its_legacy_days(self) -> None:
         inventory = self._inventory_with_vm("Clear Full Schedule", "192.0.2.58")
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Clear Full Schedule",
                 "vms": "vm-1",
@@ -2514,14 +2535,14 @@ class AbrV41EngineTests(unittest.TestCase):
 
         self.assertIsNotNone(job["synthetic_full_schedule"])
 
-        edited = abr_v41.edit_job_record(job["id"], {"synthetic_full_schedule": None})
+        edited = job_admin.edit_job_record(job["id"], {"synthetic_full_schedule": None})
 
         self.assertIsNone(edited["synthetic_full_schedule"])
         self.assertIsNone(edited["synthetic_full_next_run_at"])
         self.assertEqual(edited["synthetic_full_days"], [])
 
     def test_create_backup_job_without_a_base_schedule_is_switched_on(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "Prod Hyper-V",
                 "type": "hyper-v",
@@ -2538,7 +2559,7 @@ class AbrV41EngineTests(unittest.TestCase):
             "discovered_at": datetime.now(timezone.utc).isoformat(),
         }
 
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Nightly",
                 "vms": "vm-1",
@@ -2556,7 +2577,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(job["status"], "active")
 
     def test_next_run_at_reports_the_earliest_schedule_and_not_the_base_one(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "Prod Hyper-V",
                 "type": "hyper-v",
@@ -2575,7 +2596,7 @@ class AbrV41EngineTests(unittest.TestCase):
         days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
         far_weekday = days[(datetime.now(timezone.utc).weekday() + 3) % 7]
 
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Nightly",
                 "vms": "vm-1",
@@ -2590,7 +2611,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(job["next_run_at"], job["synthetic_full_next_run_at"])
 
     def test_a_switched_off_job_reports_no_next_run_on_any_slot(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "Prod Hyper-V",
                 "type": "hyper-v",
@@ -2606,7 +2627,7 @@ class AbrV41EngineTests(unittest.TestCase):
             "payload": {},
             "discovered_at": datetime.now(timezone.utc).isoformat(),
         }
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Nightly",
                 "vms": "vm-1",
@@ -2617,13 +2638,13 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        switched_off = abr_v41.edit_job_record(job["id"], {"enabled": False})
+        switched_off = job_admin.edit_job_record(job["id"], {"enabled": False})
 
         self.assertIsNone(switched_off["next_incremental_run_at"])
         self.assertIsNone(switched_off["synthetic_full_next_run_at"])
         self.assertIsNone(switched_off["next_run_at"])
 
-        switched_on = abr_v41.edit_job_record(job["id"], {"enabled": True})
+        switched_on = job_admin.edit_job_record(job["id"], {"enabled": True})
 
         self.assertIsNotNone(switched_on["next_incremental_run_at"])
         self.assertIsNotNone(switched_on["synthetic_full_next_run_at"])
@@ -2636,7 +2657,7 @@ class AbrV41EngineTests(unittest.TestCase):
     def test_create_repository_record_accepts_remote_address_and_preserves_description(self) -> None:
         REPOSITORIES.clear()
         mount = tempfile.mkdtemp(prefix="abr-smb-repo-")
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "Archive",
                 "type": "smb",
@@ -2656,7 +2677,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(REPOSITORIES[repository["id"]]["metadata"]["description"], "Archive tier")
 
     def test_edit_repository_record_updates_remote_address_and_description(self) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "Archive",
                 "type": "nfs",
@@ -2664,7 +2685,7 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        updated = abr_v41.edit_repository_record(
+        updated = repository_admin.edit_repository_record(
             repository["id"],
             {
                 "address": "nas2:/exports/archive-2",
@@ -2685,13 +2706,13 @@ class AbrV41EngineTests(unittest.TestCase):
         BACKUPS.clear()
         old_path = tempfile.mkdtemp(prefix="abr-repo-old-")
         new_path = tempfile.mkdtemp(prefix="abr-repo-new-")
-        repository = abr_v41.create_repository_record({"name": "repo-d34", "type": "local", "path": old_path})
-        BACKUPS["p1"] = abr_v41.normalize_backup_point(
+        repository = repository_admin.create_repository_record({"name": "repo-d34", "type": "local", "path": old_path})
+        BACKUPS["p1"] = point_records.normalize_backup_point(
             {"id": "p1", "vm_id": "vm-1", "repository_id": repository["id"], "execution_type": "ActiveFull"}
         )
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.edit_repository_record(repository["id"], {"path": new_path})
+            repository_admin.edit_repository_record(repository["id"], {"path": new_path})
 
         self.assertEqual(ctx.exception.code, "repository_has_backups")
         self.assertEqual(REPOSITORIES[repository["id"]]["path"], old_path)
@@ -2701,9 +2722,9 @@ class AbrV41EngineTests(unittest.TestCase):
         BACKUPS.clear()
         old_path = tempfile.mkdtemp(prefix="abr-repo-old-")
         new_path = tempfile.mkdtemp(prefix="abr-repo-new-")
-        repository = abr_v41.create_repository_record({"name": "repo-d34", "type": "local", "path": old_path})
+        repository = repository_admin.create_repository_record({"name": "repo-d34", "type": "local", "path": old_path})
 
-        updated = abr_v41.edit_repository_record(repository["id"], {"path": new_path})
+        updated = repository_admin.edit_repository_record(repository["id"], {"path": new_path})
 
         self.assertEqual(updated["path"], new_path)
 
@@ -2712,15 +2733,15 @@ class AbrV41EngineTests(unittest.TestCase):
     def test_edit_repository_record_blocks_s3_bucket_change_when_backups_exist(self, _probe, _bucket) -> None:
         REPOSITORIES.clear()
         BACKUPS.clear()
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "aqa-s3", "type": "s3", "bucket": "old-bucket", "region": "us-east-1"}
         )
-        BACKUPS["p1"] = abr_v41.normalize_backup_point(
+        BACKUPS["p1"] = point_records.normalize_backup_point(
             {"id": "p1", "vm_id": "vm-1", "repository_id": repository["id"], "execution_type": "ActiveFull"}
         )
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.edit_repository_record(repository["id"], {"bucket": "new-bucket"})
+            repository_admin.edit_repository_record(repository["id"], {"bucket": "new-bucket"})
 
         self.assertEqual(ctx.exception.code, "repository_has_backups")
 
@@ -2729,9 +2750,9 @@ class AbrV41EngineTests(unittest.TestCase):
         BACKUPS.clear()
         old_path = tempfile.mkdtemp(prefix="abr-repo-old-")
         new_path = tempfile.mkdtemp(prefix="abr-repo-new-")
-        repository = abr_v41.create_repository_record({"name": "repo-d34", "type": "local", "path": old_path})
+        repository = repository_admin.create_repository_record({"name": "repo-d34", "type": "local", "path": old_path})
         REPOSITORIES[repository["id"]]["path"] = new_path
-        BACKUPS["p1"] = abr_v41.normalize_backup_point(
+        BACKUPS["p1"] = point_records.normalize_backup_point(
             {
                 "id": "p1",
                 "vm_id": "vm-1",
@@ -2741,7 +2762,7 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        result = abr_v41.verify_repository(repository["id"])
+        result = repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(result["status"], "error")
         self.assertIn(old_path, result["message"])
@@ -2755,8 +2776,8 @@ class AbrV41EngineTests(unittest.TestCase):
         artifact_dir.chmod(0o750)
         artifact_file = artifact_dir / "01-vm.vmdk"
         artifact_file.write_bytes(b"fake disk data")
-        repository = abr_v41.create_repository_record({"name": "repo-d34", "type": "local", "path": path})
-        BACKUPS["p1"] = abr_v41.normalize_backup_point(
+        repository = repository_admin.create_repository_record({"name": "repo-d34", "type": "local", "path": path})
+        BACKUPS["p1"] = point_records.normalize_backup_point(
             {
                 "id": "p1",
                 "vm_id": "vm-1",
@@ -2766,7 +2787,7 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        result = abr_v41.verify_repository(repository["id"])
+        result = repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(result["status"], "success")
 
@@ -2775,7 +2796,7 @@ class AbrV41EngineTests(unittest.TestCase):
     @patch("python.srv.services.engine.restore_start.utc_now", return_value="2026-05-25T12:00:00+00:00")
     def test_rescan_repository_updates_last_scan_at(self, _utc_now: object) -> None:
         REPOSITORIES.clear()
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "Local",
                 "type": "local",
@@ -2783,14 +2804,14 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        payload = abr_v41.rescan_repository(repository["id"])
+        payload = repository_admin.rescan_repository(repository["id"])
 
         self.assertEqual(payload["last_scan_at"], "2026-05-25T12:00:00+00:00")
         self.assertEqual(REPOSITORIES[repository["id"]]["metadata"]["last_scan_at"], "2026-05-25T12:00:00+00:00")
 
     def test_remove_repository_record_is_blocked_when_job_references_it(self) -> None:
         REPOSITORIES.clear()
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "Local",
                 "type": "local",
@@ -2808,7 +2829,7 @@ class AbrV41EngineTests(unittest.TestCase):
         }
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.remove_repository_record(repository["id"])
+            repository_admin.remove_repository_record(repository["id"])
 
         self.assertEqual(ctx.exception.code, "repository_in_use")
 
@@ -2816,7 +2837,7 @@ class AbrV41EngineTests(unittest.TestCase):
         HYPERVISORS.clear()
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.remove_inventory_record("00000000-0000-0000-0000-000000000000")
+            inventory_admin.remove_inventory_record("00000000-0000-0000-0000-000000000000")
 
         self.assertEqual(ctx.exception.status_code, 404)
         self.assertEqual(ctx.exception.code, "inventory_not_found")
@@ -2825,7 +2846,7 @@ class AbrV41EngineTests(unittest.TestCase):
         JOBS.clear()
 
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.delete_job_record("00000000-0000-0000-0000-000000000000")
+            job_admin.delete_job_record("00000000-0000-0000-0000-000000000000")
 
         self.assertEqual(ctx.exception.status_code, 404)
         self.assertEqual(ctx.exception.code, "job_not_found")
@@ -2833,6 +2854,7 @@ class AbrV41EngineTests(unittest.TestCase):
     @patch("python.srv.services.engine.server_time.utc_now", lambda: "2026-05-24T23:30:00+00:00")
     @patch("python.srv.services.engine.inventory_admin.utc_now", lambda: "2026-05-24T23:30:00+00:00")
     @patch("python.srv.services.engine.job_create.utc_now", lambda: "2026-05-24T23:30:00+00:00")
+    @patch("python.srv.services.engine.repository_records.utc_now", lambda: "2026-05-24T23:30:00+00:00")
     @patch("python.srv.services.engine.restore_start.utc_now", return_value="2026-05-24T23:30:00+00:00")
     @patch("python.srv.services.engine.server_time._server_timezone_name", return_value="America/New_York")
     def test_create_backup_job_daily_schedule_uses_canonical_local_timezone(
@@ -2840,7 +2862,7 @@ class AbrV41EngineTests(unittest.TestCase):
         _server_timezone_name: object,
         _utc_now: object,
     ) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "Prod Hyper-V",
                 "type": "hyper-v",
@@ -2857,7 +2879,7 @@ class AbrV41EngineTests(unittest.TestCase):
             "discovered_at": "2026-05-24T23:30:00+00:00",
         }
 
-        job = abr_v41.create_backup_job(
+        job = job_create.create_backup_job(
             {
                 "name": "Nightly",
                 "vms": "vm-1",
@@ -2873,7 +2895,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(job["next_run_at"], "2026-05-25T00:00:00+00:00")
 
     def test_create_copy_job_without_a_base_schedule_is_switched_on(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "Source Hyper-V",
                 "type": "hyper-v",
@@ -2889,7 +2911,7 @@ class AbrV41EngineTests(unittest.TestCase):
             "payload": {},
             "discovered_at": datetime.now(timezone.utc).isoformat(),
         }
-        source_job = abr_v41.create_backup_job(
+        source_job = job_create.create_backup_job(
             {
                 "name": "Source Job",
                 "vms": "vm-1",
@@ -2899,7 +2921,7 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        job = abr_v41.create_copy_job(
+        job = job_create.create_copy_job(
             {
                 "name": "Archive Job",
                 "source_job_id": source_job["id"],
@@ -2918,7 +2940,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
     @patch("python.srv.services.engine.server_time._server_timezone_name", return_value="America/New_York")
     def test_legacy_schedule_timezone_abbreviation_uses_server_zone(self, _server_timezone_name: object) -> None:
-        next_run_at = abr_v41.schedule_next_run(
+        next_run_at = schedules.schedule_next_run(
             {"kind": "daily", "time": "20:00", "timezone": "EDT"},
             after=datetime(2026, 5, 24, 23, 30, tzinfo=timezone.utc),
         )
@@ -2926,7 +2948,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(next_run_at.isoformat(), "2026-05-25T00:00:00+00:00")
 
     def test_restore_start_accepts_inventory_endpoint_for_single_host_inventory(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "esxi",
                 "type": "vsphere",
@@ -2942,7 +2964,7 @@ class AbrV41EngineTests(unittest.TestCase):
             "payload": {"datastores": ["tstds"]},
             "discovered_at": datetime.now(timezone.utc).isoformat(),
         }
-        BACKUPS["p1"] = abr_v41.normalize_backup_point(
+        BACKUPS["p1"] = point_records.normalize_backup_point(
             {
                 "id": "p1",
                 "vm_id": "vm-1",
@@ -2967,7 +2989,7 @@ class AbrV41EngineTests(unittest.TestCase):
             }
         )
 
-        session = abr_v41.restore_start(
+        session = restore_start.restore_start(
             {
                 "point_id": "p1",
                 "name": "restoredtstvm",
@@ -2995,7 +3017,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(session["new_name"], "restoredtstvm")
 
     def test_restore_start_accepts_explicit_restore_request_and_preserves_efi_firmware(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "vc-lab",
                 "type": "vsphere",
@@ -3083,7 +3105,7 @@ class AbrV41EngineTests(unittest.TestCase):
                     },
                     handle,
                 )
-            BACKUPS["p-efi"] = abr_v41.normalize_backup_point(
+            BACKUPS["p-efi"] = point_records.normalize_backup_point(
                 {
                     "id": "p-efi",
                     "chain_id": "backup-efi",
@@ -3100,7 +3122,7 @@ class AbrV41EngineTests(unittest.TestCase):
                 }
             )
 
-            session = abr_v41.restore_start(
+            session = restore_start.restore_start(
                 {
                     "restore_point_id": "p-efi",
                     "restore_mode": "new_vm",
@@ -3138,7 +3160,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(session["restore_mode"], "new_vm")
 
     def test_restore_start_rejects_invalid_target_datastore_identifier(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "vc-datastore",
                 "type": "vsphere",
@@ -3159,7 +3181,7 @@ class AbrV41EngineTests(unittest.TestCase):
             manifest_path = f"{tmpdir}/manifest.json"
             with open(manifest_path, "w", encoding="utf-8") as handle:
                 json.dump({"vm_name": "tstvm", "vm_external_id": "vm-1", "vm_config": {"name": "tstvm"}, "disks": [{"disk_label": "Hard disk 1", "capacity_gb": 40, "datastore_path": "[tstds] tstvm/tstvm.vmdk"}]}, handle)
-            BACKUPS["p-ds"] = abr_v41.normalize_backup_point(
+            BACKUPS["p-ds"] = point_records.normalize_backup_point(
                 {
                     "id": "p-ds",
                     "chain_id": "backup-ds",
@@ -3177,7 +3199,7 @@ class AbrV41EngineTests(unittest.TestCase):
             )
 
             with self.assertRaises(ApiError) as ctx:
-                abr_v41.restore_start(
+                restore_start.restore_start(
                     {
                         "restore_point_id": "p-ds",
                         "target": {
@@ -3192,7 +3214,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "datastore_not_found")
 
     def test_restore_start_names_a_target_host_that_did_not_answer_the_last_scan(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "vc-unavailable-host",
                 "type": "vsphere",
@@ -3213,7 +3235,7 @@ class AbrV41EngineTests(unittest.TestCase):
             manifest_path = f"{tmpdir}/manifest.json"
             with open(manifest_path, "w", encoding="utf-8") as handle:
                 json.dump({"vm_name": "tstvm", "vm_external_id": "vm-1", "vm_config": {"name": "tstvm"}, "disks": [{"disk_label": "Hard disk 1", "capacity_gb": 40, "datastore_path": "[tstds] tstvm/tstvm.vmdk"}]}, handle)
-            BACKUPS["p-host"] = abr_v41.normalize_backup_point(
+            BACKUPS["p-host"] = point_records.normalize_backup_point(
                 {
                     "id": "p-host",
                     "chain_id": "backup-host",
@@ -3231,7 +3253,7 @@ class AbrV41EngineTests(unittest.TestCase):
             )
 
             with self.assertRaises(ApiError) as ctx:
-                abr_v41.restore_start(
+                restore_start.restore_start(
                     {
                         "restore_point_id": "p-host",
                         "target": {
@@ -3247,7 +3269,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertIn("Target host node-02 is unavailable", ctx.exception.message)
 
     def test_restore_start_rejects_unknown_target_network_id(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "vc-network",
                 "type": "vsphere",
@@ -3287,7 +3309,7 @@ class AbrV41EngineTests(unittest.TestCase):
                     },
                     handle,
                 )
-            BACKUPS["p-net"] = abr_v41.normalize_backup_point(
+            BACKUPS["p-net"] = point_records.normalize_backup_point(
                 {
                     "id": "p-net",
                     "chain_id": "backup-net",
@@ -3305,7 +3327,7 @@ class AbrV41EngineTests(unittest.TestCase):
             )
 
             with self.assertRaises(ApiError) as ctx:
-                abr_v41.restore_start(
+                restore_start.restore_start(
                     {
                         "restore_point_id": "p-net",
                         "target": {
@@ -3326,7 +3348,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "network_not_found")
 
     def _single_nic_network_map_fixture(self, point_id: str, tmpdir: str) -> dict[str, object]:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": f"vc-legacy-netmap-{len(HYPERVISORS)}",
                 "type": "vsphere",
@@ -3356,7 +3378,7 @@ class AbrV41EngineTests(unittest.TestCase):
                 },
                 handle,
             )
-        BACKUPS[point_id] = abr_v41.normalize_backup_point(
+        BACKUPS[point_id] = point_records.normalize_backup_point(
             {
                 "id": point_id,
                 "chain_id": f"backup-{point_id}",
@@ -3379,7 +3401,7 @@ class AbrV41EngineTests(unittest.TestCase):
             inventory = self._single_nic_network_map_fixture("p-legacy-typo", tmpdir)
 
             with self.assertRaises(ApiError) as ctx:
-                abr_v41.restore_start(
+                restore_start.restore_start(
                     {
                         "restore_point_id": "p-legacy-typo",
                         "target": {
@@ -3402,7 +3424,7 @@ class AbrV41EngineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             inventory = self._single_nic_network_map_fixture("p-legacy-ok", tmpdir)
 
-            session = abr_v41.restore_start(
+            session = restore_start.restore_start(
                 {
                     "restore_point_id": "p-legacy-ok",
                     "target": {
@@ -3420,7 +3442,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
     def test_restore_start_keeps_the_same_name_match_for_a_nic_a_legacy_map_leaves_out(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            inventory = abr_v41.create_inventory_record(
+            inventory = inventory_admin.create_inventory_record(
                 {"name": "vc-legacy-partial", "type": "vsphere", "address": "192.0.2.39", "username": "root", "password": "secret"}
             )
             RESOURCES_BY_HV[inventory["id"]][("host", "esx-01.local")] = {
@@ -3447,7 +3469,7 @@ class AbrV41EngineTests(unittest.TestCase):
                     },
                     handle,
                 )
-            BACKUPS["p-legacy-partial"] = abr_v41.normalize_backup_point(
+            BACKUPS["p-legacy-partial"] = point_records.normalize_backup_point(
                 {
                     "id": "p-legacy-partial",
                     "chain_id": "backup-p-legacy-partial",
@@ -3464,7 +3486,7 @@ class AbrV41EngineTests(unittest.TestCase):
                 }
             )
 
-            session = abr_v41.restore_start(
+            session = restore_start.restore_start(
                 {
                     "restore_point_id": "p-legacy-partial",
                     "target": {
@@ -3486,7 +3508,7 @@ class AbrV41EngineTests(unittest.TestCase):
         """Inventory with two hosts whose virtual switches differ, plus a restore
         point whose VM has one NIC on the shared network and one on a switch that
         only exists on esx-01."""
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "vc-host-networks",
                 "type": "vsphere",
@@ -3525,7 +3547,7 @@ class AbrV41EngineTests(unittest.TestCase):
                 },
                 handle,
             )
-        BACKUPS[point_id] = abr_v41.normalize_backup_point(
+        BACKUPS[point_id] = point_records.normalize_backup_point(
             {
                 "id": point_id,
                 "chain_id": "backup-host-networks",
@@ -3546,7 +3568,7 @@ class AbrV41EngineTests(unittest.TestCase):
     def test_restore_context_scopes_target_networks_to_the_hosts_that_expose_them(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             inventory = self._two_host_network_inventory("p-hostnet", tmpdir, source_host="esx-02.local")
-            context = abr_v41.get_restore_context("p-hostnet")
+            context = restore_listing.get_restore_context("p-hostnet")
 
         networks = {str(item["name"]): item for item in context["targets"]["networks"]}
         self.assertEqual(networks["VM Network"]["host_ids"], ["esx-01.local", "esx-02.local"])
@@ -3565,10 +3587,10 @@ class AbrV41EngineTests(unittest.TestCase):
     def test_restore_start_rejects_target_network_absent_from_selected_host(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             inventory = self._two_host_network_inventory("p-hostnet-start", tmpdir, source_host="esx-01.local")
-            source_nics = abr_v41.get_restore_context("p-hostnet-start")["source_vm"]["nics"]
+            source_nics = restore_listing.get_restore_context("p-hostnet-start")["source_vm"]["nics"]
 
             with self.assertRaises(ApiError) as ctx:
-                abr_v41.restore_start(
+                restore_start.restore_start(
                     {
                         "restore_point_id": "p-hostnet-start",
                         "target": {
@@ -3592,9 +3614,9 @@ class AbrV41EngineTests(unittest.TestCase):
     def test_restore_start_accepts_target_networks_present_on_selected_host(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             inventory = self._two_host_network_inventory("p-hostnet-ok", tmpdir, source_host="esx-01.local")
-            source_nics = abr_v41.get_restore_context("p-hostnet-ok")["source_vm"]["nics"]
+            source_nics = restore_listing.get_restore_context("p-hostnet-ok")["source_vm"]["nics"]
 
-            session = abr_v41.restore_start(
+            session = restore_start.restore_start(
                 {
                     "restore_point_id": "p-hostnet-ok",
                     "target": {
@@ -3628,9 +3650,9 @@ class AbrV41EngineTests(unittest.TestCase):
                 adapter["network"] = "VM Network"
             with open(manifest_path, "w", encoding="utf-8") as handle:
                 json.dump(manifest, handle)
-            source_nics = abr_v41.get_restore_context("p-shared-source")["source_vm"]["nics"]
+            source_nics = restore_listing.get_restore_context("p-shared-source")["source_vm"]["nics"]
 
-            session = abr_v41.restore_start(
+            session = restore_start.restore_start(
                 {
                     "restore_point_id": "p-shared-source",
                     "target": {
@@ -3663,7 +3685,7 @@ class AbrV41EngineTests(unittest.TestCase):
             with open(manifest_path, "w", encoding="utf-8") as handle:
                 json.dump(manifest, handle)
 
-            session = abr_v41.restore_start(
+            session = restore_start.restore_start(
                 {
                     "restore_point_id": "p-nic-flag",
                     "target": {
@@ -3694,7 +3716,7 @@ class AbrV41EngineTests(unittest.TestCase):
         return inventory
 
     def _restore_to_esx02(self, point_id: str, inventory: dict[str, object], **selection: object) -> dict[str, object]:
-        return abr_v41.restore_start(
+        return restore_start.restore_start(
             {
                 "restore_point_id": point_id,
                 "target": {
@@ -3726,7 +3748,7 @@ class AbrV41EngineTests(unittest.TestCase):
     def test_restore_start_applies_the_network_map_next_to_rest_adapter_mappings(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             inventory = self._shared_source_network_point("p-rest-and-map", tmpdir)
-            source_nics = abr_v41.get_restore_context("p-rest-and-map")["source_vm"]["nics"]
+            source_nics = restore_listing.get_restore_context("p-rest-and-map")["source_vm"]["nics"]
             session = self._restore_to_esx02(
                 "p-rest-and-map",
                 inventory,
@@ -3790,7 +3812,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(TASKS, {})
 
     def _two_disk_one_datastore_point(self, point_id: str, tmpdir: str) -> dict[str, object]:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {"name": f"vc-disks-{point_id}", "type": "vsphere", "address": "198.51.100.52", "username": "root", "password": "secret"}
         )
         RESOURCES_BY_HV[inventory["id"]][("host", "esx-01.local")] = {
@@ -3818,7 +3840,7 @@ class AbrV41EngineTests(unittest.TestCase):
                 },
                 handle,
             )
-        BACKUPS[point_id] = abr_v41.normalize_backup_point(
+        BACKUPS[point_id] = point_records.normalize_backup_point(
             {
                 "id": point_id,
                 "chain_id": f"backup-{point_id}",
@@ -3840,7 +3862,7 @@ class AbrV41EngineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             inventory = self._two_disk_one_datastore_point("p-disk-split", tmpdir)
 
-            session = abr_v41.restore_start(
+            session = restore_start.restore_start(
                 {
                     "restore_point_id": "p-disk-split",
                     "target": {
@@ -3864,7 +3886,7 @@ class AbrV41EngineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             inventory = self._two_disk_one_datastore_point("p-disk-precedence", tmpdir)
 
-            session = abr_v41.restore_start(
+            session = restore_start.restore_start(
                 {
                     "restore_point_id": "p-disk-precedence",
                     "target": {
@@ -3890,7 +3912,7 @@ class AbrV41EngineTests(unittest.TestCase):
             inventory = self._two_disk_one_datastore_point("p-disk-unknown", tmpdir)
 
             with self.assertRaises(ApiError) as ctx:
-                abr_v41.restore_start(
+                restore_start.restore_start(
                     {
                         "restore_point_id": "p-disk-unknown",
                         "target": {
@@ -3909,7 +3931,7 @@ class AbrV41EngineTests(unittest.TestCase):
     def test_restore_start_sends_no_adapter_map_for_a_legacy_name_map(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             inventory = self._two_host_network_inventory("p-legacy-map", tmpdir, source_host="esx-01.local")
-            session = abr_v41.restore_start(
+            session = restore_start.restore_start(
                 {
                     "restore_point_id": "p-legacy-map",
                     "target": {
@@ -3927,7 +3949,7 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertIsNone(parameters["network_adapter_map"])
 
     def test_restore_start_marks_imported_points_as_having_no_discoverable_source_resource(self) -> None:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "esxi-imported-target",
                 "type": "vsphere",
@@ -3943,7 +3965,7 @@ class AbrV41EngineTests(unittest.TestCase):
             "payload": {"datastores": ["tstds"]},
             "discovered_at": datetime.now(timezone.utc).isoformat(),
         }
-        imported_point = abr_v41.normalize_backup_point(
+        imported_point = point_records.normalize_backup_point(
             {
                 "id": "rp-imported",
                 "job_id": None,
@@ -3964,7 +3986,7 @@ class AbrV41EngineTests(unittest.TestCase):
         BACKUPS["rp-imported"] = imported_point
         self.assertEqual(imported_point.get("inventory_id"), "", "sanity check: import_backup_chain-style points normalize to an empty inventory_id")
 
-        session = abr_v41.restore_start(
+        session = restore_start.restore_start(
             {
                 "point_id": "rp-imported",
                 "name": "restored-imported-vm",
@@ -3976,7 +3998,7 @@ class AbrV41EngineTests(unittest.TestCase):
 
         self.assertEqual(TASKS[session["id"]]["source_resource_available"], False)
 
-        BACKUPS["rp-native"] = abr_v41.normalize_backup_point(
+        BACKUPS["rp-native"] = point_records.normalize_backup_point(
             {
                 "id": "rp-native",
                 "vm_id": "vm-native-1",
@@ -3992,7 +4014,7 @@ class AbrV41EngineTests(unittest.TestCase):
                 "status": "available",
             }
         )
-        native_session = abr_v41.restore_start(
+        native_session = restore_start.restore_start(
             {
                 "point_id": "rp-native",
                 "name": "restored-native-vm",
@@ -4009,7 +4031,7 @@ class SystemInfoTests(unittest.TestCase):
     the About tab used to render (hostname "altastor", 0 cores, 0d0h0m, ...)."""
 
     def test_system_info_reports_live_host_facts_not_placeholders(self) -> None:
-        info = abr_v41.system_info()
+        info = system_info.system_info()
 
         self.assertEqual(info["hostname"], socket.gethostname())
         self.assertNotEqual(info["hostname"], "altastor")

@@ -32,7 +32,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Collection, Mapping
 from urllib.parse import quote
 
-from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, TASKS, catalog_records
+from ...core.mongo_db_wrapper import (
+    BACKUPS,
+    HYPERVISORS,
+    REPOSITORIES,
+    TASKS,
+    catalog_records,
+)
 from ...core.server_defaults import env_int
 from ...core.storage_tool import (
     DiskToolCorruptBackup,
@@ -48,6 +54,7 @@ from ...core.utils import utc_now
 from ...services.synthetic_full import starts_disk_chain
 from ..vcenter.vcenter_backup import VCenterBackupError, _emit_progress
 from ..vcenter.vcenter_restore import _resolve_point_chain
+from .node_helper import SecretsOffer
 from .pve import (
     PveError,
     PveNode,
@@ -61,7 +68,7 @@ from .pve import (
     vm_network_adapters,
     volume_storage,
 )
-from .pve_api import PveApiError, Upid, task_error, task_succeeded
+from .pve_api import PveApiError, task_error, task_succeeded
 from .pve_backup import (
     RUN_FOLDER,
     STARTING,
@@ -73,7 +80,6 @@ from .pve_backup import (
     repository_problem,
 )
 from .setup import PveSetupError, ensure_package, package_path
-from .node_helper import SecretsOffer
 from .ssh import NodeShell, SshError
 
 logger = logging.getLogger(__name__)
@@ -1349,9 +1355,9 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                     )
 
         try:
-            from ...services.abr_v41 import schedule_inventory_discovery
+            from python.srv.services.engine import inventory_admin
 
-            schedule_inventory_discovery(str(task["hypervisor_id"]), force=True)
+            inventory_admin.schedule_inventory_discovery(str(task["hypervisor_id"]), force=True)
         except Exception:
             logger.warning(
                 "Failed to schedule the inventory rescan after restore session %s; run `abr inventory rescan` so the "

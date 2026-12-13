@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from python.cli.commands import backup_commands
+from python.srv import services
 from python.srv.core.job_scheduler import JobScheduler
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.core.storage_tool import (
@@ -21,9 +22,20 @@ from python.srv.core.storage_tool import (
     verify_disk_tool_backup,
 )
 from python.srv.core.subprocess_util import CompletedProcess
-from python.srv.services import abr_v41, backup_copy, notification_detectors
+from python.srv.services import backup_copy, notification_detectors
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import chain_verify, point_storage, repository_records
+from python.srv.services.engine import (
+    backup_tree,
+    chain_retention,
+    chain_verify,
+    job_records,
+    job_start,
+    point_records,
+    point_storage,
+    repository_records,
+    restore_start,
+)
+from python.srv.services.engine import chain_verify as engine_chain_verify
 
 CORRUPT_RESULT = {
     "command": "verify",
@@ -36,7 +48,7 @@ CORRUPT_RESULT = {
 
 
 def _point(point_id: str, *, parent: str | None, day: int, job_id: str = "job-1", status: str = "available") -> dict:
-    return abr_v41.normalize_backup_point(
+    return point_records.normalize_backup_point(
         {
             "id": point_id,
             "job_id": job_id,
@@ -84,7 +96,7 @@ class _Catalog(unittest.TestCase):
         return {point_id: str(point.get("status")) for point_id, point in BACKUPS.items()}
 
     def mark(self, outcomes: dict[str, str]) -> dict:
-        return abr_v41.apply_verify_marks(
+        return engine_chain_verify.apply_verify_marks(
             {point_id: [{"status": status, "message": f"{point_id} {status}"}] for point_id, status in outcomes.items()},
             session_id="session-1",
             found_by="backup verify",
@@ -208,17 +220,17 @@ class VerifyMarkTests(_Catalog):
         self.chain()
         self.mark({"inc-b2": "corrupt"})
 
-        self.assertFalse(abr_v41._restore_point_is_available(BACKUPS["inc-b3"]))
-        message = abr_v41.corrupt_point_message(BACKUPS["inc-b3"])
+        self.assertFalse(point_records._restore_point_is_available(BACKUPS["inc-b3"]))
+        message = backup_tree.corrupt_point_message(BACKUPS["inc-b3"])
         self.assertIn("builds on restore point inc-b2", message)
         self.assertIn("next run takes an active full", message)
-        dto = abr_v41.restore_point_to_dto(BACKUPS["inc-b3"])
+        dto = point_records.restore_point_to_dto(BACKUPS["inc-b3"])
         self.assertEqual((dto["available"], dto["corruption"]["kind"]), (False, "dependent"))
-        self.assertIsNone(abr_v41.restore_point_to_dto(BACKUPS["inc-b1"])["corruption"])
+        self.assertIsNone(point_records.restore_point_to_dto(BACKUPS["inc-b1"])["corruption"])
 
     def _refusal(self, payload: dict) -> ApiError:
         with self.assertRaises(ApiError) as caught:
-            abr_v41.restore_start(payload)
+            restore_start.restore_start(payload)
         return caught.exception
 
     def test_restore_by_backup_of_a_chain_whose_only_point_is_corrupt_says_why_like_restore_by_point(self) -> None:
@@ -264,7 +276,7 @@ class VerifyMarkTests(_Catalog):
         self.mark({"inc-b3": "corrupt"})
         chain_id = BACKUPS["full-a"]["chain_id"]
 
-        self.assertEqual(abr_v41._resolve_restore_source_point({"backup": chain_id})["id"], "inc-b2")
+        self.assertEqual(point_records._resolve_restore_source_point({"backup": chain_id})["id"], "inc-b2")
         for payload in ({"backup": "backup::no-such-chain"}, {"backup": chain_id, "vm": "another-vm"}):
             with self.subTest(payload=payload):
                 refusal = self._refusal(payload)
@@ -274,10 +286,10 @@ class VerifyMarkTests(_Catalog):
         self.chain()
         self.mark({"inc-b2": "corrupt"})
         payload = {"backup": BACKUPS["full-a"]["chain_id"]}
-        point = abr_v41._resolve_restore_source_point(payload)
+        point = point_records._resolve_restore_source_point(payload)
 
-        skipped = abr_v41._skipped_newer_points(payload, point)
-        warning = abr_v41.newer_points_warning(skipped, point)
+        skipped = restore_start._skipped_newer_points(payload, point)
+        warning = restore_start.newer_points_warning(skipped, point)
 
         self.assertEqual(point["id"], "inc-b1")
         self.assertEqual((warning["code"], warning["restore_point_ids"]), ("newer_points_unavailable", ["inc-b3", "inc-b2"]))
@@ -290,25 +302,25 @@ class VerifyMarkTests(_Catalog):
         deleting = {"id": "p1", "status": "deleting"}
         broken = {"id": "p2", "status": "chain_broken", "missing_ancestor_id": "p0"}
 
-        self.assertEqual(abr_v41._unavailable_reason(deleting), "it is being deleted")
-        self.assertEqual(abr_v41._unavailable_reason(broken), "it builds on restore point p0, whose data is missing from the repository")
+        self.assertEqual(restore_start._unavailable_reason(deleting), "it is being deleted")
+        self.assertEqual(restore_start._unavailable_reason(broken), "it builds on restore point p0, whose data is missing from the repository")
 
     def test_no_warning_when_the_newest_point_is_restored_or_a_point_is_named(self) -> None:
         self.chain()
         chain_id = BACKUPS["full-a"]["chain_id"]
-        newest = abr_v41._resolve_restore_source_point({"backup": chain_id})
+        newest = point_records._resolve_restore_source_point({"backup": chain_id})
 
         self.assertEqual(newest["id"], "inc-b3")
-        self.assertEqual(abr_v41._skipped_newer_points({"backup": chain_id}, newest), [])
+        self.assertEqual(restore_start._skipped_newer_points({"backup": chain_id}, newest), [])
         self.mark({"inc-b3": "corrupt"})
-        self.assertEqual(abr_v41._skipped_newer_points({"point_id": "inc-b1"}, BACKUPS["inc-b1"]), [])
-        self.assertEqual(abr_v41._skipped_newer_points({"backup": chain_id, "vm": "VM-1"}, BACKUPS["inc-b2"])[0]["id"], "inc-b3")
+        self.assertEqual(restore_start._skipped_newer_points({"point_id": "inc-b1"}, BACKUPS["inc-b1"]), [])
+        self.assertEqual(restore_start._skipped_newer_points({"backup": chain_id, "vm": "VM-1"}, BACKUPS["inc-b2"])[0]["id"], "inc-b3")
 
     def test_the_chain_shows_how_many_points_are_corrupt(self) -> None:
         self.chain()
         self.mark({"inc-b2": "corrupt"})
 
-        chain = abr_v41.backup_chain_to_dto(abr_v41.grouped_backup_points()[BACKUPS["full-a"]["chain_id"]])
+        chain = backup_tree.backup_chain_to_dto(point_records.grouped_backup_points()[BACKUPS["full-a"]["chain_id"]])
 
         self.assertEqual(chain["status"], "corrupt")
         self.assertEqual((chain["corrupt"]["restore_point_count"], chain["corrupt"]["damaged_point_ids"]), (2, ["inc-b2"]))
@@ -318,7 +330,7 @@ class VerifyMarkTests(_Catalog):
         self.mark({"inc-b2": "corrupt"})
         self.store(_point("full-c", parent=None, day=7))
 
-        chain = abr_v41.backup_chain_to_dto(abr_v41.grouped_backup_points()[BACKUPS["full-a"]["chain_id"]])
+        chain = backup_tree.backup_chain_to_dto(point_records.grouped_backup_points()[BACKUPS["full-a"]["chain_id"]])
 
         self.assertEqual(chain["status"], "available")
         self.assertEqual((chain["corrupt"]["restore_point_count"], chain["corrupt"]["damaged_point_ids"]), (2, ["inc-b2"]))
@@ -328,7 +340,7 @@ class VerifyMarkTests(_Catalog):
         self.chain()
         self.mark({"inc-a1": "corrupt"})
 
-        chain = abr_v41.backup_chain_to_dto(abr_v41.grouped_backup_points()[BACKUPS["full-a"]["chain_id"]])
+        chain = backup_tree.backup_chain_to_dto(point_records.grouped_backup_points()[BACKUPS["full-a"]["chain_id"]])
 
         self.assertEqual((chain["status"], chain["corrupt"]["restore_point_count"]), ("available", 1))
 
@@ -336,7 +348,7 @@ class VerifyMarkTests(_Catalog):
         self.chain()
         self.mark({"inc-b3": "corrupt"})
 
-        chain = abr_v41.backup_chain_to_dto(abr_v41.grouped_backup_points()[BACKUPS["full-a"]["chain_id"]])
+        chain = backup_tree.backup_chain_to_dto(point_records.grouped_backup_points()[BACKUPS["full-a"]["chain_id"]])
 
         self.assertEqual(backup_commands._chain_status(chain), "corrupt, 1 point(s) corrupt")
 
@@ -345,7 +357,7 @@ class VerifyMarkTests(_Catalog):
         self.mark({"inc-a1": "corrupt"})
         BACKUPS["inc-b1"]["status"] = "missing"
 
-        chain = abr_v41.backup_chain_to_dto(abr_v41.grouped_backup_points()[BACKUPS["full-a"]["chain_id"]])
+        chain = backup_tree.backup_chain_to_dto(point_records.grouped_backup_points()[BACKUPS["full-a"]["chain_id"]])
 
         self.assertEqual(chain["status"], "missing")
 
@@ -362,7 +374,7 @@ class VerifyChainTests(_Catalog):
     def test_verify_marks_what_it_found_and_reports_it(self) -> None:
         self.chain()
         with patch.object(chain_verify, "_verify_disk_artifact", side_effect=self.fake_artifact({"inc-b1"})):
-            report = abr_v41.verify_backup_chain(BACKUPS["full-a"]["chain_id"])
+            report = engine_chain_verify.verify_backup_chain(BACKUPS["full-a"]["chain_id"])
 
         self.assertEqual(report["result"], "invalid")
         self.assertEqual([(e["point_id"], e["damaged"]) for e in report["errors"]], [("inc-b1", True)])
@@ -377,7 +389,7 @@ class VerifyChainTests(_Catalog):
             return {"disk_key": "disk-1", "status": "ok", "message": "Verified"}
 
         with patch.object(chain_verify, "_verify_disk_artifact", side_effect=verify):
-            report = abr_v41.verify_backup_chain(BACKUPS["full-a"]["chain_id"], point_ids={"inc-b3"})
+            report = engine_chain_verify.verify_backup_chain(BACKUPS["full-a"]["chain_id"], point_ids={"inc-b3"})
 
         self.assertEqual((seen, report["checked_restore_points"]), (["inc-b3"], 1))
 
@@ -385,18 +397,18 @@ class VerifyChainTests(_Catalog):
 class DamagedChainRunTests(_Catalog):
     def test_the_next_run_after_damage_is_an_active_full(self) -> None:
         self.chain()
-        job = abr_v41.normalize_job_record(JOBS["job-1"])
-        self.assertEqual(abr_v41.resolve_job_execution(job, vm_id="vm-1", force_full=False), ("Incremental", "StandardIncremental"))
+        job = job_records.normalize_job_record(JOBS["job-1"])
+        self.assertEqual(job_start.resolve_job_execution(job, vm_id="vm-1", force_full=False), ("Incremental", "StandardIncremental"))
 
         self.mark({"inc-b2": "corrupt"})
 
-        self.assertEqual(abr_v41.damaged_chain_points("job-1", "vm-1", "repo-1"), ["inc-b2"])
-        self.assertEqual(abr_v41.resolve_job_execution(job, vm_id="vm-1", force_full=False), ("ActiveFull", "DamagedChain"))
+        self.assertEqual(point_records.damaged_chain_points("job-1", "vm-1", "repo-1"), ["inc-b2"])
+        self.assertEqual(job_start.resolve_job_execution(job, vm_id="vm-1", force_full=False), ("ActiveFull", "DamagedChain"))
 
     def test_a_chain_damaged_from_its_only_full_is_repaired_as_damaged_chain_not_a_first_run(self) -> None:
         self.store(_point("full-a", parent=None, day=1), _point("inc-a1", parent="full-a", day=2))
-        job = abr_v41.normalize_job_record(JOBS["job-1"])
-        self.assertEqual(abr_v41.resolve_job_execution(job, vm_id="vm-1", force_full=False), ("Incremental", "StandardIncremental"))
+        job = job_records.normalize_job_record(JOBS["job-1"])
+        self.assertEqual(job_start.resolve_job_execution(job, vm_id="vm-1", force_full=False), ("Incremental", "StandardIncremental"))
 
         self.mark({"full-a": "corrupt"})
 
@@ -404,20 +416,20 @@ class DamagedChainRunTests(_Catalog):
         for scheduled in (None, "Incremental", "SyntheticFull", "ActiveFull"):
             with self.subTest(scheduled=scheduled):
                 self.assertEqual(
-                    abr_v41.resolve_job_execution(job, vm_id="vm-1", force_full=False, scheduled_type=scheduled),
+                    job_start.resolve_job_execution(job, vm_id="vm-1", force_full=False, scheduled_type=scheduled),
                     ("ActiveFull", "DamagedChain"),
                 )
-        self.assertEqual(abr_v41.resolve_job_execution(job, vm_id="vm-1", force_full=True), ("ActiveFull", "ForceFull"))
+        self.assertEqual(job_start.resolve_job_execution(job, vm_id="vm-1", force_full=True), ("ActiveFull", "ForceFull"))
 
     def test_a_job_without_points_and_a_repaired_chain_are_not_taken_for_damage(self) -> None:
-        job = abr_v41.normalize_job_record(JOBS["job-1"])
-        self.assertEqual(abr_v41.resolve_job_execution(job, vm_id="vm-1", force_full=False), ("ActiveFull", "FirstRun"))
+        job = job_records.normalize_job_record(JOBS["job-1"])
+        self.assertEqual(job_start.resolve_job_execution(job, vm_id="vm-1", force_full=False), ("ActiveFull", "FirstRun"))
 
         self.store(_point("full-a", parent=None, day=1), _point("inc-a1", parent="full-a", day=2))
         self.mark({"full-a": "corrupt"})
         self.store(_point("full-b", parent=None, day=3))
 
-        self.assertEqual(abr_v41.resolve_job_execution(job, vm_id="vm-1", force_full=False), ("Incremental", "StandardIncremental"))
+        self.assertEqual(job_start.resolve_job_execution(job, vm_id="vm-1", force_full=False), ("Incremental", "StandardIncremental"))
 
     def test_a_session_queued_as_a_first_run_starts_as_damaged_chain_with_the_warning(self) -> None:
         self.store(_point("full-a", parent=None, day=1), _point("inc-a1", parent="full-a", day=2))
@@ -432,7 +444,7 @@ class DamagedChainRunTests(_Catalog):
         }
         TASKS["task-1"] = task
 
-        refreshed = abr_v41.refresh_queued_backup_decision(task)
+        refreshed = job_start.refresh_queued_backup_decision(task)
 
         params = refreshed["parameters"]
         self.assertEqual((params["resolved_backup_type"], params["resolved_backup_reason"]), ("ActiveFull", "DamagedChain"))
@@ -442,10 +454,10 @@ class DamagedChainRunTests(_Catalog):
     def test_a_forced_synthetic_full_on_a_damaged_chain_is_refused(self) -> None:
         self.chain()
         self.mark({"inc-b3": "corrupt"})
-        job = abr_v41.normalize_job_record(JOBS["job-1"])
+        job = job_records.normalize_job_record(JOBS["job-1"])
 
         with patch.object(repository_records, "repository_supports_synthetic", return_value=True), self.assertRaises(ApiError) as caught:
-            abr_v41.resolve_job_execution(job, vm_id="vm-1", force_full=False, force_synthetic=True)
+            job_start.resolve_job_execution(job, vm_id="vm-1", force_full=False, force_synthetic=True)
 
         self.assertIn("Run an active full instead", caught.exception.message)
 
@@ -453,7 +465,7 @@ class DamagedChainRunTests(_Catalog):
         self.chain()
         self.mark({"inc-a1": "corrupt"})
 
-        self.assertEqual(abr_v41.damaged_chain_points("job-1", "vm-1", "repo-1"), [])
+        self.assertEqual(point_records.damaged_chain_points("job-1", "vm-1", "repo-1"), [])
 
     def test_a_queued_incremental_becomes_an_active_full_with_a_warning(self) -> None:
         self.chain()
@@ -468,7 +480,7 @@ class DamagedChainRunTests(_Catalog):
         }
         TASKS["task-1"] = task
 
-        refreshed = abr_v41.refresh_queued_backup_decision(task)
+        refreshed = job_start.refresh_queued_backup_decision(task)
 
         params = refreshed["parameters"]
         self.assertEqual((params["resolved_backup_type"], params["resolved_backup_reason"], params["backup_mode_request"]), ("ActiveFull", "DamagedChain", "full"))
@@ -495,9 +507,9 @@ class CorruptRetentionTests(_Catalog):
         JOBS["job-1"].update({"retention_days": 7, "retention_min_fulls": 0, "gfs": {}})
 
         with patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=True), patch.object(
-            abr_v41.clock_guard, "retention_block", return_value=None
+            services.clock_guard, "retention_block", return_value=None
         ):
-            abr_v41.run_job_retention("job-1")
+            chain_retention.run_job_retention("job-1")
 
         self.assertEqual(sorted(BACKUPS), ["full-c"])
 
@@ -538,17 +550,17 @@ class VerifyNotificationTests(unittest.TestCase):
 
 class VerifyScheduleSettingsTests(unittest.TestCase):
     def test_a_schedule_its_state_and_the_whole_chain_cycle_are_read(self) -> None:
-        updates = abr_v41.verify_settings_from_request(
+        updates = job_records.verify_settings_from_request(
             {"verify_schedule": {"type": "daily", "time": "05:00"}, "verify_whole_chain_every": 3}
         )
         self.assertEqual((updates["verify_schedule"]["kind"], updates["verify_whole_chain_every"]), ("daily", 3))
         self.assertIsNotNone(updates["verify_next_run_at"])
 
-        off = abr_v41.verify_settings_from_request({"verify_enabled": False}, {"verify_schedule": updates["verify_schedule"]})
+        off = job_records.verify_settings_from_request({"verify_enabled": False}, {"verify_schedule": updates["verify_schedule"]})
         self.assertFalse(off["verify_schedule"]["enabled"])
         self.assertIsNone(off["verify_next_run_at"])
-        self.assertIsNone(abr_v41.verify_settings_from_request({"verify_schedule": "none"}, updates)["verify_schedule"])
-        self.assertIsNone(abr_v41.verify_settings_from_request({"verify_schedule": {"type": "daily", "time": "05:00"}}, job_enabled=False)["verify_next_run_at"])
+        self.assertIsNone(job_records.verify_settings_from_request({"verify_schedule": "none"}, updates)["verify_schedule"])
+        self.assertIsNone(job_records.verify_settings_from_request({"verify_schedule": {"type": "daily", "time": "05:00"}}, job_enabled=False)["verify_next_run_at"])
 
     def test_bad_settings_are_refused(self) -> None:
         for payload in (
@@ -559,7 +571,7 @@ class VerifyScheduleSettingsTests(unittest.TestCase):
             {"verify_schedule": {"type": "weekly", "time": "05:00"}},
         ):
             with self.subTest(payload=payload), self.assertRaises(ApiError):
-                abr_v41.verify_settings_from_request(payload)
+                job_records.verify_settings_from_request(payload)
 
 
 class _ImmediateThread:
@@ -579,7 +591,7 @@ class JobVerifyRunTests(_Catalog):
             return {"result": "valid"}
 
         with patch.object(chain_verify.threading, "Thread", _ImmediateThread), patch.object(chain_verify, "_run_verify_session", side_effect=session):
-            abr_v41.run_job_verify("job-1")
+            engine_chain_verify.run_job_verify("job-1")
         return calls
 
     def test_every_nth_run_checks_whole_chains_and_the_others_the_newest_point(self) -> None:
@@ -594,7 +606,7 @@ class JobVerifyRunTests(_Catalog):
         self.assertEqual((last["run"], last["scope"], last["result"]), (3, "newest_points", "success"))
         sessions = [task for task in TASKS.values() if task["task_type"] == "verify"]
         self.assertEqual({(task["job_id"], task["trigger"]) for task in sessions}, {("job-1", "schedule")})
-        self.assertFalse(abr_v41.job_verify_running("job-1"))
+        self.assertFalse(engine_chain_verify.job_verify_running("job-1"))
 
     def test_a_newest_point_run_finds_damage_in_the_full_it_builds_on_and_leaves_older_chains_unread(self) -> None:
         self.chain()
@@ -607,7 +619,7 @@ class JobVerifyRunTests(_Catalog):
             return {"disk_key": "disk-1", "status": "ok", "message": "Verified"}
 
         with patch.object(chain_verify, "threading", SimpleNamespace(**{**vars(threading), "Thread": _ImmediateThread})), patch.object(chain_verify, "_verify_disk_artifact", side_effect=verify):
-            abr_v41.run_job_verify("job-1")
+            engine_chain_verify.run_job_verify("job-1")
 
         self.assertEqual(sorted(read), ["full-b", "inc-b1", "inc-b2", "inc-b3"])
         self.assertEqual(JOBS["job-1"]["last_verify"]["result"], "failed")
@@ -620,24 +632,24 @@ class JobVerifyRunTests(_Catalog):
 
     def test_the_newest_restore_path_is_the_newest_point_back_to_its_full(self) -> None:
         self.chain()
-        points = abr_v41.grouped_backup_points()[BACKUPS["full-a"]["chain_id"]]
+        points = point_records.grouped_backup_points()[BACKUPS["full-a"]["chain_id"]]
 
-        self.assertEqual(abr_v41.newest_restore_path(points), {"full-b", "inc-b1", "inc-b2", "inc-b3"})
-        self.assertEqual(abr_v41.newest_restore_path(points[:3]), {"full-b"})
-        self.assertEqual(abr_v41.newest_restore_path([]), set())
+        self.assertEqual(engine_chain_verify.newest_restore_path(points), {"full-b", "inc-b1", "inc-b2", "inc-b3"})
+        self.assertEqual(engine_chain_verify.newest_restore_path(points[:3]), {"full-b"})
+        self.assertEqual(engine_chain_verify.newest_restore_path([]), set())
 
     def test_points_without_recorded_parents_fall_back_to_everything_since_the_last_full(self) -> None:
         self.chain()
-        points = [dict(point, parent_point_id=None) for point in abr_v41.grouped_backup_points()[BACKUPS["full-a"]["chain_id"]]]
+        points = [dict(point, parent_point_id=None) for point in point_records.grouped_backup_points()[BACKUPS["full-a"]["chain_id"]]]
 
-        self.assertEqual(abr_v41.newest_restore_path(points), {"full-b", "inc-b1", "inc-b2", "inc-b3"})
+        self.assertEqual(engine_chain_verify.newest_restore_path(points), {"full-b", "inc-b1", "inc-b2", "inc-b3"})
 
     def test_a_job_already_verifying_is_not_started_again(self) -> None:
         self.chain()
-        abr_v41._VERIFY_RUNS.add("job-1")
-        self.addCleanup(abr_v41._VERIFY_RUNS.discard, "job-1")
+        engine_chain_verify._VERIFY_RUNS.add("job-1")
+        self.addCleanup(engine_chain_verify._VERIFY_RUNS.discard, "job-1")
 
-        self.assertIsNone(abr_v41.run_job_verify("job-1"))
+        self.assertIsNone(engine_chain_verify.run_job_verify("job-1"))
 
 
 class VerifyDispatchTests(unittest.TestCase):
@@ -650,31 +662,31 @@ class VerifyDispatchTests(unittest.TestCase):
         self.now = datetime.now(timezone.utc)
 
     def job(self, due_in: timedelta) -> dict:
-        schedule = abr_v41.verify_settings_from_request({"verify_schedule": {"type": "daily", "time": "05:00"}})["verify_schedule"]
+        schedule = job_records.verify_settings_from_request({"verify_schedule": {"type": "daily", "time": "05:00"}})["verify_schedule"]
         JOBS["job-1"] = {"id": "job-1", "name": "Nightly", "job_type": "backup", "verify_schedule": schedule, "verify_next_run_at": (self.now + due_in).isoformat()}
         return JOBS["job-1"]
 
     def test_a_due_verify_starts_and_moves_its_next_run(self) -> None:
         job = self.job(timedelta(minutes=-1))
-        with patch("python.srv.core.job_scheduler.run_job_verify", return_value={"run": 1, "scope": "newest_points"}) as start:
-            self.scheduler._dispatch_due_verify(job, abr_v41.normalize_job_record(job), self.now)
+        with patch("python.srv.services.engine.chain_verify.run_job_verify", return_value={"run": 1, "scope": "newest_points"}) as start:
+            self.scheduler._dispatch_due_verify(job, job_records.normalize_job_record(job), self.now)
 
         start.assert_called_once_with("job-1", trigger="schedule")
         self.assertGreater(datetime.fromisoformat(JOBS["job-1"]["verify_next_run_at"]), self.now)
 
     def test_a_verify_that_is_not_due_or_switched_off_waits(self) -> None:
         job = self.job(timedelta(minutes=5))
-        with patch("python.srv.core.job_scheduler.run_job_verify") as start:
-            self.scheduler._dispatch_due_verify(job, abr_v41.normalize_job_record(job), self.now)
+        with patch("python.srv.services.engine.chain_verify.run_job_verify") as start:
+            self.scheduler._dispatch_due_verify(job, job_records.normalize_job_record(job), self.now)
             job = self.job(timedelta(minutes=-1))
             job["verify_schedule"] = dict(job["verify_schedule"], enabled=False)
-            self.scheduler._dispatch_due_verify(job, abr_v41.normalize_job_record(job), self.now)
+            self.scheduler._dispatch_due_verify(job, job_records.normalize_job_record(job), self.now)
         start.assert_not_called()
 
     def test_a_job_that_is_verifying_starts_no_backup(self) -> None:
         self.job(timedelta(minutes=-1))
         with patch.object(JobScheduler, "_is_supported_backup_job", return_value=True), patch(
-            "python.srv.core.job_scheduler.job_verify_running", return_value=True
+            "python.srv.services.engine.chain_verify.job_verify_running", return_value=True
         ), patch.object(JobScheduler, "_due_slots") as due:
             self.scheduler._dispatch_due_jobs()
         due.assert_not_called()

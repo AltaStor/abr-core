@@ -21,9 +21,16 @@ from python.srv.core.mongo_db_wrapper import (
     TASKS,
 )
 from python.srv.plugins.vcenter.vcenter import VCenterNode, vm_state_problem
-from python.srv.services import abr_v41
 from python.srv.services.discovery import build_vcenter_resources
-from python.srv.services.engine import inventory_admin, inventory_records, job_create
+from python.srv.services.engine import (
+    inventory_admin,
+    inventory_records,
+    inventory_tree,
+    job_admin,
+    job_create,
+)
+from python.srv.services.engine import inventory_admin as engine_inventory_admin
+from python.srv.services.engine import job_create as engine_job_create
 from python.tests.srv.vcenter.test_node import _fake_healthy_vm, _FakeServiceInstance
 
 
@@ -134,7 +141,7 @@ class JobAndListTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         REPOSITORIES["repo-1"] = {"id": "repo-1", "name": "Repo One", "type": "local", "path": "/tmp/repo-1"}
-        self.inventory = abr_v41.create_inventory_record(
+        self.inventory = engine_inventory_admin.create_inventory_record(
             {"name": "vc", "type": "vsphere", "address": "192.168.10.10", "username": "administrator", "password": "secret"}
         )
         RESOURCES_BY_HV[str(self.inventory["id"])] = {
@@ -144,7 +151,7 @@ class JobAndListTests(unittest.TestCase):
         }
 
     def create(self, *vms: str) -> dict:
-        return abr_v41.create_backup_job(
+        return engine_job_create.create_backup_job(
             {
                 "name": "Nightly",
                 "vms": list(vms),
@@ -169,8 +176,8 @@ class JobAndListTests(unittest.TestCase):
     def test_job_edit_warns_when_the_vms_it_is_given_include_an_orphan(self) -> None:
         job = self.create("web-01")
 
-        edited = abr_v41.edit_job_record(job["id"], {"vms": ["web-01", "db-01"]})
-        renamed = abr_v41.edit_job_record(job["id"], {"description": "nightly backups"})
+        edited = job_admin.edit_job_record(job["id"], {"vms": ["web-01", "db-01"]})
+        renamed = job_admin.edit_job_record(job["id"], {"description": "nightly backups"})
 
         self.assertEqual(len(edited["warnings"]), 1)
         self.assertIn("'db-01' is orphaned", edited["warnings"][0])
@@ -178,7 +185,7 @@ class JobAndListTests(unittest.TestCase):
 
     def test_the_vm_tree_carries_the_state(self) -> None:
         with patch.object(inventory_records, "list_inventory_records", return_value=[{**self.inventory, "status": "available"}]):
-            tree = abr_v41.list_inventory_vm_tree()
+            tree = inventory_tree.list_inventory_vm_tree()
 
         states = {node["label"]: node["connection_state"] for node in InventoryCommands._collect_vm_nodes(tree[0])}
         self.assertEqual(states, {"db-01": "orphaned", "web-01": "connected", "old-01": None})

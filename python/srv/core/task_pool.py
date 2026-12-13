@@ -10,11 +10,22 @@ from concurrent.futures import Future, ThreadPoolExecutor
 
 from pymongo.errors import ConnectionFailure
 
+from python.srv.services.engine import replication_session
+
 from ..db import db_manager
-from .mongo_db_wrapper import TASKS, TASK_LOCK, claim_task, load_queued_tasks, persist_task
+from ..services import backup_copy, backup_retries, notification_detectors
+from ..services.backup_catalog import (
+    discard_unregistered_output,
+    register_backup_from_completed_task,
+)
+from .mongo_db_wrapper import (
+    TASK_LOCK,
+    TASKS,
+    claim_task,
+    load_queued_tasks,
+    persist_task,
+)
 from .repository_failure import describe_repository_failure, repository_refused
-from ..services import backup_copy, backup_retries, notification_detectors, replication_service
-from ..services.backup_catalog import discard_unregistered_output, register_backup_from_completed_task
 from .task_executor import TaskStopRequested, run_task
 from .utils import utc_now
 
@@ -33,18 +44,18 @@ def _catalog_unreachable(exc: BaseException) -> bool:
 
 
 def _refresh_backup_decision(task: dict[str, object]) -> dict[str, object]:
-    from python.srv.services.abr_v41 import bind_backup_parent, note_vm_reassignment, refresh_queued_backup_decision
+    from python.srv.services.engine import inventory_admin, job_start
 
     try:
-        task = refresh_queued_backup_decision(task)
+        task = job_start.refresh_queued_backup_decision(task)
     except Exception:
         logger.exception("Could not re-check the backup type of task '%s' at start; it runs as queued", task.get("id"))
     try:
-        task = note_vm_reassignment(task)
+        task = inventory_admin.note_vm_reassignment(task)
     except Exception:
         logger.exception("Could not check whether task '%s' backs up a VM its job was moved to", task.get("id"))
     try:
-        return bind_backup_parent(task)
+        return job_start.bind_backup_parent(task)
     except Exception:
         logger.exception(
             "Could not find the restore point task '%s' continues from; an incremental refuses to guess one", task.get("id")
@@ -64,7 +75,7 @@ def vm_key_for_task(task: dict[str, object]) -> tuple[str, str] | None:
     snapshot tree and per-VM lease limits, and both jobs hang — the field
     incident where "two sessions on one VM get stuck". We serialize them on
     ``(hypervisor, vm external id)``, the stable target identity carried on every
-    backup session (see ``_create_backup_session`` in ``abr_v41``).
+    backup session (see ``_create_backup_session`` in ``engine/job_start``).
     """
     external_id = str(task.get("resource_external_id") or "")
     if not external_id:
@@ -448,7 +459,7 @@ class TaskProcessPool:
             except Exception:
                 logger.exception("Could not start the backup copies that follow task '%s'", task_id)
             try:
-                replication_service.on_session_finished(dict(finished))
+                replication_session.on_backup_session_finished(dict(finished))
             except Exception:
                 logger.exception("Could not request the replication runs that follow task '%s'", task_id)
 

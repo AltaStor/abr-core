@@ -18,18 +18,24 @@ from typing import Any
 from python.srv.core.logger_conf import (
     COMPONENT_LOG_FILENAMES,
     COMPONENT_LOG_SUBDIRS,
+    REDACTED_VALUE,
     SYSTEM_LOG_DIR,
     _resolve_log_dir,
 )
 from python.srv.core.logger_conf import is_worth_collecting as _is_worth_collecting
 from python.srv.core.logger_conf import redact_log_bytes as _redact_log_bytes
-from python.srv.core.logger_conf import REDACTED_VALUE
 from python.srv.core.logger_conf import redact_text as _redact_config_text
 from python.srv.core.server_defaults import DEFAULTS_ENV_PATH
 from python.srv.core.subprocess_util import run_capped
 from python.srv.core.utils import utc_now
-
-from . import abr_v41
+from python.srv.services.engine import (
+    inventory_records,
+    job_views,
+    repository_records,
+    restore_listing,
+    session_records,
+)
+from python.srv.services.engine import system_info as engine_system_info
 
 _DEFAULT_MONGODB_LOG_PATH = "/var/log/mongodb/mongod.log"
 VDDK_LOG_DIR = Path(SYSTEM_LOG_DIR) / "vddk"
@@ -40,12 +46,12 @@ _UNIT_SECRET_ENVIRONMENT = re.compile(
 
 
 def _server_configuration_file_candidates() -> list[Path]:
-    override = os.environ.get(abr_v41.SERVER_DEFAULTS_FILE_ENV_VAR)
+    override = os.environ.get(engine_system_info.SERVER_DEFAULTS_FILE_ENV_VAR)
     if override:
         return [Path(override)]
     return [
         Path("/etc/altastor-backup/server.conf"),
-        abr_v41.DEFAULT_SERVER_DEFAULTS_FILE,
+        engine_system_info.DEFAULT_SERVER_DEFAULTS_FILE,
         DEFAULTS_ENV_PATH,
     ]
 
@@ -417,7 +423,7 @@ def _disk_usage_dict(path: str) -> dict[str, Any]:
 
 
 def _collect_system_info() -> dict[str, Any]:
-    info = dict(abr_v41.system_info())
+    info = dict(engine_system_info.system_info())
     info["disk"] = {
         "storage_root": _disk_usage_dict(os.environ.get("BACKUPSERVER_STORAGE_ROOT", "/var/lib/altastor-backup/storage")),
         "log_dir": _disk_usage_dict(_resolve_log_dir("srv")),
@@ -436,12 +442,12 @@ def _collect_catalog(warnings: list[str]) -> list[tuple[str, bytes]]:
     files: list[tuple[str, bytes]] = []
 
     sources: list[tuple[str, Any]] = [
-        ("sessions", lambda: abr_v41.list_sessions()[:_SESSION_HISTORY_LIMIT]),
-        ("jobs", abr_v41.list_jobs),
-        ("repositories", abr_v41.list_repository_records),
-        ("inventories", abr_v41.list_inventory_records),
-        ("restore-points", abr_v41.list_restore_points),
-        ("health", abr_v41.system_health),
+        ("sessions", lambda: session_records.list_sessions()[:_SESSION_HISTORY_LIMIT]),
+        ("jobs", job_views.list_jobs),
+        ("repositories", repository_records.list_repository_records),
+        ("inventories", inventory_records.list_inventory_records),
+        ("restore-points", restore_listing.list_restore_points),
+        ("health", engine_system_info.system_health),
     ]
 
     for name, source in sources:
@@ -472,8 +478,8 @@ def generate_support_bundle() -> dict[str, Any]:
     ]
 
     manifest = {
-        "product": abr_v41.PRODUCT_NAME,
-        "product_version": abr_v41.product_version(),
+        "product": engine_system_info.PRODUCT_NAME,
+        "product_version": engine_system_info.product_version(),
         "generated_at": utc_now(),
         "hostname": socket.gethostname() or None,
         "files": included_files,

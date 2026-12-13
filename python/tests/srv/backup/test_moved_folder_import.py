@@ -6,15 +6,21 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from unittest.mock import patch
 from pathlib import Path
+from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
 from python.srv.core.storage_tool import session_data_folder
 from python.srv.plugins.vcenter import vcenter_restore
-from python.srv.services import abr_v41, session_lock
-from python.srv.services.engine import chain_verify
+from python.srv.services import session_lock
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    chain_import,
+    chain_verify,
+    point_records,
+    vm_platforms,
+)
+from python.srv.services.engine import chain_verify as engine_chain_verify
 from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 
 VM = "vm-ext-1"
@@ -58,8 +64,8 @@ class MovedFolderImportTests(unittest.TestCase):
         return session
 
     def _import(self, session: Path) -> dict:
-        abr_v41.import_backup_chain(path_value=str(session), repo_id="new")
-        return next(point for point in abr_v41.normalized_backup_points() if point["artifact"]["manifest_path"] == str(session / "manifest.json"))
+        chain_import.import_backup_chain(path_value=str(session), repo_id="new")
+        return next(point for point in point_records.normalized_backup_points() if point["artifact"]["manifest_path"] == str(session / "manifest.json"))
 
     def test_a_full_and_its_incremental_become_one_chain_with_their_own_times(self) -> None:
         full = self._import(self._session("s1", "2026-11-01T01:00:00+00:00", "ActiveFull"))
@@ -90,7 +96,7 @@ class MovedFolderImportTests(unittest.TestCase):
         session = self._session("s2", "2026-11-02T01:00:00+00:00", "Incremental", "s1")
 
         with self.assertRaises(ApiError) as caught:
-            abr_v41.import_backup_chain(path_value=str(session), repo_id="new")
+            chain_import.import_backup_chain(path_value=str(session), repo_id="new")
 
         self.assertEqual((caught.exception.status_code, caught.exception.code), (409, "import_parent_missing"))
         self.assertIn(f"import {self.new / 'job-1' / VM / 's1'} first", caught.exception.message)
@@ -103,7 +109,7 @@ class MovedFolderImportTests(unittest.TestCase):
         gap = self._session("d", "2026-11-04T01:00:00+00:00", "Incremental", "c", with_parent_path=False)
 
         with self.assertRaises(ApiError) as caught:
-            abr_v41.import_backup_chain(path_value=str(gap), repo_id="new")
+            chain_import.import_backup_chain(path_value=str(gap), repo_id="new")
 
         self.assertEqual(first["parent_point_id"], full["id"])
         self.assertIn(f"import {self.new / 'job-1' / VM / 'c'} first", caught.exception.message)
@@ -113,7 +119,7 @@ class MovedFolderImportTests(unittest.TestCase):
         first = self._import(session)
 
         with self.assertRaises(ApiError) as caught:
-            abr_v41.import_backup_chain(path_value=str(session / "manifest.json"), repo_id="new")
+            chain_import.import_backup_chain(path_value=str(session / "manifest.json"), repo_id="new")
 
         self.assertEqual((caught.exception.status_code, caught.exception.code), (409, "import_already_done"))
         self.assertIn(f"as restore point {first['id']}", caught.exception.message)
@@ -124,7 +130,7 @@ class MovedFolderImportTests(unittest.TestCase):
         session = self._session("s1", "2026-11-01T01:00:00+00:00", "ActiveFull")
         self._import(session)
 
-        abr_v41.import_backup_chain(path_value=str(session), repo_id="other")
+        chain_import.import_backup_chain(path_value=str(session), repo_id="other")
 
         self.assertEqual(sorted(point["repository_id"] for point in BACKUPS.values()), ["new", "other"])
 
@@ -148,15 +154,15 @@ class MovedFolderImportTests(unittest.TestCase):
         point = self._import(session)
 
         self.assertEqual(point["hypervisor_kind"], "hyper-v")
-        self.assertTrue(abr_v41._restore_target_kind_matches(point, {"type": "hyper-v"}))
-        self.assertFalse(abr_v41._restore_target_kind_matches(point, {"type": "vsphere"}))
+        self.assertTrue(vm_platforms._restore_target_kind_matches(point, {"type": "hyper-v"}))
+        self.assertFalse(vm_platforms._restore_target_kind_matches(point, {"type": "vsphere"}))
 
     def _verified(self, point: dict) -> tuple[dict, list]:
         seen: list = []
         with patch.object(chain_verify, "list_disk_tool_backups", side_effect=lambda repository, path, **kw: seen.append(("list", repository["id"], path)) or ["01-disk.vmdk"]), patch.object(
             chain_verify, "verify_disk_tool_backup", side_effect=lambda repository, path, name, **kw: seen.append(("verify", repository["id"], path))
         ):
-            outcome = abr_v41._verify_disk_artifact(point, point["artifact"]["disks"][0])
+            outcome = engine_chain_verify._verify_disk_artifact(point, point["artifact"]["disks"][0])
         return outcome, seen
 
     def test_an_imported_chain_verifies_against_its_repository_and_the_folder_it_was_imported_from(self) -> None:

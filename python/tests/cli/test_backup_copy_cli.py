@@ -10,7 +10,11 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from python.cli.commands.job_commands import JobCommands, _backup_copy_rows, _last_run_text
+from python.cli.commands.job_commands import (
+    JobCommands,
+    _backup_copy_rows,
+    _last_run_text,
+)
 from python.cli.parsing.parser_builder import build_parser
 from python.cli.services.job_service import JobService
 from python.cli.services.restore_service import RestoreService
@@ -24,7 +28,7 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import abr_v41
+from python.srv.services.engine import job_records, point_records
 
 STORES = (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS)
 FULL = ["--active-full-schedule", "weekly", "--active-full-days", "sun", "--active-full-time", "02:00"]
@@ -194,10 +198,10 @@ class ApiRoundTripTests(_Cli):
         HYPERVISORS["vc"] = {"id": "vc", "name": "vCenter", "kind": "vcenter", "type": "vsphere"}
         REPOSITORIES["src"] = {"id": "src", "name": "Local", "type": "local", "path": tempfile.mkdtemp()}
         REPOSITORIES["dst"] = {"id": "dst", "name": "Offsite", "type": "local", "path": tempfile.mkdtemp()}
-        JOBS["nightly"] = abr_v41.normalize_job_record(
+        JOBS["nightly"] = job_records.normalize_job_record(
             {"id": "nightly", "name": "Nightly", "job_type": "backup", "inventory_id": "vc", "vm_ids": [VM], "vm_names": ["sql-01"], "repo_id": "src", "repo_name": "Local", "task_parameters": {}}
         )
-        BACKUPS["f1"] = abr_v41.normalize_backup_point(
+        BACKUPS["f1"] = point_records.normalize_backup_point(
             {"id": "f1", "status": "available", "job_id": "nightly", "job_name": "Nightly", "vm_id": VM, "vm_name": "sql-01", "inventory_id": "vc", "repository_id": "src", "execution_type": "ActiveFull", "full_backup": True, "created_at": "2026-11-01T01:00:00+00:00", "chain_id": f"backup::nightly::{VM}::src"}
         )
 

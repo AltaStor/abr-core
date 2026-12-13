@@ -16,8 +16,14 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    inventory_admin,
+    inventory_tree,
+    job_admin,
+    job_create,
+    job_start,
+)
 
 FULL = {"type": "weekly", "days": ["sunday"], "time": "02:00"}
 
@@ -58,7 +64,7 @@ class HyperVRepositoryRuleTests(unittest.TestCase):
         self.vcenter = self._inventory("vsphere", "vCenter", "10.0.0.2", "vm-vc", "vc-01")
 
     def _inventory(self, kind: str, name: str, address: str, vm_id: str, vm_name: str) -> dict:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {"name": name, "type": kind, "address": address, "username": "administrator", "password": "secret"}
         )
         RESOURCES_BY_HV[str(inventory["id"])] = {
@@ -73,7 +79,7 @@ class HyperVRepositoryRuleTests(unittest.TestCase):
         return inventory
 
     def _create(self, name: str, inventory: dict, vm: str, repo_id: str) -> dict:
-        return abr_v41.create_backup_job(
+        return job_create.create_backup_job(
             {"name": name, "vms": [vm], "inventory_id": inventory["id"], "repo_id": repo_id, "active_full_schedule": FULL}
         )
 
@@ -116,7 +122,7 @@ class HyperVRepositoryRuleTests(unittest.TestCase):
     def test_a_hyperv_job_edited_onto_a_share_without_an_account_is_refused_and_kept(self) -> None:
         job = self._create("hv-edit-hand", self.hyperv, "hv-01", "smb")
 
-        error = self._refused(lambda: abr_v41.edit_job_record(job["id"], {"repo_id": "smb-no-account"}))
+        error = self._refused(lambda: job_admin.edit_job_record(job["id"], {"repo_id": "smb-no-account"}))
 
         self.assertEqual(error.code, "repository_without_account")
         self.assertEqual(JOBS[job["id"]]["repo_id"], "smb")
@@ -125,11 +131,11 @@ class HyperVRepositoryRuleTests(unittest.TestCase):
         HYPERVISORS["pve"] = {"id": "pve", "name": "PVE", "type": "proxmox-ve", "kind": "proxmox-ve"}
 
         error = self._refused(
-            lambda: abr_v41._ensure_hosts_reach_repository("pve", REPOSITORIES["smb-no-account"])
+            lambda: inventory_tree._ensure_hosts_reach_repository("pve", REPOSITORIES["smb-no-account"])
         )
 
         self.assertEqual(error.code, "repository_without_account")
-        abr_v41._ensure_hosts_reach_repository("pve", REPOSITORIES["smb"])
+        inventory_tree._ensure_hosts_reach_repository("pve", REPOSITORIES["smb"])
 
     def test_a_vcenter_job_on_a_share_without_an_account_is_still_made(self) -> None:
         self.assertEqual(self._create("vc-hand", self.vcenter, "vc-01", "smb-no-account")["name"], "vc-hand")
@@ -140,7 +146,7 @@ class HyperVRepositoryRuleTests(unittest.TestCase):
     def test_a_hyperv_job_edited_onto_a_local_repository_is_refused_and_kept(self) -> None:
         job = self._create("hv-edit", self.hyperv, "hv-01", "smb")
 
-        error = self._refused(lambda: abr_v41.edit_job_record(job["id"], {"repo_id": "local"}))
+        error = self._refused(lambda: job_admin.edit_job_record(job["id"], {"repo_id": "local"}))
 
         self.assertEqual(error.code, "hyperv_repository_unreachable")
         self.assertEqual(JOBS[job["id"]]["repo_id"], "smb")
@@ -149,7 +155,7 @@ class HyperVRepositoryRuleTests(unittest.TestCase):
         job = self._create("vc-move", self.vcenter, "vc-01", "local")
 
         error = self._refused(
-            lambda: abr_v41.edit_job_record(job["id"], {"inventory_id": self.hyperv["id"], "vms": ["hv-01"]})
+            lambda: job_admin.edit_job_record(job["id"], {"inventory_id": self.hyperv["id"], "vms": ["hv-01"]})
         )
 
         self.assertEqual(error.code, "hyperv_repository_unreachable")
@@ -158,7 +164,7 @@ class HyperVRepositoryRuleTests(unittest.TestCase):
     def test_a_hyperv_job_can_move_between_repositories_its_hosts_reach(self) -> None:
         job = self._create("hv-move", self.hyperv, "hv-01", "smb")
 
-        abr_v41.edit_job_record(job["id"], {"repo_id": "s3"})
+        job_admin.edit_job_record(job["id"], {"repo_id": "s3"})
 
         self.assertEqual(JOBS[job["id"]]["repo_id"], "s3")
 
@@ -166,7 +172,7 @@ class HyperVRepositoryRuleTests(unittest.TestCase):
         job = self._create("hv-synth", self.hyperv, "hv-01", "smb")
 
         error = self._refused(
-            lambda: abr_v41.start_job_record(job["id"], force_synthetic=True, target_repository_id="local")
+            lambda: job_start.start_job_record(job["id"], force_synthetic=True, target_repository_id="local")
         )
 
         self.assertEqual(error.code, "hyperv_repository_unreachable")
@@ -176,7 +182,7 @@ class HyperVRepositoryRuleTests(unittest.TestCase):
         job = self._create("hv-synth-s3", self.hyperv, "hv-01", "smb")
 
         with self.assertRaises(ApiError) as caught:
-            abr_v41.start_job_record(job["id"], force_synthetic=True, target_repository_id="s3")
+            job_start.start_job_record(job["id"], force_synthetic=True, target_repository_id="s3")
 
         self.assertNotEqual(caught.exception.code, "hyperv_repository_unreachable")
 
@@ -184,7 +190,7 @@ class HyperVRepositoryRuleTests(unittest.TestCase):
         job = self._create("vc-synth", self.vcenter, "vc-01", "smb")
 
         with self.assertRaises(ApiError) as caught:
-            abr_v41.start_job_record(job["id"], force_synthetic=True, target_repository_id="local")
+            job_start.start_job_record(job["id"], force_synthetic=True, target_repository_id="local")
 
         self.assertNotEqual(caught.exception.code, "hyperv_repository_unreachable")
 
@@ -192,7 +198,7 @@ class HyperVRepositoryRuleTests(unittest.TestCase):
         job = self._create("hv-old", self.hyperv, "hv-01", "smb")
         JOBS[job["id"]] = dict(JOBS[job["id"]], repo_id="local", repo_name="Local")
 
-        edited = abr_v41.edit_job_record(job["id"], {"name": "hv-old-renamed", "retention_days": 9})
+        edited = job_admin.edit_job_record(job["id"], {"name": "hv-old-renamed", "retention_days": 9})
 
         self.assertEqual(edited["name"], "hv-old-renamed")
 

@@ -23,7 +23,11 @@ from python.srv.core.mongo_db_wrapper import (
     persist_backup,
     persist_job,
 )
-from python.srv.core.storage_tool import StorageToolError, check_backup_key, disk_tool_checks_keys
+from python.srv.core.storage_tool import (
+    StorageToolError,
+    check_backup_key,
+    disk_tool_checks_keys,
+)
 from python.srv.services import session_manifests
 from python.srv.services.api_errors import api_error
 
@@ -94,7 +98,7 @@ def _keep_key(point_id: str, key: str) -> None:
 
 def _note_job_key(point: dict[str, Any], key: str) -> None:
     """Keep the key in the job's key list under the number the point's manifest names, when that number is free."""
-    from python.srv.services.abr_v41 import _normalized_encryption_keys
+    from python.srv.services.engine import job_records
 
     try:
         key_id = int(point.get("encryption_key_id"))
@@ -105,7 +109,7 @@ def _note_job_key(point: dict[str, Any], key: str) -> None:
         if not isinstance(job, dict) or key_id < 0:
             return
         parameters = job.get("task_parameters") if isinstance(job.get("task_parameters"), dict) else {}
-        keys = _normalized_encryption_keys(parameters.get("encryption_keys"))
+        keys = job_records._normalized_encryption_keys(parameters.get("encryption_keys"))
         if any(entry["key_id"] == key_id for entry in keys):
             return
         keys = sorted([*keys, {"key_id": key_id, "key": key}], key=lambda entry: entry["key_id"])
@@ -183,19 +187,19 @@ def add_keys(points: list[dict[str, Any]], payload: dict[str, Any]) -> dict[str,
 
 
 def add_chain_keys(backup_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    from python.srv.services.abr_v41 import grouped_backup_points
+    from python.srv.services.engine import point_records
 
-    points = grouped_backup_points().get(backup_id)
+    points = point_records.grouped_backup_points().get(backup_id)
     if not points:
         raise api_error(404, "backup_not_found", "Backup chain not found", backup_id=backup_id)
     return {"backup_id": backup_id, **add_keys(points, payload)}
 
 
 def add_job_keys(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    from python.srv.services.abr_v41 import normalized_backup_points, resolve_job
+    from python.srv.services.engine import job_records, point_records
 
-    job = resolve_job(record_id=job_id)
-    points = [point for point in normalized_backup_points() if str(point.get("job_id") or "") == job["id"]]
+    job = job_records.resolve_job(record_id=job_id)
+    points = [point for point in point_records.normalized_backup_points() if str(point.get("job_id") or "") == job["id"]]
     report = add_keys(points, payload)
     parameters = (JOBS.get(job["id"]) or {}).get("task_parameters") or {}
     return {

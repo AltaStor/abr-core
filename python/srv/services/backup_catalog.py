@@ -37,16 +37,14 @@ from python.srv.core.storage_tool import (
 )
 from python.srv.core.utils import utc_now
 from python.srv.services import point_details, session_lock, session_manifests
-from python.srv.services.abr_v41 import (
-    _append_task_log,
-    apply_retention_to_chain,
-    chain_clock_anomalies,
-    extend_segment_object_lock,
-    normalize_backup_point,
-    new_retention_report,
-    normalize_job_record,
-)
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    chain_retention,
+    job_records,
+    object_lock,
+    point_records,
+    session_records,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +71,7 @@ def _resolve_repository_ids(task: dict[str, Any]) -> list[str]:
     job_id = task.get("job_id")
     job = JOBS.get(str(job_id)) if isinstance(job_id, str) else None
     if isinstance(job, dict):
-        normalized_job = normalize_job_record(job)
+        normalized_job = job_records.normalize_job_record(job)
         repo_id = str(normalized_job.get("repo_id") or "")
         if repo_id and repo_id in REPOSITORIES:
             return [repo_id]
@@ -203,7 +201,7 @@ def _resolve_size_bytes(result: dict[str, Any]) -> int | None:
     return None
 
 
-# Public because the manifest-import path in abr_v41 resolves the same two
+# Public because the manifest-import path in engine/chain_import resolves the same two
 # fields from the same payload shape, and this module already owns the rule.
 def resolve_logical_size_bytes(result: dict[str, Any]) -> int | None:
     """The real, uncompressed size behind this backup, as abr-vmdk-tool counted
@@ -261,11 +259,11 @@ def _record_session_warning(
     warnings = task.get("warnings") if isinstance(task.get("warnings"), list) else []
     warnings.append({"message": message, **{k: v for k, v in details.items() if v}})
     task["warnings"] = warnings
-    _append_task_log(task, level="warn", message=message, component=component)
+    session_records._append_task_log(task, level="warn", message=message, component=component)
 
 
 def _report_clock_anomalies(task: dict[str, Any], chain_id: str, retention_days: int) -> None:
-    for anomaly in chain_clock_anomalies(chain_id):
+    for anomaly in chain_retention.chain_clock_anomalies(chain_id):
         point_id = str(anomaly.get("point_id") or "")
         if anomaly.get("kind") == "ahead_of_server_clock":
             message = (
@@ -323,7 +321,7 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
 
     created_at = result.get("finished_at") or task.get("updated_at") or utc_now()
     placements = _build_placements(task, result)
-    normalized_job = normalize_job_record(job) if isinstance(job, dict) else None
+    normalized_job = job_records.normalize_job_record(job) if isinstance(job, dict) else None
     repository_id = None
     repository_name = None
     if placements:
@@ -346,7 +344,7 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
     segment_id = None
     if normalized_job is not None:
         prior_points = [
-            normalize_backup_point(point)
+            point_records.normalize_backup_point(point)
             for point in catalog_records(BACKUPS)
             if str((point.get("origin") or {}).get("job_id") if isinstance(point.get("origin"), dict) else point.get("job_id") or "") == str(normalized_job.get("id") or "")
             and str((point.get("source") or {}).get("vm_external_id") if isinstance(point.get("source"), dict) else point.get("vm_id") or "") == resource_external_id
@@ -455,14 +453,14 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
     if result.get("manifest_pending"):
         record["manifest_pending"] = True
         record["manifest_error"] = str(result.get("manifest_error") or "")
-    normalized_record = normalize_backup_point(record)
+    normalized_record = point_records.normalize_backup_point(record)
     if not normalized_record.get("segment_id"):
         normalized_record["segment_id"] = normalized_record["id"]
     persist_backup(normalized_record)
     session_lock.request_lock_pass_for(normalized_record)
     if generation.get("starts_new_generation") and generation.get("expires_at"):
         try:
-            report = extend_segment_object_lock(
+            report = object_lock.extend_segment_object_lock(
                 str(normalized_record.get("segment_id") or ""),
                 expires_at=str(generation["expires_at"]),
                 skip_point_ids={str(normalized_record.get("id") or "")},
@@ -512,9 +510,9 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
                 "Could not check the dates of chain %s against the server clock",
                 normalized_record.get("chain_id"),
             )
-        report = new_retention_report(normalized_job, retention_vm_id, retention_repository_id)
+        report = chain_retention.new_retention_report(normalized_job, retention_vm_id, retention_repository_id)
         try:
-            failures = apply_retention_to_chain(
+            failures = chain_retention.apply_retention_to_chain(
                 normalized_job, vm_id=retention_vm_id, repository_id=retention_repository_id, report=report
             )
         except (OSError, ApiError) as exc:
@@ -541,7 +539,7 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
                     repository_id=retention_repository_id,
                 )
             if report["removed"]:
-                _append_task_log(
+                session_records._append_task_log(
                     task,
                     level="info",
                     message=(
@@ -551,7 +549,7 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
                     component="retention",
                 )
             if report.get("skipped_reason"):
-                _append_task_log(
+                session_records._append_task_log(
                     task,
                     level="info",
                     message=f"Retention skipped this chain: {report['skipped_reason']}",
@@ -641,14 +639,14 @@ def backfill_backup_encryption_keys() -> int:
 
 
 def backfill_job_encryption_keys() -> int:
-    from python.srv.services.abr_v41 import _normalized_encryption_keys
+    from python.srv.services.engine import job_records
 
     updated = 0
     for job in catalog_records(JOBS):
         parameters = job.get("task_parameters") if isinstance(job.get("task_parameters"), dict) else None
         if not isinstance(parameters, dict) or not parameters.get("encryption_enabled"):
             continue
-        if _normalized_encryption_keys(parameters.get("encryption_keys")):
+        if job_records._normalized_encryption_keys(parameters.get("encryption_keys")):
             continue
         key = str(parameters.get("encryption_key") or "").strip()
         if not key:
@@ -894,7 +892,7 @@ def forget_task_access_lock(task_id: str, *, released_message: str | None = None
     def change(record: dict[str, Any]) -> None:
         record["access_lock"] = None
         if released_message:
-            _append_task_log(record, level="info", message=released_message, component="engine")
+            session_records._append_task_log(record, level="info", message=released_message, component="engine")
 
     _update_finished_task(task_id, change)
 
@@ -906,7 +904,7 @@ def _note_access_lock_retry(task_id: str, message: str) -> None:
             return
         lock["retry_noted"] = True
         record["access_lock"] = lock
-        _append_task_log(record, level="warn", message=message, component="engine")
+        session_records._append_task_log(record, level="warn", message=message, component="engine")
         warnings = record.get("warnings") if isinstance(record.get("warnings"), list) else []
         record["warnings"] = [*warnings, {"message": message, "vm_name": lock.get("vm_name")}]
 
@@ -1078,7 +1076,7 @@ def _note_in_place_unsettled(task_id: str, exc: Exception) -> None:
     )
 
     def change(record: dict[str, Any]) -> None:
-        _append_task_log(record, level="warn", message=message, component="engine")
+        session_records._append_task_log(record, level="warn", message=message, component="engine")
 
     _update_finished_task(task_id, change)
 
@@ -1092,7 +1090,7 @@ def _note_snapshot_left(task_id: str, vm_name: str, snapshot_name: str, reason: 
             *warnings,
             {"code": "snapshot_left", "message": message, "vm_name": vm_name, "snapshot_name": snapshot_name},
         ]
-        _append_task_log(record, level="warn", message=message, component="engine")
+        session_records._append_task_log(record, level="warn", message=message, component="engine")
 
     _update_finished_task(task_id, change)
 
@@ -1190,7 +1188,7 @@ def _queue_again(record: dict[str, Any]) -> None:
             f"The server stopped while the session started its {kind} task on node {run.get('node')}; the session "
             "looks for that task and follows it, or starts again when it never started"
         )
-    _append_task_log(updated, level="warn", message=message)
+    session_records._append_task_log(updated, level="warn", message=message)
     persist_task(updated)
     logger.warning("Task %s was following a PVE task when the server last stopped; it runs again.", record.get("id"))
 
@@ -1224,7 +1222,7 @@ def fail_interrupted_tasks() -> int:
         updated["result"] = result
         updated["updated_at"] = utc_now()
         try:
-            _append_task_log(
+            session_records._append_task_log(
                 updated,
                 level="error",
                 message="The server stopped while this task was running; the task was abandoned",

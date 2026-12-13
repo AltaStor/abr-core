@@ -7,11 +7,7 @@ import unittest
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from python.srv.services.abr_v41 import (
-    normalize_schedule_payload,
-    schedule_latest_next_run,
-    schedule_next_run,
-)
+from python.srv.services.engine import schedules
 
 KYIV = "Europe/Kyiv"
 KYIV_ZONE = ZoneInfo(KYIV)
@@ -36,11 +32,11 @@ NEXT_AFTER_THE_FIRST_PASS = {
 
 
 def _next_run(kind: str, after: datetime) -> datetime:
-    return schedule_next_run(normalize_schedule_payload(SCHEDULES[kind]), after=after)
+    return schedules.schedule_next_run(schedules.normalize_schedule_payload(SCHEDULES[kind]), after=after)
 
 
 def _latest_next_run(kind: str, until: datetime) -> datetime:
-    return schedule_latest_next_run(normalize_schedule_payload(SCHEDULES[kind]), until=until)
+    return schedules.schedule_latest_next_run(schedules.normalize_schedule_payload(SCHEDULES[kind]), until=until)
 
 
 class RepeatedHourTests(unittest.TestCase):
@@ -100,10 +96,10 @@ class LatestNextRunTests(unittest.TestCase):
                     self.assertEqual(_latest_next_run(kind, moment), _next_run(kind, moment))
 
     def test_a_periodic_schedule_is_unchanged(self) -> None:
-        schedule = normalize_schedule_payload({"type": "periodic", "every": "10m", "timezone": KYIV})
+        schedule = schedules.normalize_schedule_payload({"type": "periodic", "every": "10m", "timezone": KYIV})
         self.assertEqual(
-            schedule_latest_next_run(schedule, until=INSIDE_REPEATED_HOUR),
-            schedule_next_run(schedule, after=INSIDE_REPEATED_HOUR),
+            schedules.schedule_latest_next_run(schedule, until=INSIDE_REPEATED_HOUR),
+            schedules.schedule_next_run(schedule, after=INSIDE_REPEATED_HOUR),
         )
 
 

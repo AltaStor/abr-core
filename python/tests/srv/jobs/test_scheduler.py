@@ -3,20 +3,30 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 import logging
 import pathlib
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 try:
     from python.srv.core import task_pool
     from python.srv.core.job_scheduler import JobScheduler
-    from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS
-    from python.srv.services import abr_v41
-    from python.srv.services.engine import server_time
-    from python.srv.services.abr_v41 import normalize_job_record
+    from python.srv.core.mongo_db_wrapper import (
+        BACKUPS,
+        HYPERVISORS,
+        JOBS,
+        REPOSITORIES,
+        RESOURCES_BY_HV,
+        TASKS,
+    )
+    from python.srv.services.engine import (
+        job_admin,
+        job_records,
+        schedules,
+        server_time,
+    )
     from python.srv.services.synthetic_full import is_synthetic_full_task
 except ModuleNotFoundError:
     repo_root = pathlib.Path(__file__).resolve().parents[4]
@@ -25,9 +35,15 @@ except ModuleNotFoundError:
         sys.path.insert(0, str(site_packages))
     from python.srv.core import task_pool
     from python.srv.core.job_scheduler import JobScheduler
-    from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS
-    from python.srv.services import abr_v41
-    from python.srv.services.abr_v41 import normalize_job_record
+    from python.srv.core.mongo_db_wrapper import (
+        BACKUPS,
+        HYPERVISORS,
+        JOBS,
+        REPOSITORIES,
+        RESOURCES_BY_HV,
+        TASKS,
+    )
+    from python.srv.services.engine import job_admin, job_records, schedules
     from python.srv.services.synthetic_full import is_synthetic_full_task
 
 
@@ -223,7 +239,7 @@ class JobSchedulerTests(unittest.TestCase):
             "vddk_variable": "ABR_VMDK_TOOL_VDDK_LIB",
         }
 
-        with patch("python.srv.core.job_scheduler.session_transport_parameters", return_value=dict(recorded)) as transport:
+        with patch("python.srv.services.engine.job_records.session_transport_parameters", return_value=dict(recorded)) as transport:
             self.scheduler._dispatch_due_jobs()
 
         task = next(iter(TASKS.values()))
@@ -745,8 +761,8 @@ class SyntheticFullSchedulingTests(unittest.TestCase):
         schedule = {"type": "weekly", "days": [self._weekday(1)], "time": "06:00", "timezone": "UTC"}
         self._register_job()
         JOBS["job-1"]["schedule"] = schedule
-        stored = abr_v41.schedule_next_run(
-            normalize_job_record(JOBS["job-1"])["schedule"], after=datetime.now(timezone.utc)
+        stored = schedules.schedule_next_run(
+            job_records.normalize_job_record(JOBS["job-1"])["schedule"], after=datetime.now(timezone.utc)
         )
         JOBS["job-1"]["next_incremental_run_at"] = stored.isoformat()
 
@@ -757,8 +773,8 @@ class SyntheticFullSchedulingTests(unittest.TestCase):
     def test_a_monthly_next_run_weeks_ahead_is_left_alone(self) -> None:
         self._register_job()
         JOBS["job-1"]["schedule"] = {"type": "monthly", "day_of_month": 1, "time": "06:00", "timezone": "UTC"}
-        stored = abr_v41.schedule_next_run(
-            normalize_job_record(JOBS["job-1"])["schedule"], after=datetime.now(timezone.utc)
+        stored = schedules.schedule_next_run(
+            job_records.normalize_job_record(JOBS["job-1"])["schedule"], after=datetime.now(timezone.utc)
         )
         JOBS["job-1"]["next_incremental_run_at"] = stored.isoformat()
 
@@ -780,7 +796,7 @@ class SyntheticFullSchedulingTests(unittest.TestCase):
 
         self.assertEqual(self._types(self._dispatch()), [])
 
-        abr_v41.edit_job_record("job-1", {"enabled": True})
+        job_admin.edit_job_record("job-1", {"enabled": True})
         JOBS["job-1"]["next_incremental_run_at"] = overdue
 
         self.assertEqual(self._types(self._dispatch()), ["Incremental"])
@@ -978,7 +994,7 @@ class VanishedVmSchedulingTests(unittest.TestCase):
 class LegacyFullDayMigrationTests(unittest.TestCase):
     @staticmethod
     def _job(schedule: dict, **overrides) -> dict:
-        return normalize_job_record(
+        return job_records.normalize_job_record(
             {
                 "id": "job-1",
                 "name": "nightly",

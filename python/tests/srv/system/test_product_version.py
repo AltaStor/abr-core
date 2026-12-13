@@ -7,8 +7,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from python.srv.services import abr_v41
 from python.srv.services.engine import system_info
+from python.srv.services.engine import system_info as engine_system_info
 
 DPKG_OUTPUT = (
     "altastor-backup-mongodb-config 8.0.26+4\n"
@@ -19,8 +19,8 @@ DPKG_OUTPUT = (
 
 class ProductVersionTests(unittest.TestCase):
     def setUp(self) -> None:
-        abr_v41.product_version.cache_clear()
-        self.addCleanup(abr_v41.product_version.cache_clear)
+        engine_system_info.product_version.cache_clear()
+        self.addCleanup(engine_system_info.product_version.cache_clear)
 
     @staticmethod
     def _dpkg(output: str):
@@ -28,12 +28,12 @@ class ProductVersionTests(unittest.TestCase):
 
     def test_the_installed_server_package_names_the_version(self) -> None:
         with self._dpkg(DPKG_OUTPUT):
-            self.assertEqual(abr_v41.product_version(), "26.11~pre+58.g56b5e7f8a40f")
+            self.assertEqual(engine_system_info.product_version(), "26.11~pre+58.g56b5e7f8a40f")
 
     def test_the_other_altastor_packages_are_read_too(self) -> None:
         with self._dpkg(DPKG_OUTPUT):
             self.assertEqual(
-                abr_v41.installed_package_versions(),
+                engine_system_info.installed_package_versions(),
                 {
                     "altastor-backup-mongodb-config": "8.0.26+4",
                     "altastor-backup-server": "26.11~pre+58.g56b5e7f8a40f",
@@ -43,27 +43,27 @@ class ProductVersionTests(unittest.TestCase):
 
     def test_a_server_that_runs_from_no_package_falls_back_to_the_release_line(self) -> None:
         with self._dpkg(""):
-            self.assertEqual(abr_v41.product_version(), abr_v41.PRODUCT_VERSION)
+            self.assertEqual(engine_system_info.product_version(), engine_system_info.PRODUCT_VERSION)
 
     def test_a_host_without_dpkg_falls_back_to_the_release_line(self) -> None:
         with patch.object(system_info, "run_capped", side_effect=FileNotFoundError("dpkg-query")):
-            self.assertEqual(abr_v41.product_version(), abr_v41.PRODUCT_VERSION)
+            self.assertEqual(engine_system_info.product_version(), engine_system_info.PRODUCT_VERSION)
 
     def test_binary_output_is_decoded(self) -> None:
         with self._dpkg(DPKG_OUTPUT.encode("utf-8")):
-            self.assertEqual(abr_v41.product_version(), "26.11~pre+58.g56b5e7f8a40f")
+            self.assertEqual(engine_system_info.product_version(), "26.11~pre+58.g56b5e7f8a40f")
 
     def test_the_version_is_read_once(self) -> None:
         with self._dpkg(DPKG_OUTPUT) as dpkg:
-            abr_v41.product_version()
-            abr_v41.product_version()
+            engine_system_info.product_version()
+            engine_system_info.product_version()
 
         self.assertEqual(dpkg.call_count, 1)
 
     def test_the_cli_the_about_tab_and_the_catalog_snapshot_all_say_the_same(self) -> None:
         with self._dpkg(DPKG_OUTPUT):
-            reported = abr_v41.system_version()["version"]
-            about = abr_v41.system_info()["version"]
+            reported = engine_system_info.system_version()["version"]
+            about = engine_system_info.system_info()["version"]
 
         self.assertEqual(reported, "26.11~pre+58.g56b5e7f8a40f")
         self.assertEqual(about, reported)
@@ -72,7 +72,7 @@ class ProductVersionTests(unittest.TestCase):
         from python.srv.services import support_bundle_service
 
         with self._dpkg(DPKG_OUTPUT):
-            manifest_version = abr_v41.product_version()
+            manifest_version = engine_system_info.product_version()
             with patch.object(support_bundle_service, "_run_tool", return_value=DPKG_OUTPUT):
                 bundle_packages = support_bundle_service._package_versions()
 

@@ -10,8 +10,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
-from python.srv.services import abr_v41
-from python.srv.services.engine import chain_deletion, job_records
+from python.srv.services.engine import (
+    chain_deletion,
+    chain_retention,
+    constants,
+    job_records,
+    point_records,
+)
+from python.srv.services.engine import chain_deletion as engine_chain_deletion
 
 OLD = "2020-01-01T00:00:00+00:00"
 NEW = "2099-01-01T00:00:00+00:00"
@@ -44,7 +50,7 @@ class EmptiedFoldersTests(unittest.TestCase):
         session = self.root / chain / point_id
         session.mkdir(parents=True)
         (session / "manifest.json").write_text("{}", encoding="utf-8")
-        point = abr_v41.normalize_backup_point(
+        point = point_records.normalize_backup_point(
             {
                 "id": point_id,
                 "job_id": "job-1",
@@ -61,7 +67,7 @@ class EmptiedFoldersTests(unittest.TestCase):
         return point
 
     def _retention(self, **kwargs) -> None:
-        abr_v41.apply_retention_to_chain(self.job, vm_id="vm-1", repository_id="repo-1", **kwargs)
+        chain_retention.apply_retention_to_chain(self.job, vm_id="vm-1", repository_id="repo-1", **kwargs)
 
     def test_retention_removes_a_by_name_folder_its_last_session_left_empty(self) -> None:
         self._point("old-full", "web01")
@@ -121,10 +127,10 @@ class EmptiedFoldersTests(unittest.TestCase):
         removing.assert_not_called()
 
     def test_the_sweep_of_points_waiting_for_deletion_removes_the_folder_it_empties(self) -> None:
-        self._point("old-full", "web01", status=abr_v41.POINT_DELETING, immutability_expires_at=OLD)
+        self._point("old-full", "web01", status=constants.POINT_DELETING, immutability_expires_at=OLD)
         self._point("new-full", "job-1/vm-1", created_at=NEW)
 
-        self.assertEqual(abr_v41.retry_pending_deletions(), 1)
+        self.assertEqual(engine_chain_deletion.retry_pending_deletions(), 1)
 
         self.assertFalse((self.root / "web01").exists())
         self.assertTrue((self.root / "job-1" / "vm-1" / "new-full").is_dir())
@@ -134,7 +140,7 @@ class EmptiedFoldersTests(unittest.TestCase):
         self._point("old-incr", "web01", parent="old-full", chain_id="chain-1")
         self._point("new-full", "job-1/vm-1", created_at=NEW, chain_id="chain-1")
 
-        abr_v41.delete_backup_chain("chain-1", segment_id="old-full", permanently=True)
+        engine_chain_deletion.delete_backup_chain("chain-1", segment_id="old-full", permanently=True)
 
         self.assertFalse((self.root / "web01").exists())
         self.assertTrue((self.root / "job-1" / "vm-1" / "new-full").is_dir())

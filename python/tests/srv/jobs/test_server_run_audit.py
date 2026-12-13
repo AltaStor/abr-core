@@ -9,8 +9,15 @@ from unittest.mock import patch
 
 from python.srv.core.job_scheduler import JobScheduler
 from python.srv.core.mongo_db_wrapper import AUDIT_RECORDS, JOBS, TASKS
-from python.srv.services import abr_v41, audit_service, backup_copy, replication_service
-from python.srv.services.engine import chain_verify
+from python.srv.services import audit_service, backup_copy
+from python.srv.services.engine import (
+    chain_verify,
+    job_records,
+    job_start,
+    point_records,
+    replication_session,
+)
+from python.srv.services.engine import chain_verify as engine_chain_verify
 from python.tests.srv.backup import test_verify_marks
 from python.tests.srv.jobs import (
     test_backup_copy,
@@ -56,7 +63,7 @@ class ScheduledBackupAuditTests(_Audit):
 
     def due_job(self, *vm_ids: str, schedule_key: str = "schedule", next_key: str = "next_incremental_run_at") -> None:
         self._register_vm_resources(*vm_ids)
-        JOBS["job-1"] = abr_v41.normalize_job_record(
+        JOBS["job-1"] = job_records.normalize_job_record(
             {
                 "id": "job-1",
                 "name": "Nightly",
@@ -162,7 +169,7 @@ class CopyRunAuditTests(_Audit, test_backup_copy._Catalog):
     def test_a_manual_copy_start_is_not_recorded_again_as_the_server(self) -> None:
         job = self._copy_job()
 
-        abr_v41.start_job_record(job["id"])
+        job_start.start_job_record(job["id"])
 
         self.assertEqual(self.copy_records(job), [])
 
@@ -225,7 +232,7 @@ class ReplicationRunAuditTests(_Audit, test_replication_triggers._Triggers):
         )
 
     def test_a_replication_after_its_source_is_audited_with_that_trigger(self) -> None:
-        replication_service.on_session_finished(self._backup_session("b-1", "completed"))
+        replication_session.on_backup_session_finished(self._backup_session("b-1", "completed"))
 
         [session] = self._dispatch()
 
@@ -243,12 +250,12 @@ class ScheduledVerifyAuditTests(_Audit, test_verify_marks._Catalog):
         with patch.object(chain_verify.threading, "Thread", test_verify_marks._ImmediateThread), patch.object(
             chain_verify, "_run_verify_session", return_value={"result": "valid"}
         ):
-            return abr_v41.run_job_verify("job-1")
+            return engine_chain_verify.run_job_verify("job-1")
 
     def test_every_session_of_a_scheduled_verify_is_audited_as_a_backup_verify(self) -> None:
         self.chain()
         other = {key: value for key, value in test_verify_marks._point("other-full", parent=None, day=7).items() if key != "chain_id"}
-        self.store(abr_v41.normalize_backup_point({**other, "vm_id": "vm-2", "vm_name": "VM-2"}))
+        self.store(point_records.normalize_backup_point({**other, "vm_id": "vm-2", "vm_name": "VM-2"}))
 
         run = self.run_verify()
 

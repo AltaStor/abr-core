@@ -9,7 +9,6 @@ from typing import Any, Literal
 from python.srv.core.mongo_db_wrapper import BACKUPS, catalog_records
 from python.srv.core.storage_tool import normalize_immutability_retention_scope
 
-
 RequestedBackupMode = Literal["auto", "full"]
 EffectiveBackupMode = Literal["full", "incremental"]
 
@@ -134,10 +133,10 @@ def next_full_due_at(job: dict[str, Any] | None, *, now: datetime) -> datetime |
     schedule = (job or {}).get("active_full_schedule")
     if not isinstance(schedule, dict) or not bool(schedule.get("enabled", True)):
         return None
-    from python.srv.services.abr_v41 import schedule_next_run
+    from python.srv.services.engine import schedules
 
     try:
-        due = schedule_next_run(schedule, after=now)
+        due = schedules.schedule_next_run(schedule, after=now)
     except Exception:
         return None
     return due if due.tzinfo else due.replace(tzinfo=timezone.utc)

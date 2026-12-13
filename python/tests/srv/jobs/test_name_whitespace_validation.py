@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import tempfile
 import unittest
-from unittest.mock import patch
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
@@ -16,8 +16,13 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    inventory_admin,
+    job_admin,
+    job_create,
+    repository_admin,
+)
 
 SURROUNDING_WHITESPACE_NAMES = [
     " aqajob",
@@ -54,7 +59,7 @@ class NameWhitespaceValidationTests(unittest.TestCase):
             "metadata": {"server": "nas.example", "share": "backups", "username": "NAS\\backup", "password": "secret"},
             "path": tempfile.mkdtemp(),
         }
-        self.inventory = abr_v41.create_inventory_record(
+        self.inventory = inventory_admin.create_inventory_record(
             {
                 "name": "vcenter-main",
                 "type": "hyper-v",
@@ -75,7 +80,7 @@ class NameWhitespaceValidationTests(unittest.TestCase):
         self._address = iter(f"10.0.0.{octet}" for octet in range(1, 250))
 
     def _create_inventory(self, name: str) -> dict[str, object]:
-        return abr_v41.create_inventory_record(
+        return inventory_admin.create_inventory_record(
             {
                 "name": name,
                 "type": "hyper-v",
@@ -86,12 +91,12 @@ class NameWhitespaceValidationTests(unittest.TestCase):
         )
 
     def _create_repository(self, name: str) -> dict[str, object]:
-        return abr_v41.create_repository_record(
+        return repository_admin.create_repository_record(
             {"name": name, "type": "local", "path": tempfile.mkdtemp()}
         )
 
     def _create_job(self, name: str) -> dict[str, object]:
-        return abr_v41.create_backup_job(
+        return job_create.create_backup_job(
             {
                 "name": name,
                 "vms": ["web-01"],
@@ -149,7 +154,7 @@ class NameWhitespaceValidationTests(unittest.TestCase):
         for name in SURROUNDING_WHITESPACE_NAMES:
             with self.subTest(name=name):
                 with self.assertRaises(ApiError) as ctx:
-                    abr_v41.create_copy_job(
+                    job_create.create_copy_job(
                         {
                             "name": name,
                             "source_job_id": source["id"],
@@ -166,19 +171,19 @@ class NameWhitespaceValidationTests(unittest.TestCase):
         job = self._create_job("job-base")
         editors = {
             "inventory": (
-                lambda name: abr_v41.edit_inventory_record(
+                lambda name: inventory_admin.edit_inventory_record(
                     inventory["id"], {"name": name}
                 ),
                 "invalid_inventory",
             ),
             "repository": (
-                lambda name: abr_v41.edit_repository_record(
+                lambda name: repository_admin.edit_repository_record(
                     repository["id"], {"name": name}
                 ),
                 "invalid_repository",
             ),
             "job": (
-                lambda name: abr_v41.edit_job_record(job["id"], {"name": name}),
+                lambda name: job_admin.edit_job_record(job["id"], {"name": name}),
                 "invalid_job",
             ),
         }
@@ -195,19 +200,19 @@ class NameWhitespaceValidationTests(unittest.TestCase):
         repository = self._create_repository("repository-base")
         job = self._create_job("job-base")
         self.assertEqual(
-            abr_v41.edit_inventory_record(inventory["id"], {"name": "inventory next"})[
+            inventory_admin.edit_inventory_record(inventory["id"], {"name": "inventory next"})[
                 "name"
             ],
             "inventory next",
         )
         self.assertEqual(
-            abr_v41.edit_repository_record(
+            repository_admin.edit_repository_record(
                 repository["id"], {"name": "repository next"}
             )["name"],
             "repository next",
         )
         self.assertEqual(
-            abr_v41.edit_job_record(job["id"], {"name": "job next"})["name"],
+            job_admin.edit_job_record(job["id"], {"name": "job next"})["name"],
             "job next",
         )
 

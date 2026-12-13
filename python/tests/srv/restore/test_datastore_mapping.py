@@ -7,9 +7,10 @@ import unittest
 from unittest.mock import patch
 
 from python.srv.plugins.vcenter import vcenter_restore
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import restore_request, restore_targets
+from python.srv.services.engine import restore_request as engine_restore_request
+from python.srv.services.engine import restore_targets as engine_restore_targets
 
 
 def _disk(name: str, datastore: str, *, capacity_bytes: int = 10 * 1024**3) -> dict[str, object]:
@@ -29,29 +30,29 @@ def _datastore(name: str, free_bytes: int | None = 10 * 1024**4) -> dict[str, ob
 
 class RestoreDatastoreMapParsingTests(unittest.TestCase):
     def test_a_cli_style_pair_is_accepted(self) -> None:
-        self.assertEqual(abr_v41._parse_restore_datastore_map(["ssd=sata"]), {"ssd": "sata"})
+        self.assertEqual(engine_restore_request._parse_restore_datastore_map(["ssd=sata"]), {"ssd": "sata"})
 
     def test_a_colon_is_accepted_like_the_network_map(self) -> None:
-        self.assertEqual(abr_v41._parse_restore_datastore_map(["ssd:sata"]), {"ssd": "sata"})
+        self.assertEqual(engine_restore_request._parse_restore_datastore_map(["ssd:sata"]), {"ssd": "sata"})
 
     def test_the_web_ui_object_form_is_accepted(self) -> None:
         self.assertEqual(
-            abr_v41._parse_restore_datastore_map([{"source_datastore": "ssd", "target_datastore": "sata"}]),
+            engine_restore_request._parse_restore_datastore_map([{"source_datastore": "ssd", "target_datastore": "sata"}]),
             {"ssd": "sata"},
         )
 
     def test_nothing_maps_to_an_empty_selection(self) -> None:
-        self.assertEqual(abr_v41._parse_restore_datastore_map(None), {})
-        self.assertEqual(abr_v41._parse_restore_datastore_map([]), {})
+        self.assertEqual(engine_restore_request._parse_restore_datastore_map(None), {})
+        self.assertEqual(engine_restore_request._parse_restore_datastore_map([]), {})
 
     def test_a_pair_without_a_separator_is_rejected(self) -> None:
         with self.assertRaises(ApiError) as error:
-            abr_v41._parse_restore_datastore_map(["ssd-only"])
+            engine_restore_request._parse_restore_datastore_map(["ssd-only"])
         self.assertIn("<source>=<target>", error.exception.message)
 
     def test_a_pair_with_an_empty_side_is_rejected(self) -> None:
         with self.assertRaises(ApiError):
-            abr_v41._parse_restore_datastore_map(["=sata"])
+            engine_restore_request._parse_restore_datastore_map(["=sata"])
 
 
 class RestoreDatastorePlacementTests(unittest.TestCase):
@@ -64,7 +65,7 @@ class RestoreDatastorePlacementTests(unittest.TestCase):
 
     def _resolve(self, requested, restore_mode="new_vm", default="restore-target"):
         with patch.object(restore_targets, "_resolve_restore_target_datastore", side_effect=lambda _i, name, host: _datastore(name)):
-            return abr_v41._resolve_restore_datastore_placement(
+            return engine_restore_request._resolve_restore_datastore_placement(
                 self.source_vm,
                 inventory_id="inv",
                 host=self.host,
@@ -104,10 +105,10 @@ class RestoreDatastorePlacementTests(unittest.TestCase):
 class RestoreDatastoreCapacityTests(unittest.TestCase):
     def test_only_the_disks_landing_on_a_datastore_count_against_it(self) -> None:
         small = _datastore("sata-restore", free_bytes=15 * 1024**3)
-        abr_v41._ensure_restore_target_capacity([_disk("disk-1", "ssd-fast")], small, "new_vm", None)
+        engine_restore_targets._ensure_restore_target_capacity([_disk("disk-1", "ssd-fast")], small, "new_vm", None)
 
         with self.assertRaises(ApiError) as error:
-            abr_v41._ensure_restore_target_capacity(
+            engine_restore_targets._ensure_restore_target_capacity(
                 [_disk("disk-2", "sata-bulk"), _disk("disk-3", "sata-bulk")], small, "new_vm", None
             )
         self.assertEqual(error.exception.code, "insufficient_datastore_space")
@@ -116,7 +117,7 @@ class RestoreDatastoreCapacityTests(unittest.TestCase):
         small = _datastore("sata-restore", free_bytes=15 * 1024**3)
 
         with self.assertRaises(ApiError) as error:
-            abr_v41._ensure_restore_target_capacity(
+            engine_restore_targets._ensure_restore_target_capacity(
                 [_disk("disk-2", "sata-bulk"), _disk("disk-3", "sata-bulk")], small, "new_vm", None
             )
 
@@ -133,7 +134,7 @@ class InPlaceCapacityTests(unittest.TestCase):
         roomy = _datastore("ssd-fast", free_bytes=15 * 1024**3)
 
         with self.assertRaises(ApiError) as error:
-            abr_v41._ensure_restore_target_capacity([_disk("disk-1", "ssd-fast")], roomy, "in_place", None)
+            engine_restore_targets._ensure_restore_target_capacity([_disk("disk-1", "ssd-fast")], roomy, "in_place", None)
 
         self.assertEqual(error.exception.details["required_bytes"], 20 * 1024**3)
         self.assertIn("needs room for a full second copy", error.exception.message)
@@ -141,7 +142,7 @@ class InPlaceCapacityTests(unittest.TestCase):
     def test_an_in_place_restore_that_removes_the_original_first_needs_room_for_the_disks_once(self) -> None:
         roomy = _datastore("local-lvm", free_bytes=15 * 1024**3)
 
-        abr_v41._ensure_restore_target_capacity(
+        engine_restore_targets._ensure_restore_target_capacity(
             [_disk("disk-1", "local-lvm")], roomy, "in_place", None, original_removed_first=True
         )
 
@@ -149,7 +150,7 @@ class InPlaceCapacityTests(unittest.TestCase):
         small = _datastore("local-lvm", free_bytes=8 * 1024**3)
 
         with self.assertRaises(ApiError) as error:
-            abr_v41._ensure_restore_target_capacity(
+            engine_restore_targets._ensure_restore_target_capacity(
                 [_disk("disk-1", "local-lvm")], small, "in_place", None, original_removed_first=True
             )
 
@@ -162,32 +163,32 @@ class InPlaceCapacityTests(unittest.TestCase):
 
 class RestoreMappingConflictTests(unittest.TestCase):
     def test_a_datastore_mapped_twice_to_the_same_target_is_accepted(self) -> None:
-        self.assertEqual(abr_v41._parse_restore_datastore_map(["ssd=sata", "ssd=sata"]), {"ssd": "sata"})
+        self.assertEqual(engine_restore_request._parse_restore_datastore_map(["ssd=sata", "ssd=sata"]), {"ssd": "sata"})
 
     def test_a_datastore_mapped_twice_to_different_targets_is_refused(self) -> None:
         with self.assertRaises(ApiError) as error:
-            abr_v41._parse_restore_datastore_map(["ssd=sata", "ssd=nvme"])
+            engine_restore_request._parse_restore_datastore_map(["ssd=sata", "ssd=nvme"])
         self.assertIn("--datastore-map", error.exception.message)
         self.assertIn("different targets", error.exception.message)
 
     def test_a_network_mapped_twice_to_different_targets_is_refused(self) -> None:
         with self.assertRaises(ApiError) as error:
-            abr_v41._parse_restore_network_map(["VM Network=DMZ", "VM Network=Storage"])
+            engine_restore_request._parse_restore_network_map(["VM Network=DMZ", "VM Network=Storage"])
         self.assertIn("--network-map", error.exception.message)
 
     def test_networks_that_differ_only_in_letter_case_are_two_sources(self) -> None:
         self.assertEqual(
-            abr_v41._parse_restore_network_map(["DMZ=Recovery", "dmz=Isolated"]),
+            engine_restore_request._parse_restore_network_map(["DMZ=Recovery", "dmz=Isolated"]),
             {"DMZ": "Recovery", "dmz": "Isolated"},
         )
 
     def test_a_network_mapped_twice_with_the_same_spelling_still_conflicts(self) -> None:
         with self.assertRaises(ApiError):
-            abr_v41._parse_restore_network_map(["DMZ=Recovery", "DMZ=Isolated"])
+            engine_restore_request._parse_restore_network_map(["DMZ=Recovery", "DMZ=Isolated"])
 
     def test_the_same_source_in_different_letter_case_still_conflicts(self) -> None:
         with self.assertRaises(ApiError):
-            abr_v41._parse_restore_datastore_map(["ssd=sata", "SSD=nvme"])
+            engine_restore_request._parse_restore_datastore_map(["ssd=sata", "SSD=nvme"])
 
 
 class RestoreDiskPlacementTests(unittest.TestCase):
@@ -203,7 +204,7 @@ class RestoreDiskPlacementTests(unittest.TestCase):
 
     def _resolve(self, requested, restore_mode="new_vm"):
         with patch.object(restore_targets, "_resolve_restore_target_datastore", side_effect=lambda _i, name, host: _datastore(name)):
-            return abr_v41._resolve_restore_disk_placement(
+            return engine_restore_request._resolve_restore_disk_placement(
                 self.source_vm,
                 inventory_id="inv",
                 host=self.host,
@@ -257,17 +258,17 @@ class RestoreDiskPlacementTests(unittest.TestCase):
         disks = self.source_vm["disks"]
         placement = {"ssd-fast": "sata-restore"}
         self.assertEqual(
-            abr_v41._restore_disk_target_name(disks[0], 1, {2: "nvme"}, placement, "restore-target"),
+            engine_restore_request._restore_disk_target_name(disks[0], 1, {2: "nvme"}, placement, "restore-target"),
             "sata-restore",
         )
         self.assertEqual(
-            abr_v41._restore_disk_target_name(disks[1], 2, {2: "nvme"}, placement, "restore-target"),
+            engine_restore_request._restore_disk_target_name(disks[1], 2, {2: "nvme"}, placement, "restore-target"),
             "nvme",
         )
 
     def test_without_either_the_default_datastore_is_used(self) -> None:
         self.assertEqual(
-            abr_v41._restore_disk_target_name(self.source_vm["disks"][0], 1, {}, {}, "restore-target"),
+            engine_restore_request._restore_disk_target_name(self.source_vm["disks"][0], 1, {}, {}, "restore-target"),
             "restore-target",
         )
 
@@ -288,7 +289,7 @@ class RestoreNicNetworkPlacementTests(unittest.TestCase):
             "_resolve_restore_target_network",
             side_effect=lambda _i, name, source_networks, host: {"id": f"inv::network::{name}", "name": name},
         ):
-            return abr_v41._resolve_restore_nic_network_mappings(
+            return engine_restore_request._resolve_restore_nic_network_mappings(
                 self.source_vm, inventory_id="inv", host=self.host, requested=requested
             )
 

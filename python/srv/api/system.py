@@ -6,7 +6,6 @@ from __future__ import annotations
 from fastapi import Body, Query, Request
 
 from python.srv.services import (
-    abr_v41,
     clock_guard,
     deleted_backups,
     history_retention,
@@ -15,14 +14,16 @@ from python.srv.services import (
     tls_certificate_service,
     vsphere_access,
 )
+from python.srv.services.engine import catalog_snapshots, server_time
+from python.srv.services.engine import system_info as engine_system_info
 
 from ._routing import build_router, register
 from .schemas import (
     CatalogRestoreRequest,
     CatalogRestoreResult,
-    ConfigBackupListResult,
     CatalogSnapshotRequest,
     CatalogSnapshotResult,
+    ConfigBackupListResult,
     HistorySettingsDTO,
     HistorySettingsRequest,
     RecycleBinSettingsDTO,
@@ -45,11 +46,11 @@ router = build_router("/system", tag="system")
 
 
 def system_version() -> SystemVersionDTO:
-    return abr_v41.system_version()
+    return engine_system_info.system_version()
 
 
 def system_info() -> SystemInfoDTO:
-    return abr_v41.system_info()
+    return engine_system_info.system_info()
 
 
 def system_health() -> SystemHealthDTO:
@@ -61,11 +62,11 @@ def system_health() -> SystemHealthDTO:
     branch on `status` alone; a non-200 from this endpoint means the API itself
     is unreachable, never that a dependency is.
     """
-    return abr_v41.system_health()
+    return engine_system_info.system_health()
 
 
 def system_clock() -> SystemClockDTO:
-    return {**clock_guard.status(), **abr_v41.server_timezone()}
+    return {**clock_guard.status(), **server_time.server_timezone()}
 
 
 def confirm_system_clock(request: Request) -> SystemClockDTO:
@@ -74,7 +75,7 @@ def confirm_system_clock(request: Request) -> SystemClockDTO:
     if audit is not None:
         audit.details["was_blocked"] = result["was_blocked"]
         audit.details["confirmed_time"] = result["server_time"]
-    return {**result, **abr_v41.server_timezone()}
+    return {**result, **server_time.server_timezone()}
 
 
 def system_logs(
@@ -104,13 +105,13 @@ def system_logs(
 def export_catalog_snapshot(
     payload: CatalogSnapshotRequest = Body(default_factory=CatalogSnapshotRequest),
 ) -> CatalogSnapshotResult:
-    return abr_v41.export_catalog_snapshot(unset_excluded(payload))
+    return catalog_snapshots.export_catalog_snapshot(unset_excluded(payload))
 
 
 def import_catalog_snapshot(
     payload: CatalogRestoreRequest = Body(default_factory=CatalogRestoreRequest),
 ) -> CatalogRestoreResult:
-    return abr_v41.import_catalog_snapshot(unset_excluded(payload))
+    return catalog_snapshots.import_catalog_snapshot(unset_excluded(payload))
 
 
 def list_config_backups(
@@ -118,7 +119,7 @@ def list_config_backups(
     repo_id: str | None = Query(default=None, description="The repository by ID"),
 ) -> ConfigBackupListResult:
     """The configuration backups in the root of a repository, current and previous, without their archives."""
-    return abr_v41.list_catalog_snapshots({"repo": repo, "repo_id": repo_id})
+    return catalog_snapshots.list_catalog_snapshots({"repo": repo, "repo_id": repo_id})
 
 
 def get_support_bundle() -> SupportBundleResult:

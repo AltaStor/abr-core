@@ -7,13 +7,14 @@ import unittest
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS
-from python.srv.services import abr_v41, session_lock
+from python.srv.services import session_lock
 from python.srv.services.engine import (
     chain_deletion,
     chain_retention,
     point_records,
     point_storage,
 )
+from python.srv.services.engine import point_records as engine_point_records
 from python.tests.srv.retention.test_min_fulls import MinFullsCase, _job, _point
 
 LOCKED = {"state": "locked", "locked_at": "2026-12-08T17:11:15+00:00", "items": 5, "seconds": 0.0}
@@ -21,7 +22,7 @@ LOCKED = {"state": "locked", "locked_at": "2026-12-08T17:11:15+00:00", "items": 
 
 class RetentionKeepsWhatOthersRecordedTests(MinFullsCase):
     def race(self, point_id: str):
-        apply_marks = abr_v41._apply_gfs_marks
+        apply_marks = engine_point_records._apply_gfs_marks
 
         def marks_while_the_lock_pass_records(points, gfs, **options):
             apply_marks(points, gfs, **options)

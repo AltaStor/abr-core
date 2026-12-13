@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from fastapi import Body, Query
 
-from python.srv.services import abr_v41
+from python.srv.services.engine import restore_listing, restore_start
 
 from ._routing import build_router, register
 from .schemas import (
@@ -26,7 +26,7 @@ def list_restore_vms(
         description="Only VMs backed up from the inventory with this name: the inventory's name, not its ID, matched whole and case-insensitively",
     ),
 ) -> RestoreVmList:
-    return {"items": abr_v41.restore_vm_list(inventory_name=inventory)}
+    return {"items": restore_listing.restore_vm_list(inventory_name=inventory)}
 
 
 def list_restore_point_catalog(
@@ -47,21 +47,21 @@ def list_restore_point_catalog(
         description="Only restore points this job wrote, a backup or a backup copy job: its ID, or its name matched whole and case-insensitively",
     ),
 ) -> RestorePointList:
-    return {"items": abr_v41.list_restore_points(vm=vm, backup_id=backup, inventory=inventory, job=job)}
+    return {"items": restore_listing.list_restore_points(vm=vm, backup_id=backup, inventory=inventory, job=job)}
 
 
 def list_restore_points(vm_id: str) -> RestorePointList:
-    return {"items": abr_v41.restore_point_list(vm_id)}
+    return {"items": restore_listing.restore_point_list(vm_id)}
 
 
 def get_restore_context(
     restore_point_id: str = Query(..., description="ID of the restore point to restore, as GET /restore/points lists it"),
 ) -> RestoreContextDTO:
-    return abr_v41.get_restore_context(restore_point_id)
+    return restore_listing.get_restore_context(restore_point_id)
 
 
 def start_restore(payload: StartRestoreRequest = Body(default_factory=StartRestoreRequest)) -> RestoreStartResult:
-    return abr_v41.restore_start(unset_excluded(payload))
+    return restore_start.restore_start(unset_excluded(payload))
 
 
 register(router, [

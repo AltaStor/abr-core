@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 import json
 import logging
 import time
@@ -11,17 +10,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ...core.disk_sizes import exact_capacity_bytes
-from ...core.subprocess_util import ProcessCancelled, run_capped
-from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, TASKS, catalog_records
-from ...core.task_executor import TaskStopRequested, cancel_requested
-from .disk_transport import (
-    SOAP,
-    VDDK,
-    describe_access,
-    describe_tool_environment,
-    parameters_library,
-    tool_environment,
-    transport_problem,
+from ...core.mongo_db_wrapper import (
+    BACKUPS,
+    REPOSITORIES,
+    TASKS,
+    catalog_records,
 )
 from ...core.storage_tool import (
     StorageToolError,
@@ -37,10 +30,22 @@ from ...core.storage_tool import (
     redact_disk_tool_command,
     run_disk_tool_process,
 )
+from ...core.subprocess_util import ProcessCancelled, run_capped
+from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...core.utils import utc_now
 from ...services import session_manifests
+from .disk_transport import (
+    SOAP,
+    VDDK,
+    describe_access,
+    describe_tool_environment,
+    parameters_library,
+    tool_environment,
+    transport_problem,
+)
 
 logger = logging.getLogger(__name__)
+from . import vcenter_inplace
 from .vcenter_backup import (
     VCenterBackupError,
     _build_vddk_args,
@@ -54,7 +59,6 @@ from .vcenter_backup import (
     _sanitize_name,
     _unexpected_data_mover_end,
 )
-from . import vcenter_inplace
 from .vcenter_disk_types import (
     DISK_PLACEMENT_FIELDS,
     VddkDiskType,
@@ -63,7 +67,6 @@ from .vcenter_disk_types import (
     normalize_disk_type_selection,
 )
 from .vcenter_hardware import nic_model_label
-
 
 _PLACEHOLDER_DISK_UUIDS = {"n/a", "none", "null", "unknown"}
 
@@ -212,9 +215,9 @@ def _settle_leftover(node: Any, record: dict[str, Any]) -> str | None:
             stored_result["staging_vm_id"] = ""
             stored["result"] = stored_result
         if outcome:
-            from ...services.abr_v41 import _append_task_log
+            from python.srv.services.engine import session_records
 
-            _append_task_log(stored, level="info", message=f"After the interruption: {outcome}", component="engine")
+            session_records._append_task_log(stored, level="info", message=f"After the interruption: {outcome}", component="engine")
 
     _update_finished_task(str(record.get("id") or ""), change)
     return outcome
@@ -1633,9 +1636,9 @@ def run_vcenter_restore(
                     _note_after_swap(progress_callback, "finalize", 87, "", swap_plan={}, staging_vm_id="", log_entry=False)
                     _finish_in_place(progress_callback, target_vm_name, kept_disks, selected_point_id, outcome)
                     try:
-                        from ...services.abr_v41 import schedule_inventory_discovery
+                        from python.srv.services.engine import inventory_admin
 
-                        schedule_inventory_discovery(str(task["hypervisor_id"]), force=True)
+                        inventory_admin.schedule_inventory_discovery(str(task["hypervisor_id"]), force=True)
                     except Exception:
                         logger.warning("Failed to schedule post-restore inventory rescan for hypervisor %s", task.get("hypervisor_id"), exc_info=True)
 

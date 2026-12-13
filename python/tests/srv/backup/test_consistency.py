@@ -19,9 +19,18 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import abr_v41, backup_catalog
+from python.srv.services import backup_catalog
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import inventory_admin
+from python.srv.services.engine import (
+    backup_tree,
+    inventory_admin,
+    job_admin,
+    job_create,
+    job_start,
+    restore_listing,
+    session_records,
+)
+from python.srv.services.engine import inventory_admin as engine_inventory_admin
 
 
 def _completed_backup(**result: object) -> dict:
@@ -77,8 +86,8 @@ class RestorePointConsistencyTests(_Stores):
             _completed_backup(consistency="crash_consistent", consistency_reason="quiesce_failed")
         )
 
-        chain_point = abr_v41.backup_chain_to_dto([record])["restore_points"][0]
-        listed = next(item for item in abr_v41.restore_point_list("vm-1") if item["id"] == record["id"])
+        chain_point = backup_tree.backup_chain_to_dto([record])["restore_points"][0]
+        listed = next(item for item in restore_listing.restore_point_list("vm-1") if item["id"] == record["id"])
 
         self.assertEqual(chain_point["consistency"], "crash_consistent")
         self.assertEqual(chain_point["consistency_reason"], "quiesce_failed")
@@ -90,7 +99,7 @@ class RestorePointConsistencyTests(_Stores):
         task = _completed_backup(consistency="quiesced", consistency_reason=None)
         TASKS[task["id"]] = task
 
-        session = abr_v41.get_session(task["id"])
+        session = session_records.get_session(task["id"])
 
         self.assertEqual(session["consistency"], "quiesced")
         self.assertIsNone(session["consistency_reason"])
@@ -114,7 +123,7 @@ class QuiesceFailureOptionTests(_Stores):
             "metadata": {"server": "nas.example", "share": "backups", "username": "NAS\\backup", "password": "secret"},
             "path": "/tmp/repo-1",
         }
-        inventory = abr_v41.create_inventory_record(
+        inventory = engine_inventory_admin.create_inventory_record(
             {"name": "hv", "type": "hyper-v", "address": "192.168.10.10", "username": "administrator", "password": "secret"}
         )
         RESOURCES_BY_HV[str(inventory["id"])] = {
@@ -126,7 +135,7 @@ class QuiesceFailureOptionTests(_Stores):
                 "discovered_at": datetime.now(timezone.utc).isoformat(),
             }
         }
-        return abr_v41.create_backup_job(
+        return job_create.create_backup_job(
             {
                 "name": "Nightly",
                 "vms": ["db-01"],
@@ -149,14 +158,14 @@ class QuiesceFailureOptionTests(_Stores):
         self.assertEqual(job["on_quiesce_failure"], "crash_consistent")
         self.assertEqual(JOBS[job["id"]]["task_parameters"]["on_quiesce_failure"], "crash_consistent")
 
-        edited = abr_v41.edit_job_record(job["id"], {"task_parameters": {"on_quiesce_failure": "fail"}})
+        edited = job_admin.edit_job_record(job["id"], {"task_parameters": {"on_quiesce_failure": "fail"}})
 
         self.assertEqual(edited["on_quiesce_failure"], "fail")
 
     def test_the_option_reaches_every_backup_session_of_the_job(self) -> None:
         job = self._job(on_quiesce_failure="crash_consistent")
 
-        started = abr_v41.start_job_record(job["id"])
+        started = job_start.start_job_record(job["id"])
 
         for item in started["items"]:
             self.assertEqual(TASKS[item["id"]]["parameters"]["on_quiesce_failure"], "crash_consistent")

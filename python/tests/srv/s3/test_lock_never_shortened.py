@@ -13,8 +13,8 @@ from python.srv.core import storage_tool
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
 from python.srv.core.storage_tool import StorageToolError, retention_till_text
 from python.srv.core.subprocess_util import CompletedProcess
-from python.srv.services import abr_v41
 from python.srv.services.engine import object_lock, server_time
+from python.srv.services.engine import object_lock as engine_object_lock
 
 MANIFEST_DATA_OBJECTS_ABSENT = (
     "Error: putObjectRetention: 'lab/p1/manifest.abrd': NoSuchKey: The specified key does not exist.\n"
@@ -265,7 +265,7 @@ class CatalogKeepsTheHeldDateTests(unittest.TestCase):
             patch.object(object_lock, "disk_tool_supports_retention_till", return_value=True),
             patch.object(object_lock, "apply_repository_immutability", return_value={"status": "ok"}) as apply,
         ):
-            result = abr_v41.apply_immutability_to_existing_backups("repo-1")
+            result = engine_object_lock.apply_immutability_to_existing_backups("repo-1")
 
         self.assertEqual(result["status"], "success")
         self.assertEqual({call.kwargs["retention_till"] for call in apply.call_args_list}, {"2026-10-25T00:00:00Z"})
@@ -274,7 +274,7 @@ class CatalogKeepsTheHeldDateTests(unittest.TestCase):
     def test_a_relocked_point_records_how_long_it_is_really_held(self) -> None:
         relocked = {"status": "ok", "relocked": True, "held_until": "2026-10-27T13:00:00Z"}
         with patch.object(object_lock, "apply_repository_immutability", return_value=relocked):
-            report = abr_v41.extend_segment_object_lock("segment-1", expires_at="2026-10-26T00:00:00+00:00")
+            report = engine_object_lock.extend_segment_object_lock("segment-1", expires_at="2026-10-26T00:00:00+00:00")
 
         self.assertEqual(report["extended_restore_points"], ["full"])
         self.assertEqual(BACKUPS["full"]["immutability_expires_at"], "2026-10-27T13:00:00+00:00")
@@ -287,7 +287,7 @@ class CatalogKeepsTheHeldDateTests(unittest.TestCase):
             {"status": "ok", "relocked": True, "held_until": "2026-10-28T13:00:00Z"},
         ]
         with patch.object(object_lock, "apply_repository_immutability", side_effect=results):
-            abr_v41.extend_segment_object_lock("segment-1", expires_at="2026-10-26T00:00:00+00:00")
+            engine_object_lock.extend_segment_object_lock("segment-1", expires_at="2026-10-26T00:00:00+00:00")
 
         self.assertEqual(BACKUPS["full"]["immutability_expires_at"], "2026-10-26T13:00:00+00:00")
 
@@ -299,14 +299,14 @@ class CatalogKeepsTheHeldDateTests(unittest.TestCase):
             {"status": "ok", "held_until": "2026-10-26T00:00:00Z"},
         ]
         with patch.object(object_lock, "apply_repository_immutability", side_effect=results):
-            abr_v41.extend_segment_object_lock("segment-1", expires_at="2026-10-26T00:00:00+00:00")
+            engine_object_lock.extend_segment_object_lock("segment-1", expires_at="2026-10-26T00:00:00+00:00")
 
         self.assertEqual(BACKUPS["full"]["immutability_expires_at"], "2026-10-26T00:00:00+00:00")
 
     def test_a_point_left_as_it_is_keeps_the_date_asked(self) -> None:
         kept = {"status": "ok", "held_longer": True, "relocked": False, "held_until": "2026-10-26T00:00:00+00:00"}
         with patch.object(object_lock, "apply_repository_immutability", return_value=kept):
-            abr_v41.extend_segment_object_lock("segment-1", expires_at="2026-10-26T00:00:00+00:00")
+            engine_object_lock.extend_segment_object_lock("segment-1", expires_at="2026-10-26T00:00:00+00:00")
 
         self.assertEqual(BACKUPS["full"]["immutability_expires_at"], "2026-10-26T00:00:00+00:00")
 

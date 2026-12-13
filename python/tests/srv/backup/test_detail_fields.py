@@ -20,9 +20,17 @@ except ModuleNotFoundError:
     from fastapi.testclient import TestClient
 
 from python.srv.backup_server import app
-from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, SESSIONS, USERS
+from python.srv.core.mongo_db_wrapper import (
+    BACKUPS,
+    HYPERVISORS,
+    JOBS,
+    REPOSITORIES,
+    SESSIONS,
+    USERS,
+)
 from python.srv.core.storage_tool import MetadataNotFound
-from python.srv.services import abr_v41, auth_service, backup_catalog
+from python.srv.services import auth_service, backup_catalog
+from python.srv.services.engine import backup_tree, chain_import, point_records
 
 BOOTSTRAP_ENV = {
     "ABR_BOOTSTRAP_ADMIN_USER": "admin",
@@ -102,15 +110,15 @@ class RegisterBackupFieldsTests(unittest.TestCase):
         task["result"]["skipped_disks"] = [skipped]
         record = backup_catalog.register_backup_from_completed_task(task)
         self.assertEqual(record["artifact"]["skipped_disks"], [skipped])
-        self.assertEqual(abr_v41.restore_point_to_dto(record)["skipped_disks"], [skipped])
-        self.assertEqual(abr_v41.backup_chain_to_dto([record])["restore_points"][0]["skipped_disks"], [skipped])
+        self.assertEqual(point_records.restore_point_to_dto(record)["skipped_disks"], [skipped])
+        self.assertEqual(backup_tree.backup_chain_to_dto([record])["restore_points"][0]["skipped_disks"], [skipped])
 
     def test_a_backup_that_left_nothing_out_records_no_skipped_disks(self) -> None:
         record = backup_catalog.register_backup_from_completed_task(_completed_backup_task())
         self.assertEqual(record["artifact"]["skipped_disks"], [])
-        self.assertEqual(abr_v41.restore_point_to_dto(record)["skipped_disks"], [])
-        self.assertEqual(abr_v41.restore_point_to_dto({"id": "legacy"})["skipped_disks"], [])
-        self.assertEqual(abr_v41.backup_chain_to_dto([record])["restore_points"][0]["skipped_disks"], [])
+        self.assertEqual(point_records.restore_point_to_dto(record)["skipped_disks"], [])
+        self.assertEqual(point_records.restore_point_to_dto({"id": "legacy"})["skipped_disks"], [])
+        self.assertEqual(backup_tree.backup_chain_to_dto([record])["restore_points"][0]["skipped_disks"], [])
 
     def test_a_backup_leaves_the_layout_of_its_job_record_as_it_is(self) -> None:
         for layout in ("by_id", "by_name"):
@@ -404,7 +412,7 @@ class BackupChainDtoFieldsTests(unittest.TestCase):
         BACKUPS.clear()
 
     def test_list_and_get_expose_compression_and_encryption_per_restore_point(self) -> None:
-        point = abr_v41.normalize_backup_point(
+        point = point_records.normalize_backup_point(
             {
                 "id": "rp-detail-1",
                 "job_id": "job-1",
@@ -418,13 +426,13 @@ class BackupChainDtoFieldsTests(unittest.TestCase):
         )
         BACKUPS[point["id"]] = point
 
-        [chain] = abr_v41.list_backup_chains()
+        [chain] = backup_tree.list_backup_chains()
         [restore_point] = chain["restore_points"]
         self.assertEqual(restore_point["compression_level"], 7)
         self.assertEqual(restore_point["encryption_enabled"], True)
         self.assertEqual(restore_point["size_bytes"], 4096)
 
-        fetched = abr_v41.get_backup_chain(chain["id"])
+        fetched = backup_tree.get_backup_chain(chain["id"])
         self.assertEqual(fetched["restore_points"][0]["compression_level"], 7)
 
 
@@ -453,21 +461,21 @@ class ImportBackupChainDetailFieldsTests(unittest.TestCase):
 
     def test_import_carries_compression_and_encryption_immediately(self) -> None:
         source = self._manifest_dir(vm_name="demo-vm", compression_level=6, encryption_enabled=True)
-        chain = abr_v41.import_backup_chain(path_value=source, repo_id="repo-import")
+        chain = chain_import.import_backup_chain(path_value=source, repo_id="repo-import")
         point = chain["restore_points"][0]
         self.assertEqual(point["compression_level"], 6)
         self.assertEqual(point["encryption_enabled"], True)
 
     def test_import_without_those_keys_in_the_manifest_stays_unknown(self) -> None:
         source = self._manifest_dir(vm_name="demo-vm")
-        chain = abr_v41.import_backup_chain(path_value=source, repo_id="repo-import")
+        chain = chain_import.import_backup_chain(path_value=source, repo_id="repo-import")
         point = chain["restore_points"][0]
         self.assertIsNone(point["compression_level"])
         self.assertEqual(point["encryption_enabled"], False)
 
     def test_import_ignores_a_non_numeric_compression_level(self) -> None:
         source = self._manifest_dir(vm_name="demo-vm", compression_level="not-a-number")
-        chain = abr_v41.import_backup_chain(path_value=source, repo_id="repo-import")
+        chain = chain_import.import_backup_chain(path_value=source, repo_id="repo-import")
         self.assertIsNone(chain["restore_points"][0]["compression_level"])
 
 
@@ -485,7 +493,7 @@ class BackupApiResponseTests(unittest.TestCase):
         login = self.client.post("/api/v1/auth/login", json={"name": "admin", "password": "Sup3rSecretPW"})
         self.headers = {"Authorization": f"Bearer {login.json()['token']}"}
 
-        point = abr_v41.normalize_backup_point(
+        point = point_records.normalize_backup_point(
             {
                 "id": "rp-api-1",
                 "job_id": "job-1",

@@ -18,13 +18,14 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services.abr_v41 import normalize_job_record, schedule_next_run
 from python.srv.services.engine import (
     job_records,
     repository_records,
+    schedules,
     server_time,
     session_records,
 )
+from python.srv.services.engine import job_records as engine_job_records
 
 KYIV = "Europe/Kyiv"
 NEW_YORK = "America/New_York"
@@ -89,11 +90,11 @@ class FallBackNightTests(unittest.TestCase):
         }
         if active_full_schedule is not None:
             JOBS[job_id]["active_full_schedule"] = active_full_schedule
-        normalized = normalize_job_record(JOBS[job_id])
+        normalized = engine_job_records.normalize_job_record(JOBS[job_id])
         if "next_incremental_run_at" not in overrides:
-            JOBS[job_id]["next_incremental_run_at"] = schedule_next_run(normalized["schedule"], after=self.clock).isoformat()
+            JOBS[job_id]["next_incremental_run_at"] = schedules.schedule_next_run(normalized["schedule"], after=self.clock).isoformat()
         if active_full_schedule is not None:
-            JOBS[job_id]["active_full_next_run_at"] = schedule_next_run(
+            JOBS[job_id]["active_full_next_run_at"] = schedules.schedule_next_run(
                 normalized["active_full_schedule"], after=self.clock
             ).isoformat()
 

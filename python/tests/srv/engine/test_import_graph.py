@@ -9,8 +9,7 @@ import unittest
 from python.tests.srv.engine import source_graph
 from python.tests.srv.engine.engine_layers import ENGINE_LAYERS, LAZY_BACK_EDGES
 
-REEXPORTS = ("python.srv.services.abr_v41", "python.srv.services.replication_service")
-ABR_V41_IMPORTERS = 140
+GONE_MODULES = ("python.srv.services.abr_v41", "python.srv.services.replication_service", "python.srv.services.internal")
 CONSTANT_NAME = re.compile(r"_?[A-Z][A-Z0-9_]*")
 REWRITE_HINT = (
     'when the change is intended, rewrite the list with: .venv/bin/python -c '
@@ -78,14 +77,6 @@ class ImportGraphTests(unittest.TestCase):
         stale = sorted(LAZY_BACK_EDGES - live)
         self.assertEqual(stale, [], "these lazy back edges are gone, take them off LAZY_BACK_EDGES in engine_layers.py")
 
-    def test_engine_modules_never_import_a_reexport_module(self) -> None:
-        reaching = sorted(
-            f"{edge.where()} imports {edge.target}; import the module that owns the name"
-            for edge in source_graph.import_edges()
-            if _engine_module(edge.source) is not None and edge.target in REEXPORTS
-        )
-        self.assertEqual(reaching, [], "\n".join(reaching))
-
     def test_engine_functions_are_reached_through_their_module(self) -> None:
         bound = []
         sources = {**source_graph.production_modules(), **source_graph.test_modules()}
@@ -99,19 +90,16 @@ class ImportGraphTests(unittest.TestCase):
                     )
         self.assertEqual(sorted(bound), [], "\n".join(sorted(bound)))
 
-    def test_fewer_files_import_abr_v41_over_time(self) -> None:
+    def test_the_forwarding_modules_are_gone_and_nothing_imports_them(self) -> None:
         sources = {**source_graph.production_modules(), **source_graph.test_modules()}
+        left = sorted(name for name in sources if name.startswith(GONE_MODULES))
         importers = sorted(
-            name
+            f"{source_graph.module_path(name)}:{line} imports {origin}"
             for name, path in sources.items()
-            if name != REEXPORTS[0]
-            and any(
-                (f"{origin}.{imported}" if imported else origin).startswith(REEXPORTS[0])
-                for origin, imported, _line, _lazy in source_graph.imported_modules(name, path)
-            )
+            for origin, imported, line, _lazy in source_graph.imported_modules(name, path)
+            if (f"{origin}.{imported}" if imported else origin).startswith(GONE_MODULES)
         )
-        self.assertLessEqual(len(importers), ABR_V41_IMPORTERS, "a new file imports abr_v41; import the engine module that owns the name")
-        self.assertEqual(len(importers), ABR_V41_IMPORTERS, f"fewer files import abr_v41 now: set ABR_V41_IMPORTERS to {len(importers)}")
+        self.assertEqual((left, importers), ([], []), "abr_v41, replication_service and internal/ are gone; import the engine module that owns the name")
 
 
 if __name__ == "__main__":

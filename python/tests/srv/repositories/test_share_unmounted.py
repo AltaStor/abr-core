@@ -11,14 +11,20 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
 from python.srv.plugins.vcenter import vcenter_backup
-from python.srv.services import abr_v41, share_mount
+from python.srv.services import share_mount
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import (
+    chain_deletion,
     chain_retention,
     point_records,
     point_storage,
+    repository_admin,
     repository_records,
+    restore_start,
 )
+from python.srv.services.engine import chain_retention as engine_chain_retention
+from python.srv.services.engine import point_records as engine_point_records
+from python.srv.services.engine import repository_records as engine_repository_records
 
 UNMOUNTED = (
     "The share \\\\nas.example.test\\backups of repository Shared is not mounted at /mnt/hv: it is a folder on this "
@@ -66,10 +72,10 @@ class UnmountedShareTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _chain_id(self) -> str:
-        return str(abr_v41.normalize_backup_point(BACKUPS["p1"])["chain_id"])
+        return str(engine_point_records.normalize_backup_point(BACKUPS["p1"])["chain_id"])
 
     def test_the_repository_is_unavailable_with_the_cause_and_no_local_capacity(self) -> None:
-        item = abr_v41.normalize_repository_record(REPOSITORIES["repo-1"])
+        item = engine_repository_records.normalize_repository_record(REPOSITORIES["repo-1"])
 
         self.assertEqual(item["status"], "unavailable")
         self.assertEqual(item["storage"]["error"], UNMOUNTED)
@@ -79,7 +85,7 @@ class UnmountedShareTests(unittest.TestCase):
     def test_a_mounted_share_stays_available(self) -> None:
         self.unmounted.return_value = None
 
-        item = abr_v41.normalize_repository_record(REPOSITORIES["repo-1"])
+        item = engine_repository_records.normalize_repository_record(REPOSITORIES["repo-1"])
 
         self.assertEqual(item["status"], "available")
         self.assertIsNotNone(item["capacity_bytes"])
@@ -90,7 +96,7 @@ class UnmountedShareTests(unittest.TestCase):
 
     def test_a_delete_is_refused_and_the_points_stay(self) -> None:
         with patch.object(point_storage, "_delete_backup_artifacts_from_point") as remove, self.assertRaises(ApiError) as caught:
-            abr_v41.delete_backup_chain(self._chain_id())
+            chain_deletion.delete_backup_chain(self._chain_id())
 
         self.assertEqual((caught.exception.status_code, caught.exception.code), (409, "repository_share_not_mounted"))
         self.assertEqual(caught.exception.message, UNMOUNTED)
@@ -98,8 +104,8 @@ class UnmountedShareTests(unittest.TestCase):
         self.assertIn("p1", BACKUPS)
 
     def test_retention_leaves_the_chain_and_names_the_cause(self) -> None:
-        with patch.object(point_storage, "_delete_backup_artifacts_from_point") as remove, self.assertLogs(abr_v41.LOGGER, "WARNING"):
-            result = abr_v41.run_job_retention("job-1")
+        with patch.object(point_storage, "_delete_backup_artifacts_from_point") as remove, self.assertLogs("python.srv.services.abr_v41", "WARNING"):
+            result = engine_chain_retention.run_job_retention("job-1")
 
         chain = result["chains"][0]
         self.assertEqual((chain["removed"], chain["skipped_reason"], chain["repository_unavailable"]), ([], UNMOUNTED, UNMOUNTED))
@@ -110,8 +116,8 @@ class UnmountedShareTests(unittest.TestCase):
     def test_points_waiting_for_deletion_wait_for_the_share(self) -> None:
         BACKUPS["p1"]["status"] = "deleting"
 
-        with patch.object(point_storage, "_delete_backup_artifacts_from_point") as remove, self.assertLogs(abr_v41.LOGGER, "WARNING"):
-            removed = abr_v41.retry_pending_deletions()
+        with patch.object(point_storage, "_delete_backup_artifacts_from_point") as remove, self.assertLogs("python.srv.services.abr_v41", "WARNING"):
+            removed = chain_deletion.retry_pending_deletions()
 
         self.assertEqual(removed, 0)
         remove.assert_not_called()
@@ -119,16 +125,16 @@ class UnmountedShareTests(unittest.TestCase):
 
     def test_a_rescan_does_not_mark_the_points_missing(self) -> None:
         with patch.object(chain_retention, "reconcile_repository_points") as reconcile, self.assertRaises(ApiError) as caught:
-            abr_v41.rescan_repository("repo-1")
+            repository_admin.rescan_repository("repo-1")
 
         self.assertEqual(caught.exception.code, "repository_share_not_mounted")
         reconcile.assert_not_called()
         self.assertEqual(BACKUPS["p1"]["status"], "available")
 
     def test_a_restore_is_refused(self) -> None:
-        point = abr_v41.normalize_backup_point(BACKUPS["p1"])
+        point = engine_point_records.normalize_backup_point(BACKUPS["p1"])
         with patch.object(point_records, "_resolve_restore_source_point", return_value=point), self.assertRaises(ApiError) as caught:
-            abr_v41.restore_start({"restore_point_id": "p1"})
+            restore_start.restore_start({"restore_point_id": "p1"})
 
         self.assertEqual(caught.exception.code, "repository_share_not_mounted")
 

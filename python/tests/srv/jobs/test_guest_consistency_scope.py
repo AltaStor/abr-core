@@ -16,8 +16,8 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import inventory_admin, job_admin, job_create
 
 FULL = {"type": "weekly", "days": ["sunday"], "time": "02:00"}
 STORES = (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS)
@@ -43,7 +43,7 @@ class GuestConsistencyScopeTests(unittest.TestCase):
         self.vcenter = self._inventory("vsphere", "vCenter", "10.0.0.2", "vm-vc", "vc-01")
 
     def _inventory(self, kind: str, name: str, address: str, vm_id: str, vm_name: str) -> dict:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {"name": name, "type": kind, "address": address, "username": "administrator", "password": "secret"}
         )
         RESOURCES_BY_HV[str(inventory["id"])] = {
@@ -61,7 +61,7 @@ class GuestConsistencyScopeTests(unittest.TestCase):
         payload = {"name": name, "vms": [vm], "inventory_id": inventory["id"], "repo_id": repo_id, "active_full_schedule": FULL}
         if parameters is not None:
             payload["task_parameters"] = parameters
-        return abr_v41.create_backup_job(payload)
+        return job_create.create_backup_job(payload)
 
     def _refused(self, call) -> ApiError:
         with self.assertRaises(ApiError) as caught:
@@ -78,7 +78,7 @@ class GuestConsistencyScopeTests(unittest.TestCase):
     def test_job_edit_refuses_it_on_a_vmware_job_and_keeps_the_job(self) -> None:
         job = self._create("vc", self.vcenter, "vc-01", "local")
 
-        error = self._refused(lambda: abr_v41.edit_job_record(job["id"], {"task_parameters": {"hyperv_consistency": "crash"}}))
+        error = self._refused(lambda: job_admin.edit_job_record(job["id"], {"task_parameters": {"hyperv_consistency": "crash"}}))
 
         self.assertEqual(error.status_code, 422)
         self.assertNotIn("hyperv_consistency", JOBS[job["id"]].get("task_parameters") or {})
@@ -87,9 +87,9 @@ class GuestConsistencyScopeTests(unittest.TestCase):
         job = self._create("vc", self.vcenter, "vc-01", "local")
         JOBS[job["id"]]["task_parameters"] = {"hyperv_consistency": "application"}
 
-        abr_v41.edit_job_record(job["id"], {"task_parameters": {"hyperv_consistency": "application", "compression_level": 5}})
-        abr_v41.edit_job_record(job["id"], {"task_parameters": {"compression_level": 4}})
-        error = self._refused(lambda: abr_v41.edit_job_record(job["id"], {"task_parameters": {"hyperv_consistency": "crash"}}))
+        job_admin.edit_job_record(job["id"], {"task_parameters": {"hyperv_consistency": "application", "compression_level": 5}})
+        job_admin.edit_job_record(job["id"], {"task_parameters": {"compression_level": 4}})
+        error = self._refused(lambda: job_admin.edit_job_record(job["id"], {"task_parameters": {"hyperv_consistency": "crash"}}))
 
         self.assertEqual(error.status_code, 422)
         self.assertEqual(JOBS[job["id"]]["task_parameters"]["compression_level"], 4)
@@ -99,7 +99,7 @@ class GuestConsistencyScopeTests(unittest.TestCase):
 
         self.assertEqual(JOBS[job["id"]]["task_parameters"]["hyperv_consistency"], "crash")
 
-        abr_v41.edit_job_record(job["id"], {"task_parameters": {"hyperv_consistency": "application"}})
+        job_admin.edit_job_record(job["id"], {"task_parameters": {"hyperv_consistency": "application"}})
 
         self.assertEqual(JOBS[job["id"]]["task_parameters"]["hyperv_consistency"], "application")
 

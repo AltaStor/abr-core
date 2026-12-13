@@ -4,34 +4,50 @@
 from __future__ import annotations
 
 import calendar
-from datetime import datetime, timedelta, timezone
 import logging
 import threading
 import time
-from uuid import uuid4
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .mongo_db_wrapper import CATALOG_LOCK, HYPERVISORS, JOBS, RESOURCES_BY_HV, TASKS, catalog_records, persist_job, persist_task
+from python.srv.plugins.vcenter import disk_transport
+from python.srv.services import (
+    audit_service,
+    clock_guard,
+    config_backups,
+    notification_detectors,
+)
+from python.srv.services.backup_copy import (
+    create_copy_sessions,
+    has_no_source_left,
+    missing_copy_sources,
+    no_source_left_message,
+)
+from python.srv.services.engine import (
+    chain_verify,
+    job_records,
+    job_start,
+    job_views,
+    replication_session,
+    replication_settings,
+    schedules,
+)
+
+from .mongo_db_wrapper import (
+    CATALOG_LOCK,
+    HYPERVISORS,
+    JOBS,
+    RESOURCES_BY_HV,
+    TASKS,
+    catalog_records,
+    persist_job,
+    persist_task,
+)
 from .server_defaults import env_int
 from .time_zones import load_zone
 from .utils import utc_now
-from python.srv.services import audit_service, clock_guard, config_backups, notification_detectors, replication_service
-from python.srv.services.backup_copy import create_copy_sessions, has_no_source_left, missing_copy_sources, no_source_left_message
-from python.srv.services.abr_v41 import (
-    execution_phases,
-    job_clock_anomalies,
-    job_run_record,
-    job_verify_running,
-    normalize_job_record,
-    resolve_job_execution,
-    schedule_latest_next_run,
-    run_job_verify,
-    schedule_next_run,
-    session_transport_parameters,
-    stored_slot_next_run,
-)
-from python.srv.plugins.vcenter import disk_transport
 
 logger = logging.getLogger(__name__)
 WEEKDAY_INDEX = {
@@ -173,10 +189,10 @@ class JobScheduler:
         if self._deletion_sweep is not None and self._deletion_sweep.is_alive():
             return
         self._deletion_sweep_at = now
-        from python.srv.services.abr_v41 import sweep_deletions
+        from python.srv.services.engine import chain_deletion
 
         self._deletion_sweep = threading.Thread(
-            target=sweep_deletions,
+            target=chain_deletion.sweep_deletions,
             name="pending-deletion-retry",
             daemon=True,
         )
@@ -234,7 +250,7 @@ class JobScheduler:
         jobs = sorted(catalog_records(JOBS), key=lambda item: str(item.get("created_at", "")))
         self._report_clock_anomalies(jobs)
         for job in jobs:
-            if str(job.get("job_type") or "") == replication_service.REPLICATION_JOB_TYPE:
+            if str(job.get("job_type") or "") == replication_settings.REPLICATION_JOB_TYPE:
                 self._dispatch_replication(job, now)
                 continue
             if config_backups.is_config_backup_job(job):
@@ -243,10 +259,10 @@ class JobScheduler:
             if not self._is_supported_backup_job(job):
                 continue
 
-            if self._has_pending_task(job, now) or job_verify_running(str(job["id"])):
+            if self._has_pending_task(job, now) or chain_verify.job_verify_running(str(job["id"])):
                 continue
 
-            normalized_job = normalize_job_record(job)
+            normalized_job = job_records.normalize_job_record(job)
             due_slots = self._due_slots(normalized_job, job, now)
             if not due_slots:
                 self._dispatch_due_verify(job, normalized_job, now)
@@ -288,7 +304,7 @@ class JobScheduler:
             job["last_session_id"] = tasks[-1]["id"]
             job["last_scheduled_at"] = tasks[-1]["created_at"]
             job["last_run_at"] = tasks[-1]["created_at"]
-            job["last_run"] = job_run_record(
+            job["last_run"] = job_records.job_run_record(
                 run_id, trigger="schedule", started_at=tasks[0]["created_at"], session_ids=[task["id"] for task in tasks]
             )
             job["updated_at"] = tasks[-1]["created_at"]
@@ -326,10 +342,10 @@ class JobScheduler:
             return
         with CATALOG_LOCK:
             fresh = dict(JOBS.get(job_id) or job)
-            fresh["verify_next_run_at"] = schedule_next_run(schedule, after=now).isoformat()
+            fresh["verify_next_run_at"] = schedules.schedule_next_run(schedule, after=now).isoformat()
             persist_job(fresh)
         try:
-            run = run_job_verify(job_id, trigger="schedule")
+            run = chain_verify.run_job_verify(job_id, trigger="schedule")
         except Exception:
             logger.exception("Job '%s' could not start its scheduled verify run", job_id)
             return
@@ -338,11 +354,11 @@ class JobScheduler:
 
     def _dispatch_replication(self, job: dict[str, Any], now: datetime) -> None:
         job_id = str(job["id"])
-        normalized_job = normalize_job_record(job)
-        request = replication_service.pending_request(normalized_job)
+        normalized_job = job_records.normalize_job_record(job)
+        request = replication_session.pending_request(normalized_job)
         if not normalized_job.get("enabled"):
             if request is not None:
-                replication_service.drop_request(job_id, "the replication job is disabled")
+                replication_session.drop_request(job_id, "the replication job is disabled")
             return
         if self._has_pending_task(job, now):
             return
@@ -351,7 +367,7 @@ class JobScheduler:
             return
         run_id = str(uuid4())
         trigger = "schedule" if due_slots else str(request.get("trigger") or "pending")
-        task = replication_service.create_replication_session(normalized_job, trigger=trigger, run_id=run_id)
+        task = replication_session.create_replication_session(normalized_job, trigger=trigger, run_id=run_id)
         with CATALOG_LOCK:
             fresh = dict(JOBS.get(job_id) or job)
             self._advance_due_slots(fresh, due_slots)
@@ -360,7 +376,7 @@ class JobScheduler:
                     "last_task_id": task["id"],
                     "last_session_id": task["id"],
                     "last_run_at": task["created_at"],
-                    "last_run": job_run_record(run_id, trigger=trigger, started_at=task["created_at"], session_ids=[task["id"]]),
+                    "last_run": job_records.job_run_record(run_id, trigger=trigger, started_at=task["created_at"], session_ids=[task["id"]]),
                     "updated_at": task["created_at"],
                     "last_scheduler_error": None,
                 }
@@ -379,7 +395,7 @@ class JobScheduler:
 
     def _dispatch_config_backup(self, job: dict[str, Any], now: datetime) -> None:
         job_id = str(job["id"])
-        normalized_job = normalize_job_record(job)
+        normalized_job = job_records.normalize_job_record(job)
         if not normalized_job.get("enabled") or self._has_pending_task(job, now):
             return
         if not self._schedule_can_fire(normalized_job.get("schedule")):
@@ -398,7 +414,7 @@ class JobScheduler:
                     "last_session_id": task["id"],
                     "last_run_at": task["created_at"],
                     "last_scheduled_at": task["created_at"],
-                    "last_run": job_run_record(run_id, trigger="schedule", started_at=task["created_at"], session_ids=[task["id"]]),
+                    "last_run": job_records.job_run_record(run_id, trigger="schedule", started_at=task["created_at"], session_ids=[task["id"]]),
                     "updated_at": task["created_at"],
                     "last_scheduler_error": None,
                 }
@@ -436,7 +452,7 @@ class JobScheduler:
     def _slot_next_run_at(
         self, job: dict[str, Any], schedule: dict[str, Any], next_run_key: str, now: datetime
     ) -> datetime | None:
-        stored = _parse_timestamp(stored_slot_next_run(job, next_run_key))
+        stored = _parse_timestamp(job_records.stored_slot_next_run(job, next_run_key))
         if stored is not None:
             return self._trusted_slot_next_run(job, schedule, next_run_key, stored, now)
         base = _parse_timestamp(job.get("last_scheduled_at")) or _parse_timestamp(job.get("created_at"))
@@ -464,7 +480,7 @@ class JobScheduler:
     ) -> datetime:
         try:
             soonest = self._compute_next_run_after(schedule, now)
-            latest = schedule_latest_next_run(schedule, until=now)
+            latest = schedules.schedule_latest_next_run(schedule, until=now)
         except ValueError:
             return stored
         if stored <= latest:
@@ -508,7 +524,7 @@ class JobScheduler:
         reported: dict[str, str] = {}
         for job in jobs:
             job_id = str(job.get("id") or "")
-            anomalies = job_clock_anomalies(job)
+            anomalies = job_views.job_clock_anomalies(job)
             if not job_id or not anomalies:
                 continue
             reported[job_id] = str(job.get("last_run_at") or "")
@@ -519,7 +535,7 @@ class JobScheduler:
         self._reported_clock_anomalies = reported
 
     def _is_supported_backup_job(self, job: dict[str, Any]) -> bool:
-        normalized_job = normalize_job_record(job)
+        normalized_job = job_records.normalize_job_record(job)
         if normalized_job.get("job_type") not in ("backup", "backup-copy"):
             return False
         if normalized_job.get("job_type") == "backup" and not normalized_job.get("inventory_id"):
@@ -610,7 +626,7 @@ class JobScheduler:
             base = base.replace(tzinfo=timezone.utc)
         else:
             base = base.astimezone(timezone.utc)
-        return schedule_next_run(schedule, after=base)
+        return schedules.schedule_next_run(schedule, after=base)
 
     def _resolve_running_task_timeout_seconds(self, job: dict[str, Any]) -> int:
         parameters = self._build_task_parameters(job)
@@ -700,7 +716,7 @@ class JobScheduler:
         return False
 
     def _resolve_task_targets(self, job: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
-        normalized_job = normalize_job_record(job)
+        normalized_job = job_records.normalize_job_record(job)
         hypervisor_id = str(normalized_job.get("inventory_id") or "")
         metadata = job.get("metadata")
         if not isinstance(metadata, dict):
@@ -765,7 +781,7 @@ class JobScheduler:
         requires_task_id: str | None = None,
     ) -> dict[str, Any]:
         # task_parameters lives at the top level of the job record (see
-        # create_backup_job/normalize_job_record in abr_v41.py) -- metadata is
+        # create_backup_job/normalize_job_record in engine/job_create.py and engine/job_records.py) -- metadata is
         # only a fallback for legacy records that predate that field moving
         # out of metadata. Checking metadata alone (the old behavior here)
         # meant every schedule-triggered task silently got parameters={},
@@ -801,7 +817,7 @@ class JobScheduler:
         )
         for key in disk_transport.SESSION_KEYS:
             parameters.pop(key, None)
-        parameters.update(session_transport_parameters(HYPERVISORS.get(str(job.get("inventory_id") or "")), job))
+        parameters.update(job_records.session_transport_parameters(HYPERVISORS.get(str(job.get("inventory_id") or "")), job))
         if requires_task_id:
             parameters["requires_task_id"] = requires_task_id
         return parameters
@@ -815,7 +831,7 @@ class JobScheduler:
 
         tasks: list[dict[str, Any]] = []
         for resource_type, resource_external_id, resource in resolved_targets:
-            execution_type, execution_reason = resolve_job_execution(
+            execution_type, execution_reason = job_start.resolve_job_execution(
                 job,
                 vm_id=resource_external_id,
                 force_full=False,
@@ -823,7 +839,7 @@ class JobScheduler:
             )
             vm_name = str(resource.get("name") or resource_external_id)
             requires_task_id: str | None = None
-            for phase_type, phase_reason in execution_phases(execution_type, execution_reason):
+            for phase_type, phase_reason in job_start.execution_phases(execution_type, execution_reason):
                 now = utc_now()
                 task = {
                     "id": str(uuid4()),

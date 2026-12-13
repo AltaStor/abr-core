@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from python.srv import services
 from python.srv.core.job_scheduler import JobScheduler
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
@@ -19,10 +20,20 @@ from python.srv.core.mongo_db_wrapper import (
     TASKS,
 )
 from python.srv.core.storage_tool import StorageToolError
-from python.srv.services import abr_v41, backup_copy, session_manifests
+from python.srv.services import backup_copy, session_manifests
 from python.srv.services.api_errors import ApiError
 from python.srv.services.backup_catalog import register_backup_from_completed_task
 from python.srv.services.backup_copy import BackupCopyError, BackupCopyValidationError
+from python.srv.services.engine import (
+    chain_retention,
+    job_admin,
+    job_create,
+    job_records,
+    job_start,
+    job_views,
+    point_records,
+    repository_admin,
+)
 
 FULL = {"type": "weekly", "days": ["sunday"], "time": "02:00"}
 VM = "vm-1"
@@ -44,7 +55,7 @@ class _Catalog(unittest.TestCase):
             "path": tempfile.mkdtemp(),
             "metadata": {"server": "nas.example", "share": "copies"},
         }
-        JOBS["nightly"] = abr_v41.normalize_job_record(
+        JOBS["nightly"] = job_records.normalize_job_record(
             {
                 "id": "nightly",
                 "name": "Nightly",
@@ -81,7 +92,7 @@ class _Catalog(unittest.TestCase):
             "artifact": {"disks": [{"index": 0, "abr_backup_name": "disk-0.vmdk", "abr_path": f"/r/{point_id}"}]},
         }
         point.update(extra)
-        BACKUPS[point_id] = abr_v41.normalize_backup_point(point)
+        BACKUPS[point_id] = point_records.normalize_backup_point(point)
         return BACKUPS[point_id]
 
     def _copy_job(self, **payload) -> dict:
@@ -93,7 +104,7 @@ class _Catalog(unittest.TestCase):
             "copy_mode": "periodic",
         }
         body.update(payload)
-        return abr_v41.create_backup_copy_job(body)
+        return job_create.create_backup_copy_job(body)
 
     def _copied(self, point_id: str, source_id: str, kind: str = "ActiveFull") -> dict:
         job = JOBS[self.copy["id"]]
@@ -120,7 +131,7 @@ class ImportedSourceTests(_Catalog):
 
     def test_a_source_repository_brings_its_imported_chain_and_the_plan_copies_it_whole(self) -> None:
         copy = self._copy_job(source_jobs=[], source_repositories=["Moved"])
-        job = abr_v41.normalize_job_record(JOBS[copy["id"]])
+        job = job_records.normalize_job_record(JOBS[copy["id"]])
 
         plan = backup_copy.plan_copy(job, VM)
 
@@ -131,7 +142,7 @@ class ImportedSourceTests(_Catalog):
         self._point("f1", "ActiveFull")
         copy = self._copy_job()
 
-        points = backup_copy.source_points(abr_v41.normalize_job_record(JOBS[copy["id"]]))
+        points = backup_copy.source_points(job_records.normalize_job_record(JOBS[copy["id"]]))
 
         self.assertEqual([point["id"] for point in points], ["f1"])
 
@@ -145,7 +156,7 @@ class CopyPlanTests(_Catalog):
         self.copy = self._copy_job()
 
     def _plan(self, **kwargs):
-        return backup_copy.plan_copy(abr_v41.normalize_job_record(JOBS[self.copy["id"]]), VM, **kwargs)
+        return backup_copy.plan_copy(job_records.normalize_job_record(JOBS[self.copy["id"]]), VM, **kwargs)
 
     def _ids(self, plan) -> list[str]:
         return [point["id"] for point in plan["points"]]
@@ -281,7 +292,7 @@ class SeveralJobsOfOneVmTests(_Catalog):
     def setUp(self) -> None:
         super().setUp()
         JOBS["nightly"]["created_at"] = "2026-01-01T00:00:00+00:00"
-        JOBS["weekly"] = abr_v41.normalize_job_record(
+        JOBS["weekly"] = job_records.normalize_job_record(
             {**JOBS["nightly"], "id": "weekly", "name": "Weekly", "created_at": "2026-02-01T00:00:00+00:00"}
         )
         self._point("n1", "ActiveFull")
@@ -289,7 +300,7 @@ class SeveralJobsOfOneVmTests(_Catalog):
 
     def _followed(self, **payload) -> tuple[str, str, list[str]]:
         self.copy = self._copy_job(**payload)
-        job = abr_v41.normalize_job_record(JOBS[self.copy["id"]])
+        job = job_records.normalize_job_record(JOBS[self.copy["id"]])
         plan = backup_copy.plan_copy(job, VM, requested_type="ActiveFull")
         followed, others = backup_copy.followed_source_job(job, VM)
         return plan["target"]["job_id"], followed, others
@@ -311,7 +322,7 @@ class SeveralJobsOfOneVmTests(_Catalog):
         self.copy = self._copy_job(source_jobs=None, source_repositories=["Source"])
         self._point("c1", "ActiveFull", job_id=self.copy["id"], repo="dst", copy_source={"job_id": "weekly", "repository_id": "src", "point_id": "w1"})
         self._point("n2", "Incremental")
-        job = abr_v41.normalize_job_record(JOBS[self.copy["id"]])
+        job = job_records.normalize_job_record(JOBS[self.copy["id"]])
 
         self.assertIsNone(backup_copy.plan_copy(job, VM))
         self.assertEqual(backup_copy.followed_source_job(job, VM), ("Weekly", ["Nightly"]))
@@ -320,7 +331,7 @@ class SeveralJobsOfOneVmTests(_Catalog):
         self.copy = self._copy_job(source_jobs=None, source_repositories=["Source"])
         self._point("c1", "ActiveFull", job_id=self.copy["id"], repo="dst", copy_source={"job_id": "weekly", "repository_id": "src", "point_id": "w1"})
         self._point("s1", "SyntheticFull", job_id=self.copy["id"], repo="dst")
-        job = abr_v41.normalize_job_record(JOBS[self.copy["id"]])
+        job = job_records.normalize_job_record(JOBS[self.copy["id"]])
 
         self.assertEqual(backup_copy.followed_source_job(job, VM), ("Weekly", ["Nightly"]))
         self.assertIsNone(backup_copy.plan_copy(job, VM))
@@ -464,16 +475,16 @@ class CopyJobSettingsTests(_Catalog):
     def test_an_edit_keeps_the_same_rules(self) -> None:
         job = self._copy_job()
 
-        error = self._refused(lambda: abr_v41.edit_job_record(job["id"], {"repo": "Source"}))
+        error = self._refused(lambda: job_admin.edit_job_record(job["id"], {"repo": "Source"}))
         self.assertEqual(error.code, "backup_copy_same_repository")
-        edited = abr_v41.edit_job_record(job["id"], {"copy_mode": "immediate", "retry_count": 1})
+        edited = job_admin.edit_job_record(job["id"], {"copy_mode": "immediate", "retry_count": 1})
         self.assertEqual(edited["backup_copy"]["copy_mode"], "immediate")
         self.assertEqual(edited["backup_copy"]["retry"]["count"], 1)
 
     def test_cloning_a_copy_job_keeps_its_copy_settings(self) -> None:
         job = self._copy_job(run_after_job="Nightly", retry_count=4)
 
-        clone = abr_v41.create_copy_job({"name": "Offsite copy 2", "source_id": job["id"]})
+        clone = job_create.create_copy_job({"name": "Offsite copy 2", "source_id": job["id"]})
 
         self.assertEqual(clone["job_type"], "backup-copy")
         self.assertEqual(clone["backup_copy"]["source_jobs"], job["backup_copy"]["source_jobs"])
@@ -494,7 +505,7 @@ class CopyCycleTests(_Catalog):
         return error.message
 
     def test_a_copy_job_cannot_copy_from_a_copy_job_that_copies_it(self) -> None:
-        message = self._cycle(lambda: abr_v41.edit_job_record(self.a["id"], {"source_jobs": ["C2"]}))
+        message = self._cycle(lambda: job_admin.edit_job_record(self.a["id"], {"source_jobs": ["C2"]}))
 
         self.assertIn("A backup copy job cannot copy its own restore points, also not through other jobs: A copies from C2; C2 copies from A", message)
         self.assertEqual(JOBS[self.a["id"]]["source_job_ids"], ["nightly"])
@@ -502,26 +513,26 @@ class CopyCycleTests(_Catalog):
     def test_a_longer_cycle_is_refused_and_named(self) -> None:
         self._copy_job(name="C3", source_jobs=["C2"], repo="Third")
 
-        message = self._cycle(lambda: abr_v41.edit_job_record(self.a["id"], {"source_jobs": ["C3"]}))
+        message = self._cycle(lambda: job_admin.edit_job_record(self.a["id"], {"source_jobs": ["C3"]}))
 
         self.assertIn("A copies from C3; C3 copies from C2; C2 copies from A", message)
 
     def test_a_cycle_through_a_source_repository_is_refused(self) -> None:
-        message = self._cycle(lambda: abr_v41.edit_job_record(self.a["id"], {"source_jobs": [], "source_repositories": ["Second"]}))
+        message = self._cycle(lambda: job_admin.edit_job_record(self.a["id"], {"source_jobs": [], "source_repositories": ["Second"]}))
 
         self.assertIn("A reads repository Second, which C2 writes to; C2 copies from A", message)
 
     def test_a_new_copy_job_that_closes_a_cycle_is_refused(self) -> None:
-        abr_v41.edit_job_record(self.a["id"], {"source_repositories": ["Fourth"]})
+        job_admin.edit_job_record(self.a["id"], {"source_repositories": ["Fourth"]})
 
         self._cycle(lambda: self._copy_job(name="C5", source_jobs=["A"], repo="Fourth"))
 
         self.assertNotIn("C5", [job.get("name") for job in JOBS.values()])
 
     def test_moving_a_copy_into_a_repository_its_source_reads_is_refused(self) -> None:
-        abr_v41.edit_job_record(self.a["id"], {"source_repositories": ["Fourth"]})
+        job_admin.edit_job_record(self.a["id"], {"source_repositories": ["Fourth"]})
 
-        message = self._cycle(lambda: abr_v41.edit_job_record(self.c2["id"], {"repo": "Fourth"}))
+        message = self._cycle(lambda: job_admin.edit_job_record(self.c2["id"], {"repo": "Fourth"}))
 
         self.assertIn("C2 copies from A; A reads repository Fourth, which C2 writes to", message)
         self.assertEqual(JOBS[self.c2["id"]]["repo_id"], "dst2")
@@ -529,15 +540,15 @@ class CopyCycleTests(_Catalog):
     def test_a_cycle_made_before_this_check_can_still_be_switched_off_and_broken(self) -> None:
         JOBS[self.a["id"]] = {**JOBS[self.a["id"]], "source_job_ids": [self.c2["id"]], "source_job_names": ["C2"]}
 
-        switched_off = abr_v41.edit_job_record(self.a["id"], {"enabled": False, "description": "stop the cycle"})
+        switched_off = job_admin.edit_job_record(self.a["id"], {"enabled": False, "description": "stop the cycle"})
         self.assertFalse(switched_off["enabled"])
-        self._cycle(lambda: abr_v41.edit_job_record(self.a["id"], {"source_jobs": ["C2", "Nightly"]}))
-        broken = abr_v41.edit_job_record(self.a["id"], {"source_jobs": ["Nightly"]})
+        self._cycle(lambda: job_admin.edit_job_record(self.a["id"], {"source_jobs": ["C2", "Nightly"]}))
+        broken = job_admin.edit_job_record(self.a["id"], {"source_jobs": ["Nightly"]})
         self.assertEqual(broken["backup_copy"]["source_jobs"], [{"id": "nightly", "name": "Nightly"}])
 
     def test_copies_of_copies_without_a_cycle_are_accepted(self) -> None:
         self._copy_job(name="C4", source_jobs=["A"], repo="Third")
-        edited = abr_v41.edit_job_record(self.c2["id"], {"source_repositories": ["Offsite"]})
+        edited = job_admin.edit_job_record(self.c2["id"], {"source_repositories": ["Offsite"]})
 
         self.assertEqual([item["name"] for item in edited["backup_copy"]["source_repositories"]], ["Offsite"])
 
@@ -552,8 +563,8 @@ class CopyRetentionTests(_Catalog):
         BACKUPS["c1"]["created_at"] = old.format(3)
         self._copied("c2", "i1")
 
-        with patch.object(abr_v41.clock_guard, "retention_block", return_value=None):
-            report = abr_v41.run_job_retention(self.copy["id"], dry_run=True)
+        with patch.object(services.clock_guard, "retention_block", return_value=None):
+            report = chain_retention.run_job_retention(self.copy["id"], dry_run=True)
 
         removed = [item["restore_point_id"] if isinstance(item, dict) else item for chain in report["chains"] for item in chain["removed"]]
         self.assertEqual(removed, ["c1"])
@@ -639,7 +650,7 @@ class CopyTriggerTests(_Catalog):
         self.assertEqual(self._copy_sessions(job["id"]), [])
 
     def test_a_copy_that_runs_after_another_job_does_not_start_on_its_sources_run(self) -> None:
-        JOBS["weekly"] = abr_v41.normalize_job_record({**JOBS["nightly"], "id": "weekly", "name": "Weekly"})
+        JOBS["weekly"] = job_records.normalize_job_record({**JOBS["nightly"], "id": "weekly", "name": "Weekly"})
         job = self._copy_job(run_after_job="Weekly")
 
         backup_copy.on_session_finished(self._finished_backup(status="stopped", result={}))
@@ -656,22 +667,22 @@ class CopyTriggerTests(_Catalog):
     def test_a_disabled_immediate_copy_does_not_start_and_starts_again_once_enabled(self) -> None:
         job = self._copy_job(copy_mode="immediate")
 
-        abr_v41.edit_job_record(job["id"], {"enabled": False})
+        job_admin.edit_job_record(job["id"], {"enabled": False})
         backup_copy.on_session_finished(self._finished_backup())
         self.assertEqual(self._copy_sessions(job["id"]), [])
 
-        abr_v41.edit_job_record(job["id"], {"enabled": True})
+        job_admin.edit_job_record(job["id"], {"enabled": True})
         backup_copy.on_session_finished(self._finished_backup())
         self.assertEqual(len(self._copy_sessions(job["id"])), 1)
 
     def test_a_switched_off_source_job_does_not_stop_its_points_being_copied(self) -> None:
         job = self._copy_job()
-        abr_v41.edit_job_record("nightly", {"enabled": False})
+        job_admin.edit_job_record("nightly", {"enabled": False})
 
-        started = abr_v41.start_job_record(job["id"])
+        started = job_start.start_job_record(job["id"])
 
         self.assertEqual([task["resource_external_id"] for task in started["items"]], [VM])
-        self.assertEqual(backup_copy.plan_copy(abr_v41.normalize_job_record(JOBS[job["id"]]), VM)["target"]["id"], "f1")
+        self.assertEqual(backup_copy.plan_copy(job_records.normalize_job_record(JOBS[job["id"]]), VM)["target"]["id"], "f1")
 
     def test_a_vm_with_a_copy_already_queued_gets_no_second_one(self) -> None:
         job = self._copy_job(copy_mode="immediate")
@@ -684,7 +695,7 @@ class CopyTriggerTests(_Catalog):
     def test_a_manual_start_queues_a_copy_per_vm(self) -> None:
         job = self._copy_job()
 
-        started = abr_v41.start_job_record(job["id"])
+        started = job_start.start_job_record(job["id"])
 
         self.assertEqual([task["resource_external_id"] for task in started["items"]], [VM])
         self.assertEqual(started["items"][0]["parameters"]["resolved_backup_type"], "ActiveFull")
@@ -722,7 +733,7 @@ class CopyScheduleTests(_Catalog):
 
         sessions = [task for task in TASKS.values() if task.get("job_id") == job["id"]]
         self.assertEqual([(task["trigger"], task["resource_external_id"]) for task in sessions], [("schedule", VM)])
-        self.assertIsNone(backup_copy.plan_copy(abr_v41.normalize_job_record(JOBS[job["id"]]), VM))
+        self.assertIsNone(backup_copy.plan_copy(job_records.normalize_job_record(JOBS[job["id"]]), VM))
         self.assertEqual(JOBS[job["id"]]["last_run_at"], sessions[0]["created_at"])
         self.assertNotEqual(JOBS[job["id"]]["last_run_at"], before)
         self.assertEqual(JOBS[job["id"]]["last_run"]["trigger"], "schedule")
@@ -753,15 +764,15 @@ class CopySourceInUseTests(_Catalog):
     def setUp(self) -> None:
         super().setUp()
         self._point("f1", "ActiveFull")
-        JOBS["weekly"] = abr_v41.normalize_job_record({**JOBS["nightly"], "id": "weekly", "name": "Weekly"})
+        JOBS["weekly"] = job_records.normalize_job_record({**JOBS["nightly"], "id": "weekly", "name": "Weekly"})
         REPOSITORIES["spare"] = {"id": "spare", "name": "Spare", "type": "local", "path": tempfile.mkdtemp()}
 
     def test_a_source_or_run_after_job_of_a_copy_cannot_be_deleted_and_the_refusal_names_the_copies(self) -> None:
         self._copy_job(name="Offsite copy", run_after_job="Weekly")
         self._copy_job(name="Second copy", source_jobs=["Weekly", "Nightly"], repo="Spare")
 
-        nightly = self._refused(lambda: abr_v41.delete_job_record("nightly"))
-        weekly = self._refused(lambda: abr_v41.delete_job_record("weekly"))
+        nightly = self._refused(lambda: job_admin.delete_job_record("nightly"))
+        weekly = self._refused(lambda: job_admin.delete_job_record("weekly"))
 
         self.assertEqual((nightly.status_code, nightly.code), (409, "backup_copy_source_in_use"))
         self.assertIn("Job Nightly is used by backup copy job(s) Offsite copy (source), Second copy (source)", nightly.message)
@@ -772,24 +783,24 @@ class CopySourceInUseTests(_Catalog):
     def test_a_copy_job_itself_and_a_job_no_copy_uses_can_still_be_deleted(self) -> None:
         copy = self._copy_job()
 
-        self.assertTrue(abr_v41.delete_job_record("weekly")["deleted"])
-        self.assertTrue(abr_v41.delete_job_record(copy["id"])["deleted"])
-        self.assertTrue(abr_v41.delete_job_record("nightly")["deleted"])
+        self.assertTrue(job_admin.delete_job_record("weekly")["deleted"])
+        self.assertTrue(job_admin.delete_job_record(copy["id"])["deleted"])
+        self.assertTrue(job_admin.delete_job_record("nightly")["deleted"])
 
     def test_a_source_repository_of_a_copy_cannot_be_removed(self) -> None:
         copy = self._copy_job(source_jobs=None, source_repositories=["Spare", "Source"])
 
-        refused = self._refused(lambda: abr_v41.remove_repository_record("spare"))
+        refused = self._refused(lambda: repository_admin.remove_repository_record("spare"))
 
         self.assertEqual((refused.status_code, refused.code), (409, "backup_copy_source_in_use"))
         self.assertIn("Repository Spare is a source of backup copy job(s) Offsite copy", refused.message)
-        abr_v41.edit_job_record(copy["id"], {"source_repositories": ["Source"]})
-        self.assertTrue(abr_v41.remove_repository_record("spare")["removed"])
+        job_admin.edit_job_record(copy["id"], {"source_repositories": ["Source"]})
+        self.assertTrue(repository_admin.remove_repository_record("spare")["removed"])
 
     def test_a_repository_a_job_writes_into_is_still_refused_as_before(self) -> None:
         self._copy_job()
 
-        refused = self._refused(lambda: abr_v41.remove_repository_record("dst"))
+        refused = self._refused(lambda: repository_admin.remove_repository_record("dst"))
 
         self.assertEqual(refused.code, "repository_in_use")
 
@@ -798,14 +809,14 @@ class MissingCopySourceTests(_Catalog):
     def setUp(self) -> None:
         super().setUp()
         self._point("f1", "ActiveFull")
-        JOBS["weekly"] = abr_v41.normalize_job_record({**JOBS["nightly"], "id": "weekly", "name": "Weekly"})
+        JOBS["weekly"] = job_records.normalize_job_record({**JOBS["nightly"], "id": "weekly", "name": "Weekly"})
 
     def test_a_copy_whose_only_source_is_gone_is_marked_and_refuses_to_start(self) -> None:
         copy = self._copy_job()
         JOBS.pop("nightly")
 
         view = backup_copy.copy_job_view(JOBS[copy["id"]])
-        refused = self._refused(lambda: abr_v41.start_job_record(copy["id"]))
+        refused = self._refused(lambda: job_start.start_job_record(copy["id"]))
 
         self.assertEqual(view["source_jobs"], [{"id": "nightly", "name": "Nightly", "missing": True}])
         self.assertEqual((refused.status_code, refused.code), (409, "backup_copy_no_source"))
@@ -817,7 +828,7 @@ class MissingCopySourceTests(_Catalog):
         copy = self._copy_job(source_jobs=None, source_repositories=["Spare"])
         REPOSITORIES.pop("spare")
 
-        refused = self._refused(lambda: abr_v41.start_job_record(copy["id"]))
+        refused = self._refused(lambda: job_start.start_job_record(copy["id"]))
 
         self.assertEqual(backup_copy.copy_job_view(JOBS[copy["id"]])["source_repositories"][0]["missing"], True)
         self.assertIn("source repository Spare was removed", refused.message)
@@ -830,7 +841,7 @@ class MissingCopySourceTests(_Catalog):
 
         JobScheduler(poll_interval_seconds=0.1)._dispatch_due_jobs()
 
-        summary = abr_v41.job_run_summary(JOBS[copy["id"]])
+        summary = job_views.job_run_summary(JOBS[copy["id"]])
         self.assertEqual([task for task in TASKS.values() if task.get("job_id") == copy["id"]], [])
         self.assertEqual((summary["result"], summary["vm_count"]), ("failed", 0))
         self.assertIn("source job Nightly was deleted", summary["message"])
@@ -840,7 +851,7 @@ class MissingCopySourceTests(_Catalog):
         copy = self._copy_job(source_jobs=["Weekly", "Nightly"])
         JOBS.pop("weekly")
 
-        started = abr_v41.start_job_record(copy["id"])
+        started = job_start.start_job_record(copy["id"])
 
         warnings = [task.get("warnings") for task in started["items"]]
         self.assertEqual([[item["code"] for item in found] for found in warnings], [["copy_source_missing"]])
@@ -851,7 +862,7 @@ class MissingCopySourceTests(_Catalog):
         copy = self._copy_job(run_after_job="Weekly")
         JOBS.pop("weekly")
 
-        started = abr_v41.start_job_record(copy["id"])
+        started = job_start.start_job_record(copy["id"])
 
         self.assertEqual(backup_copy.copy_job_view(JOBS[copy["id"]])["run_after_job"]["missing"], True)
         self.assertIn("run-after job Weekly was deleted, so nothing starts this job after it", started["items"][0]["warnings"][0]["message"])
@@ -859,7 +870,7 @@ class MissingCopySourceTests(_Catalog):
     def test_a_copy_with_every_source_in_place_carries_no_warning(self) -> None:
         copy = self._copy_job()
 
-        started = abr_v41.start_job_record(copy["id"])
+        started = job_start.start_job_record(copy["id"])
 
         self.assertNotIn("warnings", started["items"][0])
         self.assertNotIn("missing", backup_copy.copy_job_view(JOBS[copy["id"]])["source_jobs"][0])
@@ -872,24 +883,24 @@ class DoubleStartTests(_Catalog):
         self.copy = self._copy_job()
 
     def test_a_second_start_while_a_copy_session_is_queued_or_running_is_refused(self) -> None:
-        first = abr_v41.start_job_record(self.copy["id"])["items"][0]
+        first = job_start.start_job_record(self.copy["id"])["items"][0]
         for status in ("queued", "running"):
             with self.subTest(status=status):
                 TASKS[first["id"]]["status"] = status
-                refused = self._refused(lambda: abr_v41.start_job_record(self.copy["id"]))
+                refused = self._refused(lambda: job_start.start_job_record(self.copy["id"]))
                 self.assertEqual((refused.status_code, refused.code), (409, "job_already_running"))
                 self.assertEqual(refused.details["session_id"], first["id"])
                 self.assertIn("Backup copy job Offsite copy already has a session queued or running", refused.message)
 
         TASKS[first["id"]]["status"] = "completed"
-        self.assertEqual(len(abr_v41.start_job_record(self.copy["id"])["items"]), 1)
+        self.assertEqual(len(job_start.start_job_record(self.copy["id"])["items"]), 1)
 
     def test_a_session_queued_as_a_first_run_that_starts_after_the_first_copy_copies_nothing(self) -> None:
         late = backup_copy.create_copy_sessions(JOBS[self.copy["id"]], trigger="schedule", include_idle=True)[0]
         self.assertEqual(late["parameters"]["resolved_backup_reason"], "FirstRun")
         self._copied("c1", "f1")
 
-        started = abr_v41.refresh_queued_backup_decision(late)
+        started = job_start.refresh_queued_backup_decision(late)
         result = backup_copy.run_backup_copy(started)
 
         self.assertEqual((started["parameters"]["resolved_backup_type"], started["parameters"]["resolved_backup_reason"]), ("Incremental", "StandardIncremental"))
@@ -900,10 +911,10 @@ class DoubleStartTests(_Catalog):
         self._copied("c1", "f1")
         forced = backup_copy.create_copy_sessions(JOBS[self.copy["id"]], trigger="manual", force_full=True, include_idle=True)[0]
 
-        started = abr_v41.refresh_queued_backup_decision(forced)
+        started = job_start.refresh_queued_backup_decision(forced)
 
         self.assertEqual((started["parameters"]["resolved_backup_type"], started["parameters"]["resolved_backup_reason"]), ("ActiveFull", "ForceFull"))
-        self.assertEqual(backup_copy.plan_copy(abr_v41.normalize_job_record(JOBS[self.copy["id"]]), VM, requested_type="ActiveFull")["kind"], "full")
+        self.assertEqual(backup_copy.plan_copy(job_records.normalize_job_record(JOBS[self.copy["id"]]), VM, requested_type="ActiveFull")["kind"], "full")
 
 
 class CopyToggleTests(_Catalog):
@@ -915,17 +926,17 @@ class CopyToggleTests(_Catalog):
         scheduler = JobScheduler(poll_interval_seconds=0.1)
         past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
 
-        abr_v41.edit_job_record(self.copy["id"], {"enabled": False})
+        job_admin.edit_job_record(self.copy["id"], {"enabled": False})
         JOBS[self.copy["id"]].update({"created_at": past, "next_incremental_run_at": past})
         scheduler._dispatch_due_jobs()
         self.assertEqual([task for task in TASKS.values() if task.get("job_id") == self.copy["id"]], [])
 
-        abr_v41.edit_job_record(self.copy["id"], {"enabled": True})
+        job_admin.edit_job_record(self.copy["id"], {"enabled": True})
         JOBS[self.copy["id"]]["next_incremental_run_at"] = past
         scheduler._dispatch_due_jobs()
         sessions = [task for task in TASKS.values() if task.get("job_id") == self.copy["id"]]
         self.assertEqual([task["trigger"] for task in sessions], ["schedule"])
-        plan = backup_copy.plan_copy(abr_v41.normalize_job_record(JOBS[self.copy["id"]]), VM)
+        plan = backup_copy.plan_copy(job_records.normalize_job_record(JOBS[self.copy["id"]]), VM)
         self.assertEqual((plan["kind"], [point["id"] for point in plan["points"]], plan["parent"]["id"]), ("incremental", ["i1"], "c1"))
 
 

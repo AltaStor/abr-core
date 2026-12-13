@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-
 import os
 import shutil
 import socket
@@ -15,6 +14,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from python.srv.core import mongo_db_wrapper
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     HYPERVISORS,
@@ -31,9 +31,17 @@ from python.srv.core.storage_tool import (
     s3_endpoint_connect_timeout,
 )
 from python.srv.core.subprocess_util import CompletedProcess
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import s3_probes
+from python.srv.services.engine import (
+    chain_verify,
+    point_records,
+    point_storage,
+    repository_admin,
+    repository_checks,
+    repository_records,
+    restore_targets,
+    s3_probes,
+)
 
 
 def _disk_tool_stub(*backup_names: str):
@@ -82,7 +90,7 @@ class S3RepositorySupportTests(unittest.TestCase):
     @patch("python.srv.services.engine.s3_probes.s3_bucket_open_error", return_value=None)
     @patch("python.srv.services.engine.s3_probes.probe_repository_access")
     def test_create_s3_repository_masks_secrets_in_response(self, _probe, _bucket, _connect) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "ObjectRepo",
                 "type": "s3",
@@ -121,7 +129,7 @@ class S3RepositorySupportTests(unittest.TestCase):
     def test_resolve_s3_repository_keeps_stored_credentials_while_masking_response(
         self, _probe, _bucket, _connect
     ) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "ObjectRepo",
                 "type": "s3",
@@ -138,7 +146,7 @@ class S3RepositorySupportTests(unittest.TestCase):
             }
         )
 
-        resolved = abr_v41.resolve_repository(record_id=repository["id"])
+        resolved = repository_records.resolve_repository(record_id=repository["id"])
 
         self.assertEqual(resolved["s3"]["access_key_masked"], "MINI*****SS")
         self.assertTrue(resolved["s3"]["has_secret_key"])
@@ -151,7 +159,7 @@ class S3RepositorySupportTests(unittest.TestCase):
 
     @patch("python.srv.services.engine.repository_checks.share_mount_check", new=lambda repository: {"name": "share_mount", "status": "ok", "message": "mounted"})
     def test_create_smb_repository_masks_password_in_response(self) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "probe-smb",
                 "type": "smb",
@@ -171,7 +179,7 @@ class S3RepositorySupportTests(unittest.TestCase):
 
     @patch("python.srv.services.engine.repository_checks.share_mount_check", new=lambda repository: {"name": "share_mount", "status": "ok", "message": "mounted"})
     def test_list_and_resolve_smb_repository_also_mask_the_password(self) -> None:
-        created = abr_v41.create_repository_record(
+        created = repository_admin.create_repository_record(
             {
                 "name": "probe-smb-2",
                 "type": "smb",
@@ -183,15 +191,15 @@ class S3RepositorySupportTests(unittest.TestCase):
             }
         )
 
-        listed = abr_v41.list_repository_records()
-        resolved = abr_v41.resolve_repository(record_id=created["id"])
+        listed = repository_records.list_repository_records()
+        resolved = repository_records.resolve_repository(record_id=created["id"])
 
         for record in (listed[0], resolved):
             self.assertEqual(record["metadata"]["password"], "********")
             self.assertNotIn("Canary-Password-2", str(record))
 
     def test_local_repository_without_a_password_is_unaffected(self) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "probe-local", "type": "local", "path": self._local_repo_path("probe-local")}
         )
 
@@ -203,7 +211,7 @@ class S3RepositorySupportTests(unittest.TestCase):
     def test_verify_s3_repository_uses_native_disk_tool(
         self, run_disk_tool_mock: object, _bucket: object, _connect_probe: object
     ) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "ObjectRepo",
                 "type": "s3",
@@ -219,7 +227,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         )
 
         run_disk_tool_mock.reset_mock()
-        payload = abr_v41.verify_repository(repository["id"])
+        payload = repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(payload["status"], "success")
         # There is no single validate command any more: connectivity is proven by
@@ -239,7 +247,7 @@ class S3RepositorySupportTests(unittest.TestCase):
     def test_delete_backup_artifacts_from_s3_point_deletes_remote_and_local_cache(
         self, run_disk_tool_mock: object, _bucket: object
     ) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "ObjectRepo",
                 "type": "s3",
@@ -257,7 +265,7 @@ class S3RepositorySupportTests(unittest.TestCase):
             manifest_path = backup_root / "manifest.json"
             manifest_path.write_text("{}", encoding="utf-8")
 
-            point = abr_v41.normalize_backup_point(
+            point = point_records.normalize_backup_point(
                 {
                     "id": "point-1",
                     "repository_id": repository["id"],
@@ -283,7 +291,7 @@ class S3RepositorySupportTests(unittest.TestCase):
             )
 
             run_disk_tool_mock.reset_mock()
-            abr_v41._delete_backup_artifacts_from_point(point)
+            point_storage._delete_backup_artifacts_from_point(point)
 
             self.assertEqual(run_disk_tool_mock.call_count, 2)
             commands = [call.args[0] for call in run_disk_tool_mock.call_args_list]
@@ -301,7 +309,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         self, run_disk_tool_mock: object
     ) -> None:
         repository_path = self._local_repo_path("altastor-remove")
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "LocalRepoRemove", "type": "local", "path": repository_path}
         )
 
@@ -310,7 +318,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         manifest_path = backup_root / "manifest.json"
         manifest_path.write_text("{}", encoding="utf-8")
 
-        point = abr_v41.normalize_backup_point(
+        point = point_records.normalize_backup_point(
             {
                 "id": "point-1",
                 "repository_id": repository["id"],
@@ -336,7 +344,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         )
 
         run_disk_tool_mock.reset_mock()
-        abr_v41._delete_backup_artifacts_from_point(point)
+        point_storage._delete_backup_artifacts_from_point(point)
 
         # Previously local disks skipped the backup tool entirely and
         # relied only on shutil.rmtree; now the .abr artifact removal
@@ -372,7 +380,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         )
 
     def test_restore_point_dto_includes_repository_type(self) -> None:
-        point = abr_v41.normalize_backup_point(
+        point = point_records.normalize_backup_point(
             {
                 "id": "point-1",
                 "chain_id": "backup::job-1::vm-1::repo-1",
@@ -391,7 +399,7 @@ class S3RepositorySupportTests(unittest.TestCase):
             }
         )
 
-        payload = abr_v41.restore_point_to_dto(point)
+        payload = point_records.restore_point_to_dto(point)
 
         self.assertEqual(payload["repository_type"], "s3")
         self.assertEqual(payload["repository"]["type"], "s3")
@@ -403,7 +411,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         disks: list[dict[str, object]],
         **overrides: object,
     ) -> dict[str, object]:
-        point = abr_v41.normalize_backup_point(
+        point = point_records.normalize_backup_point(
             {
                 "id": "point-1",
                 "job_id": "job-1",
@@ -418,7 +426,7 @@ class S3RepositorySupportTests(unittest.TestCase):
                 **overrides,
             }
         )
-        abr_v41.persist_backup(point)
+        mongo_db_wrapper.persist_backup(point)
         return point
 
     @patch("python.srv.core.storage_tool.run_disk_tool")
@@ -426,7 +434,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         self, run_disk_tool_mock: object
     ) -> None:
         run_disk_tool_mock.side_effect = _disk_tool_stub("01-disk-1.vmdk", "02-disk-2.vmdk")
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "LocalRepo", "type": "local", "path": self._local_repo_path("altastor")}
         )
 
@@ -448,7 +456,7 @@ class S3RepositorySupportTests(unittest.TestCase):
             ],
         )
 
-        payload = abr_v41.verify_backup_chain(point["chain_id"])
+        payload = chain_verify.verify_backup_chain(point["chain_id"])
 
         self.assertEqual(payload["result"], "valid")
         self.assertEqual(payload["checked_artifacts"], 2)
@@ -478,7 +486,7 @@ class S3RepositorySupportTests(unittest.TestCase):
             "checksum mismatch on range 4"
         )
 
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "LocalRepo2", "type": "local", "path": self._local_repo_path("altastor2")}
         )
 
@@ -494,7 +502,7 @@ class S3RepositorySupportTests(unittest.TestCase):
             ],
         )
 
-        payload = abr_v41.verify_backup_chain(point["chain_id"])
+        payload = chain_verify.verify_backup_chain(point["chain_id"])
 
         self.assertEqual(payload["result"], "invalid")
         self.assertEqual(len(payload["errors"]), 1)
@@ -505,7 +513,7 @@ class S3RepositorySupportTests(unittest.TestCase):
     def test_verify_backup_chain_falls_back_to_existence_check_for_legacy_disk(
         self, run_disk_tool_mock: object
     ) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "LegacyRepo", "type": "local", "path": self._local_repo_path("legacy")}
         )
 
@@ -517,14 +525,14 @@ class S3RepositorySupportTests(unittest.TestCase):
                 disks=[{"disk_key": "disk-1", "destination_path": str(disk_path)}],
             )
 
-            payload = abr_v41.verify_backup_chain(point["chain_id"])
+            payload = chain_verify.verify_backup_chain(point["chain_id"])
 
         self.assertEqual(payload["result"], "valid")
         self.assertEqual(payload["checked_artifacts"], 1)
         run_disk_tool_mock.assert_not_called()
 
     def test_verify_backup_chain_flags_missing_legacy_disk_file(self) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "LegacyRepo2", "type": "local", "path": self._local_repo_path("legacy2")}
         )
         point = self._persist_point_with_disks(
@@ -537,21 +545,21 @@ class S3RepositorySupportTests(unittest.TestCase):
             ],
         )
 
-        payload = abr_v41.verify_backup_chain(point["chain_id"])
+        payload = chain_verify.verify_backup_chain(point["chain_id"])
 
         self.assertEqual(payload["result"], "invalid")
         self.assertIn("missing", payload["errors"][0]["message"])
 
     def test_verify_backup_chain_unknown_id_raises_404(self) -> None:
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.verify_backup_chain("backup::does-not-exist")
+            chain_verify.verify_backup_chain("backup::does-not-exist")
         self.assertEqual(ctx.exception.status_code, 404)
 
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_verify_backup_chain_still_flags_incremental_without_parent(
         self, run_disk_tool_mock: object
     ) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "LocalRepo3", "type": "local", "path": self._local_repo_path("altastor3")}
         )
 
@@ -561,7 +569,7 @@ class S3RepositorySupportTests(unittest.TestCase):
             execution_type="Incremental",
         )
 
-        payload = abr_v41.verify_backup_chain(point["chain_id"])
+        payload = chain_verify.verify_backup_chain(point["chain_id"])
 
         self.assertEqual(payload["result"], "warning")
         self.assertEqual(len(payload["warnings"]), 1)
@@ -571,11 +579,11 @@ class S3RepositorySupportTests(unittest.TestCase):
 
     def test_repo_verify_local_reports_ok_with_no_backups(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            repository = abr_v41.create_repository_record(
+            repository = repository_admin.create_repository_record(
                 {"name": "EmptyRepo", "type": "local", "path": tmpdir}
             )
 
-            payload = abr_v41.verify_repository(repository["id"])
+            payload = repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(payload["status"], "success")
         block_check = next(
@@ -589,11 +597,11 @@ class S3RepositorySupportTests(unittest.TestCase):
     ) -> None:
         run_disk_tool_mock.side_effect = _disk_tool_stub("old-full.vmdk", "new-inc.vmdk")
         with tempfile.TemporaryDirectory() as tmpdir:
-            repository = abr_v41.create_repository_record(
+            repository = repository_admin.create_repository_record(
                 {"name": "LocalRepo4", "type": "local", "path": tmpdir}
             )
 
-            older = abr_v41.normalize_backup_point(
+            older = point_records.normalize_backup_point(
                 {
                     "id": "point-old",
                     "job_id": "job-1",
@@ -615,7 +623,7 @@ class S3RepositorySupportTests(unittest.TestCase):
                     },
                 }
             )
-            newer = abr_v41.normalize_backup_point(
+            newer = point_records.normalize_backup_point(
                 {
                     "id": "point-new",
                     "job_id": "job-1",
@@ -638,10 +646,10 @@ class S3RepositorySupportTests(unittest.TestCase):
                     },
                 }
             )
-            abr_v41.persist_backup(older)
-            abr_v41.persist_backup(newer)
+            mongo_db_wrapper.persist_backup(older)
+            mongo_db_wrapper.persist_backup(newer)
 
-            payload = abr_v41.verify_repository(repository["id"])
+            payload = repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(payload["status"], "success")
 
@@ -659,8 +667,8 @@ class S3RepositorySupportTests(unittest.TestCase):
         )
 
     def _chain_point(self, repository: dict, point_id: str, created_at: str, backup_name: str, *, parent: str | None = None) -> None:
-        abr_v41.persist_backup(
-            abr_v41.normalize_backup_point(
+        mongo_db_wrapper.persist_backup(
+            point_records.normalize_backup_point(
                 {
                     "id": point_id,
                     "job_id": "job-1",
@@ -688,12 +696,12 @@ class S3RepositorySupportTests(unittest.TestCase):
 
         run_disk_tool_mock.side_effect = tool
         with tempfile.TemporaryDirectory() as tmpdir:
-            repository = abr_v41.create_repository_record({"name": "LocalRepoB", "type": "local", "path": tmpdir})
+            repository = repository_admin.create_repository_record({"name": "LocalRepoB", "type": "local", "path": tmpdir})
             self._chain_point(repository, "b-full", "2026-01-01T00:00:00+00:00", "full.vmdk")
             self._chain_point(repository, "b-inc-1", "2026-01-02T00:00:00+00:00", "inc-1.vmdk", parent="b-full")
             self._chain_point(repository, "b-inc-2", "2026-01-03T00:00:00+00:00", "inc-2.vmdk", parent="b-inc-1")
 
-            payload = abr_v41.verify_repository(repository["id"])
+            payload = repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(payload["status"], "error")
         block_check = next(check for check in payload["checks"] if check["name"] == "block_consistency")
@@ -711,13 +719,13 @@ class S3RepositorySupportTests(unittest.TestCase):
     ) -> None:
         run_disk_tool_mock.side_effect = _disk_tool_stub("full.vmdk", "inc-1.vmdk")
         with tempfile.TemporaryDirectory() as tmpdir:
-            repository = abr_v41.create_repository_record({"name": "LocalRepoC", "type": "local", "path": tmpdir})
+            repository = repository_admin.create_repository_record({"name": "LocalRepoC", "type": "local", "path": tmpdir})
             self._chain_point(repository, "c-full", "2026-01-01T00:00:00+00:00", "full.vmdk")
             self._chain_point(repository, "c-inc-1", "2026-01-02T00:00:00+00:00", "inc-1.vmdk", parent="c-full")
 
-            result = abr_v41._repository_registration_checks(dict(REPOSITORIES[repository["id"]]))
+            result = repository_checks._repository_registration_checks(dict(REPOSITORIES[repository["id"]]))
             registered = [call.args[0][2] for call in run_disk_tool_mock.call_args_list if call.args[0][0] == "verify"]
-            abr_v41.verify_repository(repository["id"])
+            repository_admin.verify_repository(repository["id"])
 
         verified = [call.args[0][2] for call in run_disk_tool_mock.call_args_list if call.args[0][0] == "verify"]
         self.assertEqual(registered, [])
@@ -729,12 +737,12 @@ class S3RepositorySupportTests(unittest.TestCase):
     def test_repo_verify_reads_only_the_points_this_repository_holds(self, run_disk_tool_mock: object) -> None:
         run_disk_tool_mock.side_effect = _disk_tool_stub("mine.vmdk", "theirs.vmdk")
         with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as other_dir:
-            mine = abr_v41.create_repository_record({"name": "LocalRepoD", "type": "local", "path": tmpdir})
-            other = abr_v41.create_repository_record({"name": "LocalRepoE", "type": "local", "path": other_dir})
+            mine = repository_admin.create_repository_record({"name": "LocalRepoD", "type": "local", "path": tmpdir})
+            other = repository_admin.create_repository_record({"name": "LocalRepoE", "type": "local", "path": other_dir})
             self._chain_point(mine, "d-full", "2026-01-01T00:00:00+00:00", "mine.vmdk")
             self._chain_point(other, "e-full", "2026-01-01T00:00:00+00:00", "theirs.vmdk")
 
-            abr_v41.verify_repository(mine["id"])
+            repository_admin.verify_repository(mine["id"])
 
         verified = [call.args[0][2] for call in run_disk_tool_mock.call_args_list if call.args[0][0] == "verify"]
         self.assertEqual(verified, ["mine.vmdk"])
@@ -745,7 +753,7 @@ class S3RepositorySupportTests(unittest.TestCase):
     ) -> None:
         run_disk_tool_mock.side_effect = StorageToolError("Header CRC32C mismatch")
         with tempfile.TemporaryDirectory() as tmpdir:
-            repository = abr_v41.create_repository_record(
+            repository = repository_admin.create_repository_record(
                 {"name": "LocalRepo5", "type": "local", "path": tmpdir}
             )
             self._persist_point_with_disks(
@@ -759,7 +767,7 @@ class S3RepositorySupportTests(unittest.TestCase):
                 ],
             )
 
-            payload = abr_v41.verify_repository(repository["id"])
+            payload = repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(payload["status"], "error")
         block_check = next(
@@ -776,7 +784,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         with patch.object(Path, "exists", side_effect=PermissionError("denied")), self.assertRaises(
             ApiError
         ) as ctx:
-            abr_v41.create_repository_record({"name": "ProbeBad", "type": "local", "path": path})
+            repository_admin.create_repository_record({"name": "ProbeBad", "type": "local", "path": path})
 
         self.assertEqual(ctx.exception.status_code, 422)
         self.assertIn("not accessible", ctx.exception.message)
@@ -789,7 +797,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         with patch.object(Path, "is_dir", side_effect=PermissionError("denied")), self.assertRaises(
             ApiError
         ) as ctx:
-            abr_v41.create_repository_record({"name": "ProbeBad2", "type": "local", "path": path})
+            repository_admin.create_repository_record({"name": "ProbeBad2", "type": "local", "path": path})
 
         self.assertEqual(ctx.exception.status_code, 422)
         self.assertIn("not accessible", ctx.exception.message)
@@ -797,7 +805,7 @@ class S3RepositorySupportTests(unittest.TestCase):
     def test_create_local_repository_still_refuses_a_genuinely_missing_path(self) -> None:
         missing = str(Path(self._repo_root) / "does-not-exist-at-all")
         with self.assertRaises(ApiError) as ctx:
-            abr_v41.create_repository_record({"name": "ProbeMissing", "type": "local", "path": missing})
+            repository_admin.create_repository_record({"name": "ProbeMissing", "type": "local", "path": missing})
 
         self.assertEqual(ctx.exception.status_code, 422)
         self.assertIn("does not exist", ctx.exception.message)
@@ -812,7 +820,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         closed_dir.chmod(0o000)
         try:
             with self.assertRaises(ApiError) as ctx:
-                abr_v41.create_repository_record({"name": "ProbeRealDenied", "type": "local", "path": str(link)})
+                repository_admin.create_repository_record({"name": "ProbeRealDenied", "type": "local", "path": str(link)})
         finally:
             closed_dir.chmod(0o755)
 
@@ -821,7 +829,7 @@ class S3RepositorySupportTests(unittest.TestCase):
 
     def test_repo_verify_local_reports_a_clean_error_when_path_is_not_accessible(self) -> None:
         with patch.object(Path, "exists", side_effect=PermissionError("denied")):
-            result = abr_v41._verify_local_repository({"path": self._local_repo_path("probe-verify-denied")})
+            result = repository_checks._verify_local_repository({"path": self._local_repo_path("probe-verify-denied")})
 
         self.assertEqual(result["status"], "error")
         self.assertIn("not accessible", result["message"])
@@ -831,7 +839,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         self, run_disk_tool_mock: object
     ) -> None:
         run_disk_tool_mock.side_effect = _disk_tool_stub("01-disk-1.vmdk")
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "S3RepoHealth",
                 "type": "s3",
@@ -855,7 +863,7 @@ class S3RepositorySupportTests(unittest.TestCase):
         )
 
         run_disk_tool_mock.reset_mock()
-        payload = abr_v41.verify_repository(repository["id"])
+        payload = repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(payload["status"], "success")
         # The connectivity probe (backup/verify/remove), then the existence
@@ -872,11 +880,11 @@ class S3RepositorySupportTests(unittest.TestCase):
         self, run_disk_tool_mock: object
     ) -> None:
         run_disk_tool_mock.side_effect = _disk_tool_stub("some-other-backup.vmdk")
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "LocalRepoMissing", "type": "local", "path": self._local_repo_path("altastor-missing")}
         )
 
-        result = abr_v41._verify_disk_artifact(
+        result = chain_verify._verify_disk_artifact(
             {"repository_id": repository["id"]},
             {"disk_key": "disk-1", "abr_path": "vm-1/task-1", "abr_backup_name": "01-disk-1.vmdk"},
         )
@@ -890,7 +898,7 @@ class S3RepositorySupportTests(unittest.TestCase):
     def test_load_restore_manifest_record_reads_the_manifest_abrm_through_the_tool_and_writes_nothing(
         self, run_disk_tool_mock: object
     ) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "LocalRepoHydrate", "type": "local", "path": self._local_repo_path("altastor-hydrate")}
         )
         session = Path(repository["path"]) / "vm-1" / "task-1"
@@ -912,7 +920,7 @@ class S3RepositorySupportTests(unittest.TestCase):
             },
         }
 
-        payload = abr_v41._load_restore_manifest_record(point)
+        payload = restore_targets._load_restore_manifest_record(point)
 
         run_disk_tool_mock.assert_called_once()
         self.assertEqual(payload, {"compression_level": 3})
@@ -923,7 +931,7 @@ class S3RepositorySupportTests(unittest.TestCase):
             "id": "point-1",
             "artifact": {"manifest_path": "/no/such/manifest.json", "disks": []},
         }
-        self.assertEqual(abr_v41._load_restore_manifest_record(point), {})
+        self.assertEqual(restore_targets._load_restore_manifest_record(point), {})
 
 
 class S3EndpointReachabilityTests(unittest.TestCase):
@@ -1016,7 +1024,7 @@ class S3EndpointReachabilityTests(unittest.TestCase):
         self, run_disk_tool_mock: object, _bucket: object
     ) -> None:
         with patch.object(s3_probes, "s3_endpoint_connect_error", return_value=None):
-            repository = abr_v41.create_repository_record(
+            repository = repository_admin.create_repository_record(
             {
                 "name": "DeadObjectRepo",
                 "type": "s3",
@@ -1033,7 +1041,7 @@ class S3EndpointReachabilityTests(unittest.TestCase):
             )
         run_disk_tool_mock.reset_mock()
 
-        payload = abr_v41.verify_repository(repository["id"])
+        payload = repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(payload["status"], "error")
         self.assertIn("not reachable", payload["message"])
@@ -1046,7 +1054,7 @@ class S3EndpointReachabilityTests(unittest.TestCase):
     def test_pre_create_connection_test_fails_the_same_way_as_verify(
         self, run_disk_tool_mock: object
     ) -> None:
-        payload = abr_v41.test_s3_connection(
+        payload = repository_checks.test_s3_connection(
             {
                 "bucket": "example-bucket",
                 "region": "garage",
@@ -1066,7 +1074,7 @@ class S3EndpointReachabilityTests(unittest.TestCase):
     def test_repository_without_an_endpoint_is_not_reachability_checked(
         self, _run_disk_tool_mock: object
     ) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "AwsRepo",
                 "type": "s3",
@@ -1077,7 +1085,7 @@ class S3EndpointReachabilityTests(unittest.TestCase):
         with patch(
             "python.srv.services.engine.s3_probes.s3_endpoint_connect_error"
         ) as connect_probe:
-            payload = abr_v41.verify_repository(repository["id"])
+            payload = repository_admin.verify_repository(repository["id"])
 
         connect_probe.assert_not_called()
         self.assertEqual(payload["status"], "success")

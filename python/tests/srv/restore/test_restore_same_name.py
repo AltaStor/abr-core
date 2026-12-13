@@ -17,8 +17,13 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    inventory_admin,
+    point_records,
+    repository_admin,
+    restore_start,
+)
 
 
 class RestoreOntoTheSameNewVmTests(unittest.TestCase):
@@ -30,8 +35,8 @@ class RestoreOntoTheSameNewVmTests(unittest.TestCase):
             catalog.clear()
         self.addCleanup(lambda: [catalog.clear() for catalog in (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS)])
         self.inventory = self._inventory("esxi", "192.0.2.37", "esx-01.local", "tstds")
-        self.repository = abr_v41.create_repository_record({"name": "RepoA", "type": "local", "path": tempfile.mkdtemp()})
-        BACKUPS["rp-1"] = abr_v41.normalize_backup_point(
+        self.repository = repository_admin.create_repository_record({"name": "RepoA", "type": "local", "path": tempfile.mkdtemp()})
+        BACKUPS["rp-1"] = point_records.normalize_backup_point(
             {
                 "id": "rp-1",
                 "chain_id": "backup-1",
@@ -49,7 +54,7 @@ class RestoreOntoTheSameNewVmTests(unittest.TestCase):
         )
 
     def _inventory(self, name: str, address: str, host: str, datastore: str) -> dict[str, object]:
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {"name": name, "type": "vsphere", "address": address, "username": "root", "password": "secret"}
         )
         RESOURCES_BY_HV[inventory["id"]][("host", host)] = {
@@ -70,7 +75,7 @@ class RestoreOntoTheSameNewVmTests(unittest.TestCase):
             "target_datastore": "tstds",
             **target,
         }
-        return abr_v41.restore_start(payload)
+        return restore_start.restore_start(payload)
 
     def test_a_second_restore_onto_the_same_new_name_is_refused_while_the_first_is_queued(self) -> None:
         first = self._start()
@@ -120,7 +125,7 @@ class RestoreOntoTheSameNewVmTests(unittest.TestCase):
 
     def test_two_starts_at_the_same_moment_queue_one_restore(self) -> None:
         barrier = threading.Barrier(2)
-        original = abr_v41.plan_restore_session
+        original = restore_start.plan_restore_session
         outcomes: list[object] = []
 
         def plan_together(payload: dict[str, object]):

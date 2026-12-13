@@ -20,10 +20,23 @@ from unittest.mock import patch
 
 from python.srv.brokers import broker_core, shares_broker
 from python.srv.core import broker_client, credential_encryption, mongo_db_wrapper
-from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, TASKS
+from python.srv.core.mongo_db_wrapper import (
+    BACKUPS,
+    HYPERVISORS,
+    JOBS,
+    REPOSITORIES,
+    TASKS,
+)
 from python.srv.plugins.hyperv import vhdx_tool
-from python.srv.services import abr_v41, posix_acl, rbac, repository_shares, session_lock, share_mount
+from python.srv.services import (
+    posix_acl,
+    rbac,
+    repository_shares,
+    session_lock,
+    share_mount,
+)
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import repository_admin, repository_records
 from python.tests.srv.brokers.fake_samba import SMB_CONF_TEXT, current_user, make_system
 from python.tests.srv.rbac.rbac_case import RbacApiCase
 
@@ -69,7 +82,7 @@ class _Catalog(unittest.TestCase):
         self.addCleanup(repository_shares._SERVER_CACHE.clear)
         self.folder = self.root / "repo1"
         self.folder.mkdir()
-        self.repository = abr_v41.create_repository_record({"name": "Local-Repo-1", "type": "local", "path": str(self.folder)})
+        self.repository = repository_admin.create_repository_record({"name": "Local-Repo-1", "type": "local", "path": str(self.folder)})
         HYPERVISORS["hv"] = {"id": "hv", "name": "Hyper-V", "kind": "hyperv", "type": "hyper-v"}
         HYPERVISORS["vc"] = {"id": "vc", "name": "vCenter", "kind": "vcenter", "type": "vsphere"}
 
@@ -199,7 +212,7 @@ class LeftBehindShareTests(_SharesCase):
     def test_shares_of_other_folders_or_recorded_by_a_repository_are_left_alone(self) -> None:
         other = self.root / "other"
         other.mkdir()
-        recorded = abr_v41.create_repository_record({"name": "Other", "type": "local", "path": str(other)})
+        recorded = repository_admin.create_repository_record({"name": "Other", "type": "local", "path": str(other)})
         repository_shares.share_repository(REPOSITORIES[recorded["id"]])
         kept = REPOSITORIES[recorded["id"]]["metadata"]
         self.configure(kept["share"], kept["username"], os.path.realpath(self.folder))
@@ -401,10 +414,10 @@ class RestoreTests(_SharesCase):
     def test_only_the_missing_shares_are_restored_and_repositories_not_shared_are_skipped(self) -> None:
         second = self.root / "second"
         second.mkdir()
-        other = abr_v41.create_repository_record({"name": "Other", "type": "local", "path": str(second)})
+        other = repository_admin.create_repository_record({"name": "Other", "type": "local", "path": str(second)})
         third = self.root / "third"
         third.mkdir()
-        abr_v41.create_repository_record({"name": "Plain", "type": "local", "path": str(third)})
+        repository_admin.create_repository_record({"name": "Plain", "type": "local", "path": str(third)})
         repository_shares.share_repository(REPOSITORIES[other["id"]])
         self.configure(REPOSITORIES[other["id"]]["metadata"]["share"])
         self.broker.calls.clear()
@@ -763,14 +776,14 @@ class UnshareTests(_SharesCase):
         self.share()
         share = self.stored()["metadata"]["share"]
 
-        abr_v41.remove_repository_record(self.repository["id"])
+        repository_admin.remove_repository_record(self.repository["id"])
 
         self.assertEqual(self.broker.calls[-1][0], "remove-share")
         self.assertEqual(self.broker.calls[-1][1]["share"], share)
         self.assertNotIn(self.repository["id"], REPOSITORIES)
 
     def test_removing_a_repository_that_is_not_shared_runs_nothing(self) -> None:
-        abr_v41.remove_repository_record(self.repository["id"])
+        repository_admin.remove_repository_record(self.repository["id"])
 
         self.assertEqual(self.broker.calls, [])
 
@@ -779,14 +792,14 @@ class ManagedShareTests(_SharesCase):
     def test_the_share_of_a_shared_repository_cannot_be_edited_by_hand(self) -> None:
         self.share()
 
-        error = self.refused(lambda: abr_v41.edit_repository_record(self.repository["id"], {"password": "mine", "username": "me", "path": "/srv"}))
+        error = self.refused(lambda: repository_admin.edit_repository_record(self.repository["id"], {"password": "mine", "username": "me", "path": "/srv"}))
 
         self.assertEqual((error.status_code, error.code), (409, "repository_share_managed"))
         self.assertEqual(error.details["fields"], ["password", "path", "username"])
-        self.assertEqual(abr_v41.edit_repository_record(self.repository["id"], {"description": "Ours"})["description"], "Ours")
+        self.assertEqual(repository_admin.edit_repository_record(self.repository["id"], {"description": "Ours"})["description"], "Ours")
 
     def test_a_repository_that_is_not_shared_is_edited_as_before(self) -> None:
-        edited = abr_v41.edit_repository_record(self.repository["id"], {"description": "Local"})
+        edited = repository_admin.edit_repository_record(self.repository["id"], {"description": "Local"})
 
         self.assertEqual(edited["description"], "Local")
 
@@ -795,7 +808,7 @@ class ListTests(_SharesCase):
     def test_local_and_shared_repositories_are_listed_by_path_without_a_password(self) -> None:
         second = self.root / "a-first"
         second.mkdir()
-        other = abr_v41.create_repository_record({"name": "Local-Repo-0", "type": "local", "path": str(second)})
+        other = repository_admin.create_repository_record({"name": "Local-Repo-0", "type": "local", "path": str(second)})
         self.share()
         REPOSITORIES["s3"] = {"id": "s3", "name": "Cloud", "type": "s3", "metadata": {}}
 
@@ -834,7 +847,7 @@ class ServerAddressTests(_SharesCase):
         self.assertEqual(self.stored()["metadata"]["server"], "192.0.2.5")
         self.assertEqual(repository_shares.network_path(self.stored()), f"\\\\192.0.2.5\\{share}")
         self.assertEqual(repository_shares.share_view(self.stored())["network_path"], f"\\\\192.0.2.5\\{share}")
-        self.assertEqual(abr_v41.resolve_repository(record_id=self.repository["id"])["server"], "192.0.2.5")
+        self.assertEqual(repository_records.resolve_repository(record_id=self.repository["id"])["server"], "192.0.2.5")
         self.assertEqual([call.args[0] for call in self.asked.call_args_list], ["hv-01.example"])
 
     def test_a_repository_shared_by_the_host_name_before_is_shown_by_the_address(self) -> None:
@@ -843,7 +856,7 @@ class ServerAddressTests(_SharesCase):
         share = self.stored()["metadata"]["share"]
 
         self.assertEqual(repository_shares.network_path(self.stored()), f"\\\\192.0.2.5\\{share}")
-        self.assertEqual(abr_v41.resolve_repository(record_id=self.repository["id"])["server"], "192.0.2.5")
+        self.assertEqual(repository_records.resolve_repository(record_id=self.repository["id"])["server"], "192.0.2.5")
 
     def test_a_host_without_a_route_is_passed_over_for_the_next_one(self) -> None:
         del self.routes["hv-01.example"]
@@ -877,7 +890,7 @@ class ServerAddressTests(_SharesCase):
 
             self.assertEqual(self.stored()["metadata"]["server"], "backup.example.test")
             self.assertEqual(repository_shares.network_path(self.stored()), f"\\\\backup.example.test\\{share}")
-            self.assertEqual(abr_v41.resolve_repository(record_id=self.repository["id"])["server"], "backup.example.test")
+            self.assertEqual(repository_records.resolve_repository(record_id=self.repository["id"])["server"], "backup.example.test")
         self.asked.assert_not_called()
 
     def test_a_name_set_later_wins_over_an_address_worked_out_before(self) -> None:
@@ -892,7 +905,7 @@ class ServerAddressTests(_SharesCase):
 
         with patch.dict("os.environ", {vhdx_tool.SHARES_SERVER_NAME_ENV: "backup server"}):
             error = self.refused(repository_shares.list_shares)
-            info = abr_v41.resolve_repository(record_id=self.repository["id"])
+            info = repository_records.resolve_repository(record_id=self.repository["id"])
 
         self.assertEqual((error.status_code, error.code), (409, "invalid_share_server_name"))
         self.assertIn(vhdx_tool.SHARES_SERVER_NAME_ENV, error.message)
@@ -915,7 +928,7 @@ class ServerAddressTests(_SharesCase):
             "metadata": {"server": "nas.example", "share": "backups", "username": "svc"},
         }
 
-        self.assertEqual(abr_v41.normalize_repository_record(REPOSITORIES["nas"])["server"], "nas.example")
+        self.assertEqual(repository_records.normalize_repository_record(REPOSITORIES["nas"])["server"], "nas.example")
         self.asked.assert_not_called()
 
 
@@ -1266,7 +1279,7 @@ class ShareApiTests(RbacApiCase):
         self.addCleanup(credential_encryption.reset_cipher)
         path = Path(folder.name) / "repo1"
         path.mkdir()
-        self.repository = abr_v41.create_repository_record({"name": "Local-Repo-1", "type": "local", "path": str(path)})
+        self.repository = repository_admin.create_repository_record({"name": "Local-Repo-1", "type": "local", "path": str(path)})
         self.broker = _Broker()
         call = patch.object(repository_shares.broker_client, "call", side_effect=self.broker)
         call.start()

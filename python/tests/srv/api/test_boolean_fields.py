@@ -16,8 +16,8 @@ from python.srv.api.auth_guard import require_session
 from python.srv.backup_server import app
 from python.srv.core import mongo_db_wrapper
 from python.srv.core.mongo_db_wrapper import JOBS
-from python.srv.services import abr_v41, audit_service, rbac
-from python.srv.services.engine import chain_retention
+from python.srv.services import audit_service, rbac
+from python.srv.services.engine import chain_retention, job_records
 from python.tests.srv.rbac.rbac_case import RbacApiCase
 
 NOT_BOOLEANS = ("true", "false", "", "0", 1, 0, 2.5, [], {})
@@ -91,7 +91,7 @@ class BooleanFieldsThroughTheApiTests(unittest.TestCase):
         self.client_cm = TestClient(app)
         self.client = self.client_cm.__enter__()
         self.addCleanup(self.client_cm.__exit__, None, None, None)
-        JOBS["job-1"] = abr_v41.normalize_job_record(
+        JOBS["job-1"] = job_records.normalize_job_record(
             {
                 "id": "job-1",
                 "name": "nightly",
@@ -193,7 +193,7 @@ class BooleanFieldsThroughTheApiTests(unittest.TestCase):
 
 class RefusedBooleanIsAuditedTests(RbacApiCase):
     def test_a_refused_dry_run_is_audited_as_a_422_with_its_body(self) -> None:
-        JOBS["job-1"] = abr_v41.normalize_job_record(
+        JOBS["job-1"] = job_records.normalize_job_record(
             {"id": "job-1", "name": "nightly", "job_type": "backup", "inventory_id": "inv-1", "repo_id": "repo-1", "vm_ids": ["vm-1"]}
         )
 

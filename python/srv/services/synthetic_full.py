@@ -3,35 +3,36 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
 import errno
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from python.srv.core.mongo_db_wrapper import REPOSITORIES
 from python.srv.core.storage_tool import (
     StorageToolError,
-    describe_bytes,
-    filesystem_free_bytes,
-    remove_disk_tool_backup,
     chain_retention_till,
     chain_source_names,
     copy_disk_tool_chain,
+    describe_bytes,
     ensure_private_directory,
-    remove_empty_parents,
+    filesystem_free_bytes,
     is_abr_repository,
-    join_s3_prefix,
     make_durable,
+    remove_disk_tool_backup,
+    remove_empty_parents,
     s3_block_generation_days,
 )
 from python.srv.core.subprocess_util import ProcessCancelled
-from python.srv.services.share_mount import unmounted_share_message
 from python.srv.core.utils import utc_now
-from python.srv.services.backup_mode import object_lock_expiry, object_lock_generation_plan
+from python.srv.services.backup_mode import (
+    object_lock_expiry,
+    object_lock_generation_plan,
+)
+from python.srv.services.share_mount import unmounted_share_message
 
 logger = logging.getLogger(__name__)
 
@@ -50,18 +51,15 @@ DAMAGED_DATA = re.compile(r"crc32c mismatch|\bis corrupt\b", re.IGNORECASE)
 
 
 def damaged_chain_note(points: list[dict[str, Any]], session_id: str) -> str:
-    from python.srv.services.abr_v41 import (
-        normalized_backup_points,
-        verify_backup_chain,
-    )
     from python.srv.services.api_errors import ApiError
+    from python.srv.services.engine import chain_verify, point_records
 
     point_ids = {str(point.get("id") or "") for point in points}
-    chain_ids = {str(point.get("chain_id") or "") for point in normalized_backup_points() if str(point.get("id") or "") in point_ids}
+    chain_ids = {str(point.get("chain_id") or "") for point in point_records.normalized_backup_points() if str(point.get("id") or "") in point_ids}
     damaged: list[str] = []
     for chain_id in sorted(chain for chain in chain_ids if chain):
         try:
-            report = verify_backup_chain(chain_id, point_ids=point_ids, session_id=session_id, found_by="synthetic full")
+            report = chain_verify.verify_backup_chain(chain_id, point_ids=point_ids, session_id=session_id, found_by="synthetic full")
         except (ApiError, StorageToolError, OSError) as exc:
             logger.warning("Could not verify chain %s after its synthetic full read damaged data: %s", chain_id, exc)
             return f"The chain could not be verified afterwards ({exc}); check it with abr backup verify --id {chain_id}"
@@ -95,10 +93,10 @@ def _artifact_disks(point: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def resolve_source_chain(job_id: str, vm_id: str, repository_id: str | None) -> list[dict[str, Any]]:
-    from python.srv.services.abr_v41 import _points_for_job_vm_repo, _segment_points
+    from python.srv.services.engine import point_records
 
-    points = _points_for_job_vm_repo(job_id, vm_id, repository_id)
-    segments = _segment_points(points)
+    points = point_records._points_for_job_vm_repo(job_id, vm_id, repository_id)
+    segments = point_records._segment_points(points)
     return list(segments[-1]) if segments else []
 
 
@@ -442,6 +440,9 @@ def run_synthetic_full(
     task: dict[str, Any],
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
+    from python.srv.core.mongo_db_wrapper import JOBS
+    from python.srv.core.storage_tool import extract_s3_config, is_s3_repository
+    from python.srv.core.task_executor import cancel_requested, task_status
     from python.srv.plugins.vcenter.vcenter_backup import (
         _dir_size_bytes,
         _resolve_backup_storage_layout,
@@ -451,11 +452,8 @@ def run_synthetic_full(
         chain_layout,
         disk_entry_timeout_seconds,
     )
-    from python.srv.services.abr_v41 import repository_actual_retention_days
     from python.srv.services.backup_copy import synthetic_copy_source
-    from python.srv.core.mongo_db_wrapper import JOBS
-    from python.srv.core.task_executor import cancel_requested, task_status
-    from python.srv.core.storage_tool import extract_s3_config, is_s3_repository
+    from python.srv.services.engine import object_lock
 
     start_time = time.time()
     task_id = str(task.get("id") or "")
@@ -532,7 +530,7 @@ def run_synthetic_full(
     if is_s3_repository(repository):
         immutability = extract_s3_config(repository).get("immutability") or {}
         started_at = datetime.now(timezone.utc)
-        computed = repository_actual_retention_days(job if isinstance(job, dict) else None, immutability)
+        computed = object_lock.repository_actual_retention_days(job if isinstance(job, dict) else None, immutability)
         retention_days = computed or None
         if retention_days:
             generation = object_lock_generation_plan(

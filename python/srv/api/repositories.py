@@ -6,12 +6,17 @@ from __future__ import annotations
 from fastapi import Body
 
 from python.srv.services import (
-    abr_v41,
     catalog_rebuild,
     default_repository,
     orphan_cleanup,
     repository_catalog,
     repository_shares,
+)
+from python.srv.services.engine import (
+    object_lock,
+    repository_admin,
+    repository_checks,
+    repository_records,
 )
 
 from ._routing import build_router, register
@@ -49,7 +54,7 @@ def create_repository(
 ) -> RepositoryDTO:
     body = unset_excluded(payload)
     shared = body.pop("shared", None)
-    created = abr_v41.create_repository_record(body)
+    created = repository_admin.create_repository_record(body)
     if shared is False:
         return created
     return repository_shares.share_new_repository(created)
@@ -58,19 +63,19 @@ def create_repository(
 def test_s3_connection(
     payload: CreateRepositoryRequest = Body(default_factory=CreateRepositoryRequest),
 ) -> S3TestResult:
-    return abr_v41.test_s3_connection(unset_excluded(payload))
+    return repository_checks.test_s3_connection(unset_excluded(payload))
 
 
 def test_smb_connection(
     payload: CreateRepositoryRequest = Body(default_factory=CreateRepositoryRequest),
 ) -> S3TestResult:
-    return abr_v41.test_smb_connection(unset_excluded(payload))
+    return repository_checks.test_smb_connection(unset_excluded(payload))
 
 
 def test_s3_immutability(
     payload: CreateRepositoryRequest = Body(default_factory=CreateRepositoryRequest),
 ) -> S3TestResult:
-    return abr_v41.test_s3_immutability(unset_excluded(payload))
+    return object_lock.test_s3_immutability(unset_excluded(payload))
 
 
 def list_repository_shares() -> RepositoryShareList:
@@ -96,11 +101,11 @@ def protect_repository_share(
 
 
 def list_repositories() -> RepositoryList:
-    return {"items": abr_v41.list_repository_records()}
+    return {"items": repository_records.list_repository_records()}
 
 
 def get_repository(repository_id: str) -> RepositoryDTO:
-    return abr_v41.resolve_repository(record_id=repository_id)
+    return repository_records.resolve_repository(record_id=repository_id)
 
 
 def patch_repository(
@@ -109,8 +114,8 @@ def patch_repository(
     body = unset_excluded(payload)
     default = body.pop("default", None)
     if default is None:
-        return abr_v41.edit_repository_record(repository_id, body)
-    edited = abr_v41.edit_repository_record(repository_id, body) if any(value is not None for value in body.values()) else None
+        return repository_admin.edit_repository_record(repository_id, body)
+    edited = repository_admin.edit_repository_record(repository_id, body) if any(value is not None for value in body.values()) else None
     repository = default_repository.set_default_repository(repository_id, bool(default))
     if edited is None:
         return repository
@@ -118,11 +123,11 @@ def patch_repository(
 
 
 def delete_repository(repository_id: str) -> RemovedResult:
-    return abr_v41.remove_repository_record(repository_id)
+    return repository_admin.remove_repository_record(repository_id)
 
 
 def rescan_repository(repository_id: str) -> RepositoryScanResult:
-    return abr_v41.rescan_repository(repository_id)
+    return repository_admin.rescan_repository(repository_id)
 
 
 def rebuild_repository(
@@ -142,15 +147,15 @@ def cleanup_repository(
 
 
 def verify_repository(repository_id: str) -> RepositoryVerifyResult:
-    return abr_v41.verify_repository(repository_id)
+    return repository_admin.verify_repository(repository_id)
 
 
 def verify_repository_immutability(repository_id: str) -> RepositoryVerifyResult:
-    return abr_v41.verify_repository_immutability(repository_id)
+    return object_lock.verify_repository_immutability(repository_id)
 
 
 def apply_repository_immutability(repository_id: str) -> RepositoryImmutabilityApplyResult:
-    return abr_v41.apply_immutability_to_existing_backups(repository_id)
+    return object_lock.apply_immutability_to_existing_backups(repository_id)
 
 
 register(router, [

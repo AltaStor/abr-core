@@ -9,9 +9,10 @@ import unittest
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import HYPERVISORS, RESOURCES_BY_HV
-from python.srv.services import abr_v41, inventory_management
+from python.srv.services import inventory_management
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import inventory_admin
+from python.srv.services.engine import inventory_admin as engine_inventory_admin
 from python.srv.services.inventory_management import (
     EsxHostInClusterError,
     InventoryUnreachableError,
@@ -55,7 +56,7 @@ class RegistrationRefusesAnEndpointItCannotUseTests(unittest.TestCase):
     def test_an_unreachable_address_is_refused_and_nothing_is_registered(self) -> None:
         with patch.object(inventory_management, "_endpoint_reachable", return_value=False):
             with self.assertRaises(ApiError) as caught:
-                abr_v41.create_inventory_record(dict(PAYLOAD))
+                engine_inventory_admin.create_inventory_record(dict(PAYLOAD))
 
         self.assertEqual(caught.exception.status_code, 422)
         self.assertEqual(caught.exception.code, "inventory_unreachable")
@@ -71,7 +72,7 @@ class RegistrationRefusesAnEndpointItCannotUseTests(unittest.TestCase):
             inventory_management.VsphereInventoryProvider, "test_connection", side_effect=failure
         ):
             with self.assertRaises(ApiError) as caught:
-                abr_v41.create_inventory_record(dict(PAYLOAD))
+                engine_inventory_admin.create_inventory_record(dict(PAYLOAD))
 
         self.assertEqual(caught.exception.details.get("reason"), "authentication")
         self.assertIn("rejected these credentials", caught.exception.message)
@@ -87,7 +88,7 @@ class RegistrationRefusesAnEndpointItCannotUseTests(unittest.TestCase):
             inventory_management.VsphereInventoryProvider, "test_connection", side_effect=failure
         ):
             with self.assertRaises(ApiError) as caught:
-                abr_v41.create_inventory_record(payload)
+                engine_inventory_admin.create_inventory_record(payload)
 
         self.assertEqual(caught.exception.details.get("reason"), "certificate")
         self.assertIn("--insecure", caught.exception.message)
@@ -100,7 +101,7 @@ class RegistrationRefusesAnEndpointItCannotUseTests(unittest.TestCase):
             inventory_management.VsphereInventoryProvider, "test_connection", side_effect=failure
         ):
             with self.assertRaises(ApiError) as caught:
-                abr_v41.create_inventory_record(dict(PAYLOAD))
+                engine_inventory_admin.create_inventory_record(dict(PAYLOAD))
 
         self.assertEqual(caught.exception.details.get("reason"), "certificate")
         self.assertNotIn("--insecure", caught.exception.message)
@@ -113,7 +114,7 @@ class RegistrationRefusesAnEndpointItCannotUseTests(unittest.TestCase):
             side_effect=RuntimeError("the server closed the connection"),
         ):
             with self.assertRaises(ApiError) as caught:
-                abr_v41.create_inventory_record(dict(PAYLOAD))
+                engine_inventory_admin.create_inventory_record(dict(PAYLOAD))
 
         self.assertEqual(caught.exception.details.get("reason"), "connection")
         self.assertIn("closed the connection", caught.exception.message)
@@ -121,7 +122,7 @@ class RegistrationRefusesAnEndpointItCannotUseTests(unittest.TestCase):
 
     def test_a_reachable_endpoint_is_registered_as_before(self) -> None:
         with patch.object(inventory_admin, "assert_inventory_registrable", return_value=None):
-            created = abr_v41.create_inventory_record(dict(PAYLOAD))
+            created = engine_inventory_admin.create_inventory_record(dict(PAYLOAD))
 
         self.assertEqual(created["name"], "probe-fake")
         self.assertIn(created["id"], HYPERVISORS)
@@ -133,7 +134,7 @@ class RegistrationRefusesAnEndpointItCannotUseTests(unittest.TestCase):
             side_effect=EsxHostInClusterError("cluster-1"),
         ):
             with self.assertRaises(ApiError) as caught:
-                abr_v41.create_inventory_record(dict(PAYLOAD))
+                engine_inventory_admin.create_inventory_record(dict(PAYLOAD))
 
         self.assertEqual(caught.exception.code, "esx_host_in_cluster")
         self.assertEqual(list(HYPERVISORS), [])
@@ -182,28 +183,28 @@ class DirectEsxiRegistrationTests(unittest.TestCase):
 
     def test_a_standalone_esxi_host_is_registered(self) -> None:
         with self._connect_to(_Endpoint("HostAgent")):
-            created = abr_v41.create_inventory_record(dict(PAYLOAD))
+            created = engine_inventory_admin.create_inventory_record(dict(PAYLOAD))
 
         self.assertIn(created["id"], HYPERVISORS)
 
     def test_an_esxi_host_in_a_cluster_keeps_its_own_code(self) -> None:
         with self._connect_to(_Endpoint("HostAgent", cluster="cluster-1")):
             with self.assertRaises(ApiError) as caught:
-                abr_v41.create_inventory_record(dict(PAYLOAD))
+                engine_inventory_admin.create_inventory_record(dict(PAYLOAD))
 
         self.assertEqual(caught.exception.code, "esx_host_in_cluster")
         self.assertEqual(list(HYPERVISORS), [])
 
     def test_a_vcenter_is_registered_as_before(self) -> None:
         with self._connect_to(_Endpoint("VirtualCenter")):
-            created = abr_v41.create_inventory_record(dict(PAYLOAD))
+            created = engine_inventory_admin.create_inventory_record(dict(PAYLOAD))
 
         self.assertIn(created["id"], HYPERVISORS)
 
     def test_editing_an_esxi_inventory_registered_earlier_keeps_it_available(self) -> None:
         HYPERVISORS["inv-1"] = _record()
-        with self._connect_to(_Endpoint("HostAgent")), self.assertNoLogs(abr_v41.LOGGER, level="WARNING"):
-            edited = abr_v41.edit_inventory_record("inv-1", {"password": "new-secret"})
+        with self._connect_to(_Endpoint("HostAgent")), self.assertNoLogs("python.srv.services.abr_v41", level="WARNING"):
+            edited = engine_inventory_admin.edit_inventory_record("inv-1", {"password": "new-secret"})
 
         self.assertEqual(edited["status"], "available")
         self.assertIsNone(edited["status_error"])
@@ -211,7 +212,7 @@ class DirectEsxiRegistrationTests(unittest.TestCase):
     def test_an_esxi_inventory_tests_as_connected(self) -> None:
         HYPERVISORS["inv-1"] = _record()
         with self._connect_to(_Endpoint("HostAgent")):
-            result = abr_v41.test_inventory("inv-1")
+            result = engine_inventory_admin.test_inventory("inv-1")
 
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["message"], "Connection successful")

@@ -17,8 +17,9 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.core.storage_tool import APP_ROOT, REPO_ROOT
 from python.srv.core.utils import utc_now
-from python.srv.services import abr_v41, default_repository, repository_shares
+from python.srv.services import default_repository, repository_shares
 from python.srv.services.api_errors import ApiError, api_error
+from python.srv.services.engine import constants, repository_admin, repository_records
 
 logger = logging.getLogger(__name__)
 
@@ -27,8 +28,8 @@ INITIAL_REPOSITORY_NAME = "Initial Repo"
 FORMER_NAME = "Default Repo"
 DEFAULT_REPOSITORY_PATH = "/var/lib/altastor-backup/repository"
 PATH_ENV = "ABR_DEFAULT_REPOSITORY_PATH"
-INITIAL_MARK = abr_v41.INITIAL_REPOSITORY_MARK
-DEFAULT_MARK = abr_v41.DEFAULT_REPOSITORY_MARK
+INITIAL_MARK = constants.INITIAL_REPOSITORY_MARK
+DEFAULT_MARK = constants.DEFAULT_REPOSITORY_MARK
 HYPERV_MARK = repository_shares.SHARE_MARK
 DESCRIPTION = "Created automatically by AltaStor Backup & Replication"
 
@@ -63,7 +64,7 @@ def _is_installed() -> bool:
 
 def is_initial_repository(record: dict[str, Any] | None) -> bool:
     metadata = record.get("metadata") if isinstance(record, dict) and isinstance(record.get("metadata"), dict) else {}
-    return abr_v41.is_initial_repository_metadata(metadata)
+    return repository_records.is_initial_repository_metadata(metadata)
 
 
 def find_initial_repository() -> dict[str, Any] | None:
@@ -137,14 +138,14 @@ def ensure_initial_repository() -> tuple[dict[str, Any], bool]:
     with _LOCK:
         existing = find_initial_repository()
         if existing is not None:
-            return abr_v41.normalize_repository_record(existing), False
+            return repository_records.normalize_repository_record(existing), False
         path = initial_repository_path()
         adopted = _named_initial(path)
         if adopted is not None:
             logger.info("Repository %s at %s is now the initial repository.", adopted.get("name"), path)
-            return abr_v41.normalize_repository_record(_mark(adopted)), False
+            return repository_records.normalize_repository_record(_mark(adopted)), False
         _create_folder(path)
-        created = abr_v41.create_repository_record(
+        created = repository_admin.create_repository_record(
             # The folder is this server's own, whatever an earlier installation left in it
             {"name": INITIAL_REPOSITORY_NAME, "type": "local", "path": str(path), "description": DESCRIPTION, "force": True},
             metadata_flags={
@@ -156,7 +157,7 @@ def ensure_initial_repository() -> tuple[dict[str, Any], bool]:
         logger.info("Created the %s at %s.", INITIAL_REPOSITORY_NAME, path)
         _share(created)
         stored = REPOSITORIES.get(str(created.get("id") or ""))
-        return (abr_v41.normalize_repository_record(stored) if stored else created), True
+        return (repository_records.normalize_repository_record(stored) if stored else created), True
 
 
 def rename_former_initial_repository() -> None:

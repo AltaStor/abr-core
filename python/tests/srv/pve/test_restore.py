@@ -11,14 +11,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV
+from python.srv.core.mongo_db_wrapper import (
+    BACKUPS,
+    HYPERVISORS,
+    REPOSITORIES,
+    RESOURCES_BY_HV,
+)
 from python.srv.core.task_executor import TaskStopRequested
-from python.tests.srv.pve.fake_helper import FakeHelper
 from python.srv.plugins.pve import pve_restore
-from python.srv.plugins.pve.pve import PveAccess, guest_config_identity_uid, identity_uid, restore_metadata, vm_name_problem
-from python.srv.plugins.pve.pve_api import PveApiError
 from python.srv.plugins.pve.node_helper import NodeHelperError
-from python.srv.plugins.pve.ssh import CommandResult
+from python.srv.plugins.pve.pve import (
+    PveAccess,
+    guest_config_identity_uid,
+    identity_uid,
+    restore_metadata,
+    vm_name_problem,
+)
+from python.srv.plugins.pve.pve_api import PveApiError
 from python.srv.plugins.pve.pve_restore import (
     PveRestoreError,
     RestoreLog,
@@ -34,8 +43,10 @@ from python.srv.plugins.pve.pve_restore import (
     restore_repository,
     run_pve_restore,
 )
-from python.srv.services import abr_v41, backup_catalog
-from python.srv.services.engine import inventory_admin
+from python.srv.plugins.pve.ssh import CommandResult
+from python.srv.services import backup_catalog
+from python.srv.services.engine import inventory_admin, restore_targets, vm_platforms
+from python.tests.srv.pve.fake_helper import FakeHelper
 
 ENV = {"ALTASTOR_PVE_RUN_FILE_MINUTES": "60", "ALTASTOR_S3_READ_THREADS": "8", "ALTASTOR_S3_READ_AHEAD": "16"}
 NODE = "node1"
@@ -1342,19 +1353,19 @@ class InterruptedRestoreTests(unittest.TestCase):
 class RestoreContextTests(unittest.TestCase):
     def test_a_pve_volume_is_a_datastore_and_a_windows_drive_is_not_one(self):
         self.assertEqual(
-            abr_v41._parse_datastore_path_parts("local-lvm:vm-9002-disk-1"), ("local-lvm", None, "vm-9002-disk-1")
+            vm_platforms._parse_datastore_path_parts("local-lvm:vm-9002-disk-1"), ("local-lvm", None, "vm-9002-disk-1")
         )
         self.assertEqual(
-            abr_v41._parse_datastore_path_parts("local-dir:9002/vm-9002-disk-0.qcow2"),
+            vm_platforms._parse_datastore_path_parts("local-dir:9002/vm-9002-disk-0.qcow2"),
             ("local-dir", None, "9002/vm-9002-disk-0.qcow2"),
         )
-        self.assertEqual(abr_v41._parse_datastore_path_parts("C:\\VMs\\a.vhdx"), ("C:", "VMs", "a.vhdx"))
+        self.assertEqual(vm_platforms._parse_datastore_path_parts("C:\\VMs\\a.vhdx"), ("C:", "VMs", "a.vhdx"))
 
     def test_the_source_vm_of_a_pve_point_has_its_node_storage_firmware_and_adapters(self):
         RESOURCES_BY_HV.clear()
         self.addCleanup(RESOURCES_BY_HV.clear)
         manifest = _manifest("task-c", CHAIN[2][2])
-        source = abr_v41._build_restore_source_vm({"id": "point-c", "inventory_id": "inv-1", "vm_id": "9002"}, manifest)
+        source = restore_targets._build_restore_source_vm({"id": "point-c", "inventory_id": "inv-1", "vm_id": "9002"}, manifest)
         self.assertEqual(
             (source["original_host"], source["original_datastore"], source["firmware"]), (NODE, "local-lvm", "efi")
         )

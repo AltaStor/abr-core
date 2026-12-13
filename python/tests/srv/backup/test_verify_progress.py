@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from python.srv.core import mongo_db_wrapper
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     HYPERVISORS,
@@ -25,7 +26,13 @@ from python.srv.core.storage_tool import (
     verify_disk_tool_backup,
 )
 from python.srv.core.subprocess_util import CompletedProcess
-from python.srv.services import abr_v41
+from python.srv.services import api_errors
+from python.srv.services.engine import (
+    chain_verify,
+    point_records,
+    repository_admin,
+    session_records,
+)
 
 
 def _disk_tool_stub(*, percentages=(25, 50, 75, 100), listing_names=None, corrupt_names=()):
@@ -67,13 +74,13 @@ class _VerifyFixture(unittest.TestCase):
         REPOSITORIES.clear()
 
     def _chain_with_disks(self, disk_count: int, *, execution_types=("ActiveFull",)) -> str:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "VerifyRepo", "type": "local", "path": str(Path(self._repo_root))}
         )
         chain_id = ""
         parent_point_id = None
         for order, execution_type in enumerate(execution_types, start=1):
-            point = abr_v41.normalize_backup_point(
+            point = point_records.normalize_backup_point(
                 {
                     "id": f"point-{order}",
                     "job_id": "job-1",
@@ -98,7 +105,7 @@ class _VerifyFixture(unittest.TestCase):
                     },
                 }
             )
-            abr_v41.persist_backup(point)
+            mongo_db_wrapper.persist_backup(point)
             parent_point_id = str(point["id"])
             chain_id = str(point["chain_id"])
         return chain_id
@@ -111,7 +118,7 @@ class VerifyChainProgressTests(_VerifyFixture):
         chain_id = self._chain_with_disks(1)
         updates: list[dict] = []
 
-        report = abr_v41.verify_backup_chain(chain_id, progress_callback=updates.append)
+        report = chain_verify.verify_backup_chain(chain_id, progress_callback=updates.append)
 
         self.assertEqual(report["result"], "valid")
         percentages = [update["progress"] for update in updates]
@@ -126,7 +133,7 @@ class VerifyChainProgressTests(_VerifyFixture):
         chain_id = self._chain_with_disks(4)
         updates: list[dict] = []
 
-        abr_v41.verify_backup_chain(chain_id, progress_callback=updates.append)
+        chain_verify.verify_backup_chain(chain_id, progress_callback=updates.append)
 
         percentages = [update["progress"] for update in updates]
         self.assertEqual(percentages, sorted(percentages))
@@ -139,7 +146,7 @@ class VerifyChainProgressTests(_VerifyFixture):
         chain_id = self._chain_with_disks(1)
         updates: list[dict] = []
 
-        abr_v41.verify_backup_chain(chain_id, progress_callback=updates.append)
+        chain_verify.verify_backup_chain(chain_id, progress_callback=updates.append)
 
         middle = [update["message"] for update in updates if 0 < update["progress"] < 100]
         self.assertTrue(any("50%" in message for message in middle), middle)
@@ -149,7 +156,7 @@ class VerifyChainProgressTests(_VerifyFixture):
         run_disk_tool_mock.side_effect = _disk_tool_stub()
         chain_id = self._chain_with_disks(2)
 
-        report = abr_v41.verify_backup_chain(chain_id)
+        report = chain_verify.verify_backup_chain(chain_id)
 
         self.assertEqual(report["result"], "valid")
         self.assertEqual(report["checked_artifacts"], 2)
@@ -161,7 +168,7 @@ class VerifyChainProgressTests(_VerifyFixture):
         run_disk_tool_mock.side_effect = _disk_tool_stub(percentages=(100,))
         chain_id = self._chain_with_disks(8)
 
-        report = abr_v41.verify_backup_chain(chain_id, should_cancel=lambda: True)
+        report = chain_verify.verify_backup_chain(chain_id, should_cancel=lambda: True)
 
         self.assertEqual(report["result"], "canceled")
         self.assertTrue(report["canceled"])
@@ -177,7 +184,7 @@ class VerifyEncryptionKeyTests(_VerifyFixture):
             record["encryption_enabled"] = True
             if key is not None:
                 record["encryption_key"] = key
-            abr_v41.persist_backup(record)
+            mongo_db_wrapper.persist_backup(record)
 
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_the_stored_key_is_handed_to_the_mover(self, run_disk_tool_mock) -> None:
@@ -185,7 +192,7 @@ class VerifyEncryptionKeyTests(_VerifyFixture):
         chain_id = self._chain_with_disks(1)
         self._encrypt_chain(chain_id, key="stored-key")
 
-        report = abr_v41.verify_backup_chain(chain_id)
+        report = chain_verify.verify_backup_chain(chain_id)
 
         self.assertEqual(report["result"], "valid")
         verify_calls = [call for call in run_disk_tool_mock.call_args_list if call.args[0][0] == "verify"]
@@ -201,7 +208,7 @@ class VerifyEncryptionKeyTests(_VerifyFixture):
         chain_id = self._chain_with_disks(1)
         self._encrypt_chain(chain_id, key="stored-key")
 
-        abr_v41.verify_backup_chain(chain_id, encryption_key="typed-by-hand")
+        chain_verify.verify_backup_chain(chain_id, encryption_key="typed-by-hand")
 
         verify_calls = [call for call in run_disk_tool_mock.call_args_list if call.args[0][0] == "verify"]
         for call in verify_calls:
@@ -214,7 +221,7 @@ class VerifyEncryptionKeyTests(_VerifyFixture):
         chain_id = self._chain_with_disks(1)
         self._encrypt_chain(chain_id, key=None)
 
-        report = abr_v41.verify_backup_chain(chain_id)
+        report = chain_verify.verify_backup_chain(chain_id)
 
         self.assertNotEqual(report["result"], "valid")
         self.assertTrue(any("no decryption key" in str(error.get("message")) for error in report["errors"]), report)
@@ -224,7 +231,7 @@ class VerifyEncryptionKeyTests(_VerifyFixture):
         run_disk_tool_mock.side_effect = _disk_tool_stub()
         chain_id = self._chain_with_disks(1)
 
-        report = abr_v41.verify_backup_chain(chain_id)
+        report = chain_verify.verify_backup_chain(chain_id)
 
         self.assertEqual(report["result"], "valid")
         verify_calls = [call for call in run_disk_tool_mock.call_args_list if call.args[0][0] == "verify"]
@@ -238,10 +245,10 @@ class VerifySessionTests(_VerifyFixture):
         run_disk_tool_mock.side_effect = _disk_tool_stub()
         chain_id = self._chain_with_disks(2)
 
-        payload = abr_v41.verify_backup_chain_request(chain_id, wait=True)
+        payload = chain_verify.verify_backup_chain_request(chain_id, wait=True)
 
         self.assertEqual(payload["result"], "valid")
-        session = abr_v41.get_session(payload["session_id"])
+        session = session_records.get_session(payload["session_id"])
         self.assertEqual(session["state"], "completed")
         self.assertEqual(session["type"], "verify")
         self.assertEqual(session["progress"], 100)
@@ -255,8 +262,8 @@ class VerifySessionTests(_VerifyFixture):
         run_disk_tool_mock.side_effect = _disk_tool_stub()
         chain_id = self._chain_with_disks(1, execution_types=("ActiveFull", "Incremental"))
 
-        payload = abr_v41.verify_backup_chain_request(chain_id, wait=True)
-        session = abr_v41.get_session(payload["session_id"])
+        payload = chain_verify.verify_backup_chain_request(chain_id, wait=True)
+        session = session_records.get_session(payload["session_id"])
 
         self.assertEqual(payload["result"], "valid")
         self.assertEqual(session["verify"]["checked_restore_points"], 2)
@@ -267,19 +274,19 @@ class VerifySessionTests(_VerifyFixture):
         run_disk_tool_mock.side_effect = _disk_tool_stub()
         chain_id = self._chain_with_disks(1)
 
-        payload = abr_v41.verify_backup_chain_request(chain_id, wait=True)
+        payload = chain_verify.verify_backup_chain_request(chain_id, wait=True)
         task = TASKS[payload["session_id"]]
 
         self.assertIsNone(task["job_id"])
-        self.assertIsNone(abr_v41.get_session(payload["session_id"])["job"])
-        self.assertEqual(abr_v41._active_sessions_for_job("job-1"), [])
+        self.assertIsNone(session_records.get_session(payload["session_id"])["job"])
+        self.assertEqual(session_records._active_sessions_for_job("job-1"), [])
 
     @patch("python.srv.core.storage_tool.run_disk_tool")
     def test_a_non_waiting_call_hands_back_a_session_to_follow(self, run_disk_tool_mock) -> None:
         run_disk_tool_mock.side_effect = _disk_tool_stub()
         chain_id = self._chain_with_disks(2)
 
-        started = abr_v41.verify_backup_chain_request(chain_id, wait=False)
+        started = chain_verify.verify_backup_chain_request(chain_id, wait=False)
 
         self.assertEqual(started["result"], "running")
         session_id = started["session_id"]
@@ -293,10 +300,10 @@ class VerifySessionTests(_VerifyFixture):
         run_disk_tool_mock.side_effect = _disk_tool_stub(corrupt_names={"01-disk.vmdk"})
         chain_id = self._chain_with_disks(2)
 
-        payload = abr_v41.verify_backup_chain_request(chain_id, wait=True)
+        payload = chain_verify.verify_backup_chain_request(chain_id, wait=True)
 
         self.assertEqual(payload["result"], "invalid")
-        session = abr_v41.get_session(payload["session_id"])
+        session = session_records.get_session(payload["session_id"])
         self.assertEqual(session["state"], "failed")
         self.assertEqual(session["verify"]["result"], "invalid")
         self.assertIn("corrupt", session["verify"]["errors"][0]["message"])
@@ -319,12 +326,12 @@ class VerifySessionTests(_VerifyFixture):
         run_disk_tool_mock.side_effect = _side_effect
         chain_id = self._chain_with_disks(1)
 
-        started = abr_v41.verify_backup_chain_request(chain_id, wait=False)
+        started = chain_verify.verify_backup_chain_request(chain_id, wait=False)
         session_id = started["session_id"]
         try:
-            self._wait_for(lambda: abr_v41.get_session(session_id)["progress"] > 0)
-            seen_states.append(abr_v41.get_session(session_id)["state"])
-            listed = abr_v41.list_sessions_page()
+            self._wait_for(lambda: session_records.get_session(session_id)["progress"] > 0)
+            seen_states.append(session_records.get_session(session_id)["state"])
+            listed = session_records.list_sessions_page()
             self.assertIn(session_id, [item["id"] for item in listed["items"]])
         finally:
             release.set()
@@ -356,10 +363,10 @@ class VerifySessionTests(_VerifyFixture):
         run_disk_tool_mock.side_effect = _side_effect
         chain_id = self._chain_with_disks(8)
 
-        started = abr_v41.verify_backup_chain_request(chain_id, wait=False)
+        started = chain_verify.verify_backup_chain_request(chain_id, wait=False)
         session_id = started["session_id"]
-        self._wait_for(lambda: abr_v41.get_session(session_id)["progress"] > 0)
-        stopped = abr_v41.stop_session(session_id)
+        self._wait_for(lambda: session_records.get_session(session_id)["progress"] > 0)
+        stopped = session_records.stop_session(session_id)
         self.assertEqual(stopped["state"], "stopping")
         release.set()
 
@@ -370,8 +377,8 @@ class VerifySessionTests(_VerifyFixture):
         self.assertLess(len(started_names), 8)
 
     def test_a_missing_chain_is_a_404_before_any_session_is_created(self) -> None:
-        with self.assertRaises(abr_v41.ApiError) as ctx:
-            abr_v41.verify_backup_chain_request("backup::nope", wait=False)
+        with self.assertRaises(api_errors.ApiError) as ctx:
+            chain_verify.verify_backup_chain_request("backup::nope", wait=False)
 
         self.assertEqual(ctx.exception.status_code, 404)
         self.assertEqual(TASKS, {})
@@ -387,7 +394,7 @@ class VerifySessionTests(_VerifyFixture):
     def _wait_for_session_state(self, session_id: str, states: set[str], timeout: float = 15.0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            session = abr_v41.get_session(session_id)
+            session = session_records.get_session(session_id)
             if session["state"] in states:
                 return session
             time.sleep(0.02)

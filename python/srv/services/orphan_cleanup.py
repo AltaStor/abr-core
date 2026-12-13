@@ -19,7 +19,12 @@ from datetime import timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from python.srv.core.mongo_db_wrapper import BACKUPS, TASKS, catalog_entries, catalog_records
+from python.srv.core.mongo_db_wrapper import (
+    BACKUPS,
+    TASKS,
+    catalog_entries,
+    catalog_records,
+)
 from python.srv.core.storage_tool import (
     StorageToolError,
     is_abr_repository,
@@ -94,9 +99,9 @@ def _folder_state(folder: Path) -> tuple[int, float, list[str]]:
 def find_orphans(repository: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """The orphaned session folders of a repository, and those without a manifest that are kept, each with why."""
     from python.srv.services import catalog_rebuild
-    from python.srv.services.abr_v41 import _import_location
+    from python.srv.services.engine import chain_import
 
-    abr_path, label = _import_location(repository, "")
+    abr_path, label = chain_import._import_location(repository, "")
     backups, metadata = list_repository_names(repository, abr_path, recursive=True)
     other = repository_catalog.other_server_using(repository, metadata)
     if other:
@@ -195,15 +200,15 @@ def cleanup_orphans(repository: dict[str, Any], *, dry_run: bool, only: set[str]
 
 
 def cleanup_request(record_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    from python.srv.services.abr_v41 import _ensure_share_mounted, stored_repository
+    from python.srv.services.engine import point_storage, repository_records
 
     if not payload.get("orphans"):
         raise api_error(422, "invalid_argument", "Name what to clean up: orphans")
     sessions = payload.get("sessions")
     if sessions is not None and not (isinstance(sessions, list) and all(isinstance(item, str) for item in sessions)):
         raise api_error(422, "invalid_argument", "sessions lists session folders relative to the repository")
-    repository = stored_repository(record_id=record_id)
-    _ensure_share_mounted(repository)
+    repository = repository_records.stored_repository(record_id=record_id)
+    point_storage._ensure_share_mounted(repository)
     return cleanup_orphans(
         repository,
         dry_run=bool(payload.get("dry_run", True)),

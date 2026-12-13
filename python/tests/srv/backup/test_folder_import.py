@@ -15,9 +15,10 @@ from python.srv.api.auth_guard import require_session
 from python.srv.backup_server import app
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
 from python.srv.core.storage_tool import StorageToolError
-from python.srv.services import abr_v41, session_manifests
+from python.srv.services import session_manifests
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import chain_import
+from python.srv.services.engine import chain_import, point_records, repository_admin
+from python.srv.services.engine import chain_import as engine_chain_import
 from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 
 FULL = "2026-11-01T01:00:00+00:00"
@@ -66,13 +67,13 @@ class FolderImportTests(unittest.TestCase):
             self._session(vm, "m-inc2", INC2, "a-inc1")
 
     def _points(self, vm: str) -> list[dict]:
-        found = [point for point in abr_v41.normalized_backup_points() if point["vm_id"] == vm]
+        found = [point for point in point_records.normalized_backup_points() if point["vm_id"] == vm]
         return sorted(found, key=lambda point: point["created_at"])
 
     def test_the_repository_root_imports_every_session_oldest_first_into_one_chain_per_vm(self) -> None:
         self._two_vms()
 
-        result = abr_v41.import_backup_request(path_value=str(self.root), repo_id="new")
+        result = engine_chain_import.import_backup_request(path_value=str(self.root), repo_id="new")
 
         self.assertEqual((result["sessions_found"], result["imported"], result["already_imported"], result["failed"]), (6, 6, 0, 0))
         for vm in ("vm-a", "vm-b"):
@@ -90,7 +91,7 @@ class FolderImportTests(unittest.TestCase):
         self._two_vms()
         self.tool.recursive = False
 
-        result = abr_v41.import_backup_request(path_value=str(self.root), repo_id="new")
+        result = engine_chain_import.import_backup_request(path_value=str(self.root), repo_id="new")
 
         self.assertEqual(result["imported"], 6)
         self.assertEqual((self.tool.trees, len(self.tool.loaded)), ([], 6))
@@ -98,7 +99,7 @@ class FolderImportTests(unittest.TestCase):
     def test_a_vm_folder_imports_that_vm_only(self) -> None:
         self._two_vms()
 
-        result = abr_v41.import_backup_request(path_value=str(self.root / "job-1" / "vm-a"), repo_id="new")
+        result = engine_chain_import.import_backup_request(path_value=str(self.root / "job-1" / "vm-a"), repo_id="new")
 
         self.assertEqual(result["imported"], 3)
         self.assertEqual(len(self._points("vm-a")), 3)
@@ -106,12 +107,12 @@ class FolderImportTests(unittest.TestCase):
 
     def test_a_second_run_adds_nothing_and_says_the_sessions_are_already_there(self) -> None:
         self._two_vms()
-        abr_v41.import_backup_request(path_value=str(self.root), repo_id="new")
+        engine_chain_import.import_backup_request(path_value=str(self.root), repo_id="new")
 
-        again = abr_v41.import_backup_request(path_value=str(self.root), repo_id="new")
+        again = engine_chain_import.import_backup_request(path_value=str(self.root), repo_id="new")
 
         self.assertEqual((again["imported"], again["already_imported"], again["failed"]), (0, 6, 0))
-        self.assertEqual(len(abr_v41.normalized_backup_points()), 6)
+        self.assertEqual(len(point_records.normalized_backup_points()), 6)
         self.assertTrue(all(entry["backup_id"] for entry in again["sessions"]))
 
     def test_a_session_that_cannot_be_imported_is_named_and_the_others_still_are(self) -> None:
@@ -123,7 +124,7 @@ class FolderImportTests(unittest.TestCase):
         (broken / "01-disk.vmdk.abri").write_bytes(b"index")
         (broken / "manifest.json").write_text("{not json", encoding="utf-8")
 
-        result = abr_v41.import_backup_request(path_value=str(self.root), repo_id="new")
+        result = engine_chain_import.import_backup_request(path_value=str(self.root), repo_id="new")
 
         self.assertEqual((result["imported"], result["failed"]), (2, 2))
         failed = {entry["path"]: entry["message"] for entry in result["sessions"] if entry["result"] == "failed"}
@@ -135,7 +136,7 @@ class FolderImportTests(unittest.TestCase):
         (self.root / "empty").mkdir()
 
         with self.assertRaises(ApiError) as raised:
-            abr_v41.import_backup_request(path_value=str(self.root / "empty"), repo_id="new")
+            engine_chain_import.import_backup_request(path_value=str(self.root / "empty"), repo_id="new")
 
         self.assertEqual((raised.exception.status_code, raised.exception.code), (422, "invalid_import"))
         self.assertIn("No backup session is found", raised.exception.message)
@@ -143,12 +144,12 @@ class FolderImportTests(unittest.TestCase):
     def test_a_session_folder_still_imports_that_session_as_before(self) -> None:
         session = self._session("vm-a", "s1", FULL)
 
-        result = abr_v41.import_backup_request(path_value=str(session), repo_id="new")
+        result = engine_chain_import.import_backup_request(path_value=str(session), repo_id="new")
 
         self.assertNotIn("sessions", result)
         self.assertEqual(result["restore_point_count"], 1)
         with self.assertRaises(ApiError) as raised:
-            abr_v41.import_backup_request(path_value=str(session / "manifest.json"), repo_id="new")
+            engine_chain_import.import_backup_request(path_value=str(session / "manifest.json"), repo_id="new")
         self.assertEqual(raised.exception.code, "import_already_done")
         # The sessions were found and read through the tool, and the manifest of a session of 26.11 from its
         # manifest.json only because the tool found no manifest.abrm
@@ -157,7 +158,7 @@ class FolderImportTests(unittest.TestCase):
 
     def test_a_missing_path_is_still_not_found(self) -> None:
         with self.assertRaises(ApiError) as raised:
-            abr_v41.import_backup_request(path_value=str(self.root / "nowhere"), repo_id="new")
+            engine_chain_import.import_backup_request(path_value=str(self.root / "nowhere"), repo_id="new")
 
         self.assertEqual((raised.exception.status_code, raised.exception.code), (404, "import_path_not_found"))
 
@@ -182,7 +183,7 @@ class FolderImportTests(unittest.TestCase):
         probe.mkdir(parents=True)
         (probe / "probe.abri").write_bytes(b"index")
 
-        result = abr_v41.import_backup_request(path_value=str(self.root), repo_id="new")
+        result = engine_chain_import.import_backup_request(path_value=str(self.root), repo_id="new")
 
         self.assertEqual((result["sessions_found"], result["imported"]), (1, 1))
         point = BACKUPS[result["sessions"][0]["restore_point_id"]]
@@ -193,25 +194,25 @@ class FolderImportTests(unittest.TestCase):
 
     def test_rescan_counts_the_sessions_the_catalog_does_not_know(self) -> None:
         self._two_vms()
-        self.assertEqual(len(abr_v41.sessions_not_in_catalog(REPOSITORIES["new"])), 6)
+        self.assertEqual(len(engine_chain_import.sessions_not_in_catalog(REPOSITORIES["new"])), 6)
 
-        abr_v41.import_backup_request(path_value=str(self.root / "job-1" / "vm-a"), repo_id="new")
+        engine_chain_import.import_backup_request(path_value=str(self.root / "job-1" / "vm-a"), repo_id="new")
 
-        self.assertEqual(len(abr_v41.sessions_not_in_catalog(REPOSITORIES["new"])), 3)
-        abr_v41.import_backup_request(path_value=str(self.root), repo_id="new")
-        self.assertEqual(abr_v41.sessions_not_in_catalog(REPOSITORIES["new"]), [])
+        self.assertEqual(len(engine_chain_import.sessions_not_in_catalog(REPOSITORIES["new"])), 3)
+        engine_chain_import.import_backup_request(path_value=str(self.root), repo_id="new")
+        self.assertEqual(engine_chain_import.sessions_not_in_catalog(REPOSITORIES["new"]), [])
 
     def test_rescan_says_how_many_and_how_to_register_them(self) -> None:
         self._two_vms()
 
-        result = abr_v41.rescan_repository("new")
+        result = repository_admin.rescan_repository("new")
 
         self.assertEqual(result["sessions_not_in_catalog"], 6)
         self.assertIn('abr repo rebuild --name "New"', result["import_hint"])
         self.assertEqual(result["catalog"]["restore_points"], 0)
 
-        abr_v41.import_backup_request(path_value=str(self.root), repo_id="new")
-        after = abr_v41.rescan_repository("new")
+        engine_chain_import.import_backup_request(path_value=str(self.root), repo_id="new")
+        after = repository_admin.rescan_repository("new")
         self.assertNotIn("sessions_not_in_catalog", after)
         self.assertNotIn("import_hint", after)
 
@@ -220,7 +221,7 @@ class FolderImportTests(unittest.TestCase):
         refusal = StorageToolError(f"Directory '{self.root}' has permissions 755, expected 750 or stricter!")
 
         with patch.object(chain_import, "list_repository_names", side_effect=refusal):
-            result = abr_v41.rescan_repository("new")
+            result = repository_admin.rescan_repository("new")
 
         self.assertEqual(result["status"], "available")
         self.assertNotIn("sessions_not_in_catalog", result)
@@ -247,8 +248,8 @@ class FolderImportTests(unittest.TestCase):
             }
             (session / "manifest.abrm").write_text(json.dumps(manifest), encoding="utf-8")
 
-        self.assertEqual(len(abr_v41.sessions_not_in_catalog(REPOSITORIES["s3"])), 2)
-        result = abr_v41.import_backup_request(path_value="", repo_id="s3")
+        self.assertEqual(len(engine_chain_import.sessions_not_in_catalog(REPOSITORIES["s3"])), 2)
+        result = engine_chain_import.import_backup_request(path_value="", repo_id="s3")
 
         self.assertEqual((result["sessions_found"], result["imported"], result["failed"]), (2, 2, 0))
         full, incremental = sorted(
@@ -257,7 +258,7 @@ class FolderImportTests(unittest.TestCase):
         self.assertEqual(incremental["parent_point_id"], full["id"])
         self.assertEqual(incremental["artifact"]["disks"][0]["abr_path"], "lab/job-1/vm-s/t2")
         self.assertEqual(result["path"], "s3://abr/lab")
-        self.assertEqual(abr_v41.sessions_not_in_catalog(REPOSITORIES["s3"]), [])
+        self.assertEqual(engine_chain_import.sessions_not_in_catalog(REPOSITORIES["s3"]), [])
 
 
 class FolderImportApiTests(unittest.TestCase):

@@ -39,8 +39,9 @@ from python.srv.plugins.hyperv.vhdx_tool import (
     appliance_address_toward,
     configured_share_server,
 )
-from python.srv.services import abr_v41, posix_acl
+from python.srv.services import posix_acl
 from python.srv.services.api_errors import ApiError, api_error
+from python.srv.services.engine import inventory_tree, repository_records
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +89,7 @@ def is_shared(record: dict[str, Any] | None) -> bool:
 def _hyperv_hosts() -> list[str]:
     hosts: list[str] = []
     for record in sorted(catalog_records(HYPERVISORS), key=lambda item: str(item.get("name") or item.get("id") or "")):
-        if not abr_v41._inventory_is_hyperv(record.get("id")):
+        if not inventory_tree._inventory_is_hyperv(record.get("id")):
             continue
         host = str(_metadata(record).get("host") or "").strip()
         if host and host not in hosts:
@@ -299,7 +300,7 @@ def refuse_while_hyperv_jobs_use(record: dict[str, Any]) -> None:
     jobs = sorted(
         str(job.get("name") or job.get("id"))
         for job in catalog_records(JOBS)
-        if str(job.get("repo_id") or "") == repository_id and abr_v41._inventory_is_hyperv(job.get("inventory_id"))
+        if str(job.get("repo_id") or "") == repository_id and inventory_tree._inventory_is_hyperv(job.get("inventory_id"))
     )
     if jobs:
         raise api_error(
@@ -367,7 +368,7 @@ def share_new_repository(created: dict[str, Any]) -> dict[str, Any]:
         logger.warning("%s is added but not shared: %s", _name(stored), exc.message)
         warning = f"{exc.message}. {_name(stored)} is added as a local repository; share it later (abr repo share add)"
         return {**created, "share_error": exc.message, "warnings": [*(created.get("warnings") or []), warning]}
-    shared = {**abr_v41.resolve_repository(record_id=repository_id), "warnings": created.get("warnings") or []}
+    shared = {**repository_records.resolve_repository(record_id=repository_id), "warnings": created.get("warnings") or []}
     if created.get("found"):
         shared["found"] = created["found"]
     return shared

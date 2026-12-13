@@ -8,15 +8,17 @@ from unittest.mock import patch
 
 from python.srv.core import job_scheduler
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
-from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import (
     job_records,
     job_start,
+    point_records,
     restore_start,
     schedules,
     session_records,
 )
+from python.srv.services.engine import job_records as engine_job_records
+from python.srv.services.engine import job_start as engine_job_start
 
 JOB_ID = "job-1"
 VM_ID = "vm-1"
@@ -24,7 +26,7 @@ REPO_ID = "repo-1"
 
 
 def _point(point_id: str, execution_type: str, created_at: str) -> dict:
-    return abr_v41.normalize_backup_point(
+    return point_records.normalize_backup_point(
         {
             "id": point_id,
             "job_id": JOB_ID,
@@ -47,7 +49,7 @@ class ManualStartOnASyntheticDayTests(unittest.TestCase):
             store.clear()
         self.addCleanup(lambda: [store.clear() for store in (BACKUPS, JOBS, REPOSITORIES, TASKS)])
         REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "Local", "type": "local", "path": "/srv/backups"}
-        JOBS[JOB_ID] = abr_v41.normalize_job_record(
+        JOBS[JOB_ID] = engine_job_records.normalize_job_record(
             {
                 "id": JOB_ID,
                 "name": "j1",
@@ -81,7 +83,7 @@ class ManualStartOnASyntheticDayTests(unittest.TestCase):
         )
 
     def _start(self, **flags) -> list[dict]:
-        return abr_v41.start_job_record(JOB_ID, **flags)["items"]
+        return engine_job_start.start_job_record(JOB_ID, **flags)["items"]
 
     def _decisions(self, sessions: list[dict]) -> list[tuple[str, str]]:
         return [(TASKS[s["id"]]["parameters"]["resolved_backup_type"], TASKS[s["id"]]["parameters"]["resolved_backup_reason"]) for s in sessions]
@@ -185,13 +187,13 @@ class ManualStartOnASyntheticDayTests(unittest.TestCase):
 
 class ExecutionPhasesTests(unittest.TestCase):
     def test_the_scheduler_and_a_manual_start_split_a_synthetic_full_the_same_way(self) -> None:
-        self.assertIs(job_scheduler.execution_phases, abr_v41.execution_phases)
+        self.assertIs(job_scheduler.job_start.execution_phases, engine_job_start.execution_phases)
         self.assertEqual(
-            abr_v41.execution_phases("SyntheticFull", "SyntheticFullSchedule"),
+            engine_job_start.execution_phases("SyntheticFull", "SyntheticFullSchedule"),
             [("Incremental", "SyntheticFullSourceIncrement"), ("SyntheticFull", "SyntheticFullSchedule")],
         )
-        self.assertEqual(abr_v41.execution_phases("SyntheticFull", "ForceSynthetic"), [("SyntheticFull", "ForceSynthetic")])
-        self.assertEqual(abr_v41.execution_phases("Incremental", "StandardIncremental"), [("Incremental", "StandardIncremental")])
+        self.assertEqual(engine_job_start.execution_phases("SyntheticFull", "ForceSynthetic"), [("SyntheticFull", "ForceSynthetic")])
+        self.assertEqual(engine_job_start.execution_phases("Incremental", "StandardIncremental"), [("Incremental", "StandardIncremental")])
 
 
 if __name__ == "__main__":

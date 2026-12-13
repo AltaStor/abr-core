@@ -13,9 +13,10 @@ from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
 from python.srv.core.share_accounts import hosts_account
 from python.srv.core.storage_tool import SECRET_MASK
 from python.srv.plugins.hyperv import hyperv
-from python.srv.services import abr_v41, session_lock
+from python.srv.services import session_lock
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import repository_checks
+from python.srv.services.engine import repository_admin, repository_checks
+from python.srv.services.engine import repository_checks as engine_repository_checks
 from python.srv.services.session_lock import protection_view, same_account
 
 SHARE = {"server": "nas.example.test", "share": "AbrBackups", "username": "CORP\\abr-core", "password": "core-secret"}
@@ -76,7 +77,7 @@ class _SmbRepositoryCase(unittest.TestCase):
 
     def create(self, **fields: object) -> dict:
         payload = {"name": "NAS", "type": "smb", "path": str(self.path), **SHARE, **fields}
-        return abr_v41.create_repository_record(payload)
+        return repository_admin.create_repository_record(payload)
 
     def refused(self, call, *args) -> ApiError:
         with self.assertRaises(ApiError) as caught:
@@ -127,7 +128,7 @@ class CreateTests(_SmbRepositoryCase):
     def test_a_host_account_needs_the_repository_account(self) -> None:
         payload = {"name": "NAS", "type": "smb", "path": str(self.path), "server": "nas", "share": "s", **HOST}
 
-        error = self.refused(abr_v41.create_repository_record, payload)
+        error = self.refused(repository_admin.create_repository_record, payload)
 
         self.assertIn("A host account needs the repository's own account", error.message)
 
@@ -139,7 +140,7 @@ class CreateTests(_SmbRepositoryCase):
     def test_only_an_smb_repository_has_a_host_account(self) -> None:
         payload = {"name": "Local", "type": "local", "path": str(self.path), **HOST}
 
-        error = self.refused(abr_v41.create_repository_record, payload)
+        error = self.refused(repository_admin.create_repository_record, payload)
 
         self.assertIn("Only an SMB repository has a host account", error.message)
 
@@ -151,7 +152,7 @@ class EditTests(_SmbRepositoryCase):
         self.check.reset_mock()
 
     def edit(self, payload: dict) -> dict:
-        return abr_v41.edit_repository_record(self.repository["id"], payload)
+        return repository_admin.edit_repository_record(self.repository["id"], payload)
 
     def test_a_host_account_given_later_turns_the_lock_on_and_is_checked_from_a_host(self) -> None:
         edited = self.edit(dict(HOST))
@@ -303,7 +304,7 @@ class RepositoryCheckTests(_SmbRepositoryCase):
         repository = self.create()
         self.failing("the host account CORP\\abr-hosts can write into the repository's folder")
 
-        error = self.refused(abr_v41.edit_repository_record, repository["id"], dict(HOST))
+        error = self.refused(repository_admin.edit_repository_record, repository["id"], dict(HOST))
 
         self.assertIn("can write into the repository's folder", error.message)
         self.assertIsNone(self.metadata(repository).get("host_username"))
@@ -311,7 +312,7 @@ class RepositoryCheckTests(_SmbRepositoryCase):
     def test_removing_the_host_account_forgets_its_sids(self) -> None:
         repository = self.create(**HOST)
 
-        abr_v41.edit_repository_record(repository["id"], {"host_username": ""})
+        repository_admin.edit_repository_record(repository["id"], {"host_username": ""})
 
         self.assertNotIn("lock_sids", self.metadata(repository))
 
@@ -321,7 +322,7 @@ class RepositoryCheckTests(_SmbRepositoryCase):
         renewed = {"host": "S-1-5-21-9", "core": "S-1-5-21-8"}
         self.probe.side_effect = lambda record: {**passed_probe(record), "sids": renewed}
 
-        verified = abr_v41.verify_repository(repository["id"])
+        verified = repository_admin.verify_repository(repository["id"])
 
         self.probe.assert_called_once()
         self.assertEqual(verified["status"], "success")
@@ -332,7 +333,7 @@ class RepositoryCheckTests(_SmbRepositoryCase):
         repository = self.create(**HOST)
         self.failing("a session cannot be locked on \\\\nas.example.test\\AbrBackups")
 
-        verified = abr_v41.verify_repository(repository["id"])
+        verified = repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(verified["status"], "error")
         self.assertIn("a session cannot be locked", verified["message"])
@@ -343,7 +344,7 @@ class RepositoryCheckTests(_SmbRepositoryCase):
         payload = {"type": "smb", "path": str(self.path), **SHARE, **HOST}
 
         with patch.object(repository_checks, "_ensure_smb_repository_share"):
-            result = abr_v41.test_smb_connection(payload)
+            result = engine_repository_checks.test_smb_connection(payload)
 
         self.assertEqual(result["status"], "success")
         self.assertEqual(self.probe.call_args.args[0]["metadata"]["host_username"], "CORP\\abr-hosts")

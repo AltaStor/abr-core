@@ -14,9 +14,15 @@ from python.srv.plugins.pve import inventory as pve_inventory
 from python.srv.plugins.pve.pve import PveError, PveNode
 from python.srv.plugins.pve.pve_api import PveAuthError, PveUnreachableError
 from python.srv.plugins.pve.setup import PveSetupError
-from python.srv.plugins.pve.ssh import SshAuthError, SshError, SshHostKeyError, SshUnreachableError
-from python.srv.services import abr_v41, discovery, inventory_management
+from python.srv.plugins.pve.ssh import (
+    SshAuthError,
+    SshError,
+    SshHostKeyError,
+    SshUnreachableError,
+)
+from python.srv.services import api_errors, discovery, inventory_management
 from python.srv.services.engine import inventory_admin
+from python.srv.services.engine import inventory_admin as engine_inventory_admin
 
 PAYLOAD = {
     "name": "PVE-Cluster",
@@ -75,7 +81,7 @@ class RegistrationTests(unittest.TestCase):
         self.enterContext(patch.object(inventory_admin, "AUTO_DISCOVER_ON_INVENTORY_ADD", False))
 
     def add(self, **changes) -> dict:
-        return abr_v41.create_inventory_record({**PAYLOAD, **changes})
+        return engine_inventory_admin.create_inventory_record({**PAYLOAD, **changes})
 
     def test_adding_sets_the_cluster_up_and_keeps_its_token_and_key_not_the_password(self):
         created = self.add()
@@ -102,7 +108,7 @@ class RegistrationTests(unittest.TestCase):
             ({"password": ""}, "requires root's password"),
             ({"token": "abc"}, "takes no token"),
         ):
-            with self.subTest(changes=changes), self.assertRaises(abr_v41.ApiError) as raised:
+            with self.subTest(changes=changes), self.assertRaises(api_errors.ApiError) as raised:
                 self.add(**changes)
             self.assertEqual(raised.exception.status_code, 422)
             self.assertIn(message, raised.exception.message)
@@ -110,12 +116,12 @@ class RegistrationTests(unittest.TestCase):
 
     def test_a_failed_setup_says_why_and_registers_nothing(self):
         self.set_up.failure = SshAuthError("root@pve1.example.com:22 refused this password: Authentication failed")
-        with self.assertRaises(abr_v41.ApiError) as raised:
+        with self.assertRaises(api_errors.ApiError) as raised:
             self.add()
         self.assertEqual((raised.exception.status_code, raised.exception.details["reason"]), (422, "auth"))
         self.assertIn("Give the root password of the node at pve1.example.com", raised.exception.message)
         self.set_up.failure = PveSetupError("apt could not install abr-pve-backup")
-        with self.assertRaises(abr_v41.ApiError) as raised:
+        with self.assertRaises(api_errors.ApiError) as raised:
             self.add()
         self.assertEqual(raised.exception.details["reason"], "setup")
         self.assertEqual(HYPERVISORS, {})
@@ -131,7 +137,7 @@ class RegistrationTests(unittest.TestCase):
         for failure, service, port in cases:
             with self.subTest(service=service, port=port):
                 self.set_up.failure = failure
-                with self.assertRaises(abr_v41.ApiError) as raised:
+                with self.assertRaises(api_errors.ApiError) as raised:
                     self.add()
 
                 self.assertEqual(raised.exception.message, str(failure))
@@ -151,22 +157,22 @@ class RegistrationTests(unittest.TestCase):
                 failure.__cause__ = SshError("apt-get install failed with exit status 100: E: broken")
             with self.subTest(failure=type(failure).__name__):
                 self.set_up.failure = failure
-                with self.assertRaises(abr_v41.ApiError) as raised:
-                    abr_v41.edit_inventory_record(created["id"], {"password": "root-secret"})
+                with self.assertRaises(api_errors.ApiError) as raised:
+                    engine_inventory_admin.edit_inventory_record(created["id"], {"password": "root-secret"})
 
                 self.assertEqual((raised.exception.details["service"], raised.exception.details["port"]), ("ssh", 2222))
 
     def test_a_refused_edit_names_the_service_and_the_port_that_failed(self):
         created = self.add()
         self.set_up.failure = SshUnreachableError("SSH to pve1.example.com:22 cannot be reached: timed out", port=22)
-        with self.assertRaises(abr_v41.ApiError) as raised:
-            abr_v41.edit_inventory_record(created["id"], {"password": "root-secret"})
+        with self.assertRaises(api_errors.ApiError) as raised:
+            engine_inventory_admin.edit_inventory_record(created["id"], {"password": "root-secret"})
 
         self.assertEqual((raised.exception.details["service"], raised.exception.details["port"]), ("ssh", 22))
 
     def test_a_cluster_registered_already_is_refused(self):
         first = self.add()
-        with self.assertRaises(abr_v41.ApiError) as raised:
+        with self.assertRaises(api_errors.ApiError) as raised:
             self.add(name="PVE-Again", address="pve2.example.com")
         self.assertEqual((raised.exception.status_code, raised.exception.code), (409, "inventory_already_registered"))
         self.assertIn(
@@ -179,7 +185,7 @@ class RegistrationTests(unittest.TestCase):
         self.set_up.cluster = None
         first = self.add()
         HYPERVISORS[first["id"]]["metadata"]["cluster_name"] = None
-        with self.assertRaises(abr_v41.ApiError) as raised:
+        with self.assertRaises(api_errors.ApiError) as raised:
             self.add(name="PVE-Again", address="pve2.example.com")
         self.assertIn("Proxmox VE node 'node1' is already registered", raised.exception.message)
 
@@ -195,7 +201,7 @@ class RegistrationTests(unittest.TestCase):
 
     def test_editing_with_the_password_sets_the_cluster_up_again_with_the_same_key(self):
         created = self.add()
-        edited = abr_v41.edit_inventory_record(created["id"], {"password": "root-secret"})
+        edited = engine_inventory_admin.edit_inventory_record(created["id"], {"password": "root-secret"})
         stored = HYPERVISORS[created["id"]]["metadata"]
         self.assertEqual(
             (edited["status"], stored["token"], stored["credentials"]["password"]), ("available", "token-2", None)
@@ -211,8 +217,8 @@ class RegistrationTests(unittest.TestCase):
         ):
             with self.subTest(reason=reason):
                 self.set_up.failure = failure
-                with self.assertRaises(abr_v41.ApiError) as raised:
-                    abr_v41.edit_inventory_record(created["id"], {"password": "root-secret", "description": "edited"})
+                with self.assertRaises(api_errors.ApiError) as raised:
+                    engine_inventory_admin.edit_inventory_record(created["id"], {"password": "root-secret", "description": "edited"})
 
                 self.assertEqual(
                     (raised.exception.status_code, raised.exception.code, raised.exception.details["reason"]),
@@ -225,14 +231,14 @@ class RegistrationTests(unittest.TestCase):
         created = self.add()
         self.set_up.failure = RuntimeError("unexpected")
         with self.assertRaisesRegex(RuntimeError, "unexpected"):
-            abr_v41.edit_inventory_record(created["id"], {"password": "root-secret"})
+            engine_inventory_admin.edit_inventory_record(created["id"], {"password": "root-secret"})
         self.assertEqual(HYPERVISORS[created["id"]]["metadata"]["token"], "token-1")
 
     def test_editing_without_the_password_records_a_failed_check_as_the_status(self):
         created = self.add()
         refused = pve_inventory.PveRegistrationError("root@pve1.example.com:22 refused AltaStor's SSH key", reason="auth")
         with patch.object(pve_inventory, "test_connection", side_effect=refused):
-            edited = abr_v41.edit_inventory_record(created["id"], {"port": 8007})
+            edited = engine_inventory_admin.edit_inventory_record(created["id"], {"port": 8007})
 
         self.assertEqual((edited["status"], edited["status_error"]), ("unavailable", str(refused)))
         self.assertEqual(HYPERVISORS[created["id"]]["metadata"]["port"], 8007)
@@ -242,7 +248,7 @@ class RegistrationTests(unittest.TestCase):
         with patch.object(
             pve_inventory, "test_connection", return_value={"cluster": "cluster1", "computer": "node1"}
         ) as checked:
-            edited = abr_v41.edit_inventory_record(created["id"], {"port": 8007})
+            edited = engine_inventory_admin.edit_inventory_record(created["id"], {"port": 8007})
         self.assertEqual((edited["status"], len(self.set_up.calls), checked.call_count), ("available", 1, 1))
         self.assertEqual(HYPERVISORS[created["id"]]["metadata"]["port"], 8007)
 
@@ -266,7 +272,7 @@ class RegistrationTests(unittest.TestCase):
         with patch.object(pve_inventory, "NodeShell", Shell), patch.object(
             pve_inventory, "tear_down", return_value=["API token"]
         ) as torn:
-            removed = abr_v41.remove_inventory_record(created["id"])
+            removed = engine_inventory_admin.remove_inventory_record(created["id"])
         self.assertEqual(removed, {"id": created["id"], "removed": True})
         self.assertEqual(reached, ["pve1.example.com", "pve2.example.com"])
         self.assertEqual(torn.call_args.args[1], created["id"])
@@ -275,7 +281,7 @@ class RegistrationTests(unittest.TestCase):
         created = self.add()
         with patch.object(pve_inventory, "NodeShell", side_effect=SshError("unreachable")):
             with self.assertLogs("python.srv.plugins.pve.inventory", "WARNING"):
-                removed = abr_v41.remove_inventory_record(created["id"])
+                removed = engine_inventory_admin.remove_inventory_record(created["id"])
         self.assertTrue(removed["removed"])
         self.assertRegex(
             removed["warnings"][0], r"Remove the token abr@pve!altastor-\w+ and the root SSH key marked .* by hand"

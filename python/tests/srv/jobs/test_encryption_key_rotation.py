@@ -6,7 +6,6 @@ from __future__ import annotations
 import unittest
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS
-from python.srv.services import abr_v41
 from python.srv.services.backup_catalog import (
     _resolve_point_encryption_key_id,
     backfill_backup_encryption_key_ids,
@@ -15,6 +14,7 @@ from python.srv.services.backup_mode import (
     encryption_changed_since_last_backup,
     resolve_job_backup_mode,
 )
+from python.srv.services.engine import encryption_keys, job_records, job_views
 
 KEY_A = "et-key-alpha-000000000001"
 KEY_B = "et-key-bravo-000000000002"
@@ -22,7 +22,7 @@ KEY_C = "et-key-charlie-0000000003"
 
 
 def _validated(params: dict, previous: dict | None = None) -> dict:
-    return abr_v41._validate_task_parameters(dict(params), previous=previous)
+    return job_records._validate_task_parameters(dict(params), previous=previous)
 
 
 class JobKeyListTests(unittest.TestCase):
@@ -80,7 +80,7 @@ class JobKeyListTests(unittest.TestCase):
         self.assertNotIn("encryption_key_id", disabled)
 
     def _turned_off(self, previous: dict) -> dict:
-        merged = abr_v41._merge_task_parameters(previous, {"encryption_enabled": None, "encryption_key": None})
+        merged = job_records._merge_task_parameters(previous, {"encryption_enabled": None, "encryption_key": None})
         return _validated(merged, previous=previous)
 
     def test_turning_encryption_off_the_way_the_cli_does_keeps_the_list(self) -> None:
@@ -169,18 +169,18 @@ class RestoreKeyResolutionTests(unittest.TestCase):
         JOBS["job-1"] = self._rotated_job()
         point = {"id": "p1", "job_id": "job-1", "encryption_enabled": True, "encryption_key_id": 0}
 
-        self.assertEqual(abr_v41._resolve_restore_encryption_key(point), KEY_A)
+        self.assertEqual(encryption_keys._resolve_restore_encryption_key(point), KEY_A)
 
     def test_a_point_written_under_the_current_key_resolves_it(self) -> None:
         JOBS["job-1"] = self._rotated_job()
         point = {"id": "p2", "job_id": "job-1", "encryption_enabled": True, "encryption_key_id": 1}
 
-        self.assertEqual(abr_v41._resolve_restore_encryption_key(point), KEY_B)
+        self.assertEqual(encryption_keys._resolve_restore_encryption_key(point), KEY_B)
 
     def test_the_key_stored_on_the_point_still_wins_so_a_deleted_job_cannot_strand_it(self) -> None:
         point = {"id": "p3", "job_id": "gone", "encryption_enabled": True, "encryption_key": KEY_A}
 
-        self.assertEqual(abr_v41._resolve_restore_encryption_key(point), KEY_A)
+        self.assertEqual(encryption_keys._resolve_restore_encryption_key(point), KEY_A)
 
     def test_the_key_the_point_was_written_with_wins_over_a_job_key_that_reused_its_id(self) -> None:
         JOBS["job-1"] = {
@@ -191,7 +191,7 @@ class RestoreKeyResolutionTests(unittest.TestCase):
         }
         point = {"id": "p5", "job_id": "job-1", "encryption_enabled": True, "encryption_key_id": 0, "encryption_key": KEY_A}
 
-        self.assertEqual(abr_v41._resolve_restore_encryption_key(point), KEY_A)
+        self.assertEqual(encryption_keys._resolve_restore_encryption_key(point), KEY_A)
 
     def test_a_point_without_its_own_copy_resolves_its_id_while_the_job_no_longer_encrypts(self) -> None:
         rotated = self._rotated_job()
@@ -199,7 +199,7 @@ class RestoreKeyResolutionTests(unittest.TestCase):
         JOBS["job-1"] = rotated
         point = {"id": "p8", "job_id": "job-1", "encryption_enabled": True, "encryption_key_id": 0}
 
-        self.assertEqual(abr_v41._resolve_restore_encryption_key(point), KEY_A)
+        self.assertEqual(encryption_keys._resolve_restore_encryption_key(point), KEY_A)
 
     def test_a_copy_that_cannot_be_decrypted_falls_back_to_the_key_id(self) -> None:
         JOBS["job-1"] = self._rotated_job()
@@ -211,7 +211,7 @@ class RestoreKeyResolutionTests(unittest.TestCase):
             "encryption_key": "abr-enc:v1:placeholder-that-cannot-be-decrypted",
         }
 
-        self.assertEqual(abr_v41._resolve_restore_encryption_key(point), KEY_A)
+        self.assertEqual(encryption_keys._resolve_restore_encryption_key(point), KEY_A)
 
     def test_every_point_of_a_job_turned_off_and_on_again_gets_its_own_key(self) -> None:
         first = _validated({"encryption_enabled": True, "encryption_key": KEY_A})
@@ -228,7 +228,7 @@ class RestoreKeyResolutionTests(unittest.TestCase):
         self.assertEqual(again["encryption_key_id"], 2)
         for key, point in points.items():
             with self.subTest(point["id"]):
-                self.assertEqual(abr_v41._resolve_restore_encryption_key(point), key)
+                self.assertEqual(encryption_keys._resolve_restore_encryption_key(point), key)
 
     def test_the_copy_on_the_point_is_the_fallback_when_the_job_is_gone(self) -> None:
         point = {
@@ -239,7 +239,7 @@ class RestoreKeyResolutionTests(unittest.TestCase):
             "encryption_key": KEY_A,
         }
 
-        self.assertEqual(abr_v41._resolve_restore_encryption_key(point), KEY_A)
+        self.assertEqual(encryption_keys._resolve_restore_encryption_key(point), KEY_A)
 
     def test_an_id_the_job_no_longer_lists_falls_back_to_the_stored_copy(self) -> None:
         JOBS["job-1"] = self._rotated_job()
@@ -251,13 +251,13 @@ class RestoreKeyResolutionTests(unittest.TestCase):
             "encryption_key": KEY_A,
         }
 
-        self.assertEqual(abr_v41._resolve_restore_encryption_key(point), KEY_A)
+        self.assertEqual(encryption_keys._resolve_restore_encryption_key(point), KEY_A)
 
     def test_a_point_with_no_id_falls_back_to_the_current_key(self) -> None:
         JOBS["job-1"] = self._rotated_job()
         point = {"id": "p4", "job_id": "job-1", "encryption_enabled": True}
 
-        self.assertEqual(abr_v41._resolve_restore_encryption_key(point), KEY_B)
+        self.assertEqual(encryption_keys._resolve_restore_encryption_key(point), KEY_B)
 
 
 class ChainNeverSpansTwoKeysTests(unittest.TestCase):
@@ -354,7 +354,7 @@ class JobViewTests(unittest.TestCase):
             "task_parameters": parameters,
         }
 
-        view = abr_v41.job_to_dto(job)
+        view = job_views.job_to_dto(job)
 
         self.assertEqual(view["encryption"]["key_id"], 1)
         self.assertEqual(view["encryption"]["key_ids"], [0, 1])

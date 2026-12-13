@@ -184,9 +184,9 @@ class SupportBundleServiceUnitTests(unittest.TestCase):
     @patch("python.srv.services.engine.inventory_admin.assert_inventory_registrable", return_value=None)
     def test_inventory_token_is_redacted_in_the_catalog_section(self, _reachable) -> None:
         from python.srv.core.mongo_db_wrapper import HYPERVISORS
-        from python.srv.services import abr_v41
+        from python.srv.services.engine import inventory_admin
 
-        inventory = abr_v41.create_inventory_record(
+        inventory = inventory_admin.create_inventory_record(
             {
                 "name": "probe-token",
                 "type": "vsphere",
@@ -213,9 +213,9 @@ class SupportBundleServiceUnitTests(unittest.TestCase):
     @patch("python.srv.services.engine.repository_checks.share_mount_check", new=lambda repository: {"name": "share_mount", "status": "ok", "message": "mounted"})
     def test_smb_repository_password_is_redacted_in_the_catalog_section(self) -> None:
         from python.srv.core.mongo_db_wrapper import REPOSITORIES
-        from python.srv.services import abr_v41
+        from python.srv.services.engine import repository_admin
 
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "probe-smb",
                 "type": "smb",
@@ -248,11 +248,11 @@ class SupportBundleServiceUnitTests(unittest.TestCase):
         self.assertEqual(len(listed), len(actual))
 
     def test_server_config_candidates_check_the_v1_0_path_first(self) -> None:
-        from python.srv.services import abr_v41
+        from python.srv.services.engine import system_info as engine_system_info
 
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop(abr_v41.SERVER_DEFAULTS_FILE_ENV_VAR, None)
-            candidates = [str(p) for p in abr_v41._server_defaults_file_candidates()]
+            os.environ.pop(engine_system_info.SERVER_DEFAULTS_FILE_ENV_VAR, None)
+            candidates = [str(p) for p in engine_system_info._server_defaults_file_candidates()]
 
         self.assertEqual(candidates[0], "/etc/altastor-backup/server.conf")
         self.assertIn("/etc/default/altastor-backup-server", candidates)

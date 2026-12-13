@@ -13,9 +13,17 @@ from python.srv.core.credential_encryption import decrypt_secret
 from python.srv.core.mongo_db_wrapper import REPOSITORIES
 from python.srv.core.s3_diagnosis import S3Reply
 from python.srv.core.storage_tool import StorageToolError, with_smb_type
-from python.srv.services import abr_v41, share_mount
+from python.srv.services import share_mount
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import object_lock, repository_checks, s3_probes
+from python.srv.services.engine import (
+    common,
+    object_lock,
+    repository_admin,
+    repository_checks,
+    repository_records,
+    s3_probes,
+)
+from python.srv.services.engine import repository_checks as engine_repository_checks
 
 S3_PAYLOAD = {
     "name": "ObjectRepo",
@@ -68,7 +76,7 @@ class S3RegistrationValidationTests(unittest.TestCase):
             s3_probes, "s3_endpoint_connect_error", return_value="connection refused"
         ), patch.object(s3_probes, "probe_repository_access") as probe:
             with self.assertRaises(ApiError) as caught:
-                abr_v41.create_repository_record(dict(S3_PAYLOAD))
+                repository_admin.create_repository_record(dict(S3_PAYLOAD))
 
         self.assertEqual(caught.exception.code, "repository_validation_failed")
         self.assertIn("not reachable", caught.exception.message)
@@ -80,7 +88,7 @@ class S3RegistrationValidationTests(unittest.TestCase):
             s3_probes, "probe_repository_access", side_effect=StorageToolError("InvalidAccessKeyId")
         ):
             with self.assertRaises(ApiError) as caught:
-                abr_v41.create_repository_record(dict(S3_PAYLOAD))
+                repository_admin.create_repository_record(dict(S3_PAYLOAD))
 
         self.assertEqual(caught.exception.status_code, 422)
         self.assertEqual(caught.exception.code, "repository_validation_failed")
@@ -91,7 +99,7 @@ class S3RegistrationValidationTests(unittest.TestCase):
             s3_probes, "probe_repository_access", side_effect=StorageToolError("InvalidAccessKeyId")
         ):
             with self.assertRaises(ApiError) as caught:
-                abr_v41.create_repository_record(dict(S3_PAYLOAD))
+                repository_admin.create_repository_record(dict(S3_PAYLOAD))
 
         checks = caught.exception.details.get("checks") or []
         failed = [check for check in checks if check.get("status") == "failed"]
@@ -102,7 +110,7 @@ class S3RegistrationValidationTests(unittest.TestCase):
 
     def test_a_usable_target_is_created_and_records_the_check(self) -> None:
         with patch.object(s3_probes, "probe_repository_access"):
-            repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
+            repository = repository_admin.create_repository_record(dict(S3_PAYLOAD))
 
         self.assertEqual(repository["status"], "available")
         self.assertTrue(repository["storage"]["available"])
@@ -112,53 +120,53 @@ class S3RegistrationValidationTests(unittest.TestCase):
 
     def test_a_failed_verify_is_remembered_on_the_record(self) -> None:
         with patch.object(s3_probes, "probe_repository_access"):
-            repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
+            repository = repository_admin.create_repository_record(dict(S3_PAYLOAD))
 
         with patch.object(
             s3_probes, "probe_repository_access", side_effect=StorageToolError("connection refused")
         ):
-            verified = abr_v41.verify_repository(repository["id"])
+            verified = repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(verified["status"], "error")
-        again = abr_v41.resolve_repository(record_id=repository["id"])
+        again = repository_records.resolve_repository(record_id=repository["id"])
         self.assertEqual(again["status"], "unavailable")
         self.assertFalse(again["storage"]["available"])
         self.assertIn("connection refused", str(again["storage"]["error"]))
 
     def test_a_repository_that_recovers_goes_back_to_available(self) -> None:
         with patch.object(s3_probes, "probe_repository_access"):
-            repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
+            repository = repository_admin.create_repository_record(dict(S3_PAYLOAD))
         with patch.object(
             s3_probes, "probe_repository_access", side_effect=StorageToolError("connection refused")
         ):
-            abr_v41.verify_repository(repository["id"])
+            repository_admin.verify_repository(repository["id"])
         with patch.object(s3_probes, "probe_repository_access"):
-            abr_v41.verify_repository(repository["id"])
+            repository_admin.verify_repository(repository["id"])
 
-        again = abr_v41.resolve_repository(record_id=repository["id"])
+        again = repository_records.resolve_repository(record_id=repository["id"])
         self.assertEqual(again["status"], "available")
         self.assertTrue(again["storage"]["available"])
         self.assertIsNone(again["storage"]["error"])
 
     def test_editing_onto_a_broken_target_is_refused(self) -> None:
         with patch.object(s3_probes, "probe_repository_access"):
-            repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
+            repository = repository_admin.create_repository_record(dict(S3_PAYLOAD))
 
         with patch.object(
             s3_probes, "probe_repository_access", side_effect=StorageToolError("NoSuchBucket")
         ):
             with self.assertRaises(ApiError) as caught:
-                abr_v41.edit_repository_record(repository["id"], {"bucket": "gone"})
+                repository_admin.edit_repository_record(repository["id"], {"bucket": "gone"})
 
         self.assertEqual(caught.exception.code, "repository_validation_failed")
         self.assertEqual(REPOSITORIES[repository["id"]]["metadata"]["s3"]["bucket"], "altastor-backups")
 
     def test_editing_a_description_does_not_reprobe_the_storage(self) -> None:
         with patch.object(s3_probes, "probe_repository_access"):
-            repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
+            repository = repository_admin.create_repository_record(dict(S3_PAYLOAD))
 
         with patch.object(s3_probes, "probe_repository_access") as probe:
-            abr_v41.edit_repository_record(repository["id"], {"description": "renamed"})
+            repository_admin.edit_repository_record(repository["id"], {"description": "renamed"})
 
         probe.assert_not_called()
 
@@ -170,7 +178,7 @@ class S3IdempotentEditTests(unittest.TestCase):
     def _repository(self) -> dict:
         payload = {**S3_PAYLOAD, "s3": {**S3_PAYLOAD["s3"], "description": "kept"}}
         with patch.object(s3_probes, "probe_repository_access"):
-            return abr_v41.create_repository_record(payload)
+            return repository_admin.create_repository_record(payload)
 
     def test_an_option_given_with_its_current_value_is_an_edit_that_changes_nothing(self) -> None:
         repository = self._repository()
@@ -178,8 +186,8 @@ class S3IdempotentEditTests(unittest.TestCase):
         for field in ("bucket", "prefix", "region", "endpoint_url", "access_key", "path_style", "description"):
             for payload in ({field: current[field]}, {"s3": {field: current[field]}}):
                 with self.subTest(payload=payload), patch.object(s3_probes, "probe_repository_access") as probe:
-                    before = abr_v41._json_clone(REPOSITORIES[repository["id"]])
-                    abr_v41.edit_repository_record(repository["id"], payload)
+                    before = common._json_clone(REPOSITORIES[repository["id"]])
+                    repository_admin.edit_repository_record(repository["id"], payload)
 
                     probe.assert_not_called()
                     after = REPOSITORIES[repository["id"]]
@@ -190,13 +198,13 @@ class S3IdempotentEditTests(unittest.TestCase):
         current = REPOSITORIES[repository["id"]]["metadata"]["s3"]
         payload = {field: current[field] for field in ("bucket", "prefix", "region", "endpoint_url", "access_key", "path_style", "description")}
         with patch.object(s3_probes, "probe_repository_access"):
-            self.assertEqual(abr_v41.edit_repository_record(repository["id"], payload)["name"], repository["name"])
+            self.assertEqual(repository_admin.edit_repository_record(repository["id"], payload)["name"], repository["name"])
 
     def test_no_option_at_all_is_still_refused(self) -> None:
         repository = self._repository()
         for payload in ({}, {"s3": {}}):
             with self.subTest(payload=payload), self.assertRaises(ApiError) as caught:
-                abr_v41.edit_repository_record(repository["id"], payload)
+                repository_admin.edit_repository_record(repository["id"], payload)
             self.assertEqual(caught.exception.message, "repo edit requires at least one editable option")
 
 
@@ -207,7 +215,7 @@ class S3OverlapTests(unittest.TestCase):
     def _add(self, name: str, **s3) -> dict:
         payload = {**S3_PAYLOAD, "name": name, "s3": {**S3_PAYLOAD["s3"], **s3}}
         with patch.object(s3_probes, "probe_repository_access"):
-            return abr_v41.create_repository_record(payload)
+            return repository_admin.create_repository_record(payload)
 
     def _refused(self, call) -> ApiError:
         with self.assertRaises(ApiError) as caught:
@@ -240,8 +248,8 @@ class S3OverlapTests(unittest.TestCase):
         moved = self._add("B", prefix="y")
 
         with patch.object(s3_probes, "probe_repository_access"):
-            error = self._refused(lambda: abr_v41.edit_repository_record(moved["id"], {"prefix": "x/a/inner"}))
-            abr_v41.edit_repository_record(moved["id"], {"description": "kept"})
+            error = self._refused(lambda: repository_admin.edit_repository_record(moved["id"], {"prefix": "x/a/inner"}))
+            repository_admin.edit_repository_record(moved["id"], {"description": "kept"})
 
         self.assertEqual(error.code, "repository_path_overlaps")
         self.assertEqual(REPOSITORIES[moved["id"]]["metadata"]["s3"]["prefix"], "y")
@@ -262,7 +270,7 @@ class BucketProvisioningTests(unittest.TestCase):
             "python.srv.core.s3_diagnosis.ask_bucket", return_value=S3Reply(404, "NoSuchBucket", "", "")
         ), patch.object(s3_probes, "probe_repository_access") as probe:
             with self.assertRaises(ApiError) as caught:
-                abr_v41.create_repository_record(dict(S3_PAYLOAD))
+                repository_admin.create_repository_record(dict(S3_PAYLOAD))
 
         self.assertEqual(caught.exception.code, "repository_validation_failed")
         self.assertIn("S3 bucket 'altastor-backups' does not exist", caught.exception.message)
@@ -277,7 +285,7 @@ class BucketProvisioningTests(unittest.TestCase):
         with patch.object(s3_probes, "s3_bucket_is_reachable", return_value=False), patch.object(
             s3_probes, "probe_repository_access"
         ) as probe, patch.object(object_lock, "_s3_immutability_checks", return_value=([], None)):
-            repository = abr_v41.create_repository_record(dict(S3_PAYLOAD, create_bucket=True))
+            repository = repository_admin.create_repository_record(dict(S3_PAYLOAD, create_bucket=True))
 
         self.assertEqual(probe.call_args.kwargs["create_folder"], True)
         self.assertEqual(repository["status"], "available")
@@ -288,7 +296,7 @@ class BucketProvisioningTests(unittest.TestCase):
         with patch.object(s3_probes, "s3_bucket_is_reachable", return_value=True), patch.object(
             s3_probes, "probe_repository_access"
         ), patch.object(object_lock, "_s3_immutability_checks", return_value=([], None)):
-            repository = abr_v41.create_repository_record(dict(S3_PAYLOAD, create_bucket=True))
+            repository = repository_admin.create_repository_record(dict(S3_PAYLOAD, create_bucket=True))
 
         self.assertEqual(repository["warnings"], [])
 
@@ -298,7 +306,7 @@ class BucketProvisioningTests(unittest.TestCase):
 
         with patch.object(s3_probes, "probe_repository_access") as probe:
             with self.assertRaises(ApiError) as caught:
-                abr_v41.create_repository_record(payload)
+                repository_admin.create_repository_record(payload)
 
         self.assertEqual(caught.exception.code, "repository_bucket_cannot_be_created")
         self.assertIn("Object Lock can only be turned on", caught.exception.message)
@@ -342,7 +350,7 @@ class _FolderCase(unittest.TestCase):
 
 class LocalRegistrationValidationTests(_FolderCase):
     def test_a_usable_path_is_created(self) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "LocalRepo", "type": "local", "path": self._path("good")}
         )
 
@@ -353,7 +361,7 @@ class LocalRegistrationValidationTests(_FolderCase):
         missing = str(Path(self._root) / "missing")
 
         with self.assertRaises(ApiError) as caught:
-            abr_v41.create_repository_record({"name": "LocalRepo", "type": "local", "path": missing})
+            repository_admin.create_repository_record({"name": "LocalRepo", "type": "local", "path": missing})
 
         self.assertEqual(caught.exception.status_code, 422)
         self.assertEqual(list(REPOSITORIES), [])
@@ -363,7 +371,7 @@ class LocalRegistrationValidationTests(_FolderCase):
         path.chmod(0o550)
         try:
             with self.assertRaises(ApiError) as caught:
-                abr_v41.create_repository_record(
+                repository_admin.create_repository_record(
                     {"name": "LocalRepo", "type": "local", "path": str(path)}
                 )
         finally:
@@ -374,7 +382,7 @@ class LocalRegistrationValidationTests(_FolderCase):
 
     def test_a_local_repository_takes_no_share(self) -> None:
         with self.assertRaises(ApiError) as caught:
-            abr_v41.create_repository_record(
+            repository_admin.create_repository_record(
                 {"name": "LocalRepo", "type": "local", "path": self._path("hv"), "server": "backup01", "share": "hv"}
             )
 
@@ -401,7 +409,7 @@ class SmbRegistrationValidationTests(_FolderCase):
         with patch.object(repository_checks, "share_mount_check", wraps=share_mount.share_mount_check), patch.object(
             share_mount, "is_this_appliance", return_value=False
         ), self.assertRaises(ApiError) as caught:
-            abr_v41.create_repository_record(
+            repository_admin.create_repository_record(
                 {"name": "SmbFake", "type": "smb", "path": self._path("fake"), "address": r"\\192.0.2.99\nosuchshare"}
             )
 
@@ -413,7 +421,7 @@ class SmbRegistrationValidationTests(_FolderCase):
         with patch.object(repository_checks, "share_mount_check", wraps=share_mount.share_mount_check), patch.object(
             share_mount, "is_this_appliance", return_value=False
         ):
-            result = abr_v41.test_smb_connection(
+            result = engine_repository_checks.test_smb_connection(
                 {"type": "smb", "path": self._path("fake"), "address": r"\\192.0.2.99\nosuchshare"}
             )
 
@@ -423,7 +431,7 @@ class SmbRegistrationValidationTests(_FolderCase):
         self.assertEqual(list(REPOSITORIES), [])
 
     def test_the_test_connection_passes_a_mounted_share(self) -> None:
-        result = abr_v41.test_smb_connection({"type": "smb", "path": self._path("hv"), "server": "backup01", "share": "hv"})
+        result = engine_repository_checks.test_smb_connection({"type": "smb", "path": self._path("hv"), "server": "backup01", "share": "hv"})
 
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["message"], "SMB folder and share match")
@@ -431,7 +439,7 @@ class SmbRegistrationValidationTests(_FolderCase):
 
     def test_the_share_and_the_folder_it_is_mounted_at_are_kept(self) -> None:
         mount = self._path("hv")
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "SmbRepo", "type": "smb", "path": mount, "address": r"\\backup01\hv\altastor"}
         )
 
@@ -442,22 +450,22 @@ class SmbRegistrationValidationTests(_FolderCase):
     def test_a_share_without_the_folder_it_is_mounted_at_is_refused(self) -> None:
         for path in (None, r"\\backup01\hv"):
             with self.subTest(path=path), self.assertRaises(ApiError) as caught:
-                abr_v41.create_repository_record(
+                repository_admin.create_repository_record(
                     {"name": "SmbRepo", "type": "smb", "path": path, "server": "backup01", "share": "hv"}
                 )
             self.assertEqual(caught.exception.status_code, 422)
         self.assertEqual(list(REPOSITORIES), [])
 
     def test_an_smb_repository_cannot_lose_its_share(self) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {"name": "SmbRepo", "type": "smb", "path": self._path("hv"), "server": "backup01", "share": "hv"}
         )
 
         with self.assertRaises(ApiError):
-            abr_v41.edit_repository_record(repository["id"], {"server": "", "share": ""})
+            repository_admin.edit_repository_record(repository["id"], {"server": "", "share": ""})
 
     def test_removing_the_account_drops_its_password(self) -> None:
-        repository = abr_v41.create_repository_record(
+        repository = repository_admin.create_repository_record(
             {
                 "name": "SmbRepo",
                 "type": "smb",
@@ -469,13 +477,13 @@ class SmbRegistrationValidationTests(_FolderCase):
             }
         )
 
-        abr_v41.edit_repository_record(repository["id"], {"username": ""})
+        repository_admin.edit_repository_record(repository["id"], {"username": ""})
 
         metadata = REPOSITORIES[repository["id"]]["metadata"]
         self.assertEqual((metadata["username"], metadata["password"]), (None, None))
 
     def _with_account(self) -> dict:
-        return abr_v41.create_repository_record(
+        return repository_admin.create_repository_record(
             {
                 "name": "SmbRepo",
                 "type": "smb",
@@ -492,7 +500,7 @@ class SmbRegistrationValidationTests(_FolderCase):
         before = dict(REPOSITORIES[repository["id"]]["metadata"])
 
         with self.assertRaises(ApiError) as caught:
-            abr_v41.edit_repository_record(repository["id"], {"username": "CORP\\other"})
+            repository_admin.edit_repository_record(repository["id"], {"username": "CORP\\other"})
 
         self.assertEqual(caught.exception.status_code, 422)
         self.assertIn("The account CORP\\other needs its own password", caught.exception.message)
@@ -502,9 +510,9 @@ class SmbRegistrationValidationTests(_FolderCase):
     def test_a_new_account_with_its_password_and_a_new_password_alone_are_taken(self) -> None:
         repository = self._with_account()
 
-        abr_v41.edit_repository_record(repository["id"], {"username": "CORP\\other", "password": "n3w"})
+        repository_admin.edit_repository_record(repository["id"], {"username": "CORP\\other", "password": "n3w"})
         after_account = REPOSITORIES[repository["id"]]["metadata"]["password"]
-        abr_v41.edit_repository_record(repository["id"], {"password": "n3wer"})
+        repository_admin.edit_repository_record(repository["id"], {"password": "n3wer"})
 
         metadata = REPOSITORIES[repository["id"]]["metadata"]
         self.assertEqual(metadata["username"], "CORP\\other")
@@ -515,7 +523,7 @@ class SmbRegistrationValidationTests(_FolderCase):
         repository = self._with_account()
         stored = REPOSITORIES[repository["id"]]["metadata"]["password"]
 
-        abr_v41.edit_repository_record(repository["id"], {"username": "CORP\\backupsvc", "description": "edited"})
+        repository_admin.edit_repository_record(repository["id"], {"username": "CORP\\backupsvc", "description": "edited"})
 
         self.assertEqual(REPOSITORIES[repository["id"]]["metadata"]["password"], stored)
 
@@ -523,13 +531,13 @@ class SmbRegistrationValidationTests(_FolderCase):
         repository = self._with_account()
 
         with self.assertRaises(ApiError) as caught:
-            abr_v41.edit_repository_record(repository["id"], {"password": ""})
+            repository_admin.edit_repository_record(repository["id"], {"password": ""})
 
         self.assertIn("needs password with username", caught.exception.message)
 
     def test_a_password_without_an_account_is_refused_on_create_and_on_edit(self) -> None:
         with self.assertRaises(ApiError) as created:
-            abr_v41.create_repository_record(
+            repository_admin.create_repository_record(
                 {"name": "SmbRepo", "type": "smb", "path": self._path("hv"), "server": "backup01", "share": "hv", "password": "s3cret"}
             )
         self.assertEqual(created.exception.status_code, 422)
@@ -538,21 +546,21 @@ class SmbRegistrationValidationTests(_FolderCase):
 
         repository = self._with_account()
         with self.assertRaises(ApiError) as edited:
-            abr_v41.edit_repository_record(repository["id"], {"username": "", "password": "n3w"})
+            repository_admin.edit_repository_record(repository["id"], {"username": "", "password": "n3w"})
         self.assertIn("password needs the account it belongs to", edited.exception.message)
         self.assertEqual(REPOSITORIES[repository["id"]]["metadata"]["username"], "CORP\\backupsvc")
 
     def test_the_path_may_change_while_empty_but_never_onto_another_repository_or_under_backups(self) -> None:
         repository = self._with_account()
-        other = abr_v41.create_repository_record(
+        other = repository_admin.create_repository_record(
             {"name": "SmbOther", "type": "smb", "path": self._path("parent/other"), "server": "backup01", "share": "hv2"}
         )
 
-        moved = abr_v41.edit_repository_record(repository["id"], {"path": self._path("moved")})
+        moved = repository_admin.edit_repository_record(repository["id"], {"path": self._path("moved")})
         self.assertEqual(moved["path"], self._path("moved"))
 
         with self.assertRaises(ApiError) as overlap:
-            abr_v41.edit_repository_record(repository["id"], {"path": self._path("parent")})
+            repository_admin.edit_repository_record(repository["id"], {"path": self._path("parent")})
         self.assertEqual((overlap.exception.status_code, overlap.exception.code), (409, "repository_path_overlaps"))
 
         from python.srv.core.mongo_db_wrapper import BACKUPS
@@ -560,7 +568,7 @@ class SmbRegistrationValidationTests(_FolderCase):
         BACKUPS["point-1"] = {"id": "point-1", "repository_id": repository["id"], "job_id": "job-1", "vm_id": "vm-1", "created_at": "2026-01-01T00:00:00Z"}
         self.addCleanup(BACKUPS.pop, "point-1", None)
         with self.assertRaises(ApiError) as held:
-            abr_v41.edit_repository_record(repository["id"], {"path": self._path("again")})
+            repository_admin.edit_repository_record(repository["id"], {"path": self._path("again")})
         self.assertEqual((held.exception.status_code, held.exception.code), (409, "repository_has_backups"))
         self.assertIn(other["id"], REPOSITORIES)
 
@@ -587,11 +595,11 @@ class S3FailureNamingTests(unittest.TestCase):
         REPOSITORIES.clear()
 
     def _test(self, **s3) -> dict:
-        return abr_v41.test_s3_connection({"type": "s3", "s3": dict(S3_PAYLOAD["s3"], **s3)})
+        return engine_repository_checks.test_s3_connection({"type": "s3", "s3": dict(S3_PAYLOAD["s3"], **s3)})
 
     def _add_refusal(self, payload: dict) -> ApiError:
         with self.assertRaises(ApiError) as caught:
-            abr_v41.create_repository_record(payload)
+            repository_admin.create_repository_record(payload)
         return caught.exception
 
     def test_test_and_add_name_the_same_check_for_the_same_cause(self) -> None:
@@ -621,11 +629,11 @@ class S3FailureNamingTests(unittest.TestCase):
         with patch.object(s3_probes, "s3_bucket_open_error", return_value=None), patch.object(
             s3_probes, "probe_repository_access"
         ):
-            repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
+            repository = repository_admin.create_repository_record(dict(S3_PAYLOAD))
         with patch.object(s3_probes, "s3_bucket_open_error", return_value="NoSuchBucket"), patch.object(
             s3_probes, "probe_repository_access"
         ) as probe:
-            verified = abr_v41.verify_repository(repository["id"])
+            verified = repository_admin.verify_repository(repository["id"])
 
         probe.assert_not_called()
         self.assertEqual(verified["status"], "error")
@@ -633,17 +641,17 @@ class S3FailureNamingTests(unittest.TestCase):
         self.assertIn("is not on http://minio.local:9000 any more", verified["message"])
         self.assertIn("Nothing was created", verified["message"])
         self.assertNotIn("--create-bucket", verified["message"])
-        self.assertEqual(abr_v41.resolve_repository(record_id=repository["id"])["status"], "unavailable")
+        self.assertEqual(repository_records.resolve_repository(record_id=repository["id"])["status"], "unavailable")
 
     def test_a_verify_of_a_present_bucket_writes_without_bucket_creation(self) -> None:
         with patch.object(s3_probes, "s3_bucket_open_error", return_value=None), patch.object(
             s3_probes, "probe_repository_access"
         ):
-            repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
+            repository = repository_admin.create_repository_record(dict(S3_PAYLOAD))
         with patch.object(s3_probes, "s3_bucket_open_error", return_value=None), patch.object(
             s3_probes, "probe_repository_access"
         ) as probe:
-            verified = abr_v41.verify_repository(repository["id"])
+            verified = repository_admin.verify_repository(repository["id"])
 
         self.assertEqual(verified["status"], "success")
         self.assertEqual(probe.call_args.kwargs["create_folder"], False)
@@ -713,7 +721,7 @@ class S3NameRuleTests(unittest.TestCase):
         for name in ("UPPER_case!", "ab", "-start", "end-", "two..dots", "192.168.13.132", "a" * 64):
             with self.subTest(name=name), patch.object(s3_probes, "s3_bucket_open_error") as opened:
                 with self.assertRaises(ApiError) as caught:
-                    abr_v41.test_s3_connection({"type": "s3", "s3": dict(S3_PAYLOAD["s3"], bucket=name)})
+                    engine_repository_checks.test_s3_connection({"type": "s3", "s3": dict(S3_PAYLOAD["s3"], bucket=name)})
                 self.assertEqual(caught.exception.status_code, 422)
                 self.assertIn("does not follow the S3 naming rules", caught.exception.message)
                 opened.assert_not_called()
@@ -721,33 +729,33 @@ class S3NameRuleTests(unittest.TestCase):
     def test_valid_bucket_names_pass(self) -> None:
         for name in ("abc", "my.bucket-01", "a" * 63, "manual-s3-test"):
             with self.subTest(name=name):
-                self.assertIsNone(abr_v41.s3_bucket_name_problem(name))
+                self.assertIsNone(repository_records.s3_bucket_name_problem(name))
 
     def test_prefixes_with_empty_or_dot_parts_are_refused(self) -> None:
         for prefix in ("a//b", "a/./b", "../b"):
             with self.subTest(prefix=prefix):
                 with self.assertRaises(ApiError) as caught:
-                    abr_v41.create_repository_record(dict(S3_PAYLOAD, s3=dict(S3_PAYLOAD["s3"], prefix=prefix)))
+                    repository_admin.create_repository_record(dict(S3_PAYLOAD, s3=dict(S3_PAYLOAD["s3"], prefix=prefix)))
                 self.assertIn("has an empty, '.' or '..' part", caught.exception.message)
 
     def test_outer_slashes_of_a_prefix_are_still_dropped(self) -> None:
-        repository = abr_v41.create_repository_record(dict(S3_PAYLOAD, s3=dict(S3_PAYLOAD["s3"], prefix="/lead/")))
+        repository = repository_admin.create_repository_record(dict(S3_PAYLOAD, s3=dict(S3_PAYLOAD["s3"], prefix="/lead/")))
 
-        self.assertEqual(abr_v41.resolve_repository(record_id=repository["id"])["s3"]["prefix"], "lead")
+        self.assertEqual(repository_records.resolve_repository(record_id=repository["id"])["s3"]["prefix"], "lead")
 
     def test_an_existing_repository_with_an_old_name_can_still_be_edited(self) -> None:
-        repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
+        repository = repository_admin.create_repository_record(dict(S3_PAYLOAD))
         REPOSITORIES[repository["id"]]["metadata"]["s3"]["bucket"] = "Legacy_Bucket"
 
-        edited = abr_v41.edit_repository_record(repository["id"], {"description": "kept"})
+        edited = repository_admin.edit_repository_record(repository["id"], {"description": "kept"})
 
         self.assertEqual(edited["s3"]["bucket"], "Legacy_Bucket")
 
     def test_an_edit_to_a_bad_name_is_refused(self) -> None:
-        repository = abr_v41.create_repository_record(dict(S3_PAYLOAD))
+        repository = repository_admin.create_repository_record(dict(S3_PAYLOAD))
 
         with self.assertRaises(ApiError) as caught:
-            abr_v41.edit_repository_record(repository["id"], {"s3": {"bucket": "Bad_Name"}})
+            repository_admin.edit_repository_record(repository["id"], {"s3": {"bucket": "Bad_Name"}})
 
         self.assertIn("does not follow the S3 naming rules", caught.exception.message)
 

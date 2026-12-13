@@ -242,9 +242,9 @@ def inspect_location(repository: dict[str, Any]) -> dict[str, Any] | None:
     Raises StorageToolError when the location cannot be listed.
     """
     from python.srv.services import catalog_rebuild
-    from python.srv.services.abr_v41 import _import_location
+    from python.srv.services.engine import chain_import
 
-    abr_path, label = _import_location(repository, "")
+    abr_path, label = chain_import._import_location(repository, "")
     # The marker is read on its own, so a folder the tool will not list still says which server uses it
     marker = read_marker(repository)
     unlisted = ""
@@ -510,10 +510,10 @@ def _is_unconfirmed(record: dict[str, Any]) -> bool:
 def _normalized_job(job: dict[str, Any]) -> dict[str, Any]:
     """A job as the API shows it, or as it is stored when it cannot be shown: one odd record never stops the
     definitions of all the others."""
-    from python.srv.services.abr_v41 import normalize_job_record
+    from python.srv.services.engine import job_records
 
     try:
-        return normalize_job_record(job)
+        return job_records.normalize_job_record(job)
     except Exception:  # noqa: BLE001 - whatever is wrong with the record, its settings still belong in the document
         logger.warning("The job definitions take job %s as it is stored", job.get("id"), exc_info=True)
         return dict(job)
@@ -525,7 +525,7 @@ def job_definitions() -> dict[str, Any]:
     Jobs a rebuild recreated and nobody confirmed yet, and inventories it left without credentials, are not the
     admin's settings and are left out, so they never stand in for the definitions of the server that had them.
     """
-    from python.srv.services.abr_v41 import PRODUCT_VERSION
+    from python.srv.services.engine import system_info
 
     jobs = [_normalized_job(job) for job in catalog_records(JOBS) if not _is_unconfirmed(job)]
     inventories = [
@@ -535,7 +535,7 @@ def job_definitions() -> dict[str, Any]:
         "format": DEFINITIONS_FORMAT,
         "format_version": FORMAT_VERSION,
         "server_id": server_identity.server_id(),
-        "product_version": PRODUCT_VERSION,
+        "product_version": system_info.PRODUCT_VERSION,
         "created_at": utc_now(),
         "jobs": sorted((_job_definition(job) for job in jobs), key=lambda job: str(job.get("id"))),
         "inventories": sorted((_inventory_definition(item) for item in inventories), key=lambda item: str(item["id"])),
@@ -637,7 +637,7 @@ def due_repositories(now: datetime | None = None) -> list[dict[str, Any]]:
 def write_due_job_definitions(now: datetime | None = None) -> dict[str, str | None]:
     """Write the job definitions into every repository that is due, with its marker when it has none. Answers, by
     repository ID, why a repository did not take them, or None."""
-    from python.srv.services.abr_v41 import unmounted_share_message
+    from python.srv.services import share_mount
 
     if not _WRITE_LOCK.acquire(blocking=False):
         return {}
@@ -651,7 +651,7 @@ def write_due_job_definitions(now: datetime | None = None) -> dict[str, str | No
         for repository in repositories:
             repository_id = str(repository.get("id"))
             # A share that is not mounted would take the object into the empty folder under its mount point
-            problem = unmounted_share_message(repository)
+            problem = share_mount.unmounted_share_message(repository)
             if problem is None:
                 try:
                     problem = ensure_marker(repository)
@@ -743,10 +743,10 @@ class Definitions:
 
 def show_job_definitions(repository_id: str) -> dict[str, Any]:
     """The newest job definitions of every server that wrote some into a repository."""
-    from python.srv.services.abr_v41 import _ensure_share_mounted, stored_repository
+    from python.srv.services.engine import point_storage, repository_records
 
-    repository = stored_repository(record_id=repository_id)
-    _ensure_share_mounted(repository)
+    repository = repository_records.stored_repository(record_id=repository_id)
+    point_storage._ensure_share_mounted(repository)
     try:
         folder = catalog_path(repository)
         metadata = [] if _no_folder(repository, folder) else list_repository_names(repository, folder)[1]
