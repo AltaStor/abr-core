@@ -9,6 +9,7 @@ from unittest.mock import patch
 from python.srv.plugins.vcenter import vcenter_restore
 from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import restore_request, restore_targets
 
 
 def _disk(name: str, datastore: str, *, capacity_bytes: int = 10 * 1024**3) -> dict[str, object]:
@@ -62,7 +63,7 @@ class RestoreDatastorePlacementTests(unittest.TestCase):
         self.host = {"name": "host-1", "external_id": "host-1"}
 
     def _resolve(self, requested, restore_mode="new_vm", default="restore-target"):
-        with patch.object(abr_v41, "_resolve_restore_target_datastore", side_effect=lambda _i, name, host: _datastore(name)):
+        with patch.object(restore_targets, "_resolve_restore_target_datastore", side_effect=lambda _i, name, host: _datastore(name)):
             return abr_v41._resolve_restore_datastore_placement(
                 self.source_vm,
                 inventory_id="inv",
@@ -201,7 +202,7 @@ class RestoreDiskPlacementTests(unittest.TestCase):
         self.host = {"name": "host-1", "external_id": "host-1"}
 
     def _resolve(self, requested, restore_mode="new_vm"):
-        with patch.object(abr_v41, "_resolve_restore_target_datastore", side_effect=lambda _i, name, host: _datastore(name)):
+        with patch.object(restore_targets, "_resolve_restore_target_datastore", side_effect=lambda _i, name, host: _datastore(name)):
             return abr_v41._resolve_restore_disk_placement(
                 self.source_vm,
                 inventory_id="inv",
@@ -283,7 +284,7 @@ class RestoreNicNetworkPlacementTests(unittest.TestCase):
 
     def _resolve(self, requested):
         with patch.object(
-            abr_v41,
+            restore_request,
             "_resolve_restore_target_network",
             side_effect=lambda _i, name, source_networks, host: {"id": f"inv::network::{name}", "name": name},
         ):

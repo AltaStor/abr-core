@@ -35,7 +35,7 @@ ENGINE_LAYERS: tuple[tuple[str, int], ...] = (
     ("repository_admin", 4),
     ("restore_targets", 4),
     ("restore_request", 4),
-    ("restore_context", 4),
+    ("restore_listing", 4),
     ("restore_start", 4),
     ("replication_settings", 5),
     ("replication_session", 5),

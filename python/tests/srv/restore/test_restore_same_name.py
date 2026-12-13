@@ -134,7 +134,7 @@ class RestoreOntoTheSameNewVmTests(unittest.TestCase):
             except ApiError as exc:
                 outcomes.append(exc)
 
-        with patch("python.srv.services.abr_v41.plan_restore_session", side_effect=plan_together):
+        with patch("python.srv.services.engine.restore_start.plan_restore_session", side_effect=plan_together):
             workers = [threading.Thread(target=start) for _ in range(2)]
             for worker in workers:
                 worker.start()

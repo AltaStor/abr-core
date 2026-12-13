@@ -241,7 +241,7 @@ class FirstRunTests(unittest.TestCase):
                 lambda _point: [{"index": 1, "uuid": "6000c29a-0001", "capacity_bytes": 1 << 30}],
             ),
             (
-                "python.srv.services.abr_v41.plan_restore_session",
+                "python.srv.services.engine.restore_start.plan_restore_session",
                 lambda payload: (
                     {"id": "planned", "hypervisor_id": "dr", "parameters": {"point_id": payload["point_id"], "target_vm_name": payload["target_vm_name"]}},
                     {},

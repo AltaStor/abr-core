@@ -578,7 +578,7 @@ class JobVerifyRunTests(_Catalog):
             calls.append((TASKS[task_id]["parameters"]["scope"], kwargs.get("point_ids")))
             return {"result": "valid"}
 
-        with patch.object(abr_v41.threading, "Thread", _ImmediateThread), patch.object(chain_verify, "_run_verify_session", side_effect=session):
+        with patch.object(chain_verify.threading, "Thread", _ImmediateThread), patch.object(chain_verify, "_run_verify_session", side_effect=session):
             abr_v41.run_job_verify("job-1")
         return calls
 

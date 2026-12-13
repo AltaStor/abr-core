@@ -144,7 +144,7 @@ class _RebuildCase(_UpdateCase):
 
         for target, value in (
             ("python.srv.services.internal.replication.replica_update.retry_settings", lambda: (0, 0)),
-            ("python.srv.services.abr_v41.plan_restore_session", plan),
+            ("python.srv.services.engine.restore_start.plan_restore_session", plan),
             ("python.srv.services.internal.replication.replica_update.build_hypervisor_plugin", lambda _inventory: self.restorer),
         ):
             patcher = patch(target, value)

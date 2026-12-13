@@ -31,6 +31,7 @@ from python.srv.services.engine import (
     inventory_records,
     job_views,
     repository_records,
+    restore_listing,
     session_records,
     system_info,
 )
@@ -902,7 +903,7 @@ class CatalogCollectionTests(unittest.TestCase):
         (job_views, "list_jobs"),
         (repository_records, "list_repository_records"),
         (inventory_records, "list_inventory_records"),
-        (support_bundle_service.abr_v41, "list_restore_points"),
+        (restore_listing, "list_restore_points"),
         (system_info, "system_health"),
     )
 

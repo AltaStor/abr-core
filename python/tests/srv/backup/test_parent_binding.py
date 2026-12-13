@@ -12,7 +12,7 @@ from unittest.mock import patch
 from python.srv.core import task_pool as tp_mod
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.services import abr_v41, backup_catalog, session_manifests
-from python.srv.services.engine import job_start, session_records
+from python.srv.services.engine import job_start, restore_start, session_records
 
 VM_ID = "vm-1"
 REPO_ID = "repo-1"
@@ -73,7 +73,7 @@ class _Catalog(unittest.TestCase):
         JOBS["job-y"] = _job("job-y")
         BACKUPS["x1"] = _point("x1", "job-x", "2026-10-09T10:00:00+00:00", full=True)
         BACKUPS["y1"] = _point("y1", "job-y", "2026-10-09T11:00:00+00:00", full=True)
-        for persist in (patch.object(abr_v41, "persist_task"), patch.object(job_start, "persist_task"), patch.object(session_records, "persist_task")):
+        for persist in (patch.object(restore_start, "persist_task"), patch.object(job_start, "persist_task"), patch.object(session_records, "persist_task")):
             persist.start()
             self.addCleanup(persist.stop)
 

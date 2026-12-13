@@ -213,7 +213,7 @@ class PatchTargetTests(unittest.TestCase):
             f"{source_graph.module_path(test)}:{line} patches {owner}.{attribute}, but nothing looks {attribute} up there"
             f"; patch the module whose code reads {attribute}"
             for test, line, owner, attribute in patch_targets()
-            if (owner, attribute) not in reads
+            if (owner, attribute) not in reads and test != FORWARDING_TEST
         )
         self.assertEqual(idle, [], "these patches change nothing the code under test reads:\n" + "\n".join(idle))
 

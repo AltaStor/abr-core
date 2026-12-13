@@ -13,6 +13,7 @@ from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import (
     job_records,
     job_start,
+    restore_start,
     schedules,
     session_records,
 )
@@ -64,7 +65,7 @@ class ManualStartOnASyntheticDayTests(unittest.TestCase):
         )
         BACKUPS["full-1"] = _point("full-1", "ActiveFull", "2026-10-18T08:00:00+00:00")
         for target in (
-            patch.object(abr_v41, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)),
+            patch.object(restore_start, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)),
             patch.object(job_start, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)),
             patch.object(session_records, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)),
             patch.object(job_records, "_persist_canonical_job", side_effect=lambda job: job),

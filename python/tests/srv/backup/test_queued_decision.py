@@ -10,7 +10,12 @@ from unittest.mock import patch
 from python.srv.core import task_pool as tp_mod
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.services import abr_v41
-from python.srv.services.engine import job_start, schedules, session_records
+from python.srv.services.engine import (
+    job_start,
+    restore_start,
+    schedules,
+    session_records,
+)
 
 JOB_ID = "job-1"
 VM_ID = "vm-1"
@@ -56,7 +61,7 @@ class RefreshQueuedBackupDecisionTests(unittest.TestCase):
             "active_full_days": [],
             "synthetic_full_days": [],
         }
-        for persist in (patch.object(abr_v41, "persist_task"), patch.object(job_start, "persist_task"), patch.object(session_records, "persist_task")):
+        for persist in (patch.object(restore_start, "persist_task"), patch.object(job_start, "persist_task"), patch.object(session_records, "persist_task")):
             persist.start()
             self.addCleanup(persist.stop)
 

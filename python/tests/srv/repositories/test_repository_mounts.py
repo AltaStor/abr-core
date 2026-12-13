@@ -20,7 +20,7 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.services import abr_v41, repository_mounts, session_lock, share_mount
 from python.srv.services.api_errors import ApiError, api_error
-from python.srv.services.engine import repository_checks
+from python.srv.services.engine import repository_admin, repository_checks
 
 PASSWORD = "Nas-Secret,with=odd chars"
 REAL_MOUNT_IN_BACKGROUND = repository_mounts.mount_in_background
@@ -382,7 +382,7 @@ class EditTests(_MountsCase):
 
     def test_an_edit_refused_after_the_swap_mounts_the_old_settings_again(self) -> None:
         refusal = api_error(503, "credential_key_unavailable", "The credential key cannot be used")
-        with patch.object(abr_v41, "persist_repository", side_effect=refusal):
+        with patch.object(repository_admin, "persist_repository", side_effect=refusal):
             error = self.refused(lambda: self.edit(password="New-Secret"))
 
         self.assertEqual(error.code, "credential_key_unavailable")
@@ -415,7 +415,7 @@ class EditTests(_MountsCase):
         refusal = api_error(503, "credential_key_unavailable", "The credential key cannot be used")
         with (
             patch.object(repository_mounts.broker_client, "call", side_effect=old_password_rejected),
-            patch.object(abr_v41, "persist_repository", side_effect=refusal),
+            patch.object(repository_admin, "persist_repository", side_effect=refusal),
         ):
             error = self.refused(lambda: self.edit(password="New-Secret"))
 

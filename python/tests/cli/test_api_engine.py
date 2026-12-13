@@ -2771,7 +2771,8 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(result["status"], "success")
 
     @patch("python.srv.services.engine.repository_checks.utc_now", lambda: "2026-05-25T12:00:00+00:00")
-    @patch("python.srv.services.abr_v41.utc_now", return_value="2026-05-25T12:00:00+00:00")
+    @patch("python.srv.services.engine.repository_admin.utc_now", lambda: "2026-05-25T12:00:00+00:00")
+    @patch("python.srv.services.engine.restore_start.utc_now", return_value="2026-05-25T12:00:00+00:00")
     def test_rescan_repository_updates_last_scan_at(self, _utc_now: object) -> None:
         REPOSITORIES.clear()
         repository = abr_v41.create_repository_record(
@@ -2832,7 +2833,7 @@ class AbrV41EngineTests(unittest.TestCase):
     @patch("python.srv.services.engine.server_time.utc_now", lambda: "2026-05-24T23:30:00+00:00")
     @patch("python.srv.services.engine.inventory_admin.utc_now", lambda: "2026-05-24T23:30:00+00:00")
     @patch("python.srv.services.engine.job_create.utc_now", lambda: "2026-05-24T23:30:00+00:00")
-    @patch("python.srv.services.abr_v41.utc_now", return_value="2026-05-24T23:30:00+00:00")
+    @patch("python.srv.services.engine.restore_start.utc_now", return_value="2026-05-24T23:30:00+00:00")
     @patch("python.srv.services.engine.server_time._server_timezone_name", return_value="America/New_York")
     def test_create_backup_job_daily_schedule_uses_canonical_local_timezone(
         self,
