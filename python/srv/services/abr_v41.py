@@ -2910,6 +2910,16 @@ def _local_repository_permission_warnings(path: Path, permissions: dict[str, Any
             f"Repository path {path} has a world-writable parent ({path.parent}): any local account "
             f"can move the repository aside and replace it. Run: chmod o-w {path.parent}"
         )
+    if (
+        not permissions["world_writable"]
+        and _reader_refuses_folder_mode(int(permissions["mode"], 8))
+        and _share_folder_mode_problem(path) is None
+    ):
+        warnings.append(
+            f"Repository path {path} has mode {permissions['mode']} {permissions['owner']}:{permissions['group']}, which "
+            "abr-vmdk-tool refuses, so configuration backups, rescan and rebuild of this repository fail. "
+            f"{_tighten_mode_hint(path)}"
+        )
     if not permissions["readable"] or not permissions["writable"]:
         missing = " or ".join(
             label
@@ -2926,6 +2936,46 @@ def _local_repository_permission_warnings(path: Path, permissions: dict[str, Any
 
 def _reader_refuses_folder_mode(mode: int) -> bool:
     return bool(mode & 0o777 & ~BACKUP_READER_FOLDER_MODE)
+
+
+def narrow_repository_folder(repository: dict[str, Any]) -> str | None:
+    """Take from a repository's folder what abr-vmdk-tool refuses it for: write for the group and anything for others.
+
+    A folder on an SMB mount takes its mode from the mount, and a world-writable one is refused or warned of with its own
+    reason, so both are left alone, as is a folder this server may not change.
+    A folder an admin shares over SMB by hand keeps the group's write, which the hosts may need.
+    Returns what to tell the admin when the folder was changed."""
+    from python.srv.services.repository_shares import is_shared
+
+    value = str(repository.get("path") or "").strip()
+    if not value or not is_file_repository(repository):
+        return None
+    path = Path(value)
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if not path.is_dir() or mode & stat.S_IWOTH or not _reader_refuses_folder_mode(mode):
+            return None
+        if not os.access(path, os.R_OK | os.W_OK):
+            return None
+        mount = mount_holding(path.resolve(), read_mounts())
+        if mount is not None and mount.fstype in SMB_FILESYSTEMS:
+            return None
+        excess = 0o777 & ~BACKUP_READER_FOLDER_MODE
+        if str(repository.get("type") or "").strip().lower() == "smb" and not is_shared(repository):
+            excess &= stat.S_IRWXO
+        narrowed = mode & ~excess
+        if narrowed == mode:
+            return None
+        os.chmod(path, narrowed)
+    except OSError as exc:
+        LOGGER.warning("The mode of %s could not be changed: %s", path, exc)
+        return None
+    note = (
+        f"Repository path {path} had mode {mode:04o} and has {narrowed:04o} now: abr-vmdk-tool opens a folder only when "
+        "the group may not write into it and others have no access to it"
+    )
+    LOGGER.info("%s", note)
+    return note
 
 
 def _share_folder_mode_problem(path: Path) -> str | None:
@@ -3228,6 +3278,7 @@ def create_repository_record(
                 conflicting_repository=conflict.get("name"),
                 path=path,
             )
+    narrowed = narrow_repository_folder({"type": repo_type, "path": path})
     now = utc_now()
     record = {
         "id": record_id or str(uuid4()),
@@ -3288,6 +3339,7 @@ def create_repository_record(
     if found:
         created["found"] = repository_catalog.found_report(found, record)
     created["warnings"] = [
+        *([narrowed] if narrowed else []),
         *created.get("warnings", []),
         *((registration_check or {}).get("warnings") or []),
         *found_warnings,
@@ -3473,6 +3525,7 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
     refuse_unstorable_repository_secrets(updated, record)
     repository_mounts.apply_change(record, updated)
     try:
+        narrowed = narrow_repository_folder(updated) if str(updated.get("path") or "") != original_path else None
         registration_check = None
         if _repository_connection_identity(updated) != _repository_connection_identity(record):
             registration_check = _assert_repository_is_usable(
@@ -3509,7 +3562,11 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
         # The sessions the repository holds already are locked in the background, as later failed locks are.
         session_lock.request_lock_pass()
     edited = normalize_repository_record(updated)
-    edited["warnings"] = [*edited.get("warnings", []), *((registration_check or {}).get("warnings") or [])]
+    edited["warnings"] = [
+        *([narrowed] if narrowed else []),
+        *edited.get("warnings", []),
+        *((registration_check or {}).get("warnings") or []),
+    ]
     if next_immutability is not None:
         edited["immutability_effect"] = _immutability_effect_report(
             record_id, previous=previous_immutability or {}, current=next_immutability
@@ -4699,9 +4756,11 @@ def _assert_repository_is_usable(
 def verify_repository(record_id: str) -> dict[str, Any]:
     repository = _find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
     failure = mount_if_managed(repository)
+    narrowed = None
     if failure:
         result = {"status": "error", "checks": [{"name": "mounted", "status": "failed"}], "message": failure}
     else:
+        narrowed = narrow_repository_folder(repository)
         result = _repository_verification_result(repository)
     stored = _json_clone(repository)
     stored["last_verify"] = _verification_summary(result)
@@ -4710,6 +4769,8 @@ def verify_repository(record_id: str) -> dict[str, Any]:
     persist_repository(stored)
     payload = normalize_repository_record(stored)
     payload.update(result)
+    if narrowed:
+        payload["warnings"] = [narrowed, *(payload.get("warnings") or [])]
     if not failure and result.get("status") != "error" and is_abr_repository(stored):
         problem = repository_catalog.ensure_marker(stored)
         if problem:
@@ -4751,6 +4812,8 @@ def _point_repository_unmounted(point: dict[str, Any]) -> str | None:
 def rescan_repository(record_id: str) -> dict[str, Any]:
     repository = _find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
     _ensure_share_mounted(repository)
+    narrowed = narrow_repository_folder(repository)
+    warnings = [narrowed] if narrowed else []
     reconciled = reconcile_repository_points(repository)
     updated = _json_clone(repository)
     metadata = dict(updated.get("metadata") if isinstance(updated.get("metadata"), dict) else {})
@@ -4768,7 +4831,12 @@ def rescan_repository(record_id: str) -> dict[str, Any]:
         "catalog": payload["catalog"],
         "restore_points": reconciled,
     }
-    unknown = sessions_not_in_catalog(repository)
+    try:
+        unknown = sessions_not_in_catalog(repository)
+    except ApiError as exc:
+        LOGGER.warning("Could not list the sessions of repository %s: %s", repository.get("name"), exc.message)
+        warnings.append(f"Backup sessions the catalog does not know were not counted. {exc.message}")
+        unknown = []
     if unknown:
         _, where = _import_location(repository, "")
         result["sessions_not_in_catalog"] = len(unknown)
@@ -4786,6 +4854,8 @@ def rescan_repository(record_id: str) -> dict[str, Any]:
     migrated = session_manifests.migrate_legacy_manifests(repository)
     if migrated["saved"] or migrated["failed"]:
         result["migrated_manifests"] = migrated
+    if warnings:
+        result["warnings"] = warnings
     return result
 
 
@@ -10456,11 +10526,7 @@ def sessions_not_in_catalog(repository: dict[str, Any]) -> list[str]:
     abr_path, label = _import_location(repository, "")
     if not abr_path:
         return []
-    try:
-        sessions = _sessions_under(repository, abr_path, label)
-    except ApiError as exc:
-        LOGGER.warning("Could not list the sessions of repository %s: %s", repository.get("name"), exc.message)
-        return []
+    sessions = _sessions_under(repository, abr_path, label)
     known = [
         point_storage_folder(point, repository)
         for point in normalized_backup_points()

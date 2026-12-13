@@ -649,7 +649,7 @@ def extend_session(token: str, duration_seconds: int) -> dict[str, Any]:
 def touch_session(token: str) -> dict[str, Any]:
     session = _live_session(token)
     updated = {**session, "expires_at": _renewed_expiry(session, _now_dt()).isoformat()}
-    renew_session(token, {"expires_at": updated["expires_at"]})
+    _save_session_renewal(token, {"expires_at": updated["expires_at"]})
     return _session_expiry(updated)
 
 
@@ -664,6 +664,11 @@ def _session_write_best_effort(action: Callable[[], Any], description: str) -> N
         LOGGER.warning("Could not persist %s to the catalog database: %s", description, exc)
 
 
+def _save_session_renewal(token: str, fields: dict[str, Any]) -> None:
+    """Renew a session whether or not the catalog can be written."""
+    _session_write_best_effort(lambda: renew_session(token, fields, keep_unsaved=True), "a session renewal")
+
+
 def _renew_session_in_background(token: str, fields: dict[str, Any]) -> None:
     with _SESSION_RENEWAL_LOCK:
         if token in _SESSION_RENEWALS_IN_FLIGHT:
@@ -672,7 +677,7 @@ def _renew_session_in_background(token: str, fields: dict[str, Any]) -> None:
 
     def _run() -> None:
         try:
-            _session_write_best_effort(lambda: renew_session(token, fields), "a session renewal")
+            _save_session_renewal(token, fields)
         finally:
             with _SESSION_RENEWAL_LOCK:
                 _SESSION_RENEWALS_IN_FLIGHT.discard(token)

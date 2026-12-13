@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from python.srv import backup_server
 from python.srv.core import mongo_db_wrapper
 from python.srv.services import server_identity
 from python.srv.services.server_identity import CatalogDatabaseMissing
@@ -130,6 +131,32 @@ class CatalogCheckTests(unittest.TestCase):
 
         self.assertEqual(server_identity.server_id(), "srv-old")
         self.assertEqual(self.marker()["server_id"], "srv-old")
+
+
+class ServerExitTests(unittest.TestCase):
+    """What the server's process ends with, which decides whether systemd starts it again."""
+
+    def serve(self, *, started: bool) -> None:
+        class Server:
+            """A uvicorn that returns from its run, as some releases do after a failed startup too."""
+
+            def __init__(self, _config: Any) -> None:
+                self.started = False
+
+            def run(self) -> None:
+                self.started = started
+
+        with patch.object(backup_server.uvicorn, "Server", Server):
+            backup_server.serve(None)
+
+    def test_a_startup_that_only_returns_ends_with_a_failure(self) -> None:
+        with self.assertRaises(SystemExit) as stopped:
+            self.serve(started=False)
+
+        self.assertEqual(stopped.exception.code, 3)
+
+    def test_a_server_that_ran_ends_normally(self) -> None:
+        self.serve(started=True)
 
 
 if __name__ == "__main__":

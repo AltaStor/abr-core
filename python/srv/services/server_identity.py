@@ -135,7 +135,7 @@ def _wait_for_database() -> None:
             raise CatalogDatabaseMissing(
                 f"The catalog database cannot be reached at {mongodb_uri()} after {wait} seconds. The server does not "
                 "start without it, so that it never runs with an empty catalog. Start MongoDB, or repair it as "
-                "doc/ServerStateRecovery.md tells, then start the server again."
+                "doc/ServerStateRecovery.md tells. The service is started again until the database answers."
             )
         logger.warning("The catalog database is not reachable yet; waiting for it to start")
         time.sleep(min(5.0, max(0.5, deadline - time.monotonic())))

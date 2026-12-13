@@ -8,6 +8,7 @@ import pathlib
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 try:
@@ -19,7 +20,10 @@ except ModuleNotFoundError:
         sys.path.insert(0, str(site_packages))
     from fastapi.testclient import TestClient
 
+from pymongo.errors import PyMongoError
+
 from python.srv.backup_server import app
+from python.srv.core import mongo_db_wrapper
 from python.srv.core.mongo_db_wrapper import SESSIONS, USERS, renew_session, session_key
 from python.srv.services import auth_service
 
@@ -718,6 +722,58 @@ class UnicodeLoginTests(AuthApiTestCase):
 
         login_response = self._login(name="oleh", password="пароль-Юнікод-8")
         self.assertEqual(login_response.status_code, 200)
+
+
+class _InlineThread:
+    """A thread whose work is done when it is started."""
+
+    def __init__(self, target, **_kwargs) -> None:
+        self.start = target
+
+
+class _UnwritableCatalog:
+    """A catalog database that does not answer."""
+
+    def upsert(self, *_args) -> None:
+        raise PyMongoError("connection refused")
+
+    def delete(self, *_args) -> bool:
+        raise PyMongoError("connection refused")
+
+
+class CatalogOutageTests(AuthApiTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.now = datetime.now(timezone.utc)
+        self.enterContext(patch.object(auth_service, "_now_dt", side_effect=lambda: self.now))
+        self.enterContext(patch.object(auth_service, "threading", SimpleNamespace(Thread=_InlineThread)))
+
+    def _outage(self):
+        return patch.object(mongo_db_wrapper, "get_database", return_value=_UnwritableCatalog())
+
+    def test_a_session_in_use_outlives_an_outage_longer_than_its_lifetime(self) -> None:
+        token = self._login(client_type="cli").json()["token"]
+
+        with self._outage():
+            for _ in range(4):
+                self.now += timedelta(minutes=4)
+                self.assertEqual(self.client.get("/api/v1/auth/me", headers=self._auth_headers(token)).status_code, 200)
+
+    def test_the_keep_alive_of_the_web_ui_holds_a_session_during_an_outage(self) -> None:
+        token = self._login(client_type="web", duration_seconds=300).json()["token"]
+
+        with self._outage():
+            for _ in range(4):
+                self.now += timedelta(minutes=4)
+                touched = self.client.post("/api/v1/auth/session/touch", headers=self._auth_headers(token))
+                self.assertEqual(touched.status_code, 200)
+
+    def test_a_session_left_idle_still_expires_during_an_outage(self) -> None:
+        token = self._login(client_type="cli").json()["token"]
+
+        with self._outage():
+            self.now += timedelta(hours=1)
+            self.assertEqual(self.client.get("/api/v1/auth/me", headers=self._auth_headers(token)).status_code, 401)
 
 
 if __name__ == "__main__":

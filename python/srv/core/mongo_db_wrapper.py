@@ -770,7 +770,11 @@ def persist_session(record: dict[str, Any]) -> None:
         SESSIONS[normalized["token"]] = normalized
 
 
-def renew_session(token: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+def renew_session(token: str, fields: dict[str, Any], *, keep_unsaved: bool = False) -> dict[str, Any] | None:
+    """Set fields of a login session, in the catalog and in memory.
+
+    keep_unsaved has them hold in memory although the catalog cannot be written, as a renewal must, so that an outage of
+    the database signs nobody out. The failure of the write is raised either way."""
     key = session_key(token)
     with CATALOG_LOCK:
         current = SESSIONS.get(key)
@@ -779,6 +783,8 @@ def renew_session(token: str, fields: dict[str, Any]) -> dict[str, Any] | None:
         merged = dict(current)
         merged.update(fields)
         normalized = _normalize_record(merged)
+        if keep_unsaved:
+            SESSIONS[key] = normalized
         db = get_database()
         if db is not None:
             _run_db_write(lambda: db.upsert("sessions", "token", normalized))
