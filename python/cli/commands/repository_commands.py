@@ -263,12 +263,29 @@ def _print_rebuild_report(report: dict) -> None:
             f"Note: {count} session(s) of server {server_id} were skipped; if this server replaces it and holds no "
             f"restore points yet, run again with --adopt-server {server_id}"
         )
+    definitions = report.get("job_definitions") or {}
+    if definitions.get("used"):
+        print(f"Job definitions of server {definitions.get('server_id')}, written {definitions.get('created_at')}, were used")
+    for problem in definitions.get("problems") or []:
+        print(f"Warning: {problem}", file=sys.stderr)
+    states = report.get("restore_point_states") or {}
+    if states.get("gfs") or states.get("recycle_bin"):
+        print(
+            f"{states.get('gfs', 0)} restore point(s) {'would get' if dry else 'got'} their GFS marks back and "
+            f"{states.get('recycle_bin', 0)} went back to the recycle bin"
+        )
+    sources = {"config-backup": "the configuration backup", "job-definitions": "the job definitions"}
     for job in report.get("jobs") or []:
-        source = "the configuration backup" if job.get("source") == "config-backup" else "the manifests"
+        source = sources.get(job.get("source"), "the manifests")
         print(f"Job {job.get('name')} ({job.get('id')}) {'would come' if dry else 'came'} back from {source}, disabled")
     for inventory in report.get("inventories") or []:
         if inventory.get("source") == "config-backup":
             print(f"Inventory {inventory.get('name')} ({inventory.get('id')}) came back from the configuration backup")
+        elif inventory.get("source") == "job-definitions":
+            print(
+                f"Inventory {inventory.get('name')} ({inventory.get('id')}, {inventory.get('kind')}) "
+                f"{'would be' if dry else 'is'} recreated without credentials: give them with abr inventory edit"
+            )
         else:
             print(
                 f"Inventory {inventory.get('name')} ({inventory.get('id')}, {inventory.get('kind')}) "
@@ -293,6 +310,32 @@ def _print_rebuild_report(report: dict) -> None:
             "Complete the inventories, give the jobs a full backup schedule, retention and keys, then enable them with "
             "abr job edit --enabled"
         )
+
+
+def _print_job_definitions(result: dict) -> None:
+    """The newest job definitions of each server that wrote some into the repository."""
+    servers = result.get("servers") or []
+    if not servers:
+        print(f"Repository {result.get('repository_name')} holds no job definitions")
+        return
+    for server in servers:
+        document = server.get("newest") or {}
+        whose = "this server" if server.get("own") else f"server {server.get('server_id')}"
+        print(f"Job definitions of {whose}, written {document.get('created_at')} ({server.get('documents')} kept)")
+        inventories = {str(item.get("id")): item for item in document.get("inventories") or []}
+        repositories = {str(item.get("id")): item for item in document.get("repositories") or []}
+        for job in document.get("jobs") or []:
+            inventory = inventories.get(str(job.get("inventory_id"))) or {}
+            repository = repositories.get(str(job.get("repo_id"))) or {}
+            state = "enabled" if job.get("enabled") else "disabled"
+            print(
+                f"  Job {job.get('name')} ({job.get('job_type')}, {state}): "
+                f"{len(job.get('vm_ids') or [])} VM(s) of {inventory.get('name') or job.get('inventory_name') or '-'} "
+                f"to {repository.get('name') or job.get('repo_name') or '-'}, "
+                f"retention {job.get('retention_days', '-')} day(s)"
+            )
+        for inventory in document.get("inventories") or []:
+            print(f"  Inventory {inventory.get('name')} ({inventory.get('kind')}) at {inventory.get('address') or '-'}")
 
 
 def _print_repository_warnings(result: object) -> None:
@@ -399,6 +442,11 @@ class RepositoryCommands:
             add, "--host-password", env_var=REPO_HOST_PASSWORD_ENV_VAR, help_text="SMB: the host account's password"
         )
         add.add_argument("--description", help="Repository description: free text in any script, one line")
+        add.add_argument(
+            "--force",
+            action="store_true",
+            help="Add a location another server wrote into within the last two days, as when this server replaces it",
+        )
         add.add_argument("--bucket", help="S3 bucket name")
         add.add_argument("--prefix", help="S3 key prefix inside the bucket")
         add.add_argument("--region", help="S3 region")
@@ -598,6 +646,22 @@ class RepositoryCommands:
             help="A server without restore points goes on as this server ID, and takes its sessions as its own",
         )
         rebuild.set_defaults(handler=self.rebuild)
+
+        show_jobs = commands.add_parser(
+            "show-jobs",
+            help="Show the job definitions a repository holds: the jobs, inventories and repositories of its server.",
+            description=(
+                "Show the job definitions the server writes into every repository: its jobs with their VMs, schedules "
+                "and policies, its inventories and repositories, without keys, credentials or user names. abr repo "
+                "rebuild gives the jobs it recreates their settings from them.\n\n"
+                "Examples:\n"
+                '  abr repo show-jobs --name "SMB-Main"\n'
+                '  abr repo show-jobs --name "SMB-Main" --output json'
+            ),
+            formatter_class=CompactHelpFormatter,
+        )
+        add_name_or_id_selector(show_jobs, name_help="Repository name", id_help="Repository ID")
+        show_jobs.set_defaults(handler=self.show_jobs)
 
         edit = commands.add_parser(
             "edit",
@@ -803,6 +867,8 @@ class RepositoryCommands:
         payload.update({k: v for k, v in _parse_remote_address(args.type, args.address).items() if payload.get(k) in {None, ""}})
         if getattr(args, "shared", None) is False:
             payload["shared"] = False
+        if getattr(args, "force", False):
+            payload["force"] = True
         if args.type == "s3":
             payload["s3"] = _build_s3_payload(args)
             if getattr(args, "create_bucket", None):
@@ -842,6 +908,8 @@ class RepositoryCommands:
             result = deps.context.api_client.post("api/v1/repositories", json=payload)
         deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("type", "TYPE"), ("path", "PATH"), ("status", "STATUS")])
         _print_repository_warnings(result)
+        if isinstance(result, dict) and isinstance(result.get("found"), dict):
+            print(f"Note: {result['found'].get('summary')}", file=sys.stderr)
         _print_immutability_effect(result)
         if isinstance(result, dict) and result.get("support_hyperv"):
             share = f"\\\\{result.get('server')}\\{result.get('share')}"
@@ -1027,6 +1095,19 @@ class RepositoryCommands:
                 status = INVALID_STATE
         return status
 
+    def show_jobs(self, args: argparse.Namespace) -> int:
+        deps = CommandDependencies(args)
+        repository_id = self._resolve_id(deps, args)
+        result = run_with_elapsed_indicator(
+            lambda: deps.context.api_client.get(f"api/v1/repositories/{repository_id}/job-definitions"),
+            label="Reading the job definitions",
+        )
+        if deps.context.output != "table":
+            deps.context.print_output(result, [("repository_name", "REPOSITORY")])
+            return 0
+        _print_job_definitions(result)
+        return 0
+
     def verify(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
         repository_id = self._resolve_id(deps, args)
@@ -1035,6 +1116,7 @@ class RepositoryCommands:
             label="Verifying repository",
         )
         deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("status", "STATUS"), ("message", "MESSAGE")])
+        _print_repository_warnings(result)
         if isinstance(result, dict) and result.get("status") == "error":
             return INVALID_STATE
         return 0

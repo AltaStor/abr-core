@@ -773,14 +773,16 @@ def save_metadata(
     *,
     timeout: int = 60,
     tool_path: Path | None = None,
+    create_folder: bool = False,
 ) -> None:
     """Store text as the metadata blob name in the folder abr_path of a repository.
 
     The text goes to the tool on standard input, after the secrets, so the server writes no file of its own into
-    the repository for it.
+    the repository for it. create_folder has the tool make a folder of a file repository that is not there yet.
     """
+    create = create_folder and not is_s3_repository(repository)
     run_disk_tool(
-        ["meta_save", "--name", name, *disk_tool_storage_args(repository, abr_path=abr_path)],
+        ["meta_save", "--name", name, *disk_tool_storage_args(repository, abr_path=abr_path, create_folder=create)],
         tool_path=tool_path,
         timeout=timeout,
         input_text=text,

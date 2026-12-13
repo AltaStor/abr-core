@@ -115,7 +115,7 @@ from python.srv.core.storage_tool import (
 from python.srv.core.share_accounts import missing_hosts_account
 from python.srv.core.time_zones import load_zone
 from python.srv.core.utils import utc_now
-from python.srv.services import config_backups
+from python.srv.services import config_backups, repository_catalog
 from python.srv.services.inventory_management import (
     INVENTORY_KIND_BY_TYPE,
     EsxHostInClusterError,
@@ -3129,6 +3129,14 @@ def _create_managed_smb_repository(
     refuse_unstorable_repository_secrets(probe, None)
     repository_mounts.mount(probe)
     try:
+        # The mount point is named by the repository ID, so a location with an ID of its own is mounted again under it
+        adopted = repository_catalog.id_to_adopt(
+            {**probe, "path": repository_mounts.mount_point(record_id)}, force=bool(payload.get("force"))
+        )
+        if adopted:
+            repository_mounts.unmount(probe)
+            record_id = probe["id"] = adopted
+            repository_mounts.mount(probe)
         return create_repository_record(
             {**payload, "path": repository_mounts.mount_point(record_id), "server": server, "share": share},
             metadata_flags={repository_mounts.MANAGED_MARK: True},
@@ -3263,9 +3271,20 @@ def create_repository_record(
         record["last_verify"] = registration_check
     if repo_type == "s3" and immutability_is_enabled(s3_config.get("immutability")):
         _assert_immutability_is_usable(s3_config)
+    found, found_warnings = repository_catalog.look_before_adding(record, force=bool(payload.get("force")))
+    if found and record_id is None:
+        # The location keeps the repository ID its sessions were written under
+        record["id"] = repository_catalog.adoptable_repository_id(found) or record["id"]
     persist_repository(record)
+    found_warnings = [*found_warnings, *repository_catalog.mark_repository(record)]
     created = normalize_repository_record(record)
-    created["warnings"] = [*created.get("warnings", []), *((registration_check or {}).get("warnings") or [])]
+    if found:
+        created["found"] = repository_catalog.found_report(found, record)
+    created["warnings"] = [
+        *created.get("warnings", []),
+        *((registration_check or {}).get("warnings") or []),
+        *found_warnings,
+    ]
     if bucket_was_missing:
         created["warnings"] = [
             *created.get("warnings", []),
@@ -4684,6 +4703,10 @@ def verify_repository(record_id: str) -> dict[str, Any]:
     persist_repository(stored)
     payload = normalize_repository_record(stored)
     payload.update(result)
+    if not failure and result.get("status") != "error" and is_abr_repository(stored):
+        problem = repository_catalog.ensure_marker(stored)
+        if problem:
+            payload["warnings"] = [*(payload.get("warnings") or []), f"The repository marker could not be written: {problem}"]
     return payload
 
 
@@ -6432,10 +6455,21 @@ def _ensure_job_guest_consistency(job: dict[str, Any], requested: Any, stored: d
 
 
 def recovered_job_unconfirmed(job: dict[str, Any] | None) -> bool:
-    """A job a rebuild or an import recreated from the manifests, whose settings no admin has confirmed yet: it
-    stays disabled and its retention deletes nothing until it is enabled."""
+    """A job a rebuild or an import recreated from the manifests or the job definitions, whose settings no admin has
+    confirmed yet: it stays disabled and its retention deletes nothing until it is enabled."""
     recovered = job.get("recovered") if isinstance(job, dict) else None
-    return isinstance(recovered, dict) and recovered.get("source") == "manifest" and not recovered.get("confirmed")
+    return (
+        isinstance(recovered, dict)
+        and recovered.get("source") in {"manifest", "job-definitions"}
+        and not recovered.get("confirmed")
+    )
+
+
+def _recovered_from(job: dict[str, Any]) -> str:
+    """Where a recovered job's settings came from, for the refusals that name it."""
+    if (job.get("recovered") or {}).get("source") == "job-definitions":
+        return "from the job definitions of a repository"
+    return "from the manifests of its sessions"
 
 
 def _confirm_recovered_job(updated: dict[str, Any], payload: dict[str, Any], was_enabled: bool) -> None:
@@ -6454,7 +6488,7 @@ def _confirm_recovered_job(updated: dict[str, Any], payload: dict[str, Any], was
         isinstance(inventory, dict) and str(inventory.get("status") or "") != "placeholder",
         409,
         "recovered_job_not_ready",
-        f"Job {name} was recreated from the manifests of its sessions, and its inventory is not complete: give the "
+        f"Job {name} was recreated {_recovered_from(updated)}, and its inventory is not complete: give the "
         "inventory its address and credentials with abr inventory edit first",
         inventory_id=updated.get("inventory_id"),
     )
@@ -6470,7 +6504,7 @@ def _confirm_recovered_job(updated: dict[str, Any], payload: dict[str, Any], was
         not parameters.get("encryption_enabled") or bool(str(parameters.get("encryption_key") or "").strip()),
         409,
         "recovered_job_not_ready",
-        f"Job {name} was recreated from the manifests of its sessions and encrypts its backups: give it its current "
+        f"Job {name} was recreated {_recovered_from(updated)} and encrypts its backups: give it its current "
         "encryption key first",
     )
     recovered["confirmed"] = True
@@ -6954,7 +6988,10 @@ def _gfs_forced(point: dict[str, Any]) -> bool:
     return str(point.get("execution_reason") or "") in _GFS_FORCED_REASONS
 
 
-def _apply_gfs_marks(points: list[dict[str, Any]], gfs: dict[str, Any]) -> None:
+def _apply_gfs_marks(points: list[dict[str, Any]], gfs: dict[str, Any], *, kept_before: datetime | None = None) -> None:
+    """Mark the full backups the GFS policy keeps, one a period. A period keeps the point it marked before. Where none
+    is marked, a restore point a rebuild brought back that is older than kept_before, the retention window, is
+    preferred: the old catalog kept it on purpose."""
     enabled = _coerce_gfs_enabled(gfs.get("enabled"))
     was_marked: dict[tuple[str, str], bool] = {}
     for point in points:
@@ -6982,6 +7019,12 @@ def _apply_gfs_marks(points: list[dict[str, Any]], gfs: dict[str, Any]) -> None:
             bucket.sort(key=lambda item: (str(restore_point_taken_at(item) or ""), str(item.get("id") or "")))
             candidates = [item for item in bucket if not _gfs_forced(item)] or bucket
             marked = [item for item in candidates if was_marked.get((key, str(item.get("id") or "")))]
+            if not marked and kept_before is not None:
+                marked = [
+                    item
+                    for item in reversed(candidates)
+                    if item.get("recovered") and _parse_dt(restore_point_taken_at(item)) < kept_before
+                ]
             chosen.append((period_key, marked[0] if marked else candidates[-1]))
         chosen.sort(key=lambda item: item[0], reverse=True)
         keep_ids = {entry["id"] for _period_key, entry in chosen[:count]}
@@ -7558,7 +7601,7 @@ def apply_retention_to_chain(
     report["vm_name"] = points[-1].get("vm_name")
     if recovered_job_unconfirmed(job):
         report["skipped_reason"] = (
-            "the job was recreated from the manifests of its sessions and its retention is not confirmed yet; its "
+            f"the job was recreated {_recovered_from(job)} and its retention is not confirmed yet; its "
             "restore points are kept until an admin enables it"
         )
         return failures
@@ -7602,10 +7645,10 @@ def apply_retention_to_chain(
             clock_block,
         )
         return failures
-    _apply_gfs_marks(points, dict(job.get("gfs") or {}))
     now = _now_utc()
     retention_days = int(job.get("retention_days") or 0)
     cutoff = now - timedelta(days=retention_days)
+    _apply_gfs_marks(points, dict(job.get("gfs") or {}), kept_before=cutoff)
     retention_dates = _retention_dates(points)
 
     def expired(point: dict[str, Any]) -> bool:
@@ -12288,7 +12331,7 @@ def start_job_record(
         not recovered_job_unconfirmed(job),
         409,
         "recovered_job_not_ready",
-        f"Job {job.get('name')} was recreated from the manifests of its sessions: complete its inventory, give it its "
+        f"Job {job.get('name')} was recreated {_recovered_from(job)}: complete its inventory, give it its "
         "retention and enable it with abr job edit --enabled before it runs",
     )
     target_repository = None

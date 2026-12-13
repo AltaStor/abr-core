@@ -145,7 +145,8 @@ def ensure_initial_repository() -> tuple[dict[str, Any], bool]:
             return abr_v41.normalize_repository_record(_mark(adopted)), False
         _create_folder(path)
         created = abr_v41.create_repository_record(
-            {"name": INITIAL_REPOSITORY_NAME, "type": "local", "path": str(path), "description": DESCRIPTION},
+            # The folder is this server's own, whatever an earlier installation left in it
+            {"name": INITIAL_REPOSITORY_NAME, "type": "local", "path": str(path), "description": DESCRIPTION, "force": True},
             metadata_flags={
                 INITIAL_MARK: True,
                 DEFAULT_MARK: default_repository.find_default_repository() is None,

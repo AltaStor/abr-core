@@ -31,6 +31,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -40,6 +41,7 @@ from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     HYPERVISORS,
     JOBS,
+    REPOSITORIES,
     TASKS,
     catalog_records,
     persist_backup,
@@ -52,13 +54,15 @@ from python.srv.core.storage_tool import (
     MANIFEST_BACKUP_NAME,
     StorageToolError,
     disk_tool_reads_recursively,
+    extract_s3_config,
     is_s3_repository,
     list_repository_names,
+    normalize_s3_prefix,
     read_backup_info_tree,
     read_storage_folder_info,
 )
 from python.srv.core.utils import utc_now
-from python.srv.services import config_backups, point_details, session_lock, session_manifests
+from python.srv.services import config_backups, point_details, repository_catalog, session_lock, session_manifests
 from python.srv.services.api_errors import ApiError, api_error
 
 logger = logging.getLogger(__name__)
@@ -81,6 +85,9 @@ PLATFORM_NAMES = {"vcenter": "vSphere", "hyper-v": "Hyper-V", "proxmox-ve": "Pro
 
 SOURCE_MANIFEST = "manifest"
 SOURCE_CONFIG_BACKUP = "config-backup"
+SOURCE_DEFINITIONS = "job-definitions"
+# A point whose time in the recycle bin ran out while its server was gone is still kept this long after a rebuild
+BIN_GRACE = timedelta(days=7)
 
 _RUNNING: set[str] = set()
 _RUNNING_LOCK = threading.Lock()
@@ -590,6 +597,102 @@ def placeholder_job(
     return job
 
 
+def _same_place(entry: dict[str, Any], repository: dict[str, Any]) -> bool:
+    """Whether a repository of the job definitions lies where a repository of this catalog does."""
+    if str(entry.get("type") or "").lower() == "s3":
+        if not is_s3_repository(repository):
+            return False
+        config = extract_s3_config(repository)
+        return (
+            str(entry.get("bucket") or "") == str(config.get("bucket") or "")
+            and normalize_s3_prefix(entry.get("prefix")) == normalize_s3_prefix(config.get("prefix"))
+            and str(entry.get("endpoint_url") or "").rstrip("/") == str(config.get("endpoint_url") or "").rstrip("/")
+        )
+    path = str(entry.get("path") or "").rstrip("/")
+    return bool(path) and not is_s3_repository(repository) and path == str(repository.get("path") or "").rstrip("/")
+
+
+def definition_repository_ids(
+    document: dict[str, Any], repository: dict[str, Any], written_under: set[str]
+) -> dict[str, str]:
+    """The IDs job definitions and manifests give repositories, mapped to those this catalog has for the same place."""
+    mapping = {old: str(repository["id"]) for old in written_under if old and old not in REPOSITORIES}
+    for entry in document.get("repositories") or []:
+        old = str(entry.get("id") or "") if isinstance(entry, dict) else ""
+        if not old or old in REPOSITORIES:
+            continue
+        match = next((item for item in [repository, *catalog_records(REPOSITORIES)] if _same_place(entry, item)), None)
+        if match is not None:
+            mapping[old] = str(match["id"])
+    return mapping
+
+
+def defined_job(
+    definition: dict[str, Any], repository_ids: dict[str, str], used_names: set[str], recovered: dict[str, Any]
+) -> dict[str, Any]:
+    """A job the catalog lacks, as the job definitions describe it, with its VMs, schedules, retention and GFS
+    policy. It stays disabled, and its retention waits, until an admin enables it."""
+
+    def mapped(value: Any) -> Any:
+        return repository_ids.get(str(value or ""), value)
+
+    job = {key: definition[key] for key in repository_catalog.JOB_FIELDS if key in definition}
+    job["task_parameters"] = dict(definition.get("task_parameters") or {})
+    if isinstance(definition.get("replication"), dict):
+        job["replication"] = dict(definition["replication"])
+    if job.get("repo_id"):
+        job["repo_id"] = mapped(job["repo_id"])
+        job["repo_name"] = (REPOSITORIES.get(str(job["repo_id"])) or {}).get("name") or job.get("repo_name")
+    if isinstance(job.get("source_repository_ids"), list):
+        job["source_repository_ids"] = [mapped(value) for value in job["source_repository_ids"]]
+    job_id = str(definition.get("id") or "")
+    was_enabled = bool(definition.get("enabled", True))
+    now = utc_now()
+    job.update(
+        {
+            "name": _unique_name(str(definition.get("name") or f"Recovered job {job_id[:8]}"), job_id, used_names),
+            "description": "Recreated by a rebuild from the job definitions: complete its inventory, then enable it",
+            "enabled": False,
+            "status": "disabled",
+            "next_incremental_run_at": None,
+            "last_run_at": None,
+            "last_session_id": None,
+            "updated_at": now,
+            "recovered": {
+                **recovered,
+                "source": SOURCE_DEFINITIONS,
+                "confirmed": False,
+                # The definitions carry the retention the job had, so enabling it needs none given again
+                "retention_set": True,
+                "was_enabled": was_enabled,
+            },
+        }
+    )
+    job.setdefault("created_at", now)
+    return job
+
+
+def defined_inventory(
+    inventory_id: str,
+    definition: dict[str, Any],
+    manifests: list[dict[str, Any]],
+    used_names: set[str],
+    recovered: dict[str, Any],
+) -> dict[str, Any]:
+    """An inventory the catalog lacks, with the name, kind and address the job definitions give; its credentials are
+    still to be given."""
+    record = placeholder_inventory(inventory_id, manifests, set(), recovered)
+    record["name"] = _unique_name(str(definition.get("name") or record["name"]), inventory_id, used_names)
+    record["kind"] = definition.get("kind") or record["kind"]
+    record["address"] = record["endpoint"] = str(definition.get("address") or "")
+    if definition.get("port"):
+        record["metadata"]["port"] = definition["port"]
+    record["status_error"] = "Recreated by a rebuild from the job definitions: give its credentials with abr inventory edit"
+    record["description"] = "Recreated from the job definitions"
+    record["recovered"] = {**recovered, "source": SOURCE_DEFINITIONS}
+    return record
+
+
 def recovered_task(
     point: dict[str, Any], manifest: dict[str, Any] | None, session_label: str, recovered: dict[str, Any]
 ) -> dict[str, Any]:
@@ -651,10 +754,13 @@ def recreate_missing_records(
     recovered: dict[str, Any],
     *,
     config: "ConfigCatalog | None" = None,
+    definitions: "repository_catalog.Definitions | None" = None,
+    written_under: set[str] | None = None,
     dry_run: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     """Bring back the inventories and jobs the points refer to and the catalog lacks: from the configuration backup
-    when it holds them, else as placeholders from the points' manifests. Answers what came back."""
+    when it holds them, else from the job definitions of the repository, else as placeholders from the points'
+    manifests. Answers what came back."""
     by_job: dict[str, list[dict[str, Any]]] = defaultdict(list)
     by_inventory: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for point, manifest in points:
@@ -670,9 +776,12 @@ def recreate_missing_records(
         if inventory_id in HYPERVISORS:
             continue
         record = config.inventory(inventory_id) if config else None
+        defined = definitions.inventory(inventory_id) if record is None and definitions else None
         if record is not None:
             record = {**record, "recovered": {**recovered, "source": SOURCE_CONFIG_BACKUP}}
             used_inventory_names.add(str(record.get("name") or "").lower())
+        elif defined is not None:
+            record = defined_inventory(inventory_id, defined, manifests, used_inventory_names, recovered)
         else:
             record = placeholder_inventory(inventory_id, manifests, used_inventory_names, recovered)
         if not dry_run:
@@ -683,7 +792,12 @@ def recreate_missing_records(
         if job_id in JOBS:
             continue
         record = config.job(job_id, repository) if config else None
-        if record is not None:
+        found = definitions.job(job_id) if record is None and definitions else None
+        if found is not None:
+            definition, document = found
+            repository_ids = definition_repository_ids(document, repository, written_under or set())
+            record = defined_job(definition, repository_ids, used_job_names, recovered)
+        elif record is not None:
             was_enabled = bool(record.get("enabled", True))
             record = {
                 **record,
@@ -933,7 +1047,10 @@ class Rebuild:
             "server": {"own": self.own_server_id, "adopted": None, "foreign": {}},
             "written_under_repository_ids": [],
             "config_backup": None,
+            "job_definitions": None,
+            "restore_point_states": {"gfs": 0, "recycle_bin": 0},
         }
+        self.definition_names: dict[str, list[str]] = {}
 
     # ---- steps ----
 
@@ -952,6 +1069,7 @@ class Rebuild:
                 repository_id=self.repository["id"],
             ) from exc
         root_metadata = [name for name in metadata if "/" not in name]
+        self.definition_names = repository_catalog.definitions_in_listing(metadata)
         return found_sessions(abr_path, label, backups, metadata), root_metadata
 
     def _fetch_manifests(
@@ -1122,13 +1240,31 @@ class Rebuild:
                     self.report["classes"]["complete"] += 1
         self._mark_broken(registered)
 
+        # Whichever server wrote them: they give settings only to the jobs and points registered here, by their IDs,
+        # and sessions of 26.11 name no server that could say whose definitions to read
+        definitions = (
+            repository_catalog.Definitions(self.repository, self.definition_names) if self.definition_names else None
+        )
+        if definitions is not None:
+            self.progress(78, "Reading the job definitions")
+            self._apply_point_states(registered, definitions)
         records = recreate_missing_records(
             [(item.point, item.manifest) for item in registered],
             self.repository,
             self.recovered,
             config=self.config,
+            definitions=definitions,
+            written_under=written_under,
             dry_run=self.dry_run,
         )
+        if definitions is not None:
+            newest = definitions.newest()
+            self.report["job_definitions"] = {
+                "used": newest is not None,
+                "server_id": (newest or {}).get("server_id"),
+                "created_at": (newest or {}).get("created_at"),
+                "problems": definitions.problems,
+            }
         self.report["inventories"] = [
             {
                 "id": record["id"],
@@ -1164,6 +1300,44 @@ class Rebuild:
         self.report["seconds"] = round(time.monotonic() - started, 3)
         self.progress(100, self.summary())
         return self.report
+
+    def _apply_point_states(
+        self, registered: list[_Registered], definitions: "repository_catalog.Definitions"
+    ) -> None:
+        """Give the points their GFS marks and recycle bin states, which no manifest carries, from the job
+        definitions. A point the configuration backup brought back takes them only from newer definitions."""
+        states = definitions.point_states()
+        newest = definitions.newest() or {}
+        config_is_older = self.config is not None and str(newest.get("created_at") or "") > str(
+            self.config.summary.get("created_at") or ""
+        )
+        for item in registered:
+            if item.source != SOURCE_MANIFEST and not config_is_older:
+                continue
+            point = item.point
+            state = states.get(str((point.get("origin") or {}).get("task_id") or ""))
+            if state is None:
+                continue
+            marks = [str(tier) for tier in state.get("gfs") or []]
+            if marks:
+                point["gfs_marks"] = {tier: tier in marks for tier in ("weekly", "monthly", "yearly")}
+                point["gfs_protected"] = True
+                self.report["restore_point_states"]["gfs"] += 1
+            if state.get("deleted_at") and str(point.get("status") or "") != "deleted":
+                grace = datetime.now(timezone.utc) + BIN_GRACE
+                try:
+                    purge = datetime.fromisoformat(str(state.get("purge_after") or "").replace("Z", "+00:00"))
+                except ValueError:
+                    purge = grace
+                point.update(
+                    {
+                        "status_before_delete": point.get("status") or "available",
+                        "status": "deleted",
+                        "deleted_at": state.get("deleted_at"),
+                        "purge_after": max(purge, grace).isoformat(),
+                    }
+                )
+                self.report["restore_point_states"]["recycle_bin"] += 1
 
     def _missing_disks(self, point: dict[str, Any], session: FoundSession) -> list[str]:
         artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}

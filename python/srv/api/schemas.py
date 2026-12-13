@@ -608,6 +608,12 @@ class RepositoryErrorDTO(_LenientModel):
 
 
 REPOSITORY_REFUSALS = {
+    409: {
+        "description": (
+            "repository_used_by_another_server: another server wrote into the location within the last two days; add "
+            "it with force when that server no longer uses it. Also a name or a location another repository has."
+        ),
+    },
     422: {
         "model": RepositoryErrorDTO,
         "description": _SMB_MOUNT_REFUSED + (
@@ -820,6 +826,13 @@ class RepositoryDTO(_LenientModel):
         ),
     )
     share_error: DocStrOrNull = Field(default=None, description="On create only: why the new local repository could not be shared; it is added unshared")
+    found: DocObject = Field(
+        default=None,
+        description=(
+            "On create only, when the location already held something of a server: sessions, vms, server_id, "
+            "repository_id, adopted (the new repository took that ID), last_written_at and summary"
+        ),
+    )
     backup_chain_count: int = 0
     restore_point_count: int = 0
     can_delete: bool = True
@@ -1333,6 +1346,13 @@ class CreateRepositoryRequest(_LenientModel):
         description=(
             "Local repositories only: a new local repository is shared over SMB from this server right away (left out "
             "or true); false adds it unshared. When sharing fails it is added unshared, with share_error"
+        ),
+    )
+    force: LaxBool | None = Field(
+        default=None,
+        description=(
+            "Add a location that another server wrote into within the last two days, as when this server replaces "
+            "it. Without it such a location is refused with repository_used_by_another_server"
         ),
     )
 
@@ -2253,6 +2273,19 @@ class BackupTreeResponse(_LenientModel):
     nodes: list[BackupTreeNodeDTO] | DocArray = None
 
 
+class RepositoryJobDefinitions(_LenientModel):
+    repository_id: DocStr = None
+    repository_name: DocStr = None
+    servers: DocObjectArray = Field(
+        default=None,
+        description=(
+            "The servers that wrote job definitions into the repository, the last written first: server_id, own, "
+            "documents (how many are kept) and newest, the newest document with its jobs, inventories, repositories "
+            "and restore point states"
+        ),
+    )
+
+
 class RepositoryRebuildRequest(_LenientModel):
     dry_run: bool | None = Field(default=None, description="Say what the rebuild would register, and change nothing")
     config_backup_password: LaxStr | None = Field(
@@ -2296,7 +2329,9 @@ class RepositoryRebuildResult(_LenientModel):
     manifests_read: DocInt = None
     chains: DocInt = None
     point_ids: DocObject = Field(default=None, description="How the points from manifests got their IDs: manifest, derived or new")
-    jobs: DocObjectArray = Field(default=None, description="Jobs recreated, each with its source: config-backup or manifest; all disabled")
+    jobs: DocObjectArray = Field(
+        default=None, description="Jobs recreated, each with its source: config-backup, job-definitions or manifest; all disabled"
+    )
     inventories: DocObjectArray = Field(default=None, description="Inventories recreated, each with its source")
     sessions_recovered: DocInt = None
     encrypted_chains_without_keys: DocStrArray = None
@@ -2308,6 +2343,12 @@ class RepositoryRebuildResult(_LenientModel):
         default=None, description="Other repository IDs the manifests name; the points are registered under this repository's ID"
     )
     config_backup: DocObject = None
+    job_definitions: DocObject = Field(
+        default=None, description="Whether job definitions of the repository were used, of which server and from when"
+    )
+    restore_point_states: DocObject = Field(
+        default=None, description="Restore points given their GFS marks (gfs) or recycle bin state (recycle_bin) back"
+    )
     seconds: DocNum = None
 
 

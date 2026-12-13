@@ -188,8 +188,24 @@ abr repo rebuild --all --dry-run
 abr repo rebuild --name <name> --adopt-server <server ID the dry run names>
 ```
 
-Then complete the inventories with `abr inventory edit`, give the jobs their
-schedules, retention and keys, and enable them with `abr job edit --enabled`.
+Then complete the inventories with `abr inventory edit`, give the jobs the keys
+of encrypted chains, and the schedules and retention that no job definitions
+held, and enable them with `abr job edit --enabled`.
+
+### What the server keeps in a repository
+
+Besides the sessions, every repository holds under `.abr-catalog`:
+
+- `repository`, the marker: the repository ID, name and type, and the server
+  that uses it. `abr repo add` writes it, and `abr repo verify` when it is
+  missing. A repository added again takes its ID from it, and a location
+  another server wrote into within the last two days needs `--force`.
+- `<server ID>/jobs-<UTC time>`, the job definitions: jobs, inventories,
+  repositories, and the GFS marks and recycle bin states of restore points, as
+  plain JSON. They are written after backups, at most every 15 minutes, and
+  once a day; the newest 14 are kept. `abr repo show-jobs` shows them. They
+  hold no key, credential or user name, but whoever can read the repository can
+  read the job and VM names, the schedules and the inventory addresses.
 
 ### Manifests
 
@@ -251,13 +267,19 @@ repository, and a second run registers only what is still missing.
   one the tool cannot read, is listed and not registered.
 - Each point gets its backup session back under its own ID, marked as
   recovered, so session lists and reports show it.
-- A job or inventory the points refer to and the catalog lacks comes back as a
-  placeholder: the inventory without address and credentials, the job with the
-  name, VMs, compression and encryption of its sessions, no schedule, disabled.
-  Retention deletes none of its restore points, and it does not start, until an
-  admin enables it with `abr job edit --enabled`; that needs the inventory completed with
-  `abr inventory edit`, a full backup schedule, `--retention-days`, and the key
-  of an encrypted job.
+- A job or inventory the points refer to and the catalog lacks comes back from
+  the newest job definitions that name it: the job with its schedules, retention
+  and GFS policy, the inventory with its address. The restore points those list
+  get their GFS marks and recycle bin states back, and a point in the bin is
+  kept at least 7 more days, so it can still be undeleted.
+- What the definitions do not name comes back from the manifests: the inventory
+  without address, the job with the name, VMs, compression and encryption of
+  its sessions and no schedule.
+- Either way the job is disabled. Retention deletes none of its restore points,
+  and it does not start, until an admin enables it with `abr job edit --enabled`;
+  that needs the inventory completed with `abr inventory edit`, the key of an
+  encrypted job, and for a job no definitions named a full backup schedule and
+  `--retention-days`.
 - With `--use-config-backup` the password of the repository's configuration
   backup is asked for, or taken from `ABR_EXPORT_PASSWORD` (`--previous` opens
   the copy before it). The restore points, sessions, jobs and inventories it

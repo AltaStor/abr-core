@@ -1085,7 +1085,9 @@ class BackupServerApiFlowTests(unittest.TestCase):
             self.assertEqual(imported.status_code, 200, imported.text)
             imported_chain_id = imported.json()["id"]
 
-            self.assertEqual(sum(1 for _ in repo_b_path.rglob("*") if _.is_file()), 0)
+            # Nothing of the session is copied into repoB, which holds only its own marker
+            copied = [item for item in repo_b_path.rglob("*") if item.is_file() and ".abr-catalog" not in item.parts]
+            self.assertEqual(copied, [])
 
             deleted = self.client.delete(f"/api/v1/backups/{imported_chain_id}")
             self.assertEqual(deleted.status_code, 200, deleted.text)

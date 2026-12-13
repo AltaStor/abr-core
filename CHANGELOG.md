@@ -6,6 +6,16 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- Every repository holds the job definitions of the server under `.abr-catalog/<server ID>/`: its jobs with their VMs,
+  schedules, retention and GFS policy, its inventories and repositories, and the GFS marks and recycle bin states of
+  restore points, as plain JSON without keys, credentials or user names. They are written after backups, at most every
+  15 minutes, and once a day, held under Object Lock where the repository holds backups so, and the newest 14 are kept.
+  `abr repo show-jobs --name <name>` shows them, API `GET /api/v1/repositories/{id}/job-definitions`. The rebuild gives
+  the jobs and inventories it recreates their settings from them, and the points their GFS marks and bin states.
+- `abr repo add` and `abr repo verify` write a marker, `.abr-catalog/repository`, that names the repository and the
+  server using it. Adding a location that holds one, or sessions, says what it holds, and the repository takes the
+  repository ID they were written under. A location another server wrote into within the last two days is refused
+  (409 `repository_used_by_another_server`) unless `--force` is given.
 - The rebuild and `abr backup import` read all manifests of a repository with one run of the disk tool
   (`meta_load --recursive`), and the rebuild takes from one `info --recursive` the exact size of the disks of older
   sessions and, in an S3 repository with Object Lock, until when each point is held. With a disk tool without

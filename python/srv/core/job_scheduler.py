@@ -72,6 +72,8 @@ class JobScheduler:
         self._access_lock_sweep_at = time.monotonic()
         self._deletion_sweep: threading.Thread | None = None
         self._deletion_sweep_at = float("-inf")
+        self._definitions_writer: threading.Thread | None = None
+        self._definitions_at = time.monotonic()
         self._history_sweep: threading.Thread | None = None
         self._history_sweep_seconds = env_int("BACKUPSERVER_HISTORY_PURGE_SECONDS")
         self._history_sweep_at = (
@@ -126,6 +128,10 @@ class JobScheduler:
             except Exception:
                 logger.exception("Could not start the retry of restore points waiting for deletion")
             try:
+                self._write_job_definitions()
+            except Exception:
+                logger.exception("Could not start the writing of the job definitions")
+            try:
                 self._clean_history()
             except Exception:
                 logger.exception("Could not start the clean-up of old history")
@@ -164,6 +170,23 @@ class JobScheduler:
             daemon=True,
         )
         self._deletion_sweep.start()
+
+    def _write_job_definitions(self) -> None:
+        """Look once a minute whether the job definitions are due in a repository, and write them in the background."""
+        now = time.monotonic()
+        if now - self._definitions_at < env_int("BACKUPSERVER_JOB_DEFINITIONS_CHECK_SECONDS"):
+            return
+        if self._definitions_writer is not None and self._definitions_writer.is_alive():
+            return
+        self._definitions_at = now
+        from python.srv.services import repository_catalog
+
+        if not repository_catalog.due_repositories():
+            return
+        self._definitions_writer = threading.Thread(
+            target=repository_catalog.write_due_job_definitions, name="job-definitions", daemon=True
+        )
+        self._definitions_writer.start()
 
     def _clean_history(self) -> None:
         from python.srv.services import history_retention
