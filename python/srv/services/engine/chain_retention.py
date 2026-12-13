@@ -42,7 +42,7 @@ from python.srv.services.engine.constants import (
 )
 from python.srv.services.engine.point_records import CLOCK_SKEW_TOLERANCE
 
-LOGGER = logging.getLogger("python.srv.services.abr_v41")
+LOGGER = logging.getLogger(__name__)
 
 
 _RETENTION_LOCK_REPORTED: set[str] = set()

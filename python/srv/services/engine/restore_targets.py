@@ -16,7 +16,7 @@ from python.srv.services.engine import (
     vm_platforms,
 )
 
-LOGGER = logging.getLogger("python.srv.services.abr_v41")
+LOGGER = logging.getLogger(__name__)
 
 
 # Hyper-V's "dynamic" VHDX (and a differencing chain, restored as one dynamic

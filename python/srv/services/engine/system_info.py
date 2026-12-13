@@ -26,7 +26,7 @@ from python.srv.core.subprocess_util import run_capped
 from python.srv.services import clock_guard
 from python.srv.services.engine import server_time
 
-LOGGER = logging.getLogger("python.srv.services.abr_v41")
+LOGGER = logging.getLogger(__name__)
 
 PRODUCT_NAME = "AltaStor Backup & Replication"
 PRODUCT_VERSION = "26.11"

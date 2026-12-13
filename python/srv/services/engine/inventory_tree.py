@@ -29,7 +29,7 @@ from python.srv.services.engine import (
 )
 from python.srv.services.inventory_management import inventory_type_from_record
 
-LOGGER = logging.getLogger("python.srv.services.abr_v41")
+LOGGER = logging.getLogger(__name__)
 
 
 HYPERV_QUIESCE_STATE = "hyperv_quiesce_failure"

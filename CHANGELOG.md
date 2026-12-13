@@ -211,6 +211,10 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- The server log names the module each line of the backup engine comes from, `python.srv.services.engine.<module>`
+  (for example `python.srv.services.engine.chain_retention` or `python.srv.services.engine.job_start`), where they used
+  to say `python.srv.services.abr_v41`, or `python.srv.services.internal.replication.<module>` for replication; a log
+  filter on the old names now takes `python.srv.services.engine`, which covers all of them.
 - `abr backup import` keeps the restore point ID, job ID and session ID each manifest names, as `abr repo rebuild`
   does, and recreates a job or inventory the catalog lacks from the manifests, disabled; only a manifest without a job
   ID still gives the job "Imported Backup". `abr repo rescan` suggests `abr repo rebuild` for the sessions the catalog

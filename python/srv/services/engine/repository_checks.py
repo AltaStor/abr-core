@@ -39,7 +39,7 @@ from python.srv.services.share_mount import (
     share_mount_check,
 )
 
-LOGGER = logging.getLogger("python.srv.services.abr_v41")
+LOGGER = logging.getLogger(__name__)
 
 
 def narrow_repository_folder(repository: dict[str, Any]) -> str | None:

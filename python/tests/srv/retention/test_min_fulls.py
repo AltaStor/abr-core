@@ -92,7 +92,7 @@ class RetentionMinFullsTests(MinFullsCase):
     def test_the_newest_full_and_its_incrementals_stay_whatever_their_age(self) -> None:
         self.store_three_expired_segments()
 
-        with self.assertLogs("python.srv.services.abr_v41", level="INFO") as captured:
+        with self.assertLogs("python.srv.services.engine", level="INFO") as captured:
             report = self.retain(_job(retention_min_fulls=1))
 
         self.assertEqual(sorted(BACKUPS), ["full-c", "incr-c"])

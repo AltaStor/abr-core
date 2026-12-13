@@ -42,7 +42,7 @@ from python.srv.services.engine.constants import REPO_TYPES
 from python.srv.services.engine.repository_records import REPOSITORY_TEXT_FIELDS
 from python.srv.services.share_mount import mount_if_managed
 
-LOGGER = logging.getLogger("python.srv.services.abr_v41")
+LOGGER = logging.getLogger(__name__)
 
 
 def _refuse_local_repository_share(server: Any, share: Any) -> None:

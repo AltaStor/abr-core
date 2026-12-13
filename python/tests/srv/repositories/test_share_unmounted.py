@@ -104,7 +104,7 @@ class UnmountedShareTests(unittest.TestCase):
         self.assertIn("p1", BACKUPS)
 
     def test_retention_leaves_the_chain_and_names_the_cause(self) -> None:
-        with patch.object(point_storage, "_delete_backup_artifacts_from_point") as remove, self.assertLogs("python.srv.services.abr_v41", "WARNING"):
+        with patch.object(point_storage, "_delete_backup_artifacts_from_point") as remove, self.assertLogs("python.srv.services.engine", "WARNING"):
             result = engine_chain_retention.run_job_retention("job-1")
 
         chain = result["chains"][0]
@@ -116,7 +116,7 @@ class UnmountedShareTests(unittest.TestCase):
     def test_points_waiting_for_deletion_wait_for_the_share(self) -> None:
         BACKUPS["p1"]["status"] = "deleting"
 
-        with patch.object(point_storage, "_delete_backup_artifacts_from_point") as remove, self.assertLogs("python.srv.services.abr_v41", "WARNING"):
+        with patch.object(point_storage, "_delete_backup_artifacts_from_point") as remove, self.assertLogs("python.srv.services.engine", "WARNING"):
             removed = chain_deletion.retry_pending_deletions()
 
         self.assertEqual(removed, 0)

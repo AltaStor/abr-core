@@ -21,7 +21,7 @@ from python.srv.services.api_errors import api_error
 from python.srv.services.engine import common, repository_records
 from python.srv.services.share_mount import mount_if_managed, unmounted_share_message
 
-LOGGER = logging.getLogger("python.srv.services.abr_v41")
+LOGGER = logging.getLogger(__name__)
 
 
 def _ensure_share_mounted(repository: dict[str, Any] | None) -> None:

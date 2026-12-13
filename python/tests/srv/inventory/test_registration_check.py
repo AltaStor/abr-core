@@ -203,7 +203,7 @@ class DirectEsxiRegistrationTests(unittest.TestCase):
 
     def test_editing_an_esxi_inventory_registered_earlier_keeps_it_available(self) -> None:
         HYPERVISORS["inv-1"] = _record()
-        with self._connect_to(_Endpoint("HostAgent")), self.assertNoLogs("python.srv.services.abr_v41", level="WARNING"):
+        with self._connect_to(_Endpoint("HostAgent")), self.assertNoLogs("python.srv.services.engine", level="WARNING"):
             edited = engine_inventory_admin.edit_inventory_record("inv-1", {"password": "new-secret"})
 
         self.assertEqual(edited["status"], "available")

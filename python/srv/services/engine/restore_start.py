@@ -47,7 +47,7 @@ from python.srv.services.engine.constants import (
     POINT_DELETING,
 )
 
-LOGGER = logging.getLogger("python.srv.services.abr_v41")
+LOGGER = logging.getLogger(__name__)
 
 
 _RESTORE_START_LOCK = threading.Lock()

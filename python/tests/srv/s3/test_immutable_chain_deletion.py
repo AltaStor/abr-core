@@ -262,7 +262,7 @@ class PendingDeletionTests(ImmutableChainDeletionTests):
         self._held_chain()
         self._delete({"prefix/vm/inc-1"})
 
-        with self.assertLogs("python.srv.services.abr_v41", level="WARNING") as logs:
+        with self.assertLogs("python.srv.services.engine", level="WARNING") as logs:
             count, removed = self._retry("2026-01-11T00:00:00+00:00", {"prefix/vm/inc-1"})
 
         self.assertEqual((count, removed), (0, []))

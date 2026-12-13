@@ -54,7 +54,7 @@ from python.srv.services.engine import (
 )
 from python.srv.services.engine.constants import POINTS_LEAVING
 
-LOGGER = logging.getLogger("python.srv.services.abr_v41")
+LOGGER = logging.getLogger(__name__)
 
 
 OBJECT_LOCK_CHECK_MARGIN_SECONDS = 300

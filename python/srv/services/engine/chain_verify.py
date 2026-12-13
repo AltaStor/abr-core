@@ -48,7 +48,7 @@ from python.srv.services.engine.constants import (
 )
 from python.srv.services.engine.job_records import DEFAULT_VERIFY_WHOLE_CHAIN_EVERY
 
-LOGGER = logging.getLogger("python.srv.services.abr_v41")
+LOGGER = logging.getLogger(__name__)
 
 VERIFY_ARTIFACT_TIMEOUT_SECONDS = env_int("ALTASTOR_VERIFY_TIMEOUT_SECONDS")
 VERIFY_CONCURRENCY = env_int("ALTASTOR_VERIFY_CONCURRENCY")

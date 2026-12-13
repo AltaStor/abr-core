@@ -21,7 +21,7 @@ from python.srv.core.mongo_db_wrapper import (
 from python.srv.core.utils import utc_now
 from python.srv.services.engine import common, job_records, server_time
 
-LOGGER = logging.getLogger("python.srv.services.abr_v41")
+LOGGER = logging.getLogger(__name__)
 
 
 _JOB_LOG_LINE = re.compile(r"^Job (.+?): ")

@@ -50,7 +50,7 @@ class KeepFallbackTests(GuestConsistencyScopeTests):
         hv = self._create("hv", self.hyperv, "hv-01", "smb", {"on_quiesce_failure": "fail"})
         vc = self._create("vc", self.vcenter, "vc-01", "local", {"on_quiesce_failure": "fail"})
 
-        with self.assertLogs("python.srv.services.abr_v41", "INFO") as logs:
+        with self.assertLogs("python.srv.services.engine", "INFO") as logs:
             moved = engine_inventory_tree.keep_hyperv_jobs_falling_back()
 
         self.assertEqual(moved, ["hv"])

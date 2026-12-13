@@ -57,7 +57,7 @@ from python.srv.services.inventory_management import (
     normalize_inventory_type,
 )
 
-LOGGER = logging.getLogger("python.srv.services.abr_v41")
+LOGGER = logging.getLogger(__name__)
 
 # Whether `inventory add` kicks off VM discovery in the background. Off by
 # default so engine-level tests stay deterministic; the running server enables

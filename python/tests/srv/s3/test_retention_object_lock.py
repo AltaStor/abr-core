@@ -88,7 +88,7 @@ class RetentionUnderObjectLockTests(unittest.TestCase):
         return failures, attempted, [call.args[1] for call in asked.call_args_list]
 
     def test_a_point_still_locked_is_kept_quietly_and_holds_the_older_ones(self) -> None:
-        with self.assertLogs("python.srv.services.abr_v41", level="INFO") as logs:
+        with self.assertLogs("python.srv.services.engine", level="INFO") as logs:
             first = self._pass({"i2": LOCKED, "i1": LOCKED, "f1": LOCKED})
             second = self._pass({"i2": LOCKED, "i1": LOCKED, "f1": LOCKED})
 
@@ -109,7 +109,7 @@ class RetentionUnderObjectLockTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in self.delete_backup.call_args_list], ["i2", "i1", "f1"])
 
     def test_a_point_that_cannot_be_removed_once_unlocked_is_still_a_failure(self) -> None:
-        with self.assertLogs("python.srv.services.abr_v41", level="ERROR"):
+        with self.assertLogs("python.srv.services.engine", level="ERROR"):
             failures, attempted, _asked = self._pass({"i2": UNLOCKED, "i1": UNLOCKED, "f1": UNLOCKED}, deleted=False)
 
         self.assertEqual([item["point_id"] for item in failures], ["i2"])

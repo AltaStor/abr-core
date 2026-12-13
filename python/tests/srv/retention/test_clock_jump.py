@@ -206,7 +206,7 @@ class RetentionUnderAClockJumpTests(RetentionCase):
     def test_retention_without_a_jump_still_removes_the_expired_segment(self) -> None:
         clock_guard.load()
 
-        with self.assertLogs("python.srv.services.abr_v41", level="INFO") as captured:
+        with self.assertLogs("python.srv.services.engine", level="INFO") as captured:
             chain_retention.apply_retention_to_chain(_job(), vm_id="vm-1", repository_id="repo-1")
 
         self.assertEqual(sorted(BACKUPS), ["full-new"])
@@ -218,7 +218,7 @@ class RetentionUnderAClockJumpTests(RetentionCase):
         self.block()
         report = chain_retention.new_retention_report(_job(), "vm-1", "repo-1")
 
-        with self.assertLogs("python.srv.services.abr_v41", level="WARNING") as captured:
+        with self.assertLogs("python.srv.services.engine", level="WARNING") as captured:
             chain_retention.apply_retention_to_chain(_job(), vm_id="vm-1", repository_id="repo-1", report=report)
 
         self.assertEqual(sorted(BACKUPS), ["full-new", "full-old", "incr-old"])
@@ -290,7 +290,7 @@ class RetentionAfterABackupTests(RetentionCase):
         self.block()
         task = _completed_backup_task()
 
-        with self.assertLogs("python.srv.services.abr_v41", level="WARNING"):
+        with self.assertLogs("python.srv.services.engine", level="WARNING"):
             backup_catalog.register_backup_from_completed_task(task)
 
         self.assertTrue({"full-old", "incr-old", "full-new"} <= set(BACKUPS))

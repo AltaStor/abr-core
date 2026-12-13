@@ -188,7 +188,7 @@ class RecycleBinTests(unittest.TestCase):
 
         self.assertEqual(chain_deletion.purge_recycle_bin(), 0)
         self._backdate("full-1", "inc-1")
-        with patch.object(services.clock_guard, "retention_block", return_value="the clock jumped"), self.assertLogs("python.srv.services.abr_v41", "WARNING"):
+        with patch.object(services.clock_guard, "retention_block", return_value="the clock jumped"), self.assertLogs("python.srv.services.engine", "WARNING"):
             self.assertEqual(chain_deletion.purge_recycle_bin(), 0)
         self.assertEqual(self.removed, [])
 

@@ -189,7 +189,7 @@ class RetentionWithAPointAheadOfTheClockTests(unittest.TestCase):
             _point("incr-2", _stamp(-timedelta(minutes=5)), full=False, parent_point_id="full-1"),
         )
 
-        with self.assertLogs("python.srv.services.abr_v41", level="WARNING") as captured:
+        with self.assertLogs("python.srv.services.engine", level="WARNING") as captured:
             self._run_retention()
 
         self.assertIn("full-1", BACKUPS)

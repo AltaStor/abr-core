@@ -45,7 +45,7 @@ from python.srv.services.engine.constants import (
     POINTS_LEAVING,
 )
 
-LOGGER = logging.getLogger("python.srv.services.abr_v41")
+LOGGER = logging.getLogger(__name__)
 
 
 _ACTIVE_SESSION_STATES = {"queued", "running", "stopping"}

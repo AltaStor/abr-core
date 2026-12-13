@@ -54,7 +54,7 @@ class RetentionKeepsWhatOthersRecordedTests(MinFullsCase):
         self.store(_point("full-a", 40, full=True), _point("incr-a", 39, full=False, parent="full-a"))
 
         with patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=False) as deleter, self.assertLogs(
-            "python.srv.services.abr_v41", "ERROR"
+            "python.srv.services.engine", "ERROR"
         ):
             first = self.retain(_job())
             second = self.retain(_job())
