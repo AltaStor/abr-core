@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from python.srv.api._routing import function_id_of
 from python.srv.backup_server import app
 from python.srv.core.mongo_db_wrapper import AUDIT_RECORDS, JOBS, REPOSITORIES, USERS
-from python.srv.services import audit_service, rbac
+from python.srv.services import audit_service, catalog_rebuild, rbac
 
 from .rbac_case import ADMIN_PASSWORD, ROLE_USERS, USER_PASSWORD, RbacApiCase
 
@@ -226,6 +226,56 @@ class ConfigBackupPermissionTests(RbacApiCase):
         )
 
         self.assertNotEqual(response.status_code, 403, response.text)
+
+
+class RebuildPermissionTests(RbacApiCase):
+    """A rebuild given the password of a configuration backup imports its jobs, keys and credentials, so only a role
+    that may import the catalog gives one."""
+
+    URL = "/api/v1/repositories/r1/rebuild"
+    PASSWORD = "the backup's own password"
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = patch.object(catalog_rebuild, "rebuild_request", return_value={"repository_id": "r1"})
+        self.rebuild = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def post(self, role: str, body: dict):
+        return self.client.post(self.URL, json=body, headers=self.headers(role))
+
+    def test_the_password_needs_the_right_to_import(self) -> None:
+        for dry_run in (False, True):
+            with self.subTest(dry_run=dry_run):
+                AUDIT_RECORDS.clear()
+
+                response = self.post(
+                    rbac.BACKUP_ADMINISTRATOR, {"config_backup_password": self.PASSWORD, "dry_run": dry_run}
+                )
+
+                self.assertEqual(response.status_code, 403, response.text)
+                error = response.json()["error"]
+                self.assertEqual(
+                    (error["code"], error["details"]["function_id"]), ("permission_denied", "system.import")
+                )
+                [entry] = self.audit(function_id="repository.rebuild")
+                self.assertEqual((entry["result"], entry["user"]), (audit_service.DENIED, "bart"))
+                self.assertNotIn(self.PASSWORD, str(AUDIT_RECORDS))
+        self.rebuild.assert_not_called()
+
+    def test_an_administrator_gives_the_password(self) -> None:
+        response = self.post(rbac.ADMINISTRATOR, {"config_backup_password": self.PASSWORD})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.rebuild.assert_called_once_with("r1", {"config_backup_password": self.PASSWORD})
+
+    def test_the_backup_administrator_rebuilds_from_the_manifests(self) -> None:
+        for body in ({}, {"dry_run": True}, {"config_backup_password": None}):
+            with self.subTest(body=body):
+                response = self.post(rbac.BACKUP_ADMINISTRATOR, body)
+
+                self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.rebuild.call_count, 3)
 
 
 class AuditLogTests(RbacApiCase):

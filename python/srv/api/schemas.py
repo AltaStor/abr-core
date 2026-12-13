@@ -2350,7 +2350,7 @@ class RepositoryRebuildRequest(_LenientModel):
         description=(
             "The password of the repository's configuration backup. With it the restore points, sessions, jobs and "
             "inventories the backup recorded for the sessions still in the repository come back from it, keys and "
-            "credentials included, and only newer sessions are read from their manifests"
+            "credentials included, and only newer sessions are read from their manifests. Needs system.import as well"
         ),
     )
     config_backup: LaxStr | None = Field(default=None, description="current (the default) or previous: which configuration backup to open")

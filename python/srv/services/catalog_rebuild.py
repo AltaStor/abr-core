@@ -1177,8 +1177,8 @@ class Rebuild:
                 "used": False,
                 "copies": present_copies,
                 "hint": (
-                    "The repository holds a configuration backup: give its password to take the points, jobs, "
-                    "inventories, keys and sessions it recorded from it instead of reading each manifest"
+                    "The repository holds a configuration backup: with its password an Administrator can take the "
+                    "points, jobs, inventories, keys and sessions it recorded from it instead of reading each manifest"
                 ),
             }
 

@@ -638,7 +638,7 @@ class RepositoryCommands:
                 f"taken from {CONFIG_PASSWORD_ENV_VAR}: the restore points, sessions, jobs and inventories it recorded "
                 "for the sessions still in the repository then come back from it, keys and credentials included, and "
                 "only newer sessions are read from their manifests. Jobs that came back from it are disabled until you "
-                "enable them.\n\n"
+                "enable them. This also needs system.import, as abr system import does.\n\n"
                 "A job or inventory that neither the catalog nor the configuration backup holds is recreated from the "
                 "manifests: the inventory without address and credentials, the job without a schedule and disabled. "
                 "Its retention deletes nothing until you enable it with abr job edit --enabled, after giving the inventory "
@@ -661,7 +661,7 @@ class RepositoryCommands:
             "--use-config-backup",
             dest="use_config_backup",
             action="store_true",
-            help=f"Take what the repository's configuration backup recorded; its password is asked for, or read from {CONFIG_PASSWORD_ENV_VAR}",
+            help=f"Take what the repository's configuration backup recorded; its password is asked for, or read from {CONFIG_PASSWORD_ENV_VAR} (needs system.import)",
         )
         rebuild.add_argument(
             "--previous",

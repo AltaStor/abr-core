@@ -301,7 +301,8 @@ repository, and a second run registers only what is still missing.
   it as they were, with their keys, GFS marks and credentials, without reading
   their manifests, and only the sessions taken after it are read. Jobs from it
   come back disabled. Users, roles and server settings are restored by
-  `abr system import --repo` only.
+  `abr system import --repo` only. Like that command it needs the
+  `system.import` permission, a dry run included.
 - Sessions written by another server are skipped. A server that holds no
   restore points yet goes on as the server that wrote them: the one that wrote
   the configuration backup, or the one `--adopt-server <server ID>` names.

@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
-from fastapi import Body
+from fastapi import Body, Depends
 
 from python.srv.services import (
     catalog_rebuild,
     default_repository,
     orphan_cleanup,
+    rbac,
     repository_catalog,
     repository_shares,
 )
@@ -20,6 +21,7 @@ from python.srv.services.engine import (
 )
 
 from ._routing import build_router, register
+from .auth_guard import require_session
 from .schemas import (
     REPOSITORY_REFUSALS,
     SHARE_PROTECTION_REFUSALS,
@@ -131,9 +133,16 @@ def rescan_repository(repository_id: str) -> RepositoryScanResult:
 
 
 def rebuild_repository(
-    repository_id: str, payload: RepositoryRebuildRequest = Body(default_factory=RepositoryRebuildRequest)
+    repository_id: str,
+    payload: RepositoryRebuildRequest = Body(default_factory=RepositoryRebuildRequest),
+    session: dict = Depends(require_session),
 ) -> RepositoryRebuildResult:
-    return catalog_rebuild.rebuild_request(repository_id, unset_excluded(payload))
+    """With the password of the configuration backup the rebuild needs system.import as well: it then imports the jobs,
+    keys and credentials the backup holds. A dry run opens the backup too, so it needs the same."""
+    body = unset_excluded(payload)
+    if body.get("config_backup_password") is not None:
+        rbac.require(session, "system.import")
+    return catalog_rebuild.rebuild_request(repository_id, body)
 
 
 def get_job_definitions(repository_id: str) -> RepositoryJobDefinitions:

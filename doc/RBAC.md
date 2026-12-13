@@ -121,6 +121,10 @@ given. Creating one therefore needs `system.export`, as `abr system export` does
 `job.edit`; such a job is not copied. Starting and deleting one need `job.start` and `job.delete` like any other job,
 since neither changes its password or its repositories.
 
+A catalog rebuild given the password of a configuration backup imports the jobs, encryption keys and credentials the
+backup holds. It therefore needs `system.import`, as `abr system import` does, besides `repository.rebuild`, and a dry
+run with the password needs it too. A rebuild from the manifests alone needs only `repository.rebuild`.
+
 The automated test `python/tests/srv/rbac/test_permission_matrix.py` holds the
 same matrix written out, so any change to a role has to be made in both places.
 
