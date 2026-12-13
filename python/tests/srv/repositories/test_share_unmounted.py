@@ -13,6 +13,7 @@ from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
 from python.srv.plugins.vcenter import vcenter_backup
 from python.srv.services import abr_v41, share_mount
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import point_records, repository_records
 
 UNMOUNTED = (
     "The share \\\\nas.example.test\\backups of repository Shared is not mounted at /mnt/hv: it is a folder on this "
@@ -50,6 +51,9 @@ class UnmountedShareTests(unittest.TestCase):
         unmounted = patch.object(abr_v41, "unmounted_share_message", return_value=UNMOUNTED)
         self.unmounted = unmounted.start()
         self.addCleanup(unmounted.stop)
+        listed = patch.object(repository_records, "unmounted_share_message", self.unmounted)
+        listed.start()
+        self.addCleanup(listed.stop)
 
     def tearDown(self) -> None:
         for store in (BACKUPS, JOBS, REPOSITORIES):
@@ -118,7 +122,7 @@ class UnmountedShareTests(unittest.TestCase):
 
     def test_a_restore_is_refused(self) -> None:
         point = abr_v41.normalize_backup_point(BACKUPS["p1"])
-        with patch.object(abr_v41, "_resolve_restore_source_point", return_value=point), self.assertRaises(ApiError) as caught:
+        with patch.object(point_records, "_resolve_restore_source_point", return_value=point), self.assertRaises(ApiError) as caught:
             abr_v41.restore_start({"restore_point_id": "p1"})
 
         self.assertEqual(caught.exception.code, "repository_share_not_mounted")

@@ -1,0 +1,648 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import stat
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from python.srv.core.mongo_db_wrapper import REPOSITORIES, catalog_records
+from python.srv.core.storage_tool import (
+    IMMUTABILITY_MODES,
+    IMMUTABILITY_RETENTION_SCOPES,
+    build_s3_location,
+    extract_s3_config,
+    is_abr_repository,
+    is_file_repository,
+    mask_credential_fields,
+    normalize_immutability_config,
+    normalize_immutability_mode,
+    normalize_s3_prefix,
+    sanitize_s3_config,
+)
+from python.srv.core.utils import utc_now
+from python.srv.services import session_lock
+from python.srv.services.api_errors import ApiError, api_error
+from python.srv.services.engine import common, job_records, point_records
+from python.srv.services.engine.common import MAX_LONG_TEXT_LENGTH, MAX_TEXT_LENGTH
+from python.srv.services.engine.constants import (
+    BACKUP_READER_FOLDER_MODE,
+    DEFAULT_REPOSITORY_MARK,
+    INITIAL_REPOSITORY_MARK,
+    MAX_IMMUTABILITY_RETENTION_DAYS,
+    PRODUCT_STORAGE_MODE,
+)
+from python.srv.services.share_mount import (
+    SMB_FILESYSTEMS,
+    mount_holding,
+    read_mounts,
+    unmounted_share_message,
+)
+
+NFS_PATTERN = re.compile(r"^[^:/]+:.+$")
+SMB_PATTERN = re.compile(r"^(//|\\\\)[^/\\\\]+[/\\\\].+$")
+
+
+REPOSITORY_TEXT_FIELDS = (
+    ("path", "Repository path", MAX_LONG_TEXT_LENGTH, False),
+    ("address", "Repository address", MAX_LONG_TEXT_LENGTH, False),
+    ("server", "Repository server", MAX_TEXT_LENGTH, False),
+    ("share", "Repository share", MAX_TEXT_LENGTH, False),
+    ("username", "Repository username", MAX_TEXT_LENGTH, False),
+    ("password", "Repository password", MAX_TEXT_LENGTH, True),
+)
+
+S3_EDIT_FIELDS = (
+    "bucket",
+    "prefix",
+    "region",
+    "endpoint_url",
+    "access_key",
+    "secret_key",
+    "profile",
+    "path_style",
+    "verify_tls",
+    "description",
+    "immutability",
+)
+
+_S3_BUCKET_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+_IPV4_ADDRESS = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+
+def is_initial_repository_metadata(metadata: dict[str, Any]) -> bool:
+    # Until 26.12 the repository the server made carried only default_repository, which then meant both.
+    if INITIAL_REPOSITORY_MARK in metadata:
+        return bool(metadata[INITIAL_REPOSITORY_MARK])
+    return bool(metadata.get(DEFAULT_REPOSITORY_MARK))
+
+
+def repository_supports_synthetic(repository: dict[str, Any]) -> bool:
+    metadata = repository.get("metadata") if isinstance(repository.get("metadata"), dict) else {}
+    if isinstance(metadata.get("supports_synthetic_full"), bool):
+        return bool(metadata["supports_synthetic_full"])
+    return is_abr_repository(repository)
+
+
+def repository_catalog_summary(repository_id: str) -> dict[str, int]:
+    chains: set[str] = set()
+    restore_points = 0
+    used_bytes = 0
+    pending_manifests = 0
+    for point in point_records.normalized_backup_points():
+        if str(point.get("repository_id") or "") != repository_id:
+            continue
+        chains.add(str(point.get("chain_id") or ""))
+        restore_points += 1
+        used_bytes += common._safe_int(point.get("size_bytes")) or 0
+        pending_manifests += bool(point.get("manifest_pending"))
+    return {
+        "backup_chains": len(chains),
+        "restore_points": restore_points,
+        "used_bytes": used_bytes,
+        "pending_manifests": pending_manifests,
+    }
+
+
+def _jobs_referencing_repository_id(repository_id: str) -> list[dict[str, Any]]:
+    linked_jobs = [
+        {"id": job["id"], "name": job["name"]}
+        for job in job_records.normalized_job_records()
+        if str(job.get("repo_id") or "") == repository_id
+        or repository_id in ((job.get("config_backup") or {}).get("repository_ids") or [])
+    ]
+    linked_jobs.sort(key=lambda item: (str(item.get("name") or "").lower(), str(item.get("id") or "")))
+    return linked_jobs
+
+
+def normalize_repository_record(record: dict[str, Any]) -> dict[str, Any]:
+    item = common._json_clone(record)
+    metadata = dict(item.get("metadata") if isinstance(item.get("metadata"), dict) else {})
+    repo_type = str(item.get("type") or "").strip().lower()
+    item["status"] = str(item.get("status") or "available")
+    item["created_at"] = str(item.get("created_at") or utc_now())
+    item["updated_at"] = str(item.get("updated_at") or item["created_at"])
+    item["last_scan_at"] = str(metadata.get("last_scan_at") or item.get("last_scan_at") or "") or None
+    if metadata.get("address") is not None:
+        item["address"] = metadata.get("address")
+    if metadata.get("server") is not None:
+        item["server"] = metadata.get("server")
+    if metadata.get("support_hyperv") and metadata.get("share"):
+        from python.srv.services.repository_shares import share_server
+
+        try:
+            item["server"] = share_server()
+        except ApiError:
+            pass
+    if metadata.get("share") is not None:
+        item["share"] = metadata.get("share")
+    if metadata.get("username") is not None:
+        item["username"] = metadata.get("username")
+    if metadata.get("host_username"):
+        item["host_username"] = metadata.get("host_username")
+    item["session_lock"] = session_lock.protection_view(item)
+    if metadata.get("description") is not None:
+        item["description"] = metadata.get("description")
+    item["default"] = bool(metadata.get(DEFAULT_REPOSITORY_MARK))
+    item["initial"] = is_initial_repository_metadata(metadata)
+    item["support_hyperv"] = bool(metadata.get("support_hyperv"))
+    if repo_type == "s3":
+        s3_config = sanitize_s3_config(extract_s3_config(item))
+        item["s3"] = s3_config
+        metadata["s3"] = dict(s3_config)
+        item["bucket"] = s3_config.get("bucket")
+        item["prefix"] = s3_config.get("prefix")
+        item["region"] = s3_config.get("region")
+        item["endpoint_url"] = s3_config.get("endpoint_url")
+        item["path_style"] = s3_config.get("path_style")
+        item["verify_tls"] = s3_config.get("verify_tls")
+        item["description"] = s3_config.get("description")
+        item["immutability"] = s3_config.get("immutability")
+        item["path"] = s3_config.get("location")
+        item["location"] = item.get("path")
+    else:
+        item["immutability"] = None
+        item["location"] = item.get("path") or metadata.get("address")
+    mask_credential_fields(metadata)
+    item["metadata"] = metadata
+    repository_id = str(item.get("id") or "")
+    catalog = repository_catalog_summary(repository_id)
+    storage: dict[str, Any] = {
+        "capacity_bytes": None,
+        "used_bytes": None,
+        "free_bytes": None,
+        "available": False,
+        "error": None,
+        "permissions": None,
+        # What the backups in it take, from the catalog: used_bytes is the whole
+        # volume's, which repositories on one disk share.
+        "backup_bytes": catalog["used_bytes"],
+        # Which volume it is on, so that repositories on one disk are counted
+        # once in totals; None for S3 and for a folder that cannot be read.
+        "volume_id": None,
+    }
+    warnings: list[str] = []
+    if repo_type == "s3":
+        # S3 buckets are elastic — there is no fixed capacity/free figure to
+        # probe, unlike a local filesystem. "Used" is real, though: it's the
+        # sum of every restore point this repository's catalog already
+        # tracks, so the repository page reflects actual occupied space
+        # instead of sitting at zero forever.
+        storage["available"] = True
+        storage["used_bytes"] = catalog["used_bytes"]
+    else:
+        path_value = str(item.get("path") or "").strip()
+        if path_value and is_file_repository(item):
+            permissions = _local_path_permissions(Path(path_value))
+            storage["permissions"] = permissions
+            warnings.extend(_local_repository_permission_warnings(Path(path_value), permissions))
+        if path_value:
+            try:
+                usage = shutil.disk_usage(path_value)
+                storage.update(
+                    {
+                        "capacity_bytes": int(usage.total),
+                        "used_bytes": int(usage.used),
+                        "free_bytes": int(usage.free),
+                        "available": True,
+                        "volume_id": str(os.stat(path_value).st_dev),
+                    }
+                )
+            except OSError as exc:
+                storage["error"] = str(exc)
+            unmounted = unmounted_share_message(item) if storage["available"] or item_is_managed_mount(item) else None
+            if unmounted:
+                storage.update(
+                    {
+                        "available": False,
+                        "error": unmounted,
+                        "capacity_bytes": None,
+                        "used_bytes": None,
+                        "free_bytes": None,
+                        "volume_id": None,
+                    }
+                )
+        else:
+            storage["error"] = "Repository path is empty"
+        if not storage["available"]:
+            item["status"] = "unavailable"
+            item["health"] = "unavailable"
+    last_verify = item.get("last_verify") if isinstance(item.get("last_verify"), dict) else None
+    if last_verify is not None:
+        item["last_verify_at"] = last_verify.get("checked_at")
+        if str(last_verify.get("status") or "") != "success":
+            storage["available"] = False
+            storage["error"] = str(last_verify.get("message") or "Repository verification failed")
+            item["status"] = "unavailable"
+            item["health"] = "unavailable"
+    item["storage"] = storage
+    item["warnings"] = warnings
+    item["capacity_bytes"] = storage["capacity_bytes"]
+    item["used_bytes"] = storage["used_bytes"]
+    item["free_bytes"] = storage["free_bytes"]
+    item["capabilities"] = {
+        "supports_synthetic_full": repository_supports_synthetic(item),
+        "supports_immutability": repo_type == "s3",
+    }
+    item["catalog"] = catalog
+    referenced_jobs = _jobs_referencing_repository_id(repository_id)
+    item["referenced_jobs"] = referenced_jobs
+    item["jobs_count"] = len(referenced_jobs)
+    item["backup_chain_count"] = int(item["catalog"].get("backup_chains") or 0)
+    item["restore_point_count"] = int(item["catalog"].get("restore_points") or 0)
+    item["can_delete"] = not referenced_jobs and item["restore_point_count"] == 0
+    item["delete_disabled_reason"] = (
+        "Repository is referenced by backup jobs"
+        if referenced_jobs
+        else "Repository is referenced by backup records"
+        if item["restore_point_count"] > 0
+        else None
+    )
+    return item
+
+
+def _split_repository_address(repo_type: str, address: str) -> tuple[str, str]:
+    value = str(address or "").strip()
+    common._ensure(bool(value), 422, "invalid_repository", "Repository address is required")
+    if repo_type == "nfs":
+        common._ensure(bool(NFS_PATTERN.fullmatch(value)), 422, "invalid_repository", "NFS repositories must use host:/export/path", address=value)
+        server, share = value.split(":", 1)
+        return server.strip(), share.strip()
+    if repo_type == "smb":
+        normalized = value.replace("\\", "/")
+        common._ensure(bool(SMB_PATTERN.fullmatch(normalized)), 422, "invalid_repository", "SMB shares must be written \\\\server\\share or //server/share", address=value)
+        server, share = normalized.lstrip("/").split("/", 1)
+        return server.strip(), share.strip()
+    raise api_error(422, "invalid_repository", "Only NFS and SMB repositories use remote addresses", repo_type=repo_type)
+
+
+def _build_repository_path(repo_type: str, server: str, share: str) -> str:
+    return f"{server}:{share}" if repo_type == "nfs" else f"//{server}/{share.lstrip('/')}"
+
+
+def _coerce_bool_value(value: Any, *, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def _raw_s3_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    return payload.get("s3") if isinstance(payload.get("s3"), dict) else {}
+
+
+def _s3_edit_given(payload: dict[str, Any]) -> bool:
+    raw = _raw_s3_payload(payload)
+    return any(payload.get(field) is not None or raw.get(field) is not None for field in S3_EDIT_FIELDS)
+
+
+def _normalize_s3_configuration(payload: dict[str, Any], *, existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    current = dict(existing or {})
+    raw = _raw_s3_payload(payload)
+
+    def _pick(name: str) -> Any:
+        if name in raw:
+            return raw.get(name)
+        return payload.get(name)
+
+    if "bucket" in raw or "bucket" in payload:
+        current["bucket"] = str(_pick("bucket") or "").strip()
+    else:
+        current["bucket"] = str(current.get("bucket") or "").strip()
+
+    if "prefix" in raw or "prefix" in payload:
+        current["prefix"] = str(_pick("prefix") or "").strip().replace("\\", "/").strip("/")
+    else:
+        current["prefix"] = str(current.get("prefix") or "").strip().replace("\\", "/").strip("/")
+
+    if "region" in raw or "region" in payload:
+        current["region"] = str(_pick("region") or "").strip() or None
+    else:
+        current["region"] = str(current.get("region") or "").strip() or None
+
+    if "endpoint_url" in raw or "endpoint_url" in payload:
+        current["endpoint_url"] = str(_pick("endpoint_url") or "").strip() or None
+    else:
+        current["endpoint_url"] = str(current.get("endpoint_url") or "").strip() or None
+
+    if "access_key" in raw or "access_key" in payload:
+        current["access_key"] = str(_pick("access_key") or "").strip() or None
+    else:
+        current["access_key"] = str(current.get("access_key") or "").strip() or None
+
+    if "secret_key" in raw or "secret_key" in payload:
+        value = _pick("secret_key")
+        current["secret_key"] = str(value) if value not in (None, "") else None
+    else:
+        current["secret_key"] = current.get("secret_key")
+
+    if "profile" in raw or "profile" in payload:
+        current["profile"] = str(_pick("profile") or "").strip() or None
+    else:
+        current["profile"] = str(current.get("profile") or "").strip() or None
+
+    if "path_style" in raw or "path_style" in payload:
+        current["path_style"] = _coerce_bool_value(_pick("path_style"), default=bool(current.get("endpoint_url")))
+    else:
+        current["path_style"] = _coerce_bool_value(current.get("path_style"), default=bool(current.get("endpoint_url")))
+
+    if "verify_tls" in raw or "verify_tls" in payload:
+        current["verify_tls"] = _coerce_bool_value(_pick("verify_tls"), default=True)
+    else:
+        current["verify_tls"] = _coerce_bool_value(current.get("verify_tls"), default=True)
+
+    if "description" in raw or "description" in payload:
+        current["description"] = str(_pick("description") or "").strip() or None
+    else:
+        current["description"] = str(current.get("description") or "").strip() or None
+
+    merged_immutability = normalize_immutability_config(current.get("immutability"))
+    if "immutability" in raw or "immutability" in payload:
+        requested = _pick("immutability")
+        requested = requested if isinstance(requested, dict) else {}
+        if "mode" in requested:
+            merged_immutability["mode"] = normalize_immutability_mode(requested.get("mode"))
+            if merged_immutability["mode"] == "none" and "retention_days" not in requested:
+                merged_immutability["retention_days"] = 0
+        if "retention_days" in requested:
+            merged_immutability["retention_days"] = requested.get("retention_days")
+        if "retention_scope" in requested:
+            scope = str(requested.get("retention_scope") or "").strip().lower().replace("-", "_")
+            common._ensure(
+                scope in IMMUTABILITY_RETENTION_SCOPES,
+                422,
+                "invalid_repository",
+                "S3 immutability retention scope must be one of: " + ", ".join(IMMUTABILITY_RETENTION_SCOPES),
+                immutability_retention_scope=requested.get("retention_scope"),
+            )
+            merged_immutability["retention_scope"] = scope
+    current["immutability"] = normalize_immutability_config(merged_immutability)
+
+    return current
+
+
+def s3_bucket_name_problem(bucket: str) -> str | None:
+    if _S3_BUCKET_NAME.fullmatch(bucket) and ".." not in bucket and not _IPV4_ADDRESS.fullmatch(bucket):
+        return None
+    return (
+        f"S3 bucket name '{bucket}' does not follow the S3 naming rules: 3 to 63 lowercase letters, digits, dots and "
+        "hyphens, starting and ending with a letter or digit, without two dots in a row and not in the form of an IP "
+        "address"
+    )
+
+
+def s3_prefix_problem(prefix: str) -> str | None:
+    if not prefix:
+        return None
+    if any(part in ("", ".", "..") for part in prefix.split("/")):
+        return (
+            f"S3 prefix '{prefix}' has an empty, '.' or '..' part; separate its parts with single slashes, like "
+            "backups/site-a"
+        )
+    return None
+
+
+def _validate_s3_configuration(config: dict[str, Any], *, previous: dict[str, Any] | None = None) -> None:
+    for key, label, max_length, redact in (
+        ("bucket", "S3 bucket", MAX_TEXT_LENGTH, False),
+        ("prefix", "S3 prefix", MAX_LONG_TEXT_LENGTH, False),
+        ("region", "S3 region", MAX_TEXT_LENGTH, False),
+        ("endpoint_url", "S3 endpoint_url", MAX_LONG_TEXT_LENGTH, False),
+        ("access_key", "S3 access_key", MAX_TEXT_LENGTH, True),
+        ("secret_key", "S3 secret_key", MAX_TEXT_LENGTH, True),
+        ("profile", "S3 profile", MAX_TEXT_LENGTH, False),
+        ("description", "S3 description", MAX_LONG_TEXT_LENGTH, False),
+    ):
+        if config.get(key) is not None:
+            common._ensure_ascii_text(
+                str(config[key]),
+                field=label,
+                code="invalid_repository",
+                max_length=max_length,
+                redact=redact,
+            )
+
+    bucket = str(config.get("bucket") or "").strip()
+    common._ensure(bool(bucket), 422, "invalid_repository", "s3 repositories require bucket")
+    if previous is None or bucket != str(previous.get("bucket") or "").strip():
+        problem = s3_bucket_name_problem(bucket)
+        common._ensure(problem is None, 422, "invalid_repository", problem or "", bucket=bucket)
+    prefix = normalize_s3_prefix(config.get("prefix"))
+    if previous is None or prefix != normalize_s3_prefix(previous.get("prefix")):
+        problem = s3_prefix_problem(prefix)
+        common._ensure(problem is None, 422, "invalid_repository", problem or "", prefix=prefix)
+
+    region = str(config.get("region") or "").strip()
+    common._ensure(bool(region), 422, "invalid_repository", "s3 repositories require region")
+
+    endpoint_url = str(config.get("endpoint_url") or "").strip()
+    if endpoint_url:
+        parsed = urlparse(endpoint_url)
+        common._ensure(
+            bool(parsed.scheme in {"http", "https"} and parsed.netloc),
+            422,
+            "invalid_repository",
+            "S3 endpoint_url must be a valid http(s) URL",
+        )
+
+    access_key = str(config.get("access_key") or "").strip()
+    secret_key = str(config.get("secret_key") or "")
+    if bool(access_key) != bool(secret_key):
+        raise api_error(
+            422,
+            "invalid_repository",
+            "S3 access_key and secret_key must either both be provided or both be omitted",
+        )
+
+    immutability = normalize_immutability_config(config.get("immutability"))
+    mode = immutability["mode"]
+    retention_days = immutability["retention_days"]
+    common._ensure(
+        mode in IMMUTABILITY_MODES,
+        422,
+        "invalid_repository",
+        "S3 immutability mode must be one of: " + ", ".join(IMMUTABILITY_MODES),
+        immutability_mode=mode,
+    )
+    if mode == "none":
+        common._ensure(
+            retention_days == 0,
+            422,
+            "invalid_repository",
+            "S3 immutability retention period requires an immutability mode of governance or compliance",
+        )
+    else:
+        common._ensure(
+            retention_days >= 1,
+            422,
+            "invalid_repository",
+            f"S3 immutability mode '{mode}' requires a retention period of at least 1 day",
+        )
+        common._ensure(
+            retention_days <= MAX_IMMUTABILITY_RETENTION_DAYS,
+            422,
+            "invalid_repository",
+            f"S3 immutability retention period must not exceed {MAX_IMMUTABILITY_RETENTION_DAYS} days",
+        )
+
+
+def _build_s3_repository_path(config: dict[str, Any]) -> str:
+    return build_s3_location(str(config.get("bucket") or "").strip(), config.get("prefix"))
+
+
+def _service_account_name() -> str:
+    try:
+        import pwd
+
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except (AttributeError, ImportError, KeyError, OSError):
+        return str(os.geteuid()) if hasattr(os, "geteuid") else "unknown"
+
+
+def _local_path_permissions(path: Path) -> dict[str, Any] | None:
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    owner: Any = info.st_uid
+    group: Any = info.st_gid
+    try:
+        import grp
+        import pwd
+
+        owner = pwd.getpwuid(info.st_uid).pw_name
+        group = grp.getgrgid(info.st_gid).gr_name
+    except (ImportError, KeyError, OSError):
+        pass
+    mode = stat.S_IMODE(info.st_mode)
+    parent_world_writable = False
+    if path.parent != path:
+        try:
+            parent_world_writable = bool(stat.S_IMODE(path.parent.stat().st_mode) & stat.S_IWOTH)
+        except OSError:
+            parent_world_writable = False
+    return {
+        "mode": f"{mode:04o}",
+        "owner": str(owner),
+        "group": str(group),
+        "world_writable": bool(mode & stat.S_IWOTH),
+        "sticky": bool(mode & stat.S_ISVTX),
+        "parent_world_writable": parent_world_writable,
+        "readable": os.access(path, os.R_OK),
+        "writable": os.access(path, os.W_OK),
+    }
+
+
+def _world_writable_repository_message(path: Path, permissions: dict[str, Any]) -> str:
+    exposure = (
+        "any local account can add files to it and fill it (the sticky bit only blocks deletion)"
+        if permissions["sticky"]
+        else "any local account can read, replace or delete the backups in it"
+    )
+    return (
+        f"Repository path {path} is world-writable (mode {permissions['mode']} "
+        f"{permissions['owner']}:{permissions['group']}): {exposure}."
+    )
+
+
+def _tighten_mode_hint(path: Path) -> str:
+    return f"Run: chmod {PRODUCT_STORAGE_MODE:o} {path}"
+
+
+def _local_repository_permission_warnings(path: Path, permissions: dict[str, Any] | None) -> list[str]:
+    if not permissions:
+        return []
+    warnings: list[str] = []
+    if permissions["world_writable"]:
+        warnings.append(f"{_world_writable_repository_message(path, permissions)} {_tighten_mode_hint(path)}")
+    elif permissions["parent_world_writable"]:
+        warnings.append(
+            f"Repository path {path} has a world-writable parent ({path.parent}): any local account "
+            f"can move the repository aside and replace it. Run: chmod o-w {path.parent}"
+        )
+    if (
+        not permissions["world_writable"]
+        and _reader_refuses_folder_mode(int(permissions["mode"], 8))
+        and _share_folder_mode_problem(path) is None
+    ):
+        warnings.append(
+            f"Repository path {path} has mode {permissions['mode']} {permissions['owner']}:{permissions['group']}, which "
+            "abr-vmdk-tool refuses, so configuration backups, rescan and rebuild of this repository fail. "
+            f"{_tighten_mode_hint(path)}"
+        )
+    if not permissions["readable"] or not permissions["writable"]:
+        missing = " or ".join(
+            label
+            for label, granted in (("readable", permissions["readable"]), ("writable", permissions["writable"]))
+            if not granted
+        )
+        warnings.append(
+            f"Repository path {path} is not {missing} by the service account "
+            f"({_service_account_name()}): it is mode {permissions['mode']} "
+            f"{permissions['owner']}:{permissions['group']}, so backups into it will fail."
+        )
+    return warnings
+
+
+def _reader_refuses_folder_mode(mode: int) -> bool:
+    return bool(mode & 0o777 & ~BACKUP_READER_FOLDER_MODE)
+
+
+def _share_folder_mode_problem(path: Path) -> str | None:
+    try:
+        mount = mount_holding(path.resolve(), read_mounts())
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        return None
+    if mount is None or mount.fstype not in SMB_FILESYSTEMS or not _reader_refuses_folder_mode(mode):
+        return None
+    return (
+        f"{path} is on the SMB share {mount.source} mounted at {mount.point}, where every folder gets mode "
+        f"{mode & 0o777:04o} from the mount (dir_mode). abr-vmdk-tool reads a backup only from a folder of mode "
+        f"{BACKUP_READER_FOLDER_MODE:04o} or stricter, so backups written there could not be verified or restored by this server. "
+        f"Mount the share with dir_mode=0{BACKUP_READER_FOLDER_MODE:o}"
+    )
+
+
+def list_repository_records() -> list[dict[str, Any]]:
+    items = [normalize_repository_record(item) for item in catalog_records(REPOSITORIES)]
+    items.sort(key=lambda entry: (str(entry.get("name") or "").lower(), str(entry.get("id") or "")))
+    return items
+
+
+def resolve_repository(name: str | None = None, record_id: str | None = None) -> dict[str, Any]:
+    return normalize_repository_record(common.resolve_selector(catalog_records(REPOSITORIES), name=name, record_id=record_id, label="Repository"))
+
+
+def stored_repository(name: str | None = None, record_id: str | None = None) -> dict[str, Any]:
+    """A repository as the catalog stores it, with the credentials the disk tool needs, which the normalized record
+    leaves out."""
+    return dict(common.resolve_selector(catalog_records(REPOSITORIES), name=name, record_id=record_id, label="Repository"))
+
+
+def _default_repository_for_job() -> dict[str, Any]:
+    for record in catalog_records(REPOSITORIES):
+        metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+        if metadata.get(DEFAULT_REPOSITORY_MARK):
+            return normalize_repository_record(record)
+    raise api_error(
+        422,
+        "missing_selector",
+        "Name the repository the job stores to (--repository or --repository-id): no repository is set as the default",
+    )
+
+
+def item_is_managed_mount(item: dict[str, Any]) -> bool:
+    metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    return str(item.get("type") or "").lower() == "smb" and bool(metadata.get("managed_mount"))

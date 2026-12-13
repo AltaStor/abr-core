@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import stat
@@ -21,6 +22,7 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.services import abr_v41, repository_shares, share_mount
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import repository_records
 
 
 class LocalRepositoryPathPermissionTests(unittest.TestCase):
@@ -275,8 +277,11 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
             "artifact": {"disks": [{"abr_path": str(folder), "abr_backup_name": "disk.vmdk"}]},
         }
 
+    @contextlib.contextmanager
     def _on_smb_mount(self, point: Path):
-        return patch.object(abr_v41, "read_mounts", return_value=[share_mount.Mount(point, "cifs", "//nas.example.test/backups")])
+        mounts = [share_mount.Mount(point, "cifs", "//nas.example.test/backups")]
+        with patch.object(abr_v41, "read_mounts", return_value=mounts), patch.object(repository_records, "read_mounts", return_value=mounts):
+            yield
 
     def _permissions_check(self, record: dict) -> dict:
         result = abr_v41.verify_repository(record["id"])
@@ -340,7 +345,8 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
     def test_a_group_writable_folder_on_another_filesystem_is_still_accepted(self) -> None:
         path = self._dir("nfs-0770", 0o770)
 
-        with patch.object(abr_v41, "read_mounts", return_value=[share_mount.Mount(path, "nfs4", "nas:/backups")]):
+        mounts = [share_mount.Mount(path, "nfs4", "nas:/backups")]
+        with patch.object(abr_v41, "read_mounts", return_value=mounts), patch.object(repository_records, "read_mounts", return_value=mounts):
             record = self._add("Nfs", path)
 
         self.assertEqual(record["status"], "available")

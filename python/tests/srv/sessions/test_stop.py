@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import JOBS, TASKS
 from python.srv.services import abr_v41
+from python.srv.services.engine import session_records
 
 
 def _task(task_id: str, status: str, **extra: object) -> dict:
@@ -32,7 +33,7 @@ class StopQueuedSessionTests(unittest.TestCase):
         for store in (JOBS, TASKS):
             store.clear()
             self.addCleanup(store.clear)
-        persist = patch.object(abr_v41, "persist_task")
+        persist = patch.object(session_records, "persist_task")
         persist.start()
         self.addCleanup(persist.stop)
 

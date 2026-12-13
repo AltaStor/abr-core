@@ -376,12 +376,12 @@ class SourceKeyTests(unittest.TestCase):
         ]
 
     def test_a_chain_under_one_key_is_read_with_it(self) -> None:
-        with patch("python.srv.services.abr_v41._resolve_restore_encryption_key", side_effect=lambda p: p["encryption_key"]):
+        with patch("python.srv.services.engine.encryption_keys._resolve_restore_encryption_key", side_effect=lambda p: p["encryption_key"]):
             self.assertEqual(backup_copy._source_encryption_key(self._points("key-b", "key-b")), "key-b")
             self.assertEqual(backup_copy._source_encryption_key(self._points("", "")), "")
 
     def test_a_chain_mixing_keys_or_plain_and_encrypted_points_is_refused(self) -> None:
-        with patch("python.srv.services.abr_v41._resolve_restore_encryption_key", side_effect=lambda p: p["encryption_key"]):
+        with patch("python.srv.services.engine.encryption_keys._resolve_restore_encryption_key", side_effect=lambda p: p["encryption_key"]):
             for keys in (("key-a", "key-b"), ("", "key-b")):
                 with self.subTest(keys=keys), self.assertRaises(BackupCopyValidationError):
                     backup_copy._source_encryption_key(self._points(*keys))

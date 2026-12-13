@@ -27,7 +27,12 @@ except ModuleNotFoundError:
 from python.srv.api.auth_guard import require_session
 from python.srv.backup_server import app
 from python.srv.services import support_bundle_service
-from python.srv.services.engine import system_info
+from python.srv.services.engine import (
+    inventory_records,
+    repository_records,
+    session_records,
+    system_info,
+)
 
 
 class SupportBundleServiceUnitTests(unittest.TestCase):
@@ -892,10 +897,10 @@ class SupportBundleServiceUnitTests(unittest.TestCase):
 
 class CatalogCollectionTests(unittest.TestCase):
     _SOURCES = (
-        (support_bundle_service.abr_v41, "list_sessions"),
+        (session_records, "list_sessions"),
         (support_bundle_service.abr_v41, "list_jobs"),
-        (support_bundle_service.abr_v41, "list_repository_records"),
-        (support_bundle_service.abr_v41, "list_inventory_records"),
+        (repository_records, "list_repository_records"),
+        (inventory_records, "list_inventory_records"),
         (support_bundle_service.abr_v41, "list_restore_points"),
         (system_info, "system_health"),
     )

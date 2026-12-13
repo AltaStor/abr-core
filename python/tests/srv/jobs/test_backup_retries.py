@@ -155,7 +155,7 @@ class RetryDecisionTests(unittest.TestCase):
         _failed("t1", "job-1")
         recorded = {"vsphere_transport": "vddk", "vddk_library": "/opt/libre/libvixDiskLib.so", "vddk_variable": "ABR_VMDK_TOOL_VDDK_LIB"}
 
-        with patch("python.srv.services.abr_v41.session_transport_parameters", return_value=dict(recorded)):
+        with patch("python.srv.services.engine.job_records.session_transport_parameters", return_value=dict(recorded)):
             [retry] = backup_retries.start_due_retries(FINISHED + timedelta(minutes=10))
 
         self.assertEqual({key: retry["parameters"][key] for key in recorded}, recorded)
@@ -164,7 +164,7 @@ class RetryDecisionTests(unittest.TestCase):
         task = _failed("t1", "job-1")
         task["parameters"].update({"vsphere_transport": "soap", "vsphere_api_source": "job"})
 
-        with patch("python.srv.services.abr_v41.session_transport_parameters", side_effect=AssertionError("not asked again")):
+        with patch("python.srv.services.engine.job_records.session_transport_parameters", side_effect=AssertionError("not asked again")):
             [retry] = backup_retries.start_due_retries(FINISHED + timedelta(minutes=10))
 
         self.assertEqual((retry["parameters"]["vsphere_transport"], retry["parameters"]["vsphere_api_source"]), ("soap", "job"))

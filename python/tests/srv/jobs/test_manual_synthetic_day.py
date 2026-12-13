@@ -10,7 +10,7 @@ from python.srv.core import job_scheduler
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import schedules
+from python.srv.services.engine import job_records, schedules, session_records
 
 JOB_ID = "job-1"
 VM_ID = "vm-1"
@@ -60,7 +60,8 @@ class ManualStartOnASyntheticDayTests(unittest.TestCase):
         BACKUPS["full-1"] = _point("full-1", "ActiveFull", "2026-10-18T08:00:00+00:00")
         for target in (
             patch.object(abr_v41, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)),
-            patch.object(abr_v41, "_persist_canonical_job", side_effect=lambda job: job),
+            patch.object(session_records, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)),
+            patch.object(job_records, "_persist_canonical_job", side_effect=lambda job: job),
         ):
             target.start()
             self.addCleanup(target.stop)

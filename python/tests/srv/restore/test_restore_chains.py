@@ -12,6 +12,7 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import BACKUPS
 from python.srv.services import abr_v41, restore_chains
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import encryption_keys
 from python.srv.services.restore_chains import (
     RestoreChainError,
     disk_chains,
@@ -393,7 +394,7 @@ class PluginArgumentTests(CatalogTestCase):
 
 class RestorePointKeyTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.enterContext(patch.object(abr_v41, "credential_key_problem", return_value=None))
+        self.enterContext(patch.object(encryption_keys, "credential_key_problem", return_value=None))
 
     def test_a_point_without_encryption_needs_no_key(self) -> None:
         self.assertIsNone(abr_v41.restore_point_key({"id": "rp-1", "encryption_enabled": False}))

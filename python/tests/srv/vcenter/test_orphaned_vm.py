@@ -23,6 +23,7 @@ from python.srv.core.mongo_db_wrapper import (
 from python.srv.plugins.vcenter.vcenter import VCenterNode, vm_state_problem
 from python.srv.services import abr_v41
 from python.srv.services.discovery import build_vcenter_resources
+from python.srv.services.engine import inventory_records
 from python.tests.srv.vcenter.test_node import _fake_healthy_vm, _FakeServiceInstance
 
 
@@ -176,7 +177,7 @@ class JobAndListTests(unittest.TestCase):
         self.assertNotIn("warnings", renamed)
 
     def test_the_vm_tree_carries_the_state(self) -> None:
-        with patch.object(abr_v41, "list_inventory_records", return_value=[{**self.inventory, "status": "available"}]):
+        with patch.object(inventory_records, "list_inventory_records", return_value=[{**self.inventory, "status": "available"}]):
             tree = abr_v41.list_inventory_vm_tree()
 
         states = {node["label"]: node["connection_state"] for node in InventoryCommands._collect_vm_nodes(tree[0])}

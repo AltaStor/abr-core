@@ -23,6 +23,7 @@ from python.srv.core.storage_tool import (
 from python.srv.core.subprocess_util import CompletedProcess
 from python.srv.services import abr_v41, backup_copy, notification_detectors
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import repository_records
 
 CORRUPT_RESULT = {
     "command": "verify",
@@ -443,7 +444,7 @@ class DamagedChainRunTests(_Catalog):
         self.mark({"inc-b3": "corrupt"})
         job = abr_v41.normalize_job_record(JOBS["job-1"])
 
-        with patch.object(abr_v41, "repository_supports_synthetic", return_value=True), self.assertRaises(ApiError) as caught:
+        with patch.object(repository_records, "repository_supports_synthetic", return_value=True), self.assertRaises(ApiError) as caught:
             abr_v41.resolve_job_execution(job, vm_id="vm-1", force_full=False, force_synthetic=True)
 
         self.assertIn("Run an active full instead", caught.exception.message)

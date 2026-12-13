@@ -69,7 +69,7 @@ class _SyntheticCase(_UpdateCase):
                     (disk for disk in manifest.get("disks") or [] if disk["index"] == disk_index), None
                 ),
             ),
-            ("python.srv.services.abr_v41._resolve_restore_encryption_key", lambda point: self.keys.get(str(point["id"]), "")),
+            ("python.srv.services.engine.encryption_keys._resolve_restore_encryption_key", lambda point: self.keys.get(str(point["id"]), "")),
         ):
             patcher = patch(target, value)
             patcher.start()

@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
 from python.srv.services import abr_v41
+from python.srv.services.engine import job_records
 
 OLD = "2020-01-01T00:00:00+00:00"
 NEW = "2099-01-01T00:00:00+00:00"
@@ -85,7 +86,7 @@ class EmptiedFoldersTests(unittest.TestCase):
     def test_retention_removes_an_emptied_vm_folder_and_its_job_folder_up_to_the_repository_root(self) -> None:
         self._point("old-full", "job-1/vm-1")
 
-        with patch.object(abr_v41, "stored_retention_min_fulls", return_value=0):
+        with patch.object(job_records, "stored_retention_min_fulls", return_value=0):
             self._retention()
 
         self.assertFalse((self.root / "job-1").exists())
@@ -95,7 +96,7 @@ class EmptiedFoldersTests(unittest.TestCase):
         self._point("old-full", "job-1/vm-1")
         (self.root / "job-1" / "vm-2" / "session").mkdir(parents=True)
 
-        with patch.object(abr_v41, "stored_retention_min_fulls", return_value=0):
+        with patch.object(job_records, "stored_retention_min_fulls", return_value=0):
             self._retention()
 
         self.assertFalse((self.root / "job-1" / "vm-1").exists())

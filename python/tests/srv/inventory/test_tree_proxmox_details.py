@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import HYPERVISORS, RESOURCES_BY_HV
 from python.srv.services import abr_v41
+from python.srv.services.engine import inventory_records
 
 
 def _vms(nodes: list[dict]) -> list[dict]:
@@ -50,7 +51,7 @@ class ProxmoxTreeDetailsTests(unittest.TestCase):
         inventory = {"id": "inv-pve", "name": "pve-lab", "type": "proxmox-ve", "kind": "proxmox", "status": "available"}
         HYPERVISORS["inv-pve"] = dict(inventory)
         RESOURCES_BY_HV["inv-pve"] = resources
-        with patch.object(abr_v41, "list_inventory_records", return_value=[inventory]):
+        with patch.object(inventory_records, "list_inventory_records", return_value=[inventory]):
             return abr_v41.list_inventory_vm_tree()
 
     def test_excluded_and_passthrough_disks_and_templates_are_marked(self) -> None:
@@ -94,7 +95,7 @@ class ProxmoxTreeDetailsTests(unittest.TestCase):
         RESOURCES_BY_HV["inv-1"] = {
             "vm-1": {"resource_type": "virtual_machine", "external_id": "vm-1", "name": "vm", "payload": {}},
         }
-        with patch.object(abr_v41, "list_inventory_records", return_value=[inventory]):
+        with patch.object(inventory_records, "list_inventory_records", return_value=[inventory]):
             vms = _vms(abr_v41.list_inventory_vm_tree())
         self.assertTrue(vms)
         self.assertNotIn("proxmox", vms[0])

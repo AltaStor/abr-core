@@ -16,6 +16,7 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.services import abr_v41, flr_sessions, repository_shares
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import encryption_keys
 from python.srv.services.flr_worker import FlrWorkerError, WorkerSettings
 from python.srv.services.restore_chains import ChainLayer, DiskChain, PluginArguments
 
@@ -200,7 +201,7 @@ class OpenTests(SessionsFixture):
         self.assertTrue(any("log was replayed" in message for message in messages))
 
     def test_the_worker_gets_data_disks_and_the_key_stays_out_of_the_record(self) -> None:
-        with patch.object(abr_v41, "restore_point_key", return_value="secret-key"):
+        with patch.object(encryption_keys, "restore_point_key", return_value="secret-key"):
             session = self.open()
         self.wait_state(session["id"], "ready")
         disks = FakeWorker.instances[0].disks

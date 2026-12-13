@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.services import abr_v41
+from python.srv.services.engine import point_records
 
 
 class _Crash(BaseException):
@@ -91,7 +92,7 @@ class InterruptedDeleteTests(unittest.TestCase):
             abr_v41.delete_backup_chain(self._chain_id())
         point = abr_v41.normalize_backup_point(BACKUPS["inc-2"])
 
-        with patch.object(abr_v41, "_resolve_restore_source_point", return_value=point), self.assertRaises(abr_v41.ApiError) as caught:
+        with patch.object(point_records, "_resolve_restore_source_point", return_value=point), self.assertRaises(abr_v41.ApiError) as caught:
             abr_v41.restore_start({"restore_point_id": "inc-2"})
 
         self.assertIn("Restore point is being deleted: its removal started on", caught.exception.message)

@@ -27,6 +27,7 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.services import abr_v41
 from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import repository_records
 
 CHURN_SECONDS = 2.0
 FILLER_RECORDS = 200
@@ -282,7 +283,7 @@ class UnhandledErrorReportingTests(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         with mock.patch.object(
-            abr_v41, "list_repository_records", side_effect=RuntimeError("dictionary changed size during iteration")
+            repository_records, "list_repository_records", side_effect=RuntimeError("dictionary changed size during iteration")
         ):
             with TestClient(self.app, raise_server_exceptions=False) as client:
                 return client.get("/api/v1/repositories")
@@ -306,7 +307,7 @@ class UnhandledErrorReportingTests(unittest.TestCase):
     def test_a_catalog_outage_answers_with_the_catalog_refusal_and_no_traceback(self) -> None:
         from fastapi.testclient import TestClient
 
-        with mock.patch.object(abr_v41, "list_repository_records", side_effect=PyMongoError("connection refused")):
+        with mock.patch.object(repository_records, "list_repository_records", side_effect=PyMongoError("connection refused")):
             with self.assertLogs("python.srv.backup_server", level="ERROR") as captured:
                 with TestClient(self.app, raise_server_exceptions=False) as client:
                     response = client.get("/api/v1/repositories")

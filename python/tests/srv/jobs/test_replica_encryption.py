@@ -105,8 +105,9 @@ class EncryptedChainTests(_KeyCase):
         self.assertEqual(self.platform.calls, [])
 
     def test_an_unmounted_share_fails_the_run_without_touching_the_replica(self) -> None:
-        with patch(
-            "python.srv.services.abr_v41.unmounted_share_message", return_value="The share //nas/abr is not mounted at /mnt/abr"
+        message = "The share //nas/abr is not mounted at /mnt/abr"
+        with patch("python.srv.services.abr_v41.unmounted_share_message", return_value=message), patch(
+            "python.srv.services.engine.repository_records.unmounted_share_message", return_value=message
         ), self.assertRaises(ReplicationError) as raised:
             self._run()
         self.assertNotIsInstance(raised.exception, ReplicationValidationError)

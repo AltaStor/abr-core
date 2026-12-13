@@ -11,6 +11,7 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
 from python.srv.core.storage_tool import StorageToolError
 from python.srv.services import abr_v41
+from python.srv.services.engine import point_records
 
 
 IMMUTABLE = {"mode": "governance", "retention_days": 30}
@@ -219,7 +220,7 @@ class PendingDeletionTests(ImmutableChainDeletionTests):
         self._delete({"prefix/vm/inc-1"})
         point = abr_v41.normalize_backup_point(BACKUPS["inc-1"])
 
-        with patch.object(abr_v41, "_resolve_restore_source_point", return_value=point), self.assertRaises(
+        with patch.object(point_records, "_resolve_restore_source_point", return_value=point), self.assertRaises(
             abr_v41.ApiError
         ) as caught:
             abr_v41.restore_start({"restore_point_id": "inc-1"})

@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS
 from python.srv.services import abr_v41, session_lock
+from python.srv.services.engine import point_records
 from python.tests.srv.retention.test_min_fulls import MinFullsCase, _job, _point
 
 LOCKED = {"state": "locked", "locked_at": "2026-12-08T17:11:15+00:00", "items": 5, "seconds": 0.0}
@@ -21,7 +22,7 @@ class RetentionKeepsWhatOthersRecordedTests(MinFullsCase):
             apply_marks(points, gfs, **options)
             session_lock._record(point_id, dict(LOCKED))
 
-        return patch.object(abr_v41, "_apply_gfs_marks", marks_while_the_lock_pass_records)
+        return patch.object(point_records, "_apply_gfs_marks", marks_while_the_lock_pass_records)
 
     def test_a_session_lock_recorded_while_retention_runs_stays_on_the_point(self) -> None:
         self.store(_point("full-a", 2, full=True), _point("incr-a", 1, full=False, parent="full-a"))

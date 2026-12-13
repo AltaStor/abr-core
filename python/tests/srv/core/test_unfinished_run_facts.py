@@ -10,6 +10,7 @@ from python.srv.core import task_pool
 from python.srv.core.mongo_db_wrapper import JOBS, REPOSITORIES, TASKS
 from python.srv.core.repository_failure import describe_repository_failure
 from python.srv.services import abr_v41
+from python.srv.services.engine import job_records, session_records
 
 REPO = {"id": "repo-1", "name": "nightly-repo", "type": "local", "path": "/data/repos/nightly-repo"}
 MANIFEST = "/data/repos/nightly-repo/job-1/vm-1/run-1/.manifest.json.tmp"
@@ -142,7 +143,7 @@ class DeletedJobSessionTests(unittest.TestCase):
 
     def test_a_live_job_is_shown_as_before(self) -> None:
         JOBS["job-1"] = {"id": "job-1", "name": "nightly", "job_type": "backup"}
-        with patch.object(abr_v41, "resolve_job", return_value={"id": "job-1", "name": "nightly"}):
+        with patch.object(job_records, "resolve_job", return_value={"id": "job-1", "name": "nightly"}):
             dto = abr_v41.session_to_dto(_task())
 
         self.assertEqual(dto["job"], {"id": "job-1", "name": "nightly"})
@@ -174,7 +175,7 @@ class DeletedJobSessionTests(unittest.TestCase):
         TASKS["run-1"] = _task(logs=[])
         TASKS["run-2"] = _task(id="run-2", logs=[], parameters={**PARAMETERS, "job_name": "nightly"})
         TASKS["other"] = _task(id="other", job_id="job-9", logs=[])
-        with patch.object(abr_v41, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)) as persisted:
+        with patch.object(session_records, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)) as persisted:
             abr_v41._keep_job_name_on_sessions({"id": "job-1", "name": "nightly"})
 
         self.assertEqual(TASKS["run-1"]["parameters"]["job_name"], "nightly")

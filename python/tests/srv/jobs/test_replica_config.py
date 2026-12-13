@@ -330,7 +330,7 @@ class SettleTests(_UpdateCase):
     def test_a_name_another_vm_took_meanwhile_is_not_used(self) -> None:
         JOBS[JOB_ID]["replica"]["pending_name"] = "sql-01-dr"
 
-        with patch("python.srv.services.abr_v41._inventory_vm_name_exists", lambda _inventory, name: name == "sql-01-dr"):
+        with patch("python.srv.services.engine.inventory_records._inventory_vm_name_exists", lambda _inventory, name: name == "sql-01-dr"):
             self._run()
 
         self.assertFalse(any(call[0] == "rename" for call in self.platform.config_calls()))

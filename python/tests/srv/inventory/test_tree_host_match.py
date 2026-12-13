@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import RESOURCES_BY_HV
 from python.srv.services import abr_v41
+from python.srv.services.engine import inventory_records
 
 
 def _hosts(nodes: list[dict]) -> list[dict]:
@@ -39,7 +40,7 @@ class InventoryTreeHostMatchTests(unittest.TestCase):
         }
         inventory = {"id": "inv-1", "name": "HyperV-test", "kind": "hyper-v", "status": "available"}
 
-        with patch.object(abr_v41, "list_inventory_records", return_value=[inventory]):
+        with patch.object(inventory_records, "list_inventory_records", return_value=[inventory]):
             tree = abr_v41.list_inventory_vm_tree()
 
         hosts = _hosts(tree)
