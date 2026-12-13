@@ -970,6 +970,27 @@ def read_backup_info_tree(
     return {str(entry.get("name") or ""): entry for entry in entries}
 
 
+def disk_tool_checks_keys(tool_path: Path | None = None) -> bool:
+    """Whether info takes --key and tells whether it decrypts a backup."""
+    return _disk_tool_help_mentions(tool_path, "info", "--key")
+
+
+def check_backup_key(
+    repository: dict[str, Any], abr_path: str | None, backup_name: str, key: str, *, timeout: int = 120
+) -> bool | None:
+    """Whether a key decrypts a stored backup, tried on its first chunk. None for a backup that stored no data.
+
+    The key goes to the tool on standard input with the other secrets.
+    """
+    document = run_disk_tool_json(
+        ["info", "--json", "--name", backup_name, "--key", key, *disk_tool_storage_args(repository, abr_path=abr_path)],
+        timeout=timeout,
+    )
+    if not document.get("key_checked"):
+        return None
+    return bool(document.get("key_matches"))
+
+
 def verify_disk_tool_backup(
     repository: dict[str, Any],
     abr_path: str | None,

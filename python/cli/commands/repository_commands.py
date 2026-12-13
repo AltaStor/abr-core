@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 from ..compact_help_formatter import CompactHelpFormatter
 from ..errors import CliStructuredError
 from ..exit_codes import INVALID_STATE, INVALID_USAGE
+from ..models.views import human_size
 from ..parsing.common_arguments import add_name_or_id_selector
 from ..parsing.secret_arguments import (
     REPO_HOST_PASSWORD_ENV_VAR,
@@ -275,6 +276,8 @@ def _print_rebuild_report(report: dict) -> None:
             f"{states.get('recycle_bin', 0)} went back to the recycle bin"
         )
     sources = {"config-backup": "the configuration backup", "job-definitions": "the job definitions"}
+    for hint in report.get("repository_settings") or []:
+        print(f"Note: {hint}")
     for job in report.get("jobs") or []:
         source = sources.get(job.get("source"), "the manifests")
         print(f"Job {job.get('name')} ({job.get('id')}) {'would come' if dry else 'came'} back from {source}, disabled")
@@ -310,6 +313,16 @@ def _print_rebuild_report(report: dict) -> None:
             "Complete the inventories, give the jobs a full backup schedule, retention and keys, then enable them with "
             "abr job edit --enabled"
         )
+
+
+def _print_orphans(result: dict) -> None:
+    orphans = result.get("orphans") or []
+    print(f"Repository {result.get('repository_name')}: {len(orphans)} orphaned session folder(s)")
+    for item in orphans:
+        size = human_size(item.get("bytes")) if item.get("bytes") is not None else "size not known"
+        print(f"  {item.get('session')}: {len(item.get('disks') or [])} disk backup(s), {size}")
+    for item in result.get("kept") or []:
+        print(f"Kept {item.get('session')}: {item.get('reason')}", file=sys.stderr)
 
 
 def _print_job_definitions(result: dict) -> None:
@@ -677,6 +690,28 @@ class RepositoryCommands:
         )
         add_name_or_id_selector(show_jobs, name_help="Repository name", id_help="Repository ID")
         show_jobs.set_defaults(handler=self.show_jobs)
+
+        cleanup = commands.add_parser(
+            "cleanup",
+            help="Remove orphaned sessions: disk backup data that has no manifest.",
+            description=(
+                "Remove what an interrupted backup left in a repository: session folders that hold disk data and no "
+                "manifest. They are listed first, and the removal asks before it deletes, unless --yes.\n\n"
+                "A folder is removed only when it is named as a session is, holds no manifest.abrm or manifest.json, "
+                "no restore point refers to it, no queued or running session writes it and nothing in it changed for "
+                "a day. Nothing is removed while another server writes into the repository. A session whose manifest "
+                "cannot be read is never taken for an orphan.\n\n"
+                "Examples:\n"
+                '  abr repo cleanup --name "SMB-Main" --orphans --dry-run\n'
+                '  abr repo cleanup --name "SMB-Main" --orphans'
+            ),
+            formatter_class=CompactHelpFormatter,
+        )
+        add_name_or_id_selector(cleanup, name_help="Repository name", id_help="Repository ID")
+        cleanup.add_argument("--orphans", action="store_true", required=True, help="Remove orphaned sessions")
+        cleanup.add_argument("--dry-run", dest="dry_run", action="store_true", help="List them and remove nothing")
+        cleanup.add_argument("--yes", action="store_true", help="Remove without asking first")
+        cleanup.set_defaults(handler=self.cleanup)
 
         edit = commands.add_parser(
             "edit",
@@ -1110,6 +1145,52 @@ class RepositoryCommands:
             if result.get("classes", {}).get("unreadable") or result.get("broken_links"):
                 status = INVALID_STATE
         return status
+
+    def cleanup(self, args: argparse.Namespace) -> int:
+        deps = CommandDependencies(args)
+        path = f"api/v1/repositories/{self._resolve_id(deps, args)}/cleanup"
+
+        def post(payload: dict) -> dict:
+            return run_with_elapsed_indicator(
+                lambda: deps.context.api_client.post(path, json=payload, timeout=REBUILD_TIMEOUT_SECONDS),
+                label="Looking for orphaned sessions" if payload["dry_run"] else "Removing orphaned sessions",
+            )
+
+        found = post({"orphans": True, "dry_run": True})
+        orphans = found.get("orphans") or []
+        if args.dry_run or not orphans:
+            self._print_cleanup(deps, found)
+            return 0
+        if not args.yes:
+            _print_orphans(found)
+            question = f"Remove {len(orphans)} orphaned session folder(s) for good?"
+            if not sys.stdin.isatty():
+                raise CliStructuredError(
+                    code="confirmation_required",
+                    message=f"{question} There is no terminal to ask in: add --yes to remove without asking",
+                    exit_code=INVALID_USAGE,
+                )
+            try:
+                answer = input(f"{question} [y/N] ")
+            except EOFError:
+                answer = ""
+            if answer.strip().lower() not in ("y", "yes"):
+                raise CliStructuredError(code="cancelled", message="Nothing was removed", exit_code=INVALID_USAGE)
+        result = post({"orphans": True, "dry_run": False, "sessions": [item["session"] for item in orphans]})
+        self._print_cleanup(deps, result)
+        return INVALID_STATE if result.get("failed") else 0
+
+    @staticmethod
+    def _print_cleanup(deps: CommandDependencies, result: dict) -> None:
+        if deps.context.output != "table":
+            deps.context.print_output(result, [("repository_name", "REPOSITORY")])
+            return
+        if result.get("dry_run"):
+            _print_orphans(result)
+            return
+        print(f"Removed {len(result.get('removed') or [])} orphaned session folder(s)")
+        for item in result.get("failed") or []:
+            print(f"Not removed: {item.get('session')}: {item.get('message')}", file=sys.stderr)
 
     def show_jobs(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)

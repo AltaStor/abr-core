@@ -26,6 +26,7 @@ from ..progress_watch import session_watch_succeeded, watch_session
 from .base import CommandDependencies
 from .system_commands import PASSWORD_ENV_VAR as EXPORT_PASSWORD_ENV_VAR, prompt_new_export_password
 from .inventory_commands import INVENTORY_SCAN_TIMEOUT_SECONDS
+from .key_commands import add_key_parser, post_keys
 
 RETENTION_TIMEOUT_SECONDS = 21600
 REPLICA_DELETE_TIMEOUT_SECONDS = 1800
@@ -464,6 +465,14 @@ class JobCommands:
             formatter_class=CompactHelpFormatter,
         )
         add_name_or_id_selector(delete, name_help="Job name", id_help="Job ID")
+        key_add = add_key_parser(
+            commands,
+            "job",
+            "Give encryption keys back to the restore points of a job that have none.",
+            '  abr job key add --name "Daily"\n  abr job key add --id <job-id> --encryption-key',
+        )
+        add_name_or_id_selector(key_add, name_help="Job name", id_help="Job ID")
+        key_add.set_defaults(handler=self.add_keys)
         delete.add_argument("--yes", "--force", dest="force", action="store_true", help="Delete without confirmation")
         delete.add_argument(
             "--delete-replica",
@@ -1055,6 +1064,10 @@ class JobCommands:
                 }
             )
         return rows
+
+    def add_keys(self, args: argparse.Namespace) -> int:
+        deps = CommandDependencies(args)
+        return post_keys(args, f"api/v1/jobs/{self._resolve_id(deps, args)}/keys")
 
     def retention(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)

@@ -301,6 +301,25 @@ def used_by_another_server(found: dict[str, Any]) -> bool:
     return bool(server) and server != server_identity.server_id() and written is not None and _now() - written < LIVE_WINDOW
 
 
+def other_server_using(repository: dict[str, Any], metadata: list[str]) -> str | None:
+    """Another server that wrote into the repository within the last two days, by the marker and the job definitions
+    a listing of the repository names, or None."""
+    own = server_identity.server_id()
+    written = {server: _stamp_time(names[0]) for server, names in definitions_in_listing(metadata).items() if names}
+    try:
+        marker = read_marker(repository) or {}
+    except StorageToolError as exc:
+        logger.warning("The marker of repository %s cannot be read: %s", repository.get("name"), exc)
+        marker = {}
+    server = str(marker.get("server_id") or "")
+    marked = _parse_time(marker.get("written_at"))
+    if server and marked and (written.get(server) is None or marked > written[server]):
+        written[server] = marked
+    return next(
+        (server for server, moment in written.items() if server != own and moment and _now() - moment < LIVE_WINDOW), None
+    )
+
+
 def describe_location(found: dict[str, Any]) -> str:
     text = f"holds {found['sessions']} backup session(s) of {found['vms']} VM(s)"
     if found.get("server_id"):

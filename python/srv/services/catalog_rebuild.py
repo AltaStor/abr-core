@@ -64,6 +64,7 @@ from python.srv.core.storage_tool import (
 from python.srv.core.utils import utc_now
 from python.srv.services import config_backups, point_details, repository_catalog, session_lock, session_manifests
 from python.srv.services.api_errors import ApiError, api_error
+from python.srv.services.inventory_management import apply_inventory_updates
 
 logger = logging.getLogger(__name__)
 
@@ -684,9 +685,14 @@ def defined_inventory(
     record = placeholder_inventory(inventory_id, manifests, set(), recovered)
     record["name"] = _unique_name(str(definition.get("name") or record["name"]), inventory_id, used_names)
     record["kind"] = definition.get("kind") or record["kind"]
-    record["address"] = record["endpoint"] = str(definition.get("address") or "")
-    if definition.get("port"):
-        record["metadata"]["port"] = definition["port"]
+    address = str(definition.get("address") or "")
+    if address:
+        # As an edit fills them, so that giving the credentials alone connects the inventory
+        updates = {"address": address, **({"port": definition["port"]} if definition.get("port") else {})}
+        try:
+            record = apply_inventory_updates(record, updates)
+        except ValueError:
+            record["address"] = record["endpoint"] = address
     record["status_error"] = "Recreated by a rebuild from the job definitions: give its credentials with abr inventory edit"
     record["description"] = "Recreated from the job definitions"
     record["recovered"] = {**recovered, "source": SOURCE_DEFINITIONS}
@@ -1048,6 +1054,7 @@ class Rebuild:
             "written_under_repository_ids": [],
             "config_backup": None,
             "job_definitions": None,
+            "repository_settings": [],
             "restore_point_states": {"gfs": 0, "recycle_bin": 0},
         }
         self.definition_names: dict[str, list[str]] = {}
@@ -1259,6 +1266,7 @@ class Rebuild:
         )
         if definitions is not None:
             newest = definitions.newest()
+            self.report["repository_settings"] = self._settings_to_give_again(newest or {})
             self.report["job_definitions"] = {
                 "used": newest is not None,
                 "server_id": (newest or {}).get("server_id"),
@@ -1302,6 +1310,29 @@ class Rebuild:
         self.report["seconds"] = round(time.monotonic() - started, 3)
         self.progress(100, self.summary())
         return self.report
+
+    def _settings_to_give_again(self, document: dict[str, Any]) -> list[str]:
+        """What the repository had on the server that wrote the definitions and lacks here: its host account and the
+        protection of its share, which only an admin can give again."""
+        name = self.repository.get("name")
+        metadata = self.repository.get("metadata") if isinstance(self.repository.get("metadata"), dict) else {}
+        entry = next(
+            (
+                item
+                for item in document.get("repositories") or []
+                if isinstance(item, dict)
+                and (str(item.get("id") or "") == self.repository["id"] or _same_place(item, self.repository))
+            ),
+            {},
+        )
+        hints = []
+        if entry.get("has_host_account") and not metadata.get("host_username"):
+            hints.append(
+                f'Repository {name} had a host account: give it again with abr repo edit --name "{name}" --host-user'
+            )
+        if entry.get("share_protected") and not metadata.get("share_protected"):
+            hints.append(f'Repository {name} had a protected share: protect it with abr repo share protect on --name "{name}"')
+        return hints
 
     def _apply_point_states(
         self, registered: list[_Registered], definitions: "repository_catalog.Definitions"

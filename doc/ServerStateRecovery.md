@@ -306,6 +306,17 @@ repository, and a second run registers only what is still missing.
   had on the lost server; they are registered under the ID of the repository
   record being rebuilt.
 
+Without a configuration backup the keys of encrypted chains come back from you:
+`abr backup key add --id <chain>` or `abr job key add --name <job>` tries the
+keys on each restore point and keeps the one that opens it. An encrypted job
+also needs the key of its next backups (`abr job edit --set-encryption`). A
+Proxmox VE inventory gets its API token again when `abr inventory edit` gives it
+root's password. The rebuild report names the repositories that had a host
+account or a protected share, which you give again.
+
+`abr repo cleanup --name <name> --orphans` removes what interrupted backups
+left: session folders with disk data and no manifest.
+
 `abr repo rescan` names the sessions the catalog does not hold and suggests the
 rebuild. `abr backup import --path` registers the sessions of one folder the
 same way, also those another server wrote.

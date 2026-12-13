@@ -5,7 +5,14 @@ from __future__ import annotations
 
 from fastapi import Body
 
-from python.srv.services import abr_v41, catalog_rebuild, default_repository, repository_catalog, repository_shares
+from python.srv.services import (
+    abr_v41,
+    catalog_rebuild,
+    default_repository,
+    orphan_cleanup,
+    repository_catalog,
+    repository_shares,
+)
 
 from ._routing import build_router, register
 from .schemas import (
@@ -14,6 +21,8 @@ from .schemas import (
     SMB_MOUNT_REFUSALS,
     CreateRepositoryRequest,
     RemovedResult,
+    RepositoryCleanupRequest,
+    RepositoryCleanupResult,
     RepositoryDTO,
     RepositoryImmutabilityApplyResult,
     RepositoryJobDefinitions,
@@ -126,6 +135,12 @@ def get_job_definitions(repository_id: str) -> RepositoryJobDefinitions:
     return repository_catalog.show_job_definitions(repository_id)
 
 
+def cleanup_repository(
+    repository_id: str, payload: RepositoryCleanupRequest = Body(default_factory=RepositoryCleanupRequest)
+) -> RepositoryCleanupResult:
+    return orphan_cleanup.cleanup_request(repository_id, unset_excluded(payload))
+
+
 def verify_repository(repository_id: str) -> RepositoryVerifyResult:
     return abr_v41.verify_repository(repository_id)
 
@@ -151,6 +166,7 @@ register(router, [
     ("/{repository_id}/rescan", rescan_repository, ["POST"], "repository.rescan"),
     ("/{repository_id}/rebuild", rebuild_repository, ["POST"], "repository.rebuild"),
     ("/{repository_id}/job-definitions", get_job_definitions, ["GET"], "repository.view"),
+    ("/{repository_id}/cleanup", cleanup_repository, ["POST"], "backup.delete"),
     ("/{repository_id}/verify", verify_repository, ["POST"], "repository.verify"),
     ("/{repository_id}/verify-immutability", verify_repository_immutability, ["POST"], "repository.verify"),
     ("/{repository_id}/apply-immutability", apply_repository_immutability, ["POST"], "repository.apply_immutability"),

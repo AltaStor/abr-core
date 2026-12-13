@@ -14,6 +14,7 @@ from ..parsing.secret_arguments import ENCRYPTION_KEY_ENV_VAR, add_secret_argume
 from ..models.views import human_size
 from ..progress_watch import session_watch_succeeded, watch_session
 from .base import CommandDependencies
+from .key_commands import add_key_parser, post_keys
 
 BACKUP_DELETE_TIMEOUT_SECONDS = 21600
 RECYCLE_BIN_PATH = "api/v1/system/recycle-bin"
@@ -172,6 +173,18 @@ class BackupCommands:
         repo.add_argument("--repo", help="Target repository name")
         repo.add_argument("--repo-id", help="Target repository ID")
         import_parser.set_defaults(handler=self.import_backup)
+
+        key_add = add_key_parser(
+            commands,
+            "backup",
+            "Give encryption keys back to the restore points of a chain that have none.",
+            '  abr backup key add --id <backup-id>\n  abr backup key add --id <backup-id> --encryption-key',
+        )
+        key_add.add_argument("--id", required=True, help="Backup chain ID")
+        key_add.set_defaults(handler=self.add_keys)
+
+    def add_keys(self, args: argparse.Namespace) -> int:
+        return post_keys(args, f"api/v1/backups/{args.id}/keys")
 
     def list(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)

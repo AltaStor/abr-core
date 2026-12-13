@@ -5,10 +5,12 @@ from __future__ import annotations
 
 from fastapi import Body, Query
 
-from python.srv.services import abr_v41
+from python.srv.services import abr_v41, backup_keys
 
 from ._routing import build_router, register
 from .schemas import (
+    AddEncryptionKeysRequest,
+    AddEncryptionKeysResult,
     CreateBackupCopyJobRequest,
     CreateCopyJobRequest,
     CreateJobRequest,
@@ -96,6 +98,14 @@ def run_retention(job_id: str, payload: RunRetentionRequest = Body(default_facto
     return abr_v41.run_job_retention(job_id, dry_run=bool(body.get("dry_run", False)))
 
 
+def add_job_keys(
+    job_id: str, payload: AddEncryptionKeysRequest = Body(default_factory=AddEncryptionKeysRequest)
+) -> AddEncryptionKeysResult:
+    """Try keys on the encrypted restore points of a job that have none, as after a rebuild of the catalog, and keep
+    each key with the points it opens."""
+    return backup_keys.add_job_keys(job_id, unset_excluded(payload))
+
+
 register(router, [
     ("", create_job, ["POST"], "job.create"),
     ("/copy", create_copy_job, ["POST"], "job.create"),
@@ -108,4 +118,5 @@ register(router, [
     ("/{job_id}", delete_job, ["DELETE"], "job.delete"),
     ("/{job_id}/start", start_job, ["POST"], "job.start"),
     ("/{job_id}/retention", run_retention, ["POST"], "job.retention"),
+    ("/{job_id}/keys", add_job_keys, ["POST"], "job.edit"),
 ])

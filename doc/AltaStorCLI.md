@@ -510,6 +510,12 @@ Description: Register the sessions of a repository that the catalog does not hol
 abr repo rebuild --name <name> [--id <id>] [--dry-run] [--use-config-backup [--previous]] [--adopt-server <server id>] 
 abr repo rebuild --all [--dry-run] 
 
+abr repo cleanup 
+
+Description: Remove orphaned sessions from a repository: session folders that hold disk backup data and no manifest, as an interrupted backup leaves them, which a rebuild lists and never registers. A folder is removed only when it is named as a session is (<job ID>/<VM ID>/<session ID> or <VM name>/<session ID>), holds neither manifest.abrm nor manifest.json, no restore point refers to it, no queued or running session writes it, it holds nothing but what the server writes there and nothing in it changed for a day (file repositories). A session whose manifest cannot be read is not an orphan. While another server writes into the repository nothing is removed (409 repository_used_by_another_server). The orphans are listed first and the command asks before it removes them, unless --yes; only those listed are removed. In an S3 repository the folders the listing finds are those with an index or a manifest, and data objects without an index are not seen. API: POST /api/v1/repositories/{id}/cleanup with {"orphans": true, "dry_run", "sessions"}; dry_run is true by default. Permission: backup.delete. 
+
+abr repo cleanup --name <name> [--id <id>] --orphans [--dry-run] [--yes] 
+
 abr repo verify 
 
 Description: Validate filesystem availability, permissions, and block consistency. The permissions check fails, and names the folders and the fix, when a backup folder of the repository has a mode abr-vmdk-tool refuses (anything wider than 0750: write for the group or anything for others), or when the repository is on an SMB mount whose dir_mode gives its folders such a mode; verify and restore of those backups by this server fail until the mode is 0750. Runs as a single synchronous server call (no percentage progress channel), so when the console is an interactive terminal the CLI shows an elapsed-time indicator ("Verifying repository... Ns elapsed") automatically while it waits -- no flag needed, and it's silent when output isn't a terminal (redirected/CI). Exits non-zero when the verdict is not a clean pass, so `abr repo verify --name r1 || alert ...` reacts to it. 
@@ -1010,6 +1016,18 @@ Notes:
 • The job's next run for that VM takes an active full (reason DamagedChain) instead of building on the damaged chain, and a forced --synthetic is refused until then; a backup copy job copies a full. Scheduled synthetic fulls become active fulls the same way. 
 • A later verify that finds the data intact again (the file restored, the storage repaired) clears the marks. Retention deletes corrupt points by age like any other. 
 • The same marks come from a job's verify schedule and from abr repo verify. A verify that found damage or could not check every point sends the backup.verify_failed event (see doc/Notifications.md). 
+
+abr backup key add 
+
+Description: Give encryption keys back to the restore points of a chain that have none, as after a rebuild of the catalog without a configuration backup. Every encrypted point without a key is tried with each key given, at most 32: the disk tool decrypts the first stored chunk of one of its disks. A point a key opens keeps it, encrypted with the server's credential key, and its job notes it under the key number the point's manifest names; a point that stored no data of its own, such as an incremental without changes, takes the key of its job with that number. The report gives the points each key opened and names the points no key opens and those whose backups cannot be read; the command exits 4 then. Keys are read from ABR_ENCRYPTION_KEY (one), given with --encryption-key (repeatable; a value on the command line is visible to local users), or prompted for one after another until an empty line. API: POST /api/v1/backups/{id}/keys with {"encryption_keys": [...]}. Permission: backup.import. 
+
+abr backup key add --id <id> [--encryption-key <key>]... 
+
+abr job key add 
+
+Description: The same for every restore point of a job. It says whether the job, an encrypted one, still needs the key of its next backups, which abr job edit --set-encryption gives. API: POST /api/v1/jobs/{id}/keys. Permission: job.edit. 
+
+abr job key add --name <name> [--id <id>] [--encryption-key <key>]... 
 
 abr backup import 
 

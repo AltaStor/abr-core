@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- `abr backup key add --id <chain>` and `abr job key add` try the given encryption keys on every encrypted restore point
+  that has none, as after a rebuild without a configuration backup, and keep each with the points it opens. Needs
+  abr-disk-tools with `info --key`. API `POST /api/v1/backups/{id}/keys` and `POST /api/v1/jobs/{id}/keys`.
+- `abr repo cleanup --name <name> --orphans` removes the session folders that hold disk data and no manifest, after
+  listing them. API `POST /api/v1/repositories/{id}/cleanup`.
+- The rebuild report names the repositories that had a host account or a protected share, which only an admin can give
+  again, and an inventory from the job definitions comes back with its address filled in.
 - Sessions of 26.11 and earlier get their `manifest.abrm` after the upgrade: a pass a minute after the start, daily,
   after a rebuild or an import, and in `abr repo rescan` and `abr repo verify` has the disk tool store it from their
   `manifest.json`, which stays in place, or from the copy the server kept of an S3 session the bucket never took.

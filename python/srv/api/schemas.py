@@ -1715,6 +1715,32 @@ class VerifyBackupRequest(_LenientModel):
     encryption_key: LaxStr | None = None
 
 
+class AddEncryptionKeysRequest(_LenientModel):
+    encryption_keys: list[LaxStr] | None = Field(
+        default=None, description="The keys to try on each encrypted restore point that has none, at most 32"
+    )
+    encryption_key: LaxStr | None = Field(default=None, description="One key, instead of encryption_keys")
+
+
+class AddEncryptionKeysResult(_LenientModel):
+    backup_id: DocStr = None
+    job_id: DocStr = None
+    job_name: DocStr = None
+    needs_current_key: DocBool = Field(
+        default=None, description="A job's keys only: it encrypts and still needs the key of its next backups"
+    )
+    restore_points: DocInt = None
+    already_keyed: DocInt = Field(default=None, description="Encrypted restore points that had a key")
+    keyed: DocObjectArray = Field(
+        default=None,
+        description="Restore points a key opened: restore_point_id and key, the position of the key in the request from 1",
+    )
+    unmatched: DocStrArray = Field(default=None, description="Restore points no given key opens")
+    errors: DocObjectArray = Field(default=None, description="Restore points whose backups cannot be read, with why")
+    keyed_count: DocInt = None
+    unmatched_count: DocInt = None
+    errors_count: DocInt = None
+
 class StartRestoreRequest(_LenientModel):
     restore_point_id: LaxStr | None = Field(default=None, description=RESTORE_POINT_ID)
     point_id: LaxStr | None = Field(default=None, description=RESTORE_POINT_ID)
@@ -2295,6 +2321,25 @@ class RepositoryJobDefinitions(_LenientModel):
     )
 
 
+class RepositoryCleanupRequest(_LenientModel):
+    orphans: bool | None = Field(default=None, description="Remove orphaned sessions: disk data without a manifest")
+    dry_run: bool | None = Field(default=None, description="true, the default, only names what would be removed")
+    sessions: list[str] | None = Field(
+        default=None, description="Remove only these session folders, as a dry run named them"
+    )
+
+
+class RepositoryCleanupResult(_LenientModel):
+    repository_id: DocStr = None
+    repository_name: DocStr = None
+    dry_run: DocBool = None
+    orphans: DocObjectArray = Field(default=None, description="Orphaned sessions: session, disks and bytes")
+    orphan_count: DocInt = None
+    kept: DocObjectArray = Field(default=None, description="Folders without a manifest that are kept, with why")
+    removed: DocStrArray = None
+    failed: DocObjectArray = None
+
+
 class RepositoryRebuildRequest(_LenientModel):
     dry_run: bool | None = Field(default=None, description="Say what the rebuild would register, and change nothing")
     config_backup_password: LaxStr | None = Field(
@@ -2354,6 +2399,9 @@ class RepositoryRebuildResult(_LenientModel):
     config_backup: DocObject = None
     job_definitions: DocObject = Field(
         default=None, description="Whether job definitions of the repository were used, of which server and from when"
+    )
+    repository_settings: DocStrArray = Field(
+        default=None, description="What the repository had before and an admin has to give again"
     )
     restore_point_states: DocObject = Field(
         default=None, description="Restore points given their GFS marks (gfs) or recycle bin state (recycle_bin) back"
