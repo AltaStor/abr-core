@@ -308,6 +308,8 @@ All notable changes to this project are documented in this file.
   as a rescan's does.
 - A run of a config-backup job that a repository refused ended as a success, in the job's last run and the session's
   `warnings` alike; the session now carries a `config_backup_failed` warning for each repository that did not take it.
+- The first line of a restore session's log said "In-place recovery of" or "Out-of-place recovery of" the VM; it now says
+  "restore", as the Web UI and the CLI do.
 - `abr job create-replication` accepted a Proxmox VE backup job as the source, and every run of the job then failed
   "Replication to a proxmox-ve environment is not supported"; the job is now refused when it is made, as the Web UI
   refuses it.

@@ -455,7 +455,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
     placement_text = ", ".join(f"{source} -> {target}" for source, target in sorted((datastore_placement or {}).items()))
     network_text = ", ".join(f"{source} -> {target}" for source, target in sorted((network_map or {}).items()))
     restore_summary = (
-        f"{mode_label} recovery of {point.get('vm_name') or point.get('vm_id')} from restore point {point_id} "
+        f"{mode_label} restore of {point.get('vm_name') or point.get('vm_id')} from restore point {point_id} "
         f"({restore_point_taken_at(point)}, {point_records._restore_point_type(point)}"
         + (f", copied {restore_point_copied_at(point)}" if restore_point_copied_at(point) else "")
         + f") to {target_vm_name} on "
