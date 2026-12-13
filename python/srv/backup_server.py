@@ -7,6 +7,7 @@ import asyncio
 import logging
 import os
 import ssl
+import sys
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -620,6 +621,19 @@ async def security_headers_middleware(request: Request, call_next):
     return response
 
 
+STARTUP_FAILURE_EXIT_STATUS = 3
+
+
+def serve(config: uvicorn.Config) -> None:
+    """Run the server until it is stopped, and exit with a failure when it never started.
+
+    Some uvicorn releases only return from a failed startup, which systemd takes for a clean stop and does not restart."""
+    server = uvicorn.Server(config)
+    server.run()
+    if not server.started:
+        sys.exit(STARTUP_FAILURE_EXIT_STATUS)
+
+
 if __name__ == "__main__":
     # Persist to MongoDB by default when launched directly. Without this, an
     # unset MONGODB_URI silently runs the server in-memory and every record is
@@ -663,7 +677,7 @@ if __name__ == "__main__":
 
     logger.info("Starting Uvicorn server (HTTPS, cert %s)...", cert_path)
     try:
-        uvicorn.Server(config).run()
+        serve(config)
     finally:
         if redirect_listener is not None:
             redirect_listener.stop()

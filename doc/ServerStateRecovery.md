@@ -163,6 +163,9 @@ is missing or empty, or holds the catalog of another server, it refuses to
 start instead of starting over with an empty catalog, which would forget every
 job, inventory and restore point.
 
+A server that could not start exits with a failure, so systemd starts it
+again after a delay. A MongoDB that was only late needs nothing more.
+
 If MongoDB does not start or reports damage, stop the server, copy
 `/var/lib/mongodb` aside, run `mongod --repair` as the mongodb user and start
 again. If the database cannot be brought back, start the server once with an
