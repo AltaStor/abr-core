@@ -19,7 +19,7 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import abr_v41, share_mount
+from python.srv.services import abr_v41, repository_shares, share_mount
 from python.srv.services.api_errors import ApiError
 
 
@@ -94,12 +94,89 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         self.assertEqual(record["storage"]["permissions"]["mode"], "0750")
         self.assertFalse(record["storage"]["permissions"]["world_writable"])
 
-    def test_a_group_writable_directory_is_still_accepted(self) -> None:
+    def test_a_group_writable_directory_is_accepted_and_narrowed(self) -> None:
         path = self._dir("group-writable", 0o770)
 
         record = self._add("GroupShared", path)
 
-        self.assertEqual(record["warnings"], [])
+        self.assertEqual(record["status"], "available")
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o750)
+        self.assertEqual(len(record["warnings"]), 1)
+        self.assertIn("had mode 0770 and has 0750 now", record["warnings"][0])
+
+    def test_repo_add_narrows_a_directory_made_with_the_usual_umask(self) -> None:
+        path = self._dir("usual", 0o755)
+
+        record = self._add("Usual", path)
+
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o750)
+        self.assertEqual(record["storage"]["permissions"]["mode"], "0750")
+        self.assertEqual(len(record["warnings"]), 1)
+        self.assertIn("had mode 0755 and has 0750 now", record["warnings"][0])
+
+    def test_narrowing_keeps_the_setgid_bit(self) -> None:
+        path = self._dir("setgid", 0o2775)
+
+        self._add("Setgid", path)
+
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o2750)
+
+    def test_a_directory_shared_by_hand_keeps_the_group_write_its_hosts_may_need(self) -> None:
+        path = self._dir("by-hand", 0o775)
+
+        abr_v41.narrow_repository_folder({"type": "smb", "path": str(path), "metadata": {"share": "backups"}})
+
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o770)
+
+    def test_a_directory_this_server_shares_is_narrowed_like_a_local_one(self) -> None:
+        path = self._dir("shared-here", 0o775)
+
+        abr_v41.narrow_repository_folder({"type": "smb", "path": str(path), "metadata": {repository_shares.SHARE_MARK: True}})
+
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o750)
+
+    def test_a_directory_the_server_may_not_change_is_kept_and_warned_of(self) -> None:
+        path = self._dir("foreign", 0o755)
+
+        with patch.object(abr_v41.os, "chmod", side_effect=PermissionError(1, "Operation not permitted")):
+            record = self._add("Foreign", path)
+
+        self.assertEqual(record["status"], "available")
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755)
+        self.assertEqual(len(record["warnings"]), 1)
+        self.assertIn("configuration backups, rescan and rebuild", record["warnings"][0])
+        self.assertIn(f"chmod 750 {path}", record["warnings"][0])
+
+    def test_repo_verify_narrows_a_directory_opened_since_it_was_added(self) -> None:
+        path = self._dir("opened", 0o750)
+        record = self._add("Opened", path)
+        os.chmod(path, 0o755)
+
+        result = abr_v41.verify_repository(record["id"])
+
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o750)
+        permissions_check = next(check for check in result["checks"] if check["name"] == "permissions")
+        self.assertEqual(permissions_check["status"], "ok")
+        self.assertIn("had mode 0755", result["warnings"][0])
+
+    def test_repo_rescan_narrows_a_directory_opened_since_it_was_added(self) -> None:
+        path = self._dir("rescanned", 0o750)
+        record = self._add("Rescanned", path)
+        os.chmod(path, 0o755)
+
+        result = abr_v41.rescan_repository(record["id"])
+
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o750)
+        self.assertIn("had mode 0755", result["warnings"][0])
+
+    def test_repo_edit_narrows_the_directory_the_repository_moves_to(self) -> None:
+        record = self._add("Moving", self._dir("from", 0o750))
+        destination = self._dir("to", 0o755)
+
+        updated = abr_v41.edit_repository_record(record["id"], {"path": str(destination)})
+
+        self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o750)
+        self.assertIn("had mode 0755", updated["warnings"][0])
 
     @unittest.skipIf(os.geteuid() == 0, "root bypasses directory permission checks")
     def test_a_directory_the_service_account_cannot_write_is_refused(self) -> None:

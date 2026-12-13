@@ -364,6 +364,11 @@ ABR_REPO_SECRET_KEY='...' abr repo add --name MyWorm --type s3 --bucket backups 
 Note: a local path that is world-writable is refused - its directory mode is the 
 only thing keeping other accounts on the host away from the backup data. Restrict 
 it to 750, the mode the product uses for its own storage, and add it again. 
+A local folder that the group may write into or others may reach, such as one of mode 
+755, is narrowed to 750 by repo add, repo edit, repo verify, repo rescan and a 
+configuration backup, which say so: abr-vmdk-tool opens no other. A folder the server 
+may not change is kept, with a warning that names the chmod. The folder of an smb 
+repository that an admin shares by hand keeps the group's write, with that warning. 
 abr-vmdk-tool reads a backup only from a folder of mode 0750 or stricter (no write for 
 the group, nothing for others); the server makes every backup folder 0750 itself, but 
 on an SMB share every folder gets the mount's dir_mode, so a path on an SMB mount whose 
@@ -493,7 +498,7 @@ abr repo remove --name <name> [--id <id>]
 
 abr repo rescan 
 
-Description: Refresh repository metadata and catalog state. A restore point whose stored data is gone is marked `missing`, and every restore point that builds on it is marked `chain_broken`; restore start refuses both. Once the data is back, the next rescan marks them `available` again. Rescan registers no backups by itself: it counts the session folders of the repository that the catalog does not know, as the disk tool lists them in file and S3 repositories alike, and when there are any it says how many and prints the command that registers them ("Note: ... abr repo rebuild --name <name>"); --output json gives them as sessions_not_in_catalog and import_hint. Rescan and verify also save the manifests the repository did not take when their sessions ended (pending_manifests), and give the sessions of 26.11 and earlier their manifest.abrm, which the disk tool writes from their manifest.json (migrated_manifests); the sessions that could not be are named. 
+Description: Refresh repository metadata and catalog state. A restore point whose stored data is gone is marked `missing`, and every restore point that builds on it is marked `chain_broken`; restore start refuses both. Once the data is back, the next rescan marks them `available` again. Rescan registers no backups by itself: it counts the session folders of the repository that the catalog does not know, as the disk tool lists them in file and S3 repositories alike, and when there are any it says how many and prints the command that registers them ("Note: ... abr repo rebuild --name <name>"); --output json gives them as sessions_not_in_catalog and import_hint. Rescan and verify also save the manifests the repository did not take when their sessions ended (pending_manifests), and give the sessions of 26.11 and earlier their manifest.abrm, which the disk tool writes from their manifest.json (migrated_manifests); the sessions that could not be are named. When the sessions cannot be listed, rescan says why ("Warning: ..."), in warnings with --output json.
 
 abr repo rescan --name <name> [--id <id>] 
 
@@ -518,7 +523,7 @@ abr repo cleanup --name <name> [--id <id>] --orphans [--dry-run] [--yes]
 
 abr repo verify 
 
-Description: Validate filesystem availability, permissions, and block consistency. The permissions check fails, and names the folders and the fix, when a backup folder of the repository has a mode abr-vmdk-tool refuses (anything wider than 0750: write for the group or anything for others), or when the repository is on an SMB mount whose dir_mode gives its folders such a mode; verify and restore of those backups by this server fail until the mode is 0750. Runs as a single synchronous server call (no percentage progress channel), so when the console is an interactive terminal the CLI shows an elapsed-time indicator ("Verifying repository... Ns elapsed") automatically while it waits -- no flag needed, and it's silent when output isn't a terminal (redirected/CI). Exits non-zero when the verdict is not a clean pass, so `abr repo verify --name r1 || alert ...` reacts to it. 
+Description: Validate filesystem availability, permissions, and block consistency. The permissions check fails, and names the folders and the fix, when a backup folder of the repository has a mode abr-vmdk-tool refuses (anything wider than 0750: write for the group or anything for others), or when the repository is on an SMB mount whose dir_mode gives its folders such a mode; verify and restore of those backups by this server fail until the mode is 0750. Runs as a single synchronous server call (no percentage progress channel), so when the console is an interactive terminal the CLI shows an elapsed-time indicator ("Verifying repository... Ns elapsed") automatically while it waits -- no flag needed, and it's silent when output isn't a terminal (redirected/CI). Exits non-zero when the verdict is not a clean pass, so `abr repo verify --name r1 || alert ...` reacts to it. A local repository folder of such a mode is narrowed to 750 first, and the check warns of one the server may not change.
 
 abr repo verify --name <name> [--id <id>] 
 
