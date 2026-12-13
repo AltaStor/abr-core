@@ -493,6 +493,13 @@ def _report(progress_callback: ProgressCallback, progress: int, message: str, **
     )
 
 
+def _warn(progress_callback: ProgressCallback, progress: int, message: str) -> None:
+    """Keep a repository that did not take its copy with the session, whose state alone would call the run a success."""
+    _report(
+        progress_callback, progress, message, log_level="warn", warning={"code": "config_backup_failed", "message": message}
+    )
+
+
 def run_config_backup(task: dict[str, Any], progress_callback: ProgressCallback = None) -> dict[str, Any]:
     """Store the configuration backup in each repository of the job. A repository that fails is named while the
     others still get theirs; the session fails only when none got it."""
@@ -520,6 +527,7 @@ def run_config_backup(task: dict[str, Any], progress_callback: ProgressCallback 
         if not isinstance(repository, dict):
             message = f"Repository {repository_id} is no longer in the catalog"
             warnings.append(message)
+            _warn(progress_callback, progress, message)
             results.append({"repository_id": repository_id, "status": "failed", "message": message})
             continue
         _report(progress_callback, progress, f"Storing the configuration backup in repository {repository.get('name')}")
@@ -528,6 +536,7 @@ def run_config_backup(task: dict[str, Any], progress_callback: ProgressCallback 
         except Exception as exc:  # noqa: BLE001 - one repository failing leaves the others to try
             message = f"Repository {repository.get('name')}: {getattr(exc, 'message', str(exc))}"
             warnings.append(message)
+            _warn(progress_callback, progress, message)
             results.append(
                 {"repository_id": repository_id, "repository_name": repository.get("name"), "status": "failed", "message": message}
             )

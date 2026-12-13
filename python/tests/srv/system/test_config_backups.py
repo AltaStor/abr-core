@@ -266,9 +266,13 @@ class ConfigBackupJobTests(_Catalog):
         started = job_start.start_job_record(job["id"])
         task = TASKS[started["session_ids"][0]] if "session_ids" in started else next(iter(TASKS.values()))
 
-        finished = run_task(dict(task))
+        reported: list[dict] = []
+        finished = run_task(dict(task), progress_callback=reported.append)
 
         self.assertEqual(finished["status"], "completed", finished)
+        warnings = [update["warning"] for update in reported if update.get("warning")]
+        self.assertEqual([warning["code"] for warning in warnings], ["config_backup_failed"])
+        self.assertIn("No space left", warnings[0]["message"])
         results = {entry["repository_id"]: entry["status"] for entry in finished["result"]["repositories"]}
         self.assertEqual(results, {"r1": "ok", "r2": "failed"})
         self.assertIn("No space left", finished["result"]["warnings"][0])

@@ -306,6 +306,8 @@ All notable changes to this project are documented in this file.
 - A verify of a repository saved the manifests it had not taken, but `POST /api/v1/repositories/{id}/verify` did not say
   so, and `abr repo verify` printed nothing about them; the answer now has `pending_manifests` and `migrated_manifests`,
   as a rescan's does.
+- A run of a config-backup job that a repository refused ended as a success, in the job's last run and the session's
+  `warnings` alike; the session now carries a `config_backup_failed` warning for each repository that did not take it.
 - `abr job create-replication` accepted a Proxmox VE backup job as the source, and every run of the job then failed
   "Replication to a proxmox-ve environment is not supported"; the job is now refused when it is made, as the Web UI
   refuses it.
