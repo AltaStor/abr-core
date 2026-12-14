@@ -621,6 +621,10 @@ async def security_headers_middleware(request: Request, call_next):
     return response
 
 
+# The last one added is the outermost, which this one has to be.
+app.add_middleware(restore_files_api.CutTransferMiddleware)
+
+
 STARTUP_FAILURE_EXIT_STATUS = 3
 
 

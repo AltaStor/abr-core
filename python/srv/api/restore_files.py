@@ -14,7 +14,7 @@ from typing import Any
 
 from fastapi import Body, Depends, Query, Request
 from fastapi.responses import StreamingResponse
-from starlette.types import Message, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from python.srv.services import flr_downloads, flr_sessions
 from python.srv.services.api_errors import api_error
@@ -188,6 +188,33 @@ def create_download(
     return link
 
 
+def _ends_response(message: Message) -> bool:
+    return message.get("type") == "http.response.body" and not message.get("more_body", False)
+
+
+class CutTransferMiddleware:
+    """Leaves a response that broke off unfinished, so that the server closes its connection.
+
+    An "http" middleware of the application makes the response anew and finishes it whatever the one inside did. This
+    one therefore has to be the outermost: it withholds the last message of a response that marked itself as cut.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        state = scope.setdefault("state", {})
+
+        async def unless_cut(message: Message) -> None:
+            if not (state.get("transfer_cut") and _ends_response(message)):
+                await send(message)
+
+        await self.app(scope, receive, unless_cut)
+
+
 class ArchiveResponse(StreamingResponse):
     """The archive as it is made; the archive stops when the client goes away."""
 
@@ -204,9 +231,10 @@ class ArchiveResponse(StreamingResponse):
         async def unfinished_when_broken(message: Message) -> None:
             # An archive that broke off ends without the response's last message: the server closes the
             # connection, and the client sees a cut transfer rather than a whole archive.
-            last = message.get("type") == "http.response.body" and not message.get("more_body", False)
-            if not (last and self.stream.broken):
-                await send(message)
+            if self.stream.broken and _ends_response(message):
+                scope.setdefault("state", {})["transfer_cut"] = True
+                return
+            await send(message)
 
         try:
             await super().__call__(scope, receive, unfinished_when_broken)

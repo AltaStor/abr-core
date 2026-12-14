@@ -11,7 +11,9 @@ import tempfile
 import time
 from unittest.mock import patch
 
-from python.srv.api.restore_files import ArchiveResponse
+from fastapi.testclient import TestClient
+
+from python.srv.backup_server import app
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES, TASKS
 from python.srv.services import audit_service, flr_downloads, flr_sessions, rbac
 from python.srv.services.engine import point_records, repository_admin
@@ -302,19 +304,26 @@ class DownloadTests(FileRestoreApiCase):
         ApiWorker.break_after_first_chunk = True
         link = self.link(session_id, [{"volume": "v2", "path": "/etc"}])
         sent: list[dict] = []
-        original = ArchiveResponse.__call__
 
-        async def recording(response, scope, receive, send):
+        async def recording(scope, receive, send):
+            # What the whole application sends, every middleware included: that is what the client gets.
             async def keep(message):
                 sent.append(message)
                 await send(message)
 
-            await original(response, scope, receive, keep)
+            await app(scope, receive, keep)
 
-        with patch.object(ArchiveResponse, "__call__", recording), self.assertLogs(flr_downloads.LOGGER, "WARNING"):
-            response = self.client.get(link["url"])
-        self.assertEqual((response.status_code, response.content), (200, b"first-"))
-        self.assertTrue(all(message.get("more_body", False) for message in sent if message["type"] == "http.response.body"))
+        with self.assertLogs(flr_downloads.LOGGER, "WARNING"):
+            TestClient(recording).get(link["url"])
+        self.assertEqual(sent[0]["status"], 200)
+        self.assertEqual(b"".join(message.get("body", b"") for message in sent[1:]), b"first-")
+        self.assertTrue(all(message.get("more_body", False) for message in sent[1:]))
+
+        ApiWorker.break_after_first_chunk = False
+        sent.clear()
+        self.assertEqual(TestClient(recording).get(self.link(session_id, [{"volume": "v2", "path": "/etc"}])["url"]).content,
+                         b"first-second")
+        self.assertFalse(sent[-1].get("more_body", False))
         log = [entry["message"] for entry in TASKS[session_id]["logs"]]
         self.assertTrue(any("did not finish: Input/output error" in message for message in log))
 
