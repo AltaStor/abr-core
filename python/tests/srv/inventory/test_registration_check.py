@@ -9,12 +9,13 @@ import unittest
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import HYPERVISORS, RESOURCES_BY_HV
+from python.srv.plugins.vcenter import host_cluster
+from python.srv.plugins.vcenter.host_cluster import EsxHostInClusterError
 from python.srv.services import inventory_management
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import inventory_admin
 from python.srv.services.engine import inventory_admin as engine_inventory_admin
 from python.srv.services.inventory_management import (
-    EsxHostInClusterError,
     InventoryUnreachableError,
     assert_inventory_registrable,
 )
@@ -141,15 +142,33 @@ class RegistrationRefusesAnEndpointItCannotUseTests(unittest.TestCase):
 
 
 class _Endpoint:
-    def __init__(self, service_type: str, cluster: str | None = None) -> None:
+    def __init__(
+        self,
+        service_type: str,
+        cluster: str | None = None,
+        *,
+        management_server: str = "",
+        uuid: str = "4c4c4544-host",
+        clusters_by_uuid: dict[str, str] | None = None,
+        refuses: Exception | None = None,
+        lists_host: bool = True,
+    ) -> None:
         self.service_type = service_type
         self.cluster = cluster
+        self.management_server = management_server
+        self.uuid = uuid
+        self.clusters_by_uuid = clusters_by_uuid or {}
+        self.refuses = refuses
+        self.lists_host = lists_host
+        self.asked: list[tuple[str, str]] = []
 
     def node(self, *args, **kwargs):
         endpoint = self
 
         class _Node:
             def __enter__(self):
+                if endpoint.refuses is not None:
+                    raise endpoint.refuses
                 return self
 
             def __exit__(self, *exc):
@@ -161,7 +180,34 @@ class _Endpoint:
             def clustered_host_name(self):
                 return endpoint.cluster
 
+            def managed_host(self):
+                return {"management_server": endpoint.management_server, "uuid": endpoint.uuid}
+
+            def cluster_of_host(self, uuid, address):
+                endpoint.asked.append((uuid, address))
+                if not endpoint.lists_host:
+                    raise LookupError(f"it does not list ESXi host {address} to the account registered for it")
+                return endpoint.clusters_by_uuid.get(uuid)
+
         return _Node()
+
+
+VCENTER_ADDRESS = "192.0.2.10"
+
+
+def _vcenter_record() -> dict:
+    return {
+        "id": "vc-1",
+        "name": "managing-vcenter",
+        "type": "vsphere",
+        "kind": "vcenter",
+        "metadata": {
+            "host": VCENTER_ADDRESS,
+            "port": 443,
+            "verify_ssl": False,
+            "credentials": {"username": "administrator@vsphere.local", "password": "placeholder"},
+        },
+    }
 
 
 class DirectEsxiRegistrationTests(unittest.TestCase):
@@ -176,10 +222,22 @@ class DirectEsxiRegistrationTests(unittest.TestCase):
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.vcenter_probe = patch.object(host_cluster.socket, "create_connection").start()
+        self.addCleanup(patch.stopall)
 
-    def _connect_to(self, endpoint: _Endpoint):
-        module = types.SimpleNamespace(VCenterNode=endpoint.node)
+    def _connect_to(self, endpoint: _Endpoint, vcenter: _Endpoint | None = None):
+        def connect(host, *args, **kwargs):
+            if vcenter is not None and host == VCENTER_ADDRESS:
+                return vcenter.node(host, *args, **kwargs)
+            return endpoint.node(host, *args, **kwargs)
+
+        module = types.SimpleNamespace(VCenterNode=connect)
         return patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": module})
+
+    def _refused(self, endpoint: _Endpoint, vcenter: _Endpoint | None = None) -> ApiError:
+        with self._connect_to(endpoint, vcenter), self.assertRaises(ApiError) as caught:
+            engine_inventory_admin.create_inventory_record(dict(PAYLOAD))
+        return caught.exception
 
     def test_a_standalone_esxi_host_is_registered(self) -> None:
         with self._connect_to(_Endpoint("HostAgent")):
@@ -216,6 +274,137 @@ class DirectEsxiRegistrationTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["message"], "Connection successful")
+
+
+    def test_a_host_in_a_cluster_of_a_registered_vcenter_is_refused_naming_the_cluster(self) -> None:
+        HYPERVISORS["vc-1"] = _vcenter_record()
+        vcenter = _Endpoint("VirtualCenter", clusters_by_uuid={"4c4c4544-host": "cluster-a"})
+
+        refused = self._refused(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), vcenter)
+
+        self.assertEqual((refused.status_code, refused.code), (409, "esx_host_in_cluster"))
+        self.assertEqual(refused.details, {"cluster": "cluster-a"})
+        self.assertIn("belongs to cluster 'cluster-a'", refused.message)
+        self.assertEqual(vcenter.asked, [("4c4c4544-host", PAYLOAD["address"])])
+        self.assertEqual(list(HYPERVISORS), ["vc-1"])
+
+    def test_a_host_a_registered_vcenter_keeps_outside_any_cluster_is_registered(self) -> None:
+        HYPERVISORS["vc-1"] = _vcenter_record()
+        vcenter = _Endpoint("VirtualCenter")
+
+        with self._connect_to(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), vcenter):
+            created = engine_inventory_admin.create_inventory_record(dict(PAYLOAD))
+
+        self.assertEqual(created["status"], "available")
+        self.assertEqual(len(vcenter.asked), 1)
+
+    def test_a_host_managed_by_a_vcenter_this_server_does_not_know_is_refused(self) -> None:
+        refused = self._refused(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS))
+
+        self.assertEqual((refused.status_code, refused.code), (409, "esx_host_cluster_unknown"))
+        self.assertEqual(refused.details, {"management_server": VCENTER_ADDRESS})
+        self.assertIn(f"managed by vCenter {VCENTER_ADDRESS}, which is not registered", refused.message)
+        self.assertIn(f"register vCenter {VCENTER_ADDRESS} instead", refused.message)
+        self.assertEqual(list(HYPERVISORS), [])
+
+    def test_a_host_whose_registered_vcenter_cannot_be_asked_is_refused_with_the_reason(self) -> None:
+        HYPERVISORS["vc-1"] = _vcenter_record()
+        login_refused = RuntimeError("login refused")
+        login_refused.msg = "Cannot complete login due to an incorrect user name or password."
+        vcenter = _Endpoint("VirtualCenter", refuses=login_refused)
+
+        refused = self._refused(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), vcenter)
+
+        self.assertEqual((refused.status_code, refused.code), (409, "esx_host_cluster_unknown"))
+        self.assertEqual(refused.details, {"management_server": VCENTER_ADDRESS, "vcenter_inventory": "managing-vcenter"})
+        self.assertIn("could not be asked whether the host belongs to a cluster: Cannot complete login", refused.message)
+        self.assertEqual(list(HYPERVISORS), ["vc-1"])
+
+    def test_the_managing_vcenter_is_found_by_the_address_its_name_resolves_to(self) -> None:
+        record = _vcenter_record()
+        record["metadata"]["host"] = "vcenter.example.test"
+        HYPERVISORS["vc-1"] = record
+
+        def resolve(name, *args, **kwargs):
+            if name == "vcenter.example.test":
+                return [(2, 1, 6, "", (VCENTER_ADDRESS, 0))]
+            raise OSError("unknown name")
+
+        with patch.object(host_cluster.socket, "getaddrinfo", side_effect=resolve):
+            found = host_cluster.registered_vcenter(VCENTER_ADDRESS, "inv-1", HYPERVISORS.values())
+
+        self.assertEqual(found["id"], "vc-1")
+
+    def test_the_host_itself_is_never_taken_for_its_managing_vcenter(self) -> None:
+        HYPERVISORS["inv-1"] = _record(host=VCENTER_ADDRESS)
+
+        self.assertIsNone(host_cluster.registered_vcenter(VCENTER_ADDRESS, "inv-1", HYPERVISORS.values()))
+
+    def test_inventory_test_of_a_clustered_host_registered_earlier_names_the_cluster(self) -> None:
+        HYPERVISORS["vc-1"] = _vcenter_record()
+        HYPERVISORS["inv-1"] = _record()
+        vcenter = _Endpoint("VirtualCenter", clusters_by_uuid={"4c4c4544-host": "cluster-a"})
+
+        with self._connect_to(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), vcenter):
+            result = engine_inventory_admin.test_inventory("inv-1")
+
+        self.assertEqual((result["status"], result["code"], result["cluster"]), ("error", "esx_host_in_cluster", "cluster-a"))
+        self.assertEqual(HYPERVISORS["inv-1"]["status"], "unavailable")
+
+    def test_inventory_test_of_a_host_of_an_unknown_vcenter_says_why_and_keeps_the_inventory_as_it_was(self) -> None:
+        HYPERVISORS["inv-1"] = {**_record(), "status": "available"}
+
+        with self._connect_to(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS)):
+            result = engine_inventory_admin.test_inventory("inv-1")
+
+        self.assertEqual((result["status"], result["code"]), ("error", "esx_host_cluster_unknown"))
+        self.assertEqual(result["management_server"], VCENTER_ADDRESS)
+        self.assertEqual(HYPERVISORS["inv-1"]["status"], "available")
+
+    def test_editing_a_clustered_host_registered_earlier_marks_it_unavailable(self) -> None:
+        HYPERVISORS["vc-1"] = _vcenter_record()
+        HYPERVISORS["inv-1"] = _record()
+        vcenter = _Endpoint("VirtualCenter", clusters_by_uuid={"4c4c4544-host": "cluster-a"})
+
+        with self._connect_to(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), vcenter):
+            edited = engine_inventory_admin.edit_inventory_record("inv-1", {"password": "new-secret"})
+
+        self.assertEqual(edited["status"], "unavailable")
+        self.assertIn("belongs to cluster 'cluster-a'", edited["status_error"])
+
+    def test_a_host_of_a_registered_vcenter_that_cannot_be_reached_is_refused_without_a_login(self) -> None:
+        HYPERVISORS["vc-1"] = _vcenter_record()
+        vcenter = _Endpoint("VirtualCenter", refuses=AssertionError("logged in to an unreachable vCenter"))
+        self.vcenter_probe.side_effect = TimeoutError("timed out")
+
+        refused = self._refused(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), vcenter)
+
+        self.assertEqual((refused.status_code, refused.code), (409, "esx_host_cluster_unknown"))
+        self.assertIn(f"{VCENTER_ADDRESS}:443 is not reachable from the backup server", refused.message)
+        self.assertEqual(self.vcenter_probe.call_args.kwargs["timeout"], inventory_management.inventory_connect_timeout())
+        self.assertEqual(list(HYPERVISORS), ["vc-1"])
+
+    def test_a_host_the_registered_vcenter_does_not_list_is_refused(self) -> None:
+        HYPERVISORS["vc-1"] = _vcenter_record()
+        vcenter = _Endpoint("VirtualCenter", lists_host=False)
+
+        refused = self._refused(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), vcenter)
+
+        self.assertEqual((refused.status_code, refused.code), (409, "esx_host_cluster_unknown"))
+        self.assertIn(f"it does not list ESXi host {PAYLOAD['address']}", refused.message)
+        self.assertEqual(list(HYPERVISORS), ["vc-1"])
+
+    def test_editing_a_host_of_an_unknown_vcenter_keeps_it_available_and_logs_why(self) -> None:
+        HYPERVISORS["inv-1"] = {**_record(), "status": "unavailable", "status_error": "wrong password"}
+
+        with self._connect_to(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS)), self.assertLogs(
+            "python.srv.services.engine", level="WARNING"
+        ) as logs:
+            edited = engine_inventory_admin.edit_inventory_record("inv-1", {"password": "new-secret"})
+
+        self.assertEqual(edited["status"], "available")
+        self.assertIsNone(edited["status_error"])
+        self.assertTrue(any(f"managed by vCenter {VCENTER_ADDRESS}, which is not registered" in line for line in logs.output))
 
 
 class RegistrationCheckShapeTests(unittest.TestCase):

@@ -1287,6 +1287,84 @@ class VCenterNodeClusterDetectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             node.clustered_host_name()
 
+    def test_managed_host_reports_the_managing_vcenter_and_the_host_uuid(self) -> None:
+        host = _host_standalone()
+        host.summary = types.SimpleNamespace(managementServerIp="192.0.2.10", hardware=types.SimpleNamespace(uuid="4c4c-uuid"))
+        node = VCenterNode("esx.local", "root", "secret")
+        node.si = _FakeServiceInstance([host])
+
+        self.assertEqual(node.managed_host(), {"management_server": "192.0.2.10", "uuid": "4c4c-uuid"})
+
+    def test_managed_host_of_a_host_no_vcenter_manages_is_empty(self) -> None:
+        host = _host_standalone()
+        host.summary = types.SimpleNamespace(managementServerIp=None, hardware=types.SimpleNamespace(uuid="4c4c-uuid"))
+        node = VCenterNode("esx.local", "root", "secret")
+        node.si = _FakeServiceInstance([host])
+
+        self.assertEqual(node.managed_host()["management_server"], "")
+
+    def _vcenter_with(self, index: object) -> VCenterNode:
+        node = VCenterNode("vc.local", "administrator", "secret")
+        node.si = types.SimpleNamespace(RetrieveContent=lambda: types.SimpleNamespace(searchIndex=index))
+        return node
+
+    def test_cluster_of_host_finds_the_host_by_its_uuid(self) -> None:
+        calls = []
+
+        class _Index:
+            def FindAllByUuid(self, datacenter, uuid, vm_search, instance_uuid):
+                calls.append((uuid, vm_search, instance_uuid))
+                return [_host_in_cluster()]
+
+        node = self._vcenter_with(_Index())
+
+        self.assertTrue(node.cluster_of_host("4c4c-uuid", "192.0.2.20"))
+        self.assertEqual(calls, [("4c4c-uuid", False, False)])
+
+    def test_cluster_of_host_falls_back_to_the_address(self) -> None:
+        class _Index:
+            def FindAllByUuid(self, datacenter, uuid, vm_search, instance_uuid):
+                return []
+
+            def FindByIp(self, datacenter, ip, vm_search):
+                return _host_in_cluster() if ip == "192.0.2.20" and vm_search is False else None
+
+            def FindByDnsName(self, datacenter, name, vm_search):
+                return _host_standalone() if name == "esx-20.example.test" else None
+
+        node = self._vcenter_with(_Index())
+
+        self.assertTrue(node.cluster_of_host("4c4c-uuid", "192.0.2.20"))
+        self.assertIsNone(node.cluster_of_host("4c4c-uuid", "esx-20.example.test"))
+
+    def test_cluster_of_host_goes_by_the_address_when_two_hosts_share_the_uuid(self) -> None:
+        class _Index:
+            def FindAllByUuid(self, datacenter, uuid, vm_search, instance_uuid):
+                return [_host_in_cluster(), _host_standalone()]
+
+            def FindByIp(self, datacenter, ip, vm_search):
+                return _host_standalone()
+
+        self.assertIsNone(self._vcenter_with(_Index()).cluster_of_host("4c4c-uuid", "192.0.2.20"))
+
+    def test_cluster_of_host_is_none_for_a_standalone_host(self) -> None:
+        class _Index:
+            def FindAllByUuid(self, datacenter, uuid, vm_search, instance_uuid):
+                return [_host_standalone()]
+
+        self.assertIsNone(self._vcenter_with(_Index()).cluster_of_host("4c4c-uuid", ""))
+
+    def test_cluster_of_host_refuses_a_host_the_vcenter_does_not_list(self) -> None:
+        class _Index:
+            def FindAllByUuid(self, datacenter, uuid, vm_search, instance_uuid):
+                return []
+
+            def FindByIp(self, datacenter, ip, vm_search):
+                return None
+
+        with self.assertRaisesRegex(LookupError, "does not list ESXi host 192.0.2.20"):
+            self._vcenter_with(_Index()).cluster_of_host("4c4c-uuid", "192.0.2.20")
+
 
 def _fake_healthy_vm(*, name: str, uuid: str) -> object:
     disk = vim.vm.device.VirtualDisk()

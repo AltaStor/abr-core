@@ -647,6 +647,24 @@ ESXi host is also managed by a vCenter, register the vCenter instead: through a
 direct host connection the server cannot stop that vCenter's Storage vMotion and
 DRS from moving the VM while its disks are being read.
 
+An ESXi host that belongs to a cluster is refused: inventory add answers 409
+esx_host_in_cluster and names the cluster in error.details.cluster, inventory
+test reports the same code, and inventory test and inventory edit mark an
+inventory of such a host unavailable. A host does not know its own cluster, so
+the server asks the vCenter that manages it (the address the host reports as
+its management server), which has to be registered here as an inventory. When
+it is not, cannot be reached, refuses the login, or does not list the host to
+the account registered for it, the host is refused with
+esx_host_cluster_unknown, whose error.details.management_server is that
+vCenter's address and whose message says why it could not be asked. A host its
+vCenter keeps outside any cluster is registered as before. For an ESXi
+inventory added earlier, inventory test reports esx_host_cluster_unknown but
+leaves the inventory's status as it was, and inventory edit saves the change
+and writes the reason to the server log. A backup through such an inventory is
+refused before its snapshot when that vCenter says the host is in a cluster;
+when the vCenter cannot be asked, the backup goes on and the server log says
+why.
+
 abr inventory list 
 
 Description: Show all registered inventories. 

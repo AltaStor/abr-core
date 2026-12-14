@@ -98,6 +98,8 @@ class FakeVCenterNode:
     disk_uuids_set: list = []
     changed_area_queries: list[dict[str, object]] = []
     service_type: str = "VirtualCenter"
+    management_server: str = ""
+    host_cluster: str | None = None
     vm_firmware: str | None = "bios"
     cbt_enable_calls: list[str] = []
     cbt_enabled_result: bool = True
@@ -233,6 +235,12 @@ class FakeVCenterNode:
     def clustered_host_name(self) -> str | None:
         # Standalone ESXi host that is not part of any cluster.
         return None
+
+    def managed_host(self) -> dict[str, str]:
+        return {"management_server": FakeVCenterNode.management_server, "uuid": "4c4c4544-demo"}
+
+    def cluster_of_host(self, uuid: str, address: str) -> str | None:
+        return FakeVCenterNode.host_cluster
 
     def vm_host_name(self, vm_name: str) -> str | None:
         return "esx-01.local"
@@ -499,6 +507,8 @@ class TaskExecutorTests(unittest.TestCase):
         FakeVCenterNode.disk_uuids_set.clear()
         FakeVCenterNode.changed_area_queries.clear()
         FakeVCenterNode.service_type = "VirtualCenter"
+        FakeVCenterNode.management_server = ""
+        FakeVCenterNode.host_cluster = None
         FakeVCenterNode.vm_firmware = "bios"
         FakeVCenterNode.cbt_enable_calls.clear()
         FakeVCenterNode.cbt_enabled_result = True
@@ -1783,6 +1793,50 @@ class TaskExecutorTests(unittest.TestCase):
             result = self._run_backup("task-vddk-esxi", progress, vsphere_transport="vddk")
 
         self.assertNotIn("ESXi host without vCenter", str(result["result"].get("message")))
+
+    def _register_managing_vcenter(self) -> None:
+        HYPERVISORS["hv-managing"] = {
+            "id": "hv-managing",
+            "name": "managing-vcenter",
+            "kind": "vcenter",
+            "metadata": {
+                "host": "192.0.2.10",
+                "port": 443,
+                "verify_ssl": False,
+                "credentials": {"username": "administrator", "password": "secret"},
+            },
+        }
+
+    def test_a_backup_on_an_esxi_host_its_vcenter_keeps_in_a_cluster_is_refused_before_any_snapshot(self) -> None:
+        self._register_vcenter_hypervisor()
+        self._register_managing_vcenter()
+        updates: list[dict[str, object]] = []
+        progress = self._stop_on("task-esxi-cluster", updates, lambda update: False)
+
+        with patch.object(FakeVCenterNode, "service_type", "HostAgent"), patch.object(
+            FakeVCenterNode, "management_server", "192.0.2.10"
+        ), patch.object(FakeVCenterNode, "host_cluster", "cluster-a"), patch(
+            "python.srv.plugins.vcenter.host_cluster.socket.create_connection"
+        ):
+            result = self._run_backup("task-esxi-cluster", progress, vsphere_transport="vddk")
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("now belongs to cluster 'cluster-a'", result["result"]["message"])
+        self.assertEqual(FakeVCenterNode.snapshots_created, [])
+
+    def test_a_backup_on_an_esxi_host_of_a_vcenter_this_server_does_not_know_still_runs(self) -> None:
+        self._register_vcenter_hypervisor()
+        updates: list[dict[str, object]] = []
+        progress = self._stop_on("task-esxi-unknown", updates, lambda update: False)
+
+        with patch.object(FakeVCenterNode, "service_type", "HostAgent"), patch.object(
+            FakeVCenterNode, "management_server", "192.0.2.99"
+        ), self.assertLogs("python.srv.plugins.vcenter.vcenter_backup", level="WARNING") as logs:
+            result = self._run_backup("task-esxi-unknown", progress, vsphere_transport="vddk")
+
+        self.assertNotIn("belongs to cluster", str(result["result"].get("message")))
+        self.assertEqual(FakeVCenterNode.snapshots_created, ["demo-vm-snapshot"])
+        self.assertTrue(any("managed by vCenter 192.0.2.99, which is not registered" in line for line in logs.output))
 
     def test_the_snapshot_name_is_in_the_task_before_vcenter_is_asked_to_create_it(self) -> None:
         self._register_vcenter_hypervisor()

@@ -21,6 +21,7 @@ from python.srv.plugins.hyperv import (
 )
 from python.srv.plugins.hyperv.hyperv import DEFAULT_WINRM_PROTOCOL, WINRM_PORTS, winrm_protocol, with_protocol
 from python.srv.plugins.pve import inventory as pve_inventory
+from python.srv.plugins.vcenter.host_cluster import EsxHostInClusterError, direct_host_cluster
 from python.srv.services.discovery import (
     build_hyperv_resources,
     build_pve_resources,
@@ -41,22 +42,6 @@ def creatable_inventory_types() -> tuple[str, ...]:
         return SUPPORTED_INVENTORY_TYPES
     return LIVE_INVENTORY_TYPES
 
-
-class EsxHostInClusterError(ValueError):
-    """A standalone ESXi host that belongs to a cluster was registered/used.
-
-    Such a host is managed by a vCenter; backing it up via a direct connection
-    is unreliable (DRS/vMotion can move its VMs away mid-job), so the managing
-    vCenter must be registered instead.
-    """
-
-    def __init__(self, cluster_name: str) -> None:
-        self.cluster_name = str(cluster_name or "cluster")
-        super().__init__(
-            f"This ESXi host belongs to cluster '{self.cluster_name}'. Hosts that "
-            "are part of a cluster cannot be registered or backed up directly; "
-            "register the managing vCenter instead."
-        )
 
 INVENTORY_KIND_BY_TYPE = {
     "vsphere": "vcenter",
@@ -180,7 +165,7 @@ class VsphereInventoryProvider(InventoryProvider):
                 # Reject a standalone ESXi host that has been added to a cluster:
                 # it must be backed up through its managing vCenter, not directly.
                 if node.get_service_type() == "HostAgent":
-                    cluster_name = node.clustered_host_name()
+                    cluster_name = direct_host_cluster(node, record, connect=VCenterNode, inventories=catalog_records(HYPERVISORS))
                     if cluster_name:
                         raise EsxHostInClusterError(cluster_name)
         except (EsxHostInClusterError, StoredCredentialUnreadable):

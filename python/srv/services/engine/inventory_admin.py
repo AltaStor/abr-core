@@ -28,6 +28,10 @@ from python.srv.plugins.hyperv.hyperv import (
 )
 from python.srv.plugins.pve import inventory as pve_inventory
 from python.srv.plugins.vcenter import disk_transport
+from python.srv.plugins.vcenter.host_cluster import (
+    EsxHostClusterUnknownError,
+    EsxHostInClusterError,
+)
 from python.srv.services import vsphere_access
 from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.engine import (
@@ -40,7 +44,6 @@ from python.srv.services.engine import (
 from python.srv.services.engine.inventory_records import INVENTORY_TEXT_FIELDS
 from python.srv.services.inventory_management import (
     INVENTORY_KIND_BY_TYPE,
-    EsxHostInClusterError,
     HyperVAlreadyRegisteredError,
     InventoryProviderRegistry,
     InventoryUnreachableError,
@@ -339,9 +342,9 @@ def create_inventory_record(payload: dict[str, Any]) -> dict[str, Any]:
     except EsxHostInClusterError as exc:
         raise api_error(
             409,
-            "esx_host_in_cluster",
+            exc.code,
             str(exc),
-            cluster=exc.cluster_name,
+            **exc.details,
         ) from exc
     except InventoryUnreachableError as exc:
         raise api_error(
@@ -447,6 +450,9 @@ def _recheck_inventory_connection(record: dict[str, Any], *, refuse_untrusted_ce
     sets_up = inventory_type_from_record(updated) == "proxmox-ve" and bool(pve_inventory.root_password(updated))
     try:
         proof = _proof_of_connection(assert_inventory_registrable(updated))
+    except EsxHostClusterUnknownError as exc:
+        LOGGER.warning("Inventory %s after an edit: %s", record.get("id"), exc)
+        proof = {"identity": {}}
     except (EsxHostInClusterError, InventoryUnreachableError) as exc:
         if sets_up and isinstance(exc, InventoryUnreachableError):
             raise _inventory_left_as_it_was(updated, exc) from exc
@@ -529,23 +535,24 @@ def test_inventory(record_id: str) -> dict[str, Any]:
     try:
         identity = provider.test_connection(record)
     except EsxHostInClusterError as exc:
-        update_hypervisor_fields(
-            record["id"],
-            {
-                "status": "unavailable",
-                "status_error": str(exc),
-                "status_checked_at": checked_at,
-                "updated_at": checked_at,
-            },
-        )
+        if not isinstance(exc, EsxHostClusterUnknownError):
+            update_hypervisor_fields(
+                record["id"],
+                {
+                    "status": "unavailable",
+                    "status_error": str(exc),
+                    "status_checked_at": checked_at,
+                    "updated_at": checked_at,
+                },
+            )
         return {
             "id": record["id"],
             "name": record.get("name"),
             "type": inventory_type_from_record(record),
             "status": "error",
-            "code": "esx_host_in_cluster",
+            "code": exc.code,
             "message": str(exc),
-            "cluster": exc.cluster_name,
+            **exc.details,
             "error": str(exc),
         }
     except Exception as exc:

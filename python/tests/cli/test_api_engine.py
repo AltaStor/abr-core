@@ -25,6 +25,7 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
+from python.srv.plugins.vcenter.host_cluster import EsxHostInClusterError
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import (
     backup_tree,
@@ -41,7 +42,6 @@ from python.srv.services.engine import (
     schedules,
     system_info,
 )
-from python.srv.services.inventory_management import EsxHostInClusterError
 
 
 class _FakeCliResponse:

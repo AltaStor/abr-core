@@ -17,12 +17,13 @@ from typing import Any, Callable
 
 from ...core.disk_sizes import capacity_bytes, capacity_text, same_capacity
 from ...core.subprocess_util import DataPathStalled, ProcessCancelled, describe_process_end, run_capped
-from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV
+from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, catalog_records
 from ...core.credential_encryption import is_encrypted, unreadable_encryption_key_message
 from ...core.server_defaults import env_int
 from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...services import session_manifests
 from ...services.share_mount import ensure_share_mounted
+from .host_cluster import EsxHostClusterUnknownError, direct_host_cluster
 from .disk_transport import (
     SOAP,
     VDDK,
@@ -1946,7 +1947,13 @@ def run_vcenter_backup(
             # leave an orphaned snapshot behind. Only direct host connections are
             # affected; a vCenter is the supported path for clustered hosts.
             if service_type == "HostAgent":
-                cluster_name = node.clustered_host_name()
+                try:
+                    cluster_name = direct_host_cluster(
+                        node, hypervisor, connect=VCenterNode, inventories=catalog_records(HYPERVISORS)
+                    )
+                except EsxHostClusterUnknownError as exc:
+                    logger.warning("Task %s: %s", task_id, exc)
+                    cluster_name = None
                 if cluster_name:
                     raise VCenterBackupError(
                         f"Cannot run backup: ESXi host {host} now belongs to "

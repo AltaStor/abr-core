@@ -5,6 +5,7 @@ import functools
 import re
 import socket
 import hashlib
+import ipaddress
 import logging
 import ssl
 import threading
@@ -1458,6 +1459,40 @@ class VCenterNode(Hypervisor):
             return None
         finally:
             container.Destroy()
+
+    def managed_host(self) -> dict[str, str]:
+        if self.si is None:
+            raise ValueError("Not connected")
+        content = self.si.RetrieveContent()
+        container = content.viewManager.CreateContainerView(content.rootFolder, [vim.HostSystem], True)
+        try:
+            for host in container.view:
+                summary = getattr(host, "summary", None)
+                hardware = getattr(summary, "hardware", None)
+                return {
+                    "management_server": str(getattr(summary, "managementServerIp", "") or ""),
+                    "uuid": str(getattr(hardware, "uuid", "") or ""),
+                }
+            return {"management_server": "", "uuid": ""}
+        finally:
+            container.Destroy()
+
+    def cluster_of_host(self, uuid: str, address: str) -> str | None:
+        if self.si is None:
+            raise ValueError("Not connected")
+        index = self.si.RetrieveContent().searchIndex
+        hosts = list(index.FindAllByUuid(None, uuid, False, False) or []) if uuid else []
+        host = hosts[0] if len(hosts) == 1 else None
+        if host is None and address:
+            try:
+                ipaddress.ip_address(address)
+                host = index.FindByIp(None, address, False)
+            except ValueError:
+                host = index.FindByDnsName(None, address, False)
+        if host is None:
+            raise LookupError(f"it does not list ESXi host {address or uuid} to the account registered for it")
+        cluster = self._host_cluster(host)
+        return self._cluster_label(cluster) if cluster is not None else None
 
     def _datastore_folder_exists(self, datastore: Any, folder: str) -> bool:
         browser = getattr(datastore, "browser", None)

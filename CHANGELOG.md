@@ -255,6 +255,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- An ESXi host that belongs to a vCenter cluster was registered on its own by `abr inventory add`, and `inventory
+  test` passed it, since the host's own connection never shows its cluster. The server now asks the vCenter that
+  manages the host, and refuses a clustered host with `esx_host_in_cluster` naming the cluster; a host whose vCenter
+  is not registered here, cannot be reached or does not list the host is refused with `esx_host_cluster_unknown`. A
+  backup through such an inventory added earlier is refused before its snapshot when the host is in a cluster.
 - A local repository whose folder let others in, such as one made with mode 755, took backups and passed
   `abr repo verify`, but refused its configuration backup, and `abr repo rescan` showed it with nothing to import.
   `repo add`, `repo edit`, `repo verify`, `repo rescan` and a configuration backup now narrow such a folder to 750, what
