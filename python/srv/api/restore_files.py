@@ -168,7 +168,7 @@ def create_download(
     payload: FileDownloadRequest = Body(default_factory=FileDownloadRequest),
     session: dict = Depends(require_session),
 ) -> FileDownloadLinkDTO:
-    """Asks for a download of files and folders as one tar or zip: answers with a one-time link.
+    """Asks for a download of files and folders as one tar.gz or zip: answers with a one-time link.
 
     GET the link's url to download, once, before it expires; it needs no session token, so a browser can open it.
     The archive is made while it is sent, and nothing is staged on the server. The session serves no other request
@@ -243,7 +243,7 @@ class ArchiveResponse(StreamingResponse):
 
 
 def download(request: Request, token: str) -> StreamingResponse:
-    """Downloads what a link selected, once: a tar or zip streamed as the session's worker makes it.
+    """Downloads what a link selected, once: a tar.gz or zip streamed as the session's worker makes it.
 
     Needs no session token, so that a browser can open the link; a request that sends one must be the user's who
     asked for the link. A selection that cannot be read answers with an error; a download that breaks off after it
@@ -291,7 +291,7 @@ register(
         download,
         ["GET"],
         "restore.files_download",
-        {200: {"description": "The archive", "content": {"application/x-tar": {}, "application/zip": {}}}},
+        {200: {"description": "The archive", "content": {"application/gzip": {}, "application/zip": {}}}},
     )],
     authorizer=partial(authorize_link, holder=flr_downloads.link_holder),
 )

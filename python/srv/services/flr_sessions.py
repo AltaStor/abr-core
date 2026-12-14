@@ -676,11 +676,11 @@ def size(session_id: str, user: Mapping[str, Any], items: list[Mapping[str, str]
 
 
 def default_format(session_id: str, items: list[Mapping[str, str]]) -> str:
-    """zip when every item is on a Windows drive, which keeps no Linux owners or modes, and tar otherwise."""
+    """zip when every item is on a Windows drive, which keeps no Linux owners or modes, and tar.gz otherwise."""
     task = TASKS.get(session_id) or {}
     browse = (task.get("result") or {}).get("file_browse") or {}
     drives = {volume.get("id") for volume in browse.get("volumes") or [] if volume.get("drive")}
-    return "zip" if items and all(item.get("volume") in drives for item in items) else "tar"
+    return "zip" if items and all(item.get("volume") in drives for item in items) else "tar.gz"
 
 
 def _selection_text(items: list[Mapping[str, str]]) -> str:
@@ -697,7 +697,7 @@ def archive(
     compression: str = "deflate",
     filename: str | None = None,
 ) -> dict[str, Any]:
-    """Streams a tar or zip of the selection to sink. The session's log names who downloaded what, every path, and
+    """Streams a tar.gz or zip of the selection to sink. The session's log names who downloaded what, every path, and
     the session shows the download while it runs, with the bytes of the archive made so far."""
     archive_format = archive_format or default_format(session_id, items)
     who = user.get("user_name") or user.get("user_id")

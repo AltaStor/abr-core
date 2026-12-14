@@ -81,8 +81,8 @@ class FakeApiClient:
         if path == f"{API}/sessions":
             return session("starting")
         if path.endswith("/downloads"):
-            return {"token": "t0k", "url": f"/{API}/downloads/t0k", "format": json.get("format") or "tar",
-                    "compression": "deflate", "filename": "web-01-20261202-010000.tar", "items": len(json["items"]),
+            return {"token": "t0k", "url": f"/{API}/downloads/t0k", "format": json.get("format") or "tar.gz",
+                    "compression": "deflate", "filename": "web-01-20261202-010000.tar.gz", "items": len(json["items"]),
                     "expires_at": "2026-12-06T20:00:00Z"}
         if path.endswith("/find"):
             return {"volume": json["volume"], "path": json["path"], "truncated": "time", "folders": 9, "matches": [
@@ -225,7 +225,7 @@ class CommandTests(CliCase):
     def test_sessions_show_what_holds_each_one(self) -> None:
         client = FakeApiClient()
         downloading = session()
-        downloading["file_browse"]["busy"] = {"request": "download", "filename": "web-01.tar", "bytes": 3 << 20}
+        downloading["file_browse"]["busy"] = {"request": "download", "filename": "web-01.tar.gz", "bytes": 3 << 20}
         client.get = lambda path, params=None, timeout=None, refresh=False: {"items": [downloading, session()]}
         code, out, _ = self.run_cli(["restore", "files", "sessions"], client)
         self.assertEqual(code, 0)
@@ -240,8 +240,8 @@ class CommandTests(CliCase):
 
     def test_every_files_command_names_its_function(self) -> None:
         parser = AltaStorParserBuilder().build()
-        args = parser.parse_args(["restore", "files", "get", "--session", "s-1", "/etc", "--file", "x.tar"])
-        self.assertEqual((args.command, args.function_id, args.file), ("restore files get", "restore.files_download", "x.tar"))
+        args = parser.parse_args(["restore", "files", "get", "--session", "s-1", "/etc", "--file", "x.tar.gz"])
+        self.assertEqual((args.command, args.function_id, args.file), ("restore files get", "restore.files_download", "x.tar.gz"))
         args = parser.parse_args(["restore", "files", "ls", "--session", "s-1", "--output", "json"])
         self.assertEqual((args.function_id, args.output), ("restore.files_browse", "json"))
 
@@ -266,7 +266,7 @@ class DownloadTests(CliCase):
         self.assertIn(("STREAM", f"/{API}/downloads/t0k", 330), client.calls)
 
     def test_get_does_not_replace_a_file_without_force(self) -> None:
-        target = self.folder / "web.tar"
+        target = self.folder / "web.tar.gz"
         target.write_bytes(b"keep")
         with self.assertRaises(CliStructuredError):
             self.run_cli(["restore", "files", "get", "--session", "s-1", "/etc", "--file", str(target)], FakeApiClient())
@@ -276,7 +276,7 @@ class DownloadTests(CliCase):
         self.assertEqual(target.read_bytes(), b"archive")
 
     def test_an_existing_file_without_force_is_refused_before_a_link_is_asked_for(self) -> None:
-        target = self.folder / "web.tar"
+        target = self.folder / "web.tar.gz"
         target.write_bytes(b"keep")
         client = FakeApiClient()
 
@@ -297,20 +297,20 @@ class DownloadTests(CliCase):
 
         self.assertEqual(code, 0)
         self.assertEqual(len([call for call in client.calls if call[0] == "POST"]), 1)
-        self.assertEqual((self.folder / "web-01-20261202-010000.tar").read_bytes(), b"archive")
+        self.assertEqual((self.folder / "web-01-20261202-010000.tar.gz").read_bytes(), b"archive")
 
     def test_a_download_that_breaks_off_leaves_no_file(self) -> None:
         client = FakeApiClient()
         client.download = FakeResponse([b"half"], broken=True)
-        target = self.folder / "web.tar"
+        target = self.folder / "web.tar.gz"
         with self.assertRaises(CliStructuredError) as raised:
             self.run_cli(["restore", "files", "get", "--session", "s-1", "/etc", "--file", str(target)], client)
         self.assertEqual(raised.exception.code, "download_broke_off")
         self.assertEqual(list(self.folder.iterdir()), [])
 
-    def test_extract_unpacks_a_tar_and_leaves_out_links_out_of_the_folder(self) -> None:
+    def test_extract_unpacks_a_tar_gz_and_leaves_out_links_out_of_the_folder(self) -> None:
         archive = io.BytesIO()
-        with tarfile.open(fileobj=archive, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        with tarfile.open(fileobj=archive, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
             data = b"127.0.0.1 localhost\n"
             member = tarfile.TarInfo("etc/hosts")
             member.size = len(data)
@@ -326,7 +326,20 @@ class DownloadTests(CliCase):
         self.assertEqual((self.folder / "out/etc/hosts").read_bytes(), b"127.0.0.1 localhost\n")
         self.assertFalse((self.folder / "out/etc/passwd-link").exists())
         self.assertIn("Left out etc/passwd-link", err)
-        self.assertEqual(json.loads(out)["entries"], 1)
+        self.assertEqual((json.loads(out)["entries"], json.loads(out)["format"]), (1, "tar.gz"))
+
+    def test_extract_of_what_is_not_gzip_is_a_broken_download(self) -> None:
+        client = FakeApiClient()
+        client.download = FakeResponse([b"not an archive" * 100])
+        with self.assertRaises(CliStructuredError) as raised:
+            self.run_cli(["restore", "files", "get", "--session", "s-1", "/etc", "--extract",
+                          str(self.folder / "out")], client)
+        self.assertEqual((raised.exception.code, raised.exception.exit_code), ("download_broke_off", 4))
+
+    def test_the_formats_are_tar_gz_and_zip(self) -> None:
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            AltaStorParserBuilder().build().parse_args(
+                ["restore", "files", "get", "--session", "s-1", "/etc", "--format", "tar"])
 
     def test_extract_unpacks_a_zip_and_removes_the_kept_archive(self) -> None:
         archive = io.BytesIO()

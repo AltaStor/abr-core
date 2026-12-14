@@ -237,7 +237,7 @@ class FlrWorker:
         compression: str = "deflate",
         timeout: float | None = None,
     ) -> dict:
-        """Streams a tar or zip of the selection to sink as the worker writes it, then gives the worker's tally.
+        """Streams a tar.gz or zip of the selection to sink as the worker writes it, then gives the worker's tally.
 
         When sink raises, the pipe closes, the worker stops writing and the error goes on to the caller.
         """

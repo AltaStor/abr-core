@@ -67,7 +67,7 @@ All notable changes to this project are documented in this file.
   and the server by ID and name, and the parent by restore point and by session folder relative to the repository,
   instead of absolute `manifest.json` paths. The encryption key is never in them, only its number.
 - File-level restore: open a restore point of a vSphere, Hyper-V or Proxmox VE VM from any repository, browse and
-  search its file systems, and download files and folders as tar or zip, without restoring the VM.
+  search its file systems, and download files and folders as tar.gz or zip, without restoring the VM.
   The API is under `/api/v1/restore/files`, the CLI is `abr restore files open | sessions | volumes | ls | find | size |
   get | close`, and downloads go through one-time links that a browser opens without the session token.
   New functions `restore.files_browse`, `restore.files_download` and `restore.files_restore` (reserved for restores

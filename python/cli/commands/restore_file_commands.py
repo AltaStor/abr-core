@@ -154,7 +154,7 @@ class RestoreFileCommands:
             help="File-level restore: browse a restore point's files and download them.",
             description=(
                 "File-level restore sessions: open a restore point, list its volumes and folders, search\n"
-                "them, and download files and folders as tar or zip. A session is yours: only you and\n"
+                "them, and download files and folders as tar.gz or zip. A session is yours: only you and\n"
                 "administrators see it. It closes after its idle time or its lifetime, or with close.\n\n"
                 "Paths name a volume of the session as the guest does (/etc/hosts on Linux, C:/Users or\n"
                 "C:\\\\Users on Windows), or by the session's volume ID (v3:/data) for a volume the guest\n"
@@ -272,17 +272,17 @@ class RestoreFileCommands:
 
         get = commands.add_parser(
             "get",
-            help="Download files and folders as tar or zip.",
+            help="Download files and folders as tar.gz or zip.",
             description=(
                 "Download files and folders as one archive: into a file (- for standard output), or\n"
-                "unpacked into a local folder. tar keeps owners, modes, times, extended attributes and\n"
-                "ACLs; zip keeps times. Without --format, Windows drives come as zip and the rest as tar.\n"
-                "--extract leaves out links that point outside the folder, devices and owners: to keep\n"
-                "owners, write a tar file and unpack it with tar as root.\n\n"
+                "unpacked into a local folder. tar.gz keeps owners, modes, times, extended attributes\n"
+                "and ACLs; zip keeps times. Without --format, Windows drives come as zip and the rest as\n"
+                "tar.gz. --extract leaves out links that point outside the folder, devices and owners: to\n"
+                "keep owners, write a tar.gz file and unpack it with tar as root.\n\n"
                 "Examples:\n"
-                "  abr restore files get --session <session-id> /etc/nginx /home/web --file web.tar\n"
+                "  abr restore files get --session <session-id> /etc/nginx /home/web --file web.tar.gz\n"
                 "  abr restore files get --session <session-id> C:/Users/ann/Documents --extract ./restored\n"
-                "  abr restore files get --session <session-id> /var/www --file - | tar -tv"
+                "  abr restore files get --session <session-id> /var/www --file - | tar -tzv"
             ),
             formatter_class=CompactHelpFormatter,
         )
@@ -291,7 +291,7 @@ class RestoreFileCommands:
         where = get.add_mutually_exclusive_group()
         where.add_argument("--file", help="Write the archive to this file, - for standard output; default: the name the server offers, in the current folder")
         where.add_argument("--extract", help="Unpack the archive into this folder")
-        get.add_argument("--format", choices=("tar", "zip"), help="Archive format (default: zip for Windows drives, tar otherwise)")
+        get.add_argument("--format", choices=("tar.gz", "zip"), help="Archive format (default: zip for Windows drives, tar.gz otherwise)")
         get.add_argument("--store", action="store_true", help="zip: store the files without compressing them")
         get.add_argument("--force", action="store_true", help="Replace an existing --file")
         get.set_defaults(handler=self.get)
@@ -606,8 +606,8 @@ class RestoreFileCommands:
         folder.mkdir(parents=True, exist_ok=True)
         try:
             with deps.context.api_client.stream(link["url"], timeout=DOWNLOAD_TIMEOUT) as response:
-                if link["format"] == "tar":
-                    return {"folder": str(folder), "entries": self._untar(response.raw, folder), "format": "tar"}
+                if link["format"] == "tar.gz":
+                    return {"folder": str(folder), "entries": self._untar(response.raw, folder), "format": "tar.gz"}
                 return {"folder": str(folder), "entries": self._unzip(response, folder), "format": "zip"}
         except requests.HTTPError:
             raise
@@ -616,9 +616,9 @@ class RestoreFileCommands:
 
     @staticmethod
     def _untar(stream: BinaryIO, folder: Path) -> int:
-        """Unpacks the tar as it arrives; the data filter keeps every member inside the folder."""
+        """Unpacks the tar.gz as it arrives; the data filter keeps every member inside the folder."""
         count = 0
-        with tarfile.open(fileobj=stream, mode="r|") as archive:
+        with tarfile.open(fileobj=stream, mode="r|gz") as archive:
             for member in archive:
                 try:
                     archive.extract(member, folder, filter="data")

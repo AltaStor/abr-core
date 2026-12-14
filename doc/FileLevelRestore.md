@@ -89,10 +89,14 @@ A volume is named by its ID in the session (`v1`, `v2` ...) and a path from the 
 
 ### Downloads
 
-A download is one tar (pax) or zip of the selection, made while it is sent: nothing is staged on the server. tar
-keeps owners, modes, times, extended attributes, POSIX ACLs and hard links; zip keeps times. Without a format, a
-selection that is all on Windows drives comes as zip and anything else as tar. zip cannot hold links, devices or
-pipes: they are left out, and the session log lists them.
+A download is one `tar.gz` (a pax tar compressed with gzip) or `zip` of the selection, made while it is sent: nothing
+is staged on the server. tar.gz keeps owners, modes, times, extended attributes, POSIX ACLs and hard links; zip keeps
+times. Without a format, a selection that is all on Windows drives comes as zip and anything else as tar.gz. zip cannot
+hold links, devices or pipes: they are left out, and the session log lists them.
+
+Both formats compress at the fastest level, so that compressing does not hold the download back; `compression: store`
+makes a zip without compression. A tar.gz is sent as `application/gzip` and without a `Content-Encoding`, so a client
+saves it as it is. The bytes that the session's `busy` counts are those of the compressed archive.
 
 `POST /sessions/{id}/downloads` answers with `url`, `filename` and `expires_at`. The link serves once, within
 `ALTASTOR_FLR_DOWNLOAD_LINK_SECONDS`, and needs no session token, so that a browser can start the download with a

@@ -1249,16 +1249,16 @@ abr restore files size --session <id> <path>... [--seconds <n>] [--output json]
 
 abr restore files get 
 
-Description: Download files and folders as one archive, made while it is sent. tar keeps owners, modes, times, extended attributes and ACLs; zip keeps times and leaves out links, devices and pipes. Without --format, Windows drives come as zip and the rest as tar. Needs restore.files_download. 
+Description: Download files and folders as one archive, made while it is sent. tar.gz keeps owners, modes, times, extended attributes and ACLs; zip keeps times and leaves out links, devices and pipes. Without --format, Windows drives come as zip and the rest as tar.gz. Needs restore.files_download. 
 
-abr restore files get --session <id> <path>... [--file <file> | --extract <folder>] [--format tar|zip] [--store] [--force] 
+abr restore files get --session <id> <path>... [--file <file> | --extract <folder>] [--format tar.gz|zip] [--store] [--force] 
 
 Examples: 
-abr restore files get --session <id> /etc/nginx /home/web --file web.tar 
+abr restore files get --session <id> /etc/nginx /home/web --file web.tar.gz 
 abr restore files get --session <id> C:/Users/ann/Documents --extract ./restored 
-abr restore files get --session <id> /var/www --file - | tar -tv 
+abr restore files get --session <id> /var/www --file - | tar -tzv 
 
---file: write the archive to this file, - for standard output; without --file or --extract, to the name the server offers (VM name and the point's time) in the current folder. An existing file is replaced only with --force; without it the command refuses before it asks the server for a download link, so a refused get uses up none of the user's 16 unused links. The file is written under a temporary name and appears only when the download is complete. --extract: unpack into the folder as the archive arrives (a zip is kept in the folder until it is unpacked). It leaves out, and names on stderr, links that point outside the folder and devices, and does not set owners: to keep owners, write a tar file and unpack it with tar as root. --store: zip without compression. A download that breaks off exits with code 4 (download_broke_off) and leaves no file. The session serves no other request while a download runs. 
+--file: write the archive to this file, - for standard output; without --file or --extract, to the name the server offers (VM name and the point's time) in the current folder. An existing file is replaced only with --force; without it the command refuses before it asks the server for a download link, so a refused get uses up none of the user's 16 unused links. The file is written under a temporary name and appears only when the download is complete. --extract: unpack into the folder as the archive arrives (a zip is kept in the folder until it is unpacked). It leaves out, and names on stderr, links that point outside the folder and devices, and does not set owners: to keep owners, write a tar.gz file and unpack it with tar as root. --store: zip without compression. A download that breaks off exits with code 4 (download_broke_off) and leaves no file. The session serves no other request while a download runs. 
 
 abr restore files close 
 

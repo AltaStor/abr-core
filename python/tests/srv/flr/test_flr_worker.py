@@ -18,6 +18,7 @@ import threading
 import time
 import unittest
 import zipfile
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -394,13 +395,14 @@ class EntryFindSizeTests(SessionFixture):
 
 
 class ArchiveTests(SessionFixture):
-    def test_tar_holds_the_selection_under_guest_paths(self) -> None:
+    def test_tar_gz_holds_the_selection_under_guest_paths(self) -> None:
         result, data = self.archive(
             [{"volume": "v1", "path": "/data"}, {"volume": "v1", "path": "/etc/hostname"},
              {"volume": "v1", "path": "/data/many/f0001.txt"}],
-            "tar",
+            "tar.gz",
         )
-        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        self.assertEqual(result["format"], "tar.gz")
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
             members = {member.name: member for member in archive.getmembers()}
             self.assertEqual(archive.extractfile("etc/hostname").read(), b"guest\n")
             self.assertEqual(archive.extractfile("data/many/f2499.txt").read(), b"file 2499\n")
@@ -419,6 +421,12 @@ class ArchiveTests(SessionFixture):
         self.assertEqual(result["error_count"], 0)
         self.assertEqual(result["archive_bytes"], len(data))
 
+    def test_gnu_tar_lists_a_tar_gz_from_a_pipe(self) -> None:
+        _, data = self.archive([{"volume": "v1", "path": "/etc"}], "tar.gz")
+        self.assertEqual(subprocess.run(["gzip", "-t"], input=data).returncode, 0)
+        listed = subprocess.run(["tar", "-tzf", "-"], input=data, stdout=subprocess.PIPE, check=True).stdout
+        self.assertEqual(sorted(listed.decode().split()), ["etc/", "etc/Notes.TXT", "etc/hostname"])
+
     def test_zip_keeps_files_and_folders_and_skips_links(self) -> None:
         result, data = self.archive([{"volume": "v1", "path": "/data"}], "zip")
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -436,8 +444,8 @@ class ArchiveTests(SessionFixture):
     def test_a_volume_root_goes_under_its_mount_point(self) -> None:
         self.volume.mountpoint = "/srv"
         worker.archive_roots(self.session.volumes)
-        _, data = self.archive([{"volume": "v1", "path": "/"}], "tar")
-        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        _, data = self.archive([{"volume": "v1", "path": "/"}], "tar.gz")
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
             names = archive.getnames()
         self.assertIn("srv", names)
         self.assertIn("srv/etc/hostname", names)
@@ -445,23 +453,51 @@ class ArchiveTests(SessionFixture):
     def test_a_cancelled_archive_stops_and_closes_the_pipe(self) -> None:
         self.session.cancelled.set()
         with self.assertRaises(WorkerError) as caught:
-            self.archive([{"volume": "v1", "path": "/data"}], "tar")
+            self.archive([{"volume": "v1", "path": "/data"}], "tar.gz")
         self.assertEqual(caught.exception.code, "cancelled")
 
     def test_a_reader_that_goes_away_stops_the_archive(self) -> None:
         reader, writer = os.pipe()
         os.close(reader)
         with self.assertRaises(WorkerError) as caught:
-            self.session.archive({"items": [{"volume": "v1", "path": "/data"}], "format": "tar"}, writer)
+            self.session.archive({"items": [{"volume": "v1", "path": "/data"}], "format": "tar.gz"}, writer)
         self.assertEqual(caught.exception.code, "broken_pipe")
 
     def test_wrong_formats_are_refused(self) -> None:
-        for options in ({"format": "rar"}, {"format": "zip", "compression": "lzma"}):
+        for options in ({"format": "rar"}, {"format": "tar"}, {"format": "zip", "compression": "lzma"}):
             reader, writer = os.pipe()
             with self.assertRaises(WorkerError) as caught:
                 self.session.archive({"items": [{"volume": "v1", "path": "/data"}], **options}, writer)
             self.assertEqual(caught.exception.code, "bad_request")
             os.close(reader)
+
+
+class OutputTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.reader, writer = os.pipe()
+        self.addCleanup(os.close, self.reader)
+        self.cancelled = threading.Event()
+        self.output = worker.Output(writer, self.cancelled)
+        self.addCleanup(self.output.close)
+
+    def test_a_file_that_compresses_well_reaches_the_reader_while_it_is_read(self) -> None:
+        packed = worker.GzipOutput(self.output)
+        for _ in range(8):  # what they make fits the pipe, which nothing reads yet
+            packed.write(bytes(worker.READ_BLOCK))
+        self.assertGreater(self.output.written, 10)  # more than the gzip header
+        packed.finish()
+        data = os.read(self.reader, 1 << 20)
+        self.assertEqual(len(data), self.output.written)
+        self.assertEqual(zlib.decompress(data, zlib.MAX_WBITS | 16), bytes(8 * worker.READ_BLOCK))
+
+    def test_data_the_compressor_keeps_back_is_progress_and_notices_a_cancel(self) -> None:
+        self.output.progress_at = 0.0
+        self.output.write(b"")
+        self.assertGreater(self.output.progress_at, 0.0)
+        self.cancelled.set()
+        with self.assertRaises(WorkerError) as caught:
+            self.output.write(b"")
+        self.assertEqual(caught.exception.code, "cancelled")
 
 
 class StubSession:
@@ -564,9 +600,9 @@ class ProtocolTests(unittest.TestCase):
     def test_an_archive_streams_through_the_pipe_passed_along(self) -> None:
         self.client.open([{"name": "scsi0"}])
         received = bytearray()
-        self.assertEqual(self.client.archive([{"volume": "v1", "path": "/"}], "tar", received.extend),
-                         {"format": "tar"})
-        self.assertEqual(bytes(received), b"stream:tar")
+        self.assertEqual(self.client.archive([{"volume": "v1", "path": "/"}], "tar.gz", received.extend),
+                         {"format": "tar.gz"})
+        self.assertEqual(bytes(received), b"stream:tar.gz")
 
     def test_a_running_archive_makes_others_wait_until_it_is_cancelled(self) -> None:
         self.client.open([{"name": "scsi0"}])

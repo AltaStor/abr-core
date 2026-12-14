@@ -165,8 +165,8 @@ class SessionAccessTests(FileRestoreApiCase):
         session = self.client.get(f"{API}/sessions/{session_id}", headers=self.remy).json()
         self.assertIsNone(session["file_browse"]["busy"])
         running = {"request": "download", "started_at": "2026-12-06T18:00:00Z",
-                   "user": {"id": "u-remy", "name": "remy"}, "filename": "sql-01.tar", "format": "tar", "items": 2,
-                   "bytes": 1048576}
+                   "user": {"id": "u-remy", "name": "remy"}, "filename": "sql-01.tar.gz", "format": "tar.gz",
+                   "items": 2, "bytes": 1048576}
         flr_sessions.LIVE[session_id].busy[0] = running
 
         session = self.client.get(f"{API}/sessions/{session_id}", headers=self.remy).json()
@@ -176,7 +176,7 @@ class SessionAccessTests(FileRestoreApiCase):
         self.assertEqual(refused.status_code, 409, refused.text)
         error = refused.json()["error"]
         self.assertEqual((error["code"], error["details"]["busy"]), ("flr_session_busy", running))
-        self.assertIn("busy with a download of sql-01.tar by remy", error["message"])
+        self.assertIn("busy with a download of sql-01.tar.gz by remy", error["message"])
 
     def test_find_and_size_pass_their_bounds_to_the_worker(self) -> None:
         session_id = self.open_ready()
@@ -204,14 +204,16 @@ class DownloadTests(FileRestoreApiCase):
     def test_a_link_downloads_once_without_the_session_token(self) -> None:
         session_id = self.open_ready()
         link = self.link(session_id, [{"volume": "v2", "path": "/etc"}])
-        self.assertEqual((link["format"], link["filename"]), ("tar", "sql-01-20261202-010000.tar"))
+        self.assertEqual((link["format"], link["filename"]), ("tar.gz", "sql-01-20261202-010000.tar.gz"))
         self.assertTrue(link["url"].endswith(link["token"]))
 
         response = self.client.get(link["url"])
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.content, b"first-second")
-        self.assertEqual(response.headers["content-type"], "application/x-tar")
-        self.assertEqual(response.headers["content-disposition"], 'attachment; filename="sql-01-20261202-010000.tar"')
+        self.assertEqual(response.headers["content-type"], "application/gzip")
+        self.assertNotIn("content-encoding", response.headers)  # a browser would unpack the archive as it saves it
+        self.assertEqual(response.headers["content-disposition"],
+                         'attachment; filename="sql-01-20261202-010000.tar.gz"')
         self.assertEqual(response.headers["cache-control"], "no-store")
 
         again = self.client.get(link["url"])
@@ -221,8 +223,13 @@ class DownloadTests(FileRestoreApiCase):
         session_id = self.open_ready()
         self.assertEqual(self.link(session_id, [{"volume": "v1", "path": "/Users"}])["format"], "zip")
         mixed = [{"volume": "v1", "path": "/Users"}, {"volume": "v2", "path": "/etc"}]
-        self.assertEqual(self.link(session_id, mixed)["format"], "tar")
+        self.assertEqual(self.link(session_id, mixed)["format"], "tar.gz")
         self.assertEqual(self.link(session_id, mixed, format="zip", compression="store")["compression"], "store")
+
+    def test_a_plain_tar_is_refused(self) -> None:
+        response = self.client.post(f"{API}/sessions/{self.open_ready()}/downloads", headers=self.remy,
+                                    json={"items": [{"volume": "v2", "path": "/etc"}], "format": "tar"})
+        self.assertEqual((response.status_code, response.json()["error"]["code"]), (422, "invalid_argument"))
 
     def test_a_download_is_audited_with_the_point_and_the_first_paths_and_logged_in_full(self) -> None:
         session_id = self.open_ready()
@@ -236,14 +243,15 @@ class DownloadTests(FileRestoreApiCase):
             self.assertEqual(entry["target"], {"type": "session", "id": session_id, "name": "sql-01"})
             self.assertEqual(entry["details"]["paths_count"], 12)
             self.assertEqual(entry["details"]["paths"], [f"v2:/home/user{number}" for number in range(10)])
+            self.assertEqual(entry["details"]["format"], "tar.gz")
         self.assertEqual([asked["details"]["step"], downloaded["details"]["step"]], ["link", "download"])
         self.assertEqual(downloaded["details"]["restore_point_id"], "rp-1")
         self.assertNotIn(link["token"], repr(downloaded))
 
         log = [entry["message"] for entry in TASKS[session_id]["logs"]]
-        self.assertTrue(any(message.startswith("remy downloads 12 item(s) as tar") and "v2:/home/user11" in message
+        self.assertTrue(any(message.startswith("remy downloads 12 item(s) as tar.gz:") and "v2:/home/user11" in message
                             for message in log))
-        self.assertTrue(any(message.startswith("The download as tar finished") for message in log))
+        self.assertTrue(any(message.startswith("The download as tar.gz finished") for message in log))
 
     def test_opening_a_session_is_audited_even_when_the_request_calls_itself_a_refresh(self) -> None:
         session_id = self.open_ready({**self.remy, "X-ABR-Refresh": "1"})

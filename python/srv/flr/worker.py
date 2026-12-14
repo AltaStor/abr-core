@@ -11,7 +11,7 @@ replay, lands in the appliance's overlay in the session's folder, never in the r
 abr-core talks to it over a socket pair in JSON lines. A command {"id": N, "cmd": NAME, ...} gets one answer,
 {"id": N, "ok": true, "result": {...}} or {"id": N, "ok": false, "error": {"code": CODE, "message": TEXT}}, and the
 worker sends events {"event": NAME, ...} of its own. The first command is open, with the disks and the settings. An
-archive command comes with the write end of a pipe, passed with SCM_RIGHTS, and the tar or zip stream goes there.
+archive command comes with the write end of a pipe, passed with SCM_RIGHTS, and the tar.gz or zip stream goes there.
 Commands run one at a time; cancel and close are taken at once, and a command that arrives while an archive is
 being written is answered busy.
 
@@ -48,6 +48,7 @@ import threading
 import time
 import traceback
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
@@ -69,6 +70,8 @@ SOCKET_WAIT_SECONDS = 60
 # Partitions without a file system are listed only from this size: smaller ones are BIOS boot or Microsoft reserved.
 UNKNOWN_LISTED_BYTES = 256 << 20
 READ_BLOCK = 1 << 20
+# The fastest level for both formats: the default ones would hold a download below the speed of the disks.
+COMPRESS_LEVEL = 1
 LINK_HOPS = 40
 # Where the libguestfs daemon mounts file systems in the appliance; ntfs-3g writes junctions as links below it.
 SYSROOT = "/sysroot"
@@ -256,6 +259,10 @@ class Output:
             # A writer abandoned after a failure flushes from its finalizer: the pipe is gone, and its number may
             # belong to another file by then.
             return len(data)
+        if self.cancelled.is_set():
+            raise WorkerError("cancelled", "The archive was cancelled")
+        # A compressor may give nothing for what it took, which is progress too: the archive is not stalled.
+        self.progress_at = time.monotonic()
         view = memoryview(data)
         while view:
             if self.cancelled.is_set():
@@ -309,14 +316,35 @@ def renamed(info: tarfile.TarInfo, prefix: str) -> tarfile.TarInfo | None:
     return info
 
 
-class TarWriter:
-    """A pax tar stream, as GNU tar writes it with owners, times, extended attributes, ACLs and SELinux labels."""
+class GzipOutput:
+    """Compresses what is written to it with gzip, into an Output.
 
-    format = "tar"
+    tarfile's own "w|gz" would hold back a block of compressed data, which is hundreds of megabytes of a file that
+    compresses well: the download would start late and notice a cancel late.
+    """
 
     def __init__(self, out: Output) -> None:
+        self.out = out
+        self.packer = zlib.compressobj(COMPRESS_LEVEL, zlib.DEFLATED, zlib.MAX_WBITS | 16)
+
+    def write(self, data: bytes) -> int:
+        self.out.write(self.packer.compress(data))
+        return len(data)
+
+    def finish(self) -> None:
+        self.out.write(self.packer.flush())
+
+
+class TarWriter:
+    """A pax tar stream, as GNU tar writes it with owners, times, extended attributes, ACLs and SELinux labels,
+    compressed with gzip."""
+
+    format = "tar.gz"
+
+    def __init__(self, out: Output) -> None:
+        self.gzip = GzipOutput(out)
         self.tar = tarfile.open(
-            fileobj=out, mode="w|", format=tarfile.PAX_FORMAT, encoding="utf-8", errors="surrogateescape",
+            fileobj=self.gzip, mode="w|", format=tarfile.PAX_FORMAT, encoding="utf-8", errors="surrogateescape",
             bufsize=READ_BLOCK,
         )
         self.tar.copybufsize = READ_BLOCK
@@ -330,6 +358,7 @@ class TarWriter:
 
     def close(self) -> None:
         self.tar.close()
+        self.gzip.finish()
 
 
 ZIP_EPOCH, ZIP_LAST = (1980, 1, 1, 0, 0, 0), (2107, 12, 31, 23, 59, 58)
@@ -353,7 +382,8 @@ class ZipWriter:
     def __init__(self, out: Output, compression: str) -> None:
         method = zipfile.ZIP_DEFLATED if compression == "deflate" else zipfile.ZIP_STORED
         self.method = method
-        self.zip = zipfile.ZipFile(out, "w", compression=method, compresslevel=1 if method else None, allowZip64=True)
+        self.zip = zipfile.ZipFile(out, "w", compression=method, compresslevel=COMPRESS_LEVEL if method else None,
+                                   allowZip64=True)
 
     def _info(self, name: str, info: tarfile.TarInfo, kind_bits: int) -> zipfile.ZipInfo:
         entry = zipfile.ZipInfo(zip_name(name), zip_time(info.mtime))
@@ -1429,8 +1459,8 @@ class Session:
         output: Output | None = None
         try:
             archive_format = message.get("format")
-            if archive_format not in ("tar", "zip"):
-                raise bad_request("An archive is tar or zip")
+            if archive_format not in (TarWriter.format, ZipWriter.format):
+                raise bad_request("An archive is tar.gz or zip")
             compression = message.get("compression", "deflate")
             if compression not in ("deflate", "store"):
                 raise bad_request("A zip's compression is deflate or store")
@@ -1443,7 +1473,7 @@ class Session:
             )
             if running:
                 running.output = output
-            writer: Any = TarWriter(output) if archive_format == "tar" else ZipWriter(output, compression)
+            writer: Any = TarWriter(output) if archive_format == TarWriter.format else ZipWriter(output, compression)
             tally = ArchiveTally()
             for item in items:
                 self.check_cancel()

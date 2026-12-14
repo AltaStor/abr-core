@@ -134,9 +134,9 @@ class OpenSessionTests(unittest.TestCase):
 
     def tar_of(self, items: list[dict]) -> tuple[dict, tarfile.TarFile]:
         buffer = io.BytesIO()
-        result = self.worker.archive(items, "tar", buffer.write)
+        result = self.worker.archive(items, "tar.gz", buffer.write)
         buffer.seek(0)
-        return result, tarfile.open(fileobj=buffer)
+        return result, tarfile.open(fileobj=buffer, mode="r:gz")
 
     def volume(self, place: str) -> str:
         return self.by_place[place]["id"]
@@ -192,7 +192,7 @@ class OpenSessionTests(unittest.TestCase):
         size = self.worker.size([{"volume": self.volume("/"), "path": "/data/many"}])
         self.assertEqual((size["files"], size["complete"]), (2500, True))
 
-    def test_tar_matches_the_guest_with_its_metadata(self) -> None:
+    def test_tar_gz_matches_the_guest_with_its_metadata(self) -> None:
         root = self.volume("/")
         result, archive = self.tar_of([
             {"volume": root, "path": "/data"},
@@ -242,7 +242,7 @@ class OpenSessionTests(unittest.TestCase):
 
         def download() -> None:
             try:
-                self.worker.archive([{"volume": self.volume("/"), "path": "/data/big.bin"}], "tar", slow)
+                self.worker.archive([{"volume": self.volume("/"), "path": "/data/big.bin"}], "tar.gz", slow)
             except FlrWorkerError as exc:
                 outcome["code"] = exc.code
 

@@ -36,9 +36,10 @@ from python.srv.services.api_errors import ApiError, api_error
 LOGGER = logging.getLogger(__name__)
 
 DOWNLOAD_PATH = "/api/v1/restore/files/downloads"
-FORMATS = ("tar", "zip")
+FORMATS = ("tar.gz", "zip")
 COMPRESSIONS = ("deflate", "store")
-MEDIA_TYPES = {"tar": "application/x-tar", "zip": "application/zip"}
+# gzip is the file's own format, not a Content-Encoding: a browser would undo that and save a plain tar.
+MEDIA_TYPES = {"tar.gz": "application/gzip", "zip": "application/zip"}
 LINKS_PER_USER = 16
 SELECTION_MAX = 10_000
 AUDITED_PATHS = 10
@@ -131,13 +132,13 @@ def create_link(
     archive_format: str | None = None,
     compression: str | None = None,
 ) -> dict[str, Any]:
-    """A one-time link that downloads the selection from a ready session of the user's as a tar or zip."""
+    """A one-time link that downloads the selection from a ready session of the user's as a tar.gz or zip."""
     task = flr_sessions.ready_record(session_id, user)
     browse = (task.get("result") or {}).get("file_browse") or {}
     chosen = selection(items, browse.get("volumes") or [])
     archive_format = archive_format or flr_sessions.default_format(session_id, chosen)
     if archive_format not in FORMATS:
-        raise api_error(422, "invalid_argument", "format is tar or zip", format=archive_format)
+        raise api_error(422, "invalid_argument", "format is tar.gz or zip", format=archive_format)
     compression = compression or "deflate"
     if compression not in COMPRESSIONS:
         raise api_error(422, "invalid_argument", "compression is deflate or store", compression=compression)

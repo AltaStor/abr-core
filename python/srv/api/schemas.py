@@ -1950,7 +1950,7 @@ class FileBusyDTO(_LenientModel):
     user: _Ref | DocObject = Field(default=None, description="Who started it")
     seconds: DocInt = Field(default=None, description="find and size: their time limit, after which they stop")
     filename: DocStr = Field(default=None, description="download: the name the archive is offered under")
-    format: DocStr = Field(default=None, description="download: tar or zip")
+    format: DocStr = Field(default=None, description="download: tar.gz or zip")
     items: DocInt = Field(default=None, description="download: the number of items selected")
     bytes: DocInt = Field(default=None, description="download: bytes of the archive made so far")
 
@@ -2069,7 +2069,7 @@ class FileSelectionSizeDTO(_LenientModel):
 
 class FileDownloadRequest(_LenientModel):
     items: list[FileSelectionItem] | DocObjectArray = Field(default=None, description="The files and folders, 1 to 10,000, from one volume or several")
-    format: LaxStr | None = Field(default=None, description="tar (pax, with owners, modes, times, extended attributes and ACLs) or zip (with times); null or omitted: zip when every item is on a Windows drive, tar otherwise")
+    format: LaxStr | None = Field(default=None, description="tar.gz (a gzip-compressed pax tar, with owners, modes, times, extended attributes and ACLs) or zip (with times); null or omitted: zip when every item is on a Windows drive, tar.gz otherwise")
     compression: LaxStr | None = Field(default=None, description="zip only: deflate, or store for files that do not compress; null or omitted: deflate")
 
 

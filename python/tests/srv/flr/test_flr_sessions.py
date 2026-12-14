@@ -313,7 +313,7 @@ class AccessTests(SessionsFixture):
         self.assertIn("The download as zip finished: 2 file(s), 7 bytes of data in 0.1 s", messages)
         self.assertTrue(any("could not read 1: C/pagefile.sys" in message for message in messages))
         flr_sessions.archive(session["id"], OWNER, [{"volume": "v2", "path": "/etc"}], received.extend)
-        self.assertEqual(FakeWorker.instances[0].archived[-1][1], "tar")
+        self.assertEqual(FakeWorker.instances[0].archived[-1][1], "tar.gz")
 
 
 class BusyTests(SessionsFixture):
@@ -326,7 +326,7 @@ class BusyTests(SessionsFixture):
         download = threading.Thread(
             target=flr_sessions.archive,
             args=(session["id"], OWNER, [{"volume": "v2", "path": "/etc"}], received.extend),
-            kwargs={"filename": "sql-01-20261202-010000.tar"},
+            kwargs={"filename": "sql-01-20261202-010000.tar.gz"},
         )
         download.start()
         deadline = time.monotonic() + 5
@@ -336,7 +336,7 @@ class BusyTests(SessionsFixture):
         busy = self.busy(session["id"])
         self.assertEqual(
             {key: busy[key] for key in ("request", "filename", "format", "items", "bytes", "user")},
-            {"request": "download", "filename": "sql-01-20261202-010000.tar", "format": "tar", "items": 1,
+            {"request": "download", "filename": "sql-01-20261202-010000.tar.gz", "format": "tar.gz", "items": 1,
              "bytes": 4, "user": {"id": "u-ann", "name": "ann"}},
         )
         self.assertTrue(busy["started_at"])
@@ -346,7 +346,7 @@ class BusyTests(SessionsFixture):
         with self.assertRaises(ApiError) as caught:
             flr_sessions.list_folder(session["id"], OWNER, "v2", "/")
         self.assertEqual((caught.exception.status_code, caught.exception.code), (409, "flr_session_busy"))
-        self.assertIn("busy with a download of sql-01-20261202-010000.tar by ann", caught.exception.message)
+        self.assertIn("busy with a download of sql-01-20261202-010000.tar.gz by ann", caught.exception.message)
         self.assertEqual(caught.exception.details["busy"]["request"], "download")
 
         FakeWorker.hold_archive.set()
