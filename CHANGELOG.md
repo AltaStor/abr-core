@@ -255,6 +255,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A vSphere backup counted the whole disk capacity as read, though a thin or thick disk only had its data read, and
+  a vSphere restore counted the whole capacity as written. A backup now counts what abr-vmdk-tool read, and its live
+  counter follows the data CBT says the disk holds; a restore counts the data its backups hold, and from S3 what it
+  downloads. A Proxmox VE restore now records its read and written bytes too.
 - An ESXi host that belongs to a vCenter cluster was registered on its own by `abr inventory add`, and `inventory
   test` passed it, since the host's own connection never shows its cluster. The server now asks the vCenter that
   manages the host, and refuses a clustered host with `esx_host_in_cluster` naming the cluster; a host whose vCenter

@@ -295,6 +295,22 @@ def _accumulate_tool_sizes(totals: dict[str, Any], stdout: str | None) -> tuple[
     return logical, stored
 
 
+def _disk_data_bytes(node: Any, vm_name: str, snapshot_name: str | None, disk_key: int, capacity: int) -> int:
+    if not disk_key or not snapshot_name:
+        return capacity
+    try:
+        areas = node.query_changed_disk_areas(vm_name, snapshot_name, disk_key, "*")
+    except Exception as exc:
+        logger.info(
+            "Could not ask CBT how much data disk key %s of VM %s holds (%s); its live read counter follows its capacity",
+            disk_key,
+            vm_name,
+            exc,
+        )
+        return capacity
+    return min(sum(int(area.get("length") or 0) for area in areas), capacity) if capacity else 0
+
+
 def _compression_ratio(logical_bytes: Any, stored_bytes: Any) -> float | None:
     """Stored / logical, the ratio abr-vmdk-tool reports: 0.36 means the backup
     occupies 36% of the data it came from. Derived from byte totals rather than
@@ -2473,6 +2489,7 @@ def run_vcenter_backup(
                     # WHOLE disk and therefore need the full-capacity budget.
                     disk_capacity_gb = payload.get("capacity_gb") or disk.get("capacity_gb")
                     full_disk_bytes = capacity_bytes(_disk_size(payload, disk))
+                    full_data_bytes = full_disk_bytes
                     full_disk_timeout_seconds = _disk_timeout_seconds(tool_timeout_seconds, disk_capacity_gb)
                     disk_timeout_seconds = incremental_timeout_seconds(
                         vsphere_transport, tool_timeout_seconds, changed_bytes, full_disk_timeout_seconds
@@ -2570,6 +2587,7 @@ def run_vcenter_backup(
                                 current_disk=datastore_path,
                                 new_disk_detected=new_disk_detected,
                             )
+                            full_data_bytes = _disk_data_bytes(node, vm_name, snapshot_name, disk_key, full_disk_bytes)
                             no_cbt_command = _build_backup_command(
                                 tool_path=tool_path,
                                 backup_name=disk_backup_name,
@@ -2614,8 +2632,8 @@ def run_vcenter_backup(
                                         message_prefix=f"Storing changed blocks for disk {index}/{len(disks)}",
                                         base_read_bytes=base_read_bytes,
                                         # Re-baselining CBT stores the whole disk, so
-                                        # this tick's reads span its full capacity.
-                                        disk_total_bytes=full_disk_bytes,
+                                        # this tick's reads span all the data it holds.
+                                        disk_total_bytes=full_data_bytes,
                                         measure_transferred=measure_transferred,
                                     ),
                                 )
@@ -2807,6 +2825,10 @@ def run_vcenter_backup(
                     disk_logical_bytes, disk_stored_bytes = _accumulate_tool_sizes(
                         tool_sizes, disk_tool_stdout
                     )
+                    if disk_store_mode.startswith("full-"):
+                        total_read_bytes = base_read_bytes + (
+                            disk_logical_bytes if disk_logical_bytes is not None else full_data_bytes
+                        )
                     disk_outputs.append(
                         {
                             "index": index,
@@ -2956,11 +2978,14 @@ def run_vcenter_backup(
                     disk_capacity_gb = payload.get("capacity_gb") or disk.get("capacity_gb")
                     # Bytes read by the disks BEFORE this one -- the baseline the
                     # progress reporter interpolates this disk's reads on top of.
-                    # total_read_bytes only takes this disk's own capacity once
+                    # total_read_bytes only takes this disk's own figure once
                     # the transfer is done, so the interpolated figure never
                     # double-counts and never jumps to the total up front.
                     base_read_bytes = total_read_bytes
                     disk_total_bytes = capacity_bytes(_disk_size(payload, disk))
+                    disk_data_bytes = _disk_data_bytes(
+                        node, vm_name, snapshot_name, int((snapshot_entry or {}).get("key") or 0), disk_total_bytes
+                    )
                     # A full backup moves the whole disk, so its budget scales
                     # with capacity -- a flat 900s killed a healthy 94GB transfer
                     # mid-flight.
@@ -3039,7 +3064,7 @@ def run_vcenter_backup(
                                 progress_span=progress_span,
                                 message_prefix=f"Backing up disk {index}/{len(disks)}",
                                 base_read_bytes=base_read_bytes,
-                                disk_total_bytes=disk_total_bytes,
+                                disk_total_bytes=disk_data_bytes,
                                 measure_transferred=measure_transferred,
                             ),
                         )
@@ -3109,7 +3134,7 @@ def run_vcenter_backup(
                                 progress_span=progress_span,
                                 message_prefix=f"Backing up disk {index}/{len(disks)}",
                                 base_read_bytes=base_read_bytes,
-                                disk_total_bytes=disk_total_bytes,
+                                disk_total_bytes=disk_data_bytes,
                                 measure_transferred=measure_transferred,
                             ),
                         )
@@ -3210,7 +3235,7 @@ def run_vcenter_backup(
                                     progress_span=progress_span,
                                     message_prefix=f"Backing up disk {index}/{len(disks)}",
                                     base_read_bytes=base_read_bytes,
-                                    disk_total_bytes=disk_total_bytes,
+                                    disk_total_bytes=disk_data_bytes,
                                     measure_transferred=measure_transferred,
                                 ),
                             )
@@ -3258,14 +3283,11 @@ def run_vcenter_backup(
                     disk_duration = time.time() - disk_start_time
                     logger.info("Successfully backed up disk %d in %.2f seconds.", index, disk_duration)
 
-                    # Bank this disk's capacity only now that it is actually
-                    # read, so the interpolated per-tick figure above and this
-                    # running total agree instead of the total jumping to the
-                    # disk's full size before a single block moved.
-                    total_read_bytes = base_read_bytes + disk_total_bytes
-
                     disk_logical_bytes, disk_stored_bytes = _accumulate_tool_sizes(
                         tool_sizes, completed.stdout
+                    )
+                    total_read_bytes = base_read_bytes + (
+                        disk_logical_bytes if disk_logical_bytes is not None else disk_data_bytes
                     )
                     disk_outputs.append(
                         {

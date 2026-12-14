@@ -34,6 +34,7 @@ from python.srv.plugins.pve.pve_restore import (
     adapter_targets,
     archive_name,
     build_run_file,
+    chain_bytes,
     disk_chain,
     disk_targets,
     map_lines,
@@ -179,6 +180,16 @@ class ChainTests(unittest.TestCase):
         points, manifests = self.points(CHAIN[:1])
         common, names = qualified_chains({drive: disk_chain(points, manifests, drive) for drive in SIZES})
         self.assertEqual((common, names["scsi0"]), ("pve/web/task-a", ["scsi0"]))
+
+    def test_a_chain_counts_what_its_backups_hold_and_a_disk_without_sizes_counts_its_capacity(self):
+        points, manifests = self.points()
+        for position, manifest in enumerate(manifests):
+            for disk in manifest["disks"]:
+                if disk["drive"] != "efidisk0":
+                    disk.update(logical_bytes=(position + 1) << 20, stored_bytes=(position + 1) << 10)
+        chains = {drive: disk_chain(points, manifests, drive) for drive in SIZES}
+        self.assertEqual(chain_bytes(chains, SIZES, "logical_bytes"), (6 << 20) + (3 << 20) + SIZES["efidisk0"])
+        self.assertEqual(chain_bytes(chains, SIZES, "stored_bytes"), (6 << 10) + (3 << 10) + SIZES["efidisk0"])
 
 
 class GuestConfigTests(unittest.TestCase):
@@ -738,6 +749,22 @@ class SessionTests(unittest.TestCase):
         self.assertIn(f"/run/abr/restore-9002-{point_ctime(BACKUPS['point-c'])}.result.json", cluster.shell_.removed)
         self.assertEqual(self.rescans, ["inv-1"])
         self.assertIn("drive-scsi0: serving a chain of 3 backups at /dev/nbd0", self.messages())
+
+    def test_the_restore_reads_and_writes_what_its_backups_hold(self):
+        for point_id, _task, _modes in CHAIN:
+            path = Path(BACKUPS[point_id]["artifact"]["manifest_path"])
+            manifest = json.loads(path.read_text())
+            for disk in manifest["disks"]:
+                disk.update(logical_bytes=3 << 20, stored_bytes=1 << 20)
+            path.write_text(json.dumps(manifest))
+        outcome = self.run_session(FakeCluster())
+        self.assertEqual((outcome["processed_bytes"], outcome["transferred_bytes"]), (7 << 20, 21 << 20))
+        finalize = [item for item in self.progress if item.get("stage") == "finalize"][-1]
+        self.assertEqual((finalize["processed_bytes"], finalize["transferred_bytes"]), (7 << 20, 21 << 20))
+
+    def test_a_restore_from_backups_without_sizes_counts_the_disk_capacities(self):
+        outcome = self.run_session(FakeCluster())
+        self.assertEqual((outcome["processed_bytes"], outcome["transferred_bytes"]), (sum(SIZES.values()),) * 2)
 
     def test_disks_and_adapters_go_where_the_restore_maps_them(self):
         cluster = FakeCluster()

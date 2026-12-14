@@ -675,9 +675,18 @@ def _resolve_abr_restore_layers(
                 "abr_backup_name": abr_backup_name,
                 "store_mode": "incremental" if store_mode == "incremental" else "full",
                 "source": source,
+                "logical_bytes": disk_entry.get("logical_bytes"),
+                "stored_bytes": disk_entry.get("stored_bytes"),
             }
         )
     return layers
+
+
+def layers_bytes(abr_layers: list[dict[str, Any]], field: str, default: int) -> int:
+    sizes = [layer.get(field) for layer in abr_layers]
+    if not sizes or any(isinstance(size, bool) or not isinstance(size, int) or size < 0 for size in sizes):
+        return default
+    return sum(sizes)
 
 
 def _abr_restore_runs(
@@ -1374,13 +1383,14 @@ def run_vcenter_restore(
                     disk_sent_bytes = int(disk_capacity_gb * 1024**3)
                     disk_read_bytes = 0
                     if abr_layers:
+                        disk_sent_bytes = layers_bytes(abr_layers, "logical_bytes", disk_sent_bytes)
                         if repository_type != "s3":
                             disk_read_bytes = sum(
                                 _abr_backup_files_size_bytes(str(layer["abr_path"]), str(layer["abr_backup_name"]))
                                 for layer in abr_layers
                             )
                         else:
-                            disk_read_bytes = int(disk_capacity_gb * 1024**3)
+                            disk_read_bytes = layers_bytes(abr_layers, "stored_bytes", int(disk_capacity_gb * 1024**3))
                     elif legacy_backup_path is not None:  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
                         try:
                             disk_read_bytes = legacy_backup_path.stat().st_size  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
@@ -1869,13 +1879,14 @@ def run_vcenter_restore(
             # is the full decompressed size written to the datastore.
             sent_bytes = int(capacity_gb * 1024**3)
             if abr_layers:
+                sent_bytes = layers_bytes(abr_layers, "logical_bytes", sent_bytes)
                 if repository_type != "s3":
                     read_bytes = sum(
                         _abr_backup_files_size_bytes(str(layer["abr_path"]), str(layer["abr_backup_name"]))
                         for layer in abr_layers
                     )
                 else:
-                    read_bytes = sent_bytes
+                    read_bytes = layers_bytes(abr_layers, "stored_bytes", int(capacity_gb * 1024**3))
             elif backup_path is not None:  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
                 try:
                     read_bytes = backup_path.stat().st_size  # noqa: F821  # pyright: ignore[reportUndefinedVariable]

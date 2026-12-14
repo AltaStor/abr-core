@@ -465,6 +465,10 @@ def abr_artifact_path(command: list[str]) -> pathlib.Path:
     return pathlib.Path(folder) / name
 
 
+def _parent_change_queries() -> list[dict[str, object]]:
+    return [query for query in FakeVCenterNode.changed_area_queries if query["change_id"] != "*"]
+
+
 def _written_manifest(result: dict) -> dict:
     """The manifest a backup session wrote, as the catalog keeps it: no manifest.json is written."""
     from python.srv.services import session_manifests
@@ -3955,6 +3959,67 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(FakeVCenterNode.snapshots_created, ["demo-vm-snapshot"])
         self.assertEqual(FakeVCenterNode.snapshots_removed, ["demo-vm-snapshot"])
 
+    def _full_backup_read_counters(self, raw: int | None) -> tuple[dict, list[int]]:
+        self._register_vcenter_hypervisor()
+        live: list[int] = []
+
+        def keep(update: dict) -> None:
+            if update.get("stage") == "transfer" and str(update.get("message") or "").endswith("%"):
+                live.append(int(update["processed_bytes"]))
+
+        def fake_run(command: list[str], **kwargs) -> FakeCompletedProcess:
+            if "backup" not in command:
+                return FakeCompletedProcess(returncode=0, stdout="ok")
+            kwargs["on_progress"](50, 0)
+            sizes = {"status": "ok", "raw_data_size": raw, "stored_data_size": raw // 2} if raw is not None else {}
+            return FakeCompletedProcess(returncode=0, stdout=TOOL_PROGRESS + json.dumps(sizes))
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            task = {
+                "id": "task-read-counters",
+                "status": "queued",
+                "task_type": "backup",
+                "hypervisor_id": "hv-vc",
+                "resource_type": "virtual_machine",
+                "resource_external_id": "vm-uuid-1",
+                "parameters": {"destination_dir": temp_dir, "tool_path": EXISTING_TOOL_PATH},
+            }
+            with (
+                patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": types.SimpleNamespace(VCenterNode=FakeVCenterNode)}),
+                patch("python.srv.plugins.vcenter.vcenter_backup.run_capped", side_effect=fake_run),
+            ):
+                result = run_task(task, progress_callback=keep)
+        return result, live
+
+    def test_a_full_backup_reads_what_the_tool_read_rather_than_the_disk_capacity(self) -> None:
+        gib = 1024**3
+        data = [{"offset": 0, "length": 2 * gib}, {"offset": 10 * gib, "length": gib}]
+
+        with patch.object(FakeVCenterNode, "query_changed_disk_areas", lambda self, vm, snapshot, key, change_id: data):
+            result, live = self._full_backup_read_counters(3 * gib - 4096)
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["result"]["processed_bytes"], 3 * gib - 4096)
+        self.assertEqual(result["result"]["transferred_bytes"], (3 * gib - 4096) // 2)
+        self.assertEqual(live, [int(1.5 * gib)])
+
+    def test_a_full_backup_cbt_cannot_size_counts_its_capacity_live_and_the_tool_figure_at_the_end(self) -> None:
+        gib = 1024**3
+        FakeVCenterNode.raise_on_query_changed_disk_areas = RuntimeError("CBT is off")
+        self.addCleanup(setattr, FakeVCenterNode, "raise_on_query_changed_disk_areas", None)
+
+        result, live = self._full_backup_read_counters(gib)
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(live, [20 * gib])
+        self.assertEqual(result["result"]["processed_bytes"], gib)
+
+    def test_a_full_backup_whose_tool_reports_no_sizes_counts_what_cbt_says_the_disk_holds(self) -> None:
+        result, _live = self._full_backup_read_counters(None)
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["result"]["processed_bytes"], 8192)
+
     def test_progress_reporter_emits_live_byte_counters(self) -> None:
         from python.srv.plugins.vcenter.vcenter_backup import _disk_tool_progress_reporter
 
@@ -5981,6 +6046,101 @@ class TaskExecutorTests(unittest.TestCase):
         for earlier, later in zip(progress_events, progress_events[1:]):
             self.assertLessEqual(earlier, later, f"progress regressed somewhere in {progress_events}")
 
+    def _two_layer_restore_counters(self, sizes: list[dict[str, int]]) -> tuple[dict, list[int]]:
+        self._register_vcenter_hypervisor()
+        RESOURCES_BY_HV["hv-vc"] = {
+            ("virtual_machine", "vm-uuid-1"): {
+                "resource_type": "virtual_machine",
+                "external_id": "vm-uuid-1",
+                "name": "demo-vm",
+                "payload": {},
+            }
+        }
+        sent: list[int] = []
+
+        def keep(update: dict) -> None:
+            if update.get("stage") == "transfer" and update.get("transferred_bytes") is not None:
+                sent.append(int(update["transferred_bytes"]))
+
+        def fake_run(command: list[str], **kwargs) -> FakeCompletedProcess:
+            kwargs["on_progress"](50, 0)
+            kwargs["on_progress"](100, 0)
+            return FakeCompletedProcess(returncode=0, stdout="ok")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manifests = []
+            for name, mode, layer_sizes in zip(("full", "diff"), ("full", "incremental"), sizes):
+                root = pathlib.Path(temp_dir) / name
+                root.mkdir()
+                manifest = root / "manifest.json"
+                disk = {
+                    "index": 1,
+                    "disk_label": "Hard disk 1",
+                    "datastore_path": "[datastore1] demo-vm/demo-vm.vmdk",
+                    "destination_path": "",
+                    "abr_path": str(root),
+                    "abr_backup_name": "01-demo-vm.vmdk",
+                    "storage_mode": "local",
+                    "store_mode": mode,
+                    "source_disk_type_code": 5,
+                    "source_disk_type_name": "vmfs_flat",
+                    "capacity_gb": 16,
+                    **layer_sizes,
+                }
+                manifest.write_text(
+                    json.dumps(
+                        {
+                            "backup_mode": "full" if mode == "full" else "differential",
+                            "vm_name": "demo-vm",
+                            "vm_config": {"guest_id": "ubuntu64Guest", "num_cpu": 2, "memory_mb": 4096, "network_adapters": []},
+                            "disks": [disk],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                manifests.append(manifest)
+            self._register_backup_point("point-full-sizes", manifests[0])
+            self._register_backup_point("point-diff-sizes", manifests[1], parent_point_id="point-full-sizes")
+            task = {
+                "id": "task-vcenter-restore-sizes",
+                "status": "queued",
+                "task_type": "restore",
+                "hypervisor_id": "hv-vc",
+                "resource_type": "virtual_machine",
+                "resource_external_id": "vm-uuid-1",
+                "parameters": {
+                    "manifest_path": str(manifests[1]),
+                    "point_id": "point-diff-sizes",
+                    "target_vm_name": "demo-vm-restored",
+                    "target_host_name": "esx-dst.local",
+                    "target_datastore_name": "datastore2",
+                    "tool_path": EXISTING_TOOL_PATH,
+                },
+            }
+            with (
+                patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": types.SimpleNamespace(VCenterNode=FakeVCenterNode)}),
+                patch("python.srv.plugins.vcenter.vcenter_restore.run_capped", side_effect=fake_run),
+            ):
+                result = run_task(task, progress_callback=keep)
+        return result, sent
+
+    def test_vcenter_restore_counts_the_data_its_layers_hold_rather_than_the_disk_capacity(self) -> None:
+        mib = 1024**2
+        result, sent = self._two_layer_restore_counters(
+            [{"logical_bytes": 256 * mib, "stored_bytes": 90 * mib}, {"logical_bytes": 16 * mib, "stored_bytes": 4 * mib}]
+        )
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["result"]["transferred_bytes"], 272 * mib)
+        self.assertTrue(sent)
+        self.assertLessEqual(max(sent), 272 * mib)
+
+    def test_vcenter_restore_from_points_without_recorded_sizes_counts_the_disk_capacity(self) -> None:
+        result, _sent = self._two_layer_restore_counters([{}, {"logical_bytes": 16 * 1024**2}])
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["result"]["transferred_bytes"], 16 * 1024**3)
+
     def test_vcenter_vm_restore_defaults_host_and_datastore_from_manifest(self) -> None:
         HYPERVISORS["hv-vc"] = {
             "id": "hv-vc",
@@ -7548,12 +7708,13 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(len(recorded_commands), 1)
         self.assertEqual(payload["resolved_backup_type"], "ActiveFull")
         self.assertEqual(payload["resolved_backup_reason"], "IncrementalFallbackToFull")
+        self.assertEqual(payload["processed_bytes"], 8192)
 
         command = recorded_commands[0]
 
         self.assertEqual(command[1], "backup")
         self.assertNotIn("--type", command)
-        self.assertEqual(FakeVCenterNode.changed_area_queries, [])
+        self.assertEqual(_parent_change_queries(), [])
         self._assert_abr_mode_file(command)
 
     def test_vcenter_incremental_backup_falls_back_to_full_when_disk_capacity_changed(self) -> None:
@@ -7655,7 +7816,7 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(payload["resolved_backup_type"], "ActiveFull")
         self.assertEqual(payload["resolved_backup_reason"], "VmConfigurationChanged")
 
-        self.assertEqual(FakeVCenterNode.changed_area_queries, [])
+        self.assertEqual(_parent_change_queries(), [])
 
         command = recorded_commands[0]
         # A full backup is the absence of --type incremental.
@@ -8983,7 +9144,7 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertNotIn("store_mode", payload["disks"][0])
         self.assertEqual(payload["resolved_backup_type"], "ActiveFull")
         self.assertEqual(payload["resolved_backup_reason"], "VmConfigurationChanged")
-        self.assertEqual(FakeVCenterNode.changed_area_queries, [])
+        self.assertEqual(_parent_change_queries(), [])
 
         command = recorded_commands[0]
         # A full backup is the absence of --type incremental.
@@ -9288,7 +9449,7 @@ class TaskExecutorTests(unittest.TestCase):
 
         self.assertEqual(command[1], "backup")
         self.assertNotIn("--type", command)
-        self.assertEqual(len(FakeVCenterNode.changed_area_queries), 1)
+        self.assertEqual(len(_parent_change_queries()), 1)
         self._assert_abr_mode_file(command)
         self.assertEqual(FakeVCenterNode.snapshots_removed, ["demo-vm-snapshot"])
 

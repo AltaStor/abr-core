@@ -162,11 +162,22 @@ def disk_chain(points: list[dict[str, Any]], manifests: list[dict[str, Any]], dr
             "abr_path": str(entry["abr_path"]),
             "abr_backup_name": str(entry["abr_backup_name"]),
             "store_mode": str(entry.get("store_mode") or ""),
+            "logical_bytes": entry.get("logical_bytes"),
+            "stored_bytes": entry.get("stored_bytes"),
         }
         layers = [layer] if starts_disk_chain(entry) else [*layers, layer]
     if not layers or not starts_disk_chain({"store_mode": layers[0]["store_mode"]}):
         raise PveRestoreError(f"The restore point's chain holds no full backup of disk {drive} to start from")
     return layers
+
+
+def chain_bytes(chains: dict[str, list[dict[str, Any]]], capacities: dict[str, int], field: str) -> int:
+    total = 0
+    for drive, layers in chains.items():
+        sizes = [layer.get(field) for layer in layers]
+        known = bool(sizes) and all(isinstance(size, int) and not isinstance(size, bool) and size >= 0 for size in sizes)
+        total += sum(sizes) if known else capacities.get(drive, 0)
+    return total
 
 
 def qualified_chains(chains: dict[str, list[dict[str, Any]]]) -> tuple[str, dict[str, list[str]]]:
@@ -1373,7 +1384,11 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
             + (f", {len(warnings)} warning(s)" if warnings else "")
         )
         logger.info("Session %s: %s", task_id, summary)
-        emit("finalize", 98, summary, processed_bytes=total_bytes)
+        restored_chains = {disk["drive"]: chains[disk["drive"]] for disk in disks}
+        capacities = {disk["drive"]: int(disk.get("capacity_bytes") or 0) for disk in disks}
+        read_bytes = chain_bytes(restored_chains, capacities, "stored_bytes")
+        written_bytes = chain_bytes(restored_chains, capacities, "logical_bytes")
+        emit("finalize", 98, summary, processed_bytes=read_bytes, transferred_bytes=written_bytes)
         return {
             "operation": "restore",
             "worker_mode": WORKER_MODE,
@@ -1402,7 +1417,8 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
             ],
             "power_on": power_on,
             "power_state": power_state,
-            "processed_bytes": total_bytes,
+            "processed_bytes": read_bytes,
+            "transferred_bytes": written_bytes,
             "pve_run": run_state,
             "duration_seconds": round(duration, 3),
             "warnings": warnings,
