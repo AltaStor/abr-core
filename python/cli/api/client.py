@@ -149,6 +149,30 @@ class AltaStorApiClient:
         finally:
             response.close()
 
+    @contextmanager
+    def post_stream(self, path: str, *, json: Any = None, timeout: int | None = None) -> Iterator[requests.Response]:
+        """POSTs json to path and yields the response before its body is read, for a download that the request's body
+        describes, such as one that needs a password. An error answer raises as any other request's does."""
+        response = requests.request(
+            "POST",
+            f"{self.base_url}/{path.lstrip('/')}",
+            json=json,
+            headers=self._headers(),
+            timeout=timeout or self.timeout,
+            verify=self.verify,
+            stream=True,
+        )
+        try:
+            self._check_api_version(response)
+            if response.status_code >= 400:
+                response.content  # noqa: B018 - read the error body before the response closes
+            response.raise_for_status()
+            if response.raw is not None:
+                response.raw.decode_content = True
+            yield response
+        finally:
+            response.close()
+
     def get(
         self, path: str, params: dict[str, Any] | None = None, timeout: int | None = None, *, refresh: bool = False
     ) -> Any:

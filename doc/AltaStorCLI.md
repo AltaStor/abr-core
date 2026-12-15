@@ -113,6 +113,7 @@ abr
 ├─ repo 
 ├─ inventory 
 ├─ job 
+├─ inventory-backup 
 ├─ session 
 ├─ backup 
 ├─ restore 
@@ -900,9 +901,21 @@ abr job create-config-backup --name "Catalog-hourly" --repo-id <repo-id> --sched
 
 The password the backups are encrypted with comes from ABR_EXPORT_PASSWORD, or is asked for twice, and must be at least 8 characters. The archive holds the credentials and encryption keys of the catalog, protected by this password only. The server keeps it encrypted with its credential key and never shows it; abr job edit --set-password gives it again. A run stores the backup in each repository: a repository that does not take it is named in the session's warnings while the others still get theirs, and the session fails only when none took it. abr job info shows the repositories and the outcome per repository of the last run; with --output json they are in config_backup. abr job start runs the job at once; it takes no --full or --synthetic. abr job edit takes --repo or --repo-id, once for each repository, which together replace the list, --set-password, the schedule, --enabled/--disabled and --description, and refuses the settings of backup jobs. Creating a config-backup job needs system.export (Administrator), and changing one needs it besides job.edit, since the job writes the whole catalog under its password; job create-copy does not copy it. A repository used by a config-backup job cannot be removed until the job no longer names it. API: POST /api/v1/jobs/config-backup with {"name", "repos" or "repo_ids", "password", "schedule"}. 
 
+abr job create-inventory-backup 
+
+Description: Create an inventory-backup job, which backs up the configuration of a Proxmox VE cluster, the inventory it names. Each run collects, through the ABR node helper of each node, the cluster part from a quorate node (the cluster's database copied safely and recovered on the server, the files of /etc/pve and the corosync key and configuration) and a node part from every node (its allowlisted files, such as /etc/hosts, /etc/network/interfaces and the SSH host keys, and a report of its storage and hardware). It seals them in one encrypted archive and stores it in the root of each of its repositories as the metadata object abr-inventory-<inventory ID>-<UTC time>, next to the VM backups. A node that does not answer makes the backup partial and is named in the session's warnings; without the cluster part there is no backup. 
+
+abr job create-inventory-backup --name <name> (--inventory <name> | --inventory-id <id>) [--repo <name> ...] [--repo-id <id> ...] [--keep <1..3650>] [--recovery-key] [--schedule <daily|weekly|monthly|periodic>] [--time <HH:MM>] [--days <mon,tue,...>] [--day-of-month <1..31>] [--every <15m|1h|6h|1d>] [--enabled | --disabled] [--description <text>] 
+
+Examples: 
+abr job create-inventory-backup --name "PVE-config" --inventory "PVE-Lab" 
+abr job create-inventory-backup --name "PVE-config" --inventory "PVE-Lab" --repo "SMB-Main" --repo "S3-Offsite" --keep 30 --recovery-key --schedule daily --time 01:30 
+
+Without --repo or --repo-id the backups go into the repositories of the inventory's backup jobs, and the job is refused when the inventory has none. Without --schedule the job runs daily at 02:00. Each repository keeps the newest --keep backups of the inventory (14 by default); an older one still under S3 Object Lock stays until its hold ends and goes on a later run, and a backup newer than the one just made is never removed. In an S3 repository with Object Lock every backup is held for the repository's retention, as its VM backups are, and a refused hold fails the backup for that repository. The password the backups are encrypted with comes from ABR_INVENTORY_BACKUP_PASSWORD, or is asked for twice, and must be at least 8 characters; the server keeps it encrypted with its credential key and never shows it. --recovery-key makes a second secret, abrk1-..., which is printed once after the job and opens every backup the job makes from then on; the server keeps only its public half, so keep the key apart from the password, where a lost backup server does not take it with it. abr job info shows the inventory, the repositories, whether a recovery key is in use, the number kept and the outcome per repository of the last run; with --output json they are in inventory_backup. abr job start runs the job at once; it takes no --full or --synthetic. abr job edit takes --repo or --repo-id, which together replace the list, --set-password, --keep, --new-recovery-key (a new key, printed once, for the backups from then on) and --no-recovery-key, the schedule, --enabled/--disabled and --description; the inventory does not change. A backup keeps the password and recovery key it was made with. Creating an inventory-backup job needs inventory_backup.open besides job.create (Administrator), and changing one needs it besides job.edit; job create-copy does not copy it. API: POST /api/v1/jobs/inventory-backup with {"name", "inventory" or "inventory_id", "repos" or "repo_ids", "password", "keep", "recovery_key", "schedule"}; the answer holds new_recovery_key when recovery_key is true. 
+
 abr job list 
 
-Description: Show all configured jobs, including inventory, repository, VM count, schedule summary, schedule state, and run timestamps when available. STATE is disabled for a disabled job, whatever schedules it has; for an enabled one it is enabled when it has a regular schedule and manual when it has none (a full schedule still starts it when due). LAST RESULT is how the job's last run went over all of its VMs: Success, Warning, Stopped or Failed, with the number of VMs affected, or Running while any VM is still being backed up. It is empty for a job that has not run since the server was upgraded to report it. TYPE is backup, backup-copy, replication or config-backup; a backup copy job has no inventory of its own, a replication job shows its target environment, and a config-backup job its first repository. 
+Description: Show all configured jobs, including inventory, repository, VM count, schedule summary, schedule state, and run timestamps when available. STATE is disabled for a disabled job, whatever schedules it has; for an enabled one it is enabled when it has a regular schedule and manual when it has none (a full schedule still starts it when due). LAST RESULT is how the job's last run went over all of its VMs: Success, Warning, Stopped or Failed, with the number of VMs affected, or Running while any VM is still being backed up. It is empty for a job that has not run since the server was upgraded to report it. TYPE is backup, backup-copy, replication, config-backup or inventory-backup; a backup copy job has no inventory of its own, a replication job shows its target environment, a config-backup job its first repository, and an inventory-backup job its inventory and first repository. 
 
 abr job list [--output json] 
 
@@ -927,6 +940,8 @@ abr job edit --name <name> [--vm <vm> ... | --vms "<vm1,vm2,...>"] [--repository
 A backup copy job takes the options of job create-backup-copy as well: --mode, --source-job, --source-job-id, --source-repo, --source-repo-id (each replaces that list; none empties it), --run-after-job (none clears it), --copy-window (replaces the rules; none means any time), --retry-count, --retry-interval and --all-vms (copy every VM of the sources again). They are refused on a backup job, and --inventory, --on-quiesce-failure and --guest-consistency on a backup copy job, with the reason. 
 
 A replication job takes the options of job create-replication. Until its replica is created all of them may change. Once it exists, the job's name, description, schedule, --enabled/--disabled, --run-after-source and --replica-name may still change; the source job and VM, the target environment, host, datastore, network mapping and start restore point are refused with 422 replication_setting_locked ("Cannot be changed after the replica is created. Create a new Replication Job instead."), while giving the value they already have passes. A new --replica-name renames the replica VM on the next run (abr job info shows it as pending_rename until then; on VMware the VM's folder keeps its old name); it is refused when a VM of that name is already on the target, and when such a VM appears before the run, the run keeps the old name, warns, and tries again next time. 
+
+An inventory-backup job takes --repo and --repo-id, each once for every repository, which together replace its list, --set-password (from ABR_INVENTORY_BACKUP_PASSWORD or asked for twice), --keep, --new-recovery-key and --no-recovery-key, besides the schedule, --enabled/--disabled and --description; the settings of other jobs are refused, and --keep or a recovery key option on another job is refused too. Changing one needs inventory_backup.open besides job.edit. A new recovery key is printed once after the job. 
 
 --set-encryption takes the key as job create does: from ABR_ENCRYPTION_KEY, or prompted for (twice) when it is not set, or with --encryption-key. A new key must be at least 12 characters, mix at least 3 of lowercase letters, uppercase letters, digits and symbols, and not start or end with a space - the rule of the Web UI, checked by the server for every client; a key the job already has is taken again as it is. On a job without encryption it turns encryption on. On an encrypted job a different key becomes the job's new key for the backups that follow (key rotation): the earlier backups keep the key they were written with and restore with it, and giving the current key again changes nothing. With no key in the environment and no terminal to prompt on, the key is read once from standard input, without a prompt or a confirmation; with nothing there the command fails with the error alone instead of leaving the key as it was. --reset-encryption turns encryption off for the backups that follow. The job keeps the keys it used, so its earlier encrypted backups still restore without a key typed by hand; a key given when encryption is turned on again gets a key ID of its own (a key the job used before gets its old ID back), so no two keys ever share an ID. 
 
@@ -973,6 +988,64 @@ Notes:
 • Priority notice: If the current day matches both synthetic and active targets in the job parameters, Active Full always takes priority. 
 • Repository capability notice: If today is a job-designated Synthetic Full day, but the target repository does not natively support synthesis, the engine transparently escalates the run execution to an Active Full. nfs repositories are in that group; local, smb and s3 all merge natively. 
 • --wait follows the started session's real progress (abr-vmdk-tool's own percent per disk) on stderr as a live bar until it finishes, then prints the final session state; stdout stays clean for scripting either way. When the sessions it starts are all for one VM (the incremental and the synthetic full of a Synthetic Full day), --wait follows them in order and stops at the first one that does not complete. If the job starts sessions for more than one VM, --wait refuses to guess which one to follow and instead prints all of their session IDs so you can watch each with `abr session info --id <id> --watch`. Without --wait, the command returns immediately with the queued session(s), same as before this flag existed. If the followed session does not end completed (failed/stopped/canceled), the command exits with the same non-zero code used elsewhere for an unhealthy state, so `abr job start --wait || alert ...` reacts to the run's real outcome instead of always seeing exit 0. 
+
+INVENTORY BACKUP COMMANDS 
+
+The backups of inventory-backup jobs (abr job create-inventory-backup), read on the backup server from the repositories; no node is needed. A backup is named as list shows it, abr-inventory-<inventory ID>-<UTC time>, with the repository it is in (--repo or --repo-id; without them the first repository that holds it, by name, and the command says where else it is), or found as the newest backup of an inventory with --inventory or --inventory-id instead of --name. A job stores the same backup in each of its repositories under the same name. 
+
+Opening a backup takes --password: the password of the job that made it, or its recovery key, from ABR_INVENTORY_BACKUP_PASSWORD or a prompt. Without --password the server tries the passwords of its own inventory-backup jobs of the inventory, so the backups of this server open without it; a backup made before the job's password changed, or by another server, needs its own (422 wrong_password, or 422 password_required when the server has no job of the inventory). list and show need inventory_backup.view; verify, files, extract and diff need inventory_backup.open (Administrator). The server opens a backup in a private folder that it removes after each request; passwords and file content never go to its logs, and the audit log names the backup with the password masked. 
+
+abr inventory-backup list 
+
+Description: List the inventory backups in the root of every repository, or of the one named, newest first: the time, the inventory, the cluster and its nodes, whether the backup is partial, its size, the server that made it (this, or its server ID), the repository and the name. The details come from each backup's envelope, which is in clear and holds no secret; the server reads an envelope once and keeps it, since a stored backup never changes. --brief lists from the objects' names alone. A repository that cannot be listed is named in a warning and the others are listed. --inventory-id also lists the backups of an inventory the catalog no longer holds. 
+
+abr inventory-backup list [--inventory <name> | --inventory-id <id>] [--repo <name> | --repo-id <id>] [--brief] [--output json] 
+
+API: GET /api/v1/inventory-backups?inventory=&inventory_id=&repo=&repo_id=&details=; the answer has items and repositories, each with status ok and its number of backups, or unavailable and why. 
+
+abr inventory-backup show 
+
+Description: Show what the envelope of one backup says: the inventory's name when the backup was made and its name in the catalog now, the platform and its version, the version and ID of the server that made it, the cluster and node names, the parts (cluster, and nodes/<name> for each node that answered), the counts and sizes, whether it is partial, and the secrets that open it (password, recovery_key). Node addresses are not in the envelope. 
+
+abr inventory-backup show (--name <backup> | --inventory <name> | --inventory-id <id>) [--repo <name> | --repo-id <id>] [--output json] 
+
+API: GET /api/v1/inventory-backups/{repository_id}/{name}; 404 inventory_backup_not_found when the repository does not hold it. 
+
+abr inventory-backup verify 
+
+Description: Open a backup, check every file and link against its manifest (size and SHA-256), compare the envelope with the manifest, and let the platform check its own parts: for Proxmox VE, that the database copy opens, passes its integrity check and agrees with the files of /etc/pve. It prints the files, links and bytes that match, and the warnings of the run that made the backup. It exits 6 when the backup is damaged (result damaged) or the platform's check found a problem (result problems). 
+
+abr inventory-backup verify (--name <backup> | --inventory <name> | --inventory-id <id>) [--repo <name> | --repo-id <id>] [--password] [--output json] 
+
+API: POST /api/v1/inventory-backups/{repository_id}/{name}/verify with {"password"}; result is ok, problems or damaged, and opened_with says what opened it: password, recovery_key, or job_password. 
+
+abr inventory-backup files 
+
+Description: List the files of a backup, all or those under --path (repeat for more), with their sizes, modes, owners, whether a restore copies them back (restore) or keeps them for reference (reference), and SECRET for the ones that hold secrets: the database copy, /etc/pve/priv, the corosync key, keys and keyrings, root's private SSH keys, iSCSI and mail relay credentials. A path is a member's name as files shows it, such as cluster/pve or nodes/pve1/files/etc; a path that selects nothing is refused. With --output json the answer also holds what the manifest records beside the files: the cluster, the outcome of each node, the versions and the files a node skipped. 
+
+abr inventory-backup files (--name <backup> | --inventory <name> | --inventory-id <id>) [--repo <name> | --repo-id <id>] [--password] [--path <member> ...] [--output json] 
+
+API: POST /api/v1/inventory-backups/{repository_id}/{name}/files with {"password", "paths"}. 
+
+abr inventory-backup extract 
+
+Description: Download the files of a backup, all or those under --path, and unpack them into a folder (--target, made with mode 700 when it is not there) or keep them as the tar.gz the server sends (--archive, written with mode 600; --force replaces a file that exists). Files keep the modes and owners the backup recorded, without set-user-id, set-group-id or sticky bits, and links stay links; unpacking with --target also takes away write access for the group and others, and the files belong to the user who runs the command. Unpacking keeps everything inside the folder: a name or link that leads out of it, such as the link root/.ssh/authorized_keys -> /etc/pve/priv/authorized_keys of a node, is left out and named; the tar from --archive holds it. The files hold the cluster's keys: keep them where only root reads them. The server makes the tar in a private folder and removes it once it is sent. 
+
+abr inventory-backup extract (--name <backup> | --inventory <name> | --inventory-id <id>) [--repo <name> | --repo-id <id>] [--password] [--path <member> ...] (--target <folder> | --archive <file> [--force]) [--output json] 
+
+Examples: 
+abr inventory-backup extract --inventory "PVE-Lab" --target /root/pve-config 
+abr inventory-backup extract --inventory "PVE-Lab" --path nodes/pve1 --archive pve1.tar.gz 
+
+API: POST /api/v1/inventory-backups/{repository_id}/{name}/extract with {"password", "paths"}; the answer is application/gzip. 
+
+abr inventory-backup diff 
+
+Description: Compare a backup with another, from the older to the newer, whichever is named first: the files added, removed and changed, and how many are the same. --with names the other backup (default the newest backup of the same inventory before this one in the same repository, 422 no_earlier_backup when there is none), --with-repo or --with-repo-id its repository, and --with-password its secret when it differs. For a file that holds secrets the comparison says only what changed about it (content, mode, owner), never its size or content; for a text file that holds none it shows the changed lines, up to 400 a file and 5000 in all, unless --no-content. A file larger than 1 MiB is compared by its checksum. 
+
+abr inventory-backup diff (--name <backup> | --inventory <name> | --inventory-id <id>) [--repo <name> | --repo-id <id>] [--password] [--with <backup>] [--with-repo <name> | --with-repo-id <id>] [--with-password] [--no-content] [--output json] 
+
+API: POST /api/v1/inventory-backups/{repository_id}/{name}/diff with {"password", "other", "other_repository_id", "other_password", "content"}; the answer has from, to, added, removed, changed and unchanged. 
 
 SESSION COMMANDS 
 

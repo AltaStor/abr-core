@@ -81,7 +81,7 @@ class ConfigBackupJobCliTests(test_rbac_cli.CliApiCase):
         code, err = self.cli(NEW_PASSWORD, "job", "edit", "--name", "nightly", "--set-password")
 
         self.assertNotEqual(code, 0)
-        self.assertIn("--set-password applies to config-backup jobs only", err)
+        self.assertIn("--set-password applies to config-backup and inventory-backup jobs only", err)
 
 
 class ExportIntoARepositoryCliTests(test_rbac_cli.CliApiCase):
