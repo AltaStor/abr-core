@@ -255,6 +255,12 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- When the server was killed or crashed during a Hyper-V backup, abr-vhdx-tool went on writing on the host, the
+  restarted server tried once to remove the session's files while the tool still held them, and the whole copied disk
+  stayed in the repository with no restore point, while the session said its partial output was discarded. The
+  restarted server now ends that tool run on the inventory's nodes, removes the session folder with retries, says
+  that the output is being removed until it is gone, and names the folder it still cannot remove, which the next
+  backup of the job then removes.
 - When the ESXi host of a vSphere backup stopped answering, the backup failed, but its session ran on for about 20 more
   minutes while each cleanup call to the lost host waited out the network's own limits, still saying it waited for the
   connection. The server now gives a vSphere host 10 s to accept a connection and 30 s to acknowledge what it was sent

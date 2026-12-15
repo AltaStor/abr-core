@@ -195,7 +195,13 @@ stopped run leaves no disk image in the repository: a stop ends abr-vhdx-tool
 on the host, then the session's folder is removed, retried for up to
 `ALTASTOR_HYPERV_DISCARD_RETRY_SECONDS` while the host lets go of its files. A
 folder that still cannot be removed is named in the session's message, and the
-next backup of the job removes it. A failed run keeps the
+next backup of the job removes it. The same holds when the server stops or
+crashes during a backup: when it starts again it ends the abr-vhdx-tool run of
+that session on every node of the inventory, then removes the checkpoint and the
+session's folder the same way. Until then the session says that what it had
+written is being removed. A folder still held by then, or one on a share that is
+not mounted yet, is named in the session's message with the reason and left to
+the next backup of the job. A failed run keeps the
 previous backup's reference point, so the next incremental still has its
 position. If the checkpoint cannot be turned into a reference point, it is
 removed instead, and the next backup is a full one.

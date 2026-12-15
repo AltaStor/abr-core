@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import threading
+import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -25,6 +27,7 @@ from python.srv.core.mongo_db_wrapper import (
     persist_repository,
     persist_task,
 )
+from python.srv.core.server_defaults import env_int
 from python.srv.core.storage_tool import (
     extract_s3_config,
     immutability_is_enabled,
@@ -32,6 +35,7 @@ from python.srv.core.storage_tool import (
     join_s3_prefix,
     list_disk_tool_backups,
     remove_disk_tool_backup,
+    remove_empty_parents,
     repository_cache_root,
     with_smb_type,
 )
@@ -1196,6 +1200,166 @@ def _queue_again(record: dict[str, Any]) -> None:
     logger.warning("Task %s was following a PVE task when the server last stopped; it runs again.", record.get("id"))
 
 
+INTERRUPTED = "The server stopped while this task was running, so it was abandoned"
+INTERRUPTED_DISCARDED = f"{INTERRUPTED}; any partial output it had written was discarded"
+
+
+def _hyperv_backup_inventory(task: dict[str, Any]) -> dict[str, Any] | None:
+    if str(task.get("task_type") or "") != "backup":
+        return None
+    hypervisor = HYPERVISORS.get(str(task.get("hypervisor_id") or ""))
+    if isinstance(hypervisor, dict) and hypervisor.get("kind") == "hyper-v":
+        return hypervisor
+    return None
+
+
+def _interrupted_message(task: dict[str, Any]) -> str:
+    if _hyperv_backup_inventory(task) is None or _task_output_is_registered(str(task.get("id") or "")):
+        return INTERRUPTED_DISCARDED
+    return f"{INTERRUPTED}; what it had written is being removed"
+
+
+def _note_interrupted_outcome(
+    task_id: str,
+    message: str | None = None,
+    *,
+    log: tuple[str, str] | None = None,
+    left: dict[str, Any] | None = None,
+) -> None:
+    def change(record: dict[str, Any]) -> None:
+        result = dict(record.get("result") if isinstance(record.get("result"), dict) else {})
+        if message:
+            result["message"] = message
+        if left is not None:
+            result["left_session_data"] = left
+            warnings = record.get("warnings") if isinstance(record.get("warnings"), list) else []
+            record["warnings"] = [*warnings, {"code": "session_data_left", "message": message, "path": left["path"]}]
+        record["result"] = result
+        if log is not None:
+            session_records._append_task_log(record, level=log[0], message=log[1], component="engine")
+
+    _update_finished_task(task_id, change)
+
+
+def _end_session_tool(task_id: str, hypervisor: dict[str, Any]) -> tuple[list[str], list[str]]:
+    from python.srv.plugins import build_hypervisor_plugin
+
+    stopped: list[str] = []
+    unreached: list[str] = []
+    with build_hypervisor_plugin(hypervisor) as node:
+        for name in node.nodes:
+            try:
+                stopped.extend(f"{item} on {name}" for item in node.stop_disk_tool(name, [task_id]))
+            except Exception as exc:
+                logger.warning("Could not look for abr-vhdx-tool of interrupted task %s on %s: %s", task_id, name, exc)
+                unreached.append(f"{name} ({str(exc).rstrip('. ') or type(exc).__name__})")
+    return stopped, unreached
+
+
+SESSION_FOLDER_RETRY_PAUSE_SECONDS = 2
+
+
+def _repository_root(repository: dict[str, Any]) -> Path:
+    return Path(str(repository.get("path") or "")).expanduser().resolve()
+
+
+def _inside_repository(repository: dict[str, Any], folder: Path) -> bool:
+    return _repository_root(repository) in folder.resolve().parents
+
+
+REPOSITORY_CATALOG_FOLDER = ".abr-catalog"
+
+
+def _unreachable_repository(repository: dict[str, Any]) -> str:
+    root = _repository_root(repository)
+    if (root / REPOSITORY_CATALOG_FOLDER).is_dir():
+        return ""
+    return f"{root} has no {REPOSITORY_CATALOG_FOLDER} folder, so the repository's share may not be mounted there"
+
+
+def _remove_session_folder(repository: dict[str, Any], folder: Path) -> str:
+    root = _repository_root(repository)
+    deadline = time.monotonic() + env_int("ALTASTOR_HYPERV_DISCARD_RETRY_SECONDS", minimum=0)
+    while True:
+        try:
+            shutil.rmtree(folder)
+            break
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            reason = f"{exc.strerror} ({exc.filename})" if exc.strerror and exc.filename else str(exc)
+        if time.monotonic() >= deadline:
+            return reason
+        time.sleep(SESSION_FOLDER_RETRY_PAUSE_SECONDS)
+    remove_empty_parents(folder.parent, below=root)
+    return ""
+
+
+def _end_interrupted_hyperv_tool(task: dict[str, Any], hypervisor: dict[str, Any]) -> None:
+    task_id = str(task.get("id") or "")
+    try:
+        stopped, unreached = _end_session_tool(task_id, hypervisor)
+    except Exception as exc:
+        logger.warning("Could not reach the Hyper-V hosts of interrupted task %s to end its abr-vhdx-tool: %s", task_id, exc)
+        reason = str(exc).rstrip(". ") or type(exc).__name__
+        _note_interrupted_outcome(
+            task_id, log=("warn", f"Could not reach the Hyper-V hosts to end abr-vhdx-tool of this session: {reason}")
+        )
+        return
+    if stopped:
+        logger.info("Ended %s, which interrupted task %s had started", ", ".join(stopped), task_id)
+        _note_interrupted_outcome(
+            task_id, log=("info", f"Ended {', '.join(stopped)}, which was still writing the backup of this session")
+        )
+    for host in unreached:
+        _note_interrupted_outcome(task_id, log=("warn", f"Could not look for abr-vhdx-tool of this session on {host}"))
+
+
+def _settle_interrupted_hyperv_folder(task: dict[str, Any], discarded: bool) -> None:
+    task_id = str(task.get("id") or "")
+    if _task_output_is_registered(task_id):
+        return
+    location = _interrupted_task_output_location(task)
+    if location is None:
+        _note_interrupted_outcome(
+            task_id, f"{INTERRUPTED}; its repository is no longer registered, so what it had written was not removed"
+        )
+        return
+    repository, abr_path = location
+    if is_s3_repository(repository):
+        if discarded:
+            _note_interrupted_outcome(task_id, INTERRUPTED_DISCARDED)
+            return
+        message = f"{INTERRUPTED}; some of what it had written could not be removed from {abr_path} (see the server log)"
+        _note_interrupted_outcome(task_id, message, log=("warn", message))
+        return
+    folder = Path(abr_path)
+    reason = _unreachable_repository(repository)
+    if not reason:
+        if not _inside_repository(repository, folder):
+            name = repository.get("name") or repository.get("id")
+            message = f"{INTERRUPTED}; what it had written is in {folder}, outside repository {name}, and was not removed"
+            _note_interrupted_outcome(task_id, message, log=("warn", message))
+            return
+        reason = _remove_session_folder(repository, folder)
+    if not reason:
+        logger.info("Removed what interrupted task %s had written in %s", task_id, folder)
+        _note_interrupted_outcome(task_id, INTERRUPTED_DISCARDED)
+        return
+    logger.warning("Interrupted task %s left %s behind: %s", task_id, folder, reason)
+    if not str(task.get("job_id") or ""):
+        message = f"{INTERRUPTED}; what it had written was left in {folder}: {reason}. Remove it by hand"
+        _note_interrupted_outcome(task_id, message, log=("warn", message))
+        return
+    message = f"{INTERRUPTED}; what it had written was left in {folder}: {reason}. The next backup of this job removes it"
+    _note_interrupted_outcome(
+        task_id,
+        message,
+        log=("warn", message),
+        left={"path": str(folder), "repository_id": str(repository.get("id") or ""), "reason": reason},
+    )
+
+
 def fail_interrupted_tasks() -> int:
     running = [record for record in catalog_records(TASKS) if str(record.get("status") or "") == "running"]
     for record in running:
@@ -1216,10 +1380,7 @@ def fail_interrupted_tasks() -> int:
         updated = dict(record)
         updated["status"] = "failed"
         result = dict(updated.get("result") if isinstance(updated.get("result"), dict) else {})
-        result["message"] = (
-            "The server stopped while this task was running, so it was abandoned; "
-            "any partial output it had written was discarded"
-        )
+        result["message"] = _interrupted_message(record)
         result["failure_kind"] = "interrupted"
         result["finished_at"] = utc_now()
         updated["result"] = result
@@ -1250,6 +1411,12 @@ def _start_interrupted_task_sweep(tasks: list[dict[str, Any]]) -> None:
 
 def _sweep_interrupted_tasks(tasks: list[dict[str, Any]]) -> None:
     for task in tasks:
+        hyperv = _hyperv_backup_inventory(task)
+        if hyperv is not None and not _task_output_is_registered(str(task.get("id") or "")):
+            try:
+                _end_interrupted_hyperv_tool(task, hyperv)
+            except Exception:
+                logger.exception("Could not end abr-vhdx-tool of interrupted task %s", task.get("id"))
         try:
             _remove_interrupted_task_snapshot(task)
         except Exception:
@@ -1261,12 +1428,22 @@ def _sweep_interrupted_tasks(tasks: list[dict[str, Any]]) -> None:
         except Exception as exc:
             logger.exception("Could not settle the in-place restore interrupted task %s left behind", task.get("id"))
             _note_in_place_unsettled(str(task.get("id") or ""), exc)
+        discarded = False
         try:
-            discard_unregistered_output(task)
+            discarded = discard_unregistered_output(task)
         except Exception:
             logger.exception(
                 "Could not discard what interrupted task %s left behind", task.get("id")
             )
+        if hyperv is not None:
+            try:
+                _settle_interrupted_hyperv_folder(task, discarded)
+            except Exception as exc:
+                logger.exception("Could not remove the session folder interrupted task %s left behind", task.get("id"))
+                reason = str(exc).rstrip(". ") or type(exc).__name__
+                _note_interrupted_outcome(
+                    str(task.get("id") or ""), f"{INTERRUPTED}; what it had written could not be removed ({reason})"
+                )
         try:
             release_task_access_lock(task)
         except Exception:
