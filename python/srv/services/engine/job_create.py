@@ -16,6 +16,7 @@ from python.srv.core.storage_tool import STORAGE_LAYOUT_BY_ID
 from python.srv.core.utils import utc_now
 from python.srv.plugins.vcenter import disk_transport
 from python.srv.services import backup_retries, config_backups
+from python.srv.services.inventory_backup import job_settings as inventory_backup_settings
 from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.backup_copy import apply_copy_settings
 from python.srv.services.engine import (
@@ -419,6 +420,60 @@ def create_config_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
     return job_views.job_to_dto(job_records._persist_canonical_job(job))
 
 
+def create_inventory_backup_job(payload: dict[str, Any]) -> dict[str, Any]:
+    """A job that backs up the configuration of one inventory into its repositories on its schedule, a day by default.
+
+    A recovery key, when the job has one, is in the answer as new_recovery_key and nowhere else.
+    """
+    from python.srv.services.inventory_backup import job as inventory_backup_job
+
+    name = str(payload.get("name") or "")
+    raw_schedule = payload.get("schedule")
+    schedule = job_records._schedule_from_request(
+        raw_schedule if raw_schedule not in (None, "") else inventory_backup_settings.DEFAULT_SCHEDULE
+    )
+    schedule_runs = isinstance(schedule, dict) and bool(schedule.get("enabled", True))
+    job_enabled = schedule_runs if payload.get("enabled", True) else False
+    description = str(payload.get("description") or "").strip()
+    common._ensure(bool(name.strip()), 422, "invalid_job", "Job name is required")
+    common._ensure_ascii_name(name, field="Job name", code="invalid_job")
+    common._ensure_description_text(description, field="Job description", code="invalid_job")
+    common._ensure(
+        not any(str(existing.get("name") or "").lower() == name.lower() for existing in catalog_records(JOBS)),
+        409,
+        "job_name_exists",
+        "Job name already exists",
+        name=name,
+    )
+    inventory = inventory_backup_job.resolve_inventory(payload)
+    now = utc_now()
+    job = {
+        "id": str(uuid4()),
+        "name": name,
+        "job_type": inventory_backup_settings.JOB_TYPE,
+        "inventory_id": inventory["id"],
+        "inventory_name": inventory.get("name"),
+        "schedule": schedule,
+        "description": description,
+        "task_parameters": {},
+        "storage_layout": STORAGE_LAYOUT_BY_ID,
+        "enabled": job_enabled,
+        "status": "active" if job_enabled else "disabled",
+        "created_at": now,
+        "updated_at": now,
+        "next_incremental_run_at": (
+            schedules.schedule_next_run(schedule, after=server_time._parse_dt(now)).isoformat() if schedule and job_enabled else None
+        ),
+        "last_run_at": None,
+        "last_session_id": None,
+    }
+    _, new_recovery_key = inventory_backup_job.apply_inventory_backup_settings(job, payload, creating=True)
+    answer = job_views.job_to_dto(job_records._persist_canonical_job(job))
+    if new_recovery_key:
+        answer["new_recovery_key"] = new_recovery_key
+    return answer
+
+
 def create_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
     name = str(payload.get("name") or "")
     source_job = job_records.resolve_job(
@@ -431,6 +486,13 @@ def create_copy_job(payload: dict[str, Any]) -> dict[str, Any]:
         "invalid_job",
         f"{source_job.get('name')} is a config-backup job, which is not copied: create another with "
         "abr job create-config-backup",
+    )
+    common._ensure(
+        not inventory_backup_settings.is_inventory_backup_job(source_job),
+        422,
+        "invalid_job",
+        f"{source_job.get('name')} is an inventory-backup job, which is not copied: it already stores its backups in "
+        "every repository it names",
     )
     repository_selector_name = payload.get("repo") or payload.get("repository")
     repository_selector_id = payload.get("repo_id") or payload.get("repository_id")

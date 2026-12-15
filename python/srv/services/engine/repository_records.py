@@ -115,6 +115,7 @@ def _jobs_referencing_repository_id(repository_id: str) -> list[dict[str, Any]]:
         for job in job_records.normalized_job_records()
         if str(job.get("repo_id") or "") == repository_id
         or repository_id in ((job.get("config_backup") or {}).get("repository_ids") or [])
+        or repository_id in ((job.get("inventory_backup") or {}).get("repository_ids") or [])
     ]
     linked_jobs.sort(key=lambda item: (str(item.get("name") or "").lower(), str(item.get("id") or "")))
     return linked_jobs
@@ -623,6 +624,25 @@ def list_repository_records() -> list[dict[str, Any]]:
 
 def resolve_repository(name: str | None = None, record_id: str | None = None) -> dict[str, Any]:
     return normalize_repository_record(common.resolve_selector(catalog_records(REPOSITORIES), name=name, record_id=record_id, label="Repository"))
+
+
+def selected_repositories(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """The repositories a job request names with repo, repos, repo_id or repo_ids, each once; None when it names none."""
+    names = payload.get("repos") if payload.get("repos") is not None else payload.get("repo")
+    ids = payload.get("repo_ids") if payload.get("repo_ids") is not None else payload.get("repo_id")
+    if names is None and ids is None:
+        return None
+    chosen: list[dict[str, Any]] = []
+    for value in [names] if isinstance(names, str) else names or []:
+        if str(value or "").strip():
+            chosen.append(resolve_repository(name=str(value).strip()))
+    for value in [ids] if isinstance(ids, str) else ids or []:
+        if str(value or "").strip():
+            chosen.append(resolve_repository(record_id=str(value).strip()))
+    unique: dict[str, dict[str, Any]] = {}
+    for repository in chosen:
+        unique.setdefault(str(repository["id"]), repository)
+    return list(unique.values())
 
 
 def stored_repository(name: str | None = None, record_id: str | None = None) -> dict[str, Any]:

@@ -66,6 +66,7 @@ def run_task(
         raise TaskExecutionError("Only queued tasks can be executed")
 
     from python.srv.services import backup_retries, config_backups
+    from python.srv.services.inventory_backup import job_settings as inventory_backup_settings
     from python.srv.services.backup_copy import (
         BackupCopyValidationError,
         is_backup_copy_task,
@@ -86,7 +87,12 @@ def run_task(
     synthetic_full = task_type == "backup" and not backup_copy and is_synthetic_full_task(task)
     replication = replication_session.is_replication_task(task)
     config_backup = config_backups.is_config_backup_task(task)
-    plugin = None if synthetic_full or backup_copy or replication or config_backup else build_hypervisor_plugin(hypervisor)
+    inventory_backup = inventory_backup_settings.is_inventory_backup_task(task)
+    plugin = (
+        None
+        if synthetic_full or backup_copy or replication or config_backup or inventory_backup
+        else build_hypervisor_plugin(hypervisor)
+    )
     worker_mode = (
         "backup-copy"
         if backup_copy
@@ -96,6 +102,8 @@ def run_task(
         if replication
         else config_backups.WORKER_MODE
         if config_backup
+        else inventory_backup_settings.WORKER_MODE
+        if inventory_backup
         else worker_mode_for_kind(hypervisor_kind)
     )
 
@@ -108,6 +116,10 @@ def run_task(
             result = replica_update.run_replication(task, progress_callback=progress_callback)
         elif config_backup:
             result = config_backups.run_config_backup(task, progress_callback=progress_callback)
+        elif inventory_backup:
+            from python.srv.services.inventory_backup import job as inventory_backup_job
+
+            result = inventory_backup_job.run_inventory_backup(task, progress_callback=progress_callback)
         elif synthetic_full:
             result = run_synthetic_full(task, progress_callback=progress_callback)
         elif task_type == "backup":

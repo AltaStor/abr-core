@@ -29,7 +29,7 @@ EXECUTION_REASONS = (
     "VmConfigurationChanged",
     "DamagedChain",
 )
-JOB_TYPES = ("backup", "backup-copy", "replication", "config-backup")
+JOB_TYPES = ("backup", "backup-copy", "replication", "config-backup", "inventory-backup")
 BACKUP_KEEPING_JOB_TYPES = ("backup", "backup-copy")
 COPY_SHARED_KEYS = ("source_job", "source_job_id")
 COPY_JOB_FIELDS = (

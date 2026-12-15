@@ -19,6 +19,7 @@ from python.srv.services import (
     config_backups,
     notification_detectors,
 )
+from python.srv.services.inventory_backup import job_settings as inventory_backup_settings
 from python.srv.services.backup_copy import (
     create_copy_sessions,
     has_no_source_left,
@@ -256,6 +257,9 @@ class JobScheduler:
             if config_backups.is_config_backup_job(job):
                 self._dispatch_config_backup(job, now)
                 continue
+            if inventory_backup_settings.is_inventory_backup_job(job):
+                self._dispatch_inventory_backup(job, now)
+                continue
             if not self._is_supported_backup_job(job):
                 continue
 
@@ -394,6 +398,15 @@ class JobScheduler:
         logger.info("Replication job '%s' started session '%s' (trigger %s).", job_id, task["id"], trigger)
 
     def _dispatch_config_backup(self, job: dict[str, Any], now: datetime) -> None:
+        self._dispatch_catalog_job(job, now, config_backups.create_config_backup_session, "Config-backup")
+
+    def _dispatch_inventory_backup(self, job: dict[str, Any], now: datetime) -> None:
+        from python.srv.services.inventory_backup import job as inventory_backup_job
+
+        self._dispatch_catalog_job(job, now, inventory_backup_job.create_inventory_backup_session, "Inventory-backup")
+
+    def _dispatch_catalog_job(self, job: dict[str, Any], now: datetime, create_session: Any, label: str) -> None:
+        """Start a job that has one session and no VM of its own, once for each due slot."""
         job_id = str(job["id"])
         normalized_job = job_records.normalize_job_record(job)
         if not normalized_job.get("enabled") or self._has_pending_task(job, now):
@@ -404,7 +417,7 @@ class JobScheduler:
         if not due_slots:
             return
         run_id = str(uuid4())
-        task = config_backups.create_config_backup_session(normalized_job, trigger="schedule", run_id=run_id)
+        task = create_session(normalized_job, trigger="schedule", run_id=run_id)
         with CATALOG_LOCK:
             fresh = dict(JOBS.get(job_id) or job)
             self._advance_due_slots(fresh, due_slots)
@@ -427,7 +440,7 @@ class JobScheduler:
             session_ids=[task["id"]],
             details={"schedule": due_slots[0][1]},
         )
-        logger.info("Config-backup job '%s' started session '%s'.", job_id, task["id"])
+        logger.info("%s job '%s' started session '%s'.", label, job_id, task["id"])
 
     EXECUTION_SLOTS = (
         ("active_full_schedule", "ActiveFull", "active_full_next_run_at"),

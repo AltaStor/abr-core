@@ -224,6 +224,13 @@ def is_s3_repository(repository: dict[str, Any] | None) -> bool:
     return str(repository.get("type") or "").strip().lower() == "s3"
 
 
+def repository_root(repository: dict[str, Any]) -> str:
+    """The root of a repository as the disk tool takes it: its folder, or its prefix in the bucket."""
+    if is_s3_repository(repository):
+        return normalize_s3_prefix(extract_s3_config(repository).get("prefix"))
+    return str(repository.get("path") or "")
+
+
 # Repositories that are a folder of the appliance: a local one, or an SMB one,
 # whose path is where the appliance mounts the share its hosts reach.
 FILE_REPOSITORY_TYPES = frozenset({"local", "smb"})
