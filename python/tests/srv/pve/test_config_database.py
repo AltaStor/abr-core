@@ -207,6 +207,24 @@ class TreeComparisonTest(DatabaseTestCase):
         items = [self.item("a", b"1"), Item("cluster/corosync/authkey", "file", size=1, sha256=sha(b"k"))]
         self.assertEqual(config_database.compare_with_tree(self.recovered(), items), [])
 
+    def test_the_status_every_node_rewrites_by_itself_is_not_compared(self):
+        self.file("storage.cfg", b"dir: local\n")
+        self.file("nodes/pve1/lrm_status", b'{"timestamp":1}')
+        self.file("nodes/pve2/lrm_status", b'{"timestamp":2}')
+        items = [
+            self.item("storage.cfg", b"dir: local\n"),
+            self.item("nodes/pve1/lrm_status", b'{"timestamp":9}'),
+        ]
+        self.assertEqual(config_database.compare_with_tree(self.recovered(), items), [])
+
+    def test_a_file_that_only_looks_like_the_status_is_compared(self):
+        self.file("nodes/pve1/qemu-server/lrm_status", b"a")
+        items = [self.item("nodes/pve1/qemu-server/lrm_status", b"b")]
+        self.assertEqual(
+            config_database.compare_with_tree(self.recovered(), items),
+            ["nodes/pve1/qemu-server/lrm_status differs between the database and the file tree"],
+        )
+
     def test_the_summary_names_a_few_files_and_counts_the_rest(self):
         problems = [f"f{n} differs between the database and the file tree" for n in range(8)]
         text = config_database.summary(problems, 100)

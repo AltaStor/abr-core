@@ -253,7 +253,8 @@ class PveConfigProvider(InventoryBackupProvider):
             writer.add_file(DATABASE_MEMBER, database_path, mode=0o600)
             counts["files"] += 1
             tree = [item for item in writer.items if item.path.startswith("cluster/pve/")]
-            notice = summary(compare_with_tree(database_path, tree), len(tree))
+            files = sum(1 for item in tree if item.type == "file")
+            notice = summary(compare_with_tree(database_path, tree), files)
             if notice:
                 warnings.append(notice)
         partial = not cluster.complete

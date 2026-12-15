@@ -280,8 +280,23 @@ class DatabaseCopyTest(ProviderTestCase):
         self.cluster.nodes["pve-a"].answers["cluster"] = stream("cluster", "pve-a", members)
         collection, _ = self.run_collect()
         self.assertEqual(len(collection.warnings), 1)
-        self.assertIn("1 of the", collection.warnings[0])
         self.assertIn("storage.cfg", collection.warnings[0])
+
+    def test_the_warning_counts_the_files_of_the_tree_and_not_its_links(self):
+        members = self.cluster.cluster_members()
+        members["cluster/pve/storage.cfg"] = b"dir: local\n\tpath /changed\n"
+        self.cluster.nodes["pve-a"].answers["cluster"] = stream("cluster", "pve-a", members)
+        collection, _ = self.run_collect()
+        files = len(self.cluster.pve_files)
+        self.assertIn(f"1 of the {files} files differ", collection.warnings[0])
+
+    def test_the_status_every_node_rewrites_all_the_time_is_no_reason_to_warn(self):
+        self.cluster.pve_files["nodes/pve-a/lrm_status"] = b'{"timestamp":1}'
+        members = self.cluster.cluster_members()
+        members["cluster/pve/nodes/pve-a/lrm_status"] = b'{"timestamp":11}'
+        self.cluster.nodes["pve-a"].answers["cluster"] = stream("cluster", "pve-a", members)
+        collection, _ = self.run_collect()
+        self.assertEqual(collection.warnings, [])
 
 
 class CheckingTest(ProviderTestCase):
@@ -299,6 +314,14 @@ class CheckingTest(ProviderTestCase):
         self.cluster.nodes["pve-a"].answers["cluster"] = stream("cluster", "pve-a", members, database_state="unstable")
         self.run_collect()
         self.assertIn("no database copy", self.check()[0])
+
+    def test_the_status_every_node_rewrites_all_the_time_does_not_fail_a_check(self):
+        self.cluster.pve_files["nodes/pve-a/lrm_status"] = b'{"timestamp":1}'
+        members = self.cluster.cluster_members()
+        members["cluster/pve/nodes/pve-a/lrm_status"] = b'{"timestamp":11}'
+        self.cluster.nodes["pve-a"].answers["cluster"] = stream("cluster", "pve-a", members)
+        self.run_collect()
+        self.assertEqual(self.check(), [])
 
     def test_a_database_that_disagrees_with_the_tree_is_reported(self):
         members = self.cluster.cluster_members()

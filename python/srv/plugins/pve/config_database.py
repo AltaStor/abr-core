@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import sqlite3
 from dataclasses import dataclass
@@ -29,6 +30,8 @@ FILE_TYPE = 8
 VERSION_ROW = 0
 # How many differences are listed by name
 LISTED = 5
+# A file every node rewrites by itself every ten seconds, with or without HA, so the two reads never agree on it
+VOLATILE = re.compile(r"nodes/[^/]+/lrm_status")
 
 
 class DatabaseCopyError(Exception):
@@ -119,13 +122,15 @@ def compare_with_tree(database: Path, items: Iterable[Item]) -> list[str]:
     """What differs between the database's files and the tree the helper read from /etc/pve, as short sentences.
 
     A few differences are normal on a cluster that is being written to: a file changes between the two reads.
+    The files that change all the time by themselves are left out.
     """
     tree = {
         item.path[len(TREE_PREFIX) :]: item
         for item in items
         if item.path.startswith(TREE_PREFIX) and item.type == "file"
     }
-    in_database = {path: (size, digest) for path, size, digest in tree_files(database)}
+    tree = {path: item for path, item in tree.items() if not VOLATILE.fullmatch(path)}
+    in_database = {path: (size, digest) for path, size, digest in tree_files(database) if not VOLATILE.fullmatch(path)}
     problems = []
     for path in sorted(in_database.keys() - tree.keys()):
         problems.append(f"{path} is in the database and not in the file tree")
