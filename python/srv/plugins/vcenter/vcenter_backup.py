@@ -1330,17 +1330,18 @@ def _vm_changes_during_backup(
     vm_name: str,
     vm_moref: str,
     since: Any,
-) -> list[tuple[str, str, Any]]:
+) -> tuple[list[tuple[str, str, Any]], str]:
     if since is None:
-        return []
+        return [], "in vCenter"
     from .vcenter import VCenterNode
 
     try:
         with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl) as node:
-            return node.vm_changes_since(vm_name, vm_moref or None, since)
+            place = f"on ESXi host {host}" if node.get_service_type() == "HostAgent" else "in vCenter"
+            return node.vm_changes_since(vm_name, vm_moref or None, since), place
     except Exception:
         logger.warning("Could not check what happened to VM %s during the failed backup", vm_name, exc_info=True)
-        return []
+        return [], "in vCenter"
 
 
 _VM_TAKEN_AWAY = {
@@ -1352,16 +1353,18 @@ _VM_TAKEN_AWAY = {
 }
 
 
-def _vm_changes_message(vm_name: str, changes: list[tuple[str, str, Any]], failure: Exception) -> str:
+def _vm_changes_message(
+    vm_name: str, changes: list[tuple[str, str, Any]], failure: Exception, place: str = "in vCenter"
+) -> str:
     def by(user: str, when: Any) -> str:
         return (f" by {user}" if user else "") + (f" at {when.strftime('%H:%M:%S')} UTC" if when is not None else "")
 
     users = {user for _action, user, _when in changes}
     if len(users) == 1:
         first = changes[0]
-        described = ", then ".join(action for action, _user, _when in changes) + " in vCenter" + by(first[1], first[2])
+        described = ", then ".join(action for action, _user, _when in changes) + f" {place}" + by(first[1], first[2])
     else:
-        described = ", then ".join(f"{action}{by(user, when)}" for action, user, when in changes) + " in vCenter"
+        described = ", then ".join(f"{action}{by(user, when)}" for action, user, when in changes) + f" {place}"
     if any(action in _VM_TAKEN_AWAY for action, _user, _when in changes):
         consequence = (
             "its disks could not be read" if str(failure).startswith("Disk backup failed") else "the backup could not finish"
@@ -3603,11 +3606,11 @@ def run_vcenter_backup(
     except Exception as exc:
         logger.exception("Task %s failed critically during vCenter interaction: %s", task.get("id"), exc)
         _discard_task_backups(repository, repository_abr_path, written_backup_names, task_root, destination_root)
-        changes = _vm_changes_during_backup(
+        changes, place = _vm_changes_during_backup(
             host, username, password, port, verify_ssl, vm_name, watch_moref, watch_since
         )
         if changes:
-            raise VCenterBackupError(_vm_changes_message(vm_name, changes, exc)) from exc
+            raise VCenterBackupError(_vm_changes_message(vm_name, changes, exc, place)) from exc
         raise
     finally:
         if snapshot_name:

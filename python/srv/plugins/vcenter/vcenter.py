@@ -2436,21 +2436,28 @@ class VCenterNode(Hypervisor):
         vm = self._get_vm_by_moref(vm_moref or "") if vm_moref else None
         if vm is None and not vm_moref:
             vm = self._get_vm(vm_name)
-        event_manager = self.si.RetrieveContent().eventManager
+        on_host = self.get_service_type() == "HostAgent"
         if vm is not None:
             spec = vim.event.EventFilterSpec(
                 entity=vim.event.EventFilterSpec.ByEntity(entity=vm, recursion="self"),
                 time=vim.event.EventFilterSpec.ByTime(beginTime=since),
             )
-            events = list(event_manager.QueryEvents(spec) or [])
         else:
             spec = vim.event.EventFilterSpec(
                 time=vim.event.EventFilterSpec.ByTime(beginTime=since),
                 type=[vim.event.VmPoweredOffEvent, vim.event.VmSuspendedEvent, vim.event.VmRemovedEvent, vim.event.TaskEvent],
             )
+        try:
+            events = self._events_matching(spec)
+        except vim.fault.NotAuthenticated:
+            raise
+        except Exception:
+            logger.warning("Could not read the events of VM %s on %s", vm_name, self.host, exc_info=True)
+            events = []
+        if vm is None:
             events = [
                 event
-                for event in event_manager.QueryEvents(spec) or []
+                for event in events
                 if str(getattr(getattr(getattr(event, "vm", None), "vm", None), "_moId", "") or "") == str(vm_moref or "")
             ]
         changes: list[tuple[str, str, Any]] = []
@@ -2464,7 +2471,7 @@ class VCenterNode(Hypervisor):
             elif isinstance(event, (vim.event.VmMigratedEvent, vim.event.VmRelocatedEvent)):
                 action = "moved to another host or datastore"
             elif isinstance(event, vim.event.VmRemovedEvent):
-                action = "removed from vCenter"
+                action = "deleted or removed from the inventory" if on_host else "removed from vCenter"
             elif isinstance(event, vim.event.TaskEvent):
                 description = str(getattr(getattr(event, "info", None), "descriptionId", "") or "")
                 action = {"VirtualMachine.destroy": "deleted", "VirtualMachine.unregister": "removed from the inventory"}.get(
@@ -2482,6 +2489,21 @@ class VCenterNode(Hypervisor):
         if vm is None and not changes:
             changes.append(("deleted or removed from the inventory", "", None))
         return changes
+
+    def _events_matching(self, spec: Any) -> list[Any]:
+        event_manager = self.si.RetrieveContent().eventManager
+        try:
+            events = list(event_manager.QueryEvents(spec) or [])
+        except vmodl.fault.NotImplemented:
+            collector = event_manager.CreateCollectorForEvents(spec)
+            try:
+                collector.RewindCollector()
+                events = []
+                while page := list(collector.ReadNextEvents(1000) or []):
+                    events.extend(page)
+            finally:
+                collector.DestroyCollector()
+        return sorted(events, key=lambda event: int(getattr(event, "key", 0) or 0))
 
     def adopt_restored_disk(self, vm_name: str, planned: dict[str, Any], vm_moref: str | None = None) -> dict[str, Any]:
         vm = self._get_vm_by_moref(vm_moref or "") if vm_moref else None

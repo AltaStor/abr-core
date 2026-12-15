@@ -10014,6 +10014,20 @@ class TaskExecutorTests(unittest.TestCase):
             "while this backup ran, so its disks could not be read.",
         )
 
+    def test_a_vm_deleted_on_an_esxi_host_is_told_as_gone_from_that_host(self) -> None:
+        at = datetime(2026, 10, 9, 17, 33, 41, tzinfo=timezone.utc)
+
+        with patch.object(FakeVCenterNode, "service_type", "HostAgent"):
+            message, _asked = self._failed_backup_message(
+                [("powered off", "root", at), ("deleted or removed from the inventory", "root", at)]
+            )
+
+        self.assertEqual(
+            message,
+            "VM 'demo-vm' was powered off, then deleted or removed from the inventory on ESXi host vc.local by root at "
+            "17:33:41 UTC while this backup ran, so its disks could not be read.",
+        )
+
     def test_different_people_are_each_named_with_their_own_action(self) -> None:
         at = datetime(2026, 10, 9, 17, 33, 41, tzinfo=timezone.utc)
 

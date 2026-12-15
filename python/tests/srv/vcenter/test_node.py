@@ -1631,7 +1631,9 @@ class VmChangesDuringBackupTests(unittest.TestCase):
             asked.append(spec)
             return events
 
-        content = types.SimpleNamespace(eventManager=types.SimpleNamespace(QueryEvents=query))
+        content = types.SimpleNamespace(
+            eventManager=types.SimpleNamespace(QueryEvents=query), about=types.SimpleNamespace(apiType="VirtualCenter")
+        )
         node.si = types.SimpleNamespace(RetrieveContent=lambda: content)
         node._get_vm_by_moref = lambda moref: vm
         node._get_vm = lambda name: vm
@@ -1690,6 +1692,91 @@ class VmChangesDuringBackupTests(unittest.TestCase):
         node, _asked = self._node([self._task_event("VirtualMachine.destroy"), self._removed()], None)
 
         self.assertEqual(node.vm_changes_since("et-test-del", "vm-1", self.STARTED), [("deleted", self.ADMIN, self.AT)])
+
+    def _esxi_node(self, events: list, vm: object | None, *, collector_fails: bool = False) -> tuple[VCenterNode, list]:
+        node = VCenterNode("esx.local", "root", "secret")
+        asked: list = []
+
+        def query(spec):
+            raise vmodl.fault.NotImplemented(msg="The requested operation is not implemented by the server.")
+
+        class Collector:
+            def __init__(self) -> None:
+                self.pages = [list(reversed(events))[:2], list(reversed(events))[2:], []]
+
+            def RewindCollector(self) -> None:
+                asked.append("rewind")
+
+            def ReadNextEvents(self, count: int) -> list:
+                return self.pages.pop(0)
+
+            def DestroyCollector(self) -> None:
+                asked.append("destroyed")
+
+        def collect(spec):
+            asked.append(spec)
+            if collector_fails:
+                raise vmodl.fault.NotImplemented(msg="not implemented")
+            return Collector()
+
+        content = types.SimpleNamespace(
+            eventManager=types.SimpleNamespace(QueryEvents=query, CreateCollectorForEvents=collect),
+            about=types.SimpleNamespace(apiType="HostAgent"),
+        )
+        node.si = types.SimpleNamespace(RetrieveContent=lambda: content)
+        node._get_vm_by_moref = lambda moref: vm
+        node._get_vm = lambda name: vm
+        return node, asked
+
+    def _esxi_event(self, kind: type, key: int, moref: str = "68424") -> object:
+        return kind(key=key, userName="root", createdTime=self.AT, vm=vim.event.VmEventArgument(vm=vim.VirtualMachine(moref)))
+
+    def test_an_esxi_host_tells_a_power_off_and_a_removal_through_an_event_collector(self) -> None:
+        events = [
+            self._esxi_event(vim.event.VmPoweredOffEvent, 101),
+            self._esxi_event(vim.event.VmRemovedEvent, 102),
+            self._esxi_event(vim.event.VmRemovedEvent, 103, moref="70001"),
+            self._esxi_event(vim.event.VmRemovedEvent, 104),
+        ]
+        node, asked = self._esxi_node(events, None)
+
+        changes = node.vm_changes_since("et-test-del", "68424", self.STARTED)
+
+        self.assertEqual(changes, [("powered off", "root", self.AT), ("deleted or removed from the inventory", "root", self.AT)])
+        self.assertEqual(asked[0].time.beginTime, self.STARTED)
+        self.assertEqual(asked[1:], ["rewind", "destroyed"])
+
+    def test_a_vm_gone_from_an_esxi_host_whose_events_cannot_be_read_is_still_named_as_gone(self) -> None:
+        node, _asked = self._esxi_node([], None, collector_fails=True)
+
+        with self.assertLogs("python.srv.plugins.vcenter.vcenter", level="WARNING"):
+            changes = node.vm_changes_since("et-test-del", "68424", self.STARTED)
+
+        self.assertEqual(changes, [("deleted or removed from the inventory", "", None)])
+
+    def test_an_expired_session_is_logged_in_again_rather_than_taken_for_a_vm_that_is_gone(self) -> None:
+        node, _asked = self._esxi_node([], None)
+        manager = node.si.RetrieveContent().eventManager
+        logins: list[int] = []
+
+        def expired(spec):
+            raise vim.fault.NotAuthenticated()
+
+        manager.CreateCollectorForEvents = expired
+        node.reauthenticate = lambda: logins.append(1)
+
+        with self.assertLogs("python.srv.plugins.vcenter.vcenter", level="WARNING"), self.assertRaises(
+            vim.fault.NotAuthenticated
+        ):
+            node.vm_changes_since("et-test-del", "68424", self.STARTED)
+
+        self.assertEqual(logins, [1])
+
+    def test_a_vm_still_on_an_esxi_host_whose_events_cannot_be_read_reports_nothing(self) -> None:
+        node, _asked = self._esxi_node([], vim.VirtualMachine("68424"), collector_fails=True)
+
+        with self.assertLogs("python.srv.plugins.vcenter.vcenter", level="WARNING"):
+            self.assertEqual(node.vm_changes_since("et-test-del", "68424", self.STARTED), [])
 
     def test_a_vm_the_backup_alone_touched_reports_nothing(self) -> None:
         node, _asked = self._node(

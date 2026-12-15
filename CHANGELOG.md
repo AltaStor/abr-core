@@ -255,6 +255,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A backup through a standalone ESXi host whose VM was deleted while it ran failed with "failed to open disk ...
+  Unknown error" and did not say why, since the host refuses the event query vCenter answers. The server now reads
+  the host's events another way and says that the VM was powered off and deleted or removed from the inventory on
+  that host, by whom and when; when the host keeps no such events, it still says the VM is gone.
 - A vSphere backup counted the whole disk capacity as read, though a thin or thick disk only had its data read, and
   a vSphere restore counted the whole capacity as written. A backup now counts what abr-vmdk-tool read, and its live
   counter follows the data CBT says the disk holds; a restore counts the data its backups hold, and from S3 what it
