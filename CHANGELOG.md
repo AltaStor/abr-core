@@ -406,6 +406,10 @@ All notable changes to this project are documented in this file.
   Unknown error" and did not say why, since the host refuses the event query vCenter answers. The server now reads
   the host's events another way and says that the VM was powered off and deleted or removed from the inventory on
   that host, by whom and when; when the host keeps no such events, it still says the VM is gone.
+- An SMB repository whose folder an admin shares by hand keeps the group's write for the hosts, which abr-vmdk-tool
+  refused: its configuration backups, inventory backups, `abr repo rescan` and the rebuild failed. The server now tells
+  the tool that the group may write into that folder (`--group-write`, from abr-disk-tools with that option), and
+  warns of it only when others may reach it. The folders of the backups in it, and other repositories, are as before.
 - A vSphere backup counted the whole disk capacity as read, though a thin or thick disk only had its data read, and
   a vSphere restore counted the whole capacity as written. A backup now counts what abr-vmdk-tool read, and its live
   counter follows the data CBT says the disk holds; a restore counts the data its backups hold, and from S3 what it

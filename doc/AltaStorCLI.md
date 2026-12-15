@@ -370,9 +370,12 @@ A local folder that the group may write into or others may reach, such as one of
 configuration backup, which say so (system export --repo on stderr, a config-backup 
 job in its session's warnings): abr-vmdk-tool opens no other. A folder the server 
 may not change is kept, with a warning that names the chmod. The folder of an smb 
-repository that an admin shares by hand keeps the group's write, with that warning. 
+repository that an admin shares by hand keeps the group's write, which its hosts may need, 
+and the server tells abr-vmdk-tool so (--group-write), so its configuration and inventory 
+backups, rescan and rebuild work; with disk tools that do not take that option it is warned 
+of as above. Others must have no access to it either way. 
 abr-vmdk-tool reads a backup only from a folder of mode 0750 or stricter (no write for 
-the group, nothing for others); the server makes every backup folder 0750 itself, but 
+the group, nothing for others), the repository's own folder of such a repository excepted; the server makes every backup folder 0750 itself, but 
 on an SMB share every folder gets the mount's dir_mode, so a path on an SMB mount whose 
 folders have a wider mode (dir_mode=0770 or 0755) is refused (422 repository_folder_mode) 
 at repo add and when repo edit moves a repository there: mount the share with 

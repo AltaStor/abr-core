@@ -17,6 +17,7 @@ from python.srv.core.storage_tool import (
     IMMUTABILITY_RETENTION_SCOPES,
     build_s3_location,
     extract_s3_config,
+    group_may_write,
     is_abr_repository,
     is_file_repository,
     mask_credential_fields,
@@ -201,7 +202,9 @@ def normalize_repository_record(record: dict[str, Any]) -> dict[str, Any]:
         if path_value and is_file_repository(item):
             permissions = _local_path_permissions(Path(path_value))
             storage["permissions"] = permissions
-            warnings.extend(_local_repository_permission_warnings(Path(path_value), permissions))
+            warnings.extend(
+                _local_repository_permission_warnings(Path(path_value), permissions, group_write=group_may_write(item))
+            )
         if path_value:
             try:
                 usage = shutil.disk_usage(path_value)
@@ -561,7 +564,9 @@ def _tighten_mode_hint(path: Path) -> str:
     return f"Run: chmod {PRODUCT_STORAGE_MODE:o} {path}"
 
 
-def _local_repository_permission_warnings(path: Path, permissions: dict[str, Any] | None) -> list[str]:
+def _local_repository_permission_warnings(
+    path: Path, permissions: dict[str, Any] | None, *, group_write: bool = False
+) -> list[str]:
     if not permissions:
         return []
     warnings: list[str] = []
@@ -574,7 +579,7 @@ def _local_repository_permission_warnings(path: Path, permissions: dict[str, Any
         )
     if (
         not permissions["world_writable"]
-        and _reader_refuses_folder_mode(int(permissions["mode"], 8))
+        and _reader_refuses_folder_mode(int(permissions["mode"], 8), group_write=group_write)
         and _share_folder_mode_problem(path) is None
     ):
         warnings.append(
@@ -596,8 +601,9 @@ def _local_repository_permission_warnings(path: Path, permissions: dict[str, Any
     return warnings
 
 
-def _reader_refuses_folder_mode(mode: int) -> bool:
-    return bool(mode & 0o777 & ~BACKUP_READER_FOLDER_MODE)
+def _reader_refuses_folder_mode(mode: int, *, group_write: bool = False) -> bool:
+    """Whether abr-vmdk-tool refuses a folder of this mode; group_write is a folder it is told the group may write into."""
+    return bool(mode & 0o777 & ~(BACKUP_READER_FOLDER_MODE | (stat.S_IWGRP if group_write else 0)))
 
 
 def _share_folder_mode_problem(path: Path) -> str | None:
