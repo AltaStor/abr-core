@@ -376,6 +376,58 @@ class SealedArchive:
                 raise ArchiveError(f"{path} differs from its checksum")
         return found
 
+    def read_files(self, paths: set[str], manifest: Manifest, *, limit: int = 1 << 20) -> dict[str, bytes]:
+        """The content of the regular files named, read in one pass and checked against the manifest.
+
+        A file larger than limit, or one the archive does not hold, is left out of the answer.
+        """
+        by_path = manifest.by_path
+        found: dict[str, bytes] = {}
+        for member, tar in self._members():
+            if member.name not in paths or not member.isreg() or member.size > limit:
+                continue
+            content = tar.extractfile(member).read()
+            item = by_path.get(member.name)
+            if item is None or item.sha256 != hashlib.sha256(content).hexdigest():
+                raise ArchiveError(f"{member.name} differs from its checksum")
+            found[member.name] = content
+        return found
+
+    def export(
+        self, destination: BinaryIO, manifest: Manifest, *, select: Callable[[str], bool] | None = None
+    ) -> "Extraction":
+        """Write the selected members into destination as a gzip-compressed tar in clear, for a download.
+
+        Each member gets the mode, owner and time the manifest records, without set-user-id, set-group-id or sticky
+        bits; links stay links. The archive's own manifest is not written. The receiver extracts with its own checks.
+        """
+        by_path = manifest.by_path
+        result = Extraction()
+        with tarfile.open(fileobj=destination, mode="w|gz", format=tarfile.PAX_FORMAT) as out:
+            for member, tar in self._members():
+                if member.name == MANIFEST_NAME:
+                    continue
+                path = self._check_member(member)
+                if select is not None and not select(path):
+                    continue
+                item = by_path.get(path)
+                if item is None:
+                    raise ArchiveError(f"{path} is not in the manifest")
+                info = tarfile.TarInfo(path)
+                info.mtime = item.mtime or 0
+                info.uid, info.gid = item.uid or 0, item.gid or 0
+                if member.issym():
+                    info.type, info.linkname, info.mode = tarfile.SYMTYPE, member.linkname, 0o777
+                    out.addfile(info)
+                    result.links += 1
+                    continue
+                info.mode = item.mode & 0o777 if item.mode is not None else 0o600
+                info.size = member.size
+                out.addfile(info, tar.extractfile(member))
+                result.files += 1
+                result.bytes += member.size
+        return result
+
     def extract(
         self, target: Path, *, select: Callable[[str], bool] | None = None, manifest: Manifest | None = None
     ) -> "Extraction":

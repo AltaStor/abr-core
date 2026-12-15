@@ -45,6 +45,13 @@ logger = logging.getLogger(__name__)
 
 DATABASE_MEMBER = "cluster/config.db"
 _GUEST_CONFIG = re.compile(r"^cluster/pve/nodes/[^/]+/(?:qemu-server|lxc)/[0-9]+\.conf$")
+# What holds secrets whatever its name: the database and priv/ of /etc/pve, the corosync key, and node files with
+# CHAP, mail relay or Ceph credentials and root's private SSH keys
+_SECRET_MEMBER = re.compile(
+    r"^(?:cluster/config\.db$|cluster/raw/|cluster/pve/priv/|cluster/corosync/authkey$"
+    r"|nodes/[^/]+/files/(?:var/lib/iscsi/|etc/iscsi/iscsid\.conf$|etc/postfix/sasl_passwd|etc/ceph/.*keyring"
+    r"|root/\.ssh/id_[^/]*$))"
+)
 _PVE_MANAGER = re.compile(r"^pve-manager:\s+([0-9][^\s]*)", re.MULTILINE)
 NODE_FAULTS = (SshError, NodeHelperError, CollectionError, PveError)
 
@@ -342,6 +349,11 @@ class PveConfigProvider(InventoryBackupProvider):
         return None
 
     # ---- reading back ---------------------------------------------------------------------------------------------
+
+    def secret(self, path: str) -> bool:
+        if path.endswith(".pub"):
+            return False
+        return bool(_SECRET_MEMBER.match(path)) or super().secret(path)
 
     def check(self, archive: SealedArchive, manifest: Manifest, workdir: Path) -> list[str]:
         """The database copy opens, passes its integrity check and agrees with the file tree."""
