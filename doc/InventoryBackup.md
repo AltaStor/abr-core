@@ -117,8 +117,11 @@ come from rehearsals on a cluster of two nodes with a QDevice:
 - **Same name and address.** The cluster and AltaStor know a node by them; renaming is not covered.
 - **Keep the QDevice.** `pvecm qdevice remove` is refused while a node is offline. The node's own QDevice files and the
   `corosync-qdevice` package bring its vote back.
-- **Host ID before the first reboot.** With `/etc/hostid` back, a ZFS data pool imports without `-f`. A ZFS installation
-  takes every disk it finds: set the data disks to "do not use" in the installer.
+- **Host ID.** On a node with a ZFS root the new installation's root pool records its own host ID, and the old
+  `/etc/hostid` put back before the first boot stops it in the initramfs, so the guide leaves the file out and imports
+  the old data pools with `-f`, the old machine being off for good. On any other root file system `/etc/hostid` goes
+  back and a ZFS data pool imports without `-f`. A ZFS installation takes every disk it finds: set the data disks to
+  "do not use" in the installer.
 - **One database copy on every node.** A node that comes back with a newer database leads the cluster and overwrites the
   restored one: keep the old nodes off or wiped until every node has the copy.
 - **A database copy from a healthy node.** Copying the live `config.db` by hand can catch it half written, and stopping
@@ -143,7 +146,7 @@ backups and the guides.
 | The backup is partial: a node is offline or gave no part | The other parts are in it. Run the job again once the node is back |
 | No node reported a quorum | The cluster part comes from a node that was not quorate and may hold an old state |
 | The database could not be copied, or recovered | The file tree is in the backup and is what a restore without the database copy starts from |
-| N files differ between the database copy and the file tree | The cluster changed while it was read; the next run takes a new copy |
+| N files differ between the database copy and the file tree | The cluster changed while it was read; the next run takes a new copy. The `lrm_status` file of each node, which Proxmox rewrites every ten seconds, is not compared |
 | The node helper is too old to collect the configuration | AltaStor updates the helper before each run; when that is refused, set the cluster up again with `abr inventory edit --password` |
 | A file is too large | It is listed in the session and left out; move large files out of the listed folders |
 | 422 `wrong_password` or `password_required` | Give the password the backup was made with, or its recovery key |
