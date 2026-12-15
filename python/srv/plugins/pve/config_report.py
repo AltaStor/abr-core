@@ -30,7 +30,8 @@ _STORAGE_OPTION = re.compile(r"^\s+(\S+)(?:\s+(.*?))?\s*$")
 # Local storage types whose volumes live on the node's own disks
 LOCAL_STORAGE_TYPES = ("dir", "lvm", "lvmthin", "zfspool", "btrfs")
 FIRST_USER_UID = 1000
-NOBODY_UID = 65534
+# Debian gives people the IDs below 60000; packages take static ones above it (ceph has 64045), and nobody has 65534
+FIRST_RESERVED_UID = 60000
 
 
 # ---- corosync.conf ------------------------------------------------------------------------------------------
@@ -526,11 +527,11 @@ class Report:
         return [line.strip() for line in (self.output("apt-mark showmanual") or "").splitlines() if line.strip()]
 
     def user_accounts(self) -> list[dict[str, Any]]:
-        """The local accounts people use: UID 1000 and above, nobody left out."""
+        """The local accounts people use: the IDs Debian leaves to people, not the packages' or nobody's."""
         return [
             account
             for account in self._accounts
-            if isinstance(account.get("uid"), int) and FIRST_USER_UID <= account["uid"] < NOBODY_UID
+            if isinstance(account.get("uid"), int) and FIRST_USER_UID <= account["uid"] < FIRST_RESERVED_UID
         ]
 
 

@@ -58,6 +58,7 @@ _GUEST = re.compile(r"^cluster/pve/nodes/([^/]+)/(qemu-server|lxc)/([0-9]+)\.con
 _HA_RESOURCE = re.compile(r"^(?:vm|ct):\s*([0-9]+)\s*$", re.MULTILINE)
 _UNIT_FOLDERS = ("/lib/systemd/", "/usr/lib/systemd/", "/etc/systemd/system/")
 _NETWORK_FILES = ("etc/network", "usr/local/lib/systemd/network", "etc/systemd/network")
+HOST_ID = "etc/hostid"
 _CATEGORIES = (
     ("identity and SSH", ("etc/hostname", "etc/hosts", "etc/hostid", "etc/resolv.conf", "etc/ssh", "root")),
     (
@@ -201,11 +202,25 @@ class NodeView:
     def member(self, path: str) -> str:
         return f"{self.prefix}/{path}"
 
+    @property
+    def zfs_root(self) -> bool:
+        return bool(self.report and self.report.root_pool())
+
+    def how(self, path: str, item: Item) -> str | None:
+        """How a restore treats a file of the node, restore or reference.
+
+        The old host ID is not put back on a ZFS root: the new installation's root pool records its own host ID, and
+        an old one stops the first boot in the initramfs, which finds the pool in use by another system.
+        """
+        if path == HOST_ID and self.zfs_root and item.how == "restore":
+            return "reference"
+        return item.how
+
     def restored(self) -> set[str]:
         """The files a restore copies back, and the links that enable systemd units."""
         chosen = set()
         for path, item in self.files.items():
-            if item.how != "restore":
+            if self.how(path, item) != "restore":
                 continue
             if item.type == "file" or (path.startswith("etc/systemd/system/") and item.link.startswith(_UNIT_FOLDERS)):
                 chosen.add(path)
@@ -464,7 +479,8 @@ def cluster_facts(backup: Backup) -> FactGroup:
         qdevice = backup.corosync.qdevice
         if qdevice:
             group.add("QDevice", f"{qdevice.get('host')}, {qdevice.get('algorithm') or qdevice.get('model')}")
-        group.add("Corosync version", backup.corosync.config_version)
+        version = backup.corosync.config_version
+        group.add("Corosync config", f"version {version}" if version else None)
     if backup.database:
         source = f", taken from {backup.taken_from}" if backup.taken_from else ""
         group.add("Database copy", f"yes{source}" + (", which was not quorate" if backup.quorate is False else ""))
@@ -600,11 +616,20 @@ def copy_step(backup: Backup, nodes: list[NodeView], archive: str) -> Step:
     commands = _per_node(nodes, lines)
     hosts = "/etc/hosts" if backup.standalone else "/etc/hosts (Proxmox finds the other nodes through it)"
     settings = "storage and kernel" if backup.standalone else "storage, kernel and QDevice"
+    zfs = [node.name for node in nodes if node.zfs_root]
+    host_id = "" if len(zfs) == len(nodes) else "/etc/hostid (a ZFS data pool then imports without -f), "
     text = [
-        f"Put back the files a restore copies: {hosts}, the SSH host keys (ABR's pinned key stays valid), /etc/hostid "
-        f"(a ZFS pool then imports without -f), the {settings} settings, root's SSH files and the links that enable "
-        "services. Files kept for reference, such as the network settings, are not copied here. Do not reboot yet."
+        f"Put back the files a restore copies: {hosts}, the SSH host keys (ABR's pinned key stays valid), {host_id}"
+        f"the {settings} settings, root's SSH files and the links that enable services. Files kept for reference, "
+        "such as the network settings, are not copied here. Do not reboot yet."
     ]
+    if zfs:
+        text.append(
+            f"{', '.join(zfs)} {'has' if len(zfs) == 1 else 'have'} a ZFS root file system and does not get its old "
+            "/etc/hostid back: the new installation's root pool records its own host ID, and an old one stops the "
+            "first boot, which finds the pool in use by another system. The old data pools are imported with -f "
+            "instead, once the old machine is off for good."
+        )
     if not commands:
         text.append("The backup holds no files of this node to copy back.")
     return Step("Copy the node's files back", nodes[0].name if len(nodes) == 1 else "every node", text, commands)
@@ -658,12 +683,17 @@ def _held(title: str, held: list[str]) -> list[str]:
     return [f"# {title}" + (", on:" if held else "")] + [f"#   {entry}" for entry in held]
 
 
-def _pool_lines(pool: str, layout: ZfsPool | None, disks: list[Disk], datasets: list[str]) -> list[str]:
+def _pool_lines(
+    pool: str, layout: ZfsPool | None, disks: list[Disk], datasets: list[str], force: bool = False
+) -> list[str]:
+    """The commands for a pool; force adds -f, which a new installation's host ID makes necessary."""
     devices = layout.layout if layout and layout.layout else [("raw", "<disks>")]
     lines = _held(f"ZFS pool {pool}", [disk.describe() for disk in disks if pool in disk.pools])
+    survived = "# when its disks survived"
+    survived += " (-f: the new installation has another host ID, the old machine stays off):" if force else ":"
     lines += [
-        "# when its disks survived:",
-        command(["zpool", "import", pool]),
+        survived,
+        command(["zpool", "import", *(["-f"] if force else []), pool]),
         "# when they did not, on new disks in the old layout, with the new disks' names in place of the old:",
         command(["zpool", "create", "-o", "ashift=12", pool, *devices]),
     ]
@@ -725,7 +755,7 @@ def storage_step(backup: Backup, nodes: list[NodeView]) -> Step | None:
                 found += _mount_lines(node, storage, mounts)
         for pool, datasets in zfs.items():
             if pool != root_pool:
-                found += _pool_lines(pool, pools.get(pool), disks, datasets)
+                found += _pool_lines(pool, pools.get(pool), disks, datasets, force=node.zfs_root)
             elif datasets:
                 found += ["# datasets on the system pool, which the installer made"]
                 found += [command(["zfs", "create", "-p", dataset]) for dataset in datasets]
@@ -905,6 +935,12 @@ def download_step(
         copies = [
             f"# once {node.name} is installed\n{line}" if len(nodes) > 1 else line for node, line in zip(nodes, copies)
         ]
+        # An installation makes new SSH host keys, and scp refuses a node whose key it knows as another
+        text.append(
+            "A node that is installed again has new SSH host keys: when scp refuses because the host key changed, "
+            "remove the old one from known_hosts with ssh-keygen -R and the node's address. The node's own keys come "
+            "back with its files."
+        )
     return Step(title, CLI, text, [backup.extract(archive_name, paths), *copies])
 
 
@@ -917,6 +953,11 @@ def _heading(backup: Backup, failure: str, title: str, nodes: list[NodeView]) ->
     guide.warnings = _warnings(backup, nodes)
     guide.data = _data(backup, nodes)
     return guide
+
+
+def _reboot_text(node: NodeView) -> list[str]:
+    what = "name, address and SSH host keys" if node.zfs_root else "name, address, host ID and SSH host keys"
+    return [f"The node comes up with its old {what}."]
 
 
 def node_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
@@ -997,7 +1038,7 @@ def node_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
         Step(
             "Reboot and check",
             node.name,
-            ["The node comes up with its old name, address, host ID and SSH host keys."],
+            _reboot_text(node),
             ["reboot", "hostname -f", "ip -br addr", "zpool status" if node.report and node.report.pools() else "vgs"],
         ),
         join,
@@ -1214,6 +1255,9 @@ def file_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
     secret = any(backup.secret(item.path) for item in members)
     archive_name = "abr-file.tar.gz"
     archive = f"/root/{archive_name}"
+    how = members[0].how if single else None
+    if single and node:
+        how = node.how(path.removeprefix(node.prefix + "/"), members[0])
     group = FactGroup("The file" if single else "The folder")
     group.add("In the backup", path)
     group.add("On the node", f"{target} on {node_name}" if node_name else target or "nothing: it is the backup's own")
@@ -1223,9 +1267,7 @@ def file_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
             "Link to" if item.type == "link" else "Size", item.link if item.type == "link" else f"{item.size} bytes"
         )
         group.add("Mode and owner", f"{item.mode:04o} {item.uid}:{item.gid}" if item.mode is not None else None)
-        group.add(
-            "Restore", {"restore": "copied back by a restore", "reference": "kept for reference"}.get(item.how or "")
-        )
+        group.add("Restore", {"restore": "copied back by a restore", "reference": "kept for reference"}.get(how or ""))
     else:
         group.add("Members", str(len(members)))
     if secret:
@@ -1250,7 +1292,7 @@ def file_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
             ["See what the mistake changed before you change anything."],
             compare,
         ),
-        _put_back_step(path, node_name, where, target, archive, single, members[0].how if single else None),
+        _put_back_step(path, node_name, where, target, archive, single, how),
         Step(
             "Remove the download",
             f"{where} and {CLI}",
@@ -1393,7 +1435,7 @@ def database_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
         return guide
     job = backup.source.job_names[0] if backup.source.job_names else "<inventory-backup job>"
     guide.summary = [
-        f"The database of {node.name} is damaged and {', '.join(healthy)} still hold the cluster's. Put a copy taken "
+        f"The database of {node.name} is damaged and {', '.join(healthy)} still {'holds' if len(healthy) == 1 else 'hold'} the cluster's. Put a copy taken "
         f"from a healthy node in its place; {node.name} gets every later change from the cluster when it joins, since "
         "the node with the newer database leads. When no node is healthy, follow the guide for the whole cluster."
     ]

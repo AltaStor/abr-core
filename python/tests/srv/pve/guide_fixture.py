@@ -217,6 +217,7 @@ def report_a() -> dict[str, Any]:
         "accounts": [
             {"name": "root", "uid": 0, "gid": 0, "home": "/root", "shell": "/bin/bash"},
             {"name": "ops", "uid": 1000, "gid": 1000, "home": "/home/ops", "shell": "/bin/bash"},
+            {"name": "ceph", "uid": 64045, "gid": 64045, "home": "/var/lib/ceph", "shell": "/usr/sbin/nologin"},
             {"name": "nobody", "uid": 65534, "gid": 65534, "home": "/nonexistent", "shell": "/usr/sbin/nologin"},
         ],
     }

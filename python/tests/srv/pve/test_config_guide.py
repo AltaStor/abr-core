@@ -136,13 +136,42 @@ class NodeGuideTest(unittest.TestCase):
         guide = fixture.guide(fixture.two_nodes(), "node", node="pve-b")
         copy = "\n".join(next(step for step in guide.steps if step.title == "Copy the node's files back").commands)
 
-        self.assertIn("nodes/pve-b/files/etc/hostid", copy)
+        self.assertIn("nodes/pve-b/files/etc/hostname", copy)
         self.assertIn("nodes/pve-b/files/etc/systemd/system/multi-user.target.wants", copy)
         self.assertIn("--exclude=nodes/pve-b/files/root/.ssh/authorized_keys", copy)
         self.assertNotIn("etc/zfs/zpool.cache", copy)
         self.assertNotIn("etc/network/interfaces", copy)
         self.assertNotIn("ceph.service", copy)
         self.assertNotIn("cron.d/vzdump", copy)
+
+    def test_the_old_host_id_is_not_put_back_on_a_zfs_root_but_is_on_another_root(self) -> None:
+        def copy(node: str) -> str:
+            guide = fixture.guide(fixture.two_nodes(), "node", node=node)
+            return "\n".join(next(step for step in guide.steps if step.title == "Copy the node's files back").commands)
+
+        self.assertNotIn("etc/hostid", copy("pve-b"))
+        self.assertIn("nodes/pve-a/files/etc/hostid", copy("pve-a"))
+
+    def test_the_copy_step_tells_why_a_zfs_root_gets_no_host_id_back(self) -> None:
+        guide = fixture.guide(fixture.two_nodes(), "node", node="pve-b")
+        step = next(step for step in guide.steps if step.title == "Copy the node's files back")
+        text = " ".join(step.text)
+        self.assertIn("pve-b has a ZFS root file system and does not get its old /etc/hostid back", text)
+        self.assertIn("imported with -f", text)
+
+    def test_a_data_pool_is_imported_with_force_only_where_the_root_is_zfs(self) -> None:
+        guide = fixture.guide(fixture.two_nodes(), "node", node="pve-b")
+        commands = next(step for step in guide.steps if step.title == "Disks, pools and volume groups").commands
+        self.assertIn("zpool import -f tank", commands)
+        self.assertNotIn("zpool import tank", commands)
+
+    def test_the_host_id_file_of_a_zfs_root_is_kept_for_reference_in_the_file_guide(self) -> None:
+        guide = fixture.guide(fixture.two_nodes(), "file", path="nodes/pve-b/files/etc/hostid")
+        facts = {fact.label: fact.value for group in guide.facts for fact in group.facts}
+        self.assertEqual(facts["Restore"], "kept for reference")
+        guide = fixture.guide(fixture.two_nodes(), "file", path="nodes/pve-a/files/etc/hostid")
+        facts = {fact.label: fact.value for group in guide.facts for fact in group.facts}
+        self.assertEqual(facts["Restore"], "copied back by a restore")
 
     def test_a_two_node_cluster_without_a_qdevice_gets_one_expected_vote_first(self) -> None:
         stored = fixture.two_nodes()
