@@ -255,6 +255,12 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- When the ESXi host of a vSphere backup stopped answering, the backup failed, but its session ran on for about 20 more
+  minutes while each cleanup call to the lost host waited out the network's own limits, still saying it waited for the
+  connection. The server now gives a vSphere host 10 s to accept a connection and 30 s to acknowledge what it was sent
+  (`BACKUPSERVER_VSPHERE_CONNECT_SECONDS`, `BACKUPSERVER_VSPHERE_UNANSWERED_SECONDS`), so the session ends failed
+  within about two minutes, and from the failure on it says why the backup failed and that it is cleaning up. The
+  warning about a relocation block left on a standalone ESXi host names it an ESXi host, not a vCenter.
 - In a Hyper-V failover cluster, the restore context listed a volume each node has of its own (C:, F:) once, as one
   datastore of all nodes with one node's free space, so a nearly full volume of the chosen node could be shown as
   free and a restore to it failed only on the host. Such a volume is now a datastore of each node, with its own free

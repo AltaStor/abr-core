@@ -911,9 +911,9 @@ def _note_access_lock_retry(task_id: str, message: str) -> None:
     _update_finished_task(task_id, change)
 
 
-def access_lock_failure_reason(host: str, exc: BaseException) -> str:
+def access_lock_failure_reason(host: str, exc: BaseException, endpoint: str = "vCenter") -> str:
     if isinstance(exc, OSError):
-        return f"vCenter {host} cannot be reached ({exc})"
+        return f"{endpoint} {host} cannot be reached ({exc})"
     return str(exc)
 
 
@@ -961,7 +961,10 @@ def release_task_access_lock(task: dict[str, Any]) -> bool:
             release = getattr(node, "release_access_lock", None)
             lifted = bool(release(vm_name, vm_moref or None)) if callable(release) else False
     except Exception as exc:
-        reason = access_lock_failure_reason(str((hypervisor.get("metadata") or {}).get("host") or ""), exc)
+        recorded = task.get("access_lock") if isinstance(task.get("access_lock"), dict) else {}
+        reason = access_lock_failure_reason(
+            str((hypervisor.get("metadata") or {}).get("host") or ""), exc, str(recorded.get("endpoint") or "vCenter")
+        )
         logger.warning(
             "Could not lift the relocation block that task %s left on VM %r (%s); retrying later.",
             task_id,

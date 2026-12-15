@@ -492,12 +492,17 @@ def _report_access_lock(progress_callback: ProgressCallback, message: str, **ext
         pass
 
 
+def _endpoint_name(service_type: str) -> str:
+    return "ESXi host" if service_type == "HostAgent" else "vCenter"
+
+
 def _access_lock_not_released(
     task: dict[str, Any],
     progress_callback: ProgressCallback,
     vm_name: str,
     vm_moref: str,
     exc: BaseException,
+    endpoint: str = "vCenter",
 ) -> None:
     from ...services.backup_catalog import access_lock_failure_reason
 
@@ -505,12 +510,12 @@ def _access_lock_not_released(
     host = str((hypervisor.get("metadata") or {}).get("host") or "")
     message = (
         f"Could not lift the block on relocating VM {vm_name} that the data mover set for this backup, "
-        f"so Storage vMotion and DRS cannot move the VM yet: {access_lock_failure_reason(host, exc)}. "
+        f"so Storage vMotion and DRS cannot move the VM yet: {access_lock_failure_reason(host, exc, endpoint)}. "
         "The server keeps retrying."
     )
     logger.warning("%s (task %s)", message, task.get("id"))
     _report_access_lock(progress_callback, message, warning={"message": message, "vm_name": vm_name})
-    _record_access_lock(progress_callback, vm_name, vm_moref, retry_noted=True)
+    _record_access_lock(progress_callback, vm_name, vm_moref, retry_noted=True, endpoint=endpoint)
 
 
 def _consolidate_disks(
@@ -546,6 +551,7 @@ def _release_access_lock(
     progress_callback: ProgressCallback,
     vm_name: str,
     vm_moref: str,
+    endpoint: str = "vCenter",
 ) -> None:
     from ...services.backup_catalog import vm_in_use_by_another_task
 
@@ -560,7 +566,7 @@ def _release_access_lock(
     try:
         lifted = node.release_access_lock(vm_name, vm_moref or None)
     except Exception as exc:
-        _access_lock_not_released(task, progress_callback, vm_name, vm_moref, exc)
+        _access_lock_not_released(task, progress_callback, vm_name, vm_moref, exc, endpoint)
         return
     if lifted:
         _report_access_lock(
@@ -1437,6 +1443,16 @@ def _disk_failure_message(
     )
 
 
+def _cleanup_message(exc: BaseException) -> str:
+    if type(exc).__module__.startswith("pyVmomi"):
+        reason = _cbt_fault_text(exc)
+    else:
+        reason = next((line.strip() for line in str(exc).splitlines() if line.strip()), "")
+    if not reason:
+        return "The backup failed; cleaning up before the session ends"
+    return f"The backup failed ({reason.rstrip('.')}); cleaning up before the session ends"
+
+
 def _run_watched_disk_tool(
     command: list[str],
     *,
@@ -2037,7 +2053,7 @@ def run_vcenter_backup(
             snapshot_moref = str(backup_params.get("snapshot_moref") or "")
             if not vm_moref or not snapshot_moref:
                 raise VCenterBackupError("vCenter did not return VM or snapshot MoRef values")
-            _record_access_lock(progress_callback, vm_name, vm_moref)
+            _record_access_lock(progress_callback, vm_name, vm_moref, endpoint=_endpoint_name(service_type))
             access_lock_moref = vm_moref
 
             thumbprint = node.get_thumbprint()
@@ -3512,7 +3528,7 @@ def run_vcenter_backup(
             )
             snapshot_name = None
             _record_backup_snapshot(progress_callback, vm_name, None)
-            _release_access_lock(node, task, progress_callback, vm_name, access_lock_moref)
+            _release_access_lock(node, task, progress_callback, vm_name, access_lock_moref, _endpoint_name(service_type))
             access_lock_moref = None
             _consolidate_disks(node, task, progress_callback, vm_name)
 
@@ -3605,6 +3621,18 @@ def run_vcenter_backup(
         raise TaskStopRequested(_stop_message(stranded, repository_abr_path, task_root)) from None
     except Exception as exc:
         logger.exception("Task %s failed critically during vCenter interaction: %s", task.get("id"), exc)
+        if progress_callback is not None:
+            try:
+                progress_callback(
+                    {
+                        "stage": "cleanup",
+                        "message": _cleanup_message(exc),
+                        "updated_at": utc_now(),
+                        "worker_mode": "vcenter-abr-vmdk-tool",
+                    }
+                )
+            except Exception:
+                logger.debug("Could not announce the cleanup of task %s", task.get("id"), exc_info=True)
         _discard_task_backups(repository, repository_abr_path, written_backup_names, task_root, destination_root)
         changes, place = _vm_changes_during_backup(
             host, username, password, port, verify_ssl, vm_name, watch_moref, watch_since
@@ -3655,6 +3683,6 @@ def run_vcenter_backup(
         if access_lock_moref:
             try:
                 with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl) as node:
-                    _release_access_lock(node, task, progress_callback, vm_name, access_lock_moref)
+                    _release_access_lock(node, task, progress_callback, vm_name, access_lock_moref, _endpoint_name(service_type))
             except Exception as exc:
-                _access_lock_not_released(task, progress_callback, vm_name, access_lock_moref, exc)
+                _access_lock_not_released(task, progress_callback, vm_name, access_lock_moref, exc, _endpoint_name(service_type))

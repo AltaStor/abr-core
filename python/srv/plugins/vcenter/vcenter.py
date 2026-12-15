@@ -56,6 +56,44 @@ def _keepalive_interval_seconds() -> int:
     return env_int("BACKUPSERVER_VCENTER_SESSION_KEEPALIVE_SECONDS")
 
 
+def _connect_seconds() -> int:
+    return env_int("BACKUPSERVER_VSPHERE_CONNECT_SECONDS")
+
+
+def _unanswered_seconds() -> int:
+    return env_int("BACKUPSERVER_VSPHERE_UNANSWERED_SECONDS")
+
+
+def _give_up_when_unanswered(sock: Any, seconds: float) -> None:
+    sock.settimeout(None)
+    option = getattr(socket, "TCP_USER_TIMEOUT", None)
+    if option is not None:
+        sock.setsockopt(socket.IPPROTO_TCP, option, int(seconds * 1000))
+
+
+def _bounded_scheme(scheme: type, connect_seconds: float, unanswered_seconds: float) -> type:
+    class BoundedConnection(scheme):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs["timeout"] = connect_seconds
+            super().__init__(*args, **kwargs)
+
+        def connect(self) -> None:
+            super().connect()
+            _give_up_when_unanswered(self.sock, unanswered_seconds)
+
+    return BoundedConnection
+
+
+def _bound_waits(stub: Any, connect_seconds: float, unanswered_seconds: float) -> None:
+    if not isinstance(getattr(stub, "scheme", None), type):
+        return
+    for connection, _used in list(getattr(stub, "pool", None) or []):
+        if getattr(connection, "sock", None) is not None:
+            _give_up_when_unanswered(connection.sock, unanswered_seconds)
+    stub.schemeArgs.pop("timeout", None)
+    stub.scheme = _bounded_scheme(stub.scheme, connect_seconds, unanswered_seconds)
+
+
 def _retry_on_expired_session(method: Callable[..., _T]) -> Callable[..., _T]:
     """Re-login and retry once when vCenter has expired our API session.
 
@@ -541,13 +579,18 @@ class VCenterNode(Hypervisor):
         if is_encrypted(self.password):
             raise StoredCredentialUnreadable(unreadable_credential_message(f"for vCenter {self.host}"))
         context = ssl.create_default_context() if self.verify_ssl else ssl._create_unverified_context()
-        self.si = SmartConnect(
-            host=self.host,
-            port=self.port,
-            user=self.user,
-            pwd=self.password,
-            sslContext=context,
-        )
+        connect_seconds = _connect_seconds()
+        try:
+            socket.create_connection((self.host, int(self.port)), timeout=connect_seconds).close()
+        except TimeoutError as exc:
+            raise TimeoutError(f"{self.host}:{self.port} did not answer within {connect_seconds}s") from exc
+        si = SmartConnect(host=self.host, port=self.port, user=self.user, pwd=self.password, sslContext=context)
+        try:
+            _bound_waits(si._stub, connect_seconds, _unanswered_seconds())
+        except Exception:
+            Disconnect(si)
+            raise
+        self.si = si
         logger.info("Connected to vCenter: %s:%s", self.host, self.port)
 
     def disconnect(self) -> None:

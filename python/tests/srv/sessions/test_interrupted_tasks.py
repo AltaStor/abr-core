@@ -616,6 +616,25 @@ class AccessLockReleaseTests(SweepTestCase):
             "Permission denied",
         )
 
+    def test_an_esxi_host_that_cannot_be_reached_is_named_as_one(self) -> None:
+        self.assertEqual(
+            backup_catalog.access_lock_failure_reason("esx.local", OSError(110, "Connection timed out"), "ESXi host"),
+            "ESXi host esx.local cannot be reached ([Errno 110] Connection timed out)",
+        )
+
+    def test_the_retry_names_the_endpoint_the_backup_recorded(self) -> None:
+        self.node.raise_on_release = OSError(110, "Connection timed out")
+        TASKS["task-l7"] = self._with_lock("task-l7", "failed")
+        TASKS["task-l7"]["access_lock"]["endpoint"] = "ESXi host"
+
+        backup_catalog.release_pending_access_locks()
+
+        warnings = [message for level, message in self._messages("task-l7") if level == "warn"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("ESXi host ", warnings[0])
+        self.assertIn("cannot be reached ([Errno 110] Connection timed out)", warnings[0])
+        self.assertNotIn("vCenter ", warnings[0])
+
     def test_a_cleared_record_is_written_as_none_so_a_restart_does_not_bring_it_back(self) -> None:
         TASKS["task-l6"] = self._with_lock("task-l6", "failed")
         with patch("python.srv.services.backup_catalog.persist_task", wraps=backup_catalog.persist_task) as persist:

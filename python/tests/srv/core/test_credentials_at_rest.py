@@ -316,7 +316,7 @@ class UnreadablePasswordIsNeverSentTests(_KeyFileTestCase):
         stored = credential_encryption.encrypt_secret(VCENTER_PASSWORD)
         node = vcenter.VCenterNode("vc.local", "administrator@vsphere.local", credential_encryption.decrypt_secret(stored))
 
-        with patch.object(vcenter, "SmartConnect") as smart_connect:
+        with patch.object(vcenter, "SmartConnect") as smart_connect, patch.object(vcenter.socket, "create_connection"):
             node.connect()
 
         self.assertEqual(smart_connect.call_args.kwargs["pwd"], VCENTER_PASSWORD)
