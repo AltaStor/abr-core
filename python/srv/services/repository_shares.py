@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import os
 import pwd
+import re
 import secrets
 import shutil
 import socket
@@ -167,6 +168,9 @@ def _call_broker(operation: str, arguments: dict[str, str], *, what: str) -> dic
         raise api_error(500, "repository_share_failed", f"{what}: {exc.message}") from exc
 
 
+LEFT_BEHIND_ACCOUNT = re.compile(r"abr-smb-[a-z0-9]{8}")
+
+
 def _shares_conf() -> Path:
     return Path(os.environ.get(SHARES_CONF_ENV, "").strip() or DEFAULT_SHARES_CONF)
 
@@ -213,6 +217,12 @@ def samba_serving_problem(record: dict[str, Any]) -> str | None:
         if configured is None or not share or share in configured:
             return None
         problem = f"{_shares_conf()} has no share {share}"
+        others = [f"{name} for account {user}" for name, user in _left_behind_shares(folder)]
+        if others:
+            problem += (
+                f", and Samba shares {folder} as {', '.join(others)}, which no repository of this catalog records; the "
+                "server removes it"
+            )
     return f"Samba no longer serves {network_path(record)}: {problem}. The server puts it back when it starts"
 
 
@@ -230,19 +240,66 @@ def _parse_sections(text: str) -> dict[str, dict[str, str]]:
     return sections
 
 
-def _remove_left_behind_share(folder: str, *, what: str) -> None:
+def _left_behind_shares(folder: str) -> list[tuple[str, str]]:
     recorded = {str(_metadata(record).get("share") or "") for record in catalog_records(REPOSITORIES) if is_shared(record)}
-    for share, values in _configured_shares().items():
-        if values.get("path") != folder or share in recorded or not values.get("valid users"):
-            continue
+    return [
+        (share, values["valid users"])
+        for share, values in _configured_shares().items()
+        if values.get("path") == folder and share not in recorded and values.get("valid users")
+    ]
+
+
+def _remove_left_behind_share(folder: str, *, what: str) -> None:
+    for share, user in _left_behind_shares(folder):
         logger.warning(
-            "Samba still shares %s as %s for account %s, which no repository records (a share made while the server stopped); "
-            "it is removed first.",
+            "Samba still shares %s as %s for account %s, which no repository of this catalog records (a share made while "
+            "the server stopped, or by a start on another catalog); it is removed first.",
             folder,
             share,
-            values["valid users"],
+            user,
         )
-        _call_broker("remove-share", {"share": share, "user": values["valid users"]}, what=what)
+        _release_left_behind_account(folder, user)
+        try:
+            _call_broker("remove-share", {"share": share, "user": user}, what=what)
+        except ApiError as exc:
+            if exc.status_code == 503:
+                raise
+            raise api_error(
+                exc.status_code,
+                exc.code,
+                f"{exc.message}. Samba keeps sharing {folder} as {share} for account {user}, which no repository of this "
+                f"catalog records; remove the [{share}] section from {_shares_conf()} and the account {user} by hand",
+            ) from exc
+
+
+def _release_left_behind_account(folder: str, user: str) -> None:
+    owned = {str(_metadata(record).get("username") or "") for record in catalog_records(REPOSITORIES) if is_shared(record)}
+    if not LEFT_BEHIND_ACCOUNT.fullmatch(user) or user in owned:
+        return
+    try:
+        uid = posix_acl.account_id(user)
+        held = posix_acl.access_acl(Path(folder)).get(posix_acl.USER, uid) is not None
+    except posix_acl.PosixAclError:
+        return
+    if not held:
+        return
+    try:
+        posix_acl.release_tree(Path(folder), user)
+    except posix_acl.PosixAclError as exc:
+        logger.warning("The ACL entries of %s on %s could not all be removed: %s", user, folder, exc)
+    own = os.geteuid()
+    parents = [str(parent) for parent in Path(folder).parents if _owned_by(parent, own)]
+    try:
+        posix_acl.revoke_passage(parents, user)
+    except posix_acl.PosixAclError as exc:
+        logger.warning("The entries of %s on the folders above %s could not all be removed: %s", user, folder, exc)
+
+
+def _owned_by(path: Path, uid: int) -> bool:
+    try:
+        return path.stat().st_uid == uid
+    except OSError:
+        return False
 
 
 def _token(alphabet: str, length: int) -> str:
@@ -442,6 +499,15 @@ def _restore_share(record: dict[str, Any]) -> str:
         _forget_unreadable_share(record, share, user)
         return "reset"
 
+    what = f"The share {share} of {_name(record)} could not be restored"
+    try:
+        _remove_left_behind_share(_folder(record), what=what)
+    except ApiError as exc:
+        if exc.status_code == 503:
+            logger.warning("%s; it is tried again when the server starts next time.", exc.message)
+        else:
+            logger.warning("%s, then restart the server to put the share back.", exc.message)
+        return "kept"
     try:
         _call_broker(
             "add-share",
@@ -452,7 +518,7 @@ def _restore_share(record: dict[str, Any]) -> str:
                 "path": _folder(record),
                 **({"protected": "yes"} if is_protected(record) else {}),
             },
-            what=f"The share {share} of {_name(record)} could not be restored",
+            what=what,
         )
     except ApiError as exc:
         logger.warning("%s; it is tried again when the server starts next time.", exc.message)

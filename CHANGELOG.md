@@ -255,6 +255,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- After a start on an empty catalog had shared the Initial Repo's folder under a new name, the catalog brought back
+  could not get its own share of that folder back: every start was refused because the folder was already shared, and
+  said it would try again. The server now removes a share of the folder that no repository of its catalog records,
+  with its account, before it puts its own share back.
 - When the server was killed or crashed during a Hyper-V backup, abr-vhdx-tool went on writing on the host, the
   restarted server tried once to remove the session's files while the tool still held them, and the whole copied disk
   stayed in the repository with no restore point, while the session said its partial output was discarded. The
