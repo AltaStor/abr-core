@@ -1104,7 +1104,7 @@ Example:
 abr restore context --restore-point rp-2026-05-16-0200-f1 
 
 Note: 
-The SOURCE column holds the exact names the mapping flags take: a datastore name for --datastore-map, a network name for --network-map, a disk label or ID for --disk-datastore, and an adapter label or ID for --nic-network. Two adapters on one source network produce one network row each but separate adapter rows, which is the difference between --network-map and --nic-network. JSON output carries the whole context, including every disk and adapter ID and the targets the restore point can reach. 
+The SOURCE column holds the exact names the mapping flags take: a datastore name for --datastore-map, a network name for --network-map, a disk label or ID for --disk-datastore, and an adapter label or ID for --nic-network. Two adapters on one source network produce one network row each but separate adapter rows, which is the difference between --network-map and --nic-network. JSON output carries the whole context, including every disk and adapter ID and the targets the restore point can reach. In a Hyper-V failover cluster or a Proxmox VE cluster, a volume or storage each node has of its own (C:, local-lvm) is listed once per node, with that node's own free space and an ID that names the node; a volume the nodes share (a Cluster Shared Volume, a shared storage) is listed once for all of them. --datastore takes the name, and the restore writes to the one of its target host. 
 
 abr restore start 
 
