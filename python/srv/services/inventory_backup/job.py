@@ -329,6 +329,15 @@ def _store_everywhere(
             message = f"Repository {repository.get('name')}: {line}"
             warnings.append(message)
             _warn(progress_callback, progress, "inventory_backup_warning", message)
+        if stored.held:
+            # Not a warning: it is what Object Lock is for, and a run after the holds end removes them
+            _report(
+                progress_callback,
+                progress,
+                f"Repository {repository.get('name')}: {len(stored.held)} older backup(s) stay under Object Lock "
+                f"until their holds end, so more than {keep} are kept for now",
+                stage="store",
+            )
         results.append({"status": "ok", **stored.as_json(), "created_at": made.envelope["created_at"]})
     return results
 

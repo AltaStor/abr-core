@@ -312,6 +312,29 @@ class RunningTest(JobTestCase):
             self.stored("r1"), ["abr-inventory-pve-1-20261215T030000Z", "abr-inventory-pve-1-20261215T040000Z"]
         )
 
+    def test_backups_that_object_lock_holds_stay_and_the_run_says_so_without_a_warning(self) -> None:
+        def refuse(repository: dict[str, Any], abr_path: str, name: str, **_: Any) -> None:
+            raise StorageToolError("Object is WORM protected")
+
+        created = self.create(keep=1, repos=["Main"])
+        times = iter(f"2026-12-15T0{hour}:00:00Z" for hour in range(1, 4))
+        messages: list[str] = []
+        lock = {"mode": "governance", "retention_days": 1}
+        with (
+            patch.object(job, "_object_time", lambda: next(times)),
+            patch.object(store, "object_lock", lambda repository: lock),
+            patch.object(
+                store, "apply_repository_immutability", lambda *a, **k: {"held_until": "2026-12-17T00:00:00Z"}
+            ),
+            patch.object(store, "remove_disk_tool_backup", refuse),
+        ):
+            for _ in range(3):
+                finished = self.run_job(created["id"], progress=lambda update: messages.append(update["message"]))
+        self.assertEqual(len(self.stored("r1")), 3)
+        self.assertEqual(finished["status"], "completed", finished)
+        self.assertEqual(finished["result"]["warnings"], [])
+        self.assertTrue(any("2 older backup(s) stay under Object Lock until their holds end" in m for m in messages))
+
     def test_a_job_whose_inventory_is_gone_fails_with_a_message(self) -> None:
         created = self.create()
         HYPERVISORS.pop("pve-1")
