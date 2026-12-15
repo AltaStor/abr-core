@@ -35,8 +35,11 @@ class ServiceTestCase(unittest.TestCase):
         self.enterContext(mock.patch.object(config_provider, "package_path", return_value=None))
         self.provider = PveConfigProvider(connect=lambda record: self.cluster)
 
-    def make(self, **options) -> service.MadeBackup:
+    def make(self, with_recovery_key: bool = False, **options) -> service.MadeBackup:
         options.setdefault("password", PASSWORD)
+        self.recovery_key = None
+        if with_recovery_key:
+            self.recovery_key, options["recovery_public"] = sealing.new_recovery_key()
         return service.make_backup(
             RECORD,
             self.provider,
@@ -80,13 +83,14 @@ class MakingTest(ServiceTestCase):
     def test_no_secret_and_no_address_is_in_the_object_in_clear(self):
         made = self.make(with_recovery_key=True)
         text = made.path.read_text()
-        for secret in (PASSWORD, made.recovery_key, "10.0.0.1", "localhost", "authorized_keys", "storage.cfg"):
+        for secret in (PASSWORD, self.recovery_key, "10.0.0.1", "localhost", "authorized_keys", "storage.cfg"):
             self.assertNotIn(secret, text)
 
     def test_a_job_without_a_recovery_key_gets_none_and_one_with_it_gets_a_key_once(self):
-        self.assertIsNone(self.make().recovery_key)
+        self.make()
+        self.assertIsNone(self.recovery_key)
         made = self.make(with_recovery_key=True)
-        self.assertTrue(made.recovery_key.startswith("abrk1-"))
+        self.assertTrue(self.recovery_key.startswith("abrk1-"))
         self.assertEqual(sealing.slot_types(envelope.slots_of(made.envelope)), ["password", "recovery"])
 
     def test_a_partial_backup_is_marked_in_the_envelope(self):
@@ -128,7 +132,7 @@ class OpeningTest(ServiceTestCase):
     def test_the_recovery_key_opens_it_to_the_same_content(self):
         made = self.make(with_recovery_key=True)
         by_password = self.open(made, PASSWORD)
-        by_key = service.open_backup(made.path, made.recovery_key, self.provider, self.root / "opened-by-key")
+        by_key = service.open_backup(made.path, self.recovery_key, self.provider, self.root / "opened-by-key")
         self.assertEqual([i.sha256 for i in by_key.manifest.items], [i.sha256 for i in by_password.manifest.items])
 
     def test_a_wrong_password_and_a_wrong_recovery_key_are_refused_apart(self):
@@ -136,12 +140,12 @@ class OpeningTest(ServiceTestCase):
         with self.assertRaisesRegex(WrongSecretError, "password is not the one"):
             self.open(made, "wrong password here")
         with self.assertRaisesRegex(WrongSecretError, "recovery key is not the one"):
-            self.open(made, sealing.new_recovery_key())
+            self.open(made, sealing.new_recovery_key()[0])
 
     def test_a_recovery_key_for_a_backup_that_has_none_is_refused_by_saying_so(self):
         made = self.make()
         with self.assertRaisesRegex(WrongSecretError, "no slot for one"):
-            self.open(made, sealing.new_recovery_key())
+            self.open(made, sealing.new_recovery_key()[0])
 
     def test_the_provider_checks_what_it_wrote(self):
         members = self.cluster.cluster_members()

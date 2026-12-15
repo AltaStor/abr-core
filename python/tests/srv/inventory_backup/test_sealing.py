@@ -35,7 +35,7 @@ def unseal(blob: bytes, key: bytes) -> bytes:
 
 class RecoveryKeyTest(unittest.TestCase):
     def test_a_new_key_reads_back_with_the_case_and_dashes_a_person_changes(self):
-        text = sealing.new_recovery_key()
+        text, _ = sealing.new_recovery_key()
         self.assertTrue(text.startswith("abrk1-"))
         raw = sealing.recovery_key_bytes(text)
         self.assertEqual(len(raw), 32)
@@ -43,10 +43,17 @@ class RecoveryKeyTest(unittest.TestCase):
         self.assertEqual(sealing.recovery_key_bytes(typed.replace("ABRK1 ", "abrk1-")), raw)
 
     def test_two_keys_differ(self):
-        self.assertNotEqual(sealing.new_recovery_key(), sealing.new_recovery_key())
+        self.assertNotEqual(sealing.new_recovery_key()[0], sealing.new_recovery_key()[0])
+
+    def test_the_public_half_is_what_the_key_gives_back_when_it_is_typed(self):
+        text, public = sealing.new_recovery_key()
+        self.assertEqual(len(public), 32)
+        self.assertEqual(sealing.recovery_public_key(text), public)
+        self.assertEqual(sealing.recovery_public_key(text.upper()), public)
+        self.assertNotEqual(public, sealing.recovery_key_bytes(text))
 
     def test_a_typing_mistake_is_told_from_a_key_of_another_backup(self):
-        text = sealing.new_recovery_key()
+        text, _ = sealing.new_recovery_key()
         body = text[len("abrk1-") :]
         flipped = ("B" if body[0] != "B" else "C") + body[1:]
         with self.assertRaisesRegex(ValueError, "typing mistake"):
@@ -68,11 +75,21 @@ class SlotsTest(unittest.TestCase):
 
     def test_the_recovery_key_opens_the_same_data_key(self):
         key = sealing.new_data_key()
-        recovery = sealing.new_recovery_key()
-        slots = sealing.make_slots(key, password="correct horse", recovery_key=recovery, iterations=FAST)
+        recovery, public = sealing.new_recovery_key()
+        slots = sealing.make_slots(key, password="correct horse", recovery_public=public, iterations=FAST)
         self.assertEqual(sealing.slot_types(slots), ["password", "recovery"])
         self.assertEqual(sealing.open_slots(slots, recovery), key)
         self.assertEqual(sealing.open_slots(slots, recovery.upper()), key)
+
+    def test_every_backup_of_a_job_opens_with_the_key_though_the_job_keeps_only_its_public_half(self):
+        recovery, public = sealing.new_recovery_key()
+        first, second = sealing.new_data_key(), sealing.new_data_key()
+        slots_one = sealing.make_slots(first, password="correct horse", recovery_public=public, iterations=FAST)
+        slots_two = sealing.make_slots(second, password="correct horse", recovery_public=public, iterations=FAST)
+        self.assertEqual(sealing.open_slots(slots_one, recovery), first)
+        self.assertEqual(sealing.open_slots(slots_two, recovery), second)
+        self.assertNotEqual(slots_one[1]["ephemeral_public"], slots_two[1]["ephemeral_public"])
+        self.assertNotIn(recovery, str(slots_one))
 
     def test_a_wrong_password_is_refused(self):
         slots = sealing.make_slots(sealing.new_data_key(), password="correct horse", iterations=FAST)
@@ -81,20 +98,23 @@ class SlotsTest(unittest.TestCase):
 
     def test_a_recovery_key_of_another_backup_is_refused(self):
         slots = sealing.make_slots(
-            sealing.new_data_key(), password="correct horse", recovery_key=sealing.new_recovery_key(), iterations=FAST
+            sealing.new_data_key(),
+            password="correct horse",
+            recovery_public=sealing.new_recovery_key()[1],
+            iterations=FAST,
         )
         with self.assertRaisesRegex(WrongSecretError, "recovery key is not the one"):
-            sealing.open_slots(slots, sealing.new_recovery_key())
+            sealing.open_slots(slots, sealing.new_recovery_key()[0])
 
     def test_a_backup_without_a_recovery_key_says_it_has_no_slot_for_one(self):
         slots = sealing.make_slots(sealing.new_data_key(), password="correct horse", iterations=FAST)
         with self.assertRaisesRegex(WrongSecretError, "no slot for one"):
-            sealing.open_slots(slots, sealing.new_recovery_key())
+            sealing.open_slots(slots, sealing.new_recovery_key()[0])
 
     def test_the_password_does_not_open_the_recovery_slot_and_the_other_way_round(self):
         key = sealing.new_data_key()
-        recovery = sealing.new_recovery_key()
-        slots = sealing.make_slots(key, password="correct horse", recovery_key=recovery, iterations=FAST)
+        recovery, public = sealing.new_recovery_key()
+        slots = sealing.make_slots(key, password="correct horse", recovery_public=public, iterations=FAST)
         only_recovery = [slot for slot in slots if slot["type"] == "recovery"]
         with self.assertRaises(WrongSecretError):
             sealing.open_slots(only_recovery, "correct horse")

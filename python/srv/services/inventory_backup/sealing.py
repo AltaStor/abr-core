@@ -9,6 +9,8 @@ the recovery key.
 The wrapped keys are the slots, kept in the envelope in clear.
 Whoever has one secret gets the data key, and whoever has none cannot read the archive.
 The recovery key is made once, shown once and never kept.
+It is a private key: the job keeps its public half, which is no secret, and wraps the data key of every backup to it, so
+that a run needs nothing the administrator has put away.
 """
 
 from __future__ import annotations
@@ -21,7 +23,8 @@ import struct
 from typing import Any, BinaryIO
 
 from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
@@ -51,13 +54,28 @@ class WrongSecretError(Exception):
 # ---- the recovery key -------------------------------------------------------------------------------------------
 
 
-def new_recovery_key() -> str:
-    """A fresh recovery key as text the administrator can write down: abrk1- and 14 groups of 4 letters and digits.
+def new_recovery_key() -> tuple[str, bytes]:
+    """A fresh recovery key and its public half.
 
+    The key is text the administrator can write down: abrk1- and 14 groups of 4 letters and digits.
     The last 3 bytes of the 35 behind it are a check of the first 32, so that a typing mistake is told apart from a
     key that belongs to another backup.
+    The public half is what the job keeps to wrap the data keys of its backups.
     """
-    return _recovery_text(os.urandom(KEY_BYTES))
+    private = X25519PrivateKey.generate()
+    raw = private.private_bytes(
+        serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+    )
+    return _recovery_text(raw), _public_bytes(private.public_key())
+
+
+def _public_bytes(public: X25519PublicKey) -> bytes:
+    return public.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+
+
+def recovery_public_key(text: str) -> bytes:
+    """The public half of a recovery key typed by hand; raises ValueError as recovery_key_bytes does."""
+    return _public_bytes(X25519PrivateKey.from_private_bytes(recovery_key_bytes(text)).public_key())
 
 
 def _recovery_text(key: bytes) -> str:
@@ -117,20 +135,24 @@ def _password_key(password: str, salt: bytes, iterations: int) -> bytes:
     )
 
 
-def _recovery_wrapping_key(key: bytes, salt: bytes) -> bytes:
-    return HKDF(algorithm=hashes.SHA256(), length=KEY_BYTES, salt=salt, info=b"abr-inventory-backup-recovery").derive(
-        key
-    )
+def _recovery_wrapping_key(shared: bytes, ephemeral_public: bytes) -> bytes:
+    return HKDF(
+        algorithm=hashes.SHA256(), length=KEY_BYTES, salt=ephemeral_public, info=b"abr-inventory-backup-recovery"
+    ).derive(shared)
 
 
 def make_slots(
     data_key: bytes,
     *,
     password: str,
-    recovery_key: str | None = None,
+    recovery_public: bytes | None = None,
     iterations: int = PBKDF2_ITERATIONS,
 ) -> list[dict[str, Any]]:
-    """The slots that open data_key: one for the password, and one for the recovery key when there is one."""
+    """The slots that open data_key: one for the password, and one for the recovery key when its public half is given.
+
+    The recovery slot holds the data key wrapped to that public key with a key agreement, so the recovery key itself is
+    not needed to make it.
+    """
     slots = []
     salt, nonce = os.urandom(SALT_BYTES), os.urandom(NONCE_BYTES)
     wrapped = AESGCM(_password_key(password, salt, iterations)).encrypt(nonce, data_key, _SLOT_AAD)
@@ -144,16 +166,17 @@ def make_slots(
             "wrapped_key": _b64(wrapped),
         }
     )
-    if recovery_key is not None:
-        salt, nonce = os.urandom(SALT_BYTES), os.urandom(NONCE_BYTES)
-        wrapped = AESGCM(_recovery_wrapping_key(recovery_key_bytes(recovery_key), salt)).encrypt(
-            nonce, data_key, _SLOT_AAD
-        )
+    if recovery_public is not None:
+        ephemeral = X25519PrivateKey.generate()
+        ephemeral_public = _public_bytes(ephemeral.public_key())
+        shared = ephemeral.exchange(X25519PublicKey.from_public_bytes(recovery_public))
+        nonce = os.urandom(NONCE_BYTES)
+        wrapped = AESGCM(_recovery_wrapping_key(shared, ephemeral_public)).encrypt(nonce, data_key, _SLOT_AAD)
         slots.append(
             {
                 "type": "recovery",
-                "kdf": "hkdf-sha256",
-                "salt": _b64(salt),
+                "kdf": "x25519-hkdf-sha256",
+                "ephemeral_public": _b64(ephemeral_public),
                 "nonce": _b64(nonce),
                 "wrapped_key": _b64(wrapped),
             }
@@ -178,7 +201,10 @@ def open_slots(slots: list[dict[str, Any]], secret: str) -> bytes:
     for slot in candidates:
         try:
             if wanted == "recovery":
-                wrapping = _recovery_wrapping_key(recovery_key_bytes(secret), _unb64(slot.get("salt")))
+                ephemeral_public = _unb64(slot.get("ephemeral_public"))
+                private = X25519PrivateKey.from_private_bytes(recovery_key_bytes(secret))
+                shared = private.exchange(X25519PublicKey.from_public_bytes(ephemeral_public))
+                wrapping = _recovery_wrapping_key(shared, ephemeral_public)
             else:
                 iterations = int(slot.get("iterations") or 0)
                 if iterations < 1:

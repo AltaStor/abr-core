@@ -33,8 +33,6 @@ class MadeBackup:
     name: str
     envelope: dict[str, Any]
     collection: Collection
-    # Shown once and never kept; None when the job has no recovery key
-    recovery_key: str | None
 
 
 @dataclass
@@ -55,12 +53,13 @@ def make_backup(
     created_at: str,
     server_id: str | None,
     product_version: str | None,
-    with_recovery_key: bool = False,
+    recovery_public: bytes | None = None,
     progress: ProgressCallback = None,
     iterations: int = PBKDF2_ITERATIONS,
 ) -> MadeBackup:
     """Collect the configuration of the inventory record and write the object into folder.
 
+    The job keeps the public half of its recovery key, if it has one, and gives it as recovery_public.
     Raises CollectionFailed when a required part is missing, and ValueError when the password is empty.
     The folder holds nothing but the object afterwards, whatever happens.
     """
@@ -70,9 +69,8 @@ def make_backup(
     name = envelopes.object_name(inventory_id, created_at)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     work, sealed = folder / WORK_NAME, folder / SEALED_NAME
-    recovery_key = sealing.new_recovery_key() if with_recovery_key else None
     data_key = sealing.new_data_key()
-    slots = sealing.make_slots(data_key, password=password, recovery_key=recovery_key, iterations=iterations)
+    slots = sealing.make_slots(data_key, password=password, recovery_public=recovery_public, iterations=iterations)
     try:
         with sealed.open("wb") as out:
             writer = ArchiveWriter(out, data_key)
@@ -117,7 +115,7 @@ def make_backup(
     finally:
         shutil.rmtree(work, ignore_errors=True)
         sealed.unlink(missing_ok=True)
-    return MadeBackup(path, name, document, collection, recovery_key)
+    return MadeBackup(path, name, document, collection)
 
 
 def open_backup(
