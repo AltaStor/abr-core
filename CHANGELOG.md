@@ -255,6 +255,9 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Ctrl+C on a running `abr` command printed a Python traceback. It now prints one line saying what was stopped: a
+  download says it wrote nothing or that its output is incomplete, a command following a session names it and how to
+  stop it on the server. The exit status stays that of SIGINT (130).
 - A backup through a standalone ESXi host whose VM was deleted while it ran failed with "failed to open disk ...
   Unknown error" and did not say why, since the host refuses the event query vCenter answers. The server now reads
   the host's events another way and says that the VM was powered off and deleted or removed from the inventory on

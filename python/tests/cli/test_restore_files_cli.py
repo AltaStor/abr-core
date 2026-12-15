@@ -22,7 +22,7 @@ import requests
 from python.cli.cli_context import CliContext
 from python.cli.cli_output_renderer import CliOutputRenderer
 from python.cli.commands.restore_file_commands import place_name, resolve_place, system_name
-from python.cli.errors import CliStructuredError
+from python.cli.errors import CliStructuredError, CommandStopped
 from python.cli.exit_codes import INVALID_STATE
 from python.cli.parsing.parser_builder import AltaStorParserBuilder
 
@@ -48,15 +48,18 @@ def session(state: str = "ready", volumes=VOLUMES) -> dict:
 
 
 class FakeResponse:
-    def __init__(self, chunks: list[bytes], *, broken: bool = False) -> None:
+    def __init__(self, chunks: list[bytes], *, broken: bool = False, stopped: bool = False) -> None:
         self.chunks = chunks
         self.broken = broken
+        self.stopped = stopped
         self.raw = io.BytesIO(b"".join(chunks))
 
     def iter_content(self, size: int):
         yield from self.chunks
         if self.broken:
             raise requests.exceptions.ChunkedEncodingError("Response ended prematurely")
+        if self.stopped:
+            raise KeyboardInterrupt
 
 
 class FakeApiClient:
@@ -167,6 +170,21 @@ class CommandTests(CliCase):
         self.assertIn("os1: Debian 13.8 (web-01)", out)
         self.assertIn("/boot", out)
         self.assertIn("a LUKS encrypted volume", out)
+
+    def test_open_wait_stopped_with_ctrl_c_says_the_session_still_opens_and_how_to_close_it(self) -> None:
+        client = FakeApiClient(states=["starting", "starting", "ready"])
+        args = AltaStorParserBuilder().build().parse_args(["restore", "files", "open", "--restore-point", "rp-1", "--wait"])
+        context = CliContext(base_url="http://example.test", output="table", api_client=client, output_renderer=CliOutputRenderer())
+
+        with patch("python.cli.commands.base.CliContext.from_args", return_value=context), patch(
+            "python.cli.commands.restore_file_commands.time.sleep", side_effect=KeyboardInterrupt
+        ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), self.assertRaises(CommandStopped) as stopped:
+            args.handler(args)
+
+        self.assertEqual(
+            str(stopped.exception),
+            "Stopped waiting for session s-1, which still opens on the server; abr restore files close --session s-1 closes it.",
+        )
 
     def test_open_that_fails_exits_with_the_invalid_state_code(self) -> None:
         client = FakeApiClient(states=["failed"])
@@ -307,6 +325,45 @@ class DownloadTests(CliCase):
             self.run_cli(["restore", "files", "get", "--session", "s-1", "/etc", "--file", str(target)], client)
         self.assertEqual(raised.exception.code, "download_broke_off")
         self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_a_download_stopped_with_ctrl_c_says_so_and_leaves_no_file(self) -> None:
+        client = FakeApiClient()
+        client.download = FakeResponse([b"half"], stopped=True)
+        target = self.folder / "all.tar"
+
+        with self.assertRaises(CommandStopped) as stopped:
+            self.run_cli(["restore", "files", "get", "--session", "s-1", "/etc", "--file", str(target)], client)
+
+        self.assertEqual(str(stopped.exception), "Download stopped; nothing was written.")
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_a_download_to_standard_output_stopped_with_ctrl_c_says_the_archive_is_incomplete(self) -> None:
+        client = FakeApiClient()
+        client.download = FakeResponse([b"half"], stopped=True)
+        args = AltaStorParserBuilder().build().parse_args(["restore", "files", "get", "--session", "s-1", "/etc", "--file", "-"])
+        context = CliContext(base_url="http://example.test", output="table", api_client=client, output_renderer=CliOutputRenderer())
+        sink = io.BytesIO()
+        stdout = io.TextIOWrapper(sink)
+
+        with patch("python.cli.commands.base.CliContext.from_args", return_value=context), redirect_stdout(
+            stdout
+        ), self.assertRaises(CommandStopped) as stopped:
+            args.handler(args)
+
+        self.assertEqual(sink.getvalue(), b"half")
+
+        self.assertEqual(str(stopped.exception), "Download stopped; the archive written to standard output is incomplete.")
+
+    def test_an_extract_stopped_with_ctrl_c_names_the_folder_it_left_incomplete(self) -> None:
+        client = FakeApiClient()
+        client.download = FakeResponse([b"PK"], stopped=True)
+        out = self.folder / "out"
+
+        with self.assertRaises(CommandStopped) as stopped:
+            self.run_cli(["restore", "files", "get", "--session", "s-1", "/etc", "--extract", str(out), "--format", "zip"], client)
+
+        self.assertEqual(str(stopped.exception), f"Download stopped; what was unpacked into {out} so far is incomplete.")
+        self.assertEqual(list(out.iterdir()), [])
 
     def test_extract_unpacks_a_tar_gz_and_leaves_out_links_out_of_the_folder(self) -> None:
         archive = io.BytesIO()

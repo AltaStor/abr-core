@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import io
+import threading
+import types
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+from python.cli.errors import CommandStopped
 from python.cli.progress_watch import run_with_elapsed_indicator, session_watch_succeeded, watch_session
 
 
@@ -96,6 +99,21 @@ class WatchSessionTests(unittest.TestCase):
         self.assertEqual(result["state"], "completed")
 
 
+    def test_ctrl_c_ends_the_bar_line_and_says_the_session_still_runs_and_how_to_stop_it(self) -> None:
+        api_client = MagicMock()
+        api_client.get.side_effect = [{"state": "running", "progress": 40, "message": "Backing up disk 1/1: 40%"}, KeyboardInterrupt]
+        stream = _FakeStream(tty=True)
+
+        with self.assertRaises(CommandStopped) as stopped:
+            watch_session(api_client, "sess-9", poll_seconds=0, stream=stream)
+
+        self.assertEqual(
+            str(stopped.exception),
+            "Stopped following session sess-9, which still runs on the server; abr session stop --id sess-9 stops it.",
+        )
+        self.assertTrue(stream.getvalue().endswith("40%\n"))
+
+
 class SessionWatchSucceededTests(unittest.TestCase):
     def test_completed_is_the_only_successful_state(self) -> None:
         self.assertTrue(session_watch_succeeded({"state": "completed"}))
@@ -130,6 +148,38 @@ class RunWithElapsedIndicatorTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             run_with_elapsed_indicator(boom, stream=_FakeStream(tty=True))
+
+    def test_ctrl_c_without_a_terminal_says_the_server_still_finishes_the_request(self) -> None:
+        def interrupted():
+            raise KeyboardInterrupt
+
+        with self.assertRaises(CommandStopped) as stopped:
+            run_with_elapsed_indicator(interrupted, stream=_FakeStream(tty=False))
+
+        self.assertEqual(
+            str(stopped.exception), "Stopped waiting for the server; a request it already received still runs to the end there."
+        )
+
+    def test_ctrl_c_on_a_terminal_clears_the_elapsed_line_first(self) -> None:
+        class Interrupted:
+            def __init__(self) -> None:
+                self.waits = 0
+
+            def wait(self, timeout: float) -> bool:
+                self.waits += 1
+                if self.waits > 1:
+                    raise KeyboardInterrupt
+                return False
+
+            def set(self) -> None:
+                pass
+
+        stream = _FakeStream(tty=True)
+        threads = types.SimpleNamespace(Thread=threading.Thread, Event=Interrupted)
+        with patch("python.cli.progress_watch.threading", threads), self.assertRaises(CommandStopped):
+            run_with_elapsed_indicator(lambda: None, label="Rescanning", stream=stream)
+
+        self.assertTrue(stream.getvalue().endswith("\r" + " " * len("Rescanning... 0s elapsed") + "\r"))
 
     def test_tty_stream_writes_an_elapsed_time_indicator(self) -> None:
         import time
