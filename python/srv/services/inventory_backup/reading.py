@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 
-"""Reading inventory backups where they are stored, without a node: listing, opening, verifying, extracting, comparing.
+"""Reading inventory backups where they are stored, without a node: listing, opening, verifying, extracting, comparing,
+and the restore guide each platform writes from a backup.
 
 Listing needs no secret, since the envelope is in clear: it goes over the root of every repository, or of the one
 named, and reads the envelope of each backup, which is kept in memory once read because an object never changes.
@@ -39,6 +40,7 @@ from . import envelope as envelopes
 from . import sealing, service, store
 from .archive import ArchiveError, Extraction, Item, Manifest, check_member_path
 from .envelope import EnvelopeError, parse_object_name
+from .guide import GuideError, GuideSource, render_text
 from .job_settings import is_inventory_backup_job, settings_of
 from .provider import InventoryBackupProvider, NoProvider, provider_for
 from .sealing import SealError, WrongSecretError
@@ -49,6 +51,8 @@ ENVELOPE_CACHE_SIZE = 4096
 DIFF_FILE_LIMIT = 1 << 20
 DIFF_LINES_PER_FILE = 400
 DIFF_LINES_TOTAL = 5000
+# The largest file a guide reads, such as a node's report
+GUIDE_FILE_LIMIT = 16 << 20
 DAMAGE = (SealError, ArchiveError, EnvelopeError)
 
 _ENVELOPES: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
@@ -253,15 +257,23 @@ def show_backup(repository_id: str, name: str) -> dict[str, Any]:
 # ---- opening -------------------------------------------------------------------------------------------------
 
 
+def _inventory_backup_jobs(inventory_id: str) -> list[dict[str, Any]]:
+    """This server's inventory-backup jobs of the inventory."""
+    from python.srv.services.engine import job_records
+
+    return [
+        job
+        for job in job_records.normalized_job_records()
+        if is_inventory_backup_job(job) and str(job.get("inventory_id") or "") == inventory_id
+    ]
+
+
 def _job_passwords(inventory_id: str) -> list[str]:
     """The passwords of this server's inventory-backup jobs of the inventory, each once."""
     from python.srv.core.credential_encryption import is_encrypted
-    from python.srv.services.engine import job_records
 
     found: list[str] = []
-    for job in job_records.normalized_job_records():
-        if not is_inventory_backup_job(job) or str(job.get("inventory_id") or "") != inventory_id:
-            continue
+    for job in _inventory_backup_jobs(inventory_id):
         password = str(settings_of(job).get("encryption_key") or "")
         if password and not is_encrypted(password) and password not in found:
             found.append(password)
@@ -606,4 +618,54 @@ def diff_backups(repository_id: str, name: str, payload: dict[str, Any]) -> dict
             "removed": removed,
             "changed": changed,
             "unchanged": same,
+        }
+
+
+# ---- the restore guide ---------------------------------------------------------------------------------------
+
+
+def guide_backup(repository_id: str, name: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """The restore guide for one failure, written by the platform's provider from the backup: as data and as text.
+
+    payload names the failure and, where it needs them, the node and the member path. 422 when the platform has no
+    guide for the failure or the backup does not hold what the payload names.
+    """
+    repository, name = repository_by_id(repository_id), checked_name(name)
+    failure = str(payload.get("failure") or "").strip()
+    reference = _reference(repository, name)
+    with _workspace() as folder:
+        try:
+            opened = open_stored(repository, name, payload, folder)
+        except DAMAGE as exc:
+            raise _damaged(name, exc) from exc
+        backup = opened.backup
+        manifest = backup.manifest
+
+        def read(paths: set[str]) -> dict[str, bytes]:
+            return backup.archive.read_files(set(paths), manifest, limit=GUIDE_FILE_LIMIT)
+
+        inventory_id = str(reference["inventory_id"])
+        source = GuideSource(
+            name=name,
+            repository_name=str(repository.get("name") or ""),
+            created_at=str(reference["created_at"]),
+            # The name the catalog knows the inventory by now, which the guide's commands use
+            inventory_name=reference["inventory_name"] or backup.envelope.get("inventory_name"),
+            manifest=manifest,
+            read=read,
+            job_names=[str(job["name"]) for job in _inventory_backup_jobs(inventory_id) if job.get("name")],
+        )
+        options = {key: payload.get(key) for key in ("node", "path") if payload.get(key) is not None}
+        try:
+            guide = opened.provider.guide(source, failure, options)
+        except GuideError as exc:
+            raise api_error(422, "invalid_argument", str(exc)) from exc
+        except DAMAGE as exc:
+            raise _damaged(name, exc) from exc
+        return {
+            **reference,
+            "opened_with": opened.opened_with,
+            "failures": [entry.as_json() for entry in opened.provider.failures()],
+            **guide.as_json(),
+            "text": render_text(guide),
         }

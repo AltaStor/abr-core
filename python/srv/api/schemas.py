@@ -2747,6 +2747,30 @@ class InventoryBackupDiffResult(_LenientModel):
     unchanged: DocInt = None
 
 
+class InventoryBackupGuideRequest(_LenientModel):
+    password: LaxStr | None = Field(default=None, description=INVENTORY_BACKUP_SECRET)
+    failure: LaxStr | None = Field(default=None, description="The failure the guide is for: node, a lost node while the cluster runs; cluster, a lost cluster or single node; file, a file changed or deleted by mistake; database, a damaged cluster database on one node")
+    node: LaxStr | None = Field(default=None, description="The node a node or database guide is about; may be left out for a single node")
+    path: LaxStr | None = Field(default=None, description="For a file guide: the member, as files names it, or a folder of members; omitted: how to find it")
+
+
+class InventoryBackupGuideResult(_LenientModel):
+    repository_id: DocStr = None
+    repository_name: DocStr = None
+    name: DocStr = None
+    created_at: DocStr = None
+    opened_with: DocStr = Field(default=None, description="password or recovery_key when given, job_password when a password of this server's jobs opened it")
+    failures: DocObjectArray = Field(default=None, description="The failures the platform writes guides for: id, title, needs and optional (node, path)")
+    failure: DocStr = None
+    title: DocStr = None
+    summary: DocStrArray = None
+    facts: DocObjectArray = Field(default=None, description="Groups of facts from the backup, such as one for the cluster and one for each node: title and facts, each a label and a value")
+    warnings: DocStrArray = None
+    steps: DocObjectArray = Field(default=None, description="The numbered steps: title, where it runs, text paragraphs, commands (each a whole shell command; lines starting with # are notes) and the members it uses")
+    data: DocObject = Field(default=None, description="What the guide was written from: the cluster, its nodes with versions, cards, disks, pools, storages and guests")
+    text: DocStr = Field(default=None, description="The guide as text for a terminal")
+
+
 class SupportBundleResult(_LenientModel):
     manifest: CatalogManifestDTO | DocObject = None
     archive_base64: DocStr = None

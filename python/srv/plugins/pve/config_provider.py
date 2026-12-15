@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from ...services.inventory_backup.archive import ArchiveWriter, Manifest, SealedArchive
+from ...services.inventory_backup.guide import Failure, Guide, GuideSource
 from ...services.inventory_backup.provider import (
     Collection,
     CollectionFailed,
@@ -35,6 +36,7 @@ from ...services.inventory_backup.provider import (
     ProgressCallback,
 )
 from .collection import NODE_NAME, RAW_DATABASE, RAW_LOG, Collected, CollectionError, read_collection
+from .config_guide import DATABASE_MEMBER, FAILURES, write_guide
 from .config_database import DatabaseCopyError, compare_with_tree, recover_database, summary
 from .node_helper import NodeHelperError
 from .pve import PLATFORM, PveError, PveNode
@@ -43,7 +45,6 @@ from .ssh import SshError
 
 logger = logging.getLogger(__name__)
 
-DATABASE_MEMBER = "cluster/config.db"
 _GUEST_CONFIG = re.compile(r"^cluster/pve/nodes/[^/]+/(?:qemu-server|lxc)/[0-9]+\.conf$")
 # What holds secrets whatever its name: the database and priv/ of /etc/pve, the corosync key, and node files with
 # CHAP, mail relay or Ceph credentials and root's private SSH keys
@@ -371,3 +372,12 @@ class PveConfigProvider(InventoryBackupProvider):
         problems = compare_with_tree(recovered.path, manifest.items)
         notice = summary(problems, recovered.files)
         return [notice] if notice else []
+
+    # ---- the restore guide ----------------------------------------------------------------------------------------
+
+    def failures(self) -> list[Failure]:
+        return list(FAILURES)
+
+    def guide(self, source: GuideSource, failure: str, options: Mapping[str, Any]) -> Guide:
+        """The guide for a lost node, a lost cluster, a file or a damaged database (config_guide.py)."""
+        return write_guide(source, failure, options, self.secret)

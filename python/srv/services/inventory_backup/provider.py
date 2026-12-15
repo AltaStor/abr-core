@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 
-"""What a platform adds to inventory backups: collecting the configuration, and checking it when it is read back.
+"""What a platform adds to inventory backups: collecting the configuration, checking it when it is read back, and the
+restore guide written from it.
 
 The job, the envelope, encryption, storage, retention, listing, verification, extraction and comparison know no
 hypervisor.
 A provider is chosen by the platform id of the inventory.
-Phase 2 adds the restore guide and the restore itself to this interface.
+Phase 2 adds the restore itself to this interface.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .archive import ArchiveWriter, Manifest, SealedArchive
+from .guide import Failure, Guide, GuideError, GuideSource
 
 ProgressCallback = Callable[[dict[str, Any]], None] | None
 
@@ -90,6 +92,15 @@ class InventoryBackupProvider(ABC):
         A provider adds the places of its platform that hold secrets whatever their names.
         """
         return looks_secret(path)
+
+    def failures(self) -> list[Failure]:
+        """The failures the provider writes a restore guide for; none by default."""
+        return []
+
+    def guide(self, source: GuideSource, failure: str, options: Mapping[str, Any]) -> Guide:
+        """The restore guide for one failure, written from the backup; options name the node or the path the failure
+        needs. Raises GuideError when the failure is unknown or the backup does not hold what the options name."""
+        raise GuideError(f"Inventory backups of {self.platform} have no restore guide")
 
 
 def provider_for(platform: str) -> InventoryBackupProvider:

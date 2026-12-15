@@ -31,6 +31,7 @@ from .base import CommandDependencies
 PASSWORD_ENV_VAR = "ABR_INVENTORY_BACKUP_PASSWORD"
 OPEN_TIMEOUT_SECONDS = 1800
 _NAME = re.compile(r"^abr-inventory-(?P<inventory>.+)-(?P<time>[0-9]{8}T[0-9]{6}Z)$")
+GUIDE_FAILURES = ("node", "cluster", "file", "database")
 SECRET_HELP = (
     "The password of the job that made the backup, or its recovery key (abrk1-...); without this flag the server "
     "tries the passwords of its own inventory-backup jobs of the inventory"
@@ -223,6 +224,34 @@ class InventoryBackupCommands:
         )
         diff.add_argument("--no-content", dest="content", action="store_false", help="Leave out the changed lines")
         diff.set_defaults(handler=self.diff)
+
+        guide = commands.add_parser(
+            "guide",
+            help="Show the restore guide for a failure, written from a backup.",
+            description=(
+                "Show the restore guide for a failure, written from the backup with the cluster's own names, "
+                "addresses, disks, pools and files: what to do, where, and the commands to type. The administrator "
+                "does the restore.\n\n"
+                "Failures:\n"
+                "  node      a node is lost and the rest of the cluster runs (--node)\n"
+                "  cluster   the whole cluster, or a single node without a cluster, is lost\n"
+                "  file      a setting or a guest configuration was changed or deleted by mistake (--path)\n"
+                "  database  the cluster database of a node is damaged (--node)\n\n"
+                "Examples:\n"
+                '  abr inventory-backup guide node --node pve2 --inventory "PVE-Lab"\n'
+                '  abr inventory-backup guide cluster --inventory "PVE-Lab" --repo "S3-Offsite" --password\n'
+                '  abr inventory-backup guide file --inventory "PVE-Lab" --path cluster/pve/storage.cfg'
+            ),
+            formatter_class=CompactHelpFormatter,
+        )
+        guide.add_argument("failure", choices=GUIDE_FAILURES, help="The failure the guide is for")
+        _add_backup_selector(guide)
+        add_secret_argument(guide, "--password", env_var=PASSWORD_ENV_VAR, help_text=SECRET_HELP)
+        guide.add_argument("--node", help="The node the guide is about; may be left out for a single node")
+        guide.add_argument(
+            "--path", help="For file: the member or folder, as files lists it; without it, how to find the file"
+        )
+        guide.set_defaults(handler=self.guide)
 
     # ---- finding a backup --------------------------------------------------------------------------------------
 
@@ -520,3 +549,19 @@ class InventoryBackupCommands:
                 for line in entry.get("diff") or []:
                     print(f"    {line}")
         print(f"\nUnchanged: {result.get('unchanged')}")
+
+    def guide(self, args: argparse.Namespace) -> int:
+        deps = CommandDependencies(args)
+        item = self._locate(deps, args)
+        body: dict[str, Any] = {**_secret_body(args), "failure": args.failure}
+        if args.node:
+            body["node"] = args.node
+        if args.path:
+            body["path"] = args.path
+        result = deps.context.api_client.post(_api_path(item, "guide"), json=body, timeout=OPEN_TIMEOUT_SECONDS)
+        if deps.context.output != "table":
+            deps.context.print_output(result)
+            return 0
+        # The guide's facts name the backup and its repository
+        sys.stdout.write(str(result.get("text") or ""))
+        return 0

@@ -2,7 +2,7 @@
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 
 """The inventory backups in the repositories: listing them and their envelopes, and opening one to verify it, list,
-download and compare its files.
+download and compare its files, and to read the restore guide written from it.
 
 Opening hands out the cluster's keys, so it is a right of its own, inventory_backup.open; listing and the envelopes
 need inventory_backup.view. A secret goes in the request's body, which the audit records masked.
@@ -25,6 +25,8 @@ from .schemas import (
     InventoryBackupDiffResult,
     InventoryBackupDTO,
     InventoryBackupFilesResult,
+    InventoryBackupGuideRequest,
+    InventoryBackupGuideResult,
     InventoryBackupList,
     InventoryBackupOpenRequest,
     InventoryBackupVerifyResult,
@@ -136,6 +138,23 @@ def diff_inventory_backup(
     return reading.diff_backups(repository_id, name, body)
 
 
+def guide_inventory_backup(
+    request: Request,
+    repository_id: str,
+    name: str,
+    payload: InventoryBackupGuideRequest = Body(default_factory=InventoryBackupGuideRequest),
+) -> InventoryBackupGuideResult:
+    """The restore guide for one failure, written from the backup with the cluster's own names, addresses, disks and
+    files: facts, warnings and numbered steps with the commands to type, and the same as text.
+
+    The guide names files that hold keys but never shows their content. 422 invalid_argument when the platform has no
+    guide for the failure, or the backup holds no such node or member.
+    """
+    body = unset_excluded(payload)
+    _audit(request, backup=name, failure=body.get("failure"), node=body.get("node"), path=body.get("path"))
+    return reading.guide_backup(repository_id, name, body)
+
+
 register(
     router,
     [
@@ -151,5 +170,6 @@ register(
             {200: {"description": "The selected members as a tar.gz", "content": {"application/gzip": {}}}},
         ),
         ("/{repository_id}/{name}/diff", diff_inventory_backup, ["POST"], "inventory_backup.open"),
+        ("/{repository_id}/{name}/guide", guide_inventory_backup, ["POST"], "inventory_backup.open"),
     ],
 )

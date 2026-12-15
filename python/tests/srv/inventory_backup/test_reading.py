@@ -296,6 +296,46 @@ class DiffTest(ReadingTestCase):
         self.refused("invalid_argument", reading.diff_backups, "r1", SECOND, {"other": SECOND})
 
 
+class GuideTest(ReadingTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.run_job(self.job["id"])
+
+    def test_the_guide_is_written_from_the_stored_backup_as_data_and_text(self) -> None:
+        guide = reading.guide_backup("r1", FIRST, {"failure": "node", "node": "pve-b"})
+
+        self.assertEqual(guide["name"], FIRST)
+        self.assertEqual(guide["opened_with"], "job_password")
+        self.assertEqual([failure["id"] for failure in guide["failures"]], ["node", "cluster", "file", "database"])
+        self.assertEqual(guide["title"], "Restore guide: node pve-b is lost")
+        self.assertIn("pvecm delnode pve-b", guide["text"])
+        self.assertIn("abr inventory edit --name 'lab cluster' --password", guide["text"])
+        self.assertTrue(all({"title", "where", "text", "commands"} <= set(step) for step in guide["steps"]))
+
+    def test_the_database_guide_names_the_job_to_run(self) -> None:
+        guide = reading.guide_backup("r1", FIRST, {"failure": "database", "node": "pve-b"})
+
+        self.assertIn("abr job start --name 'Lab config' --wait", guide["text"])
+
+    def test_a_guide_never_shows_the_content_of_a_key(self) -> None:
+        guide = reading.guide_backup("r1", FIRST, {"failure": "cluster"})
+
+        self.assertNotIn("kkkkkkkk", json.dumps(guide))
+        self.assertNotIn("AAAA abr", json.dumps(guide))
+
+    def test_an_unknown_failure_node_or_path_is_refused(self) -> None:
+        for payload in (
+            {"failure": "disk"},
+            {"failure": "node", "node": "pve-z"},
+            {"failure": "file", "path": "cluster/pve/nope.cfg"},
+        ):
+            with self.subTest(payload=payload):
+                self.refused("invalid_argument", reading.guide_backup, "r1", FIRST, payload)
+
+    def test_a_wrong_password_is_refused_before_any_guide(self) -> None:
+        self.refused("wrong_password", reading.guide_backup, "r1", FIRST, {"failure": "cluster", "password": "nope"})
+
+
 class SecretNamesTest(unittest.TestCase):
     def test_names_that_say_they_hold_a_secret(self) -> None:
         for path, expected in (

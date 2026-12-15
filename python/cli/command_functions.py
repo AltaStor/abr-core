@@ -74,6 +74,7 @@ COMMAND_FUNCTIONS: dict[str, str] = {
     "inventory-backup files": "inventory_backup.open",
     "inventory-backup extract": "inventory_backup.open",
     "inventory-backup diff": "inventory_backup.open",
+    "inventory-backup guide": "inventory_backup.open",
     "session list": "session.view",
     "session info": "session.view",
     "session log": "session.view",

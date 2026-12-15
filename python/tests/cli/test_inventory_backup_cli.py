@@ -245,6 +245,47 @@ class ReadingCommandTest(InventoryBackupCliCase):
         self.assertEqual(entry["details"]["backup"], FIRST)
         self.assertNotIn(PASSWORD, json.dumps(entry))
 
+    def test_guide_prints_the_steps_for_the_node(self) -> None:
+        code, out, err = self.cli(
+            "inventory-backup", "guide", "node", "--node", "pve-b", "--inventory", "lab cluster", "--repo", "Main"
+        )
+
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.startswith("Restore guide: node pve-b is lost\n"), out[:200])
+        self.assertIn(f"abr inventory-backup extract --name {SECOND} --repo Main --path", out)
+        self.assertIn("pvecm delnode pve-b", out)
+        self.assertNotIn(PASSWORD, out + err)
+
+    def test_guide_gives_the_steps_as_data_and_names_the_failure_in_the_audit(self) -> None:
+        code, out, err = self.cli(
+            "--output",
+            "json",
+            "inventory-backup",
+            "guide",
+            "file",
+            "--inventory",
+            "lab cluster",
+            "--repo",
+            "Main",
+            "--path",
+            "cluster/pve/storage.cfg",
+        )
+
+        self.assertEqual(code, 0, err)
+        guide = json.loads(out)
+        self.assertEqual(guide["failure"], "file")
+        self.assertEqual(guide["steps"][0]["title"], "Download it")
+        [entry] = self.audit(function_id="inventory_backup.open", command="inventory-backup guide")
+        self.assertEqual(entry["details"]["path"], "cluster/pve/storage.cfg")
+
+    def test_guide_refuses_a_node_the_backup_lacks(self) -> None:
+        code, _out, err = self.cli(
+            "inventory-backup", "guide", "database", "--node", "pve-z", "--inventory", "lab cluster", "--repo", "Main"
+        )
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("holds no node pve-z", err)
+
     def test_an_auditor_may_neither_list_nor_open_them(self) -> None:
         for argv in (("inventory-backup", "list"), ("inventory-backup", "verify", "--name", FIRST, "--repo", "Main")):
             with self.subTest(argv=argv):

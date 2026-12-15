@@ -993,7 +993,7 @@ INVENTORY BACKUP COMMANDS
 
 The backups of inventory-backup jobs (abr job create-inventory-backup), read on the backup server from the repositories; no node is needed. A backup is named as list shows it, abr-inventory-<inventory ID>-<UTC time>, with the repository it is in (--repo or --repo-id; without them the first repository that holds it, by name, and the command says where else it is), or found as the newest backup of an inventory with --inventory or --inventory-id instead of --name. A job stores the same backup in each of its repositories under the same name. 
 
-Opening a backup takes --password: the password of the job that made it, or its recovery key, from ABR_INVENTORY_BACKUP_PASSWORD or a prompt. Without --password the server tries the passwords of its own inventory-backup jobs of the inventory, so the backups of this server open without it; a backup made before the job's password changed, or by another server, needs its own (422 wrong_password, or 422 password_required when the server has no job of the inventory). list and show need inventory_backup.view; verify, files, extract and diff need inventory_backup.open (Administrator). The server opens a backup in a private folder that it removes after each request; passwords and file content never go to its logs, and the audit log names the backup with the password masked. 
+Opening a backup takes --password: the password of the job that made it, or its recovery key, from ABR_INVENTORY_BACKUP_PASSWORD or a prompt. Without --password the server tries the passwords of its own inventory-backup jobs of the inventory, so the backups of this server open without it; a backup made before the job's password changed, or by another server, needs its own (422 wrong_password, or 422 password_required when the server has no job of the inventory). list and show need inventory_backup.view; verify, files, extract, diff and guide need inventory_backup.open (Administrator). The server opens a backup in a private folder that it removes after each request; passwords and file content never go to its logs, and the audit log names the backup with the password masked. 
 
 abr inventory-backup list 
 
@@ -1046,6 +1046,19 @@ Description: Compare a backup with another, from the older to the newer, whichev
 abr inventory-backup diff (--name <backup> | --inventory <name> | --inventory-id <id>) [--repo <name> | --repo-id <id>] [--password] [--with <backup>] [--with-repo <name> | --with-repo-id <id>] [--with-password] [--no-content] [--output json] 
 
 API: POST /api/v1/inventory-backups/{repository_id}/{name}/diff with {"password", "other", "other_repository_id", "other_password", "content"}; the answer has from, to, added, removed, changed and unchanged. 
+
+abr inventory-backup guide 
+
+Description: Show the restore guide for a failure, written from the backup with the cluster's own names, addresses, disks, pools, storages and files: the facts the backup holds, warnings, and numbered steps that say where each runs and give the commands to type. The administrator does the restore; ABR changes nothing on the nodes. The failures are node, a node is lost and the rest of the cluster runs (--node names it); cluster, the whole cluster, or a single node without a cluster, is lost; file, a setting or a guest configuration was changed or deleted by mistake (--path names the member or a folder as files lists it; without it, the guide says how to find the file); and database, the cluster database of one node is damaged (--node). A node guide keeps the QDevice configured, puts back the node's own files from the downloaded archive with tar (the files a restore copies and the links that enable services, never the files kept for reference such as the network settings), shows the commands that import or make again its pools and volume groups, and joins the node with pvecm add on every corosync link. A cluster guide puts the same database copy and corosync files on every node; without a database copy it makes the cluster again from the file tree. A database guide uses a copy taken from a healthy node and names the inventory-backup job to run for a newer one. Every guide sets the cluster up again in ABR (abr inventory edit --password) before anyone edits a storage. The guide names files that hold keys but never shows their content. 
+
+abr inventory-backup guide (node | cluster | file | database) (--name <backup> | --inventory <name> | --inventory-id <id>) [--repo <name> | --repo-id <id>] [--password] [--node <name>] [--path <member>] [--output json] 
+
+Examples: 
+abr inventory-backup guide node --node pve2 --inventory "PVE-Lab" 
+abr inventory-backup guide cluster --inventory "PVE-Lab" --repo "S3-Offsite" --password 
+abr inventory-backup guide file --inventory "PVE-Lab" --path cluster/pve/storage.cfg 
+
+API: POST /api/v1/inventory-backups/{repository_id}/{name}/guide with {"password", "failure", "node", "path"}; the answer has failures (the guides the platform writes), title, summary, facts, warnings, steps (title, where, text, commands, members), data (the cluster and its nodes as the guide read them) and text, the guide as the CLI prints it. 422 invalid_argument for an unknown failure, or a node or member the backup does not hold. 
 
 SESSION COMMANDS 
 
