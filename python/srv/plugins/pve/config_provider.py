@@ -47,10 +47,11 @@ logger = logging.getLogger(__name__)
 
 _GUEST_CONFIG = re.compile(r"^cluster/pve/nodes/[^/]+/(?:qemu-server|lxc)/[0-9]+\.conf$")
 # What holds secrets whatever its name: the database and priv/ of /etc/pve, the corosync key, and node files with
-# CHAP, mail relay or Ceph credentials and root's private SSH keys
+# CHAP, mail relay, apt or Ceph credentials and root's private SSH keys; apt's come only from an older helper
 _SECRET_MEMBER = re.compile(
     r"^(?:cluster/config\.db$|cluster/raw/|cluster/pve/priv/|cluster/corosync/authkey$"
     r"|nodes/[^/]+/files/(?:var/lib/iscsi/|etc/iscsi/iscsid\.conf$|etc/postfix/sasl_passwd|etc/ceph/.*keyring"
+    r"|etc/apt/auth\.conf"
     r"|root/\.ssh/id_[^/]*$))"
 )
 _PVE_MANAGER = re.compile(r"^pve-manager:\s+([0-9][^\s]*)", re.MULTILINE)
@@ -130,7 +131,9 @@ class PveConfigProvider(InventoryBackupProvider):
             outcomes: list[Outcome] = []
             warnings: list[str] = []
             ready: set[str] = set()
-            cluster = self._cluster_part(pve, names, workdir, ready, outcomes, warnings, say)
+            # A node in no cluster cannot be quorate or not, and is the cluster's only state
+            alone = len(names) == 1 and not offline and not pve.cluster_name
+            cluster = self._cluster_part(pve, names, workdir, ready, outcomes, warnings, say, alone)
             nodes = {
                 name: part
                 for name in names
@@ -178,8 +181,10 @@ class PveConfigProvider(InventoryBackupProvider):
         outcomes: list[Outcome],
         warnings: list[str],
         say: Callable[..., None],
+        alone: bool = False,
     ) -> Collected:
-        """The cluster part from the first node that is quorate; failing that from the first that answers."""
+        """The cluster part from the first node that is quorate; failing that from the first that answers. A node in no
+        cluster answers that it cannot tell, and its part is taken as it is."""
         fallback: Collected | None = None
         failures: list[str] = []
         for name in names:
@@ -190,7 +195,7 @@ class PveConfigProvider(InventoryBackupProvider):
                 failures.append(f"{name}: {exc}")
                 outcomes.append(Outcome(name, "cluster", "failed", str(exc)))
                 continue
-            if collected.quorate:
+            if collected.quorate or (alone and collected.quorate is None):
                 outcomes.append(Outcome(name, "cluster", "ok"))
                 return collected
             if fallback is None:

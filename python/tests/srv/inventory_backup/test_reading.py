@@ -361,6 +361,8 @@ class SecretNamesTest(unittest.TestCase):
             ("cluster/corosync/corosync.conf", False),
             ("nodes/a/files/var/lib/iscsi/nodes/iqn.x/default", True),
             ("nodes/a/files/etc/postfix/sasl_passwd", True),
+            ("nodes/a/files/etc/apt/auth.conf.d/pve.conf", True),
+            ("nodes/a/files/etc/apt/sources.list.d/pve.sources", False),
             ("nodes/a/files/root/.ssh/id_ed25519", True),
             ("nodes/a/files/root/.ssh/id_ed25519.pub", False),
             ("cluster/pve/storage.cfg", False),

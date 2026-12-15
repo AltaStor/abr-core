@@ -207,6 +207,13 @@ class ClusterGuideTest(unittest.TestCase):
         self.assertIn("pvecm create demo", tree.commands)
         self.assertTrue(any("no database copy" in line for line in guide.warnings))
 
+    def test_a_corosync_conf_that_names_no_nodes_is_a_single_node(self) -> None:
+        stored = fixture.solo()
+        stored.file("cluster/pve/corosync.conf", "totem {\n}\n")
+        guide = fixture.guide(stored, "cluster")
+
+        self.assertEqual(guide.title, "Restore guide: node pve-solo is lost")
+
     def test_a_single_node_has_no_corosync_and_its_tree_goes_into_a_new_database(self) -> None:
         guide = fixture.guide(fixture.solo().without("cluster/config.db"), "cluster")
         tree = next(step for step in guide.steps if step.title == "Bring /etc/pve back from the file tree")

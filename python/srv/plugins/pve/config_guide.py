@@ -277,7 +277,10 @@ class Backup:
 
     @property
     def standalone(self) -> bool:
-        return self.corosync is None
+        """A node in no cluster: no corosync.conf, or one that names no nodes on a single node without a cluster name."""
+        if self.corosync is None:
+            return True
+        return not self.corosync.nodes and len(self.nodes) <= 1 and not self.fields.get("cluster_name")
 
     @property
     def database(self) -> bool:

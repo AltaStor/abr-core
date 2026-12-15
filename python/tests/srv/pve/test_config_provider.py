@@ -156,6 +156,14 @@ class QuorumTest(ProviderTestCase):
             [(o["node"], o["part"], o["status"], o.get("reason")) for o in collection.details["outcomes"]],
         )
 
+    def test_a_node_in_no_cluster_is_taken_as_it_is(self):
+        single = StandInCluster(name=None, nodes=("pve-solo",))
+        self.addCleanup(single.cleanup)
+        single.nodes["pve-solo"].answers["cluster"] = single.cluster_stream("pve-solo", quorate=None)
+        collection, _ = self.run_collect(single)
+        self.assertEqual(collection.details["cluster"]["taken_from"], "pve-solo")
+        self.assertEqual(collection.warnings, [])
+
     def test_a_node_that_cannot_say_whether_it_is_quorate_counts_as_not(self):
         self.cluster.nodes["pve-a"].answers["cluster"] = self.cluster.cluster_stream("pve-a", quorate=None)
         collection, _ = self.run_collect()
