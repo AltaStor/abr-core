@@ -1,0 +1,149 @@
+# Inventory backups: the configuration of a Proxmox VE cluster
+
+A backup of the VMs does not bring a lost cluster back. The storage definitions, users and permissions, HA, firewall
+and SDN settings, the network of each node and the keys that make the nodes a cluster are not in it. An **inventory
+backup** holds them. An inventory-backup job takes one of an inventory on a schedule and stores it encrypted in the
+repositories that hold the inventory's VM backups. After a failure, AltaStor writes a restore guide from the backup,
+with the cluster's own names, addresses, disks and files, and the administrator follows it. AltaStor changes nothing
+on the nodes itself.
+
+Proxmox VE 9 is the first platform. The job, the format and the commands are the same for every platform that will
+follow.
+
+## What a backup holds
+
+| Part | What | From |
+| --- | --- | --- |
+| Cluster | A consistent copy of the cluster database, `config.db` | A quorate node |
+| Cluster | The files of `/etc/pve`, `priv/` included, as the cluster file system shows them | The same node |
+| Cluster | `/etc/corosync/authkey` and `corosync.conf` | The same node |
+| Node | A fixed list of files, each marked **restore** (copied back onto a new installation) or **reference** (kept for reading and for the guide) | Every node |
+| Node | A report: versions, disks and what they hold, pools, volume groups, network cards and addresses, storages, the packages installed by hand, the local accounts | Every node |
+
+The node's files include `/etc/hosts`, `/etc/hostid`, the SSH host keys, root's SSH files, the storage, kernel and
+QDevice settings, the package sources, cron and systemd units, and the links that enable services. The network
+settings, the pins of the network card names, `/etc/fstab`, the boot files, the ZFS pool cache and the LVM backups are
+reference files: they belong to the old hardware and are never copied back as they are.
+
+Not in it: the VMs' disks (the VM backups hold them), account passwords, `/etc/lvm/archive`, apt's credentials with the
+subscription key, and anything a node does not list. A file over 1 MiB on a node, or 8 MiB in `/etc/pve`, is listed as
+too large and left out.
+
+The node helper reads the files for AltaStor over SSH, through the same forced command as the backups. It only reads:
+it writes no file on the node, not even a temporary one, follows no link and logs no content. It never opens the
+cluster database through SQLite: it reads `config.db` and its WAL as files and takes them only when two reads of the
+database are equal, and the backup server makes the single-file copy and checks it. A node that does not answer is
+named in the session and the backup is **partial**; without the cluster part there is no backup.
+
+## Where it is kept
+
+Each backup is one object in the root of each repository of the job, `abr-inventory-<inventory ID>-<UTC time>`, next to
+the VM backups and the configuration backups of the server. In an S3 repository with Object Lock it is held as the VM
+backups are. Each repository keeps the newest backups of the inventory, 14 unless the job says otherwise; one still on
+hold stays until its hold ends.
+
+The front of the object, the **envelope**, can be read without a password: the inventory's name, the platform and its
+version, the cluster and node names, the parts, counts and sizes, and whether the backup is partial. It holds no node
+addresses and no secrets. The archive behind it is encrypted with a key of its own (AES-256-GCM), which the job's
+password opens, and, when the job has one, the recovery key.
+
+## Setting up the job
+
+```bash
+abr job create-inventory-backup --name "PVE-config" --inventory "PVE-Lab"
+abr job create-inventory-backup --name "PVE-config" --inventory "PVE-Lab" --repo "SMB-Main" --repo "S3-Offsite" \
+    --keep 30 --recovery-key --schedule daily --time 01:30
+```
+
+Without `--repo` the backups go into the repositories of the inventory's backup jobs. Without `--schedule` the job
+runs daily at 02:00. The password, at least 8 characters, comes from `ABR_INVENTORY_BACKUP_PASSWORD` or is asked for
+twice. The server keeps it encrypted with its credential key and never shows it.
+
+**Keep the password off the backup server as well.** A backup server lost with its catalog takes the job and its
+password with it; the backups in the repositories then open only with the password or the recovery key.
+`--recovery-key` prints a second secret, `abrk1-...`, once: keep it apart from the password, where a lost backup server
+does not take it with it. The server keeps only its public half.
+
+`abr job start --name "PVE-config"` runs the job at once. `abr job edit` changes the repositories, the number kept, the
+schedule, the password (`--set-password`) and the recovery key (`--new-recovery-key`, `--no-recovery-key`); a backup
+keeps the password and recovery key it was made with.
+
+## Rights
+
+| Right | What it allows |
+| --- | --- |
+| `inventory_backup.view` | List the backups and read their envelopes |
+| `inventory_backup.open` | Open a backup: verify it, list its files, download them, compare two backups, read a restore guide; create or change an inventory-backup job |
+
+Only the Administrator holds them among the built-in roles. A backup holds the cluster's keys, so `inventory_backup.open`
+is as strong as root on the cluster: give it as you would root's password.
+
+## Reading a backup
+
+```bash
+abr inventory-backup list --inventory "PVE-Lab"
+abr inventory-backup show --inventory "PVE-Lab"
+abr inventory-backup verify --inventory "PVE-Lab"
+abr inventory-backup files --inventory "PVE-Lab" --path cluster/pve
+abr inventory-backup extract --inventory "PVE-Lab" --path nodes/pve1 --archive pve1.tar.gz
+abr inventory-backup diff --inventory "PVE-Lab"
+```
+
+The backup server reads the backups in the repositories; no node is needed. Without `--password` it tries the
+passwords of its own inventory-backup jobs of the inventory. A comparison shows the lines that changed in a text file,
+and for a file that holds keys only that it changed. **A download holds the cluster's keys in clear:** keep it where
+only root reads it, and remove it when you are done.
+
+## After a failure: the restore guides
+
+```bash
+abr inventory-backup guide node --node pve2 --inventory "PVE-Lab"
+abr inventory-backup guide cluster --inventory "PVE-Lab"
+abr inventory-backup guide file --inventory "PVE-Lab" --path cluster/pve/storage.cfg
+abr inventory-backup guide database --node pve2 --inventory "PVE-Lab"
+```
+
+| Failure | The guide |
+| --- | --- |
+| `node`: one node is lost, the rest of the cluster runs | Removes the node from the cluster with the QDevice left in place, installs it again with its old name, address and version, puts its own files back from the downloaded archive, brings its pools and volume groups back, and joins it with `pvecm add` on every corosync link |
+| `cluster`: every node is lost, or a single node without a cluster | Installs every node again, puts back its files, then the same database copy and corosync files on every node; without a database copy it makes the cluster again from the file tree |
+| `file`: a setting or a guest configuration was changed or deleted | Compares the file with the current one and puts it back through Proxmox's own commands where it has them; a file goes into `/etc/pve` only when nothing else will do |
+| `database`: the cluster database of one node is damaged | Puts a copy taken from a healthy node in its place; the node gets the later changes from the cluster when it joins |
+
+Each guide gives the facts the backup holds about the cluster and its nodes, warnings, and numbered steps that say
+where each runs, why, and the commands to type. With `--output json` the same comes as data. The rules the guides keep
+come from rehearsals on a cluster of two nodes with a QDevice:
+
+- **Same name and address.** The cluster and AltaStor know a node by them; renaming is not covered.
+- **Keep the QDevice.** `pvecm qdevice remove` is refused while a node is offline. The node's own QDevice files and the
+  `corosync-qdevice` package bring its vote back.
+- **Host ID before the first reboot.** With `/etc/hostid` back, a ZFS data pool imports without `-f`. A ZFS installation
+  takes every disk it finds: set the data disks to "do not use" in the installer.
+- **One database copy on every node.** A node that comes back with a newer database leads the cluster and overwrites the
+  restored one: keep the old nodes off or wiped until every node has the copy.
+- **A database copy from a healthy node.** Copying the live `config.db` by hand can catch it half written, and stopping
+  `pve-cluster` on a node that runs HA guests can get it fenced. The inventory-backup job takes a safe copy.
+- **The AltaStor package before any storage edit.** On a node without it, the next change of `storage.cfg` drops the
+  `abr` storage for the whole cluster. The guides set the cluster up again with `abr inventory edit --password`, which
+  installs it on every node.
+
+Rehearse the guides on nested nodes before you need them, and again after an upgrade of Proxmox VE.
+
+## When the backup server is lost
+
+Rebuild the catalog from the repositories, as [ServerStateRecovery.md](ServerStateRecovery.md) describes. An inventory
+the rebuild recreates as a placeholder takes its name, cluster and nodes from the envelope of its newest inventory
+backup. The new server has no job passwords: give the password or the recovery key with `--password` to read the
+backups and the guides.
+
+## Troubleshooting
+
+| What you see | Why, and what to do |
+| --- | --- |
+| The backup is partial: a node is offline or gave no part | The other parts are in it. Run the job again once the node is back |
+| No node reported a quorum | The cluster part comes from a node that was not quorate and may hold an old state |
+| The database could not be copied, or recovered | The file tree is in the backup and is what a restore without the database copy starts from |
+| N files differ between the database copy and the file tree | The cluster changed while it was read; the next run takes a new copy |
+| The node helper is too old to collect the configuration | AltaStor updates the helper before each run; when that is refused, set the cluster up again with `abr inventory edit --password` |
+| A file is too large | It is listed in the session and left out; move large files out of the listed folders |
+| 422 `wrong_password` or `password_required` | Give the password the backup was made with, or its recovery key |

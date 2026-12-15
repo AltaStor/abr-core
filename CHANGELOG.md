@@ -10,6 +10,19 @@ All notable changes to this project are documented in this file.
   StatusText altastor-backup-server`), readable without a sign-in: waiting for it at the start, unavailable, or missing
   and to be restored, and empty while it answers. A running server checks the database every 10 seconds. The service
   needs `NotifyAccess=main`.
+- Inventory backups: the configuration of a Proxmox VE cluster, kept by an inventory-backup job in the repositories
+  that hold its VM backups. A backup holds a consistent copy of the cluster database, the files of `/etc/pve` and the
+  corosync key and configuration from a quorate node, and from every node a list of its files, each marked restore or
+  reference, with a report of its versions, disks, pools, network and accounts. The node helper collects them read-only
+  over SSH (abr-pve-backup's `collect-config`). The archive is encrypted with the job's password and an optional
+  recovery key, held under Object Lock where the repository holds backups so, and the newest 14 are kept; an envelope
+  in front names the inventory, cluster and nodes without a password. `abr job create-inventory-backup`, and
+  `abr inventory-backup list`, `show`, `verify`, `files`, `extract`, `diff` and `guide`; API under
+  `/api/v1/inventory-backups`. Two rights, `inventory_backup.view` and `inventory_backup.open`, the Administrator's.
+  `abr inventory-backup guide` writes the restore guide for a lost node, a lost cluster, a file changed by mistake or
+  a damaged database from the backup, with the cluster's own names, addresses, disks and files. A rebuild gives the
+  inventories it recreates their name, cluster and nodes from the envelope of their newest inventory backup.
+  [doc/InventoryBackup.md](doc/InventoryBackup.md) describes them.
 - `abr backup key add --id <chain>` and `abr job key add` try the given encryption keys on every encrypted restore point
   that has none, as after a rebuild without a configuration backup, and keep each with the points it opens. Needs
   abr-disk-tools with `info --key`. API `POST /api/v1/backups/{id}/keys` and `POST /api/v1/jobs/{id}/keys`.

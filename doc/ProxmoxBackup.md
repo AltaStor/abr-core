@@ -392,6 +392,13 @@ restore's task is followed by its UPID too, so a restore survives a restart of t
 restore point on one node run one after the other. A restore is not limited in bandwidth: PVE applies its datacenter
 restore limit to its own backups only.
 
+## The cluster's configuration
+
+The VM backups do not hold the cluster itself: its storages, users, HA, firewall and SDN settings, the nodes' network
+and the keys that make them a cluster. An inventory-backup job keeps that configuration in the repositories, and after
+a failure AltaStor writes a restore guide from it, for a lost node, a lost cluster, a file changed by mistake or a
+damaged cluster database. [InventoryBackup.md](InventoryBackup.md) describes both.
+
 ## SMB repositories
 
 The nodes reach an SMB repository with the kernel's SMB client; the tools see an ordinary folder and have no SMB code

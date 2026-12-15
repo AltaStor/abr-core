@@ -233,6 +233,12 @@ Besides the sessions, every repository holds under `.abr-catalog`:
   hold no key, credential or user name, but whoever can read the repository can
   read the job and VM names, the schedules and the inventory addresses.
 
+In its root a repository also holds the inventory backups of the
+inventory-backup jobs, `abr-inventory-<inventory ID>-<UTC time>`: the
+configuration of a Proxmox VE cluster, encrypted with the job's password, with
+an envelope in front that names the inventory, the cluster and the nodes
+([InventoryBackup.md](InventoryBackup.md)).
+
 ### Manifests
 
 Each backup session's manifest is stored in its session folder as
@@ -311,7 +317,9 @@ repository, and a second run registers only what is still missing.
   kept at least 7 more days, so it can still be undeleted.
 - What the definitions do not name comes back from the manifests: the inventory
   without address, the job with the name, VMs, compression and encryption of
-  its sessions and no schedule.
+  its sessions and no schedule. When the repository holds an inventory backup
+  of the inventory, the envelope of the newest one gives it its name, cluster
+  and nodes, without a password ([InventoryBackup.md](InventoryBackup.md)).
 - Either way the job is disabled. Retention deletes none of its restore points,
   and it does not start, until an admin enables it with `abr job edit --enabled`;
   that needs the inventory completed with `abr inventory edit`, the key of an
