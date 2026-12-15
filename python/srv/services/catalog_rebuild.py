@@ -9,7 +9,9 @@ configuration backup and its password is given, the points, sessions, jobs and i
 session folders still there come back from it as they were, keys and credentials included, and only the sessions
 taken after it are read from their manifests. Jobs and inventories the points refer to and neither the catalog nor
 the configuration backup holds are recreated from the manifests as placeholders: a job without a schedule, disabled,
-whose retention waits until an admin confirms it; an inventory without address or credentials.
+whose retention waits until an admin confirms it; an inventory without address or credentials. When the repository
+holds an inventory backup of such an inventory, the envelope of the newest one, which needs no password, gives the
+placeholder its name, platform, cluster and nodes.
 
 Chains are built by job, VM and repository, never by folder. An incremental links to the point its manifest names,
 else to the session its manifest names as parent, else to the newest earlier session of the same job and VM, and
@@ -26,6 +28,7 @@ import base64
 import binascii
 import logging
 import os
+import tempfile
 import threading
 import time
 from collections import defaultdict
@@ -61,6 +64,7 @@ from python.srv.core.secure_archive import (
 from python.srv.core.storage_tool import (
     MANIFEST_BACKUP_NAME,
     StorageToolError,
+    load_metadata_to_file,
     disk_tool_reads_recursively,
     extract_s3_config,
     is_s3_repository,
@@ -68,6 +72,7 @@ from python.srv.core.storage_tool import (
     normalize_s3_prefix,
     read_backup_info_tree,
     read_storage_folder_info,
+    repository_root,
 )
 from python.srv.core.utils import utc_now
 from python.srv.services import (
@@ -78,6 +83,7 @@ from python.srv.services import (
     session_manifests,
 )
 from python.srv.services.api_errors import ApiError, api_error
+from python.srv.services.inventory_backup import envelope as inventory_envelope
 from python.srv.services.inventory_management import apply_inventory_updates
 
 logger = logging.getLogger(__name__)
@@ -523,17 +529,68 @@ def _unique_name(wanted: str, record_id: str, used: set[str]) -> str:
     return name
 
 
+# How long the rebuild waits for the envelope of one inventory backup
+ENVELOPE_LOAD_SECONDS = 300
+
+
+class InventoryBackups:
+    """The inventory backups in the root of a repository. The envelope of each, which needs no password, says what
+    its inventory was: its name, platform, cluster and nodes. It is read only for an inventory a rebuild recreates."""
+
+    def __init__(self, repository: dict[str, Any], root_metadata: list[str]) -> None:
+        self.repository = repository
+        self.newest: dict[str, tuple[str, str]] = {}
+        for name in root_metadata:
+            parsed = inventory_envelope.parse_object_name(name)
+            if parsed is None:
+                continue
+            inventory_id, compact = parsed
+            if inventory_id not in self.newest or self.newest[inventory_id][1] < compact:
+                self.newest[inventory_id] = (name.removesuffix(".abrm"), compact)
+        self._read: dict[str, dict[str, Any] | None] = {}
+        self.problems: list[str] = []
+
+    def envelope(self, inventory_id: str) -> tuple[str, dict[str, Any]] | None:
+        """The name and the envelope of the inventory's newest backup, or None when there is none or it cannot be
+        read; why not is kept in problems."""
+        if inventory_id not in self.newest:
+            return None
+        name = self.newest[inventory_id][0]
+        if name not in self._read:
+            self._read[name] = None
+            try:
+                with tempfile.TemporaryDirectory(prefix="abr-rebuild-envelope-") as folder:
+                    path = Path(folder) / "object.abrm"
+                    load_metadata_to_file(
+                        self.repository, repository_root(self.repository), name, path, timeout=ENVELOPE_LOAD_SECONDS
+                    )
+                    self._read[name] = inventory_envelope.read_envelope(path)
+            except (StorageToolError, inventory_envelope.EnvelopeError) as exc:
+                self.problems.append(f"Inventory backup {name} cannot be read: {exc}")
+        document = self._read[name]
+        return (name, document) if document is not None else None
+
+
 def placeholder_inventory(
-    inventory_id: str, manifests: list[dict[str, Any]], used_names: set[str], recovered: dict[str, Any]
+    inventory_id: str,
+    manifests: list[dict[str, Any]],
+    used_names: set[str],
+    recovered: dict[str, Any],
+    found: tuple[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """An inventory the catalog lacks, from what the manifests say of it: its kind and name, no address and no
-    credentials, until an admin completes it."""
+    """An inventory the catalog lacks, from what the manifests say of it and the envelope of its newest inventory
+    backup, found: its kind, name, cluster and nodes, no address and no credentials, until an admin completes it."""
     newest = manifests[-1] if manifests else {}
-    kind = point_details.hypervisor_kind(newest) or "unknown"
+    backup_name, envelope = found or ("", {})
+    kind = point_details.hypervisor_kind(newest) or str(envelope.get("platform") or "") or "unknown"
     label = PLATFORM_NAMES.get(kind, kind)
-    wanted = str(newest.get("inventory_name") or "") or f"Recovered {label} {inventory_id[:8]}"
+    wanted = (
+        str(newest.get("inventory_name") or "")
+        or str(envelope.get("inventory_name") or "")
+        or f"Recovered {label} {inventory_id[:8]}"
+    )
     now = utc_now()
-    return {
+    record = {
         "id": inventory_id,
         "name": _unique_name(wanted, inventory_id, used_names),
         "kind": kind,
@@ -547,6 +604,21 @@ def placeholder_inventory(
         "created_at": now,
         "updated_at": now,
     }
+    if found:
+        nodes = [str(node) for node in envelope.get("node_names") or []]
+        cluster = envelope.get("cluster_name")
+        record["recovered"]["inventory_backup"] = {
+            "name": backup_name,
+            "created_at": envelope.get("created_at"),
+            "platform_version": envelope.get("platform_version"),
+            "cluster_name": cluster,
+            "node_names": nodes,
+        }
+        what = f"cluster {cluster} with the nodes {', '.join(nodes)}" if cluster else f"node {', '.join(nodes)}"
+        record["description"] = (
+            f"Recreated from the manifests of its sessions; it was the {what}, as inventory backup {backup_name} says"
+        )
+    return record
 
 
 def placeholder_job(
@@ -793,10 +865,11 @@ def recreate_missing_records(
     definitions: "repository_catalog.Definitions | None" = None,
     written_under: set[str] | None = None,
     dry_run: bool = False,
+    inventory_backups: InventoryBackups | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Bring back the inventories and jobs the points refer to and the catalog lacks: from the configuration backup
     when it holds them, else from the job definitions of the repository, else as placeholders from the points'
-    manifests. Answers what came back."""
+    manifests and the envelopes of the inventory backups. Answers what came back."""
     by_job: dict[str, list[dict[str, Any]]] = defaultdict(list)
     by_inventory: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for point, manifest in points:
@@ -819,7 +892,8 @@ def recreate_missing_records(
         elif defined is not None:
             record = defined_inventory(inventory_id, defined, manifests, used_inventory_names, recovered)
         else:
-            record = placeholder_inventory(inventory_id, manifests, used_inventory_names, recovered)
+            found = inventory_backups.envelope(inventory_id) if inventory_backups else None
+            record = placeholder_inventory(inventory_id, manifests, used_inventory_names, recovered, found)
         if not dry_run:
             persist_hypervisor(record)
         inventories.append(record)
@@ -1085,6 +1159,7 @@ class Rebuild:
             "written_under_repository_ids": [],
             "config_backup": None,
             "job_definitions": None,
+            "inventory_backups": None,
             "repository_settings": [],
             "restore_point_states": {"gfs": 0, "recycle_bin": 0},
         }
@@ -1178,6 +1253,7 @@ class Rebuild:
         started = time.monotonic()
         self.progress(2, f"Listing the sessions of repository {self.repository.get('name')}")
         sessions, root_metadata = self._list()
+        self.root_metadata = root_metadata
         self.report["sessions_found"] = len(sessions)
         present_copies = [
             name
@@ -1286,6 +1362,7 @@ class Rebuild:
         if definitions is not None:
             self.progress(78, "Reading the job definitions")
             self._apply_point_states(registered, definitions)
+        inventory_backups = InventoryBackups(self.repository, self.root_metadata)
         records = recreate_missing_records(
             [(item.point, item.manifest) for item in registered],
             self.repository,
@@ -1294,7 +1371,14 @@ class Rebuild:
             definitions=definitions,
             written_under=written_under,
             dry_run=self.dry_run,
+            inventory_backups=inventory_backups,
         )
+        named = [record for record in records["inventories"] if (record.get("recovered") or {}).get("inventory_backup")]
+        self.report["inventory_backups"] = {
+            "inventories": len(inventory_backups.newest),
+            "used": len(named),
+            "problems": inventory_backups.problems[:REPORT_LIMIT],
+        }
         if definitions is not None:
             newest = definitions.newest()
             self.report["repository_settings"] = self._settings_to_give_again(newest or {})
@@ -1310,6 +1394,7 @@ class Rebuild:
                 "name": record.get("name"),
                 "kind": record.get("kind"),
                 "source": (record.get("recovered") or {}).get("source"),
+                "inventory_backup": ((record.get("recovered") or {}).get("inventory_backup") or {}).get("name"),
             }
             for record in records["inventories"]
         ]

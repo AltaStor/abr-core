@@ -38,6 +38,8 @@ from python.srv.services.engine import (
     job_start,
     point_records,
 )
+from python.srv.services.inventory_backup import envelope as inventory_envelope
+from python.srv.services.inventory_backup import sealing
 from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 
 OWN_SERVER = "server-own"
@@ -634,6 +636,89 @@ class RebuildApiTests(_Rebuild):
         self.assertEqual((point["id"], point["session_id"], point["server_id"]), ("p-t1", "t1", OWN_SERVER))
         self.assertEqual(point["details"]["vm"]["uuid"], UUID_A)
         self.assertEqual(point["recovered"]["by"], "rebuild")
+
+
+class InventoryBackupEnvelopeTests(_Rebuild):
+    """S5: a placeholder inventory takes its name, cluster and nodes from the envelope of its inventory backup."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        store = _RepositoryRoot()
+        self.enterContext(patch.object(catalog_rebuild, "load_metadata_to_file", store.load_to_file))
+
+    def inventory_backup(self, created_at: str, name: str, nodes: tuple[str, ...] = ("pve-1", "pve-2")) -> str:
+        """An inventory backup of INVENTORY in the repository's root, as an inventory-backup job leaves it."""
+        document = inventory_envelope.make_envelope(
+            platform="proxmox-ve",
+            platform_version="9.3.1",
+            product_version="1.4.0",
+            server_id=OLD_SERVER,
+            inventory_id=INVENTORY,
+            inventory_name=name,
+            cluster_name="lab",
+            node_names=list(nodes),
+            created_at=created_at,
+            parts=["cluster", *[f"nodes/{node}" for node in nodes]],
+            counts={"files": 10, "links": 2, "guests": 1, "nodes": len(nodes)},
+            sizes={"content_bytes": 1000, "archive_bytes": 500},
+            partial=False,
+            slots=sealing.make_slots(sealing.new_data_key(), password=PASSWORD, iterations=1000),
+        )
+        sealed = self.root.parent / "sealed"
+        sealed.write_bytes(b"sealed archive")
+        object_name = inventory_envelope.object_name(INVENTORY, created_at)
+        inventory_envelope.write_object(self.root / f"{object_name}.abrm", document, sealed)
+        return object_name
+
+    def test_the_newest_envelope_names_the_inventory_its_cluster_and_nodes(self) -> None:
+        self.session(JOB_DAILY, "t1", "2026-12-01T01:00:00+00:00", manifest_format=1)
+        self.inventory_backup("2026-12-10T02:00:00Z", "Old-Lab", ("pve-1",))
+        newest = self.inventory_backup("2026-12-11T02:00:00Z", "PVE-Lab")
+
+        report = self.rebuild()
+
+        inventory = HYPERVISORS[INVENTORY]
+        self.assertEqual((inventory["name"], inventory["kind"]), ("PVE-Lab", "proxmox-ve"))
+        backup = inventory["recovered"]["inventory_backup"]
+        self.assertEqual(
+            (backup["name"], backup["cluster_name"], backup["node_names"]), (newest, "lab", ["pve-1", "pve-2"])
+        )
+        self.assertIn("cluster lab with the nodes pve-1, pve-2", inventory["description"])
+        self.assertEqual(report["inventories"][0]["inventory_backup"], newest)
+        self.assertEqual(report["inventory_backups"], {"inventories": 1, "used": 1, "problems": []})
+        self.assertEqual(inventory["metadata"], {"credentials": {}})
+
+    def test_the_name_in_the_manifests_wins_and_the_envelope_adds_the_cluster(self) -> None:
+        self.session(JOB_DAILY, "t1", "2026-12-01T01:00:00+00:00")
+        self.inventory_backup("2026-12-11T02:00:00Z", "Renamed-Lab")
+
+        self.rebuild()
+
+        inventory = HYPERVISORS[INVENTORY]
+        self.assertEqual(inventory["name"], "PVE-Lab")
+        self.assertEqual(inventory["recovered"]["inventory_backup"]["cluster_name"], "lab")
+
+    def test_an_envelope_that_cannot_be_read_leaves_the_placeholder_as_before(self) -> None:
+        self.session(JOB_DAILY, "t1", "2026-12-01T01:00:00+00:00", manifest_format=1)
+        name = inventory_envelope.object_name(INVENTORY, "2026-12-11T02:00:00Z")
+        (self.root / f"{name}.abrm").write_text("not an envelope", encoding="utf-8")
+
+        report = self.rebuild()
+
+        inventory = HYPERVISORS[INVENTORY]
+        self.assertTrue(inventory["name"].startswith("Recovered Proxmox VE"))
+        self.assertNotIn("inventory_backup", inventory["recovered"])
+        self.assertEqual(report["inventory_backups"]["used"], 0)
+        self.assertIn(f"Inventory backup {name} cannot be read", report["inventory_backups"]["problems"][0])
+
+    def test_a_dry_run_reads_the_envelope_and_writes_nothing(self) -> None:
+        self.session(JOB_DAILY, "t1", "2026-12-01T01:00:00+00:00", manifest_format=1)
+        newest = self.inventory_backup("2026-12-11T02:00:00Z", "PVE-Lab")
+
+        report = self.rebuild(dry_run=True)
+
+        self.assertEqual(report["inventories"][0]["inventory_backup"], newest)
+        self.assertNotIn(INVENTORY, HYPERVISORS)
 
 
 if __name__ == "__main__":

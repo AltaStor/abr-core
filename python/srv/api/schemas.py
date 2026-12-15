@@ -2431,7 +2431,7 @@ class RepositoryRebuildResult(_LenientModel):
     jobs: DocObjectArray = Field(
         default=None, description="Jobs recreated, each with its source: config-backup, job-definitions or manifest; all disabled"
     )
-    inventories: DocObjectArray = Field(default=None, description="Inventories recreated, each with its source")
+    inventories: DocObjectArray = Field(default=None, description="Inventories recreated, each with its source, and inventory_backup, the inventory backup whose envelope gave a placeholder its name, cluster and nodes")
     sessions_recovered: DocInt = None
     encrypted_chains_without_keys: DocStrArray = None
     fallback_links: DocObjectArray = Field(default=None, description="Incrementals linked to the newest earlier session of their job and VM, with why")
@@ -2444,6 +2444,10 @@ class RepositoryRebuildResult(_LenientModel):
     config_backup: DocObject = None
     job_definitions: DocObject = Field(
         default=None, description="Whether job definitions of the repository were used, of which server and from when"
+    )
+    inventory_backups: DocObject = Field(
+        default=None,
+        description="inventories, how many inventories the repository holds inventory backups of; used, how many recreated inventories took their name, cluster and nodes from one; problems, envelopes that could not be read",
     )
     repository_settings: DocStrArray = Field(
         default=None, description="What the repository had before and an admin has to give again"
