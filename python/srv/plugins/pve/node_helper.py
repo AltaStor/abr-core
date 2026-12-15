@@ -24,7 +24,7 @@ import re
 import tarfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import paramiko
 
@@ -46,6 +46,9 @@ READY_TIMEOUT_SECONDS = 30
 # The check of a repository gives up after 90 s on the node, and a stopped mount may take a few seconds more to end.
 CHECK_REPOSITORY_TIMEOUT_SECONDS = 150
 POLL_SECONDS = 0.05
+# A node's configuration stream: the cluster part is at most 320 MiB of files and the tar adds little to them.
+COLLECT_TIMEOUT_SECONDS = 300
+COLLECT_LIMIT_BYTES = 400 << 20
 
 _VERSION = re.compile(rb"^our \$VERSION = '([0-9][A-Za-z0-9.+~-]*)';$", re.MULTILINE)
 _DEB_VERSION = re.compile(r"^[0-9][A-Za-z0-9.+~-]*$")
@@ -374,6 +377,22 @@ class NodeHelper:
 
     def cluster_info(self) -> dict[str, Any]:
         return self.answer("cluster-info")
+
+    def collect_config(self, part: str, destination: BinaryIO) -> str:
+        """Streams the node's configuration, "cluster" or "node", as a tar into destination, and answers the helper's
+        messages. The stream is checked by the caller: a status of 0 says only that the helper ended."""
+        result = self.shell.run(
+            [*HELPER_COMMAND, "collect-config", part],
+            check=False,
+            timeout=COLLECT_TIMEOUT_SECONDS,
+            output=destination,
+            max_output=COLLECT_LIMIT_BYTES,
+        )
+        if result.status == 2 and "unknown command" in result.error_text:
+            raise NodeHelperUnsupported(f"The node helper on {self.address} is too old to collect the configuration")
+        if result.status != 0:
+            raise self.failure("collect-config", result)
+        return result.error_text
 
     def remove_token(self, inventory_id: str) -> bool:
         return bool(self.answer("remove-token", inventory_id).get("removed"))

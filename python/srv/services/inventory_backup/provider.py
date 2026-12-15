@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
+"""What a platform adds to inventory backups: collecting the configuration, and checking it when it is read back.
+
+The job, the envelope, encryption, storage, retention, listing, verification, extraction and comparison know no
+hypervisor.
+A provider is chosen by the platform id of the inventory.
+Phase 2 adds the restore guide and the restore itself to this interface.
+"""
+
+from __future__ import annotations
+
+import importlib
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+from .archive import ArchiveWriter, Manifest, SealedArchive
+
+ProgressCallback = Callable[[dict[str, Any]], None] | None
+
+# Where the provider of each platform lives; imported when the first backup of that platform is made or read
+PROVIDERS = {"proxmox-ve": "python.srv.plugins.pve.config_provider:PveConfigProvider"}
+
+
+class CollectionFailed(Exception):
+    """A required part of the configuration could not be collected, so there is no backup to make."""
+
+
+class NoProvider(Exception):
+    """The platform has no inventory backup."""
+
+
+@dataclass
+class Collection:
+    """What a provider collected into the archive, for the envelope and the manifest.
+
+    partial is true when a part is missing or cut short, and warnings say which and why.
+    """
+
+    platform_version: str | None
+    cluster_name: str | None
+    node_names: list[str]
+    parts: list[str]
+    counts: dict[str, int]
+    partial: bool
+    warnings: list[str] = field(default_factory=list)
+    # What the provider keeps in the manifest beside the items, such as the nodes that did not answer
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+class InventoryBackupProvider(ABC):
+    platform: str
+
+    @abstractmethod
+    def collect(
+        self, record: Mapping[str, Any], writer: ArchiveWriter, workdir: Path, progress: ProgressCallback = None
+    ) -> Collection:
+        """Collect the configuration of the inventory record into the archive.
+
+        Files too large for memory go through workdir, a private folder that is removed afterwards.
+        Raises CollectionFailed when a required part is missing.
+        """
+
+    @abstractmethod
+    def check(self, archive: SealedArchive, manifest: Manifest, workdir: Path) -> list[str]:
+        """The provider's own check of the parts it wrote, after the archive was verified; short sentences for what
+        is wrong, none when the parts are sound."""
+
+
+def provider_for(platform: str) -> InventoryBackupProvider:
+    target = PROVIDERS.get(platform)
+    if target is None:
+        raise NoProvider(f"Inventory backups are not available for {platform}")
+    module, _, name = target.partition(":")
+    return getattr(importlib.import_module(module), name)()
