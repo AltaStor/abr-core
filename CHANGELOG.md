@@ -406,6 +406,8 @@ All notable changes to this project are documented in this file.
   Unknown error" and did not say why, since the host refuses the event query vCenter answers. The server now reads
   the host's events another way and says that the VM was powered off and deleted or removed from the inventory on
   that host, by whom and when; when the host keeps no such events, it still says the VM is gone.
+- `GET /api/v1/sessions?type=` refused `config-backup` and `inventory-backup` with 422 invalid_argument, although the
+  runs of those jobs have these types. It takes the type of every job now.
 - An SMB repository whose folder an admin shares by hand keeps the group's write for the hosts, which abr-vmdk-tool
   refused: its configuration backups, inventory backups, `abr repo rescan` and the rebuild failed. The server now tells
   the tool that the group may write into that folder (`--group-write`, from abr-disk-tools with that option), and
