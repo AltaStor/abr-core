@@ -58,6 +58,7 @@ class _Catalog(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for repository_id, name in (("r1", "Main"), ("r2", "Offsite")):
             (self.root / repository_id).mkdir()
+            (self.root / repository_id).chmod(0o750)
             REPOSITORIES[repository_id] = {
                 "id": repository_id, "name": name, "type": "local", "path": str(self.root / repository_id)
             }
@@ -70,12 +71,18 @@ class _Catalog(unittest.TestCase):
 
 
 class ExportIntoARepositoryTests(_Catalog):
-    def test_the_export_narrows_a_repository_folder_the_tool_would_refuse(self) -> None:
+    def test_the_export_narrows_a_repository_folder_the_tool_would_refuse_and_says_so(self) -> None:
         (self.root / "r1").chmod(0o755)
 
-        catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
+        with self.assertLogs("python.srv.services.engine.repository_checks", "INFO"):
+            narrowed = catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
+        again = catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
 
         self.assertEqual((self.root / "r1").stat().st_mode & 0o777, 0o750)
+        self.assertEqual(len(narrowed["warnings"]), 1)
+        self.assertIn(f"Repository path {self.root / 'r1'} had mode 0755 and has 0750 now", narrowed["warnings"][0])
+        self.assertNotIn("warnings", narrowed["config_backup"])
+        self.assertEqual(again["warnings"], [])
 
     def test_the_export_goes_into_the_repository_root_and_keeps_the_copy_it_replaces(self) -> None:
         first = catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
@@ -277,6 +284,24 @@ class ConfigBackupJobTests(_Catalog):
         self.assertEqual(results, {"r1": "ok", "r2": "failed"})
         self.assertIn("No space left", finished["result"]["warnings"][0])
         self.assertTrue((self.root / "r1" / "abr-config-backup.abrm").is_file())
+
+    def test_a_run_that_narrowed_a_repository_folder_says_so_in_its_warnings(self) -> None:
+        job = self.create()
+        (self.root / "r2").chmod(0o755)
+        job_start.start_job_record(job["id"])
+
+        reported: list[dict] = []
+        finished = run_task(dict(next(iter(TASKS.values()))), progress_callback=reported.append)
+
+        self.assertEqual(finished["status"], "completed", finished)
+        self.assertEqual((self.root / "r2").stat().st_mode & 0o777, 0o750)
+        warnings = [update["warning"] for update in reported if update.get("warning")]
+        self.assertEqual([warning["code"] for warning in warnings], ["repository_folder_mode"])
+        note = f"Repository path {self.root / 'r2'} had mode 0755 and has 0750 now"
+        self.assertIn(note, warnings[0]["message"])
+        self.assertEqual(len(finished["result"]["warnings"]), 1)
+        self.assertIn(note, finished["result"]["warnings"][0])
+        self.assertEqual([entry["status"] for entry in finished["result"]["repositories"]], ["ok", "ok"])
 
     def test_a_run_that_no_repository_took_fails(self) -> None:
         job = self.create(repos=["Main"])

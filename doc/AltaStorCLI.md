@@ -366,7 +366,8 @@ only thing keeping other accounts on the host away from the backup data. Restric
 it to 750, the mode the product uses for its own storage, and add it again. 
 A local folder that the group may write into or others may reach, such as one of mode 
 755, is narrowed to 750 by repo add, repo edit, repo verify, repo rescan and a 
-configuration backup, which say so: abr-vmdk-tool opens no other. A folder the server 
+configuration backup, which say so (system export --repo on stderr, a config-backup 
+job in its session's warnings): abr-vmdk-tool opens no other. A folder the server 
 may not change is kept, with a warning that names the chmod. The folder of an smb 
 repository that an admin shares by hand keeps the group's write, with that warning. 
 abr-vmdk-tool reads a backup only from a folder of mode 0750 or stricter (no write for 

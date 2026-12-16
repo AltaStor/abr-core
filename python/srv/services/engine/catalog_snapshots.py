@@ -89,7 +89,7 @@ def export_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
         _ensure_export_password(password)
         written = config_backups.write_config_backup(repository, password)
         manifest = written.pop("manifest")
-        return {"manifest": manifest, "config_backup": written}
+        return {"manifest": manifest, "config_backup": written, "warnings": written.pop("warnings", [])}
 
     manifest, archive = catalog_snapshot_archive(password)
     return {

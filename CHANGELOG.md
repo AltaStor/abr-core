@@ -268,6 +268,8 @@ All notable changes to this project are documented in this file.
   the backup server was restarted, upgraded or killed in that wait, although the session followed its task again. The
   node helper of abr-pve-backup 1.0.22 keeps the run's secrets while the task runs, also without the server, so the task
   finds them once it gets the lock, and the session registers its restore point.
+- `abr system export --repo` and a config-backup job narrowed a local repository folder of mode 755 to 750 without a
+  word; the export now warns of it on stderr and the job in its session's warnings, as `abr repo verify` does.
 - A first setup of a Proxmox VE cluster that failed, for example because apt could not install the package on the
   second node, left the abr-pve-backup package on the nodes it reached, with its dependencies, although the key, the
   token, the user and the role were taken back. The setup now removes the package it installed from nodes that had none,

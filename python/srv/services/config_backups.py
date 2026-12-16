@@ -227,7 +227,7 @@ def write_config_backup(repository: dict[str, Any], password: str) -> dict[str, 
     text = json.dumps(_envelope(manifest, archive, repository), indent=1)
     root = repository_root(repository)
     # The copies go into the repository's folder itself, which backups never open
-    repository_checks.narrow_repository_folder(repository)
+    narrowed = repository_checks.narrow_repository_folder(repository)
     previous_kept = False
     try:
         current = _load_text(repository, CONFIG_BACKUP_NAME)
@@ -277,6 +277,7 @@ def write_config_backup(repository: dict[str, Any], password: str) -> dict[str, 
         "object_lock": {"mode": lock["mode"], "retention_days": lock["retention_days"], "held_until": held_until}
         if lock
         else None,
+        "warnings": [narrowed] if narrowed else [],
         "manifest": manifest,
     }
 
@@ -493,11 +494,9 @@ def _report(progress_callback: ProgressCallback, progress: int, message: str, **
     )
 
 
-def _warn(progress_callback: ProgressCallback, progress: int, message: str) -> None:
+def _warn(progress_callback: ProgressCallback, progress: int, message: str, code: str = "config_backup_failed") -> None:
     """Keep a repository that did not take its copy with the session, whose state alone would call the run a success."""
-    _report(
-        progress_callback, progress, message, log_level="warn", warning={"code": "config_backup_failed", "message": message}
-    )
+    _report(progress_callback, progress, message, log_level="warn", warning={"code": code, "message": message})
 
 
 def run_config_backup(task: dict[str, Any], progress_callback: ProgressCallback = None) -> dict[str, Any]:
@@ -541,6 +540,9 @@ def run_config_backup(task: dict[str, Any], progress_callback: ProgressCallback 
                 {"repository_id": repository_id, "repository_name": repository.get("name"), "status": "failed", "message": message}
             )
             continue
+        for note in written.get("warnings") or []:
+            warnings.append(note)
+            _warn(progress_callback, progress, note, "repository_folder_mode")
         results.append(
             {
                 "repository_id": repository_id,
