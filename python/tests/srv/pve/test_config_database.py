@@ -217,6 +217,11 @@ class TreeComparisonTest(DatabaseTestCase):
         ]
         self.assertEqual(config_database.compare_with_tree(self.recovered(), items), [])
 
+    def test_the_temporary_file_of_a_status_rewrite_is_not_compared(self):
+        self.file("nodes/pve1/lrm_status.tmp.1063", b'{"timestamp":1}')
+        items = [self.item("nodes/pve2/lrm_status.tmp.1475", b'{"timestamp":2}')]
+        self.assertEqual(config_database.compare_with_tree(self.recovered(), items), [])
+
     def test_a_file_that_only_looks_like_the_status_is_compared(self):
         self.file("nodes/pve1/qemu-server/lrm_status", b"a")
         items = [self.item("nodes/pve1/qemu-server/lrm_status", b"b")]

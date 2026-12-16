@@ -30,8 +30,9 @@ FILE_TYPE = 8
 VERSION_ROW = 0
 # How many differences are listed by name
 LISTED = 5
-# A file every node rewrites by itself every ten seconds, with or without HA, so the two reads never agree on it
-VOLATILE = re.compile(r"nodes/[^/]+/lrm_status")
+# A file every node rewrites by itself every ten seconds, with or without HA, so the two reads never agree on it.
+# A rewrite goes through a temporary file, which only one of the two reads may see.
+VOLATILE = re.compile(r"nodes/[^/]+/lrm_status(\.tmp\.[0-9]+)?")
 
 
 class DatabaseCopyError(Exception):
