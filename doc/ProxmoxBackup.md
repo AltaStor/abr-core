@@ -68,13 +68,14 @@ root's password, on the node given, and:
    `abr@pve!altastor-<id>` for this inventory;
 4. installs the package on every node that is up, and adds the storage `abr` of type `abr` for backups.
 
-The role holds what backups, restores and the inventory need: `Datastore.AllocateSpace`, `Datastore.Audit`, `SDN.Use`,
-`Sys.Audit`, `VM.Allocate`, `VM.Audit`, `VM.Backup`, `VM.Config.CPU`, `VM.Config.HWType`, `VM.Config.Memory`,
-`VM.Config.Network`, `VM.Config.Options`, `VM.GuestAgent.Audit` and `VM.PowerMgmt`. The CPU, hardware and memory
-privileges let a failed in-place restore put the VM's settings back (see Recovery); an inventory set up before has them
-after its next setup. `VM.GuestAgent.Audit` lets a rescan ask the QEMU guest agent of each running VM that turns it on
-for the VM's address (its first IPv4 address, else IPv6); an inventory set up without it shows no addresses until its
-next setup. A rescan also reads each node's CPU model.
+The role holds what backups, restores and the inventory need: `Datastore.AllocateSpace`, `Datastore.Audit`,
+`Pool.Audit`, `SDN.Use`, `Sys.Audit`, `VM.Allocate`, `VM.Audit`, `VM.Backup`, `VM.Config.CPU`, `VM.Config.HWType`,
+`VM.Config.Memory`, `VM.Config.Network`, `VM.Config.Options`, `VM.GuestAgent.Audit` and `VM.PowerMgmt`. The CPU,
+hardware and memory privileges let a failed in-place restore put the VM's settings back (see Recovery); an inventory
+set up before has them after its next setup. `VM.GuestAgent.Audit` lets a rescan ask the QEMU guest agent of each
+running VM that turns it on for the VM's address (its first IPv4 address, else IPv6); an inventory set up without it
+shows no addresses until its next setup. `Pool.Audit` lets the inventory name the pool a VM is in; an inventory set up
+before shows no pools until its next setup. A rescan also reads each node's CPU model.
 The setup can run again: `abr inventory edit --password` sets the cluster up anew with the same key, and says what it
 changed. A first setup that fails takes back what it made. A setup again that cannot finish, for example because a
 node cannot be reached over SSH, fails the edit with `inventory_unreachable`, naming the node and the error, and
@@ -274,7 +275,11 @@ Only the current state of the disks is backed up: no PVE snapshots of the VM and
 `GET /api/v1/inventories/vms/tree` tells these disks apart before a job runs: a Proxmox VE VM node carries `proxmox`,
 with `template` and, per disk, `name`, `storage`, `path` (the volume, or the device path of a physical disk), `format`,
 `capacity_bytes`, `backup` (false for a disk marked `backup=0`) and `passthrough`. The web console marks such VMs in
-the Inventory and the job form.
+the Inventory and the job form. `proxmox` also gives what a restore to another node needs and what the backup's
+consistency depends on: `firmware` (`efi` for OVMF, `bios` for SeaBIOS), `machine` (`null` for PVE's default),
+`guest_agent` (whether the configuration turns the QEMU guest agent on), `tags`, `pool`, `ha_state`, and per network
+adapter `name`, `model`, `mac`, `bridge`, `vlan` (`null` without a tag), `connected` (false for `link_down=1`) and
+`firewall`. `abr inventory list-vms --output json` prints the same.
 
 ## What a restore point holds
 

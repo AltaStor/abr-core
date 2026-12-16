@@ -255,6 +255,9 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `abr inventory list-vms` and the inventory tree showed a Proxmox VE VM's disks but not its firmware, machine type,
+  network adapters (model, MAC, bridge, VLAN), guest agent setting, tags, pool or HA state. They are listed now; the
+  pool needs the new `Pool.Audit` privilege, which an inventory set up before gets with `abr inventory edit --password`.
 - A restore point registered by `abr repo rebuild` from a repository copied to another S3 prefix, bucket or path kept the
   original repository and chain in its details, and a restore read its disks under the original prefix and failed,
   although verify said the chain was valid. A rebuild now has the point name the repository and chain it is in, and

@@ -74,6 +74,7 @@ SUPPORTED_MAJOR_VERSION = 9
 PRIVILEGES = (
     "Datastore.AllocateSpace",
     "Datastore.Audit",
+    "Pool.Audit",
     "SDN.Use",
     "Sys.Audit",
     "VM.Allocate",

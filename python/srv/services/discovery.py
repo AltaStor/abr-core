@@ -556,6 +556,8 @@ def build_pve_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
                     "lock": vm.get("lock"),
                     "ha_state": vm.get("ha_state"),
                     "tags": vm.get("tags"),
+                    "pool": vm.get("pool"),
+                    "guest_agent": vm.get("guest_agent"),
                     "config_digest": vm.get("config_digest"),
                 },
             }

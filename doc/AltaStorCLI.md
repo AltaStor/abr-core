@@ -689,6 +689,12 @@ a warning, and its backup fails before any snapshot, naming the state. The
 other VMs of the job are backed up as usual. Re-register such a VM in vCenter,
 or remove it from the job.
 
+With --output json a Proxmox VE VM carries proxmox: whether it is a template,
+its firmware (efi or bios) and machine type, whether its guest agent is turned
+on (guest_agent), its tags, pool and HA state, each network adapter (name,
+model, mac, bridge, vlan, connected, firewall) and each disk as a backup takes
+it (see ProxmoxBackup.md).
+
 abr inventory info 
 
 Description: Display connection properties and discovery metadata. 

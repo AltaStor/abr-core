@@ -89,6 +89,62 @@ class ProxmoxTreeDetailsTests(unittest.TestCase):
         self.assertEqual(db["disks"][1]["path"], "/dev/disk/by-id/ata-WDC_WD40")
         self.assertTrue(by_name["debian-template"]["proxmox"]["template"])
 
+    def test_the_vm_facts_discovery_collects_are_in_the_tree(self) -> None:
+        def nic(vm_id: str, name: str, **payload: object) -> dict:
+            return {"resource_type": "network_adapter", "external_id": f"{vm_id}:{name}", "name": name, "payload": {"vm_id": vm_id, **payload}}
+
+        vms = _vms(
+            self._tree(
+                {
+                    "node": {"resource_type": "host", "external_id": "pve1", "name": "pve1", "payload": {}},
+                    "100": {
+                        "resource_type": "virtual_machine",
+                        "external_id": "100",
+                        "name": "db-01",
+                        "payload": {
+                            "vm_id": "100",
+                            "host": "pve1",
+                            "template": False,
+                            "firmware": "efi",
+                            "machine": "q35",
+                            "guest_agent": True,
+                            "tags": ["prod", "db"],
+                            "pool": "databases",
+                            "ha_state": "started",
+                        },
+                    },
+                    "101": {
+                        "resource_type": "virtual_machine",
+                        "external_id": "101",
+                        "name": "plain",
+                        "payload": {"vm_id": "101", "host": "pve1", "firmware": "bios", "machine": "", "pool": "", "ha_state": ""},
+                    },
+                    "n10": nic("100", "net10", model="e1000", mac="BC:24:11:00:00:10", network="internal", vlan=None, connected=True, firewall=True),
+                    "n0": nic("100", "net0", model="virtio", mac="BC:24:11:81:0A:01", network="vmbr0", vlan=312, connected=False, firewall=False),
+                    "d1": _disk("100", "scsi0", "local-lvm:vm-100-disk-0"),
+                }
+            )
+        )
+
+        by_name = {vm["label"]: vm["proxmox"] for vm in vms}
+        db = by_name["db-01"]
+        self.assertEqual(
+            {key: db[key] for key in ("firmware", "machine", "guest_agent", "tags", "pool", "ha_state")},
+            {"firmware": "efi", "machine": "q35", "guest_agent": True, "tags": ["prod", "db"], "pool": "databases", "ha_state": "started"},
+        )
+        self.assertEqual(
+            db["network_adapters"],
+            [
+                {"name": "net0", "model": "virtio", "mac": "BC:24:11:81:0A:01", "bridge": "vmbr0", "vlan": 312, "connected": False, "firewall": False},
+                {"name": "net10", "model": "e1000", "mac": "BC:24:11:00:00:10", "bridge": "internal", "vlan": None, "connected": True, "firewall": True},
+            ],
+        )
+        plain = by_name["plain"]
+        self.assertEqual(
+            {key: plain[key] for key in ("firmware", "machine", "guest_agent", "tags", "pool", "ha_state", "network_adapters")},
+            {"firmware": "bios", "machine": None, "guest_agent": None, "tags": [], "pool": None, "ha_state": None, "network_adapters": []},
+        )
+
     def test_other_inventories_carry_no_proxmox_details(self) -> None:
         inventory = {"id": "inv-1", "name": "HyperV-test", "kind": "hyper-v", "status": "available"}
         RESOURCES_BY_HV["inv-1"] = {

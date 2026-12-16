@@ -592,7 +592,9 @@ class PveNode(Hypervisor):
             "template": str(template or "0") != "0",
             "lock": str(item.get("lock") or config.get("lock") or ""),
             "ha_state": str(item.get("hastate") or ""),
-            "tags": [tag for tag in re.split(r"[;, ]+", str(item.get("tags") or "")) if tag],
+            "tags": [tag for tag in re.split(r"[;, ]+", str(item.get("tags") or config.get("tags") or "")) if tag],
+            "pool": str(item.get("pool") or ""),
+            "guest_agent": agent_enabled(config),
             "config_digest": str(config.get("digest") or ""),
         }
 

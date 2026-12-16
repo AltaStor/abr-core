@@ -186,12 +186,32 @@ def _inventory_is_proxmox(inventory_id: Any) -> bool:
     return isinstance(record, dict) and inventory_type_from_record(record) == "proxmox-ve"
 
 
-def _proxmox_vm_details(payload: dict[str, Any], disks: list[dict[str, Any]]) -> dict[str, Any]:
+def _proxmox_vm_details(
+    payload: dict[str, Any], disks: list[dict[str, Any]], nics: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
     """What a backup of a Proxmox VE VM takes and leaves (ABR-741): whether the VM is a template, and each disk with
     whether vzdump backs it up (a disk marked backup=0 is left out) and whether it is a physical disk passed through by
     its path, which a backup takes like a disk but an in-place restore leaves as it is (``pve_restore.is_passthrough``)."""
     return {
         "template": bool(payload.get("template")),
+        "firmware": _nullable_str(payload.get("firmware")),
+        "machine": _nullable_str(payload.get("machine")),
+        "guest_agent": payload.get("guest_agent") if isinstance(payload.get("guest_agent"), bool) else None,
+        "tags": [str(tag) for tag in payload.get("tags") or []],
+        "pool": _nullable_str(payload.get("pool")),
+        "ha_state": _nullable_str(payload.get("ha_state")),
+        "network_adapters": [
+            {
+                "name": nic["name"],
+                "model": _nullable_str(nic.get("model")),
+                "mac": _nullable_str(nic.get("mac")),
+                "bridge": _nullable_str(nic.get("network")),
+                "vlan": _nullable_number(nic.get("vlan")),
+                "connected": nic.get("connected") is not False,
+                "firewall": bool(nic.get("firewall")),
+            }
+            for nic in sorted(nics or [], key=lambda nic: _pve_drive_order(str(nic.get("name") or "")))
+        ],
         "disks": [
             {
                 "name": disk["name"],
@@ -381,7 +401,7 @@ def list_inventory_vm_tree() -> list[dict[str, Any]]:
                 continue
             disk_capacity_by_vm[disk_vm_id] = disk_capacity_by_vm.get(disk_vm_id, 0) + capacity
         hyperv_parts = _hyperv_vm_parts(resources) if _inventory_is_hyperv(inventory_id) else None
-        proxmox_disks = _hyperv_vm_parts(resources)[0] if _inventory_is_proxmox(inventory_id) else None
+        proxmox_parts = _hyperv_vm_parts(resources) if _inventory_is_proxmox(inventory_id) else None
 
         inventory_node = _ensure_inventory_vm_tree_child(
             root,
@@ -514,8 +534,8 @@ def list_inventory_vm_tree() -> list[dict[str, Any]]:
             )
             if hyperv_parts is not None:
                 vm_node["hyperv"] = _hyperv_vm_details(payload, *(part.get(vm_id, []) for part in hyperv_parts))
-            if proxmox_disks is not None:
-                vm_node["proxmox"] = _proxmox_vm_details(payload, proxmox_disks.get(vm_id, []))
+            if proxmox_parts is not None:
+                vm_node["proxmox"] = _proxmox_vm_details(payload, *(part.get(vm_id, []) for part in proxmox_parts))
             parent.setdefault("children", []).append(vm_node)
 
     nodes = [_finalize_inventory_vm_tree_node(node) for node in root["children"]]

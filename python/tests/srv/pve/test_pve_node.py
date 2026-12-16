@@ -391,6 +391,17 @@ class NodeTests(unittest.TestCase):
             [nic["external_id"] for nic in inventory["network_adapters"]], ["9002:net0", "9002:net1", "9004:net0"]
         )
 
+    def test_a_vm_tells_its_guest_agent_setting_and_pool(self):
+        fake = _cluster()
+        listed = next(item for item in fake.routes[("GET", "/cluster/resources")]["data"] if item.get("vmid") == 9002)
+        listed["pool"] = "databases"
+        fake.routes[("GET", "/nodes/node1/qemu/9002/config")] = {"data": {**CONFIG_9002, "agent": "enabled=1,type=virtio"}}
+
+        vms = {vm["vm_id"]: vm for vm in self.node(fake).get_inventory()["virtual_machines"]}
+
+        self.assertEqual((vms["9002"]["guest_agent"], vms["9002"]["pool"]), (True, "databases"))
+        self.assertEqual((vms["9004"]["guest_agent"], vms["9004"]["pool"]), (False, ""))
+
     def test_a_vm_is_named_by_its_configuration_not_by_the_status_pvestatd_last_sent(self):
         fake = _cluster()
         stale = next(item for item in fake.routes[("GET", "/cluster/resources")]["data"] if item.get("vmid") == 9002)
