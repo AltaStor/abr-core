@@ -140,12 +140,19 @@ def point_ctime(point: Mapping[str, Any]) -> int:
 # ---- chains --------------------------------------------------------------------------------------------------------
 
 
-def disk_chain(points: list[dict[str, Any]], manifests: list[dict[str, Any]], drive: str) -> list[dict[str, Any]]:
+def disk_chain(
+    points: list[dict[str, Any]],
+    manifests: list[dict[str, Any]],
+    drive: str,
+    repository: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """The backups of one disk to restore, oldest first: from its newest full backup up to the restore point.
 
     points and manifests run from the oldest point of the restore point's chain to the restore point itself. A point
     without the disk ends its chain, since a disk added again later starts with a full backup.
     """
+    from ...services import session_manifests
+
     layers: list[dict[str, Any]] = []
     for point, manifest in zip(points, manifests):
         entry = next(
@@ -159,7 +166,7 @@ def disk_chain(points: list[dict[str, Any]], manifests: list[dict[str, Any]], dr
             raise PveRestoreError(f"Restore point {point.get('id')} records no stored backup of disk {drive}")
         layer = {
             "point_id": str(point.get("id") or ""),
-            "abr_path": str(entry["abr_path"]),
+            "abr_path": session_manifests.relocated_disk_folder(manifest, point, str(entry["abr_path"]), repository),
             "abr_backup_name": str(entry["abr_backup_name"]),
             "store_mode": str(entry.get("store_mode") or ""),
             "logical_bytes": entry.get("logical_bytes"),
@@ -994,7 +1001,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
 
     points = _resolve_point_chain(point)
     manifests = [manifest if item is point else _load_manifest(item) for item in points]
-    chains = {disk["drive"]: disk_chain(points, manifests, disk["drive"]) for disk in disks}
+    chains = {disk["drive"]: disk_chain(points, manifests, disk["drive"], repository) for disk in disks}
     common_path, qualified = qualified_chains(chains)
     sizes = {drive_device(disk["drive"]): int(disk.get("capacity_bytes") or 0) for disk in disks}
     total_bytes = sum(sizes.values())

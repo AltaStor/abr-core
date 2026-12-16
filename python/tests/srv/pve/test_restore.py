@@ -164,6 +164,27 @@ class ChainTests(unittest.TestCase):
         points, manifests = self.points(chain)
         self.assertEqual([layer["abr_path"] for layer in disk_chain(points, manifests, "scsi0")], ["pve/web/task-c"])
 
+    def test_sessions_copied_under_another_prefix_are_read_from_the_repository_they_are_in_now(self):
+        repository = {"id": "repo-b", "name": "B", "type": "s3", "metadata": {"s3": {"bucket": "lab", "prefix": "copy"}}}
+        self.enterContext(patch.dict(REPOSITORIES, {"repo-b": repository}))
+        points, manifests = self.points()
+        for point, manifest, (_point_id, task, _modes) in zip(points, manifests, CHAIN):
+            point.update(
+                {
+                    "repository_id": "repo-b",
+                    "repository_type": "s3",
+                    "artifact": {"session": f"web/{task}", "disks": [{"abr_path": f"copy/web/{task}", "abr_backup_name": "scsi0"}]},
+                }
+            )
+            manifest.update({"storage_mode": "s3", "session": f"web/{task}", "repository_storage_path": f"pve/web/{task}"})
+
+        paths = [layer["abr_path"] for layer in disk_chain(points, manifests, "scsi0", repository)]
+        self.assertEqual(paths, ["copy/web/task-a", "copy/web/task-b", "copy/web/task-c"])
+
+        elsewhere = {"id": "repo-c", "name": "C", "type": "s3"}
+        paths = [layer["abr_path"] for layer in disk_chain(points, manifests, "scsi0", elsewhere)]
+        self.assertEqual(paths, ["pve/web/task-a", "pve/web/task-b", "pve/web/task-c"])
+
     def test_a_chain_without_a_full_backup_is_refused(self):
         points, manifests = self.points([("point-b", "task-b", {"scsi0": "incremental"})])
         with self.assertRaisesRegex(PveRestoreError, "no full backup of disk scsi0"):

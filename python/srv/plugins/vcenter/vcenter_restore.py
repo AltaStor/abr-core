@@ -647,9 +647,9 @@ def _resolve_abr_restore_layers(
                 f"Restore point {point.get('id')} only contains metadata for disk index {disk_index} and cannot be replayed"
             )
 
-        abr_path = str(disk_entry.get("abr_path") or "").strip()
-        if repository_type != "s3":
-            abr_path = session_manifests.relocated_disk_folder(manifest, point, abr_path)
+        abr_path = session_manifests.relocated_disk_folder(
+            manifest, point, str(disk_entry.get("abr_path") or "").strip(), repository
+        )
         abr_backup_name = str(disk_entry.get("abr_backup_name") or "").strip()
         if not abr_path or not abr_backup_name:
             raise VCenterBackupError(

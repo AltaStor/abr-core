@@ -255,6 +255,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A restore point registered by `abr repo rebuild` from a repository copied to another S3 prefix, bucket or path kept the
+  original repository and chain in its details, and a restore read its disks under the original prefix and failed,
+  although verify said the chain was valid. A rebuild now has the point name the repository and chain it is in, and
+  restores of every platform read its disks where the session lies now, also for points rebuilt before, whose details
+  keep the names they had.
 - Adding or setting up a Proxmox VE cluster whose API port did not answer, or answered as another service, wrote the
   node helper and the SSH key and went through the packages and the storage before it failed on the API. The setup now
   asks the Proxmox VE API on the cluster's nodes before it changes anything, and the refusal lists each port that did
