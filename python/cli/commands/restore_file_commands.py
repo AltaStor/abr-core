@@ -27,7 +27,7 @@ import requests
 import urllib3
 
 from ..compact_help_formatter import CompactHelpFormatter
-from ..errors import CliStructuredError
+from ..errors import CliStructuredError, CommandStopped
 from ..exit_codes import INVALID_STATE, INVALID_USAGE
 from ..models.views import human_size
 from ..parsing.secret_arguments import ENCRYPTION_KEY_ENV_VAR, add_secret_argument, resolve_secret
@@ -381,6 +381,16 @@ class RestoreFileCommands:
         return [volume for volume in browse.get("volumes") or [] if isinstance(volume, dict)]
 
     def _wait_ready(self, deps: CommandDependencies, session: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return self._follow_opening(deps, session)
+        except KeyboardInterrupt:
+            session_id = session.get("id")
+            raise CommandStopped(
+                f"Stopped waiting for session {session_id}, which still opens on the server; "
+                f"abr restore files close --session {session_id} closes it."
+            ) from None
+
+    def _follow_opening(self, deps: CommandDependencies, session: dict[str, Any]) -> dict[str, Any]:
         stream = sys.stderr
         shown = ""
         while True:
@@ -580,6 +590,8 @@ class RestoreFileCommands:
                         written += len(chunk)
                 except requests.RequestException as exc:
                     raise self._broke_off(exc) from None
+                except KeyboardInterrupt:
+                    raise CommandStopped("Download stopped; the archive written to standard output is incomplete.") from None
             sink.flush()
             return {"file": "-", "bytes": written, "format": link["format"]}
         target = Path(file)
@@ -597,6 +609,9 @@ class RestoreFileCommands:
         except requests.RequestException as exc:
             partial.unlink(missing_ok=True)
             raise self._broke_off(exc) from None
+        except KeyboardInterrupt:
+            partial.unlink(missing_ok=True)
+            raise CommandStopped("Download stopped; nothing was written.") from None
         except BaseException:
             partial.unlink(missing_ok=True)
             raise
@@ -613,6 +628,8 @@ class RestoreFileCommands:
             raise
         except (requests.RequestException, urllib3.exceptions.HTTPError, tarfile.ReadError, zipfile.BadZipFile) as exc:
             raise self._broke_off(exc) from None
+        except KeyboardInterrupt:
+            raise CommandStopped(f"Download stopped; what was unpacked into {folder} so far is incomplete.") from None
 
     @staticmethod
     def _untar(stream: BinaryIO, folder: Path) -> int:

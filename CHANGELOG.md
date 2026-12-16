@@ -255,6 +255,51 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A Proxmox VE backup to S3 whose node lost the endpoint while it wrote reported only a failed abort of a multipart
+  upload and asked to delete a partial backup by hand, although nothing of the run stayed in the bucket. The failure now
+  names the node, the S3 endpoint, the bucket and the disks, drops that advice, and names a partial backup only when
+  one stays or the server could not check, with the command that removes it, or as kept by Object Lock until its
+  retention expires.
+- `abr inventory list-vms` and the inventory tree showed a Proxmox VE VM's disks but not its firmware, machine type,
+  network adapters (model, MAC, bridge, VLAN), guest agent setting, tags, pool or HA state. They are listed now; the
+  pool needs the new `Pool.Audit` privilege, which an inventory set up before gets with `abr inventory edit --password`.
+- A restore point registered by `abr repo rebuild` from a repository copied to another S3 prefix, bucket or path kept the
+  original repository and chain in its details, and a restore read its disks under the original prefix and failed,
+  although verify said the chain was valid. A rebuild now has the point name the repository and chain it is in, and
+  restores of every platform read its disks where the session lies now, also for points rebuilt before, whose details
+  keep the names they had.
+- Adding or setting up a Proxmox VE cluster whose API port did not answer, or answered as another service, wrote the
+  node helper and the SSH key and went through the packages and the storage before it failed on the API. The setup now
+  asks the Proxmox VE API on the cluster's nodes before it changes anything, and the refusal lists each port that did
+  not answer, SSH and the API both when neither does.
+- After a start on an empty catalog had shared the Initial Repo's folder under a new name, the catalog brought back
+  could not get its own share of that folder back: every start was refused because the folder was already shared, and
+  said it would try again. The server now removes a share of the folder that no repository of its catalog records,
+  with its account, before it puts its own share back.
+- When the server was killed or crashed during a Hyper-V backup, abr-vhdx-tool went on writing on the host, the
+  restarted server tried once to remove the session's files while the tool still held them, and the whole copied disk
+  stayed in the repository with no restore point, while the session said its partial output was discarded. The
+  restarted server now ends that tool run on the inventory's nodes, removes the session folder with retries, says
+  that the output is being removed until it is gone, and names the folder it still cannot remove, which the next
+  backup of the job then removes.
+- When the ESXi host of a vSphere backup stopped answering, the backup failed, but its session ran on for about 20 more
+  minutes while each cleanup call to the lost host waited out the network's own limits, still saying it waited for the
+  connection. The server now gives a vSphere host 10 s to accept a connection and 30 s to acknowledge what it was sent
+  (`BACKUPSERVER_VSPHERE_CONNECT_SECONDS`, `BACKUPSERVER_VSPHERE_UNANSWERED_SECONDS`), so the session ends failed
+  within about two minutes, and from the failure on it says why the backup failed and that it is cleaning up. The
+  warning about a relocation block left on a standalone ESXi host names it an ESXi host, not a vCenter.
+- In a Hyper-V failover cluster, the restore context listed a volume each node has of its own (C:, F:) once, as one
+  datastore of all nodes with one node's free space, so a nearly full volume of the chosen node could be shown as
+  free and a restore to it failed only on the host. Such a volume is now a datastore of each node, with its own free
+  space and an ID naming the node; the volume the nodes share stays one datastore. The same holds for a storage each
+  Proxmox VE node has of its own. A datastore given by name or by its former ID is the one of the target host.
+- Ctrl+C on a running `abr` command printed a Python traceback. It now prints one line saying what was stopped: a
+  download says it wrote nothing or that its output is incomplete, a command following a session names it and how to
+  stop it on the server. The exit status stays that of SIGINT (130).
+- A backup through a standalone ESXi host whose VM was deleted while it ran failed with "failed to open disk ...
+  Unknown error" and did not say why, since the host refuses the event query vCenter answers. The server now reads
+  the host's events another way and says that the VM was powered off and deleted or removed from the inventory on
+  that host, by whom and when; when the host keeps no such events, it still says the VM is gone.
 - A vSphere backup counted the whole disk capacity as read, though a thin or thick disk only had its data read, and
   a vSphere restore counted the whole capacity as written. A backup now counts what abr-vmdk-tool read, and its live
   counter follows the data CBT says the disk holds; a restore counts the data its backups hold, and from S3 what it

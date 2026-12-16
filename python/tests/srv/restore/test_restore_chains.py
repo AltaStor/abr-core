@@ -114,6 +114,36 @@ class CatalogTestCase(unittest.TestCase):
         return BACKUPS[point_id]
 
 
+class CopiedPrefixLayerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from python.srv.core.mongo_db_wrapper import REPOSITORIES
+
+        moved = {**S3_REPOSITORY, "id": "repo-b", "metadata": {"s3": {"bucket": "abr-backups", "prefix": "copy"}}}
+        self.repository = moved
+        self.enterContext(patch.dict(REPOSITORIES, {"repo-b": moved}))
+        self.point = {
+            "id": "p2",
+            "repository_id": "repo-b",
+            "repository_type": "s3",
+            "artifact": {"session": "job/vm/t2", "disks": [{"abr_path": "copy/job/vm/t2", "abr_backup_name": "scsi0"}]},
+        }
+        self.manifest = {"storage_mode": "s3", "session": "job/vm/t2", "repository_storage_path": "orig/job/vm/t2"}
+
+    def test_a_layer_of_a_session_copied_under_another_prefix_is_read_where_the_point_lies(self) -> None:
+        entry = pve_disk(1, "scsi0", "full", "orig/job/vm/t2")
+
+        layer = restore_chains._layer(entry, self.point, self.manifest, "", self.repository, "scsi0")
+
+        self.assertEqual(layer.folder, "copy/job/vm/t2")
+
+    def test_a_layer_read_from_another_repository_keeps_its_folder(self) -> None:
+        entry = pve_disk(1, "scsi0", "full", "orig/job/vm/t2")
+
+        layer = restore_chains._layer(entry, self.point, self.manifest, "", S3_REPOSITORY, "scsi0")
+
+        self.assertEqual(layer.folder, "orig/job/vm/t2")
+
+
 def layer_names(chain: restore_chains.DiskChain) -> list[tuple[str, str]]:
     return [(layer.point_id, layer.name) for layer in chain.layers]
 

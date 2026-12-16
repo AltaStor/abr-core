@@ -228,6 +228,65 @@ class FolderImportTests(unittest.TestCase):
         self.assertIn("were not counted", result["warnings"][-1])
         self.assertIn("expected 750 or stricter", result["warnings"][-1])
 
+    def test_an_imported_point_names_the_repository_and_the_chain_it_is_in_now(self) -> None:
+        full = self._session("vm-a", "z-full", FULL)
+        inc = self._session("vm-a", "a-inc1", INC1, "z-full")
+        for folder in (full, inc):
+            path = folder / "manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            manifest.update(
+                {
+                    "format_version": 2,
+                    "repository_id": "old",
+                    "repository_name": "Old",
+                    "repository_type": "s3",
+                    "chain_id": "backup::job-1::vm-a::old",
+                }
+            )
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        engine_chain_import.import_backup_request(path_value=str(self.root), repo_id="new")
+
+        points = self._points("vm-a")
+        self.assertEqual(len(points), 2)
+        for point in points:
+            self.assertEqual(point["details"]["repository"], {"id": "new", "name": "New", "type": "local"})
+            self.assertEqual(point["details"]["chain_id"], point["chain_id"])
+            self.assertFalse(point["chain_id"].endswith("::old"))
+
+    def test_a_point_built_from_a_manifest_of_another_repository_names_the_one_it_is_found_in(self) -> None:
+        from python.srv.services import catalog_rebuild
+
+        manifest = {
+            "format_version": 2,
+            "vm_name": "vm-a",
+            "vm_external_id": "vm-a",
+            "created_at": FULL,
+            "resolved_backup_type": "ActiveFull",
+            "repository_id": "old",
+            "repository_name": "Old",
+            "repository_type": "s3",
+            "chain_id": "backup::job-1::vm-a::old",
+            "disks": [{"index": 1, "abr_path": "old-prefix/job-1/vm-a/t1", "abr_backup_name": "01-disk.vmdk", "store_mode": "full"}],
+        }
+
+        point = catalog_rebuild.point_from_manifest(
+            manifest, repository=REPOSITORIES["new"], session_abr_path=str(self.root / "job-1" / "vm-a" / "t1"),
+            point_id="p1", task_id="t1", parent=None,
+        )
+
+        self.assertEqual(point["details"]["repository"], {"id": "new", "name": "New", "type": "local"})
+        self.assertEqual(point["details"]["chain_id"], point["chain_id"])
+        self.assertTrue(point["chain_id"].endswith("::new"))
+
+    def test_a_point_without_details_is_left_without_them(self) -> None:
+        from python.srv.services import catalog_rebuild
+
+        point = {"id": "p1", "chain_id": "backup::job::vm::new"}
+        catalog_rebuild.place_details(point, REPOSITORIES["new"])
+
+        self.assertNotIn("details", point)
+
     def test_an_s3_repository_is_imported_and_counted_through_the_tool_as_well(self) -> None:
         bucket = self.root / "bucket"
         self.tool.bucket_root = bucket

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import pathlib
 import tempfile
 import threading
@@ -616,12 +617,353 @@ class AccessLockReleaseTests(SweepTestCase):
             "Permission denied",
         )
 
+    def test_an_esxi_host_that_cannot_be_reached_is_named_as_one(self) -> None:
+        self.assertEqual(
+            backup_catalog.access_lock_failure_reason("esx.local", OSError(110, "Connection timed out"), "ESXi host"),
+            "ESXi host esx.local cannot be reached ([Errno 110] Connection timed out)",
+        )
+
+    def test_the_retry_names_the_endpoint_the_backup_recorded(self) -> None:
+        self.node.raise_on_release = OSError(110, "Connection timed out")
+        TASKS["task-l7"] = self._with_lock("task-l7", "failed")
+        TASKS["task-l7"]["access_lock"]["endpoint"] = "ESXi host"
+
+        backup_catalog.release_pending_access_locks()
+
+        warnings = [message for level, message in self._messages("task-l7") if level == "warn"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("ESXi host ", warnings[0])
+        self.assertIn("cannot be reached ([Errno 110] Connection timed out)", warnings[0])
+        self.assertNotIn("vCenter ", warnings[0])
+
     def test_a_cleared_record_is_written_as_none_so_a_restart_does_not_bring_it_back(self) -> None:
         TASKS["task-l6"] = self._with_lock("task-l6", "failed")
         with patch("python.srv.services.backup_catalog.persist_task", wraps=backup_catalog.persist_task) as persist:
             backup_catalog.release_pending_access_locks()
         self.assertIn("access_lock", persist.call_args.args[0])
         self.assertIsNone(persist.call_args.args[0]["access_lock"])
+
+
+class InterruptedHyperVBackupTests(SweepTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        HYPERVISORS[HV_ID] = {"id": HV_ID, "kind": "hyper-v", "metadata": {"host": "hv.local", "credentials": {}}}
+        (pathlib.Path(self._root) / ".abr-catalog").mkdir()
+        self.enterContext(patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value=set()))
+        self.enterContext(patch("python.srv.services.backup_catalog.remove_disk_tool_backup"))
+        self.ended: list[str] = []
+
+        def end(task_id, hypervisor):
+            self.node.calls.append(("end", task_id))
+            self.ended.append(hypervisor["id"])
+            return ["abr-vhdx-tool (process 784, started 2026-12-15T15:25:36) on hv-node-01"], []
+
+        self.end = self.enterContext(patch.object(backup_catalog, "_end_session_tool", side_effect=end))
+
+    def _running(self, task_id: str) -> pathlib.Path:
+        TASKS[task_id] = _task(task_id, "running")
+        TASKS[task_id]["result"] = {"backup_snapshot": {"vm_name": "web01", "name": "checkpoint-1"}}
+        folder = self._output_dir(task_id)
+        (folder / "01-web01.vhdx.abrd").write_bytes(b"data")
+        return folder
+
+    def _log(self, task_id: str) -> list[str]:
+        return [line["message"] for line in TASKS[task_id].get("logs") or []]
+
+    def test_until_the_sweep_is_done_the_session_says_its_output_is_being_removed(self) -> None:
+        self._running("hv-a")
+        self._sweep_now.side_effect = None
+
+        backup_catalog.fail_interrupted_tasks()
+
+        self.assertEqual(
+            TASKS["hv-a"]["result"]["message"],
+            "The server stopped while this task was running, so it was abandoned; what it had written is being removed",
+        )
+
+    def test_a_session_a_restore_point_already_uses_keeps_its_folder_and_no_tool_is_ended(self) -> None:
+        folder = self._running("hv-reg")
+        BACKUPS["point-1"] = {"id": "point-1", "vm_id": "vm-1", "artifact": {"disks": [{"abr_path": str(folder)}]}}
+
+        backup_catalog.fail_interrupted_tasks()
+
+        self.end.assert_not_called()
+        self.assertTrue(folder.exists())
+        self.assertEqual(TASKS["hv-reg"]["result"]["message"], backup_catalog.INTERRUPTED_DISCARDED)
+
+    def test_a_share_that_is_not_mounted_yet_is_not_taken_for_a_removed_folder(self) -> None:
+        folder = self._running("hv-mnt")
+        (pathlib.Path(self._root) / ".abr-catalog").rmdir()
+
+        with patch.object(backup_catalog.shutil, "rmtree") as rmtree, self.assertLogs(backup_catalog.logger, "WARNING"):
+            backup_catalog.fail_interrupted_tasks()
+
+        rmtree.assert_not_called()
+        reason = f"{pathlib.Path(self._root).resolve()} has no .abr-catalog folder, so the repository's share may not be mounted there"
+        self.assertEqual(TASKS["hv-mnt"]["result"]["left_session_data"]["reason"], reason)
+        self.assertEqual(
+            TASKS["hv-mnt"]["result"]["message"],
+            f"The server stopped while this task was running, so it was abandoned; what it had written was left in {folder}: "
+            f"{reason}. The next backup of this job removes it",
+        )
+
+    def test_a_session_without_a_job_is_not_promised_to_the_next_backup(self) -> None:
+        folder = self._running("hv-nojob")
+        TASKS["hv-nojob"]["job_id"] = None
+        busy = OSError(errno.EBUSY, "Device or resource busy", f"{folder}/01-web01.vhdx.abrd")
+
+        with (
+            patch.object(backup_catalog, "_interrupted_task_output_location", return_value=(REPOSITORIES[REPO_ID], str(folder))),
+            patch.object(backup_catalog.shutil, "rmtree", side_effect=busy),
+            patch.dict("os.environ", {"ALTASTOR_HYPERV_DISCARD_RETRY_SECONDS": "0"}),
+            self.assertLogs(backup_catalog.logger, "WARNING"),
+        ):
+            backup_catalog.fail_interrupted_tasks()
+
+        self.assertTrue(TASKS["hv-nojob"]["result"]["message"].endswith(". Remove it by hand"))
+        self.assertNotIn("left_session_data", TASKS["hv-nojob"]["result"])
+
+    def test_a_folder_outside_the_repository_is_named_and_never_removed(self) -> None:
+        self._running("hv-out")
+        outside = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / "hv-out"
+        outside.mkdir()
+        (outside / "01-web01.vhdx.abrd").write_bytes(b"data")
+
+        with patch.object(backup_catalog, "_interrupted_task_output_location", return_value=(REPOSITORIES[REPO_ID], str(outside))):
+            backup_catalog.fail_interrupted_tasks()
+
+        self.assertTrue(outside.exists())
+        self.assertEqual(
+            TASKS["hv-out"]["result"]["message"],
+            f"The server stopped while this task was running, so it was abandoned; what it had written is in {outside}, "
+            "outside repository Local, and was not removed",
+        )
+        self.assertNotIn("left_session_data", TASKS["hv-out"]["result"])
+
+    def test_a_repository_removed_meanwhile_does_not_keep_saying_it_is_being_removed(self) -> None:
+        self._running("hv-gone")
+        self._sweep_now.side_effect = None
+        backup_catalog.fail_interrupted_tasks()
+        task = dict(TASKS["hv-gone"])
+        REPOSITORIES.clear()
+
+        backup_catalog._sweep_interrupted_tasks([task])
+
+        self.assertEqual(
+            TASKS["hv-gone"]["result"]["message"],
+            "The server stopped while this task was running, so it was abandoned; its repository is no longer registered, "
+            "so what it had written was not removed",
+        )
+
+    def test_the_tool_still_writing_is_ended_before_the_checkpoint_and_the_folder_goes(self) -> None:
+        folder = self._running("hv-b")
+
+        backup_catalog.fail_interrupted_tasks()
+
+        self.assertEqual(self.node.calls, [("end", "hv-b"), ("wait", "web01"), ("remove", "web01")])
+        self.assertEqual(self.ended, [HV_ID])
+        self.assertFalse(folder.exists())
+        self.assertFalse((pathlib.Path(self._root) / "job-1").exists())
+        self.assertEqual(TASKS["hv-b"]["result"]["message"], backup_catalog.INTERRUPTED_DISCARDED)
+        self.assertNotIn("left_session_data", TASKS["hv-b"]["result"])
+        self.assertIn(
+            "Ended abr-vhdx-tool (process 784, started 2026-12-15T15:25:36) on hv-node-01, which was still writing the "
+            "backup of this session",
+            self._log("hv-b"),
+        )
+
+    def test_files_the_host_still_holds_are_named_and_left_to_the_next_backup_of_the_job(self) -> None:
+        folder = self._running("hv-c")
+
+        busy = OSError(errno.EBUSY, "Device or resource busy", f"{folder}/01-web01.vhdx.abrd")
+        with (
+            patch.object(backup_catalog.shutil, "rmtree", side_effect=busy),
+            patch.dict("os.environ", {"ALTASTOR_HYPERV_DISCARD_RETRY_SECONDS": "0"}),
+            self.assertLogs(backup_catalog.logger, "WARNING"),
+        ):
+            backup_catalog.fail_interrupted_tasks()
+
+        message = (
+            f"The server stopped while this task was running, so it was abandoned; what it had written was left in {folder}: "
+            f"Device or resource busy ({folder}/01-web01.vhdx.abrd). The next backup of this job removes it"
+        )
+        result = TASKS["hv-c"]["result"]
+        self.assertEqual(result["message"], message)
+        self.assertEqual(
+            result["left_session_data"],
+            {"path": str(folder), "repository_id": REPO_ID, "reason": f"Device or resource busy ({folder}/01-web01.vhdx.abrd)"},
+        )
+        self.assertEqual(TASKS["hv-c"]["warnings"][-1], {"code": "session_data_left", "message": message, "path": str(folder)})
+        self.assertIn(message, self._log("hv-c"))
+        self.assertEqual(backup_catalog.left_session_data("job-1", exclude_task_id="next"), [("hv-c", result["left_session_data"])])
+
+    def test_hosts_that_cannot_be_reached_are_named_and_the_folder_still_goes(self) -> None:
+        folder = self._running("hv-d")
+        self.end.side_effect = None
+        self.end.return_value = ([], ["hv-node-02 (connection refused)"])
+
+        backup_catalog.fail_interrupted_tasks()
+
+        self.assertIn("Could not look for abr-vhdx-tool of this session on hv-node-02 (connection refused)", self._log("hv-d"))
+        self.assertFalse(folder.exists())
+
+    def test_an_inventory_that_cannot_be_reached_is_named_and_the_folder_still_goes(self) -> None:
+        folder = self._running("hv-e")
+        self.end.side_effect = ConnectionError("hv.local:5986 refused the connection.")
+
+        with self.assertLogs(backup_catalog.logger, "WARNING"):
+            backup_catalog.fail_interrupted_tasks()
+
+        self.assertIn(
+            "Could not reach the Hyper-V hosts to end abr-vhdx-tool of this session: hv.local:5986 refused the connection",
+            self._log("hv-e"),
+        )
+        self.assertFalse(folder.exists())
+
+    def test_a_folder_that_cannot_be_settled_does_not_keep_saying_it_is_being_removed(self) -> None:
+        self._running("hv-f")
+
+        with (
+            patch.object(backup_catalog, "_remove_session_folder", side_effect=RuntimeError("mount gone")),
+            self.assertLogs(backup_catalog.logger, "ERROR"),
+        ):
+            backup_catalog.fail_interrupted_tasks()
+
+        self.assertEqual(
+            TASKS["hv-f"]["result"]["message"],
+            "The server stopped while this task was running, so it was abandoned; what it had written could not be removed (mount gone)",
+        )
+
+    def test_an_s3_repository_is_swept_by_its_prefix_after_the_tool_is_ended(self) -> None:
+        REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "S3", "type": "s3", "metadata": {"s3": {"bucket": "b", "prefix": "p"}}}
+        TASKS["hv-g"] = _task("hv-g", "running")
+
+        with patch.object(backup_catalog, "_remove_session_folder") as remove:
+            backup_catalog.fail_interrupted_tasks()
+
+        remove.assert_not_called()
+        self.assertEqual(self.node.calls, [("end", "hv-g")])
+        self.assertEqual(TASKS["hv-g"]["result"]["message"], backup_catalog.INTERRUPTED_DISCARDED)
+
+    def test_s3_objects_that_could_not_be_removed_are_not_called_discarded(self) -> None:
+        REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "S3", "type": "s3", "metadata": {"s3": {"bucket": "b", "prefix": "p"}}}
+        TASKS["hv-h"] = _task("hv-h", "running")
+
+        with (
+            patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value={"01-web01.vhdx"}),
+            patch("python.srv.services.backup_catalog.remove_disk_tool_backup", side_effect=RuntimeError("object is locked")),
+            self.assertLogs(backup_catalog.logger, "WARNING"),
+        ):
+            backup_catalog.fail_interrupted_tasks()
+
+        self.assertEqual(
+            TASKS["hv-h"]["result"]["message"],
+            "The server stopped while this task was running, so it was abandoned; some of what it had written could not be "
+            "removed from p/job-1/vm-1/hv-h (see the server log)",
+        )
+
+    def test_other_tasks_keep_their_own_sweep(self) -> None:
+        TASKS["hv-restore"] = {**_task("hv-restore", "running"), "task_type": "restore"}
+        HYPERVISORS["hv-vc"] = {"id": "hv-vc", "kind": "vcenter", "metadata": {}}
+        TASKS["vc-backup"] = {**_task("vc-backup", "running"), "hypervisor_id": "hv-vc"}
+
+        backup_catalog.fail_interrupted_tasks()
+
+        self.end.assert_not_called()
+        for task_id in ("hv-restore", "vc-backup"):
+            self.assertEqual(TASKS[task_id]["result"]["message"], backup_catalog.INTERRUPTED_DISCARDED)
+
+
+class SessionToolStopTests(unittest.TestCase):
+    def node(self, answers):
+        node = types.SimpleNamespace(nodes=list(answers), asked=[])
+
+        def stop(name, paths):
+            node.asked.append((name, paths))
+            answer = answers[name]
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        node.stop_disk_tool = stop
+        return node
+
+    def run_with(self, node):
+        class Plugin:
+            def __enter__(self):
+                return node
+
+            def __exit__(self, *args):
+                return None
+
+        with patch("python.srv.plugins.build_hypervisor_plugin", return_value=Plugin()):
+            return backup_catalog._end_session_tool("task-1", {"kind": "hyper-v"})
+
+    def test_every_node_is_asked_to_end_the_tool_writing_the_session(self) -> None:
+        node = self.node({"HV-NODE-01": ["abr-vhdx-tool (process 784, started 2026-12-15T15:25:36)"], "HV-NODE-02": []})
+
+        stopped, unreached = self.run_with(node)
+
+        self.assertEqual(node.asked, [("HV-NODE-01", ["task-1"]), ("HV-NODE-02", ["task-1"])])
+        self.assertEqual(stopped, ["abr-vhdx-tool (process 784, started 2026-12-15T15:25:36) on HV-NODE-01"])
+        self.assertEqual(unreached, [])
+
+    def test_a_node_that_does_not_answer_is_named_and_the_others_are_still_asked(self) -> None:
+        node = self.node({"HV-NODE-01": ConnectionError("hv-node-01:5986 refused the connection."), "HV-NODE-02": ["abr-vhdx-tool (process 9)"]})
+
+        with self.assertLogs(backup_catalog.logger, "WARNING"):
+            stopped, unreached = self.run_with(node)
+
+        self.assertEqual(stopped, ["abr-vhdx-tool (process 9) on HV-NODE-02"])
+        self.assertEqual(unreached, ["HV-NODE-01 (hv-node-01:5986 refused the connection)"])
+
+
+class SessionFolderRemovalTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.folder = self.root / "job-1" / "vm-1" / "task-1"
+        self.folder.mkdir(parents=True)
+        (self.folder / "01-disk.vhdx.abrd").write_bytes(b"data")
+        self.repository = {"id": "repo-1", "name": "Shared", "type": "smb", "path": str(self.root)}
+        self.enterContext(patch.object(backup_catalog.time, "sleep"))
+        self.busy = OSError(errno.EBUSY, "Device or resource busy", str(self.folder / "01-disk.vhdx.abrd"))
+
+    def test_the_folder_goes_once_the_host_lets_go_and_empty_parents_with_it(self) -> None:
+        real = backup_catalog.shutil.rmtree
+        calls = [self.busy, self.busy]
+
+        def rmtree(path):
+            if calls:
+                raise calls.pop(0)
+            real(path)
+
+        with patch.object(backup_catalog.shutil, "rmtree", side_effect=rmtree):
+            self.assertEqual(backup_catalog._remove_session_folder(self.repository, self.folder), "")
+
+        self.assertFalse((self.root / "job-1").exists())
+        self.assertTrue(self.root.exists())
+
+    def test_a_folder_still_held_after_the_retries_is_named_with_the_reason(self) -> None:
+        with (
+            patch.object(backup_catalog.shutil, "rmtree", side_effect=self.busy),
+            patch.dict("os.environ", {"ALTASTOR_HYPERV_DISCARD_RETRY_SECONDS": "0"}),
+        ):
+            reason = backup_catalog._remove_session_folder(self.repository, self.folder)
+
+        self.assertEqual(reason, f"Device or resource busy ({self.folder / '01-disk.vhdx.abrd'})")
+        self.assertTrue(self.folder.exists())
+
+    def test_a_folder_that_is_already_gone_counts_as_removed(self) -> None:
+        backup_catalog.shutil.rmtree(self.folder)
+
+        self.assertEqual(backup_catalog._remove_session_folder(self.repository, self.folder), "")
+
+    def test_only_folders_under_the_repository_count_as_its_session_folders(self) -> None:
+        outside = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / "task-1"
+
+        self.assertTrue(backup_catalog._inside_repository(self.repository, self.folder))
+        self.assertFalse(backup_catalog._inside_repository(self.repository, outside))
+        self.assertFalse(backup_catalog._inside_repository(self.repository, self.root))
 
 
 class InterruptedOutputLocationTests(SweepTestCase):

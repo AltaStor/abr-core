@@ -49,7 +49,9 @@ from ...core.storage_tool import (
     disk_tool_storage_args,
     disk_tool_supports_retention_till,
     extract_s3_config,
+    immutability_is_enabled,
     is_s3_repository,
+    list_disk_tool_backups,
     make_durable,
     run_disk_tool_json,
     safe_path_component,
@@ -71,6 +73,8 @@ from ..hyperv.hyperv_backup import (
     _record_left_data,
     _remove_left_session_data,
     _stopped,
+    s3_endpoint,
+    s3_unreachable,
 )
 from ..hyperv.vhdx_tool import VhdxToolError, for_hyperv_host
 from ..vcenter.vcenter_backup import (
@@ -1005,17 +1009,92 @@ def lost_share_message(node: str, share: str, message: str) -> str | None:
     return f"{node} lost the repository share {share}{doing}: {message}"
 
 
+_LEFT_BY_HAND = re.compile(
+    r";?\s*(?:Failed to remove the partial backup '[^']*', it has to be deleted manually!"
+    r"|the partial backup '[^']*' could not be removed, delete it with the 'remove' command)",
+    re.IGNORECASE,
+)
+_FAILED_DRIVES = re.compile(r"backup of ((?:drive-[a-z]+\d+ ?)+) failed")
+_S3_EVIDENCE = re.compile(r"curlCode|multipart upload|\bS3\b", re.IGNORECASE)
+_S3_NOT_ACCESSIBLE = "is not accessible at endpoint"
+_TASK_LOG_SAYS = "; the task log says: "
+
+
+def without_removal_advice(message: str) -> str:
+    return re.sub(r"(?:;\s*){2,}", "; ", _LEFT_BY_HAND.sub("", message)).strip(" ;")
+
+
+def lost_s3_message(node: str, repository: dict[str, Any], message: str) -> str | None:
+    reason = message.split(_TASK_LOG_SAYS)[0]
+    if not s3_unreachable(repository, reason) or not _S3_EVIDENCE.search(reason) or _S3_NOT_ACCESSIBLE in reason:
+        return None
+    found = _FAILED_DRIVES.search(reason)
+    drives = [drive.removeprefix("drive-") for drive in found.group(1).split()] if found else []
+    bucket = str(extract_s3_config(repository).get("bucket") or "")
+    where = s3_endpoint(repository, message).rstrip("/")
+    if bucket and not where.startswith("of "):
+        where += f" (bucket {bucket})"
+    doing = f" while writing {', '.join(drives)}" if drives else ""
+    return f"{node} lost the connection to the S3 storage {where}{doing}: {message}"
+
+
+def _removal_command(repository: dict[str, Any], abr_path: str) -> str:
+    config = extract_s3_config(repository)
+    endpoint = str(config.get("endpoint_url") or "").rstrip("/")
+    target = f"s3://{config.get('bucket') or ''}/{abr_path.strip('/')}/"
+    return "aws s3 rm --recursive " + (f"--endpoint-url {endpoint} " if endpoint else "") + target
+
+
+def left_in_storage(repository: dict[str, Any], abr_path: str, stranded: list[str] | None) -> str:
+    if stranded is None:
+        return (
+            f"AltaStor could not reach the S3 storage to remove what this run wrote in {abr_path}: once it answers, "
+            f"delete what stays there with an S3 client, for example {_removal_command(repository, abr_path)}"
+        )
+    names = ", ".join(stranded)
+    if immutability_is_enabled(extract_s3_config(repository).get("immutability")):
+        return (
+            f"Object Lock keeps {names} that this run wrote in {abr_path}: "
+            + ("they belong" if len(stranded) > 1 else "it belongs")
+            + " to no restore point and can only be removed once its retention expires"
+        )
+    return (
+        f"AltaStor could not remove {names} that this run wrote in {abr_path}: delete "
+        f"{'them' if len(stranded) > 1 else 'it'} with an S3 client, for example "
+        f"{_removal_command(repository, abr_path)}"
+    )
+
+
+def _left_in_bucket(repository: dict[str, Any], abr_path: str, written: list[str], stranded: list[str]) -> str:
+    if not is_s3_repository(repository) or not written:
+        return ""
+    if not stranded:
+        try:
+            stranded = sorted(list_disk_tool_backups(repository, abr_path) & set(written))
+        except StorageToolError as exc:
+            logger.warning("Could not check what the failed session left in %s: %s", abr_path, exc)
+            return left_in_storage(repository, abr_path, None)
+    return left_in_storage(repository, abr_path, stranded) if stranded else ""
+
+
+def _told(line: str) -> str:
+    cleaned = without_removal_advice(line)
+    return "" if cleaned != line and cleaned.endswith(":") else cleaned
+
+
 def _failure(vmid: str, node: str, status: dict[str, Any], result: dict[str, Any] | None, errors: list[str]) -> str:
-    reason = str((result or {}).get("error") or "").strip() or task_error(status) or "unknown error"
-    if task_killed(status) and not str((result or {}).get("error") or "").strip():
+    error = _told(str((result or {}).get("error") or "").strip())
+    reason = error or task_error(status) or "unknown error"
+    if task_killed(status) and not error:
         reason = 'the task was killed before vzdump\'s clean-up ran (PVE reports "unexpected status")'
     elif result is not None and result.get("status") == "running":
         reason = f"the provider ended without a result ({task_error(status) or 'the task ended'})"
     elif result is None and task_succeeded(status):
         reason = "the provider left no result file for this run"
     # An error line of the task log that tells more than the reason, such as vzdump's own: not its summary lines.
-    more = [line for line in errors if line not in reason and reason not in line and line != "job errors"]
-    return f"vzdump of VM {vmid} on node {node} failed: {reason}" + (f"; the task log says: {more[0]}" if more else "")
+    told = [_told(line) for line in errors]
+    more = [line for line in told if line and line not in reason and reason not in line and line != "job errors"]
+    return f"vzdump of VM {vmid} on node {node} failed: {reason}" + (f"{_TASK_LOG_SAYS}{more[0]}" if more else "")
 
 
 def _find_unrecorded(
@@ -1358,13 +1437,13 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
             vmid,
             time.time() - start_time,
         )
-        _stranded, reason = _discard_session(repository, abr_path, written, task_root, destination_root)
+        stranded, reason = _discard_session(repository, abr_path, written, task_root, destination_root)
         if reason:
             _record_left_data(progress_callback, repository, task_root, reason, warn=True)
-        if left_on_node and isinstance(exc, PveBackupError):
-            raise PveBackupError(f"{exc}. {left_on_node}") from exc
-        if isinstance(exc, (PveError, PveApiError, SshError, PveSetupError)):
-            raise PveBackupError(str(exc) + (f". {left_on_node}" if left_on_node else "")) from exc
+        left = [note for note in (left_on_node, _left_in_bucket(repository, abr_path, written, stranded)) if note]
+        wrapped = isinstance(exc, (PveError, PveApiError, SshError, PveSetupError))
+        if wrapped or (left and isinstance(exc, PveBackupError)):
+            raise PveBackupError(". ".join([str(exc), *left])) from exc
         raise
 
 
@@ -1410,7 +1489,7 @@ def _register(
         if stopped():
             raise TaskStopRequested("Session stop requested")
         message = _failure(vmid, node, status, result, errors)
-        message = lost_share_message(node, share, message) or message
+        message = lost_share_message(node, share, message) or lost_s3_message(node, repository, message) or message
         # In lock mode a refused share often shows only as a mount or write error: find the cause as the host.
         problem = session_lock.host_access_problem(repository, task_root)
         raise PveBackupError(f"{message}. The cause: {problem}" if problem else message)

@@ -56,6 +56,44 @@ def _keepalive_interval_seconds() -> int:
     return env_int("BACKUPSERVER_VCENTER_SESSION_KEEPALIVE_SECONDS")
 
 
+def _connect_seconds() -> int:
+    return env_int("BACKUPSERVER_VSPHERE_CONNECT_SECONDS")
+
+
+def _unanswered_seconds() -> int:
+    return env_int("BACKUPSERVER_VSPHERE_UNANSWERED_SECONDS")
+
+
+def _give_up_when_unanswered(sock: Any, seconds: float) -> None:
+    sock.settimeout(None)
+    option = getattr(socket, "TCP_USER_TIMEOUT", None)
+    if option is not None:
+        sock.setsockopt(socket.IPPROTO_TCP, option, int(seconds * 1000))
+
+
+def _bounded_scheme(scheme: type, connect_seconds: float, unanswered_seconds: float) -> type:
+    class BoundedConnection(scheme):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs["timeout"] = connect_seconds
+            super().__init__(*args, **kwargs)
+
+        def connect(self) -> None:
+            super().connect()
+            _give_up_when_unanswered(self.sock, unanswered_seconds)
+
+    return BoundedConnection
+
+
+def _bound_waits(stub: Any, connect_seconds: float, unanswered_seconds: float) -> None:
+    if not isinstance(getattr(stub, "scheme", None), type):
+        return
+    for connection, _used in list(getattr(stub, "pool", None) or []):
+        if getattr(connection, "sock", None) is not None:
+            _give_up_when_unanswered(connection.sock, unanswered_seconds)
+    stub.schemeArgs.pop("timeout", None)
+    stub.scheme = _bounded_scheme(stub.scheme, connect_seconds, unanswered_seconds)
+
+
 def _retry_on_expired_session(method: Callable[..., _T]) -> Callable[..., _T]:
     """Re-login and retry once when vCenter has expired our API session.
 
@@ -541,13 +579,18 @@ class VCenterNode(Hypervisor):
         if is_encrypted(self.password):
             raise StoredCredentialUnreadable(unreadable_credential_message(f"for vCenter {self.host}"))
         context = ssl.create_default_context() if self.verify_ssl else ssl._create_unverified_context()
-        self.si = SmartConnect(
-            host=self.host,
-            port=self.port,
-            user=self.user,
-            pwd=self.password,
-            sslContext=context,
-        )
+        connect_seconds = _connect_seconds()
+        try:
+            socket.create_connection((self.host, int(self.port)), timeout=connect_seconds).close()
+        except TimeoutError as exc:
+            raise TimeoutError(f"{self.host}:{self.port} did not answer within {connect_seconds}s") from exc
+        si = SmartConnect(host=self.host, port=self.port, user=self.user, pwd=self.password, sslContext=context)
+        try:
+            _bound_waits(si._stub, connect_seconds, _unanswered_seconds())
+        except Exception:
+            Disconnect(si)
+            raise
+        self.si = si
         logger.info("Connected to vCenter: %s:%s", self.host, self.port)
 
     def disconnect(self) -> None:
@@ -2436,21 +2479,28 @@ class VCenterNode(Hypervisor):
         vm = self._get_vm_by_moref(vm_moref or "") if vm_moref else None
         if vm is None and not vm_moref:
             vm = self._get_vm(vm_name)
-        event_manager = self.si.RetrieveContent().eventManager
+        on_host = self.get_service_type() == "HostAgent"
         if vm is not None:
             spec = vim.event.EventFilterSpec(
                 entity=vim.event.EventFilterSpec.ByEntity(entity=vm, recursion="self"),
                 time=vim.event.EventFilterSpec.ByTime(beginTime=since),
             )
-            events = list(event_manager.QueryEvents(spec) or [])
         else:
             spec = vim.event.EventFilterSpec(
                 time=vim.event.EventFilterSpec.ByTime(beginTime=since),
                 type=[vim.event.VmPoweredOffEvent, vim.event.VmSuspendedEvent, vim.event.VmRemovedEvent, vim.event.TaskEvent],
             )
+        try:
+            events = self._events_matching(spec)
+        except vim.fault.NotAuthenticated:
+            raise
+        except Exception:
+            logger.warning("Could not read the events of VM %s on %s", vm_name, self.host, exc_info=True)
+            events = []
+        if vm is None:
             events = [
                 event
-                for event in event_manager.QueryEvents(spec) or []
+                for event in events
                 if str(getattr(getattr(getattr(event, "vm", None), "vm", None), "_moId", "") or "") == str(vm_moref or "")
             ]
         changes: list[tuple[str, str, Any]] = []
@@ -2464,7 +2514,7 @@ class VCenterNode(Hypervisor):
             elif isinstance(event, (vim.event.VmMigratedEvent, vim.event.VmRelocatedEvent)):
                 action = "moved to another host or datastore"
             elif isinstance(event, vim.event.VmRemovedEvent):
-                action = "removed from vCenter"
+                action = "deleted or removed from the inventory" if on_host else "removed from vCenter"
             elif isinstance(event, vim.event.TaskEvent):
                 description = str(getattr(getattr(event, "info", None), "descriptionId", "") or "")
                 action = {"VirtualMachine.destroy": "deleted", "VirtualMachine.unregister": "removed from the inventory"}.get(
@@ -2482,6 +2532,21 @@ class VCenterNode(Hypervisor):
         if vm is None and not changes:
             changes.append(("deleted or removed from the inventory", "", None))
         return changes
+
+    def _events_matching(self, spec: Any) -> list[Any]:
+        event_manager = self.si.RetrieveContent().eventManager
+        try:
+            events = list(event_manager.QueryEvents(spec) or [])
+        except vmodl.fault.NotImplemented:
+            collector = event_manager.CreateCollectorForEvents(spec)
+            try:
+                collector.RewindCollector()
+                events = []
+                while page := list(collector.ReadNextEvents(1000) or []):
+                    events.extend(page)
+            finally:
+                collector.DestroyCollector()
+        return sorted(events, key=lambda event: int(getattr(event, "key", 0) or 0))
 
     def adopt_restored_disk(self, vm_name: str, planned: dict[str, Any], vm_moref: str | None = None) -> dict[str, Any]:
         vm = self._get_vm_by_moref(vm_moref or "") if vm_moref else None

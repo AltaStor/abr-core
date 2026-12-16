@@ -420,7 +420,20 @@ def point_from_manifest(
     if recovered:
         record["recovered"] = dict(recovered)
     record.update(point_details.record_fields(manifest))
-    return point_records.normalize_backup_point(record)
+    point = point_records.normalize_backup_point(record)
+    place_details(point, repository)
+    return point
+
+
+def place_details(point: dict[str, Any], repository: dict[str, Any]) -> None:
+    details = point.get("details")
+    if not isinstance(details, dict):
+        return
+    point["details"] = {
+        **details,
+        "repository": {"id": repository["id"], "name": repository.get("name"), "type": repository.get("type")},
+        "chain_id": point.get("chain_id") or details.get("chain_id"),
+    }
 
 
 # ---- links between sessions ----------------------------------------------------------------------------------------
@@ -945,6 +958,7 @@ class ConfigCatalog:
                 )
             placements.append(moved)
         point["placements"] = placements
+        place_details(point, repository)
         # The lock state belongs to the session as the old server left it; the lock pass checks it again
         point.pop("session_lock", None)
         return point

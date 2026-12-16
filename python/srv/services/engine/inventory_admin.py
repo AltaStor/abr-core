@@ -439,9 +439,14 @@ def _inventory_left_as_it_was(record: dict[str, Any], exc: InventoryUnreachableE
 
 def _failed_access(exc: InventoryUnreachableError, metadata: Any, api_port: int) -> dict[str, Any]:
     if exc.service != "ssh":
-        return {"port": exc.port or api_port, **({"service": exc.service} if exc.service else {})}
-    pve = (metadata or {}).get("pve") if isinstance(metadata, dict) else None
-    return {"port": exc.port or int((pve or {}).get("ssh_port") or 22), "service": "ssh"}
+        found: dict[str, Any] = {"port": exc.port or api_port, **({"service": exc.service} if exc.service else {})}
+    else:
+        pve = (metadata or {}).get("pve") if isinstance(metadata, dict) else None
+        found = {"port": exc.port or int((pve or {}).get("ssh_port") or 22), "service": "ssh"}
+    ports = exc.ports or ([(found["service"], found["port"])] if exc.reason == "unreachable" and found.get("service") else [])
+    if ports:
+        found["unreachable"] = [{"service": service, "port": port} for service, port in ports]
+    return found
 
 
 def _recheck_inventory_connection(record: dict[str, Any], *, refuse_untrusted_certificate: bool = False) -> dict[str, Any]:

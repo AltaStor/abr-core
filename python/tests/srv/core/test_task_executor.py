@@ -1011,9 +1011,17 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(FakeVCenterNode.access_lock_releases, [{"vm_name": "demo-vm", "vm_moref": "vm-123"}])
         self.assertIn("Lifted the block on relocating VM demo-vm", self._progress_messages(progress_updates))
         records = self._access_lock_records(progress_updates)
-        self.assertEqual(records[0], {"vm_name": "demo-vm", "vm_moref": "vm-123"})
+        self.assertEqual(records[0], {"vm_name": "demo-vm", "vm_moref": "vm-123", "endpoint": "vCenter"})
         self.assertIsNone(records[-1])
         self.assertFalse(any(update.get("warning") for update in progress_updates))
+        self.assertTrue(
+            any(
+                update.get("stage") == "cleanup"
+                and str(update.get("message") or "").startswith("The backup failed (")
+                and str(update.get("message") or "").endswith("); cleaning up before the session ends")
+                for update in progress_updates
+            )
+        )
 
     def test_a_stopped_backup_lifts_the_relocation_block_too(self) -> None:
         FakeVCenterNode.access_lock_held = True
@@ -1056,7 +1064,7 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertIn("keeps retrying", warnings[0]["message"])
         self.assertEqual(
             self._access_lock_records(progress_updates)[-1],
-            {"vm_name": "demo-vm", "vm_moref": "vm-123", "retry_noted": True},
+            {"vm_name": "demo-vm", "vm_moref": "vm-123", "retry_noted": True, "endpoint": "vCenter"},
         )
 
     def test_a_successful_backup_still_completes_when_the_block_cannot_be_checked(self) -> None:
@@ -1154,7 +1162,7 @@ class TaskExecutorTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "failed")
         self.assertEqual(FakeVCenterNode.access_lock_releases, [])
-        self.assertEqual(self._access_lock_records(progress_updates)[-1], {"vm_name": "demo-vm", "vm_moref": "vm-123"})
+        self.assertEqual(self._access_lock_records(progress_updates)[-1], {"vm_name": "demo-vm", "vm_moref": "vm-123", "endpoint": "vCenter"})
 
     def test_vcenter_backup_records_real_size_and_compression_ratio_from_the_tool(self) -> None:
         HYPERVISORS["hv-vc"] = {
@@ -10012,6 +10020,20 @@ class TaskExecutorTests(unittest.TestCase):
             message,
             "VM 'demo-vm' was powered off, then deleted in vCenter by VSPHERE.LOCAL\\Administrator at 17:33:41 UTC "
             "while this backup ran, so its disks could not be read.",
+        )
+
+    def test_a_vm_deleted_on_an_esxi_host_is_told_as_gone_from_that_host(self) -> None:
+        at = datetime(2026, 10, 9, 17, 33, 41, tzinfo=timezone.utc)
+
+        with patch.object(FakeVCenterNode, "service_type", "HostAgent"):
+            message, _asked = self._failed_backup_message(
+                [("powered off", "root", at), ("deleted or removed from the inventory", "root", at)]
+            )
+
+        self.assertEqual(
+            message,
+            "VM 'demo-vm' was powered off, then deleted or removed from the inventory on ESXi host vc.local by root at "
+            "17:33:41 UTC while this backup ran, so its disks could not be read.",
         )
 
     def test_different_people_are_each_named_with_their_own_action(self) -> None:

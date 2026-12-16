@@ -9,6 +9,7 @@ import time
 from typing import Any, Callable
 
 from .api.client import AltaStorApiClient
+from .errors import CommandStopped
 
 TERMINAL_SESSION_STATES = {"completed", "failed", "stopped", "canceled"}
 SUCCESSFUL_SESSION_STATES = {"completed"}
@@ -18,6 +19,7 @@ def session_watch_succeeded(session: dict[str, Any]) -> bool:
     return str(session.get("state") or "") in SUCCESSFUL_SESSION_STATES
 
 
+_WAIT_STOPPED = "Stopped waiting for the server; a request it already received still runs to the end there."
 _BAR_WIDTH = 30
 _PLAIN_PRINT_INTERVAL_SECONDS = 5.0
 
@@ -56,6 +58,19 @@ def watch_session(
         stream = sys.stderr
     is_tty = bool(getattr(stream, "isatty", lambda: False)())
 
+    try:
+        return _follow_session(api_client, session_id, poll_seconds, stream, is_tty)
+    except KeyboardInterrupt:
+        if is_tty:
+            stream.write("\n")
+            stream.flush()
+        raise CommandStopped(
+            f"Stopped following session {session_id}, which still runs on the server; "
+            f"abr session stop --id {session_id} stops it."
+        ) from None
+
+
+def _follow_session(api_client: AltaStorApiClient, session_id: str, poll_seconds: float, stream: Any, is_tty: bool) -> dict[str, Any]:
     session: dict[str, Any] = {}
     last_line_length = 0
     last_plain_print = 0.0
@@ -93,7 +108,10 @@ def run_with_elapsed_indicator(
     if stream is None:
         stream = sys.stderr
     if not bool(getattr(stream, "isatty", lambda: False)()):
-        return fn()
+        try:
+            return fn()
+        except KeyboardInterrupt:
+            raise CommandStopped(_WAIT_STOPPED) from None
 
     done = threading.Event()
     outcome: dict[str, Any] = {}
@@ -110,11 +128,16 @@ def run_with_elapsed_indicator(
     start = time.monotonic()
     worker.start()
     line_length = 0
-    while not done.wait(timeout=0.2):
-        line = f"{label}... {int(time.monotonic() - start)}s elapsed"
-        stream.write("\r" + line.ljust(line_length))
+    try:
+        while not done.wait(timeout=0.2):
+            line = f"{label}... {int(time.monotonic() - start)}s elapsed"
+            stream.write("\r" + line.ljust(line_length))
+            stream.flush()
+            line_length = len(line)
+    except KeyboardInterrupt:
+        stream.write("\r" + " " * line_length + "\r")
         stream.flush()
-        line_length = len(line)
+        raise CommandStopped(_WAIT_STOPPED) from None
     worker.join()
     stream.write("\r" + " " * line_length + "\r")
     stream.flush()

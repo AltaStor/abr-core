@@ -41,11 +41,20 @@ class PveRegistrationError(RuntimeError):
     """Why a cluster cannot be registered or reached; reason is auth, host_key, certificate, permission, unreachable
     or setup."""
 
-    def __init__(self, message: str, *, reason: str, service: str | None = None, port: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        service: str | None = None,
+        port: int | None = None,
+        ports: list[tuple[str, int]] | None = None,
+    ) -> None:
         super().__init__(message)
         self.reason = reason
         self.service = service
         self.port = port
+        self.ports = ports or []
 
 
 def failed_access(exc: BaseException | None) -> tuple[str | None, int | None]:
@@ -119,7 +128,8 @@ def _registration_error(exc: BaseException, address: str) -> PveRegistrationErro
         reason = "permission"
     else:
         message, reason = str(exc), "setup"
-    return PveRegistrationError(message, reason=reason, service=service, port=port)
+    ports = list(getattr(exc, "ports", None) or [])
+    return PveRegistrationError(message, reason=reason, service=service, port=port, ports=ports)
 
 
 def register(record: Mapping[str, Any]) -> dict[str, Any]:

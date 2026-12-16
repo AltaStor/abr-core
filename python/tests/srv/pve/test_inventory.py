@@ -146,6 +146,42 @@ class RegistrationTests(unittest.TestCase):
                 )
                 self.assertEqual(HYPERVISORS, {})
 
+    def test_a_refused_add_names_both_ports_when_neither_answers(self):
+        from python.srv.plugins.pve.setup import PortsUnreachableError
+
+        self.set_up.failure = PortsUnreachableError(
+            "SSH to pve1.example.com:22 cannot be reached: timed out. The API port 8006 on pve1.example.com does not "
+            "answer either: timed out",
+            port=22,
+            ports=[("ssh", 22), ("api", 8006)],
+        )
+        with self.assertRaises(api_errors.ApiError) as raised:
+            self.add()
+
+        self.assertEqual(raised.exception.message, str(self.set_up.failure))
+        details = raised.exception.details
+        self.assertEqual((details["reason"], details["service"], details["port"]), ("unreachable", "ssh", 22))
+        self.assertEqual(details["unreachable"], [{"service": "ssh", "port": 22}, {"service": "api", "port": 8006}])
+
+    def test_a_refusal_of_one_port_lists_that_one_alone(self):
+        for failure, listed in (
+            (SshUnreachableError("SSH to pve1.example.com:22 cannot be reached: timed out", port=22), {"service": "ssh", "port": 22}),
+            (PveUnreachableError("No node of the PVE cluster answers on port 8006 (pve1.example.com: timed out)"), {"service": "api", "port": 8006}),
+        ):
+            with self.subTest(service=listed["service"]):
+                self.set_up.failure = failure
+                with self.assertRaises(api_errors.ApiError) as raised:
+                    self.add()
+
+                self.assertEqual(raised.exception.details["unreachable"], [listed])
+
+    def test_a_refusal_that_is_not_about_a_port_carries_no_list(self):
+        self.set_up.failure = SshAuthError("root@pve1.example.com:22 refused this password: Authentication failed")
+        with self.assertRaises(api_errors.ApiError) as raised:
+            self.add()
+
+        self.assertNotIn("unreachable", raised.exception.details)
+
     def test_an_ssh_failure_that_does_not_know_its_port_names_the_inventorys_ssh_port(self):
         created = self.add()
         HYPERVISORS[created["id"]]["metadata"]["pve"]["ssh_port"] = 2222

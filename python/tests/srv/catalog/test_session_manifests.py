@@ -212,6 +212,35 @@ class SessionFolderTests(unittest.TestCase):
         self.assertEqual(session_manifests.relocated_disk_folder(manifest, point, "/old/job/vm/t1"), "/new/job/vm/t1")
         self.assertEqual(session_manifests.relocated_disk_folder(manifest, point, "/other"), "/other")
 
+    def s3_point(self) -> tuple[dict, dict]:
+        REPOSITORIES["b"] = {"id": "b", "name": "B", "type": "s3", "metadata": {"s3": {"bucket": "lab", "prefix": "prefix-b"}}}
+        self.addCleanup(REPOSITORIES.pop, "b", None)
+        point = {
+            "repository_id": "b",
+            "repository_type": "s3",
+            "artifact": {"session": "job/vm/t2", "disks": [{"abr_path": "prefix-b/job/vm/t2", "abr_backup_name": "scsi0"}]},
+        }
+        manifest = {"storage_mode": "s3", "session": "job/vm/t2", "repository_storage_path": "prefix-a/job/vm/t2"}
+        return point, manifest
+
+    def test_an_s3_session_copied_under_another_prefix_is_read_where_the_point_lies(self) -> None:
+        point, manifest = self.s3_point()
+
+        for recorded in ("prefix-a/job/vm/t2", "prefix-a/job/vm/t2/", "/prefix-a/job/vm/t2"):
+            with self.subTest(recorded=recorded):
+                self.assertEqual(session_manifests.relocated_disk_folder(manifest, point, recorded), "prefix-b/job/vm/t2")
+        self.assertEqual(
+            session_manifests.relocated_disk_folder(manifest, point, "prefix-a/job/vm/t2", REPOSITORIES["b"]), "prefix-b/job/vm/t2"
+        )
+
+    def test_an_s3_disk_in_another_session_or_a_read_from_another_repository_keeps_its_folder(self) -> None:
+        point, manifest = self.s3_point()
+        copy = {"id": "copy", "name": "Copy", "type": "s3", "metadata": {"s3": {"bucket": "lab", "prefix": "prefix-c"}}}
+
+        self.assertEqual(session_manifests.relocated_disk_folder(manifest, point, "prefix-a/job/vm/t1"), "prefix-a/job/vm/t1")
+        self.assertEqual(session_manifests.relocated_disk_folder(manifest, point, "prefix-a/job/vm/t2", copy), "prefix-a/job/vm/t2")
+        self.assertEqual(session_manifests.relocated_disk_folder(manifest, point, ""), "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -211,15 +211,13 @@ def _layer(
     backup_name = str(entry.get("abr_backup_name") or "").strip()
     if not folder or not backup_name:
         raise RestoreChainError(f"Restore point {point_id} records no stored backup of disk {name}")
-    if not is_s3_repository(dict(repository)):
-        # A session folder moved with its repository is where the catalog finds the point now.
-        from python.srv.services import session_manifests
+    # A session folder moved with its repository is where the catalog finds the point now.
+    from python.srv.services import session_manifests
 
-        folder = (
-            session_data_folder(dict(manifest), manifest_path, folder)
-            if manifest_path
-            else session_manifests.relocated_disk_folder(dict(manifest), dict(point), folder)
-        )
+    if manifest_path and not is_s3_repository(dict(repository)):
+        folder = session_data_folder(dict(manifest), manifest_path, folder)
+    elif not manifest_path:
+        folder = session_manifests.relocated_disk_folder(dict(manifest), dict(point), folder, dict(repository))
     return ChainLayer(point_id=point_id, folder=folder, name=backup_name, store_mode=store_mode)
 
 

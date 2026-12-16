@@ -757,6 +757,7 @@ class SessionTests(unittest.TestCase):
                 lambda *args: self.discarded.append(args[1:]) or "Session stopped; what it wrote was discarded",
             ),
             ("last_vzdump_task", lambda *args: None),
+            ("list_disk_tool_backups", lambda *args, **kw: set()),
         ):
             self.enterContext(patch.object(pve_backup, target, value))
         # The manifest goes into the repository through the disk tool, which these tests stand in for
@@ -976,6 +977,30 @@ class SessionTests(unittest.TestCase):
                 self.run_session(cluster)
         self.assertEqual(len(self.discarded), 1)
         self.assertIn("/run/abr/backup-9002.result.json", cluster.shell_.removed)
+
+    def test_a_run_that_lost_the_s3_endpoint_names_it_drops_the_removal_advice_and_names_what_stays(self):
+        cluster = FakeCluster(
+            _result({"scsi0": ("new", "new", "full")}, status="error"),
+            {"status": "stopped", "exitstatus": "job errors"},
+        )
+        cluster.result["error"] = (
+            "backup of drive-scsi0 failed: Error aborting multipart upload: curlCode: 28, Timeout was reached; "
+            "Failed to remove the partial backup 'scsi0', it has to be deleted manually!"
+        )
+        with (
+            patch.object(pve_backup, "_discard_session", lambda *args: self.discarded.append(args) or (["scsi0"], "")),
+            self.assertLogs("python.srv.plugins.pve.pve_backup", "ERROR"),
+            self.assertRaises(PveBackupError) as raised,
+        ):
+            self.run_session(cluster)
+        self.assertEqual(
+            str(raised.exception),
+            "node1 lost the connection to the S3 storage http://s3.example.com:9000 (bucket backups) while writing "
+            "scsi0: vzdump of VM 9002 on node node1 failed: backup of drive-scsi0 failed: Error aborting multipart "
+            "upload: curlCode: 28, Timeout was reached. AltaStor could not remove scsi0 that this run wrote in "
+            "pve/web/task-1: delete it with an S3 client, for example aws s3 rm --recursive --endpoint-url "
+            "http://s3.example.com:9000 s3://backups/pve/web/task-1/",
+        )
 
     def test_a_provider_that_left_no_result_fails_the_session(self):
         cluster = FakeCluster(None)
@@ -1326,6 +1351,106 @@ class LostShareTests(unittest.TestCase):
         for share, message in ((self.SHARE, full), (self.SHARE, mount), ("", self.CLOSED.format(error="Host is down"))):
             with self.subTest(message=message[:40], share=share):
                 self.assertIsNone(pve_backup.lost_share_message("n1", share, message))
+
+
+class LostS3Tests(unittest.TestCase):
+    TIMED_OUT = (
+        "vzdump of VM 9002 on node n1 failed: backup of drive-scsi1 failed: Error aborting multipart upload: curlCode: "
+        "28, Timeout was reached; Details: Connection timed out after 5002 milliseconds"
+    )
+    ADVICE = (
+        "; Failed to remove the partial backup 'scsi1', it has to be deleted manually!; the partial backup "
+        "'pve/web/task-1/scsi1' could not be removed, delete it with the 'remove' command"
+    )
+    COMMAND = "aws s3 rm --recursive --endpoint-url http://s3.example.com:9000 s3://backups/pve/web/task-1/"
+
+    def test_the_provider_advice_to_remove_a_partial_backup_by_hand_is_dropped(self):
+        tail = "; the task log says: ERROR: Backup of VM 9002 failed - job errors"
+        self.assertEqual(pve_backup.without_removal_advice(self.TIMED_OUT + self.ADVICE + tail), self.TIMED_OUT + tail)
+        self.assertEqual(pve_backup.without_removal_advice(self.TIMED_OUT + self.ADVICE), self.TIMED_OUT)
+        self.assertEqual(pve_backup.without_removal_advice(self.TIMED_OUT), self.TIMED_OUT)
+
+    def test_a_failure_that_is_only_the_advice_falls_back_to_the_task_error_and_drops_empty_log_lines(self):
+        advice = self.ADVICE.lstrip("; ")
+        status = {"status": "stopped", "exitstatus": "job errors"}
+        failure = pve_backup._failure("9002", "n1", status, {"error": advice}, [f"drive-scsi1: {advice}"])
+        self.assertEqual(failure, "vzdump of VM 9002 on node n1 failed: job errors")
+
+    def test_a_lost_endpoint_names_the_node_the_storage_the_bucket_and_the_disk(self):
+        self.assertEqual(
+            pve_backup.lost_s3_message("n1", S3, self.TIMED_OUT),
+            f"n1 lost the connection to the S3 storage http://s3.example.com:9000 (bucket backups) while writing "
+            f"scsi1: {self.TIMED_OUT}",
+        )
+
+    def test_every_disk_written_when_the_endpoint_went_is_named(self):
+        message = "backup of drive-scsi0 drive-scsi1 failed: curlCode: 7, Connection refused"
+        self.assertIn("while writing scsi0, scsi1: ", pve_backup.lost_s3_message("n1", S3, message))
+
+    def test_a_repository_without_an_endpoint_is_named_by_its_bucket_once(self):
+        repository = {"type": "s3", "metadata": {"s3": {"bucket": "backups"}}}
+        self.assertEqual(
+            pve_backup.lost_s3_message("n1", repository, "curlCode: 7, Connection refused"),
+            "n1 lost the connection to the S3 storage of bucket backups: curlCode: 7, Connection refused",
+        )
+
+    def test_errors_that_are_not_the_s3_storage_keep_their_own_message(self):
+        named = "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: curlCode: 28, timed out"
+        share = {"id": "repo-smb", "type": "cifs", "path": "/mnt/share"}
+        for repository, message in (
+            (S3, named),
+            (S3, "Access Denied"),
+            (S3, "backup of drive-scsi0 failed: unable to connect to VM 9002 qmp socket - Connection refused"),
+            (S3, "vzdump failed; the task log says: guest-fsfreeze-freeze timed out, curlCode: 28"),
+            (share, self.TIMED_OUT),
+        ):
+            with self.subTest(message=message[:50]):
+                self.assertIsNone(pve_backup.lost_s3_message("n1", repository, message))
+
+    def test_backups_left_in_the_bucket_are_named_with_a_command_for_its_endpoint(self):
+        self.assertEqual(
+            pve_backup.left_in_storage(S3, "pve/web/task-1", ["scsi0", "scsi1"]),
+            f"AltaStor could not remove scsi0, scsi1 that this run wrote in pve/web/task-1: delete them with an S3 "
+            f"client, for example {self.COMMAND}",
+        )
+        aws = {"type": "s3", "metadata": {"s3": {"bucket": "backups"}}}
+        self.assertTrue(
+            pve_backup.left_in_storage(aws, "p/t", ["scsi0"]).endswith(
+                "delete it with an S3 client, for example aws s3 rm --recursive s3://backups/p/t/"
+            )
+        )
+
+    def test_backups_object_lock_holds_are_named_as_kept_until_their_retention_expires(self):
+        locked = {"mode": "compliance", "retention_days": 7}
+        repository = {**S3, "metadata": {"s3": {**S3["metadata"]["s3"], "immutability": locked}}}
+        self.assertEqual(
+            pve_backup.left_in_storage(repository, "pve/web/task-1", ["scsi0"]),
+            "Object Lock keeps scsi0 that this run wrote in pve/web/task-1: it belongs to no restore point and can "
+            "only be removed once its retention expires",
+        )
+
+    def test_what_the_server_could_not_check_is_named_with_the_command(self):
+        def unreachable(*args, **kw):
+            raise pve_backup.StorageToolError("curlCode: 28, Timeout was reached")
+
+        with (
+            patch.object(pve_backup, "list_disk_tool_backups", unreachable),
+            self.assertLogs(pve_backup.logger, "WARNING"),
+        ):
+            note = pve_backup._left_in_bucket(S3, "pve/web/task-1", ["scsi0"], [])
+        self.assertEqual(
+            note,
+            "AltaStor could not reach the S3 storage to remove what this run wrote in pve/web/task-1: once it answers, "
+            f"delete what stays there with an S3 client, for example {self.COMMAND}",
+        )
+
+    def test_a_backup_the_listing_still_shows_is_named_and_nothing_is_said_when_it_is_gone(self):
+        with patch.object(pve_backup, "list_disk_tool_backups", lambda *a, **kw: {"scsi0", "other"}):
+            note = pve_backup._left_in_bucket(S3, "pve/web/task-1", ["scsi0"], [])
+        self.assertIn("could not remove scsi0 that", note)
+        with patch.object(pve_backup, "list_disk_tool_backups", lambda *a, **kw: set()):
+            self.assertEqual(pve_backup._left_in_bucket(S3, "pve/web/task-1", ["scsi0"], []), "")
+        self.assertEqual(pve_backup._left_in_bucket({"id": "r", "path": "/b"}, "/b/t", ["scsi0"], ["scsi0"]), "")
 
 
 BASE_UPID = "UPID:node1:00275893:0512A6E8:6B002DCA:vzdump:9002:abr@pve!altastor-inv1:"

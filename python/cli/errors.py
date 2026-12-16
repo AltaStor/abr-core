@@ -36,6 +36,10 @@ class CliError:
         return f"Error: {self.message}"
 
 
+class CommandStopped(KeyboardInterrupt):
+    pass
+
+
 class CliStructuredError(Exception):
     def __init__(self, *, code: str, message: str, exit_code: int, details: dict[str, Any] | None = None) -> None:
         super().__init__(message)

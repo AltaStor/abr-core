@@ -387,11 +387,20 @@ def _endpoint_reachable(host: str, port: int, timeout: float = 1.0) -> bool:
 
 
 class InventoryUnreachableError(RuntimeError):
-    def __init__(self, message: str, *, reason: str, service: str | None = None, port: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        service: str | None = None,
+        port: int | None = None,
+        ports: list[tuple[str, int]] | None = None,
+    ) -> None:
         super().__init__(message)
         self.reason = reason
         self.service = service
         self.port = port
+        self.ports = ports or []
 
 
 class HyperVAlreadyRegisteredError(RuntimeError):
@@ -459,7 +468,9 @@ def assert_inventory_registrable(record: dict[str, Any]) -> dict[str, Any]:
         try:
             return pve_inventory.register(record)
         except pve_inventory.PveRegistrationError as exc:
-            raise InventoryUnreachableError(str(exc), reason=exc.reason, service=exc.service, port=exc.port) from exc
+            raise InventoryUnreachableError(
+                str(exc), reason=exc.reason, service=exc.service, port=exc.port, ports=exc.ports
+            ) from exc
     if inventory_type not in ("vsphere", "hyper-v"):
         return {}
     metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}

@@ -288,6 +288,7 @@ def _import_session(
     if incremental and parent is not None:
         # The incremental continues the chain its parent is in, also one imported before jobs were kept
         point["chain_id"] = parent.get("chain_id") or point["chain_id"]
+        catalog_rebuild.place_details(point, repository)
     records = catalog_rebuild.recreate_missing_records([(point, payload)], repository, recovered)
     for job in records["jobs"]:
         point["job_name"] = job.get("name") or point.get("job_name")

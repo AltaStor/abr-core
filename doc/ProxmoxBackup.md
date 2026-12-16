@@ -68,23 +68,30 @@ root's password, on the node given, and:
    `abr@pve!altastor-<id>` for this inventory;
 4. installs the package on every node that is up, and adds the storage `abr` of type `abr` for backups.
 
-The role holds what backups, restores and the inventory need: `Datastore.AllocateSpace`, `Datastore.Audit`, `SDN.Use`,
-`Sys.Audit`, `VM.Allocate`, `VM.Audit`, `VM.Backup`, `VM.Config.CPU`, `VM.Config.HWType`, `VM.Config.Memory`,
-`VM.Config.Network`, `VM.Config.Options`, `VM.GuestAgent.Audit` and `VM.PowerMgmt`. The CPU, hardware and memory
-privileges let a failed in-place restore put the VM's settings back (see Recovery); an inventory set up before has them
-after its next setup. `VM.GuestAgent.Audit` lets a rescan ask the QEMU guest agent of each running VM that turns it on
-for the VM's address (its first IPv4 address, else IPv6); an inventory set up without it shows no addresses until its
-next setup. A rescan also reads each node's CPU model.
+The role holds what backups, restores and the inventory need: `Datastore.AllocateSpace`, `Datastore.Audit`,
+`Pool.Audit`, `SDN.Use`, `Sys.Audit`, `VM.Allocate`, `VM.Audit`, `VM.Backup`, `VM.Config.CPU`, `VM.Config.HWType`,
+`VM.Config.Memory`, `VM.Config.Network`, `VM.Config.Options`, `VM.GuestAgent.Audit` and `VM.PowerMgmt`. The CPU,
+hardware and memory privileges let a failed in-place restore put the VM's settings back (see Recovery); an inventory
+set up before has them after its next setup. `VM.GuestAgent.Audit` lets a rescan ask the QEMU guest agent of each
+running VM that turns it on for the VM's address (its first IPv4 address, else IPv6); an inventory set up without it
+shows no addresses until its next setup. `Pool.Audit` lets the inventory name the pool a VM is in; an inventory set up
+before shows no pools until its next setup. A rescan also reads each node's CPU model.
 The setup can run again: `abr inventory edit --password` sets the cluster up anew with the same key, and says what it
-changed. A first setup that fails takes back what it made. A setup again that cannot finish, for example because a node
-cannot be reached over SSH, fails the edit with `inventory_unreachable`, naming the node and the error, and leaves the
-inventory as it was: the API token is replaced only once every online node and the cluster's API have answered. A node
-whose sshd drops the connection before its SSH banner is tried again every 5 seconds for about a minute: OpenSSH 10
-holds back an address for a while after a few failed logins (`PerSourcePenalties`), as when the key was removed and
-the server kept trying it. A refused `abr inventory add` or `abr inventory edit` names in its details the service that
-failed, `ssh` or `api`, and its port (`details.service`, `details.port`). Installing the package takes a while on a node
-that does not have it yet; `abr inventory add` and `abr inventory edit` wait for the whole setup, up to 15 minutes as
-`abr inventory rescan` does.
+changed. A first setup that fails takes back what it made. A setup again that cannot finish, for example because a
+node cannot be reached over SSH, fails the edit with `inventory_unreachable`, naming the node and the error, and
+leaves the inventory as it was: the API token is replaced only once every online node and the cluster's API have
+answered. A node whose sshd drops the connection before its SSH banner is tried again every 5 seconds for about a
+minute: OpenSSH 10 holds back an address for a while after a few failed logins (`PerSourcePenalties`), as when the key
+was removed and the server kept trying it. A refused `abr inventory add` or `abr inventory edit` names in its details
+the service that failed, `ssh` or `api`, and its port (`details.service`, `details.port`). Before it changes anything
+on the cluster, the setup checks that the address answers over SSH and that the Proxmox VE API answers on the API port
+of at least one node, with an HTTPS request PVE answers without a token (`401` from `pve-api-daemon`): a port that is
+closed, or one where another service answers (a plain HTTP or SSH service, another web server), is refused with what
+answered there and nothing written to the nodes. A refusal for a port lists in `details.unreachable` each service and
+port that did not answer: one, or both when neither SSH nor the API answers at the address (`[{"service": "ssh",
+"port": 22}, {"service": "api", "port": 8006}]`), and the message names them too. Installing the package takes a while
+on a node that does not have it yet; `abr inventory add` and `abr inventory edit` wait for the whole setup, up to 15
+minutes as `abr inventory rescan` does.
 
 `abr inventory rescan` reads the cluster's nodes and certificates over SSH from a node the inventory has pinned before
 it lists the VMs: a node that joined the cluster gets its address and host keys, a node that left is dropped, and a
@@ -268,7 +275,11 @@ Only the current state of the disks is backed up: no PVE snapshots of the VM and
 `GET /api/v1/inventories/vms/tree` tells these disks apart before a job runs: a Proxmox VE VM node carries `proxmox`,
 with `template` and, per disk, `name`, `storage`, `path` (the volume, or the device path of a physical disk), `format`,
 `capacity_bytes`, `backup` (false for a disk marked `backup=0`) and `passthrough`. The web console marks such VMs in
-the Inventory and the job form.
+the Inventory and the job form. `proxmox` also gives what a restore to another node needs and what the backup's
+consistency depends on: `firmware` (`efi` for OVMF, `bios` for SeaBIOS), `machine` (`null` for PVE's default),
+`guest_agent` (whether the configuration turns the QEMU guest agent on), `tags`, `pool`, `ha_state`, and per network
+adapter `name`, `model`, `mac`, `bridge`, `vlan` (`null` without a tag), `connected` (false for `link_down=1`) and
+`firewall`. `abr inventory list-vms --output json` prints the same.
 
 ## What a restore point holds
 
@@ -422,6 +433,7 @@ task takes them, and then in the processes that use them.
 | `The TLS certificate of the PVE API ... is not the one AltaStor trusts` | Run `abr inventory rescan`, which reads renewed certificates over SSH |
 | `The PVE API refused AltaStor's API token` | The token was removed or replaced in PVE: set the cluster up again with `abr inventory edit --password` |
 | `<node> lost the repository share //<server>/<share> while writing scsi0: ...` | The node lost the SMB share while it wrote the backup (network, file server or share gone); the tool's own error follows. Check that the node reaches the file server on TCP 445 and run the backup again |
+| `<node> lost the connection to the S3 storage <endpoint> (bucket <bucket>) while writing scsi0: ...` | The node lost its connection to the S3 endpoint while it wrote the backup (network or S3 service gone); the tool's error follows, without its advice to remove the partial backup by hand, since AltaStor removes what the run wrote. Check that the node reaches the endpoint and run the backup again. A partial backup that AltaStor could not remove is named after the error, with an `aws s3 rm` command for the repository's endpoint, or, under Object Lock, as kept until its retention expires; when the backup server could not reach the storage either, the message says so and gives the same command for once it answers |
 | `... has no AltaStor node helper in /etc/pve/priv/abr-node-helper` | The cluster was set up before the backup server used the helper: run `abr inventory rescan`, or set the cluster up again with `abr inventory edit --password` |
 | `The node helper on ... could not keep the secrets of ...` | See `journalctl -t abr-node-helper` on that node; `/run/abr` must be writable, and the run file must be there |
 | `The SSH connection to <address> broke while running ...: the node closed the connection or stopped answering` | The node at that address did not answer over SSH for 15 seconds, or closed the connection: check the node and the network between it and the backup server on TCP 22, then run the session again |

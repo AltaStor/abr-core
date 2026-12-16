@@ -312,6 +312,138 @@ class RestoreTests(_SharesCase):
         passage.assert_not_called()
         tree.assert_not_called()
 
+    def left_behind(self, share: str = "abr-other001$", user: str = "abr-smb-other001") -> None:
+        self.conf.write_text(f"[{share}]\n    path = {os.path.realpath(self.folder)}\n    valid users = {user}\n")
+
+    def test_a_share_another_catalog_left_on_the_folder_is_removed_before_the_restore(self) -> None:
+        self.left_behind()
+
+        with self.assertLogs("python.srv", level=logging.INFO) as logs:
+            outcome = repository_shares.restore_shares()
+
+        self.assertEqual(outcome, {"restored": ["Local-Repo-1"], "reset": [], "kept": []})
+        self.assertEqual([operation for operation, _ in self.broker.calls], ["remove-share", "add-share"])
+        self.assertEqual(self.broker.calls[0][1], {"share": "abr-other001$", "user": "abr-smb-other001"})
+        self.assertEqual(self.broker.calls[1][1]["share"], self.metadata["share"])
+        self.assertIn(
+            "which no repository of this catalog records (a share made while the server stopped, or by a start on another "
+            "catalog); it is removed first",
+            "\n".join(logs.output),
+        )
+
+    def test_a_left_behind_share_that_cannot_be_removed_keeps_the_restore_for_the_next_start(self) -> None:
+        self.left_behind()
+        self.broker.error = broker_client.BrokerRefused("refused", "the system account abr-smb-other001 is not one AltaStor Backup made")
+
+        with self.assertLogs("python.srv", level=logging.WARNING) as logs:
+            outcome = repository_shares.restore_shares()
+
+        self.assertEqual(outcome["kept"], ["Local-Repo-1"])
+        self.assertEqual([operation for operation, _ in self.broker.calls], ["remove-share"])
+        output = "\n".join(logs.output)
+        self.assertIn(
+            f"is not one AltaStor Backup made. Samba keeps sharing {os.path.realpath(self.folder)} as abr-other001$ for account "
+            f"abr-smb-other001, which no repository of this catalog records; remove the [abr-other001$] section from {self.conf} "
+            "and the account abr-smb-other001 by hand, then restart the server to put the share back",
+            output,
+        )
+        self.assertNotIn("tried again", output)
+
+    def test_a_broker_that_cannot_be_reached_keeps_the_restore_for_the_next_start(self) -> None:
+        self.left_behind()
+        self.broker.error = broker_client.BrokerUnavailable("connection refused")
+
+        with self.assertLogs("python.srv", level=logging.WARNING) as logs:
+            outcome = repository_shares.restore_shares()
+
+        self.assertEqual(outcome["kept"], ["Local-Repo-1"])
+        self.assertIn("could not be reached: connection refused", "\n".join(logs.output))
+        self.assertIn("it is tried again when the server starts next time", "\n".join(logs.output))
+
+    def test_an_account_the_broker_did_not_make_or_a_recorded_one_gets_no_acl_work(self) -> None:
+        for user in ("alice", self.metadata["username"]):
+            self.broker.calls.clear()
+            self.left_behind(user=user)
+            with (
+                self.subTest(user=user),
+                patch.object(posix_acl, "account_id", return_value=4242) as account,
+                patch.object(posix_acl, "release_tree") as release,
+                patch.object(posix_acl, "revoke_passage") as revoke,
+                self.assertLogs("python.srv", level=logging.INFO),
+            ):
+                repository_shares.restore_shares()
+            account.assert_not_called()
+            release.assert_not_called()
+            revoke.assert_not_called()
+
+    def test_share_check_names_the_share_that_holds_the_folder(self) -> None:
+        self.left_behind()
+
+        problem = repository_shares.samba_serving_problem(self.stored())
+
+        self.assertEqual(
+            problem,
+            f"Samba no longer serves {repository_shares.network_path(self.stored())}: {self.conf} has no share "
+            f"{self.metadata['share']}, and Samba shares {os.path.realpath(self.folder)} as abr-other001$ for account "
+            "abr-smb-other001, which no repository of this catalog records; the server removes it. The server puts it back "
+            "when it starts",
+        )
+
+    def test_the_acl_entries_of_a_protected_left_behind_share_go_before_its_account(self) -> None:
+        self.left_behind()
+        folder = Path(os.path.realpath(self.folder))
+        entry = posix_acl.Acl.of_mode(0o750).setting(posix_acl.USER, 5, 4242)
+
+        with (
+            patch.object(posix_acl, "account_id", return_value=4242),
+            patch.object(posix_acl, "access_acl", return_value=entry),
+            patch.object(posix_acl, "release_tree", return_value=7) as release,
+            patch.object(posix_acl, "revoke_passage") as revoke,
+            self.assertLogs("python.srv", level=logging.INFO),
+        ):
+            repository_shares.restore_shares()
+
+        release.assert_called_once_with(folder, "abr-smb-other001")
+        own = [str(parent) for parent in folder.parents if parent.stat().st_uid == os.geteuid()]
+        revoke.assert_called_once_with(own, "abr-smb-other001")
+        self.assertNotIn("/", own)
+        self.assertEqual([operation for operation, _ in self.broker.calls], ["remove-share", "add-share"])
+
+    def test_an_unprotected_or_vanished_left_behind_account_needs_no_acl_work(self) -> None:
+        self.left_behind()
+        plain = posix_acl.Acl.of_mode(0o750)
+
+        for account in (patch.object(posix_acl, "account_id", return_value=4242), patch.object(posix_acl, "account_id", side_effect=posix_acl.PosixAclError("gone"))):
+            self.broker.calls.clear()
+            with (
+                self.subTest(account=account),
+                account,
+                patch.object(posix_acl, "access_acl", return_value=plain),
+                patch.object(posix_acl, "release_tree") as release,
+                patch.object(posix_acl, "revoke_passage") as revoke,
+                self.assertLogs("python.srv", level=logging.INFO),
+            ):
+                repository_shares.restore_shares()
+            release.assert_not_called()
+            revoke.assert_not_called()
+            self.left_behind()
+
+    def test_acl_entries_that_cannot_be_taken_off_are_named_and_the_share_still_goes(self) -> None:
+        self.left_behind()
+        entry = posix_acl.Acl.of_mode(0o750).setting(posix_acl.USER, 5, 4242)
+
+        with (
+            patch.object(posix_acl, "account_id", return_value=4242),
+            patch.object(posix_acl, "access_acl", return_value=entry),
+            patch.object(posix_acl, "release_tree", side_effect=posix_acl.PosixAclError("Input/output error")),
+            self.assertLogs("python.srv", level=logging.WARNING) as logs,
+        ):
+            outcome = repository_shares.restore_shares()
+
+        self.assertEqual(outcome["restored"], ["Local-Repo-1"])
+        self.assertIn("The ACL entries of abr-smb-other001 on", "\n".join(logs.output))
+        self.assertIn("could not all be removed: Input/output error", "\n".join(logs.output))
+
     def test_a_share_samba_no_longer_has_is_restored_with_the_stored_names_and_password(self) -> None:
         with self.assertLogs("python.srv", level=logging.INFO) as logs:
             outcome = repository_shares.restore_shares()

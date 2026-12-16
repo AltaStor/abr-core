@@ -760,17 +760,27 @@ def restore_manifest(
     raise ManifestNotFound(f"no manifest of restore point {point_id} is in its repository or in the catalog")
 
 
-def relocated_disk_folder(manifest: dict[str, Any], point: dict[str, Any], recorded: str) -> str:
-    """Where the disk backups of a session lie, for a manifest written on another server or in another folder.
+def relocated_disk_folder(
+    manifest: dict[str, Any], point: dict[str, Any], recorded: str, repository: dict[str, Any] | None = None
+) -> str:
+    """Where the disk backups of a session lie, for a manifest written on another server, in another folder or under
+    another S3 prefix.
 
     A disk named in the manifest by the session folder its writer had is found in the folder the catalog records
-    for the point instead. Any other folder, and S3 keys, are kept.
+    for the point instead. Any other folder is kept, and so is every folder when the session is read from another
+    repository than the point's own, as a copy is.
     """
-    if str(manifest.get("storage_mode") or manifest.get("repository_type") or "").strip().lower() == "s3":
+    own = point_repository(point)
+    if not recorded:
+        return recorded
+    reading = str((repository or {}).get("id") or "")
+    if reading and own is not None and reading != str(own.get("id") or ""):
         return recorded
     written = {str(manifest.get(key) or "").strip() for key in ("backup_root", "repository_storage_path")} - {""}
-    if not recorded or recorded not in written:
+    if str(manifest.get("storage_mode") or manifest.get("repository_type") or "").strip().lower() == "s3":
+        if normalize_s3_prefix(recorded) not in {normalize_s3_prefix(folder) for folder in written}:
+            return recorded
+    elif recorded not in written:
         return recorded
-    repository = point_repository(point)
-    actual = point_storage_folder(point, repository)
+    actual = point_storage_folder(point, own)
     return actual or recorded

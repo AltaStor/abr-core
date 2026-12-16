@@ -318,8 +318,31 @@ def _build_restore_source_vm(point: dict[str, Any], manifest: dict[str, Any]) ->
     }
 
 
-def _restore_target_datastore_id(inventory_id: str, datastore_name: str) -> str:
+def _restore_target_datastore_id(inventory_id: str, datastore_name: str, host_id: str | None = None) -> str:
+    if host_id:
+        return f"{inventory_id}::host::{host_id}::datastore::{datastore_name}"
     return f"{inventory_id}::datastore::{datastore_name}"
+
+
+def _node_local_datastores(inventory_id: str) -> set[str]:
+    hosts_by_name: dict[str, set[str]] = {}
+    shared: set[str] = set()
+    local: set[str] = set()
+    for resource in _inventory_host_records(inventory_id):
+        payload = resource.get("payload") if isinstance(resource.get("payload"), dict) else {}
+        host_id = str(resource.get("external_id") or resource.get("name") or "").strip()
+        if not host_id:
+            continue
+        capacity_by_name = payload.get("datastore_capacity") if isinstance(payload.get("datastore_capacity"), dict) else {}
+        for name in (payload.get("datastores") if isinstance(payload.get("datastores"), list) else []):
+            name = str(name).strip()
+            if not name:
+                continue
+            hosts_by_name.setdefault(name, set()).add(host_id)
+            capacity = capacity_by_name.get(name)
+            if isinstance(capacity, dict) and "shared" in capacity:
+                (shared if capacity.get("shared") else local).add(name)
+    return {name for name, hosts in hosts_by_name.items() if len(hosts) > 1 and name in local and name not in shared}
 
 
 def _restore_target_network_id(inventory_id: str, network_name: str) -> str:
@@ -342,6 +365,7 @@ def _build_restore_target_hosts(inventory_id: str) -> list[dict[str, Any]]:
     inventory = HYPERVISORS.get(inventory_id, {})
     inventory_status = str(inventory.get("status") or "unknown").strip().lower()
     default_status = "connected" if inventory_status in {"available", "ok", "connected", "unknown"} else inventory_status or "unknown"
+    node_local = _node_local_datastores(inventory_id)
     for resource in _inventory_host_records(inventory_id):
         payload = resource.get("payload") if isinstance(resource.get("payload"), dict) else {}
         host_id = str(resource.get("external_id") or resource.get("name") or "").strip()
@@ -354,7 +378,9 @@ def _build_restore_target_hosts(inventory_id: str) -> list[dict[str, Any]]:
                 "name": str(resource.get("name") or host_id),
                 "status": str(payload.get("status") or default_status or "unknown"),
                 "datastore_ids": [
-                    _restore_target_datastore_id(inventory_id, str(item))
+                    _restore_target_datastore_id(
+                        inventory_id, str(item).strip(), host_id if str(item).strip() in node_local else None
+                    )
                     for item in (payload.get("datastores") if isinstance(payload.get("datastores"), list) else [])
                     if str(item).strip()
                 ],
@@ -375,6 +401,7 @@ def _build_restore_target_datastores(inventory_id: str) -> list[dict[str, Any]]:
     # datastore, not per host, so it's merged in here rather than carried on
     # the hosts DTO.
     datastore_index: dict[str, dict[str, Any]] = {}
+    node_local = _node_local_datastores(inventory_id)
     for resource in _inventory_host_records(inventory_id):
         payload = resource.get("payload") if isinstance(resource.get("payload"), dict) else {}
         host_id = str(resource.get("external_id") or resource.get("name") or "").strip()
@@ -385,7 +412,7 @@ def _build_restore_target_datastores(inventory_id: str) -> list[dict[str, Any]]:
             name = str(name).strip()
             if not name:
                 continue
-            datastore_id = _restore_target_datastore_id(inventory_id, name)
+            datastore_id = _restore_target_datastore_id(inventory_id, name, host_id if name in node_local else None)
             entry = datastore_index.setdefault(
                 datastore_id,
                 {
@@ -505,6 +532,16 @@ def _default_target_vm_name(inventory_id: str | None, source_vm_name: str, exist
     return f"{preferred}-{suffix}"
 
 
+def _datastore_name_in_id(inventory_id: str, identifier: str) -> str | None:
+    plain = f"{inventory_id}::datastore::"
+    if identifier.startswith(plain):
+        return identifier[len(plain):]
+    per_host = f"{inventory_id}::host::"
+    if identifier.startswith(per_host) and "::datastore::" in identifier[len(per_host):]:
+        return identifier[len(per_host):].split("::datastore::", 1)[1]
+    return None
+
+
 def _resolve_restore_target_datastore(inventory_id: str, datastore_identifier: str, *, host: dict[str, Any]) -> dict[str, Any]:
     identifier = str(datastore_identifier or "").strip()
     common._ensure(bool(identifier), 422, "invalid_restore", "Restore target datastore is required")
@@ -517,29 +554,36 @@ def _resolve_restore_target_datastore(inventory_id: str, datastore_identifier: s
         "host, or run abr inventory rescan once it is back",
         host=host.get("name"),
     )
-    for datastore in _build_restore_target_datastores(inventory_id):
-        datastore_id = str(datastore.get("id") or "")
+    host_id = str(host.get("external_id") or host.get("name") or "")
+    named = _datastore_name_in_id(inventory_id, identifier)
+    candidates = [
+        datastore
+        for datastore in _build_restore_target_datastores(inventory_id)
+        if identifier == str(datastore.get("id") or "")
+        or named == str(datastore.get("name") or "")
+        or identifier.lower() == str(datastore.get("name") or "").lower()
+    ]
+    if candidates:
+        datastore = next((item for item in candidates if host_id in set(item.get("host_ids") or [])), candidates[0])
         datastore_name = str(datastore.get("name") or "")
-        if identifier == datastore_id or identifier.lower() == datastore_name.lower():
-            host_id = str(host.get("external_id") or host.get("name") or "")
-            common._ensure(
-                host_id in set(datastore.get("host_ids") or []),
-                404,
-                "datastore_not_found",
-                "Target datastore is not available on the selected host",
-                host=host.get("name"),
-                datastore=identifier,
-            )
-            common._ensure(
-                host_id not in set(datastore.get("inactive_host_ids") or []),
-                409,
-                "datastore_inactive",
-                f"Storage {datastore_name} is not active on node {host.get('name')}: mount or enable it there, run abr "
-                "inventory rescan, or pick another storage",
-                host=host.get("name"),
-                datastore=datastore_name,
-            )
-            return datastore
+        common._ensure(
+            host_id in set(datastore.get("host_ids") or []),
+            404,
+            "datastore_not_found",
+            "Target datastore is not available on the selected host",
+            host=host.get("name"),
+            datastore=identifier,
+        )
+        common._ensure(
+            host_id not in set(datastore.get("inactive_host_ids") or []),
+            409,
+            "datastore_inactive",
+            f"Storage {datastore_name} is not active on node {host.get('name')}: mount or enable it there, run abr "
+            "inventory rescan, or pick another storage",
+            host=host.get("name"),
+            datastore=datastore_name,
+        )
+        return datastore
     raise api_error(
         404,
         "datastore_not_found",

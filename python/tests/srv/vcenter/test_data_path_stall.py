@@ -100,6 +100,28 @@ class VCenterDataPathTests(unittest.TestCase):
 
 
 class LostConnectionMessageTests(unittest.TestCase):
+    def test_the_cleanup_line_names_a_vsphere_fault_by_its_message(self) -> None:
+        from pyVmomi import vim
+
+        self.assertEqual(
+            vcenter_backup._cleanup_message(vim.fault.InvalidLogin(msg="Cannot complete login due to an incorrect user name or password.")),
+            "The backup failed (Cannot complete login due to an incorrect user name or password); cleaning up before the session ends",
+        )
+        self.assertEqual(
+            vcenter_backup._cleanup_message(vim.fault.HostConnectFault()),
+            "The backup failed (vim.fault.HostConnectFault); cleaning up before the session ends",
+        )
+
+    def test_the_cleanup_line_carries_the_first_line_of_the_failure(self) -> None:
+        self.assertEqual(
+            vcenter_backup._cleanup_message(RuntimeError("Lost the connection to ESXi host 198.51.100.52.\nmore")),
+            "The backup failed (Lost the connection to ESXi host 198.51.100.52); cleaning up before the session ends",
+        )
+        self.assertEqual(
+            vcenter_backup._cleanup_message(RuntimeError("")),
+            "The backup failed; cleaning up before the session ends",
+        )
+
     def test_the_movers_own_connection_error_names_the_host(self) -> None:
         message = vcenter_backup._disk_failure_message(
             {"id": "repo-1", "name": "local", "type": "local", "path": "/srv/backups"},
