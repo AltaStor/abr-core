@@ -138,6 +138,9 @@ Rebuild the catalog from the repositories, as [ServerStateRecovery.md](ServerSta
 the rebuild recreates as a placeholder takes its name, cluster and nodes from the envelope of its newest inventory
 backup. The new server has no job passwords: give the password or the recovery key with `--password` to read the
 backups and the guides.
+They are listed and read as soon as the repository is added, before any rebuild.
+A rebuild brings back the jobs that restore points refer to, so not the inventory-backup job: create it again once the
+inventory has its credentials.
 
 ## Troubleshooting
 
