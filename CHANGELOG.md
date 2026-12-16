@@ -255,6 +255,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A Proxmox VE backup to S3 whose node lost the endpoint while it wrote reported only a failed abort of a multipart
+  upload and asked to delete a partial backup by hand, although nothing of the run stayed in the bucket. The failure now
+  names the node, the S3 endpoint, the bucket and the disks, drops that advice, and names a partial backup only when
+  one stays or the server could not check, with the command that removes it, or as kept by Object Lock until its
+  retention expires.
 - `abr inventory list-vms` and the inventory tree showed a Proxmox VE VM's disks but not its firmware, machine type,
   network adapters (model, MAC, bridge, VLAN), guest agent setting, tags, pool or HA state. They are listed now; the
   pool needs the new `Pool.Audit` privilege, which an inventory set up before gets with `abr inventory edit --password`.
