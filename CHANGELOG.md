@@ -268,6 +268,11 @@ All notable changes to this project are documented in this file.
   the backup server was restarted, upgraded or killed in that wait, although the session followed its task again. The
   node helper of abr-pve-backup 1.0.22 keeps the run's secrets while the task runs, also without the server, so the task
   finds them once it gets the lock, and the session registers its restore point.
+- A Proxmox VE restore checked the free room of its storages by the last inventory scan, so an in-place restore onto a
+  storage that had filled up since was accepted, stopped the VM, and failed after PVE had removed its disks. The room is
+  now also read from the node, where the VM runs now, when the restore starts and again before the VM is stopped or
+  created, and a restore whose disks cannot fit on a thick LVM storage even after the VM's own volumes are removed is
+  refused.
 - `abr system export --repo` and a config-backup job narrowed a local repository folder of mode 755 to 750 without a
   word; the export now warns of it on stderr and the job in its session's warnings, as `abr repo verify` does.
 - A first setup of a Proxmox VE cluster that failed, for example because apt could not install the package on the

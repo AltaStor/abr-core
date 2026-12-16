@@ -62,6 +62,8 @@ from .pve import (
     guest_config_smbios_uuid,
     identity_uid,
     parse_property_string,
+    room_shortfalls,
+    shortfall_text,
     smbios_uuid,
     vm_disks,
     vm_name_problem,
@@ -892,6 +894,25 @@ def _check_storages(cluster: PveNode, node: str, storages: dict[str, str]) -> No
             raise PveRestoreError(f"Storage {storage} for disk {drive} is not active on node {node}")
 
 
+def _check_room(
+    cluster: PveNode,
+    node: str,
+    storages: Mapping[str, str],
+    disk_room: Mapping[str, Mapping[str, Any]],
+    vm_id: str | None,
+) -> None:
+    if not disk_room:
+        return
+    try:
+        room, _ = cluster.room_for(node, vm_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("The free space of the storages on node %s could not be read again before the restore: %s", node, exc)
+        return
+    shortfalls = room_shortfalls(storages, disk_room, room, in_place=vm_id is not None)
+    if shortfalls:
+        raise PveRestoreError(f"{shortfall_text(shortfalls[0], node)}. The restore stopped before it changed any VM")
+
+
 def nbd_devices(shell: NodeShell) -> tuple[int, int]:
     """The kernel NBD devices of a node and how many are in use; 0 devices when the nbd module is not loaded."""
     return shell.helper.nbd_devices()
@@ -1222,6 +1243,13 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         bridges={adapter["label"]: adapter["target_network"] for adapter in adapters},
                         link_down=mode == "new_vm" and not connect,
                         left_out=left_out,
+                    )
+                    _check_room(
+                        cluster,
+                        node,
+                        storages,
+                        parameters.get("disk_room") or {},
+                        source_vmid if mode == "in_place" else None,
                     )
                     if mode == "in_place":
                         _stop_vm(cluster, node, source_vmid, source_name, emit)

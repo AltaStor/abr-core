@@ -352,6 +352,18 @@ it the missing ones), and calls the VM "VM <VMID>, formerly <name>" when the nam
 locked is named with `qm unlock <VMID>`. Restoring it again from an intact point brings the drives and the boot order
 back, also over a shell an earlier failure left.
 
+The free room of the target storages is also read from the node when the restore starts (in place, from the node the
+VM runs on now), and the room check above takes the larger of that figure and the last scan's. On top of it, a restore
+onto a thick LVM storage is refused, naming the storage, the node and every figure, when its disks cannot fit in what
+the storage has free now plus, in place, what the VM's own volumes there free once PVE removes them. Other storages are
+left to the check above; so is, in place, a storage where that freed room is not known (a VM with snapshots, a
+cloud-init drive, an unused or sizeless volume of the VM there) and a VM whose configuration the node did not show.
+Right before an in-place restore turns the VM off, or a new VM is created, the session makes this last check again
+with the storages the disks land on then (in place, where the VM keeps each disk now) and fails without changing any VM
+when one has filled up since the start. A node that does not tell its room within 10 seconds, or answers with an error,
+leaves the restore to the scan figure as before, with a warning in the server log, and the session then skips its
+check too.
+
 `--power-on` starts the VM after the restore; a VM that does not start is restored all the same, with a warning. A
 restore's task is followed by its UPID too, so a restore survives a restart of the backup server. Two restores of one
 restore point on one node run one after the other. A restore is not limited in bandwidth: PVE applies its datacenter

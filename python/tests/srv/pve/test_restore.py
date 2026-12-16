@@ -22,6 +22,7 @@ from python.srv.plugins.pve import pve_restore
 from python.srv.plugins.pve.node_helper import NodeHelperError
 from python.srv.plugins.pve.pve import (
     PveAccess,
+    PveError,
     guest_config_identity_uid,
     identity_uid,
     restore_metadata,
@@ -1424,6 +1425,97 @@ class RestoreContextTests(unittest.TestCase):
             [(nic["label"], nic["source_network"], nic["mac_address"]) for nic in source["nics"]],
             [("net0", "vmbr0", "BC:24:11:00:00:01"), ("net1", "vmbr1", "BC:24:11:00:00:02")],
         )
+
+
+class _RoomCluster:
+    def __init__(self, room):
+        self.room = room
+        self.asked = []
+
+    def room_for(self, node, vm_id=None):
+        self.asked.append((node, vm_id))
+        if isinstance(self.room, Exception):
+            raise self.room
+        return self.room, {}
+
+
+class RoomBeforeTheVmIsTouchedTests(unittest.TestCase):
+    GIB = 1 << 30
+
+    def disks(self, **sizes):
+        return {drive: {"capacity_bytes": gib * self.GIB, "data_bytes": self.GIB} for drive, gib in sizes.items()}
+
+    def test_a_storage_filled_since_the_restore_started_stops_it_before_any_vm_changes(self):
+        cluster = _RoomCluster({"local-lvm": {"free": self.GIB // 2, "type": "lvm", "own": 3 * self.GIB}})
+
+        with self.assertRaises(PveRestoreError) as raised:
+            pve_restore._check_room(
+                cluster, "n1", {"scsi0": "local-lvm", "scsi1": "local-lvm"}, self.disks(scsi0=3, scsi1=1), "103"
+            )
+
+        self.assertEqual(
+            str(raised.exception),
+            "Datastore 'local-lvm' on node n1 does not have enough free space for the disks that land on it: 4.00 GiB "
+            "required, 0.50 GiB free and 3.00 GiB that Proxmox VE frees when it removes the VM's own volumes there "
+            "before it writes the restored ones. The restore stopped before it changed any VM",
+        )
+        self.assertEqual(cluster.asked, [("n1", "103")])
+
+    def test_disks_that_fit_once_the_vms_own_volumes_are_gone_go_on(self):
+        cluster = _RoomCluster({"local-lvm": {"free": self.GIB // 2, "type": "lvm", "own": 3 * self.GIB}})
+
+        pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm"}, self.disks(scsi0=3), "103")
+
+    def test_a_new_vm_frees_nothing(self):
+        cluster = _RoomCluster({"local-lvm": {"free": 2 * self.GIB, "type": "lvm", "own": 3 * self.GIB}})
+
+        with self.assertRaises(PveRestoreError):
+            pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm"}, self.disks(scsi0=3), None)
+        self.assertEqual(cluster.asked, [("n1", None)])
+
+    def test_a_disk_moved_since_the_backup_is_counted_where_it_is_now(self):
+        cluster = _RoomCluster(
+            {"local-lvm": {"free": 10 * self.GIB, "type": "lvm"}, "zfs": {"free": self.GIB, "type": "lvm", "own": 0}}
+        )
+
+        with self.assertRaises(PveRestoreError) as raised:
+            pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm", "scsi1": "zfs"}, self.disks(scsi0=3, scsi1=2), "103")
+
+        self.assertIn("Datastore 'zfs' on node n1", str(raised.exception))
+
+    def test_a_drive_left_out_of_the_restore_takes_no_room(self):
+        cluster = _RoomCluster({"local-lvm": {"free": self.GIB, "type": "lvm"}})
+
+        pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm"}, self.disks(scsi0=1, scsi1=500), "103")
+
+    def test_a_restore_started_before_the_check_existed_is_not_asked_about(self):
+        cluster = _RoomCluster({})
+
+        pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm"}, {}, "103")
+
+        self.assertEqual(cluster.asked, [])
+
+    def test_a_storage_the_node_does_not_report_now_is_left_to_the_storage_check(self):
+        cluster = _RoomCluster({"other": {"free": 0, "type": "lvm"}})
+
+        pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm"}, self.disks(scsi0=4), "103")
+
+        self.assertEqual(cluster.asked, [("n1", "103")])
+
+    def test_a_thin_storage_is_not_judged_by_the_room_it_shows(self):
+        cluster = _RoomCluster({"local-lvm": {"free": 0, "type": "lvmthin", "own": 0}})
+
+        pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm"}, self.disks(scsi0=4), "103")
+
+    def test_a_node_that_cannot_tell_its_room_now_lets_the_restore_go_on_as_before(self):
+        for error in (PveApiError("GET /nodes/n1/storage: timed out"), PveError("no answer"), OSError("reset"), KeyError("total")):
+            with self.subTest(error=type(error).__name__):
+                cluster = _RoomCluster(error)
+
+                with self.assertLogs(pve_restore.logger, "WARNING") as logged:
+                    pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm"}, self.disks(scsi0=4), "103")
+
+                self.assertIn("could not be read again before the restore", logged.output[0])
 
 
 if __name__ == "__main__":
