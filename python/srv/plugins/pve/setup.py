@@ -26,7 +26,10 @@ import json
 import logging
 import os
 import re
+import socket
 import time
+
+import httpx
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -42,12 +45,13 @@ from .node_helper import (
     helper_version,
     version_key,
 )
-from .pve_api import DEFAULT_PORT, PveApi, PveApiError
+from .pve_api import CONNECT_TIMEOUT_SECONDS, DEFAULT_PORT, PveApi, PveApiError, PveUnreachableError
 from .ssh import DEFAULT_PORT as SSH_PORT
 from .ssh import (
     NodeShell,
     SshError,
     SshHandshakeError,
+    SshUnreachableError,
     normalized_key,
     generate_key_pair,
     key_fingerprint,
@@ -511,7 +515,14 @@ def set_up_cluster(
         if isinstance(node, dict) and address in (node.get("address"), node.get("name"))
         for key in node.get("host_keys") or []
     ]
-    with open_shell(address, progress=progress, port=ssh_port, password=root_password, host_keys=first_pins or None) as first:
+    with _open_first(
+        address,
+        progress=progress,
+        ssh_port=ssh_port,
+        api_port=api_port,
+        password=root_password,
+        host_keys=first_pins or None,
+    ) as first:
         major = pve_major_version(first.run(["pveversion"]).text)
         if major != SUPPORTED_MAJOR_VERSION:
             raise PveSetupError(
@@ -521,6 +532,8 @@ def set_up_cluster(
         cluster, nodes = _cluster(first, address)
         if check_new is not None:
             check_new(cluster, [node["name"] for node in nodes])
+        others = [str(node["address"]) for node in nodes if node["online"] and node["address"] and node["address"] != address]
+        _check_api_port([address, *others], api_port)
         subject = f"cluster {cluster}" if cluster else f"node {nodes[0]['name']}"
         _say(progress, f"Setting up {subject} for AltaStor through {address}")
 
@@ -546,6 +559,71 @@ def set_up_cluster(
                 except (SshError, PveSetupError) as exc:
                     logger.warning("Could not take back the partial setup of %s: %s", address, exc)
             raise
+
+
+class PortsUnreachableError(SshUnreachableError):
+    def __init__(self, message: str, *, port: int | None, ports: list[tuple[str, int]]) -> None:
+        super().__init__(message, port=port)
+        self.ports = ports
+
+
+API_SERVER = "pve-api-daemon"
+
+
+def _api_problem(address: str, port: int) -> str | None:
+    host = f"[{address}]" if ":" in address else address
+    try:
+        response = httpx.get(
+            f"https://{host}:{port}/api2/json/version", verify=False, timeout=httpx.Timeout(CONNECT_TIMEOUT_SECONDS)
+        )
+    except (httpx.ConnectError, httpx.ReadError) as exc:
+        detail = str(exc) or type(exc).__name__
+        if "SSL" in detail or "TLS" in detail:
+            return f"something answers there, but not over HTTPS ({detail}), so it is not the Proxmox VE API"
+        return detail
+    except httpx.TimeoutException as exc:
+        detail = str(exc) or "timed out"
+        if isinstance(exc, httpx.ConnectTimeout) and "handshake" not in detail:
+            return detail
+        return f"something takes the connection, but gives no HTTPS answer in {CONNECT_TIMEOUT_SECONDS:g} s"
+    except httpx.HTTPError as exc:
+        return str(exc) or type(exc).__name__
+    server = response.headers.get("server", "")
+    if API_SERVER in server or response.status_code == 401:
+        return None
+    what = f"HTTP {response.status_code}" + (f" from {server}" if server else "")
+    return f"something answers there over HTTPS, but not as the Proxmox VE API ({what})"
+
+
+def _open_first(address: str, *, progress: Progress | None, ssh_port: int, api_port: int, **options: Any) -> NodeShell:
+    try:
+        return open_shell(address, progress=progress, port=ssh_port, **options)
+    except SshHandshakeError:
+        raise
+    except SshUnreachableError as exc:
+        cause = exc.__cause__
+        if not isinstance(cause, OSError) or isinstance(cause, socket.gaierror):
+            raise
+        problem = _api_problem(address, api_port)
+        if problem is None:
+            raise
+        raise PortsUnreachableError(
+            f"{exc}. The Proxmox VE API on port {api_port} of {address} does not answer either: {problem}",
+            port=exc.port or ssh_port,
+            ports=[("ssh", exc.port or ssh_port), ("api", api_port)],
+        ) from exc
+
+
+def _check_api_port(addresses: list[str], port: int) -> None:
+    failures = []
+    for address in addresses:
+        problem = _api_problem(address, port)
+        if problem is None:
+            return
+        failures.append(f"{address}: {problem}")
+    raise PveUnreachableError(
+        f"No node of the PVE cluster answers on port {port} ({'; '.join(failures)}); nothing on the cluster was changed"
+    )
 
 
 def _check_api_answers(addresses: list[str], *, port: int, token_id: str, certificates: list[str]) -> None:

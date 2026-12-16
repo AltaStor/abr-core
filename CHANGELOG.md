@@ -255,6 +255,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Adding or setting up a Proxmox VE cluster whose API port did not answer, or answered as another service, wrote the
+  node helper and the SSH key and went through the packages and the storage before it failed on the API. The setup now
+  asks the Proxmox VE API on the cluster's nodes before it changes anything, and the refusal lists each port that did
+  not answer, SSH and the API both when neither does.
 - After a start on an empty catalog had shared the Initial Repo's folder under a new name, the catalog brought back
   could not get its own share of that folder back: every start was refused because the folder was already shared, and
   said it would try again. The server now removes a share of the folder that no repository of its catalog records,

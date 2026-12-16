@@ -717,7 +717,11 @@ node that drops the SSH connection before its banner, as OpenSSH 10 does for a
 while after a few failed logins from this appliance, is tried again for about a
 minute. For a proxmox-ve inventory the refusal's details name the service that
 failed, ssh or api, and its port (details.service, details.port), as abr
-inventory add does.
+inventory add does. Both check, before anything on the cluster changes, that
+the address answers over SSH and that the Proxmox VE API answers on the API
+port of at least one node (a port where another service answers is refused,
+naming what answered); details.unreachable then lists each service and port
+that did not answer, both when neither SSH nor the API answers at the address.
 
 Changing --protocol of a hyper-v inventory moves a standard port along with it
 (5986 for https, 5985 for http); a port of your own stays as it is.
