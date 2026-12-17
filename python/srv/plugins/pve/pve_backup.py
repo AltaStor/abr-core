@@ -1602,6 +1602,7 @@ def _register(
         "encryption_enabled": bool(encryption_algorithm),
         "encryption_algorithm": encryption_algorithm,
         "service_type": f"Proxmox VE {cluster.get_service_type()}",
+        "cluster_name": cluster.cluster_name,
         "processed_bytes": total_read,
         "transferred_bytes": total_stored,
         "logical_bytes": total_read,
@@ -1739,7 +1740,8 @@ def _unchanged_session(
     emit(
         "prepare",
         10,
-        f"VM {vm_name} has not run since its backup in session {previous.get('task_id')}: node {node} has run only "
+        f"VM {vm_name} has not run since its backup in session {previous.get('task_id')}: node {node}"
+        f"{_of_cluster(cluster)} has run only "
         "backups of it since, and its configuration and firewall settings are unchanged. Recording a restore point "
         f"without changes for its {len(previous_disks)} disk(s) instead of reading them again",
     )
@@ -1817,6 +1819,7 @@ def _unchanged_session(
         "encryption_enabled": bool(encryption_algorithm),
         "encryption_algorithm": encryption_algorithm,
         "service_type": f"Proxmox VE {cluster.get_service_type()}",
+        "cluster_name": cluster.cluster_name,
         "processed_bytes": 0,
         "transferred_bytes": total_stored,
         "logical_bytes": 0,
@@ -1901,7 +1904,8 @@ def _start(
     emit(
         "prepare",
         10,
-        f"VM {vm_name} ({vmid}) is {located.get('status')} on node {node}, which has abr-pve-backup {version}",
+        f"VM {vm_name} ({vmid}) is {located.get('status')} on node {node}{_of_cluster(cluster)}, which has abr-pve-backup "
+        f"{version}",
     )
 
     # PVE keeps no dirty bitmap for a VM that is not running: vzdump runs it only for the backup.
@@ -2027,6 +2031,11 @@ def _start(
         + (f", reading at most {limit} MiB/s, one disk at a time" if limit else ""),
     )
     return upid, task_id, offer
+
+
+def _of_cluster(cluster: PveNode) -> str:
+    name = cluster.cluster_name
+    return f" of cluster {name}" if name else ""
 
 
 def _object_lock_plan(task: dict[str, Any], repository: dict[str, Any], emit: Callable[..., None]) -> dict[str, Any] | None:

@@ -704,6 +704,7 @@ class FakeCluster:
         self.task_logs: dict[str, list[str]] = {}
         self.storages: list[dict] = [{"storage": "local-lvm", "active": 1}]
         self.storage_configs: list[dict] = []
+        self.cluster_name: str | None = "pve-lab"
 
     def vm_state(self, node, vmid):
         return self.state
@@ -727,7 +728,7 @@ class FakeCluster:
         return self.shell_
 
     def get_service_type(self):
-        return "cluster"
+        return "cluster" if self.cluster_name else "node"
 
 
 class SessionTests(unittest.TestCase):
@@ -1328,6 +1329,21 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(any("Object Lock" in message for message in self._messages()))
         self.assertEqual(outcome["immutability_generation"], plan)
 
+    def test_a_vm_on_a_cluster_is_named_with_its_cluster_in_the_session_and_the_manifest(self):
+        outcome = self.run_session(self._full_cluster())
+
+        self.assertIn("VM web (9002) is running on node node1 of cluster pve-lab, which has abr-pve-backup 0.1.0", self._messages())
+        self.assertEqual((outcome["cluster_name"], self._saved_manifest()["cluster_name"]), ("pve-lab", "pve-lab"))
+
+    def test_a_standalone_node_names_no_cluster(self):
+        cluster = self._full_cluster()
+        cluster.cluster_name = None
+        outcome = self.run_session(cluster)
+
+        self.assertIn("VM web (9002) is running on node node1, which has abr-pve-backup 0.1.0", self._messages())
+        self.assertIsNone(outcome["cluster_name"])
+        self.assertIsNone(self._saved_manifest()["cluster_name"])
+
     def test_a_repository_the_catalog_does_not_hold_has_no_lock_plan(self):
         outcome = self.run_session(self._full_cluster())
 
@@ -1831,6 +1847,14 @@ class StoppedVmTests(SessionTests):
         )
         self.assertIn("Proxmox VE backup session task-1: Object Lock holds its data for 8 day(s)", "\n".join(logs.output))
         self.assertEqual(outcome["immutability_generation"], plan)
+
+    def test_a_point_without_changes_names_the_cluster_of_the_node(self):
+        self.previous = _stopped_previous()
+        outcome = self.run_session(self.stopped_cluster(), {"resolved_backup_type": "Incremental"})
+
+        self.assertTrue(outcome["unchanged"])
+        self.assertTrue(any("node node1 of cluster pve-lab has run only backups of it since" in message for message in self._messages()))
+        self.assertEqual(self._saved_manifest()["cluster_name"], "pve-lab")
 
     def test_a_point_without_changes_whose_lock_fails_warns_once_with_its_code(self):
         self.previous = _stopped_previous()

@@ -306,6 +306,8 @@ state the stopped-VM check compares.
 Per disk: its configuration key (`scsi0`, `efidisk0`, `tpmstate0`), volume and storage, size, the bitmap asked for and
 the one PVE granted, full or incremental, and where its backup is in the repository.
 
+Per point: the cluster's name (`cluster_name`, shown as `vm.cluster` by `abr backup info`), none for a standalone node.
+
 ## Recovery
 
 A Proxmox VE restore point is restored to a Proxmox VE inventory only. PVE restores the VM from the guest configuration
@@ -433,7 +435,7 @@ so every storage that holds VM disk images is expected to work.
 ## Monitoring and logging
 
 Every backup and restore is a session in *Activity* (and `abr session list` / `abr session log`), with its progress and
-log: the node and the package version, each disk with its bitmap and whether it was backed up in full or incrementally
+log: the node, its cluster and the package version, each disk with its bitmap and whether it was backed up in full or incrementally
 and why, the PVE task's UPID and the lines of its log that matter, warnings and the cause of a failure. A backup into an
 S3 repository with Object Lock says how long the lock holds it ("Object Lock (governance) holds this backup for 8
 day(s), until <date>; it cannot be deleted before then"), as the server log does. The PVE task log

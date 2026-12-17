@@ -268,6 +268,9 @@ All notable changes to this project are documented in this file.
   the backup server was restarted, upgraded or killed in that wait, although the session followed its task again. The
   node helper of abr-pve-backup 1.0.22 keeps the run's secrets while the task runs, also without the server, so the task
   finds them once it gets the lock, and the session registers its restore point.
+- A Proxmox VE backup of a VM on a cluster did not name the cluster: its session log named the node only and the restore
+  point's `vm.cluster` was null. The session names the node "of cluster <name>", and the manifest keeps the cluster's
+  name; a standalone node has none.
 - A Proxmox VE backup into an S3 repository with Object Lock did not say in its session log that the lock holds it. It
   now names the lock mode, the days and the date before which the point cannot be deleted, in the session log and the
   server log, as a Hyper-V backup does.
