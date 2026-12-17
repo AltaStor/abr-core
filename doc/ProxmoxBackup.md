@@ -434,7 +434,9 @@ so every storage that holds VM disk images is expected to work.
 
 Every backup and restore is a session in *Activity* (and `abr session list` / `abr session log`), with its progress and
 log: the node and the package version, each disk with its bitmap and whether it was backed up in full or incrementally
-and why, the PVE task's UPID and the lines of its log that matter, warnings and the cause of a failure. The PVE task log
+and why, the PVE task's UPID and the lines of its log that matter, warnings and the cause of a failure. A backup into an
+S3 repository with Object Lock says how long the lock holds it ("Object Lock (governance) holds this backup for 8
+day(s), until <date>; it cannot be deleted before then"), as the server log does. The PVE task log
 on the node holds the provider's own lines, starting with one that names the run's ID. Credentials and encryption keys
 are never written to either; on the node they never reach a file, and live only in the node helper's memory until the
 task takes them, and then in the processes that use them.

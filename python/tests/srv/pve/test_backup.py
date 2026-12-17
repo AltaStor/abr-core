@@ -1297,6 +1297,43 @@ class SessionTests(unittest.TestCase):
             self.run_session(cluster)
         self.assertEqual(cluster.api.started, [])
 
+    def _with_object_lock(self, lock_days: int) -> dict:
+        locked = {**S3, "metadata": {"s3": {**S3["metadata"]["s3"], "immutability": {"mode": "governance", "retention_days": 7}}}}
+        plan = {"lock_days": lock_days, "expires_at": "2027-01-19T00:00:00+00:00"}
+        self.enterContext(patch.object(pve_backup, "_resolve_repository", lambda task: locked))
+        self.enterContext(patch.dict(pve_backup.REPOSITORIES, {"repo-s3": locked}))
+        self.enterContext(patch.object(pve_backup, "_resolve_immutability_plan", lambda task, repository: dict(plan)))
+        return plan
+
+    def _messages(self) -> list[str]:
+        return [str(update.get("message")) for update in self.progress if update.get("message")]
+
+    def test_a_backup_into_an_object_lock_repository_says_until_when_it_is_held(self):
+        plan = self._with_object_lock(8)
+        with self.assertLogs(pve_backup.logger, "INFO") as logs:
+            outcome = self.run_session(self._full_cluster())
+
+        line = "Object Lock (governance) holds this backup for 8 day(s), until 2027-01-19T00:00:00+00:00; it cannot be deleted before then"
+        messages = self._messages()
+        self.assertIn(line, messages)
+        summary = next(index for index, message in enumerate(messages) if "Proxmox VE backup of web completed" in message)
+        self.assertLess(messages.index(line), summary)
+        self.assertIn("Proxmox VE backup session task-1: Object Lock holds its data for 8 day(s), until 2027-01-19T00:00:00+00:00", "\n".join(logs.output))
+        self.assertEqual(outcome["immutability_generation"], plan)
+
+    def test_a_repository_without_a_lock_adds_no_lock_line(self):
+        plan = self._with_object_lock(0)
+        outcome = self.run_session(self._full_cluster())
+
+        self.assertFalse(any("Object Lock" in message for message in self._messages()))
+        self.assertEqual(outcome["immutability_generation"], plan)
+
+    def test_a_repository_the_catalog_does_not_hold_has_no_lock_plan(self):
+        outcome = self.run_session(self._full_cluster())
+
+        self.assertIsNone(outcome["immutability_generation"])
+        self.assertFalse(any("Object Lock" in message for message in self._messages()))
+
     def _saved_manifest(self) -> dict:
         # The manifest goes to the tool on its standard input: no manifest file is written into the session folder
         self.assertFalse((self.task_root / "manifest.json").exists())
@@ -1780,6 +1817,20 @@ class StoppedVmTests(SessionTests):
             ("task-0", BASE_UPID, "task-0"),
         )
         self.assertEqual(manifest["vm_config"]["guest_config"], "name: web\n")
+
+    def test_a_point_without_changes_in_an_object_lock_repository_says_until_when_it_is_held(self):
+        self.previous = _stopped_previous()
+        plan = self._with_object_lock(8)
+        with self.assertLogs(pve_backup.logger, "INFO") as logs:
+            outcome = self.run_session(self.stopped_cluster(), {"resolved_backup_type": "Incremental"})
+
+        self.assertTrue(outcome["unchanged"])
+        self.assertIn(
+            "Object Lock (governance) holds this backup for 8 day(s), until 2027-01-19T00:00:00+00:00; it cannot be deleted before then",
+            self._messages(),
+        )
+        self.assertIn("Proxmox VE backup session task-1: Object Lock holds its data for 8 day(s)", "\n".join(logs.output))
+        self.assertEqual(outcome["immutability_generation"], plan)
 
     def test_a_point_without_changes_whose_lock_fails_warns_once_with_its_code(self):
         self.previous = _stopped_previous()

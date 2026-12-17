@@ -1427,6 +1427,7 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                 f"vzdump reported errors although the backup of {vm_name} completed: {'; '.join(errors[:3])}",
                 log_level="warn",
             )
+        immutability_generation = _object_lock_plan(task, repository, emit)
         duration = time.time() - start_time
         summary = (
             f"Proxmox VE backup of {vm_name} completed: {registered['backup_mode']} backup of "
@@ -1438,11 +1439,6 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
         )
         logger.info("Session %s: %s", task_id, summary)
         emit("finalize", 98, summary)
-        immutability_generation = (
-            _resolve_immutability_plan(task, REPOSITORIES[str(repository.get("id") or "")])
-            if str(repository.get("id") or "") in REPOSITORIES
-            else None
-        )
         return {
             **registered,
             "operation": "backup",
@@ -1845,6 +1841,7 @@ def _unchanged_session(
         )
     )
     reported["session_lock"] = _lock_session(repository, task_root, emit, vm_name)
+    immutability_generation = _object_lock_plan(task, repository, emit)
     duration = time.time() - start_time
     summary = (
         f"Proxmox VE backup of {vm_name} completed: VM not run since its previous backup, restore point without "
@@ -1852,11 +1849,6 @@ def _unchanged_session(
     )
     logger.info("Session %s: %s", task.get("id"), summary)
     emit("finalize", 98, summary)
-    immutability_generation = (
-        _resolve_immutability_plan(task, REPOSITORIES[str(repository.get("id") or "")])
-        if str(repository.get("id") or "") in REPOSITORIES
-        else None
-    )
     return {
         **reported,
         "operation": "backup",
@@ -2035,6 +2027,28 @@ def _start(
         + (f", reading at most {limit} MiB/s, one disk at a time" if limit else ""),
     )
     return upid, task_id, offer
+
+
+def _object_lock_plan(task: dict[str, Any], repository: dict[str, Any], emit: Callable[..., None]) -> dict[str, Any] | None:
+    repository_id = str(repository.get("id") or "")
+    if repository_id not in REPOSITORIES:
+        return None
+    plan = _resolve_immutability_plan(task, REPOSITORIES[repository_id])
+    if plan and plan.get("lock_days"):
+        logger.info(
+            "Proxmox VE backup session %s: Object Lock holds its data for %s day(s), until %s",
+            task.get("id"),
+            plan.get("lock_days"),
+            plan.get("expires_at"),
+        )
+        mode = str((extract_s3_config(repository).get("immutability") or {}).get("mode") or "")
+        emit(
+            "finalize",
+            97,
+            f"Object Lock ({mode}) holds this backup for {plan.get('lock_days')} day(s), until "
+            f"{plan.get('expires_at')}; it cannot be deleted before then",
+        )
+    return plan
 
 
 def _lock_session(

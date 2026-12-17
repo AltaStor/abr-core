@@ -268,6 +268,9 @@ All notable changes to this project are documented in this file.
   the backup server was restarted, upgraded or killed in that wait, although the session followed its task again. The
   node helper of abr-pve-backup 1.0.22 keeps the run's secrets while the task runs, also without the server, so the task
   finds them once it gets the lock, and the session registers its restore point.
+- A Proxmox VE backup into an S3 repository with Object Lock did not say in its session log that the lock holds it. It
+  now names the lock mode, the days and the date before which the point cannot be deleted, in the session log and the
+  server log, as a Hyper-V backup does.
 - A request the server refused up front, such as a Proxmox VE node refusing the root password at `abr inventory add` or
   an in-place restore refused for room, left only "result=failed" in the server log. The audit line of a denied or
   failed request now ends with its HTTP status and cause as the CLI got them, credentials masked, at WARNING (a failed
