@@ -182,6 +182,23 @@ class RecycleBinTests(unittest.TestCase):
             chain_deletion.undelete_backup_chain(self.chain_id)
         self.assertEqual((caught.exception.status_code, caught.exception.code), (409, "backup_not_in_recycle_bin"))
 
+    def test_a_purge_the_storage_refuses_keeps_the_points_waiting_for_deletion(self) -> None:
+        self._keep(7)
+        chain_deletion.delete_backup_chain(self.chain_id)
+        self._backdate("full-1", "inc-1")
+
+        with patch.object(
+            point_storage, "_delete_backup_artifacts_from_point", return_value=point_storage.StorageRefusal("AccessDenied")
+        ), patch.object(chain_deletion, "describe_delete_failure", return_value=SimpleNamespace(message="denied")), self.assertLogs(
+            "python.srv.services.engine", "WARNING"
+        ) as logs:
+            self.assertEqual(chain_deletion.purge_recycle_bin(), 0)
+
+        self.assertEqual({BACKUPS[point]["status"] for point in ("full-1", "inc-1")}, {"deleting"})
+        self.assertIn("could not delete restore point(s) of backup chain", "\n".join(logs.output))
+        [session] = TASKS.values()
+        self.assertEqual((session["trigger"], session["status"]), ("recycle_bin", "failed"))
+
     def test_the_purge_deletes_only_what_is_due(self) -> None:
         self._keep(7)
         chain_deletion.delete_backup_chain(self.chain_id)

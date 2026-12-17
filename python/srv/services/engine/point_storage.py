@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,14 @@ from python.srv.services.engine import common, repository_records
 from python.srv.services.share_mount import mount_if_managed, unmounted_share_message
 
 LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class StorageRefusal:
+    reason: str
+
+    def __bool__(self) -> bool:
+        return False
 
 
 def _ensure_share_mounted(repository: dict[str, Any] | None) -> None:
@@ -146,7 +155,7 @@ def _path_is_within_repository(path: Path, storage_roots: list[Path], repository
     return owner_id is None or owner_id == repository_id
 
 
-def _delete_backup_artifacts_from_point(point: dict[str, Any]) -> bool:
+def _delete_backup_artifacts_from_point(point: dict[str, Any]) -> bool | StorageRefusal:
     artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
     point_repository_id = str(point.get("repository_id") or "")
     repository = REPOSITORIES.get(point_repository_id)
@@ -159,6 +168,7 @@ def _delete_backup_artifacts_from_point(point: dict[str, Any]) -> bool:
     manifest_abr_paths: set[str] = set()
     all_removed = True
     storage_refused = False
+    refusal = ""
 
     for key in ("backup_root", "manifest_path"):
         value = artifact.get(key)
@@ -190,7 +200,7 @@ def _delete_backup_artifacts_from_point(point: dict[str, Any]) -> bool:
             manifest_abr_paths.add(abr_path)
             try:
                 remove_disk_tool_backup(repository, abr_path, abr_backup_name, timeout=120)
-            except StorageToolError:
+            except StorageToolError as exc:
                 if _stored_backup_is_absent(repository, abr_path, abr_backup_name):
                     LOGGER.info(
                         "Backup artifact was already gone, counting it as deleted: point=%s path=%s name=%s",
@@ -201,6 +211,7 @@ def _delete_backup_artifacts_from_point(point: dict[str, Any]) -> bool:
                 else:
                     all_removed = False
                     storage_refused = True
+                    refusal = refusal or str(exc)
                     LOGGER.warning(
                         "Failed to delete remote backup artifact: point=%s path=%s name=%s",
                         point.get("id"),
@@ -214,7 +225,7 @@ def _delete_backup_artifacts_from_point(point: dict[str, Any]) -> bool:
             paths.append(Path(destination_path))
 
     if storage_refused and is_s3_repository(repository):
-        return False
+        return StorageRefusal(refusal)
 
     for abr_path in manifest_abr_paths:
         try:

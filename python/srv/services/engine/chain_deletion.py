@@ -21,6 +21,7 @@ from python.srv.core.mongo_db_wrapper import (
     persist_backup,
     persist_task,
 )
+from python.srv.core.s3_diagnosis import describe_delete_failure, tool_detail
 from python.srv.core.server_defaults import env_int
 from python.srv.core.storage_tool import (
     extract_s3_config,
@@ -341,6 +342,26 @@ def _unmark_for_deletion(point: dict[str, Any]) -> None:
         )
 
 
+def _storage_refusal_message(
+    backup_id: str, refusal: tuple[dict[str, Any], str], refused_points: list[str], kept_for_chain: list[str]
+) -> str:
+    point, reason = refusal
+    repository = REPOSITORIES.get(str(point.get("repository_id") or ""))
+    name = (repository or {}).get("name") or point.get("repository_name") or point.get("repository_id")
+    if isinstance(repository, dict) and is_s3_repository(repository):
+        cause = describe_delete_failure(extract_s3_config(repository), reason).message
+    else:
+        cause = tool_detail(reason) or "the storage gave no reason"
+    held = len(refused_points) + len(kept_for_chain)
+    return (
+        f"Repository {name} could not delete the data of {len(refused_points)} restore point(s): {cause.rstrip('.')}. "
+        f"Their data stays in the repository, and the {held} restore point(s) stay in the catalog marked for "
+        "deletion: they cannot be restored or used by a job. The server tries to delete them again every "
+        f"{env_int('BACKUPSERVER_DELETE_RETRY_SECONDS')} s; once the repository accepts the deletion, abr backup "
+        f"delete --id {backup_id} run again deletes them at once."
+    )
+
+
 def _deleting_point_message(point: dict[str, Any]) -> str:
     requested = point.get("deletion_requested_at")
     if not str(point.get("immutability_expires_at") or "").strip():
@@ -390,9 +411,12 @@ def retry_pending_deletions(now: datetime | None = None) -> int:
                     held.append(point_id)
                     break
                 try:
-                    if point_storage._delete_backup_artifacts_from_point(point):
+                    removal = point_storage._delete_backup_artifacts_from_point(point)
+                    if removal:
                         delete_backup(point_id)
-                    elif _point_repository_holds_immutable_backups(point):
+                    elif isinstance(removal, point_storage.StorageRefusal) or _point_repository_holds_immutable_backups(
+                        point
+                    ):
                         held.append(point_id)
                         break
                     else:
@@ -408,8 +432,7 @@ def retry_pending_deletions(now: datetime | None = None) -> int:
         removed += removed_here
         if removed_here:
             LOGGER.info(
-                "Removed %d restore point(s) of backup chain %s that were waiting for deletion: their Object Lock "
-                "has expired",
+                "Removed %d restore point(s) of backup chain %s that were waiting for deletion",
                 removed_here,
                 chain_id,
             )
@@ -578,6 +601,13 @@ def purge_recycle_bin(now: datetime | None = None) -> int:
             except Exception:
                 LOGGER.exception("The recycle bin could not delete restore point(s) of backup chain %s", chain_id)
                 continue
+        if not report.get("deleted"):
+            LOGGER.warning(
+                "The recycle bin could not delete restore point(s) of backup chain %s for good yet: %s",
+                chain_id,
+                report.get("message"),
+            )
+            continue
         purged += len(ids)
         LOGGER.info(
             "The recycle bin deleted %d restore point(s) of backup chain %s for good: %s",
@@ -652,6 +682,8 @@ def delete_backup_chain(
 
     artifacts_removed = True
     retained_points: list[str] = []
+    refused_points: list[str] = []
+    refusal: tuple[dict[str, Any], str] | None = None
 
     def _emit(progress: int, message: str) -> None:
         if progress_callback is not None:
@@ -673,15 +705,16 @@ def delete_backup_chain(
             point_id = str(point.get("id") or "")
             if held_point_id is not None:
                 LOGGER.info(
-                    "Keeping restore point %s: restore point %s, which needs it to restore, is still held "
-                    "under Object Lock",
+                    "Keeping restore point %s: restore point %s, which needs it to restore, keeps its data in "
+                    "the repository",
                     point_id,
                     held_point_id,
                 )
                 kept_for_chain.append(point_id)
                 continue
             _mark_for_deletion([point_id])
-            if point_storage._delete_backup_artifacts_from_point(point):
+            removal = point_storage._delete_backup_artifacts_from_point(point)
+            if removal:
                 delete_backup(point["id"])
                 deleted_points.append(point)
                 continue
@@ -696,6 +729,18 @@ def delete_backup_chain(
                 retained_points.append(point_id)
                 held_point_id = point_id
                 continue
+            if isinstance(removal, point_storage.StorageRefusal):
+                LOGGER.error(
+                    "The storage refused to delete the data of restore point %s; keeping it in the catalog marked "
+                    "for deletion: repository=%s: %s",
+                    point_id,
+                    point.get("repository_id"),
+                    tool_detail(removal.reason),
+                )
+                refused_points.append(point_id)
+                refusal = refusal or (point, removal.reason)
+                held_point_id = point_id
+                continue
             point_storage._delete_local_point_cache(point)
             delete_backup(point["id"])
 
@@ -703,8 +748,9 @@ def delete_backup_chain(
     if segment_id is None and len(points) == len(chains.get(backup_id) or []):
         _discard_chain_leftovers(points)
 
-    kept_points = len(retained_points) + len(kept_for_chain)
-    delete_after = _mark_for_deletion(retained_points + kept_for_chain) if retained_points else None
+    kept_points = len(retained_points) + len(refused_points) + len(kept_for_chain)
+    pending_points = retained_points + refused_points + kept_for_chain
+    delete_after = _mark_for_deletion(pending_points) if retained_points or refused_points else None
     _emit(100, f"Deleted {total_points - kept_points} of {total_points} restore point(s)")
     immutable_points = len(retained_points)
     result = {
@@ -721,10 +767,16 @@ def delete_backup_chain(
         if immutable_points:
             result["immutable_restore_points"] = immutable_points
             result["retained_restore_point_ids"] = retained_points
-            result["pending_deletion_restore_point_ids"] = retained_points + kept_for_chain
             result["delete_after"] = delete_after
+        if immutable_points or refused_points:
+            result["pending_deletion_restore_point_ids"] = pending_points
+        if refused_points:
+            result["refused_restore_point_ids"] = refused_points
         if kept_for_chain:
             result["kept_for_chain_restore_point_ids"] = kept_for_chain
+        if refusal is not None and not immutable_points:
+            result["message"] = _storage_refusal_message(backup_id, refusal, refused_points, kept_for_chain)
+            return result
         result["message"] = (
             (
                 f"{immutable_points} restore point(s) are still held under S3 Object Lock"

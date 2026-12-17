@@ -268,6 +268,12 @@ All notable changes to this project are documented in this file.
   the backup server was restarted, upgraded or killed in that wait, although the session followed its task again. The
   node helper of abr-pve-backup 1.0.22 keeps the run's secrets while the task runs, also without the server, so the task
   finds them once it gets the lock, and the session registers its restore point.
+- `abr backup delete` of a chain in an S3 repository that refused to delete its data (an access key the storage no
+  longer knows, a wrong secret key, a key without s3:DeleteObject, or a storage that did not answer) exited 0, removed
+  the chain from the catalog and said its files lay outside the repository, while every object stayed in the bucket.
+  The delete now fails naming what the storage refused, as `abr repo verify` does, and keeps the restore points in the
+  catalog marked for deletion: the server tries again every `BACKUPSERVER_DELETE_RETRY_SECONDS`, and running the
+  delete again once the storage accepts removes them at once.
 - A Proxmox VE backup or restore from an S3 repository whose access key the storage refused (disabled, deleted or
   rotated there) failed saying the node could not reach the repository, advised creating the bucket, and asked to
   remove by hand what the run had written, which was nothing. The session now names what the storage refused, as

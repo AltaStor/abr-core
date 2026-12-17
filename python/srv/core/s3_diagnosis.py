@@ -142,6 +142,22 @@ def describe_probe_failure(config: dict[str, Any], error: Any) -> S3Failure:
     )
 
 
+def describe_delete_failure(config: dict[str, Any], tool_text: Any) -> S3Failure:
+    failure = describe_s3_failure(config, tool_text)
+    detail = tool_detail(tool_text)
+    if failure.check != BUCKET_ACCESS or not _DENIED.search(detail) or _LOCKED.search(detail):
+        return failure
+    reply = ask_bucket(config)
+    if not isinstance(reply, S3Reply) or not 200 <= reply.status < 300:
+        return failure
+    refused = next(part for part in detail.split("; ") if _DENIED.search(part))
+    return S3Failure(
+        DELETE_PERMISSION,
+        f"The access key '{config.get('access_key') or ''}' may use S3 bucket '{_bucket(config)}' but not delete from "
+        f"it: {refused}. The key needs permission to delete objects (s3:DeleteObject).",
+    )
+
+
 def failure_from_text(config: dict[str, Any], text: str) -> S3Failure | None:
     if not text:
         return None
