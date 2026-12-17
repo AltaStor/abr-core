@@ -338,7 +338,10 @@ each disk, and the bridge and link state of each network adapter.
 
 Before anything is written the restore checks that the node is in the cluster and online, that it has a free kernel
 NBD device (the package gives each node 64, and a restore holds one while PVE copies a disk), that every target storage
-holds VM disks on that node and is active, and that every mapped bridge exists there. The node then opens the repository
+holds VM disks on that node and is active, and that every mapped bridge exists there. PVE does not list a bridge on
+which AltaStor's user (`abr@pve`) has no `SDN.Use`, so such a bridge is refused naming the right and its ACL path
+(`/sdn/zones/localnetwork/<bridge>`), not as a bridge the node lacks; when an inventory scan already missed it, the
+request is refused the same way instead of as a network not in the inventory. The node then opens the repository
 as the restore will, and a repository it cannot reach fails the session before an in-place restore stops the VM or a
 new VM is created. A restore that fails or is
 stopped removes the VM it had created; when PVE has removed that VM itself, the session says so, and it asks to remove
@@ -498,6 +501,7 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | `A VM named ... already exists in Proxmox VE (VM ... on node ...)` | Restore under another name with `--new-name`; the VM named stays as it is |
 | `Storage ... does not hold VM disks on node ...` | Restore to a storage that holds VM disks on that node and is enabled there |
 | `would land on bridge ..., which node ... does not have` | Map the adapter to a bridge of the target node with `--network-map` or `--nic-network`; an in-place restore takes no mapping, so add the bridge to the node or restore the VM as a new VM |
+| `would land on bridge ..., which AltaStor may not use: its Proxmox VE user ... has no SDN.Use on ...` or `Bridge ... is not in inventory ... because AltaStor may not use it` | A PVE ACL takes the bridge away from `abr@pve`: give it `SDN.Use` on that path (for example by removing the ACL entry that restricts it), then rescan the inventory, or map the adapter to another bridge |
 | `VM ... is not the VM this job backed up: its SMBIOS UUID is ...` | The job's VM was deleted and another created under its VMID; back the new VM up with a job of its own and remove it from this job |
 | `In-place recovery replaces VM ..., which is now named ...` | The VMID belongs to another VM now; restore as a new VM, or rename the VM back if it is the same one |
 | `the backup data is damaged: backup ... fails its CRC32C check` | The restore point's backup data is damaged on the repository; run `abr backup verify --id <chain>` to mark the damaged points, and restore from an earlier intact point |

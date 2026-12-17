@@ -364,3 +364,103 @@ class PveTargetNameTests(PvePreflightCase):
 
         self.assertEqual(raised.exception.code, "target_vm_exists")
         self.names.assert_not_called()
+
+
+class PveBridgeUseTests(PvePreflightCase):
+    SDN_MESSAGE = (
+        "Bridge internal is not in inventory pve-lab because AltaStor may not use it: its Proxmox VE user abr@pve "
+        "has no SDN.Use on /sdn/zones/localnetwork/internal, so Proxmox VE does not list the bridge to it. Give "
+        "abr@pve SDN.Use on /sdn/zones/localnetwork/internal in Proxmox VE and rescan the inventory, or map the "
+        "adapter to another bridge"
+    )
+
+    def setUp(self) -> None:
+        super().setUp()
+        manifest = {**MANIFEST, "vm_config": {**MANIFEST["vm_config"], "network_adapters": [{"label": "net0", "network": "cloudlan"}]}}
+        (self.folder / "rp-1.json").write_text(json.dumps(manifest), encoding="utf-8")
+        RESOURCES_BY_HV["inv-pve"][("host", "pve-01")]["payload"]["networks"] = ["cloudlan"]
+        refusal = patch(
+            "python.srv.services.engine.restore_start.cluster_bridge_use_refused",
+            return_value=("abr@pve", "/sdn/zones/localnetwork/internal"),
+        )
+        self.refusal = refusal.start()
+        self.addCleanup(refusal.stop)
+        room = patch("python.srv.services.engine.restore_start.storage_room", side_effect=answer(lvm(10 * GIB)))
+        room.start()
+        self.addCleanup(room.stop)
+
+    def restore(self, **mapping):
+        return restore_start.restore_start(
+            {
+                "restore_point_id": "rp-1",
+                "target": {"inventory_id": "inv-pve", "host_id": "pve-01", "datastore_id": "local-lvm", "vm_name": "app-01-restored"},
+                **mapping,
+            }
+        )
+
+    def refused(self, **mapping) -> ApiError:
+        with self.assertRaises(ApiError) as raised:
+            self.restore(**mapping)
+        return raised.exception
+
+    def test_a_bridge_hidden_for_want_of_sdn_use_is_named_with_the_user_and_the_acl_path(self) -> None:
+        manifest = json.loads((self.folder / "rp-1.json").read_text(encoding="utf-8"))
+        nic = restore_start.restore_targets._build_restore_source_vm(BACKUPS["rp-1"], manifest)["nics"][0]["id"]
+        mappings = (
+            {"network_map": {"cloudlan": "internal"}},
+            {"nic_network_map": {"net0": "internal"}},
+            {"network_mappings": [{"source_nic_id": nic, "target_network_id": "inv-pve::network::internal"}]},
+        )
+        for mapping in mappings:
+            with self.subTest(mapping=next(iter(mapping))):
+                error = self.refused(**mapping)
+
+                self.assertEqual((error.status_code, error.code), (404, "network_not_found"))
+                self.assertEqual(error.message, self.SDN_MESSAGE)
+                self.assertEqual(
+                    {key: error.details[key] for key in ("network", "user", "acl_path", "missing_privilege")},
+                    {
+                        "network": "internal",
+                        "user": "abr@pve",
+                        "acl_path": "/sdn/zones/localnetwork/internal",
+                        "missing_privilege": "SDN.Use",
+                    },
+                )
+                record, bridge = self.refusal.call_args.args
+                self.assertEqual((record["id"], bridge), ("inv-pve", "internal"))
+                self.assertEqual(TASKS, {})
+
+    def test_a_bridge_abr_may_use_but_the_cluster_lacks_keeps_the_not_found_answer(self) -> None:
+        self.refusal.return_value = None
+
+        error = self.refused(network_map={"cloudlan": "et-nosuch0"})
+
+        self.assertEqual((error.status_code, error.code), (404, "network_not_found"))
+        self.assertEqual(error.message, "Target network not found in inventory pve-lab: et-nosuch0")
+
+    def test_a_cluster_that_cannot_tell_the_permissions_keeps_the_not_found_answer(self) -> None:
+        self.refusal.side_effect = PveApiError("GET /access/permissions: 595 no route to host")
+
+        with self.assertLogs("python.srv.services.engine.restore_start", "WARNING") as logs:
+            error = self.refused(nic_network_map={"net0": "internal"})
+
+        self.assertEqual(error.message, "Target network not found in inventory pve-lab: internal")
+        self.assertIn("AltaStor's permissions on bridge internal of Proxmox VE inventory pve-lab could not be read", logs.output[0])
+
+    def test_a_bridge_the_scan_saw_is_not_asked_about(self) -> None:
+        result = self.restore(network_map={"cloudlan": "cloudlan"})
+
+        self.assertIn(result["id"], TASKS)
+        self.refusal.assert_not_called()
+
+    def test_a_vsphere_inventory_is_never_asked_for_proxmox_permissions(self) -> None:
+        HYPERVISORS["inv-vc"] = {"id": "inv-vc", "name": "vc-lab", "type": "vcenter", "kind": "vcenter"}
+
+        self.assertIsNone(restore_start.proxmox_bridge_use_refused("inv-vc", "internal"))
+        self.refusal.assert_not_called()
+
+    def test_a_network_off_the_selected_node_keeps_its_own_answer(self) -> None:
+        error = restore_start.ApiError(404, "network_not_found", "Target network is not available on the selected host", {"network": "internal"})
+
+        self.assertIs(restore_start._hidden_bridge_refusal("inv-pve", error), error)
+        self.refusal.assert_not_called()

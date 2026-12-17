@@ -951,16 +951,26 @@ def _check_bridges(cluster: PveNode, node: str, adapters: list[dict[str, Any]], 
     bridges = set(cluster.bridges(node))
     known = ", ".join(sorted(bridges)) or "its bridges"
     for adapter in adapters:
-        if adapter["target_network"] and adapter["target_network"] not in bridges:
-            fix = (
-                f"add the bridge to the node, or restore the VM as a new VM and map the adapter to one of {known}"
-                if in_place
-                else f"map it to one of {known}"
-            )
+        bridge = adapter["target_network"]
+        if not bridge or bridge in bridges:
+            continue
+        other = (
+            f"restore the VM as a new VM and map the adapter to one of {known}"
+            if in_place
+            else f"map it to one of {known}"
+        )
+        refused = cluster.bridge_use_refused(bridge)
+        if refused is not None:
+            user, path = refused
             raise PveRestoreError(
-                f"Network adapter {adapter['label']} would land on bridge {adapter['target_network']}, which node "
-                f"{node} does not have; {fix}"
+                f"Network adapter {adapter['label']} would land on bridge {bridge}, which AltaStor may not use: its "
+                f"Proxmox VE user {user} has no SDN.Use on {path}, so node {node} does not list the bridge to it "
+                f"either. Give {user} SDN.Use on {path} in Proxmox VE, or {other}"
             )
+        fix = f"add the bridge to the node, or {other}" if in_place else other
+        raise PveRestoreError(
+            f"Network adapter {adapter['label']} would land on bridge {bridge}, which node {node} does not have; {fix}"
+        )
 
 
 def _find_unrecorded(

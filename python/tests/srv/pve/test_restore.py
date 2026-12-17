@@ -617,6 +617,7 @@ class FakeCluster:
         self.taken: list[str] = []
         self.storages = {"local-lvm": {"storage": "local-lvm", "active": 1}, "local-zfs": {"active": 1}}
         self.node_bridges = ["vmbr0", "vmbr1"]
+        self.hidden_bridges: dict[str, str] = {}
         self.state = "running"
         self.config = dict(CONFIG)
         self.config_after_start: dict | None = None
@@ -657,6 +658,11 @@ class FakeCluster:
 
     def bridges(self, node):
         return list(self.node_bridges)
+
+    def bridge_use_refused(self, bridge):
+        if bridge in self.hidden_bridges:
+            return self.hidden_bridges[bridge], f"/sdn/zones/localnetwork/{bridge}"
+        return None
 
     def locate_vm(self, vmid):
         return dict(self.located)
@@ -1306,6 +1312,38 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(cluster.api.started, [])
         self.assertEqual(cluster.puts, [])
         self.assertEqual(cluster.state, "running")
+
+    def test_an_in_place_restore_onto_a_bridge_abr_may_not_use_names_the_missing_right(self):
+        cluster = FakeCluster()
+        cluster.node_bridges = ["vmbr0"]
+        cluster.hidden_bridges = {"vmbr1": "abr@pve"}
+
+        with self.assertRaises(PveRestoreError) as raised:
+            self.run_session(cluster, {"restore_mode": "in_place", "force": True, "power_on": True})
+
+        self.assertEqual(
+            str(raised.exception),
+            "Network adapter net1 would land on bridge vmbr1, which AltaStor may not use: its Proxmox VE user abr@pve "
+            f"has no SDN.Use on /sdn/zones/localnetwork/vmbr1, so node {NODE} does not list the bridge to it either. "
+            "Give abr@pve SDN.Use on /sdn/zones/localnetwork/vmbr1 in Proxmox VE, or restore the VM as a new VM and "
+            "map the adapter to one of vmbr0",
+        )
+        self.assertEqual(cluster.api.started, [])
+        self.assertEqual(cluster.state, "running")
+
+    def test_a_new_vm_on_a_bridge_abr_may_not_use_is_refused_naming_the_right_and_creates_nothing(self):
+        cluster = FakeCluster()
+        cluster.node_bridges = ["vmbr0"]
+        cluster.hidden_bridges = {"vmbr1": "abr@pve"}
+
+        with self.assertRaises(PveRestoreError) as raised:
+            self.run_session(cluster)
+
+        message = str(raised.exception)
+        self.assertIn("which AltaStor may not use: its Proxmox VE user abr@pve has no SDN.Use", message)
+        self.assertTrue(message.endswith("or map it to one of vmbr0"), message)
+        self.assertNotIn("does not have", message)
+        self.assertEqual(cluster.api.started, [])
 
     def test_the_node_checks_the_repository_without_the_encryption_key(self):
         cluster = FakeCluster()

@@ -493,6 +493,27 @@ class NodeTests(unittest.TestCase):
             self.assertEqual((vm["name"], vm["unused_volumes"][0]["capacity_bytes"]), ("uefi-vm", None))
         self.assertIn("Could not list the volumes of VM 9002 on storage local-lvm", "\n".join(logs.output))
 
+    def _permissions(self, answer):
+        fake = _cluster()
+        fake.routes[("GET", "/access/permissions")] = answer
+        return self.node(fake), fake
+
+    def test_a_bridge_the_token_may_not_use_is_told_apart_from_one_it_may(self):
+        path = "/sdn/zones/localnetwork/vmbr2"
+        refused, fake = self._permissions({"data": {path: {}}})
+        allowed, _ = self._permissions({"data": {path: {"SDN.Use": 1, "SDN.Audit": 1}}})
+
+        self.assertEqual(refused.bridge_use_refused("vmbr2"), ("abr@pve", path))
+        self.assertIsNone(allowed.bridge_use_refused("vmbr2"))
+        asked = [request for request in fake.requests if request.url.path.endswith("/access/permissions")]
+        self.assertEqual([request.url.params.get("path") for request in asked], [path])
+
+    def test_unreadable_permissions_leave_the_bridge_as_missing(self):
+        node, _ = self._permissions(None)
+
+        with self.assertLogs("python.srv.plugins.pve.pve", "WARNING"):
+            self.assertIsNone(node.bridge_use_refused("vmbr2"))
+
     def test_a_vm_tells_its_guest_agent_setting_and_pool(self):
         fake = _cluster()
         listed = next(item for item in fake.routes[("GET", "/cluster/resources")]["data"] if item.get("vmid") == 9002)

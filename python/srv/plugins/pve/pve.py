@@ -109,6 +109,14 @@ def cluster_vms_named(record: Mapping[str, Any], name: str) -> list[dict[str, st
         cluster.disconnect()
 
 
+def cluster_bridge_use_refused(record: Mapping[str, Any], bridge: str) -> tuple[str, str] | None:
+    cluster = _quick_cluster(record)
+    try:
+        return cluster.bridge_use_refused(bridge)
+    finally:
+        cluster.disconnect()
+
+
 def storage_room(
     record: Mapping[str, Any], node: str, vm_id: str | None = None
 ) -> tuple[str, dict[str, dict[str, Any]], dict[str, str]]:
@@ -657,6 +665,18 @@ class PveNode(Hypervisor):
             logger.warning("Could not list the bridges of node %s: %s", node, exc)
             return []
         return sorted(str(row.get("iface")) for row in rows if row.get("iface"))
+
+    def bridge_use_refused(self, bridge: str) -> tuple[str, str] | None:
+        path = f"/sdn/zones/localnetwork/{bridge}"
+        try:
+            answer = self.api.request("GET", "/access/permissions", {"path": path}).get("data") or {}
+        except PveApiError as exc:
+            logger.warning("Could not read AltaStor's permissions on %s: %s", path, exc)
+            return None
+        privileges = answer.get(path) if isinstance(answer, Mapping) else None
+        if isinstance(privileges, Mapping) and privileges.get("SDN.Use"):
+            return None
+        return self.access.token_id.split("!", 1)[0], path
 
     def image_storages(self, node: str) -> dict[str, dict[str, Any]]:
         """The enabled storages of a node that hold VM disks, by name, with whether they are active and their room."""

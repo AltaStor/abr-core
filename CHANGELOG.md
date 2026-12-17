@@ -268,6 +268,9 @@ All notable changes to this project are documented in this file.
   the backup server was restarted, upgraded or killed in that wait, although the session followed its task again. The
   node helper of abr-pve-backup 1.0.22 keeps the run's secrets while the task runs, also without the server, so the task
   finds them once it gets the lock, and the session registers its restore point.
+- A Proxmox VE restore onto a bridge on which AltaStor's PVE user had no `SDN.Use` was refused saying the node did not
+  have the bridge, or, after a rescan, that the network was not in the inventory: PVE hides such a bridge from the
+  user. The refusal now names the missing `SDN.Use`, the user and the bridge's ACL path.
 - Proxmox VE discovery left a VM's CD-ROM drives and unused volumes out of its record, so `abr inventory list-vms`
   did not show that a VM had an unused volume, whose data no backup holds. `proxmox.cdrom_drives` (with the ISO or
   `none`) and `proxmox.unused_volumes` (with the storage and size) now list them, each marked as not backed up. The

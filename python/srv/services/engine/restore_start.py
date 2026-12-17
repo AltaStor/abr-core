@@ -17,6 +17,7 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.core.utils import utc_now
 from python.srv.plugins.pve.pve import (
+    cluster_bridge_use_refused,
     cluster_vms_named,
     room_shortfalls,
     shortfall_text,
@@ -121,6 +122,47 @@ def _proxmox_storage_room(
         error or _no_answer(),
     )
     return None
+
+
+def proxmox_bridge_use_refused(inventory_id: str, bridge: str) -> tuple[str, str] | None:
+    inventory = HYPERVISORS.get(str(inventory_id or "")) or {}
+    if str(inventory.get("kind") or "") != "proxmox-ve" or not bridge:
+        return None
+    refused, error = _read_proxmox(
+        inventory, "pve-bridge-use", lambda record: cluster_bridge_use_refused(record, bridge)
+    )
+    if refused is None and error != "":
+        LOGGER.warning(
+            "AltaStor's permissions on bridge %s of Proxmox VE inventory %s could not be read (%s)",
+            bridge,
+            inventory.get("name") or inventory_id,
+            error or _no_answer(),
+        )
+    return refused
+
+
+def _hidden_bridge_refusal(inventory_id: str, error: ApiError) -> ApiError:
+    if error.code != "network_not_found" or not error.message.startswith("Target network not found"):
+        return error
+    network = str(error.details.get("network") or error.details.get("target_network_id") or "")
+    bridge = network.split("::network::", 1)[-1]
+    refused = proxmox_bridge_use_refused(inventory_id, bridge)
+    if refused is None:
+        return error
+    user, acl_path = refused
+    return api_error(
+        404,
+        "network_not_found",
+        f"Bridge {bridge} is not in inventory {restore_targets._inventory_label(inventory_id)} because AltaStor may "
+        f"not use it: its Proxmox VE user {user} has no SDN.Use on {acl_path}, so Proxmox VE does not list the bridge "
+        f"to it. Give {user} SDN.Use on {acl_path} in Proxmox VE and rescan the inventory, or map the adapter to "
+        "another bridge",
+        inventory_id=inventory_id,
+        network=bridge,
+        user=user,
+        acl_path=acl_path,
+        missing_privilege="SDN.Use",
+    )
 
 
 def _ensure_proxmox_name_free(inventory: dict[str, Any], vm_name: str) -> bool:
@@ -492,23 +534,26 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
         "invalid_restore",
         "In-place restore keeps every network adapter on its own network and cannot take a network mapping",
     )
-    requested_network_mappings = [
-        *(request.get("network_mappings") if isinstance(request.get("network_mappings"), list) else []),
-        *restore_request._resolve_restore_nic_network_mappings(
-            source_vm,
-            inventory_id=str(target_inventory["id"]),
+    try:
+        requested_network_mappings = [
+            *(request.get("network_mappings") if isinstance(request.get("network_mappings"), list) else []),
+            *restore_request._resolve_restore_nic_network_mappings(
+                source_vm,
+                inventory_id=str(target_inventory["id"]),
+                host=host,
+                requested=request.get("nic_network_map"),
+            ),
+        ]
+        network_map, network_adapter_map = restore_request._resolve_restore_network_selection(
+            point=point,
+            manifest=manifest,
+            target_inventory_id=str(target_inventory["id"]),
+            mappings=requested_network_mappings,
+            legacy_network_map=request.get("legacy_network_map"),
             host=host,
-            requested=request.get("nic_network_map"),
-        ),
-    ]
-    network_map, network_adapter_map = restore_request._resolve_restore_network_selection(
-        point=point,
-        manifest=manifest,
-        target_inventory_id=str(target_inventory["id"]),
-        mappings=requested_network_mappings,
-        legacy_network_map=request.get("legacy_network_map"),
-        host=host,
-    )
+        )
+    except ApiError as exc:
+        raise _hidden_bridge_refusal(str(target_inventory["id"]), exc) from None
 
     preserve_firmware_raw = request.get("preserve_firmware")
     if preserve_firmware_raw is None:
