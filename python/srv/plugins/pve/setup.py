@@ -255,10 +255,49 @@ def install_failure(node: str, version: str, exc: NodeHelperError) -> str:
     return f"{failed}: {exc}"
 
 
-def ensure_package(shell: NodeShell, node: str, package: Path | None, progress: Progress | None = None) -> str:
+def helper_mismatch(node: str, helper: str, package: str) -> str | None:
+    """What to warn of when the node helper in /etc/pve and the package on a node come from different builds, whose
+    versions then differ. The helper serves every node of the cluster and is replaced only by a newer one, so one that
+    another appliance of a newer build put there stays."""
+    if not helper or not package or helper == package:
+        return None
+    if version_key(helper) > version_key(package):
+        cause = (
+            "AltaStor keeps a newer helper there, as another appliance with a newer build may have put it, and runs "
+            "with it as it is. An appliance with that build installs its package on the node"
+        )
+    else:
+        cause = (
+            "This appliance has no newer helper to put in its place and runs with it as it is. An appliance with the "
+            "package's build replaces it"
+        )
+    return (
+        f"Node {node} has {PACKAGE} {package}, but the node helper in {HELPER_PATH}, which serves the whole cluster, "
+        f"is {helper}, of another build. {cause}"
+    )
+
+
+def ensure_package(
+    shell: NodeShell,
+    node: str,
+    package: Path | None,
+    progress: Progress | None = None,
+    warn: Progress | None = None,
+) -> str:
     """Installs the package through the node helper on a node that lacks it or has an older one, with apt so that its
-    dependencies come from the node's Debian repositories; returns the version the node has."""
+    dependencies come from the node's Debian repositories; returns the version the node has. A helper in /etc/pve of
+    another build than that version is passed to warn."""
     state = ensure_helper(shell, package)
+    version = _install_package(shell, node, package, state, progress)
+    mismatch = helper_mismatch(node, str(state.get("helper") or ""), version)
+    if mismatch and warn is not None:
+        warn(mismatch)
+    return version
+
+
+def _install_package(
+    shell: NodeShell, node: str, package: Path | None, state: Mapping[str, Any], progress: Progress | None
+) -> str:
     # A helper older than the package's names no architecture, and ensure_helper has just replaced such a one.
     architecture = str(state.get("architecture") or "")
     offered = package
@@ -780,7 +819,7 @@ def _set_up(
                 # Before the install, which may fail half done.
                 if not shell.helper.version().get("package"):
                     made.packages.append(node)
-                versions[node["name"]] = ensure_package(shell, node["name"], package, progress)
+                versions[node["name"]] = ensure_package(shell, node["name"], package, progress, warnings.append)
         except SshError as exc:
             raise PveSetupError(f"Node {node['name']} at {node['address']}: {exc}") from exc
     for change in _ensure_storage(first, made):

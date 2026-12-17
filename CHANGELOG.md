@@ -255,6 +255,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A Proxmox VE node helper in `/etc/pve` of another build than the abr-pve-backup package on the node, as a newer one
+  that another appliance put there and that stays, was used by backups and restores without any notice. A backup or a
+  restore now warns of it in its session before the run (code `helper_mismatch`), with the helper's version and the
+  package's, and goes on with the helper as it is; a setup writes the warning to the server's log.
 - When one disk of a Proxmox VE VM failed, the backup's error named every disk not yet backed up as failed with that
   disk's cause, also disks whose backup had not started, and the session had no warning. With abr-pve-backup 1.0.23 the
   error names only the disks that failed themselves, and each disk stopped or not started because of them is a warning

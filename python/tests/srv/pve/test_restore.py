@@ -685,7 +685,9 @@ class SessionTests(unittest.TestCase):
             self.addCleanup(table.clear)
         self.progress: list[dict] = []
         self.rescans: list[str] = []
-        self.enterContext(patch.object(pve_restore, "ensure_package", lambda shell, node, package, progress: "0.1.1"))
+        self.enterContext(
+            patch.object(pve_restore, "ensure_package", lambda shell, node, package, progress, warn=None: "0.1.1")
+        )
         self.enterContext(patch.object(pve_restore, "package_path", lambda: None))
         self.enterContext(patch.object(pve_restore.time, "sleep", lambda seconds: None))
         self.enterContext(

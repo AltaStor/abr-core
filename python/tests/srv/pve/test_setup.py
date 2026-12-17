@@ -19,6 +19,7 @@ from python.srv.plugins.pve.setup import (
     PveSetupError,
     authorized_key_line,
     ensure_package,
+    helper_mismatch,
     install_failure,
     known_host_keys,
     package_architecture,
@@ -373,10 +374,10 @@ class SetupTests(unittest.TestCase):
         """Installs the package on the first node as the setup does, and fails on the second."""
         install = setup.ensure_package
 
-        def ensuring(shell, node, package, progress=None):
+        def ensuring(shell, node, package, progress=None, warn=None):
             if node == "node2":
                 raise PveSetupError(message)
-            return install(shell, node, package, progress)
+            return install(shell, node, package, progress, warn)
 
         self.enterContext(patch.object(setup, "ensure_package", ensuring))
 
@@ -660,6 +661,31 @@ class SetupTests(unittest.TestCase):
         self.assertFalse([words for words in self.cluster.helper_calls if words[0] in ("install-package", "update-helper")])
         self.assertEqual((self.root / "etc/pve/priv/abr-node-helper").read_bytes(), helper_text("0.3.0"))
 
+    def test_a_newer_helper_of_another_build_stays_and_is_warned_of(self):
+        # Another appliance with a newer build put its helper in /etc/pve; the node still has this one's package.
+        self.cluster.installed = "0.2.0"
+        (self.root / "etc/pve/priv/abr-node-helper").write_bytes(helper_text("0.3.0"))
+        warnings: list[str] = []
+        with NodeShell("127.0.0.1", port=self.node.port, password="root-password") as shell:
+            self.assertEqual(ensure_package(shell, "node1", self.package, warn=warnings.append), "0.2.0")
+        self.assertEqual((self.root / "etc/pve/priv/abr-node-helper").read_bytes(), helper_text("0.3.0"))
+        self.assertEqual(warnings, [helper_mismatch("node1", "0.3.0", "0.2.0")])
+
+    def test_a_helper_and_a_package_of_one_build_give_no_warning(self):
+        self.cluster.installed = "0.1.0"
+        (self.root / "etc/pve/priv/abr-node-helper").write_bytes(helper_text("0.1.0"))
+        warnings: list[str] = []
+        with NodeShell("127.0.0.1", port=self.node.port, password="root-password") as shell:
+            self.assertEqual(ensure_package(shell, "node1", self.package, warn=warnings.append), "0.2.0")
+        self.assertEqual(warnings, [])
+
+    def test_a_setup_names_a_newer_helper_it_keeps_on_each_node(self):
+        (self.root / "etc/pve/priv/abr-node-helper").write_bytes(helper_text("0.3.0"))
+        result, _messages = self.set_up()
+        self.assertEqual(
+            result["warnings"], [helper_mismatch("node1", "0.3.0", "0.2.0"), helper_mismatch("node2", "0.3.0", "0.2.0")]
+        )
+
     def test_a_newer_package_brings_its_helper_to_the_cluster(self):
         self.cluster.installed = "0.1.0"
         (self.root / "etc/pve/priv/abr-node-helper").write_bytes(helper_text("0.1.0"))
@@ -861,6 +887,30 @@ class ApiPortTests(unittest.TestCase):
             "No node of the PVE cluster answers on port 8006 (192.0.2.10: timed out; 192.0.2.11: connection refused); "
             "nothing on the cluster was changed",
         )
+
+
+class HelperMismatchTests(unittest.TestCase):
+    def test_a_newer_helper_is_named_beside_the_package_with_where_it_may_come_from(self):
+        self.assertEqual(
+            helper_mismatch("pve1", "1.0.24+60.gabcdef0", "1.0.20+50.g8c4eddd"),
+            "Node pve1 has abr-pve-backup 1.0.20+50.g8c4eddd, but the node helper in /etc/pve/priv/abr-node-helper, "
+            "which serves the whole cluster, is 1.0.24+60.gabcdef0, of another build. AltaStor keeps a newer helper "
+            "there, as another appliance with a newer build may have put it, and runs with it as it is. An appliance "
+            "with that build installs its package on the node",
+        )
+
+    def test_an_older_helper_is_named_beside_the_package_with_what_replaces_it(self):
+        self.assertEqual(
+            helper_mismatch("pve1", "1.0.20+50.g8c4eddd", "1.0.24+60.gabcdef0"),
+            "Node pve1 has abr-pve-backup 1.0.24+60.gabcdef0, but the node helper in /etc/pve/priv/abr-node-helper, "
+            "which serves the whole cluster, is 1.0.20+50.g8c4eddd, of another build. This appliance has no newer "
+            "helper to put in its place and runs with it as it is. An appliance with the package's build replaces it",
+        )
+
+    def test_one_build_or_an_unknown_version_gives_no_warning(self):
+        self.assertIsNone(helper_mismatch("pve1", "1.0.20+50.g8c4eddd", "1.0.20+50.g8c4eddd"))
+        self.assertIsNone(helper_mismatch("pve1", "1.0.20+50.g8c4eddd", ""))
+        self.assertIsNone(helper_mismatch("pve1", "", "1.0.20+50.g8c4eddd"))
 
 
 class LineTests(unittest.TestCase):

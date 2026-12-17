@@ -1893,7 +1893,19 @@ def _start(
     returns the task's UPID, the run ID and the offer, which the caller closes when the task has ended."""
     task_id = str(task.get("id") or "")
     parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
-    version = ensure_package(shell, node, package_path(), lambda message: emit("prepare", 9, message))
+    version = ensure_package(
+        shell,
+        node,
+        package_path(),
+        lambda message: emit("prepare", 9, message),
+        lambda message: emit(
+            "prepare",
+            9,
+            message,
+            log_level="warn",
+            warning={"code": "helper_mismatch", "message": message, "vm_name": vm_name},
+        ),
+    )
     emit(
         "prepare",
         10,

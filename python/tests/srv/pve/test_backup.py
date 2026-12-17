@@ -748,7 +748,7 @@ class SessionTests(unittest.TestCase):
                 "_previous_manifest",
                 lambda **kw: ({"id": "point-previous", "repository_id": "repo-s3"} if self.previous else None, self.previous),
             ),
-            ("ensure_package", lambda shell, node, package, progress: "0.1.0"),
+            ("ensure_package", lambda shell, node, package, progress, warn=None: "0.1.0"),
             ("package_path", lambda: None),
             ("make_durable", lambda *args, **kw: None),
             ("_discard_session", lambda *args: self.discarded.append(args) or ([], "")),
@@ -1018,6 +1018,27 @@ class SessionTests(unittest.TestCase):
         )
         reached = next(update["progress"] for update in self.progress if update.get("message") == "drive-scsi0: 50%")
         self.assertEqual({update["progress"] for update in warned}, {reached})
+
+    def test_a_node_helper_of_another_build_is_a_warning_of_the_session(self):
+        mismatch = "Node pve1 has abr-pve-backup 0.1.0, but the node helper ... is 0.2.0, of another build"
+
+        def ensuring(shell, node, package, progress, warn=None):
+            warn(mismatch)
+            return "0.1.0"
+
+        disks = {disk: ("new", "new", "full") for disk in ("scsi0", "efidisk0", "tpmstate0")}
+        cluster = FakeCluster(_result(disks))
+        with (
+            patch.object(pve_backup, "ensure_package", ensuring),
+            self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING"),
+        ):
+            outcome = self.run_session(cluster)
+        # The first warning of the session, before the run: the VM's own, such as a crash consistent backup, follow.
+        warned = [update for update in self.progress if update.get("log_level") == "warn"]
+        self.assertEqual(warned[0]["warning"], {"code": "helper_mismatch", "message": mismatch, "vm_name": "web"})
+        self.assertEqual(warned[0]["stage"], "prepare")
+        self.assertEqual(outcome["warnings"][0], mismatch)
+        self.assertIn("/run/abr/backup-9002.json", cluster.shell_.written)
 
     def test_a_stopped_session_does_not_warn_of_its_disks(self):
         cluster = self.failed_disk_cluster()

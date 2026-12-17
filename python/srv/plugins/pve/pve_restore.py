@@ -1187,7 +1187,19 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
             offer: SecretsOffer | None = None
             try:
                 if resumed is None:
-                    version = ensure_package(shell, node, package_path(), lambda message: emit("prepare", 10, message))
+                    version = ensure_package(
+                        shell,
+                        node,
+                        package_path(),
+                        lambda message: emit("prepare", 10, message),
+                        lambda message: emit(
+                            "prepare",
+                            10,
+                            message,
+                            log_level="warn",
+                            warning={"code": "helper_mismatch", "message": message, "vm_name": target_name},
+                        ),
+                    )
                     emit("prepare", 11, f"Node {node} has abr-pve-backup {version}")
                     _check_nbd_devices(shell, node)
                     run_repository, secrets = node_repository(repository, common_path, node_address)

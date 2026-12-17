@@ -145,6 +145,12 @@ the one in `/etc/pve` and replaces an older one; a command already running keeps
 cluster's quorum, like every write to `/etc/pve`. The previous helper stays as `abr-node-helper.previous`. If the
 helper cannot be used, setting the cluster up again with `abr inventory edit --password` writes it anew.
 
+A newer helper stays, since another appliance with a newer build may have put it there for its own sessions. The helper
+and the package come from one build when their versions are the same. When they differ on a node, a backup or a restore
+there warns of it in its session before the run, with code `helper_mismatch`, names both versions and goes on with the
+helper as it is; a setup writes the same warning to the server's log. An appliance with the helper's build installs its
+package on the node, and one with the package's build replaces an older helper.
+
 **Logging.** Every request the helper grants or refuses is logged on the node: `journalctl -t abr-node-helper`.
 
 **Limits.** Root on a node can read anything there, the secrets of a running backup included, since the tools need
