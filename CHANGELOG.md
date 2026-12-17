@@ -268,6 +268,10 @@ All notable changes to this project are documented in this file.
   the backup server was restarted, upgraded or killed in that wait, although the session followed its task again. The
   node helper of abr-pve-backup 1.0.22 keeps the run's secrets while the task runs, also without the server, so the task
   finds them once it gets the lock, and the session registers its restore point.
+- A request the server refused up front, such as a Proxmox VE node refusing the root password at `abr inventory add` or
+  an in-place restore refused for room, left only "result=failed" in the server log. The audit line of a denied or
+  failed request now ends with its HTTP status and cause as the CLI got them, credentials masked, at WARNING (a failed
+  read stays INFO). A refused SSH login reads "refused this password (Authentication failed)".
 - `abr restore start` could not leave a restored VM's network adapters disconnected, though the API can
   (`connect_nics: false`). `--disconnect-nics` does so for a restore as a new VM on vSphere, Hyper-V and Proxmox VE, for a
   copy restored beside a source VM that still runs.

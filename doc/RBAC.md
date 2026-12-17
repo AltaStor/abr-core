@@ -287,6 +287,10 @@ Records are stored in the catalog's `audit` collection (in memory when the
 server runs without MongoDB), and each one is also written as a line to the
 server log. Read them with `abr audit list`, `GET /api/v1/audit`, or the Web
 UI's Logs page; the `audit.view` function (Administrator, Auditor) is needed.
+The line of a denied or failed request ends with its HTTP status and cause, as
+the CLI or the Web UI got them (`status=422 error=inventory_unreachable:
+root@pve1:22 refused this password (Authentication failed)`), with credentials
+masked. It is a WARNING, except a failed read, which stays an INFO.
 
 ## Adding a function
 
