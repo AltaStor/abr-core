@@ -5,11 +5,11 @@
 # drive letter, Cluster Shared Volumes) and how much room each has, the
 # virtual switches adapters can connect to, and the VMs already here.
 $vmHost = Get-VMHost
-$volumes = @(Get-Volume -ErrorAction SilentlyContinue |
-    Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } | ForEach-Object {
+$volumes = @(Get-CimInstance Win32_Volume -Filter 'DriveType=3' -ErrorAction SilentlyContinue |
+    Where-Object { $_.DriveLetter } | ForEach-Object {
         [pscustomobject]@{
-            name = "$($_.DriveLetter):"; path = "$($_.DriveLetter):\"
-            capacity = [int64]$_.Size; free = [int64]$_.SizeRemaining; shared = $false
+            name = "$($_.DriveLetter)"; path = "$($_.DriveLetter)\"
+            capacity = [int64]$_.Capacity; free = [int64]$_.FreeSpace; shared = $false
         }
     })
 if (Get-Command Get-ClusterSharedVolume -ErrorAction SilentlyContinue) {

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Norvitex OU (AltaStor.com)
 
-$local = @(Get-Volume -ErrorAction SilentlyContinue |
-    ? { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } | % {
+$local = @(Get-CimInstance Win32_Volume -Filter 'DriveType=3' -ErrorAction SilentlyContinue |
+    ? { $_.DriveLetter } | % {
     [pscustomobject]@{
-        name = "$($_.DriveLetter):"; path = "$($_.DriveLetter):\"
-        capacity = $_.Size; free = $_.SizeRemaining; shared = $false
+        name = "$($_.DriveLetter)"; path = "$($_.DriveLetter)\"
+        capacity = $_.Capacity; free = $_.FreeSpace; shared = $false
     }
 })
 

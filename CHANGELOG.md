@@ -324,7 +324,9 @@ All notable changes to this project are documented in this file.
   datastore of all nodes with one node's free space, so a nearly full volume of the chosen node could be shown as
   free and a restore to it failed only on the host. Such a volume is now a datastore of each node, with its own free
   space and an ID naming the node; the volume the nodes share stays one datastore. The same holds for a storage each
-  Proxmox VE node has of its own. A datastore given by name or by its former ID is the one of the target host.
+  Proxmox VE node has of its own. A datastore given by name or by its former ID is the one of the target host. A
+  Hyper-V node's volumes are read as the node mounts them: the cluster-wide volume list also holds the other nodes'
+  disks under the same letters, which gave one node another node's free space and capacity.
 - Ctrl+C on a running `abr` command printed a Python traceback. It now prints one line saying what was stopped: a
   download says it wrote nothing or that its output is incomplete, a command following a session names it and how to
   stop it on the server. The exit status stays that of SIGINT (130).
