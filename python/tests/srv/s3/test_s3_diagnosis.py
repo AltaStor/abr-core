@@ -23,6 +23,7 @@ from python.srv.core.s3_diagnosis import (
     describe_s3_failure,
     signed_list_request,
     tool_detail,
+    without_create_hint,
 )
 from python.srv.core.storage_tool import ProbeStepError, StorageToolError
 
@@ -133,6 +134,20 @@ class ToolTextTests(unittest.TestCase):
 
         self.assertEqual(failure.check, CONNECTIVITY)
         self.assertIn("Timeout was reached", failure.message)
+
+
+class CreateHintTests(unittest.TestCase):
+    def test_the_tools_advice_to_create_the_bucket_is_taken_out_and_the_rest_kept(self):
+        self.assertEqual(
+            without_create_hint(
+                "S3 bucket 'b' is not accessible at endpoint http://s3:9000: No response body.. Create the bucket or "
+                "enable bucket auto-creation.; Failed to initialize backup manager!"
+            ),
+            "S3 bucket 'b' is not accessible at endpoint http://s3:9000: No response body.; Failed to initialize backup "
+            "manager!",
+        )
+        self.assertEqual(without_create_hint("curlCode: 7, Couldn't connect to server"), "curlCode: 7, Couldn't connect to server")
+        self.assertEqual(without_create_hint(None), "")
 
 
 class ServerAnswerTests(unittest.TestCase):

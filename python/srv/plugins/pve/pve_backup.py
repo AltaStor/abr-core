@@ -38,6 +38,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from ...core.credential_encryption import decrypt_secret, is_encrypted
+from ...core.s3_diagnosis import CONNECTIVITY, CREDENTIALS, describe_s3_failure, without_create_hint
 from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV, TASKS, catalog_records
 from ...core.server_defaults import env_int
 from ...core.share_accounts import hosts_account, missing_hosts_account
@@ -108,6 +109,10 @@ ProgressCallback = Callable[[dict[str, object]], None] | None
 
 
 class PveBackupError(RuntimeError):
+    pass
+
+
+class PveRepositoryUnusable(PveBackupError):
     pass
 
 
@@ -235,6 +240,7 @@ def repository_problem(
     secrets: dict[str, str],
     name: str,
     emit: Callable[..., None],
+    repository: dict[str, Any] | None = None,
 ) -> str | None:
     """Has the node open the repository as its run will, before anything changes for the run, so that a repository the
     node cannot reach fails the run before vzdump freezes the guest and makes its fleecing images, and before a restore
@@ -250,9 +256,31 @@ def repository_problem(
         emit(f"{exc}; the run goes on without checking that node {node} reaches repository {name}", log_level="warn")
         return None
     if reason:
-        return f"Node {node} cannot reach repository {name}: {reason}"
+        return unusable_repository_message(node, name, reason, repository)
     emit(f"Node {node} reaches repository {name}")
     return None
+
+
+def s3_refusal(repository: dict[str, Any] | None, reason: str) -> str | None:
+    if repository is None or not is_s3_repository(repository) or s3_unreachable(repository, reason):
+        return None
+    failure = describe_s3_failure(extract_s3_config(repository), reason)
+    if failure.check == CONNECTIVITY:
+        return None
+    if failure.check != CREDENTIALS:
+        return failure.message
+    return (
+        f"{failure.message} If the key was changed on the S3 server, give the repository the current one: "
+        f'abr repo edit --name "{repository_name(repository)}" --access-key <key> --secret-key'
+    )
+
+
+def unusable_repository_message(node: str, name: str, reason: str, repository: dict[str, Any] | None) -> str:
+    refusal = s3_refusal(repository, reason)
+    if refusal is None:
+        return f"Node {node} cannot reach repository {name}: {without_create_hint(reason)}"
+    logger.warning("Node %s could not open repository %s: %s", node, name, reason)
+    return f"Node {node} cannot use repository {name}: {refusal}"
 
 
 def immutability_option(repository: dict[str, Any]) -> dict[str, Any] | None:
@@ -1463,6 +1491,8 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
             vmid,
             time.time() - start_time,
         )
+        if isinstance(exc, PveRepositoryUnusable):
+            written = []
         stranded, reason = _discard_session(repository, abr_path, written, task_root, destination_root)
         if reason:
             _record_left_data(progress_callback, repository, task_root, reason, warn=True)
@@ -1958,9 +1988,10 @@ def _start(
         secrets,
         repository_name(repository),
         lambda message, **extra: emit("prepare", 14, message, **extra),
+        repository,
     )
     if problem:
-        raise PveBackupError(problem)
+        raise PveRepositoryUnusable(problem)
     run = build_run_file(
         run_id=task_id,
         task_user=cluster.access.token_id,

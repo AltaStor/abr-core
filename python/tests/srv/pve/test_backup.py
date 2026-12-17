@@ -15,6 +15,7 @@ from python.srv.core.mongo_db_wrapper import (
     HYPERVISORS,
     RESOURCES_BY_HV,
 )
+from python.srv.core.s3_diagnosis import S3Reply
 from python.srv.core.task_executor import TaskStopRequested
 from python.srv.plugins.pve import pve_backup
 from python.srv.plugins.pve.node_helper import NodeHelperError, NodeHelperUnsupported
@@ -761,6 +762,14 @@ class SessionTests(unittest.TestCase):
             ("list_disk_tool_backups", lambda *args, **kw: set()),
         ):
             self.enterContext(patch.object(pve_backup, target, value))
+        self.asked_bucket: list[dict] = []
+        self.bucket_reply: S3Reply | None = None
+        self.enterContext(
+            patch(
+                "python.srv.core.s3_diagnosis.ask_bucket",
+                lambda config: self.asked_bucket.append(config) or self.bucket_reply,
+            )
+        )
         # The manifest goes into the repository through the disk tool, which these tests stand in for
         self.saved_manifests: list[tuple] = []
         self.enterContext(
@@ -881,6 +890,99 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(cluster.api.started, [])
         self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
         self.assertEqual(len(self.discarded), 1)
+
+    def test_a_key_the_s3_storage_refuses_is_named_with_the_fix_and_no_cleanup_of_what_was_never_written(self):
+        cluster = self._full_cluster()
+        cluster.shell_.unreachable = (
+            "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: No response body.. Create the "
+            "bucket or enable bucket auto-creation.; Failed to initialize backup manager!; failed to initialize 's3' "
+            "backup storage at 'backups'"
+        )
+        self.bucket_reply = S3Reply(403, "InvalidAccessKeyId", "Your account is disabled; please contact your administrator.", "")
+
+        def unreadable(*args, **kwargs):
+            raise pve_backup.StorageToolError("InvalidAccessKeyId")
+
+        with (
+            patch.object(pve_backup, "list_disk_tool_backups", unreadable),
+            self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING") as logs,
+            self.assertRaises(PveBackupError) as raised,
+        ):
+            self.run_session(cluster)
+
+        self.assertEqual(
+            str(raised.exception),
+            "Node node1 cannot use repository S3: The S3 server at http://s3.example.com:9000/ does not know the access "
+            "key 'abr-dev'. Check the access key. If the key was changed on the S3 server, give the repository the "
+            'current one: abr repo edit --name "S3" --access-key <key> --secret-key',
+        )
+        self.assertEqual(self.asked_bucket[0]["secret_key"], "s3-secret")
+        self.assertIn("No response body", "\n".join(logs.output))
+        self.assertEqual(cluster.api.started, [])
+        self.assertEqual(self.discarded[0][2], [])
+
+    def test_a_wrong_secret_key_and_a_bucket_the_key_may_not_use_are_named_as_repo_verify_names_them(self):
+        for reply, expected in (
+            (
+                S3Reply(403, "SignatureDoesNotMatch", "The request signature we calculated does not match", ""),
+                (
+                    "Node node1 cannot use repository S3: The S3 server at http://s3.example.com:9000/ rejected the "
+                    "request signature: the secret key does not belong to the access key 'abr-dev'. Check the secret "
+                    'key. If the key was changed on the S3 server, give the repository the current one: abr repo edit '
+                    '--name "S3" --access-key <key> --secret-key'
+                ),
+            ),
+            (
+                S3Reply(403, "AccessDenied", "Access Denied.", ""),
+                (
+                    "Node node1 cannot use repository S3: The S3 server at http://s3.example.com:9000/ denied the "
+                    "access key 'abr-dev' access to bucket 'backups'"
+                ),
+            ),
+            (
+                S3Reply(404, "NoSuchBucket", "The specified bucket does not exist", ""),
+                "Node node1 cannot use repository S3: S3 bucket 'backups' does not exist at http://s3.example.com:9000/",
+            ),
+        ):
+            with self.subTest(code=reply.code):
+                cluster = self._full_cluster()
+                cluster.shell_.unreachable = (
+                    "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: No response body.. "
+                    "Create the bucket or enable bucket auto-creation."
+                )
+                self.bucket_reply = reply
+                with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING"), self.assertRaises(PveBackupError) as raised:
+                    self.run_session(cluster)
+                self.assertTrue(str(raised.exception).startswith(expected), str(raised.exception))
+                self.assertNotIn("Create the bucket or enable", str(raised.exception))
+
+    def test_a_node_the_s3_storage_does_not_answer_is_named_as_before_without_asking_the_storage(self):
+        cluster = self._full_cluster()
+        cluster.shell_.unreachable = (
+            "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: curlCode: 28, Timeout was "
+            "reached. Create the bucket or enable bucket auto-creation."
+        )
+        with self.assertRaises(PveBackupError) as raised:
+            self.run_session(cluster)
+        self.assertEqual(
+            str(raised.exception),
+            "Node node1 cannot reach repository S3: S3 bucket 'backups' is not accessible at endpoint "
+            "http://s3.example.com:9000: curlCode: 28, Timeout was reached.",
+        )
+        self.assertEqual(self.asked_bucket, [])
+
+    def test_a_storage_the_server_uses_keeps_what_the_node_got(self):
+        cluster = self._full_cluster()
+        cluster.shell_.unreachable = "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: No response body."
+        self.bucket_reply = S3Reply(200, "", "", "us-east-1")
+        with self.assertRaises(PveBackupError) as raised:
+            self.run_session(cluster)
+        self.assertEqual(
+            str(raised.exception),
+            "Node node1 cannot reach repository S3: S3 bucket 'backups' is not accessible at endpoint "
+            "http://s3.example.com:9000: No response body.",
+        )
+        self.assertEqual(len(self.asked_bucket), 1)
 
     def test_a_helper_too_old_to_check_lets_the_backup_go_on_with_a_warning(self):
         cluster = self._full_cluster()

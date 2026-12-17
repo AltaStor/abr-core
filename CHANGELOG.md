@@ -268,6 +268,11 @@ All notable changes to this project are documented in this file.
   the backup server was restarted, upgraded or killed in that wait, although the session followed its task again. The
   node helper of abr-pve-backup 1.0.22 keeps the run's secrets while the task runs, also without the server, so the task
   finds them once it gets the lock, and the session registers its restore point.
+- A Proxmox VE backup or restore from an S3 repository whose access key the storage refused (disabled, deleted or
+  rotated there) failed saying the node could not reach the repository, advised creating the bucket, and asked to
+  remove by hand what the run had written, which was nothing. The session now names what the storage refused, as
+  `abr repo verify` does, with `abr repo edit` for a changed key, and gives no clean-up advice for a run that did not
+  start.
 - A Proxmox VE restore as a new VM under the name of a VM made after the inventory's last rescan completed and left
   two VMs of that name, while after a rescan the same restore was refused. `abr restore start` now asks the cluster's
   nodes and is refused with 409 `target_vm_exists` either way, and the session asks again before it makes the VM and

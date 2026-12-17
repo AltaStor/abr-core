@@ -39,6 +39,7 @@ from ...core.mongo_db_wrapper import (
     TASKS,
     catalog_records,
 )
+from ...core.s3_diagnosis import without_create_hint
 from ...core.server_defaults import env_int
 from ...core.storage_tool import (
     DiskToolCorruptBackup,
@@ -80,6 +81,7 @@ from .pve_backup import (
     node_repository,
     repository_name,
     repository_problem,
+    s3_refusal,
 )
 from .setup import PveSetupError, ensure_package, package_path
 from .ssh import NodeShell, SshError
@@ -496,7 +498,19 @@ def _load_manifest(point: dict[str, Any], manifest_path: str = "", repository_id
     placement = {"repository_id": repository_id or point.get("repository_id"), "manifest_path": manifest_path}
     try:
         manifest = session_manifests.restore_manifest(point, placement=placement)
-    except (session_manifests.ManifestNotFound, session_manifests.ManifestUnreadable) as exc:
+    except session_manifests.ManifestUnreadable as exc:
+        repository = REPOSITORIES.get(str(placement["repository_id"] or ""))
+        refusal = s3_refusal(repository, str(exc))
+        if refusal is not None:
+            logger.warning("The manifest of restore point %s cannot be read: %s", point.get("id"), exc)
+            raise PveRestoreError(
+                f"The manifest of restore point {point.get('id')} cannot be read from repository "
+                f"{repository_name(repository)}: {refusal}"
+            ) from exc
+        raise PveRestoreError(
+            f"The manifest of restore point {point.get('id')} cannot be read: {without_create_hint(str(exc))}"
+        ) from exc
+    except session_manifests.ManifestNotFound as exc:
         raise PveRestoreError(f"The manifest of restore point {point.get('id')} cannot be read: {exc}") from exc
     if str(manifest.get("hypervisor_kind") or "") != HYPERVISOR_KIND:
         raise PveRestoreError(f"Restore point {point.get('id')} was not written by a Proxmox VE backup")
@@ -1238,6 +1252,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         secrets,
                         repository_name(repository),
                         lambda message, **extra: emit("prepare", 12, message, **extra),
+                        repository,
                     )
                     if problem:
                         raise PveRestoreError(problem)

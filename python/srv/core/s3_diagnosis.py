@@ -96,6 +96,10 @@ def tool_detail(text: Any) -> str:
     return "; ".join(kept)
 
 
+def without_create_hint(text: Any) -> str:
+    return _CREATE_HINT.sub(".", str(text or ""))
+
+
 def describe_s3_failure(config: dict[str, Any], tool_text: Any, *, ask_server: bool = True) -> S3Failure:
     detail = tool_detail(tool_text)
     found = failure_from_text(config, detail)

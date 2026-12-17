@@ -17,6 +17,7 @@ from python.srv.core.mongo_db_wrapper import (
     REPOSITORIES,
     RESOURCES_BY_HV,
 )
+from python.srv.core.s3_diagnosis import S3Reply
 from python.srv.core.task_executor import TaskStopRequested
 from python.srv.plugins.pve import pve_restore
 from python.srv.plugins.pve.node_helper import NodeHelperError
@@ -703,6 +704,8 @@ class SessionTests(unittest.TestCase):
             )
         )
         self.enterContext(patch.dict("os.environ", ENV))
+        self.bucket_reply: S3Reply | None = None
+        self.enterContext(patch("python.srv.core.s3_diagnosis.ask_bucket", lambda config: self.bucket_reply))
 
     def run_session(self, cluster: FakeCluster, parameters: dict | None = None, result: dict | None = None) -> dict:
         task = {
@@ -1333,6 +1336,85 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(cluster.puts, [])
         self.assertEqual(cluster.state, "running")
         self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
+
+    def test_a_restore_from_a_repository_whose_key_the_storage_refuses_names_the_key_and_creates_no_vm(self):
+        cluster = FakeCluster()
+        cluster.shell_.unreachable = (
+            "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: No response body.. Create the "
+            "bucket or enable bucket auto-creation."
+        )
+        self.bucket_reply = S3Reply(403, "InvalidAccessKeyId", "The Access Key Id you provided does not exist", "")
+
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING"), self.assertRaises(PveRestoreError) as raised:
+            self.run_session(cluster)
+
+        self.assertRegex(
+            str(raised.exception),
+            rf"^Node {NODE} cannot use repository S3: The S3 server at \S+ does not know the access key '[^']+'\. Check "
+            r"the access key\. If the key was changed on the S3 server, give the repository the current one: abr repo "
+            r'edit --name "S3" --access-key <key> --secret-key$',
+        )
+        self.assertEqual(cluster.api.started, [])
+        self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
+
+    def test_a_manifest_the_server_cannot_read_with_a_refused_key_names_the_key(self):
+        from python.srv.services import session_manifests
+
+        unreadable = session_manifests.ManifestUnreadable(
+            "the manifest in pve/web/task-c cannot be read: S3 bucket 'backups' is not accessible at endpoint "
+            "http://s3.example.com:9000: No response body.. Create the bucket or enable bucket auto-creation."
+        )
+        self.bucket_reply = S3Reply(403, "InvalidAccessKeyId", "Your account is disabled; please contact your administrator.", "")
+        cluster = FakeCluster()
+
+        with (
+            patch.object(session_manifests, "restore_manifest", side_effect=unreadable),
+            self.assertLogs("python.srv.plugins.pve.pve_restore", "WARNING"),
+            self.assertRaises(PveRestoreError) as raised,
+        ):
+            self.run_session(cluster)
+
+        self.assertEqual(
+            str(raised.exception),
+            "The manifest of restore point point-c cannot be read from repository S3: The S3 server at "
+            "http://s3.example.com:9000 does not know the access key 'abr-dev'. Check the access key. If the key was "
+            'changed on the S3 server, give the repository the current one: abr repo edit --name "S3" --access-key '
+            "<key> --secret-key",
+        )
+        self.assertEqual(cluster.api.started, [])
+
+    def test_a_manifest_the_server_cannot_read_for_another_reason_keeps_the_reason_without_the_create_bucket_advice(self):
+        from python.srv.services import session_manifests
+
+        not_answering = (
+            "the manifest in pve/web/task-c cannot be read: S3 bucket 'backups' is not accessible at endpoint "
+            "http://s3.example.com:9000: curlCode: 7, Couldn't connect to server. Create the bucket or enable "
+            "bucket auto-creation."
+        )
+        served = (
+            "the manifest in pve/web/task-c cannot be read: S3 bucket 'backups' is not accessible at endpoint "
+            "http://s3.example.com:9000: No response body."
+        )
+        for text, reply, shown in (
+            (
+                not_answering,
+                None,
+                (
+                    "The manifest of restore point point-c cannot be read: the manifest in pve/web/task-c cannot be "
+                    "read: S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: curlCode: 7, "
+                    "Couldn't connect to server."
+                ),
+            ),
+            (served, S3Reply(200, "", "", "us-east-1"), f"The manifest of restore point point-c cannot be read: {served}"),
+        ):
+            with self.subTest(shown=shown[-40:]):
+                self.bucket_reply = reply
+                with (
+                    patch.object(session_manifests, "restore_manifest", side_effect=session_manifests.ManifestUnreadable(text)),
+                    self.assertRaises(PveRestoreError) as raised,
+                ):
+                    self.run_session(FakeCluster())
+                self.assertEqual(str(raised.exception), shown)
 
     def test_a_restore_to_a_new_vm_from_a_repository_the_node_cannot_reach_creates_no_vm(self):
         cluster = FakeCluster()
