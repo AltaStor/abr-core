@@ -145,6 +145,59 @@ class ProxmoxTreeDetailsTests(unittest.TestCase):
             {"firmware": "bios", "machine": None, "guest_agent": None, "tags": [], "pool": None, "ha_state": None, "network_adapters": []},
         )
 
+    def test_cdrom_drives_and_unused_volumes_are_listed_as_not_backed_up(self) -> None:
+        vms = _vms(
+            self._tree(
+                {
+                    "node": {"resource_type": "host", "external_id": "pve1", "name": "pve1", "payload": {}},
+                    "100": {
+                        "resource_type": "virtual_machine",
+                        "external_id": "100",
+                        "name": "db-01",
+                        "payload": {
+                            "vm_id": "100",
+                            "host": "pve1",
+                            "cdrom_drives": [
+                                {"name": "ide2", "media": "none", "storage": ""},
+                                {"name": "ide3", "media": "local:iso/debian-13.iso", "storage": "local"},
+                            ],
+                            "unused_volumes": [
+                                {"name": "unused0", "path": "zfs:vm-100-disk-9", "storage": "zfs", "capacity_bytes": 1 << 30},
+                                {"name": "unused1", "path": "zfs:vm-100-disk-8", "storage": "zfs", "capacity_bytes": None},
+                            ],
+                        },
+                    },
+                    "101": {
+                        "resource_type": "virtual_machine",
+                        "external_id": "101",
+                        "name": "before-the-upgrade",
+                        "payload": {"vm_id": "101", "host": "pve1"},
+                    },
+                    "d1": _disk("100", "scsi0", "zfs:vm-100-disk-0"),
+                }
+            )
+        )
+
+        by_name = {vm["label"]: vm["proxmox"] for vm in vms}
+        db = by_name["db-01"]
+        self.assertEqual(
+            db["cdrom_drives"],
+            [
+                {"name": "ide2", "media": "none", "storage": None, "backup": False},
+                {"name": "ide3", "media": "local:iso/debian-13.iso", "storage": "local", "backup": False},
+            ],
+        )
+        self.assertEqual(
+            db["unused_volumes"],
+            [
+                {"name": "unused0", "storage": "zfs", "path": "zfs:vm-100-disk-9", "capacity_bytes": 1 << 30, "backup": False},
+                {"name": "unused1", "storage": "zfs", "path": "zfs:vm-100-disk-8", "capacity_bytes": None, "backup": False},
+            ],
+        )
+        self.assertEqual([disk["name"] for disk in db["disks"]], ["scsi0"])
+        old = by_name["before-the-upgrade"]
+        self.assertEqual((old["cdrom_drives"], old["unused_volumes"]), ([], []))
+
     def test_other_inventories_carry_no_proxmox_details(self) -> None:
         inventory = {"id": "inv-1", "name": "HyperV-test", "kind": "hyper-v", "status": "available"}
         RESOURCES_BY_HV["inv-1"] = {

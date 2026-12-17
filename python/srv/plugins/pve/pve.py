@@ -36,6 +36,7 @@ CONFIG_READERS = 8
 
 DISK_KEY = re.compile(r"^(?:(?:ide|sata|scsi|virtio)\d+|efidisk0|tpmstate0)$")
 NET_KEY = re.compile(r"^net\d+$")
+UNUSED_KEY = re.compile(r"^unused\d+$")
 NIC_MODELS = (
     "virtio",
     "e1000",
@@ -245,6 +246,35 @@ def vm_disks(vm_id: str, config: Mapping[str, Any]) -> list[dict[str, Any]]:
             }
         )
     return disks
+
+
+def vm_cdrom_drives(config: Mapping[str, Any]) -> list[dict[str, Any]]:
+    drives = []
+    for key in sorted(config, key=_drive_order):
+        if not DISK_KEY.match(key):
+            continue
+        properties = parse_property_string(str(config[key]), "file")
+        if properties.get("media") != "cdrom":
+            continue
+        media = properties.get("file") or "none"
+        drives.append({"name": key, "media": media, "storage": volume_storage(media)})
+    return drives
+
+
+def unused_volumes(config: Mapping[str, Any]) -> list[tuple[str, str]]:
+    found = []
+    for key in sorted((key for key in config if UNUSED_KEY.match(key)), key=lambda key: int(key[6:])):
+        volume = parse_property_string(str(config[key]), "file").get("file", "")
+        if volume:
+            found.append((key, volume))
+    return found
+
+
+def vm_unused_volumes(config: Mapping[str, Any], sizes: Mapping[str, int]) -> list[dict[str, Any]]:
+    return [
+        {"name": key, "path": volume, "storage": volume_storage(volume), "capacity_bytes": sizes.get(volume)}
+        for key, volume in unused_volumes(config)
+    ]
 
 
 def vm_network_adapters(vm_id: str, config: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -687,12 +717,32 @@ class PveNode(Hypervisor):
     def vm_config(self, node: str, vm_id: str) -> dict[str, Any]:
         return dict(self.api.get(f"/nodes/{quote(node, safe='')}/qemu/{quote(str(vm_id), safe='')}/config") or {})
 
+    def volume_sizes(self, node: str, vm_id: str, volumes: list[str]) -> dict[str, int]:
+        sizes: dict[str, int] = {}
+        for storage in sorted({volume_storage(volume) for volume in volumes} - {""}):
+            try:
+                rows = self.api.get(
+                    f"/nodes/{quote(node, safe='')}/storage/{quote(storage, safe='')}/content", vmid=vm_id
+                ) or []
+            except PveApiError as exc:
+                logger.warning("Could not list the volumes of VM %s on storage %s of node %s: %s", vm_id, storage, node, exc)
+                continue
+            sizes.update(
+                {
+                    str(row.get("volid")): int(row["size"])
+                    for row in rows
+                    if isinstance(row, dict) and row.get("volid") and row.get("size")
+                }
+            )
+        return sizes
+
     def _vm_record(
         self,
         item: Mapping[str, Any],
         config: Mapping[str, Any] | None,
         ip_address: str | None = None,
         power_state: str | None = None,
+        unused_sizes: Mapping[str, int] | None = None,
     ) -> dict[str, Any]:
         vm_id = str(item.get("vmid") or "")
         # The cluster's resource list lags by several seconds here too: a VM just made a template is not one in it yet.
@@ -702,6 +752,8 @@ class PveNode(Hypervisor):
         return {
             "vm_id": vm_id,
             "name": str(config.get("name") or item.get("name") or f"VM {vm_id}"),
+            "cdrom_drives": vm_cdrom_drives(config),
+            "unused_volumes": vm_unused_volumes(config, unused_sizes or {}),
             "power_state": power_state or str(item.get("status") or ""),
             "num_cpu": config_cpu_count(config) or int(item.get("maxcpu") or 0),
             "memory_mb": config_memory_mb(config) or int(item.get("maxmem") or 0) // (1 << 20),
@@ -748,7 +800,9 @@ class PveNode(Hypervisor):
             read_vms = list(pool.map(read, vms))
         records: Dict[str, List[Dict[str, Any]]] = {"virtual_machines": [], "disks": [], "network_adapters": []}
         for item, (config, ip_address, state) in zip(vms, read_vms):
-            record = self._vm_record(item, config, ip_address, state)
+            unused = [volume for _, volume in unused_volumes(config or {})]
+            sizes = self.volume_sizes(str(item.get("node")), str(item.get("vmid")), unused) if unused else {}
+            record = self._vm_record(item, config, ip_address, state, sizes)
             record["config_read"] = config is not None
             records["virtual_machines"].append(record)
             if config is not None:

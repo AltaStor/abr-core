@@ -445,6 +445,54 @@ class NodeTests(unittest.TestCase):
             [nic["external_id"] for nic in inventory["network_adapters"]], ["9002:net0", "9002:net1", "9004:net0"]
         )
 
+    def _content(self, rows):
+        fake = _cluster()
+        if rows is not None:
+            fake.routes[("GET", "/nodes/node1/storage/local-lvm/content")] = {"data": rows}
+        return fake
+
+    def test_a_vm_reports_its_cdrom_drives_and_unused_volumes_apart_from_its_disks(self):
+        fake = self._content(
+            [
+                {"volid": "local-lvm:vm-9002-disk-9", "size": 2 << 30, "vmid": 9002},
+                {"volid": "local-lvm:vm-9002-disk-1", "size": 5 << 30, "vmid": 9002},
+            ]
+        )
+
+        inventory = self.node(fake).get_inventory()
+
+        vm = next(vm for vm in inventory["virtual_machines"] if vm["vm_id"] == "9002")
+        self.assertEqual(
+            vm["cdrom_drives"],
+            [
+                {"name": "sata0", "media": "none", "storage": ""},
+                {"name": "ide2", "media": "local:iso/debian-13.iso", "storage": "local"},
+            ],
+        )
+        self.assertEqual(
+            vm["unused_volumes"],
+            [{"name": "unused0", "path": "local-lvm:vm-9002-disk-9", "storage": "local-lvm", "capacity_bytes": 2 << 30}],
+        )
+        names = {disk["name"] for disk in inventory["disks"] if disk["vm_id"] == "9002"}
+        self.assertFalse(names & {"ide2", "sata0", "unused0"})
+        content = [request for request in fake.requests if request.url.path.endswith("/content")]
+        self.assertEqual(
+            [(request.url.path, request.url.params.get("vmid")) for request in content],
+            [("/api2/json/nodes/node1/storage/local-lvm/content", "9002")],
+        )
+        other = next(vm for vm in inventory["virtual_machines"] if vm["vm_id"] == "9004")
+        self.assertEqual(other["unused_volumes"], [])
+
+    def test_an_unused_volume_the_token_may_not_see_is_reported_without_a_size(self):
+        quiet = self.node(self._content([{"volid": "local-lvm:vm-9002-disk-1", "size": 5 << 30}])).get_inventory()
+        with self.assertLogs("python.srv.plugins.pve.pve", "WARNING") as logs:
+            refused = self.node(self._content(None)).get_inventory()
+
+        for inventory in (quiet, refused):
+            vm = next(vm for vm in inventory["virtual_machines"] if vm["vm_id"] == "9002")
+            self.assertEqual((vm["name"], vm["unused_volumes"][0]["capacity_bytes"]), ("uefi-vm", None))
+        self.assertIn("Could not list the volumes of VM 9002 on storage local-lvm", "\n".join(logs.output))
+
     def test_a_vm_tells_its_guest_agent_setting_and_pool(self):
         fake = _cluster()
         listed = next(item for item in fake.routes[("GET", "/cluster/resources")]["data"] if item.get("vmid") == 9002)

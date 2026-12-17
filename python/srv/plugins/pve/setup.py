@@ -83,6 +83,7 @@ PRIVILEGES = (
     "VM.Audit",
     "VM.Backup",
     "VM.Config.CPU",
+    "VM.Config.Disk",
     "VM.Config.HWType",
     "VM.Config.Memory",
     "VM.Config.Network",

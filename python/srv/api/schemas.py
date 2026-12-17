@@ -258,9 +258,26 @@ class ProxmoxDiskDTO(_LenientModel):
     passthrough: bool | None = None
 
 
+class ProxmoxCdromDriveDTO(_LenientModel):
+    name: DocStr = None
+    media: DocStr = None
+    storage: DocStr = None
+    backup: bool | None = None
+
+
+class ProxmoxUnusedVolumeDTO(_LenientModel):
+    name: DocStr = None
+    storage: DocStr = None
+    path: DocStr = None
+    capacity_bytes: DocInt = None
+    backup: bool | None = None
+
+
 class ProxmoxVmDetailsDTO(_LenientModel):
     template: bool | None = None
     disks: list[ProxmoxDiskDTO] | DocArray = None
+    cdrom_drives: list[ProxmoxCdromDriveDTO] | DocArray = None
+    unused_volumes: list[ProxmoxUnusedVolumeDTO] | DocArray = None
 
 
 class InventoryTreeNodeDTO(_LenientModel):

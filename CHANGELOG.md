@@ -268,6 +268,11 @@ All notable changes to this project are documented in this file.
   the backup server was restarted, upgraded or killed in that wait, although the session followed its task again. The
   node helper of abr-pve-backup 1.0.22 keeps the run's secrets while the task runs, also without the server, so the task
   finds them once it gets the lock, and the session registers its restore point.
+- Proxmox VE discovery left a VM's CD-ROM drives and unused volumes out of its record, so `abr inventory list-vms`
+  did not show that a VM had an unused volume, whose data no backup holds. `proxmox.cdrom_drives` (with the ISO or
+  `none`) and `proxmox.unused_volumes` (with the storage and size) now list them, each marked as not backed up. The
+  size needs the new `VM.Config.Disk` privilege, which an inventory set up before gets with `abr inventory edit
+  --password`.
 - `abr backup delete` of a chain in an S3 repository that refused to delete its data (an access key the storage no
   longer knows, a wrong secret key, a key without s3:DeleteObject, or a storage that did not answer) exited 0, removed
   the chain from the catalog and said its files lay outside the repository, while every object stayed in the bucket.

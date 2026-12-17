@@ -69,13 +69,16 @@ root's password, on the node given, and:
 4. installs the package on every node that is up, and adds the storage `abr` of type `abr` for backups.
 
 The role holds what backups, restores and the inventory need: `Datastore.AllocateSpace`, `Datastore.Audit`,
-`Pool.Audit`, `SDN.Use`, `Sys.Audit`, `VM.Allocate`, `VM.Audit`, `VM.Backup`, `VM.Config.CPU`, `VM.Config.HWType`,
+`Pool.Audit`, `SDN.Use`, `Sys.Audit`, `VM.Allocate`, `VM.Audit`, `VM.Backup`, `VM.Config.CPU`, `VM.Config.Disk`,
+`VM.Config.HWType`,
 `VM.Config.Memory`, `VM.Config.Network`, `VM.Config.Options`, `VM.GuestAgent.Audit` and `VM.PowerMgmt`. The CPU,
 hardware and memory privileges let a failed in-place restore put the VM's settings back (see Recovery); an inventory
 set up before has them after its next setup. `VM.GuestAgent.Audit` lets a rescan ask the QEMU guest agent of each
 running VM that turns it on for the VM's address (its first IPv4 address, else IPv6); an inventory set up without it
 shows no addresses until its next setup. `Pool.Audit` lets the inventory name the pool a VM is in; an inventory set up
-before shows no pools until its next setup. A rescan also reads each node's CPU model.
+before shows no pools until its next setup. `VM.Config.Disk` lets a rescan read the size of a VM's unused volumes,
+which PVE lists only to it; an inventory set up before shows them without a size until its next setup. A rescan also
+reads each node's CPU model.
 The setup can run again: `abr inventory edit --password` sets the cluster up anew with the same key, and says what it
 changed. A first setup that fails takes back what it made on the cluster, and left nothing of AltaStor
 there that the cluster did not have before: the API token, the user `abr@pve` and the role `AltaStorBackup` when the
@@ -294,7 +297,10 @@ the Inventory and the job form. `proxmox` also gives what a restore to another n
 consistency depends on: `firmware` (`efi` for OVMF, `bios` for SeaBIOS), `machine` (`null` for PVE's default),
 `guest_agent` (whether the configuration turns the QEMU guest agent on), `tags`, `pool`, `ha_state`, and per network
 adapter `name`, `model`, `mac`, `bridge`, `vlan` (`null` without a tag), `connected` (false for `link_down=1`) and
-`firewall`. `abr inventory list-vms --output json` prints the same.
+`firewall`. The drives and volumes a backup leaves out are listed too, each with `backup` false: `cdrom_drives` with
+`name`, `media` (the ISO volume, `none` for an empty drive, `cdrom` for the node's own drive) and `storage`, and
+`unused_volumes` with `name`, `storage`, `path` and `capacity_bytes` (`null` when the token may not list the VM's
+volumes, as with an inventory set up before the role got `VM.Config.Disk`). `abr inventory list-vms --output json` prints the same.
 
 ## What a restore point holds
 
