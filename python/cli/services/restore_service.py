@@ -73,9 +73,13 @@ class RestoreService:
         if force and not in_place:
             raise ValueError("--force is only used with --in-place restore; pass --in-place to request it")
 
+        disconnect_nics = bool(getattr(args, "disconnect_nics", False))
+
         if in_place:
             if not force:
                 raise ValueError("--in-place restore requires --force to authorize overwriting the source VM")
+            if disconnect_nics:
+                raise ValueError("--disconnect-nics is for a restore as a new VM, not for --in-place")
             conflicting = [
                 flag
                 for flag, value in (
@@ -136,6 +140,7 @@ class RestoreService:
             "repo_id": repo_id,
             "power_on": bool(getattr(args, "power_on", False)),
             "preserve_mac_addresses": True if getattr(args, "preserve_mac", False) else None,
+            "connect_nics": False if disconnect_nics else None,
             "encryption_key": str(
                 resolve_secret(getattr(args, "encryption_key", None), env_var=ENCRYPTION_KEY_ENV_VAR, prompt="Encryption key")
                 or ""

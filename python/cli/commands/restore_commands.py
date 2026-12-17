@@ -140,6 +140,16 @@ class RestoreCommands:
                 "that record them only). Off by default: the source VM may still be on the same network"
             ),
         )
+        start.add_argument(
+            "--disconnect-nics",
+            dest="disconnect_nics",
+            action="store_true",
+            help=(
+                "Leave the restored VM's network adapters disconnected, for a copy beside a running source VM whose "
+                "guest keeps its IP settings: a VMware adapter does not connect at power-on, a Hyper-V adapter gets "
+                "no virtual switch, a Proxmox VE adapter has its link down. A restore as a new VM only, not with --in-place"
+            ),
+        )
         add_secret_argument(
             start,
             "--encryption-key",

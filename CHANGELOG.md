@@ -268,6 +268,9 @@ All notable changes to this project are documented in this file.
   the backup server was restarted, upgraded or killed in that wait, although the session followed its task again. The
   node helper of abr-pve-backup 1.0.22 keeps the run's secrets while the task runs, also without the server, so the task
   finds them once it gets the lock, and the session registers its restore point.
+- `abr restore start` could not leave a restored VM's network adapters disconnected, though the API can
+  (`connect_nics: false`). `--disconnect-nics` does so for a restore as a new VM on vSphere, Hyper-V and Proxmox VE, for a
+  copy restored beside a source VM that still runs.
 - An ESXi host that a vCenter keeps outside any cluster was registered by `abr inventory add` beside its registered
   vCenter, so its VMs were listed twice, and refused with a message about clusters when that vCenter was not
   registered. A host that a vCenter manages is now refused either way, naming the vCenter to go through, with
