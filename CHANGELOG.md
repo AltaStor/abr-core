@@ -268,6 +268,10 @@ All notable changes to this project are documented in this file.
   the backup server was restarted, upgraded or killed in that wait, although the session followed its task again. The
   node helper of abr-pve-backup 1.0.22 keeps the run's secrets while the task runs, also without the server, so the task
   finds them once it gets the lock, and the session registers its restore point.
+- A Proxmox VE restore as a new VM under the name of a VM made after the inventory's last rescan completed and left
+  two VMs of that name, while after a rescan the same restore was refused. `abr restore start` now asks the cluster's
+  nodes and is refused with 409 `target_vm_exists` either way, and the session asks again before it makes the VM and
+  fails, naming the VMID and node of the VM that has the name, which stays as it is.
 - `abr job edit --inventory` without `--vm` moved a backup job to another inventory and kept the VM IDs of the old one,
   so every run failed saying the VM was no longer in the inventory. The job's VMs are now found by name in the new
   inventory, and the edit is refused with `vm_not_in_inventory`, naming the VMs, when one is not there.

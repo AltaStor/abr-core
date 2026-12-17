@@ -1147,6 +1147,13 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         raise PveRestoreError(f"Node {node} is not part of this Proxmox VE cluster")
                     if not online[node]:
                         raise PveRestoreError(f"Node {node} is offline")
+                    taken = cluster.vms_named(target_name)
+                    if taken:
+                        raise PveRestoreError(
+                            f"A VM named {target_name} already exists in Proxmox VE ("
+                            + ", ".join(f"VM {vm['vmid']} on node {vm['node']}" for vm in taken)
+                            + "); it is left as it is and no VM is created. Restore under another name"
+                        )
                     storages = disk_targets(disks, parameters, None)
                     _check_bridges(cluster, node, adapters)
                 for disk in [disk for disk in disks if is_passthrough(disk)]:

@@ -49,10 +49,13 @@ def answer(room, node=None, drives=None):
     return lambda record, asked_node, vm_id: (node or asked_node, room, drives if drives is not None else {})
 
 
-class PveStorageRoomTests(unittest.TestCase):
+class PvePreflightCase(unittest.TestCase):
     def setUp(self) -> None:
         for catalog in CATALOGS:
             catalog.clear()
+        names = patch("python.srv.services.engine.restore_start.cluster_vms_named", return_value=[])
+        self.names = names.start()
+        self.addCleanup(names.stop)
         self.addCleanup(lambda: [catalog.clear() for catalog in CATALOGS])
         self.folder = Path(tempfile.mkdtemp())
         HYPERVISORS["inv-pve"] = {"id": "inv-pve", "name": "pve-lab", "type": "proxmox-ve", "kind": "proxmox-ve", "status": "available"}
@@ -91,7 +94,7 @@ class PveStorageRoomTests(unittest.TestCase):
 
     def start(self, room, in_place=False):
         reader = patch("python.srv.services.engine.restore_start.storage_room", side_effect=room)
-        asked = reader.start()
+        asked = self.room_reads = reader.start()
         self.addCleanup(reader.stop)
         if in_place:
             RESOURCES_BY_HV["inv-pve"][("virtual_machine", "103")] = {
@@ -108,6 +111,8 @@ class PveStorageRoomTests(unittest.TestCase):
             }
         return restore_start.restore_start(payload), asked
 
+
+class PveStorageRoomTests(PvePreflightCase):
     def scanned(self, free):
         RESOURCES_BY_HV["inv-pve"][("host", "pve-01")]["payload"]["datastore_capacity"]["local-lvm"]["free_bytes"] = free
 
@@ -288,3 +293,74 @@ class PveStorageRoomTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PveTargetNameTests(PvePreflightCase):
+    def test_a_name_a_vm_got_after_the_scan_is_refused_like_one_the_scan_saw(self) -> None:
+        self.names.return_value = [{"vmid": "131", "node": "pve-02"}]
+
+        with self.assertRaises(ApiError) as raised:
+            self.start(answer(lvm(10 * GIB)))
+
+        self.assertEqual((raised.exception.status_code, raised.exception.code), (409, "target_vm_exists"))
+        self.assertEqual(raised.exception.message, "VM with target name already exists")
+        self.assertEqual(raised.exception.details["vms"], [{"vmid": "131", "node": "pve-02"}])
+        record, name = self.names.call_args.args
+        self.assertEqual((record["id"], name), ("inv-pve", "app-01-restored"))
+        self.assertEqual(TASKS, {})
+
+    def test_a_free_name_starts_the_restore(self) -> None:
+        result, _ = self.start(answer(lvm(10 * GIB)))
+
+        self.assertEqual(TASKS[result["id"]]["parameters"]["target_vm_name"], "app-01-restored")
+        self.names.assert_called_once()
+
+    def test_a_cluster_that_cannot_be_asked_leaves_the_name_to_the_scan_and_the_session(self) -> None:
+        for failure in (PveApiError("GET /nodes/pve-01/qemu: 595 no route to host"), PveError("no API address")):
+            with self.subTest(failure=type(failure).__name__):
+                self.names.side_effect = failure
+                with self.assertLogs("python.srv.services.engine.restore_start", "WARNING") as logs:
+                    result, _ = self.start(answer(lvm(10 * GIB)))
+                self.assertIn(result["id"], TASKS)
+                self.assertIn("The VM names of Proxmox VE inventory pve-lab could not be read", logs.output[0])
+                TASKS.clear()
+
+    def test_a_cluster_slower_than_the_budget_leaves_the_name_to_the_session(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.names.side_effect = lambda record, name: release.wait(5) and []
+        with (
+            patch.object(restore_start, "ROOM_READ_BUDGET_SECONDS", 0.05),
+            self.assertLogs("python.srv.services.engine.restore_start", "WARNING") as logs,
+        ):
+            result, _ = self.start(answer(lvm(10 * GIB)))
+        self.assertIn(result["id"], TASKS)
+        self.assertIn("no answer within 0 s", logs.output[0])
+        self.assertIn("it gave no answer to the VM names just before", logs.output[1])
+        self.assertEqual(self.room_reads.call_count, 0)
+
+    def test_a_cluster_that_refused_the_names_is_still_asked_for_its_room(self) -> None:
+        self.names.side_effect = PveApiError("GET /cluster/status: 403 permission denied")
+        with self.assertLogs("python.srv.services.engine.restore_start", "WARNING"), self.assertRaises(ApiError) as raised:
+            self.start(answer(lvm(GIB // 2)))
+
+        self.assertEqual(raised.exception.code, "insufficient_datastore_space")
+
+    def test_an_in_place_restore_is_not_asked_about_its_own_name(self) -> None:
+        self.start(answer(lvm(10 * GIB, own=0)), in_place=True)
+
+        self.names.assert_not_called()
+
+    def test_a_name_the_scan_saw_is_refused_without_asking_the_cluster(self) -> None:
+        RESOURCES_BY_HV["inv-pve"][("virtual_machine", "131")] = {
+            "resource_type": "virtual_machine",
+            "external_id": "131",
+            "name": "App-01-Restored",
+            "payload": {},
+        }
+
+        with self.assertRaises(ApiError) as raised:
+            self.start(answer(lvm(10 * GIB)))
+
+        self.assertEqual(raised.exception.code, "target_vm_exists")
+        self.names.assert_not_called()

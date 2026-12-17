@@ -85,11 +85,9 @@ OWN_VOLUME_ROUNDING_BYTES = 128 << 20
 ROOM_READ_TIMEOUT_SECONDS = 10.0
 
 
-def storage_room(
-    record: Mapping[str, Any], node: str, vm_id: str | None = None
-) -> tuple[str, dict[str, dict[str, Any]], dict[str, str]]:
+def _quick_cluster(record: Mapping[str, Any]) -> "PveNode":
     access = access_from_record(record)
-    cluster = PveNode(
+    return PveNode(
         access,
         PveApi(
             access.api_addresses,
@@ -100,6 +98,20 @@ def storage_room(
             read_timeout=ROOM_READ_TIMEOUT_SECONDS,
         ),
     )
+
+
+def cluster_vms_named(record: Mapping[str, Any], name: str) -> list[dict[str, str]]:
+    cluster = _quick_cluster(record)
+    try:
+        return cluster.vms_named(name)
+    finally:
+        cluster.disconnect()
+
+
+def storage_room(
+    record: Mapping[str, Any], node: str, vm_id: str | None = None
+) -> tuple[str, dict[str, dict[str, Any]], dict[str, str]]:
+    cluster = _quick_cluster(record)
     try:
         if vm_id:
             try:
@@ -753,6 +765,37 @@ class PveNode(Hypervisor):
             if item.get("type") == "qemu" and str(item.get("vmid")) == str(vm_id):
                 return dict(item)
         raise PveError(f"VM {vm_id} is not in the PVE cluster any more")
+
+    def vms_named(self, name: str) -> list[dict[str, str]]:
+        wanted = name.lower()
+        online = sorted(
+            str(item.get("name"))
+            for item in self.cluster_status(refresh=True)
+            if item.get("type") == "node" and item.get("online")
+        )
+        found: list[dict[str, str]] = []
+        unread: set[str] = set()
+        for node in online:
+            try:
+                vms = self.api.get(f"/nodes/{quote(node, safe='')}/qemu") or []
+            except PveApiError as exc:
+                logger.warning("Could not list the VMs of node %s: %s", node, exc)
+                unread.add(node)
+                continue
+            found.extend(
+                {"vmid": str(vm.get("vmid")), "node": node}
+                for vm in vms
+                if str(vm.get("name") or "").lower() == wanted
+            )
+        for item in self.api.get("/cluster/resources", type="vm") or []:
+            node = str(item.get("node") or "")
+            if (
+                item.get("type") == "qemu"
+                and (node not in online or node in unread)
+                and str(item.get("name") or "").lower() == wanted
+            ):
+                found.append({"vmid": str(item.get("vmid")), "node": node})
+        return sorted(found, key=lambda vm: (vm["node"], int(vm["vmid"]) if vm["vmid"].isdigit() else 0))
 
     def get_vm_disks(self, vm_name: str) -> List[Dict[str, Any]]:
         located = self.locate_vm(vm_name)

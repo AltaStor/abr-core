@@ -17,6 +17,7 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.core.utils import utc_now
 from python.srv.plugins.pve.pve import (
+    cluster_vms_named,
     room_shortfalls,
     shortfall_text,
     storage_room,
@@ -80,30 +81,69 @@ def _target_inventory_unavailable(inventory: dict[str, Any]) -> ApiError:
     )
 
 
-def _proxmox_storage_room(
-    inventory: dict[str, Any], node: str, vm_id: str | None
-) -> tuple[str, dict[str, dict[str, Any]], dict[str, str]] | None:
+def _read_proxmox(inventory: dict[str, Any], thread_name: str, read: Any) -> tuple[Any, str | None]:
     record = HYPERVISORS.get(str(inventory.get("id") or "")) or inventory
     answer: dict[str, Any] = {}
 
-    def read() -> None:
+    def reader() -> None:
         try:
-            answer["room"] = storage_room(record, node, vm_id)
+            answer["value"] = read(record)
         except Exception as exc:  # noqa: BLE001
             answer["error"] = exc
 
-    reader = threading.Thread(target=read, name="pve-storage-room", daemon=True)
-    reader.start()
-    reader.join(ROOM_READ_BUDGET_SECONDS)
-    if "room" in answer:
-        return answer["room"]
+    thread = threading.Thread(target=reader, name=thread_name, daemon=True)
+    thread.start()
+    thread.join(ROOM_READ_BUDGET_SECONDS)
+    if "value" in answer:
+        return answer["value"], ""
+    if "error" in answer:
+        return None, str(answer["error"])
+    return None, None
+
+
+def _no_answer() -> str:
+    return f"no answer within {ROOM_READ_BUDGET_SECONDS:.0f} s"
+
+
+def _proxmox_storage_room(
+    inventory: dict[str, Any], node: str, vm_id: str | None, *, answering: bool = True
+) -> tuple[str, dict[str, dict[str, Any]], dict[str, str]] | None:
+    if answering:
+        room, error = _read_proxmox(inventory, "pve-storage-room", lambda record: storage_room(record, node, vm_id))
+        if room is not None:
+            return room
+    else:
+        error = "it gave no answer to the VM names just before"
     LOGGER.warning(
         "The free space of the storages on node %s could not be read from Proxmox VE (%s); the restore is checked "
         "against the inventory scan only",
         node,
-        answer.get("error") or f"no answer within {ROOM_READ_BUDGET_SECONDS:.0f} s",
+        error or _no_answer(),
     )
     return None
+
+
+def _ensure_proxmox_name_free(inventory: dict[str, Any], vm_name: str) -> bool:
+    taken, error = _read_proxmox(inventory, "pve-vm-names", lambda record: cluster_vms_named(record, vm_name))
+    if taken is None:
+        LOGGER.warning(
+            "The VM names of Proxmox VE inventory %s could not be read (%s); the restore checks name %s against the "
+            "inventory scan now and against the cluster before it makes the VM",
+            inventory.get("name") or inventory.get("id"),
+            error or _no_answer(),
+            vm_name,
+        )
+        return error is not None
+    common._ensure(
+        not taken,
+        409,
+        "target_vm_exists",
+        "VM with target name already exists",
+        inventory_id=inventory["id"],
+        vm_name=vm_name,
+        vms=taken,
+    )
+    return True
 
 
 def _ensure_room(
@@ -395,6 +435,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
     disk_target_by_index = {int(item["index"]): str(item["target_datastore"]) for item in disk_targets}
     disk_provisioning = str(request.get("disk_provisioning") or "").strip() or None
     proxmox = str(target_inventory.get("kind") or "") == "proxmox-ve"
+    cluster_answering = True
     disk_room: dict[str, dict[str, Any]] = {}
     if not proxmox:
         _ensure_room(
@@ -437,6 +478,8 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
             inventory_id=target_inventory["id"],
             vm_name=target_vm_name,
         )
+        if str(target_inventory.get("kind") or "") == "proxmox-ve":
+            cluster_answering = _ensure_proxmox_name_free(target_inventory, target_vm_name)
 
     common._ensure(
         restore_mode != "in_place"
@@ -498,6 +541,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
             target_inventory,
             resolved_target_host_name,
             str(source_vm.get("id") or "") or None if restore_mode == "in_place" else None,
+            answering=cluster_answering,
         )
         landing_storages = _ensure_room(
             source_vm,

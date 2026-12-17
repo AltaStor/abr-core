@@ -629,6 +629,8 @@ class FakeCluster:
         self.pve_tasks: list[dict] = []
         self.task_logs: dict[str, list[str]] = {}
         self.task_queries: list[dict] = []
+        self.named: dict[str, list[dict]] = {}
+        self.name_queries: list[str] = []
 
     def __enter__(self):
         return self
@@ -644,6 +646,10 @@ class FakeCluster:
 
     def next_vm_id(self):
         return self.next_ids.pop(0)
+
+    def vms_named(self, name):
+        self.name_queries.append(name)
+        return [vm for key, vms in self.named.items() if key.lower() == name.lower() for vm in vms]
 
     def image_storages(self, node):
         return self.storages
@@ -987,10 +993,12 @@ class SessionTests(unittest.TestCase):
                 "log_lines": 40,
             }
         }
+        cluster.named["web-restored"] = [{"vmid": "120", "node": NODE}]
         outcome = self.run_session(cluster, result=earlier)
         self.assertEqual(cluster.api.started, [])
         self.assertEqual(cluster.api.followed, [{"upid": UPID, "log_start": 40}])
         self.assertEqual(outcome["target_vm_id"], "120")
+        self.assertEqual(cluster.name_queries, [])
 
     def test_an_in_place_restore_turns_the_vm_off_and_restores_over_it(self):
         cluster = FakeCluster()
@@ -1335,6 +1343,40 @@ class SessionTests(unittest.TestCase):
 
         self.assertEqual(cluster.api.started, [])
         self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
+
+    def test_a_new_vm_under_a_name_a_vm_of_the_cluster_has_is_refused_before_anything_is_made(self):
+        cluster = FakeCluster()
+        cluster.named["Web-Restored"] = [{"vmid": "104", "node": NODE}, {"vmid": "131", "node": "node2"}]
+
+        with self.assertRaisesRegex(
+            PveRestoreError,
+            r"^A VM named web-restored already exists in Proxmox VE \(VM 104 on node node1, VM 131 on node node2\); "
+            r"it is left as it is and no VM is created\. Restore under another name$",
+        ):
+            self.run_session(cluster)
+
+        self.assertEqual(cluster.name_queries, ["web-restored"])
+        self.assertEqual(cluster.api.started, [])
+        self.assertEqual(cluster.next_ids, ["120", "121", "122"])
+        self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
+        self.assertEqual(self.runs(), [])
+
+    def test_a_new_vm_under_a_free_name_asks_the_cluster_once_and_is_restored(self):
+        cluster = FakeCluster()
+        cluster.named["web"] = [{"vmid": "9002", "node": NODE}]
+
+        self.run_session(cluster)
+
+        self.assertEqual(cluster.name_queries, ["web-restored"])
+        self.assertEqual(len(cluster.api.started), 1)
+
+    def test_an_in_place_restore_does_not_ask_for_its_own_name(self):
+        cluster = FakeCluster()
+        cluster.named["web"] = [{"vmid": "9002", "node": NODE}]
+
+        self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+
+        self.assertEqual(cluster.name_queries, [])
 
     def test_an_in_place_restore_ignores_a_mapping_and_checks_the_bridges_the_vm_was_backed_up_with(self):
         cluster = FakeCluster()

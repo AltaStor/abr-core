@@ -265,6 +265,57 @@ class NodeTests(unittest.TestCase):
         )
         self.assertEqual(node.get_service_type(), "cluster")
 
+    def test_vms_by_name_are_read_from_each_online_node_whatever_the_resource_list_has_yet(self):
+        fake = _cluster(node2_online=False)
+        fake.routes[("GET", "/cluster/status")] = {
+            "data": [
+                {"type": "cluster", "name": "cluster1"},
+                {"type": "node", "name": "node1", "online": 1},
+                {"type": "node", "name": "node2", "online": 0},
+            ]
+        }
+        fake.routes[("GET", "/nodes/node1/qemu")] = {
+            "data": [
+                {"vmid": 9002, "name": "uefi-vm"},
+                {"vmid": 131, "name": "Taken-VM"},
+                {"vmid": 104, "name": "taken-vm", "template": 1},
+            ]
+        }
+        fake.routes[("GET", "/cluster/resources")] = {
+            "data": [
+                {"type": "qemu", "vmid": 9002, "name": "uefi-vm", "node": "node1"},
+                {"type": "qemu", "vmid": 131, "node": "node1"},
+                {"type": "qemu", "vmid": 9004, "name": "taken-vm", "node": "node2"},
+                {"type": "lxc", "vmid": 200, "name": "taken-vm", "node": "node1"},
+            ]
+        }
+        node = self.node(fake)
+        self.assertEqual(
+            node.vms_named("taken-VM"),
+            [{"vmid": "104", "node": "node1"}, {"vmid": "131", "node": "node1"}, {"vmid": "9004", "node": "node2"}],
+        )
+        self.assertEqual(node.vms_named("free-vm"), [])
+        self.assertNotIn("/api2/json/nodes/node2/qemu", [r.url.path for r in fake.requests])
+
+    def test_a_node_that_cannot_list_its_vms_is_answered_for_by_the_resource_list(self):
+        fake = _cluster()
+        fake.routes[("GET", "/cluster/status")] = {
+            "data": [{"type": "node", "name": "node1", "online": 1}, {"type": "node", "name": "node2", "online": 1}]
+        }
+        fake.routes[("GET", "/nodes/node1/qemu")] = {"data": [{"vmid": 9002, "name": "uefi-vm"}]}
+        fake.routes[("GET", "/nodes/node2/qemu")] = httpx.Response(
+            595, json={"data": None}, extensions={"reason_phrase": b"no route to host"}
+        )
+        fake.routes[("GET", "/cluster/resources")] = {
+            "data": [
+                {"type": "qemu", "vmid": 9002, "name": "uefi-vm", "node": "node1"},
+                {"type": "qemu", "vmid": 9004, "name": "mig-vm", "node": "node2"},
+            ]
+        }
+        with self.assertLogs("python.srv.plugins.pve.pve", "WARNING") as logs:
+            self.assertEqual(self.node(fake).vms_named("mig-vm"), [{"vmid": "9004", "node": "node2"}])
+        self.assertIn("Could not list the VMs of node node2", logs.output[0])
+
     def test_hosts_offer_the_storages_that_hold_vm_disks(self):
         hosts = self.node(_cluster()).list_hosts()
         first = hosts[0]
@@ -574,6 +625,26 @@ class StorageRoomTests(unittest.TestCase):
             pve, "PveApi", lambda *args, **kwargs: fake.api()
         ):
             return pve.storage_room({"id": "inv"}, "pve1", vm_id)
+
+    def test_the_cluster_is_asked_for_vms_by_name_with_the_short_read_timeout(self):
+        fake = FakePve(
+            {
+                ("GET", "/cluster/status"): {"data": [{"type": "node", "name": "pve1", "online": 1}]},
+                ("GET", "/nodes/pve1/qemu"): {"data": [{"vmid": 104, "name": "web"}]},
+                ("GET", "/cluster/resources"): {"data": []},
+            }
+        )
+        made: list[dict] = []
+        access = PveAccess(host="pve1", token_id="abr@pve!abr", token_secret="s", ssh_key="k")
+
+        def api(*args, **kwargs):
+            made.append(kwargs)
+            return fake.api()
+
+        with patch.object(pve, "access_from_record", return_value=access), patch.object(pve, "PveApi", api):
+            self.assertEqual(pve.cluster_vms_named({"id": "inv"}, "WEB"), [{"vmid": "104", "node": "pve1"}])
+
+        self.assertEqual(made[0]["read_timeout"], pve.ROOM_READ_TIMEOUT_SECONDS)
 
     def test_free_room_has_the_meaning_of_the_scan_figure(self):
         _, room, drives = self.room(_room_api(), None)

@@ -323,6 +323,12 @@ each disk, and the bridge and link state of each network adapter.
   `--disk-datastore "scsi1=<storage>"` one disk by its configuration key, which wins over the mapping;
 - `--network-map` moves the adapters of one source bridge to another, and `--nic-network "net1=<bridge>"` one adapter;
 - the name must suit PVE: letters, digits and hyphens, in parts separated by dots, up to 63 characters.
+- the name must be free in the cluster: PVE itself lets VMs share a name, but a restore as a new VM refuses a name
+  that a VM or template of the cluster has, in any letter case. It asks the nodes themselves, so a VM made after the
+  inventory's last rescan counts too; for a node that is offline it takes the names the cluster last reported.
+  `abr restore start` asks them before it starts the session and is refused with 409 `target_vm_exists` (exit 4),
+  as for a name the scan saw; when the cluster does not answer within 10 seconds the start goes by the scan, and the
+  session asks again before it makes the VM and fails, naming the VM that has the name.
 
 Before anything is written the restore checks that the node is in the cluster and online, that it has a free kernel
 NBD device (the package gives each node 64, and a restore holds one while PVE copies a disk), that every target storage
@@ -482,6 +488,7 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | `All ... kernel NBD devices of node ... are in use` | Too many restores at once on that node, or other NBD users; run the restore when one has ended |
 | `NBD device(s) ... on node ... are still attached` | A restore task was killed and the node helper could not release its device: run the `nbd-client -d` command the message gives, as root on the node. Until then LVM commands on the node may hang on the device |
 | `cannot name a Proxmox VE VM` | Choose a name of letters, digits and hyphens, in parts separated by dots |
+| `A VM named ... already exists in Proxmox VE (VM ... on node ...)` | Restore under another name with `--new-name`; the VM named stays as it is |
 | `Storage ... does not hold VM disks on node ...` | Restore to a storage that holds VM disks on that node and is enabled there |
 | `would land on bridge ..., which node ... does not have` | Map the adapter to a bridge of the target node with `--network-map` or `--nic-network`; an in-place restore takes no mapping, so add the bridge to the node or restore the VM as a new VM |
 | `VM ... is not the VM this job backed up: its SMBIOS UUID is ...` | The job's VM was deleted and another created under its VMID; back the new VM up with a job of its own and remove it from this job |
