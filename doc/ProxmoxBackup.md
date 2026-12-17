@@ -123,7 +123,7 @@ shared `authorized_keys`, so every node has it, also before the package is insta
 | --- | --- |
 | `version`, `package-status` | The helper's version, the installed package's, and whether the package is current |
 | `install-package` | Installs the abr-pve-backup package that comes on its input, with `apt`; any other package is refused |
-| `remove-package` | Takes back the package a failed first setup installed: purges it and removes the dependencies only it needed; refused while the cluster has a storage of type `abr` |
+| `remove-package` | Takes back the package a failed first setup installed: purges it and the dependencies only it needed; refused while the cluster has a storage of type `abr` |
 | `put-run`, `get-result`, `remove-run` | Writes a run file to `/run/abr`, reads a result file, removes a run's files; only names of runs |
 | `clean-restore` | Releases what a restore's task left behind when it was killed: the NBD devices of the run, their nbdkit, and the lock `create` of the run's VM, once no task works on it |
 | `hand-secrets` | Keeps a run's secrets in memory and hands them once to the PVE task the run file names |
