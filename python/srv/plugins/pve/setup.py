@@ -11,13 +11,14 @@ The admin gives the address of one node and its root password. abr-core logs in 
    (see node_helper.py);
 3. pins what the cluster tells about itself over that connection: every node's SSH host keys and the certificates of
    the REST API, the cluster's root CA and any certificate a node has in place of the one the CA issued;
-4. creates the PVE user abr@pve with its own role, granted on /, and an API token for this inventory;
-5. installs the abr-pve-backup package on every node with SSH, the new key and the helper, then adds the "abr"
+4. installs the abr-pve-backup package on every node with SSH, the new key and the helper, then adds the "abr"
    storage, in this order, since a node without the package complains about an unknown storage type on every command;
+5. creates the PVE user abr@pve with its own role, granted on /, and an API token for this inventory;
 6. checks the token through the API.
 
 The password is not kept. Setting up again, with inventory edit and the root password, keeps the key and the pinned
-host keys, replaces the token, and brings the role, the package and the storage up to date.
+host keys, replaces the token, and brings the role, the package and the storage up to date. A first setup that fails
+takes back what it made and the cluster did not have before, and names in its error what it could not.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ import socket
 import time
 
 import httpx
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -330,23 +332,26 @@ def _install_key(shell: NodeShell, line: str, inventory_id: str) -> str:
     return path
 
 
-def _ensure_access(shell: NodeShell, inventory_id: str, inventory_name: str) -> tuple[str, str]:
+def _ensure_access(shell: NodeShell, inventory_id: str, inventory_name: str, made: _Made) -> tuple[str, str]:
     """The role, the user and its ACL as AltaStor needs them, and a new token for this inventory."""
     privileges = ",".join(PRIVILEGES)
     roles = {
         str(item.get("roleid")) for item in _json(shell, ["pveum", "role", "list", "--output-format", "json"]) or []
     }
     shell.run(["pveum", "role", "modify" if ROLE in roles else "add", ROLE, "--privs", privileges])
+    made.role = made.role or ROLE not in roles
     users = {
         str(item.get("userid")) for item in _json(shell, ["pveum", "user", "list", "--output-format", "json"]) or []
     }
     if USER not in users:
         shell.run(["pveum", "user", "add", USER, "--comment", "AltaStor Backup & Replication"])
+        made.user = True
     shell.run(["pveum", "acl", "modify", "/", "--users", USER, "--roles", ROLE, "--propagate", "1"])
     name = token_name(inventory_id)
     tokens = _json(shell, ["pveum", "user", "token", "list", USER, "--output-format", "json"]) or []
     if any(str(item.get("tokenid")) == name for item in tokens):
         shell.run(["pveum", "user", "token", "remove", USER, name])
+    made.token = True
     created = _json(
         shell,
         [
@@ -370,7 +375,7 @@ def _ensure_access(shell: NodeShell, inventory_id: str, inventory_name: str) -> 
     return f"{USER}!{name}", secret
 
 
-def _ensure_storage(shell: NodeShell) -> list[str]:
+def _ensure_storage(shell: NodeShell, made: _Made) -> list[str]:
     """The "abr" storage, for backups only and on every node; returns what changed."""
     storages = {
         str(item.get("storage")): item
@@ -379,6 +384,7 @@ def _ensure_storage(shell: NodeShell) -> list[str]:
     existing = storages.get(STORAGE)
     if existing is None:
         shell.run(["pvesm", "add", "abr", STORAGE, "--content", "backup", "--prune-backups", "keep-all=1"])
+        made.storage = True
         return [f"added the {STORAGE} storage"]
     if str(existing.get("type")) != "abr":
         raise PveSetupError(
@@ -454,10 +460,10 @@ def _pinned_keys(address: str, host_keys: str, presented: str, extra: Sequence[s
     return keys
 
 
-def _install_helper(shell: NodeShell, package: Path | None) -> str:
+def _install_helper(shell: NodeShell, package: Path | None) -> tuple[str, bool]:
     """Writes the node helper to /etc/pve/priv through the root password's session, from this appliance's package or
     else from the one installed on the node; a newer helper there, which another appliance may have put, stays.
-    Returns the version /etc/pve has."""
+    Returns the version /etc/pve has, and whether it had no helper before."""
     if package is not None:
         text = helper_from_package(package)
     else:
@@ -470,9 +476,9 @@ def _install_helper(shell: NodeShell, package: Path | None) -> str:
             )
     current = shell.read_file(HELPER_PATH)
     if current and version_key(helper_version(current)) >= version_key(helper_version(text)):
-        return helper_version(current)
+        return helper_version(current), False
     shell.write_file(HELPER_PATH, text, mode=None)
-    return helper_version(text)
+    return helper_version(text), not current
 
 
 def open_shell(address: str, *, progress: Progress | None = None, **options: Any) -> NodeShell:
@@ -538,6 +544,7 @@ def set_up_cluster(
         subject = f"cluster {cluster}" if cluster else f"node {nodes[0]['name']}"
         _say(progress, f"Setting up {subject} for AltaStor through {address}")
 
+        made = _Made(ssh_port=ssh_port)
         try:
             return _set_up(
                 first,
@@ -551,15 +558,97 @@ def set_up_cluster(
                 previous=previous,
                 package=package,
                 progress=progress,
+                made=made,
             )
-        except BaseException:
-            # A first setup that fails takes back the key and the token it made, or each attempt would leave its own.
-            if not previous.get("token_id"):
-                try:
-                    tear_down(first, inventory_id)
-                except (SshError, PveSetupError) as exc:
-                    logger.warning("Could not take back the partial setup of %s: %s", address, exc)
+        except BaseException as exc:
+            # A setup again keeps what the inventory has used so far. A first setup that fails takes back what it made,
+            # or each attempt would leave its own key and token, and an administrator who gives up on AltaStor would
+            # keep its package on the nodes.
+            if previous.get("token_id"):
+                raise
+            left = _take_back(first, inventory_id, made)
+            if left and isinstance(exc, PveSetupError):
+                raise PveSetupError(f"{exc}. {left}") from exc
             raise
+
+
+@dataclass
+class _Made:
+    """What a first setup has made on the cluster so far: only what was not there before, since what was may serve
+    another inventory or appliance."""
+
+    ssh_port: int
+    ssh_key: str = ""
+    helper: bool = False
+    key: bool = False
+    # The nodes that had no package before, with their pinned host keys.
+    packages: list[dict[str, Any]] = field(default_factory=list)
+    storage: bool = False
+    role: bool = False
+    user: bool = False
+    token: bool = False
+
+
+def _remove_package(node: Mapping[str, Any], made: _Made) -> None:
+    with open_shell(
+        str(node["address"]), port=made.ssh_port, private_key=made.ssh_key, host_keys=list(node["host_keys"])
+    ) as shell:
+        removed, dependencies = shell.helper.remove_package()
+    if removed:
+        logger.info("Removed %s from node %s, with %s", PACKAGE, node["name"], ", ".join(dependencies) or "no other")
+
+
+def _take_back(first: NodeShell, inventory_id: str, made: _Made) -> str:
+    """Takes back what a first setup that failed has made, newest first: the packages go through the inventory's key
+    before the key itself. Returns what stays, each with how to remove it, or an empty string."""
+    left: list[str] = []
+
+    def undo(what: str, remedy: str, action: Callable[[], Any]) -> None:
+        try:
+            action()
+        except (SshError, PveSetupError) as exc:
+            logger.warning("Could not take back %s after the failed setup through %s: %s", what, first.address, exc)
+            left.append(f"{what} stays ({exc}); {remedy}")
+
+    name = token_name(inventory_id)
+    if made.token:
+        undo(
+            f"the API token {USER}!{name}",
+            f"remove it with: pveum user token remove {USER} {name}",
+            lambda: first.helper.remove_token(inventory_id),
+        )
+    for done, what, command in (
+        (made.user, f"the PVE user {USER}", ["pveum", "user", "delete", USER]),
+        (made.role, f"the role {ROLE}", ["pveum", "role", "delete", ROLE]),
+        (made.storage, f"the {STORAGE} storage", ["pvesm", "remove", STORAGE]),
+    ):
+        if done:
+            undo(what, f"remove it with: {' '.join(command)}", lambda command=command: first.run(command))
+    if made.packages:
+        storages = _json(first, ["pvesh", "get", "/storage", "--output-format", "json"]) or []
+        if any(str(item.get("type")) == "abr" for item in storages):
+            # A storage that was there before, from another appliance, needs the package on every node.
+            logger.info("%s stays on the nodes, since the cluster has a storage of type abr", PACKAGE)
+        else:
+            for node in made.packages:
+                undo(
+                    f"{PACKAGE} on node {node['name']}",
+                    f"remove it there with: apt-get purge {PACKAGE}",
+                    lambda node=node: _remove_package(node, made),
+                )
+    if made.key:
+        undo(
+            "AltaStor's SSH key in /etc/pve/priv/authorized_keys",
+            f"remove its line, marked {KEY_MARK}:{inventory_id}",
+            lambda: first.helper.remove_key(inventory_id),
+        )
+    if made.helper:
+        undo(
+            f"the node helper {HELPER_PATH}",
+            f"remove it with: rm {HELPER_PATH}",
+            lambda: first.remove_file(HELPER_PATH),
+        )
+    return f"The setup could not take back all it made: {'; '.join(left)}" if left else ""
 
 
 class PortsUnreachableError(SshUnreachableError):
@@ -649,13 +738,16 @@ def _set_up(
     previous: Mapping[str, Any],
     package: Path | None,
     progress: Progress | None,
+    made: _Made,
 ) -> dict[str, Any]:
     previous_nodes = {str(node.get("name")): node for node in previous.get("nodes") or [] if isinstance(node, dict)}
     warnings: list[str] = []
     ssh_key = str(previous.get("ssh_key") or "") or generate_key_pair("")[0]
+    made.ssh_key = ssh_key
     source = (first.run('printf %s "$SSH_CLIENT"').text.split() or [""])[0]
-    helper = _install_helper(first, package)
+    helper, made.helper = _install_helper(first, package)
     _say(progress, f"Wrote AltaStor's node helper {helper} to {HELPER_PATH}")
+    made.key = True
     path = _install_key(first, authorized_key_line(ssh_key, source, inventory_id), inventory_id)
     _say(progress, f"Installed AltaStor's SSH key for root in {path}, usable from {source or 'any address'}")
 
@@ -685,15 +777,18 @@ def _set_up(
                 if not node["local"]:
                     own_keys = str(shell.helper.cluster_info().get("host_keys") or "")
                     node["host_keys"] = _pinned_keys(node["address"], own_keys, shell.host_key, node["host_keys"])
+                # Before the install, which may fail half done.
+                if not shell.helper.version().get("package"):
+                    made.packages.append(node)
                 versions[node["name"]] = ensure_package(shell, node["name"], package, progress)
         except SshError as exc:
             raise PveSetupError(f"Node {node['name']} at {node['address']}: {exc}") from exc
-    for change in _ensure_storage(first):
+    for change in _ensure_storage(first, made):
         _say(progress, f"Changed: {change}")
 
     addresses = [address] + [node["address"] for node in nodes if node["address"] and node["address"] != address]
     _check_api_answers(addresses, port=api_port, token_id=f"{USER}!{token_name(inventory_id)}", certificates=certificates)
-    token_id, token_secret = _ensure_access(first, inventory_id, inventory_name)
+    token_id, token_secret = _ensure_access(first, inventory_id, inventory_name, made)
     _say(progress, f"Created API token {token_id} with role {ROLE} on /")
     try:
         with PveApi(

@@ -64,6 +64,7 @@ class FakeCluster:
         self.installed: str | None = None
         self.architecture = "amd64"
         self.apt_fails = False
+        self.remove_fails: bytes | None = None
         self.created_tokens = 0
         self.helper_calls: list[list[str]] = []
         root = node.root
@@ -107,6 +108,15 @@ class FakeCluster:
         elif words[:3] == ["pveum", "user", "add"]:
             self.users.add(words[3])
             text = ""
+        elif words[:3] == ["pveum", "user", "delete"]:
+            # PVE drops the user's tokens and ACL entries with it.
+            self.users.remove(words[3])
+            self.tokens.clear()
+            self.acl = [entry for entry in self.acl if entry[1] != words[3]]
+            text = ""
+        elif words[:3] == ["pveum", "role", "delete"]:
+            self.roles.pop(words[3])
+            text = ""
         elif words[:3] == ["pveum", "acl", "modify"]:
             self.acl.append((words[3], words[5], words[7]))
             text = ""
@@ -132,6 +142,9 @@ class FakeCluster:
             text = ""
         elif words[:3] == ["pvesh", "get", "/storage"]:
             text = json.dumps([{"storage": name, **options} for name, options in self.storages.items()])
+        elif words[:3] == ["pvesm", "remove", "abr"]:
+            self.storages.pop("abr")
+            text = ""
         elif words[:2] == ["pvesm", "add"]:
             self.storages[words[3]] = {"type": words[2], "content": words[5], "prune-backups": words[7]}
             text = ""
@@ -190,6 +203,14 @@ class FakeCluster:
             self.installed = helper_version(helper_from_package(package))
             package.unlink()
             answer = {"installed": self.installed}
+        elif command == "remove-package":
+            if any(options.get("type") == "abr" for options in self.storages.values()):
+                return 2, b"", b"abr-node-helper: the cluster has a storage of type abr in /etc/pve/storage.cfg\n"
+            if self.remove_fails:
+                return 1, b"", self.remove_fails + b"abr-node-helper: apt-get could not remove abr-pve-backup\n"
+            removed = self.installed is not None
+            self.installed = None
+            answer = {"removed": removed, "dependencies": ["nbdkit", "nbd-client"] if removed else []}
         elif command == "cluster-info":
             answer = {
                 "members": read("etc/pve/.members")
@@ -348,6 +369,102 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(self.cluster.tokens, {})
         self.assertNotIn("abr", self.cluster.storages)
 
+    def failing_on_node2(self, message: str):
+        """Installs the package on the first node as the setup does, and fails on the second."""
+        install = setup.ensure_package
+
+        def ensuring(shell, node, package, progress=None):
+            if node == "node2":
+                raise PveSetupError(message)
+            return install(shell, node, package, progress)
+
+        self.enterContext(patch.object(setup, "ensure_package", ensuring))
+
+    LOCK = (
+        "apt could not install abr-pve-backup 0.2.0 on node node2, since another process held dpkg's lock for 5 "
+        "minutes: E: Could not get lock /var/lib/dpkg/lock-frontend"
+    )
+
+    def test_a_first_setup_that_fails_on_the_second_node_removes_the_package_from_the_first(self):
+        self.failing_on_node2(self.LOCK)
+
+        with self.assertRaises(PveSetupError) as raised:
+            self.set_up()
+
+        self.assertEqual(str(raised.exception), self.LOCK)
+        self.assertIsNone(self.cluster.installed)
+        self.assertEqual(self.cluster.authorized_keys(), ROOT_KEYS)
+        self.assertEqual(self.cluster.tokens, {})
+        self.assertFalse((self.root / "etc/pve/priv/abr-node-helper").exists())
+        calls = [words[0] for words in self.cluster.helper_calls]
+        self.assertLess(calls.index("remove-package"), calls.index("remove-key"))
+
+    def test_a_first_setup_that_fails_at_the_end_takes_back_everything_it_made(self):
+        def refused(api, path):
+            if path.startswith("/nodes/"):
+                raise PveAuthError(f"GET {path}: invalid token value!", status=401, path=path)
+            return {"active": 1}
+
+        with patch.object(FakeApi, "get", refused):
+            with self.assertRaisesRegex(PveSetupError, "The new API token does not work"):
+                self.set_up()
+
+        self.assertIsNone(self.cluster.installed)
+        self.assertEqual((self.cluster.storages, self.cluster.tokens), ({}, {}))
+        self.assertEqual((self.cluster.users, self.cluster.acl), ({"root@pam"}, []))
+        self.assertEqual(set(self.cluster.roles), {"PVEAdmin"})
+        self.assertEqual(self.cluster.authorized_keys(), ROOT_KEYS)
+        self.assertFalse((self.root / "etc/pve/priv/abr-node-helper").exists())
+
+    def test_a_first_setup_that_fails_leaves_what_the_cluster_had_before(self):
+        self.cluster.users.add("abr@pve")
+        self.cluster.roles["AltaStorBackup"] = "old"
+        self.cluster.installed = "0.1.0"
+        (self.root / "etc/pve/priv/abr-node-helper").write_bytes(helper_text("0.3.0"))
+
+        def refused(api, path):
+            if path.startswith("/nodes/"):
+                raise PveAuthError(f"GET {path}: invalid token value!", status=401, path=path)
+            return {"active": 1}
+
+        with patch.object(FakeApi, "get", refused), self.assertRaises(PveSetupError):
+            self.set_up()
+
+        self.assertEqual(self.cluster.installed, "0.2.0")
+        self.assertEqual(self.cluster.users, {"root@pam", "abr@pve"})
+        self.assertIn("AltaStorBackup", self.cluster.roles)
+        self.assertEqual((self.root / "etc/pve/priv/abr-node-helper").read_bytes(), helper_text("0.3.0"))
+        self.assertFalse([words for words in self.cluster.helper_calls if words[0] == "remove-package"])
+
+    def test_a_package_the_cluster_needs_for_its_storage_stays_after_a_failed_first_setup(self):
+        self.cluster.storages["abr"] = {"type": "abr", "content": "backup"}
+        self.failing_on_node2(self.LOCK)
+
+        with self.assertRaises(PveSetupError) as raised:
+            self.set_up()
+
+        self.assertEqual(str(raised.exception), self.LOCK)
+        self.assertEqual(self.cluster.installed, "0.2.0")
+        self.assertIn("abr", self.cluster.storages)
+        self.assertFalse([words for words in self.cluster.helper_calls if words[0] == "remove-package"])
+
+    def test_what_a_failed_first_setup_could_not_take_back_is_named_in_its_error(self):
+        self.failing_on_node2(self.LOCK)
+        self.cluster.remove_fails = b"E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 4242\n"
+
+        with self.assertRaises(PveSetupError) as raised:
+            self.set_up()
+
+        self.assertEqual(
+            str(raised.exception),
+            f"{self.LOCK}. The setup could not take back all it made: abr-pve-backup on node node1 stays "
+            "(E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 4242); remove it there with: "
+            "apt-get purge abr-pve-backup",
+        )
+        self.assertEqual(self.cluster.installed, "0.2.0")
+        # The key, which the removal went through, and the rest are taken back all the same.
+        self.assertEqual(self.cluster.authorized_keys(), ROOT_KEYS)
+
     def test_a_node_that_cannot_reach_its_repositories_says_so_with_apts_cause(self):
         self.cluster.apt_fails = APT_UNREACHABLE.encode()
         with self.assertRaises(PveSetupError) as raised:
@@ -369,6 +486,8 @@ class SetupTests(unittest.TestCase):
             self.set_up(previous=first["pve"])
         self.assertIn("altastor-inventory:inv-1234-5678", self.cluster.authorized_keys())
         self.assertEqual(self.cluster.tokens, tokens)
+        self.assertEqual(self.cluster.installed, "0.1.0")
+        self.assertFalse([words for words in self.cluster.helper_calls if words[0] == "remove-package"])
 
     def dropping(self, drops: int, failure: type[SshUnreachableError] = SshHandshakeError, message: str = "Error reading SSH protocol banner"):
         clock = [0.0]

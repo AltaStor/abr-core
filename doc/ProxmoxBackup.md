@@ -77,7 +77,13 @@ running VM that turns it on for the VM's address (its first IPv4 address, else I
 shows no addresses until its next setup. `Pool.Audit` lets the inventory name the pool a VM is in; an inventory set up
 before shows no pools until its next setup. A rescan also reads each node's CPU model.
 The setup can run again: `abr inventory edit --password` sets the cluster up anew with the same key, and says what it
-changed. A first setup that fails takes back what it made. A setup again that cannot finish, for example because a
+changed. A first setup that fails takes back what it made on the cluster, and left nothing of AltaStor
+there that the cluster did not have before: the API token, the user `abr@pve` and the role `AltaStorBackup` when the
+setup created them, the storage, the package with the dependencies apt brought in for it alone on every node that had no
+package, the SSH key and the node helper. A package that was on a node before, and the user, the role and the helper of
+an earlier setup, stay. The package also stays when the cluster has a storage `abr` from another setup, which every node
+needs it for. What the take-back could not remove, such as a package on a node that cannot be reached or whose dpkg is
+locked, is named in the error with the command that removes it. A setup again that cannot finish, for example because a
 node cannot be reached over SSH, fails the edit with `inventory_unreachable`, naming the node and the error, and
 leaves the inventory as it was: the API token is replaced only once every online node and the cluster's API have
 answered. A node whose sshd drops the connection before its SSH banner is tried again every 5 seconds for about a
@@ -117,6 +123,7 @@ shared `authorized_keys`, so every node has it, also before the package is insta
 | --- | --- |
 | `version`, `package-status` | The helper's version, the installed package's, and whether the package is current |
 | `install-package` | Installs the abr-pve-backup package that comes on its input, with `apt`; any other package is refused |
+| `remove-package` | Takes back the package a failed first setup installed: purges it and removes the dependencies only it needed; refused while the cluster has a storage of type `abr` |
 | `put-run`, `get-result`, `remove-run` | Writes a run file to `/run/abr`, reads a result file, removes a run's files; only names of runs |
 | `clean-restore` | Releases what a restore's task left behind when it was killed: the NBD devices of the run, their nbdkit, and the lock `create` of the run's VM, once no task works on it |
 | `hand-secrets` | Keeps a run's secrets in memory and hands them once to the PVE task the run file names |

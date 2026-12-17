@@ -38,6 +38,8 @@ FORCED_COMMAND = " ".join(HELPER_COMMAND)
 PACKAGE_MEMBER = "usr/lib/abr/abr-node-helper"
 
 INSTALL_TIMEOUT_SECONDS = 900
+# apt waits a minute for dpkg's lock before it removes the package.
+REMOVE_TIMEOUT_SECONDS = 300
 # A repair waits for a guest agent that still runs a freeze hook, and for QEMU to tear down a backup's snapshot access.
 CLEAN_BACKUP_TIMEOUT_SECONDS = 600
 READY_TIMEOUT_SECONDS = 30
@@ -282,6 +284,18 @@ class NodeHelper:
             raise apt_failure(result.error_text) or self.failure("install-package", result)
         try:
             return str(json.loads(result.text).get("installed") or "")
+        except (ValueError, AttributeError) as exc:
+            raise NodeHelperError(f"The node helper on {self.address} answered {result.text[:200]!r}") from exc
+
+    def remove_package(self) -> tuple[bool, list[str]]:
+        """Takes back the package a failed setup installed, with the dependencies apt brought in for it alone. Returns
+        whether the node had it, and the dependencies removed with it."""
+        result = self.call("remove-package", timeout=REMOVE_TIMEOUT_SECONDS, check=False)
+        if result.status != 0:
+            raise apt_failure(result.error_text) or self.failure("remove-package", result)
+        try:
+            answer = json.loads(result.text)
+            return bool(answer.get("removed")), [str(name) for name in answer.get("dependencies") or []]
         except (ValueError, AttributeError) as exc:
             raise NodeHelperError(f"The node helper on {self.address} answered {result.text[:200]!r}") from exc
 

@@ -255,6 +255,12 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A first setup of a Proxmox VE cluster that failed, for example because apt could not install the package on the
+  second node, left the abr-pve-backup package on the nodes it reached, with its dependencies, although the key, the
+  token, the user and the role were taken back. The setup now removes the package it installed from nodes that had none,
+  through the node helper's new `remove-package`, together with the user, the role, the storage and the helper it made,
+  and names in the error what it could not remove, each with its command. A helper from a package older than 1.0.19
+  does not know `remove-package`: the package stays and the error says how to remove it.
 - A Proxmox VE backup to S3 whose node lost the endpoint while it wrote reported only a failed abort of a multipart
   upload and asked to delete a partial backup by hand, although nothing of the run stayed in the bucket. The failure now
   names the node, the S3 endpoint, the bucket and the disks, drops that advice, and names a partial backup only when
