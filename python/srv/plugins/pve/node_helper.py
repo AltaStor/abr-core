@@ -152,8 +152,9 @@ def version_key(version: str) -> tuple:
 
 
 class SecretsOffer:
-    """A run's secrets, which the helper keeps in memory on the node until the run's task takes them. The SSH channel
-    stays open for as long: closing it, or losing the connection, withdraws the offer."""
+    """A run's secrets, which the helper keeps in memory on the node until the run's task takes them. The offer does not
+    depend on the SSH channel: once that is closed or lost, as by a restart of this server, the helper keeps the secrets
+    only while the run's task runs on the node, so a task that waits for vzdump's lock still gets them."""
 
     def __init__(self, channel: paramiko.Channel, address: str, base: str) -> None:
         self._channel = channel

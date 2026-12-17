@@ -136,8 +136,9 @@ shared `authorized_keys`, so every node has it, also before the package is insta
 **Secrets.** The S3 secret key, the share's password and the encryption key never go into the run file. The backup
 server streams them over its SSH connection to `hand-secrets`, which keeps them in locked memory and offers them on a
 socket in `/run/abr`, root only. It gives them to a process only when it is the run's PVE task: root, on this node,
-named after a task of the run's kind, VM and API token, and asking for the run's ID. It hands them over once, and
-withdraws the offer when the backup server closes its connection or the run file expires.
+named after a task of the run's kind, VM and API token, and asking for the run's ID. It hands them over once. The offer
+ends when the run file expires or is removed. When the backup server's connection ends, as by a restart, the offer
+stands for as long as the run's task runs on the node, so a task that waits for the node's lock still gets its secrets.
 
 **Updates.** One copy serves the whole cluster. Before each run the backup server compares its package's helper with
 the one in `/etc/pve` and replaces an older one; a command already running keeps its old code. Replacing it needs the
@@ -200,7 +201,8 @@ images there that a killed vzdump left without recording them in the VM's config
 
 One vzdump runs at a time on a node: PVE holds a lock per node, so the backups of a job that land on one node wait for
 each other. The task runs in PVE and does not depend on the backup server. Its UPID is kept with the session, so a
-session the server lost by a restart follows the same task again when the server is back, and registers its backup.
+session the server lost by a restart follows the same task again when the server is back, and registers its backup. This
+holds for a task that still waits for the node's lock too: the node helper keeps the run's secrets for it meanwhile.
 
 A backup is of the whole VM, with the disks [What a backup takes](#what-a-backup-takes) lists; disk-level backups are
 refused.
