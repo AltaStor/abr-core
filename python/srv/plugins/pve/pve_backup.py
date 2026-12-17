@@ -1082,6 +1082,14 @@ def _told(line: str) -> str:
     return "" if cleaned != line and cleaned.endswith(":") else cleaned
 
 
+def _repeats(line: str, reason: str) -> bool:
+    """Whether a disk's error line of the task log only repeats a reason that names that disk alone. With several
+    disks named, the line still tells which of them the cause is of."""
+    device, _, said = line.partition(": ")
+    named = _FAILED_DRIVES.search(reason)
+    return bool(said) and named is not None and named.group(1).split() == [device] and said in reason
+
+
 def _failure(vmid: str, node: str, status: dict[str, Any], result: dict[str, Any] | None, errors: list[str]) -> str:
     error = _told(str((result or {}).get("error") or "").strip())
     reason = error or task_error(status) or "unknown error"
@@ -1093,8 +1101,22 @@ def _failure(vmid: str, node: str, status: dict[str, Any], result: dict[str, Any
         reason = "the provider left no result file for this run"
     # An error line of the task log that tells more than the reason, such as vzdump's own: not its summary lines.
     told = [_told(line) for line in errors]
-    more = [line for line in told if line and line not in reason and reason not in line and line != "job errors"]
+    more = [
+        line
+        for line in told
+        if line and line not in reason and reason not in line and line != "job errors" and not _repeats(line, reason)
+    ]
     return f"vzdump of VM {vmid} on node {node} failed: {reason}" + (f"{_TASK_LOG_SAYS}{more[0]}" if more else "")
+
+
+def disks_stopped_by_another(result: dict[str, Any] | None) -> list[str]:
+    """What to warn of for each disk that did not fail itself but was not backed up because another one had failed."""
+    disks = (result or {}).get("disks") or {}
+    return [
+        f"{device} was not backed up: {entry.get('error') or 'another disk failed'}"
+        for device, entry in sorted(disks.items())
+        if isinstance(entry, dict) and entry.get("stopped_by")
+    ]
 
 
 def _find_unrecorded(
@@ -1354,6 +1376,14 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
             # in between reads it again when it follows the task once more.
             try:
                 result = _read_result(shell, vmid, run_id)
+                for warning in [] if stopped() else disks_stopped_by_another(result):
+                    emit(
+                        "transfer",
+                        log.progress(),
+                        warning,
+                        log_level="warn",
+                        warning={"code": "disk_stopped", "message": warning, "vm_name": vm_name},
+                    )
                 registered = _register(
                     task=task,
                     status=status,

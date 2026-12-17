@@ -255,6 +255,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- When one disk of a Proxmox VE VM failed, the backup's error named every disk not yet backed up as failed with that
+  disk's cause, also disks whose backup had not started, and the session had no warning. With abr-pve-backup 1.0.23 the
+  error names only the disks that failed themselves, and each disk stopped or not started because of them is a warning
+  of the session that names the disk that failed. An error that names one disk no longer repeats its cause from the PVE
+  task log ("; the task log says: drive-scsi0: ...").
 - A Proxmox VE backup that waited for the node's vzdump lock failed with "the secrets of run ... are not on offer" when
   the backup server was restarted, upgraded or killed in that wait, although the session followed its task again. The
   node helper of abr-pve-backup 1.0.22 keeps the run's secrets while the task runs, also without the server, so the task

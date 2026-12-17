@@ -421,6 +421,10 @@ on the node holds the provider's own lines, starting with one that names the run
 are never written to either; on the node they never reach a file, and live only in the node helper's memory until the
 task takes them, and then in the processes that use them.
 
+When one disk of a VM fails, the backup fails with the name of that disk and its cause. The disks running beside it are
+stopped and those after it do not start; the session names each of them in a warning, such as "drive-scsi1 was not
+backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
+
 ## Troubleshooting
 
 | Session says | Look at |

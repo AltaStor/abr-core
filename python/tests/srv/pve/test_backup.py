@@ -978,6 +978,55 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(len(self.discarded), 1)
         self.assertIn("/run/abr/backup-9002.result.json", cluster.shell_.removed)
 
+    def failed_disk_cluster(self) -> FakeCluster:
+        """A run whose disk scsi0 failed while efidisk0 ran beside it and tpmstate0 waited."""
+        result = _result(
+            {
+                "scsi0": ("new", "new", "full"),
+                "efidisk0": ("new", "new", "full"),
+                "tpmstate0": ("new", "new", "full"),
+            },
+            status="error",
+        )
+        result["error"] = "backup of drive-scsi0 failed: abr-nbd-tool was ended by SIGKILL"
+        for device, error, stopped_by in (
+            ("drive-scsi0", "abr-nbd-tool was ended by SIGKILL", None),
+            ("drive-efidisk0", "stopped, since drive-scsi0 failed", "drive-scsi0"),
+            ("drive-tpmstate0-backup", "not started, since drive-scsi0 failed", "drive-scsi0"),
+        ):
+            result["disks"][device].update(status="error", error=error, stopped_by=stopped_by, tool=None)
+        cluster = FakeCluster(result, {"status": "stopped", "exitstatus": "job errors"})
+        cluster.log = ["INFO: drive-scsi0: full backup to scsi0, bitmap new", "INFO: drive-scsi0: 50%"]
+        return cluster
+
+    def test_the_disks_stopped_because_another_failed_are_warnings_and_not_the_failure(self):
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING"):
+            with self.assertRaisesRegex(
+                PveBackupError, r"failed: backup of drive-scsi0 failed: abr-nbd-tool was ended by SIGKILL$"
+            ):
+                self.run_session(self.failed_disk_cluster())
+        warned = [update for update in self.progress if update.get("log_level") == "warn"]
+        self.assertEqual(
+            [update["warning"] for update in warned],
+            [
+                {"code": "disk_stopped", "message": message, "vm_name": "web"}
+                for message in (
+                    "drive-efidisk0 was not backed up: stopped, since drive-scsi0 failed",
+                    "drive-tpmstate0-backup was not backed up: not started, since drive-scsi0 failed",
+                )
+            ],
+        )
+        reached = next(update["progress"] for update in self.progress if update.get("message") == "drive-scsi0: 50%")
+        self.assertEqual({update["progress"] for update in warned}, {reached})
+
+    def test_a_stopped_session_does_not_warn_of_its_disks(self):
+        cluster = self.failed_disk_cluster()
+        cluster.stop_during_task = True
+        with patch.object(pve_backup, "cancel_requested", return_value=True):
+            with self.assertRaises(TaskStopRequested):
+                self.run_session(cluster)
+        self.assertNotIn("was not backed up", self.messages())
+
     def test_a_run_that_lost_the_s3_endpoint_names_it_drops_the_removal_advice_and_names_what_stays(self):
         cluster = FakeCluster(
             _result({"scsi0": ("new", "new", "full")}, status="error"),
@@ -1308,6 +1357,21 @@ class SessionTests(unittest.TestCase):
             message,
             "vzdump of VM 9002 on node n1 failed: job errors; "
             "the task log says: cannot setup backup access without fleecing",
+        )
+
+    def test_a_failure_does_not_repeat_the_cause_of_the_one_disk_it_names(self):
+        status = {"status": "stopped", "exitstatus": "job errors"}
+        killed = "abr-nbd-tool was ended by SIGKILL"
+        lines = [f"drive-scsi0: {killed}", f"Backup of VM 9002 failed - backup of drive-scsi0 failed: {killed}"]
+        one = pve_backup._failure("9002", "n1", status, {"error": f"backup of drive-scsi0 failed: {killed}"}, lines)
+        self.assertEqual(one, f"vzdump of VM 9002 on node n1 failed: backup of drive-scsi0 failed: {killed}")
+
+        both = f"backup of drive-scsi0 drive-scsi1 failed: {killed}"
+        two = pve_backup._failure("9002", "n1", status, {"error": both}, lines)
+        self.assertEqual(
+            two,
+            f"vzdump of VM 9002 on node n1 failed: {both}; the task log says: drive-scsi0: {killed}",
+            "with two disks named, the line says which of them the cause is of",
         )
 
 
