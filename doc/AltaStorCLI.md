@@ -552,7 +552,7 @@ abr inventory add
 
 Description: Register a new virtualization inventory source. 
 
-abr inventory add --name <name> --type <vsphere|hyper-v|proxmox-ve|xcp-ng> --address <host/ip> [--port <int>] [--protocol <https|http>] [--username <user>] [--password [<pass>]] [--token [<token>]] [--insecure] [--api <vddk|soap>] [--vddk-lib <path|librevddk>] 
+abr inventory add --name <name> --type <vsphere|hyper-v|proxmox-ve|xcp-ng> --address <host/ip> [--port <int>] [--protocol <https|http>] [--username <user>] [--password [<pass>]] [--token [<token>]] [--insecure] [--api <vddk|soap>] [--vddk-lib <path|librevddk>] [--bypass-vcenter] 
 
 The password comes from ABR_INVENTORY_PASSWORD and the token from ABR_INVENTORY_TOKEN, or the password is asked for interactively. A value typed after --password or --token is still accepted, but every local user can read it (ps, /proc) while the command runs, and it stays in the shell history. 
 
@@ -643,28 +643,39 @@ Over soap:
 - a replication rebuilds the replica from each new restore point (SOAP cannot
   write into a disk that has a snapshot), and its session says so.
 
-A vsphere inventory can be a vCenter Server or a standalone ESXi host. When an
-ESXi host is also managed by a vCenter, register the vCenter instead: through a
-direct host connection the server cannot stop that vCenter's Storage vMotion and
-DRS from moving the VM while its disks are being read.
+A vsphere inventory can be a vCenter Server or a standalone ESXi host. An ESXi
+host that a vCenter manages is reached only through that vCenter, in a cluster
+or not and whether that vCenter is registered here or not: through a direct
+host connection the server cannot stop vMotion, Storage vMotion and DRS from
+moving a VM while its disks are being read, and the host's VMs would be listed
+twice. The host itself reports the vCenter that manages it.
 
-An ESXi host that belongs to a cluster is refused: inventory add answers 409
-esx_host_in_cluster and names the cluster in error.details.cluster, inventory
-test reports the same code, and inventory test and inventory edit mark an
-inventory of such a host unavailable. A host does not know its own cluster, so
-the server asks the vCenter that manages it (the address the host reports as
-its management server), which has to be registered here as an inventory. When
-it is not, cannot be reached, refuses the login, or does not list the host to
-the account registered for it, the host is refused with
-esx_host_cluster_unknown, whose error.details.management_server is that
-vCenter's address and whose message says why it could not be asked. A host its
-vCenter keeps outside any cluster is registered as before. For an ESXi
-inventory added earlier, inventory test reports esx_host_cluster_unknown but
-leaves the inventory's status as it was, and inventory edit saves the change
-and writes the reason to the server log. A backup through such an inventory is
-refused before its snapshot when that vCenter says the host is in a cluster;
-when the vCenter cannot be asked, the backup goes on and the server log says
-why.
+inventory add refuses such a host with 409 esx_host_managed_by_vcenter: the
+message names the vCenter, error.details.management_server is its address, and
+when it is registered here error.details.vcenter_inventory names its inventory
+(and the message says why it could not be asked about the host, when it could
+not). A host keeps the address of the vCenter it was last managed by, so a host
+taken over from a vCenter that no longer exists is refused the same way until
+that vCenter releases it; --bypass-vcenter registers it meanwhile.
+When that vCenter is registered and answers and keeps the host in a cluster,
+the refusal is esx_host_in_cluster instead, with the cluster in
+error.details.cluster. inventory test of an ESXi inventory added earlier
+answers with the same code; it marks the inventory unavailable only for a
+clustered host and otherwise leaves its status as it was, and inventory edit
+saves the change and writes the reason to the server log. A backup through
+such an inventory is refused before its snapshot when that vCenter says the
+host is in a cluster; when the vCenter cannot be asked, the backup goes on and
+the server log says why.
+
+--bypass-vcenter (bypass_vcenter in the API) is for disaster recovery, when the
+vCenter that manages a host is down: inventory add then registers the host
+directly, in a cluster or not, and answers with a warning that names the
+vCenter and asks to remove the inventory once it is back; inventory test gives
+that warning too. The server does not check that the vCenter is down, and
+nothing removes the inventory for you: while it stays the host's VMs are listed
+twice, and once the vCenter answers again a backup through it is refused when
+the host is in a cluster. It takes a vsphere inventory only and is dropped for
+a vCenter and for a host no vCenter manages.
 
 abr inventory list 
 

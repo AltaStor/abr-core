@@ -73,6 +73,12 @@ class InventoryCommands:
         add_secret_argument(add, "--password", env_var=INVENTORY_PASSWORD_ENV_VAR, help_text="Inventory password")
         add_secret_argument(add, "--token", env_var=INVENTORY_TOKEN_ENV_VAR, help_text="Inventory token")
         add.add_argument("--insecure", action="store_true", help="Disable SSL verification")
+        add.add_argument(
+            "--bypass-vcenter",
+            action="store_true",
+            help="vSphere only: register an ESXi host that a vCenter manages directly, for use while that vCenter is "
+            "down; the inventory stays until you remove it once the vCenter is back",
+        )
         add_api = add.add_mutually_exclusive_group()
         add_api.add_argument(
             "--api",
@@ -230,6 +236,7 @@ class InventoryCommands:
             **({"api": args.api} if args.api else {}),
             **({"transport": args.transport} if args.transport else {}),
             **({"vddk_library": args.vddk_lib} if args.vddk_lib else {}),
+            **({"bypass_vcenter": True} if args.bypass_vcenter else {}),
         }
         result = run_with_elapsed_indicator(
             lambda: deps.context.api_client.post(
@@ -238,7 +245,14 @@ class InventoryCommands:
             label="Registering the inventory",
         )
         deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("type", "TYPE"), ("endpoint", "ENDPOINT"), ("status", "STATUS")])
+        self._print_warnings(result)
         return 0
+
+    @staticmethod
+    def _print_warnings(result: object) -> None:
+        warnings = result.get("warnings") if isinstance(result, dict) else None
+        for warning in warnings if isinstance(warnings, list) else []:
+            print(f"Warning: {warning}", file=sys.stderr)
 
     def list(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
@@ -284,10 +298,7 @@ class InventoryCommands:
         deps = CommandDependencies(args)
         result = deps.context.api_client.delete(f"api/v1/inventories/{self._resolve_id(deps, args)}")
         deps.context.print_output(result, [("id", "ID"), ("removed", "REMOVED")])
-        # What the server could not clean up, such as a Proxmox VE inventory's token and SSH key left on its cluster.
-        warnings = result.get("warnings") if isinstance(result, dict) else None
-        for warning in warnings if isinstance(warnings, list) else []:
-            print(f"Warning: {warning}", file=sys.stderr)
+        self._print_warnings(result)
         return 0
 
     def rescan(self, args: argparse.Namespace) -> int:
@@ -304,7 +315,9 @@ class InventoryCommands:
 
     def test(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
-        deps.context.print_output(deps.context.api_client.post(f"api/v1/inventories/{self._resolve_id(deps, args)}/test"), [("id", "ID"), ("name", "NAME"), ("status", "STATUS"), ("message", "MESSAGE")])
+        result = deps.context.api_client.post(f"api/v1/inventories/{self._resolve_id(deps, args)}/test")
+        deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("status", "STATUS"), ("message", "MESSAGE")])
+        self._print_warnings(result)
         return 0
 
     @staticmethod

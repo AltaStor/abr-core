@@ -20,13 +20,22 @@ class EsxHostInClusterError(ValueError):
 
     code = "esx_host_in_cluster"
 
-    def __init__(self, cluster_name: str) -> None:
+    def __init__(self, cluster_name: str, *, management_server: str = "", vcenter_name: str = "") -> None:
         self.cluster_name = str(cluster_name or "cluster")
         self.details = {"cluster": self.cluster_name}
+        if not management_server:
+            super().__init__(
+                f"This ESXi host belongs to cluster '{self.cluster_name}'. Hosts that "
+                "are part of a cluster cannot be registered or backed up directly; "
+                "register the managing vCenter instead."
+            )
+            return
+        self.details["management_server"] = management_server
+        if vcenter_name:
+            self.details["vcenter_inventory"] = vcenter_name
         super().__init__(
-            f"This ESXi host belongs to cluster '{self.cluster_name}'. Hosts that "
-            "are part of a cluster cannot be registered or backed up directly; "
-            "register the managing vCenter instead."
+            f"This ESXi host belongs to cluster '{self.cluster_name}' of vCenter {management_server}; "
+            f"{_reached_through(management_server, vcenter_name)}"
         )
 
 
@@ -36,6 +45,7 @@ class EsxHostClusterUnknownError(EsxHostInClusterError):
     def __init__(self, management_server: str, *, vcenter_name: str = "", reason: str = "") -> None:
         self.cluster_name = None
         self.management_server = management_server
+        self.reason = reason
         self.details = {"management_server": management_server}
         if vcenter_name:
             self.details["vcenter_inventory"] = vcenter_name
@@ -52,6 +62,72 @@ class EsxHostClusterUnknownError(EsxHostInClusterError):
                 f"cluster cannot be registered or backed up directly; register vCenter {management_server} instead."
             )
         ValueError.__init__(self, message)
+
+
+class EsxHostManagedError(EsxHostClusterUnknownError):
+    code = "esx_host_managed_by_vcenter"
+
+    def __init__(self, management_server: str, *, vcenter_name: str = "", reason: str = "") -> None:
+        self.cluster_name = None
+        self.management_server = management_server
+        self.reason = reason
+        self.details = {"management_server": management_server}
+        if vcenter_name:
+            self.details["vcenter_inventory"] = vcenter_name
+        unasked = f" Inventory '{vcenter_name}' could not be asked about this host just now: {reason.rstrip('.')}." if reason else ""
+        ValueError.__init__(
+            self,
+            f"This ESXi host is managed by vCenter {management_server}; "
+            f"{_reached_through(management_server, vcenter_name)}{unasked}",
+        )
+
+
+def _reached_through(management_server: str, vcenter_name: str) -> str:
+    through = (
+        f"back up and restore its VMs through inventory '{vcenter_name}'"
+        if vcenter_name
+        else f"register vCenter {management_server} instead"
+    )
+    return (
+        f"hosts managed by a vCenter are reached only through it, so {through}. If that vCenter is down, inventory "
+        "add --bypass-vcenter (bypass_vcenter in the API) registers the host directly; that inventory stays until it "
+        "is removed."
+    )
+
+
+def bypass_warning(management_server: str) -> str:
+    return (
+        f"This ESXi host is managed by vCenter {management_server} and is reached directly only because "
+        f"--bypass-vcenter was given; remove this inventory once vCenter {management_server} is back: until then its "
+        "VMs are listed twice, and a backup through it is refused while that vCenter answers and keeps the host in a "
+        "cluster."
+    )
+
+
+def direct_host_refusal(
+    node: Any, record: dict[str, Any], *, connect: Callable[..., Any], inventories: Iterable[dict[str, Any]]
+) -> tuple[EsxHostInClusterError | None, str]:
+    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    host = node.managed_host()
+    management_server = str(host.get("management_server") or "")
+    if metadata.get("bypass_vcenter"):
+        return None, management_server
+    cluster = node.clustered_host_name()
+    if cluster and not management_server:
+        return EsxHostInClusterError(cluster), ""
+    if not management_server:
+        return None, ""
+    vcenter = registered_vcenter(management_server, str(record.get("id") or ""), inventories)
+    vcenter_name = str((vcenter or {}).get("name") or "")
+    reason = ""
+    if vcenter is not None and not cluster:
+        try:
+            cluster = vcenter_cluster_of(host, record, vcenter, connect=connect)
+        except EsxHostClusterUnknownError as exc:
+            reason = exc.reason
+    if cluster:
+        return EsxHostInClusterError(cluster, management_server=management_server, vcenter_name=vcenter_name), management_server
+    return EsxHostManagedError(management_server, vcenter_name=vcenter_name, reason=reason), management_server
 
 
 def addresses_of(value: Any) -> set[str]:
@@ -94,6 +170,13 @@ def direct_host_cluster(
     vcenter = registered_vcenter(management_server, str(record.get("id") or ""), inventories)
     if vcenter is None:
         raise EsxHostClusterUnknownError(management_server)
+    return vcenter_cluster_of(host, record, vcenter, connect=connect)
+
+
+def vcenter_cluster_of(
+    host: dict[str, Any], record: dict[str, Any], vcenter: dict[str, Any], *, connect: Callable[..., Any]
+) -> str | None:
+    management_server = str(host.get("management_server") or "")
     metadata = vcenter.get("metadata") if isinstance(vcenter.get("metadata"), dict) else {}
     credentials = metadata.get("credentials") if isinstance(metadata.get("credentials"), dict) else {}
     own_metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}

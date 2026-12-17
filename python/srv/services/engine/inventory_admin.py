@@ -31,6 +31,7 @@ from python.srv.plugins.vcenter import disk_transport
 from python.srv.plugins.vcenter.host_cluster import (
     EsxHostClusterUnknownError,
     EsxHostInClusterError,
+    bypass_warning,
 )
 from python.srv.services import vsphere_access
 from python.srv.services.api_errors import ApiError, api_error
@@ -268,6 +269,14 @@ def create_inventory_record(payload: dict[str, Any]) -> dict[str, Any]:
     common._validate_text_fields(payload, INVENTORY_TEXT_FIELDS, code="invalid_inventory")
     common._ensure_description_text(common._description_value(payload), field="Inventory description", code="invalid_inventory")
     common._ensure(bool(address), 422, "invalid_inventory", "Inventory address is required")
+    bypass_vcenter = bool(payload.get("bypass_vcenter"))
+    common._ensure(
+        not bypass_vcenter or inventory_type == "vsphere",
+        422,
+        "invalid_inventory",
+        "--bypass-vcenter (bypass_vcenter in the API) is for an ESXi host whose vCenter is down; it takes a vSphere "
+        "inventory only",
+    )
     if inventory_type == "vsphere":
         common._ensure(bool(username), 422, "invalid_inventory", "vSphere inventory requires username")
         common._ensure(bool(password), 422, "invalid_inventory", "vSphere inventory requires password")
@@ -334,6 +343,7 @@ def create_inventory_record(payload: dict[str, Any]) -> dict[str, Any]:
                 "password": password or None,
             },
             "token": token or None,
+            **({"bypass_vcenter": True} if bypass_vcenter else {}),
         },
     }
     _apply_inventory_access(record, payload, creating=True)
@@ -358,6 +368,7 @@ def create_inventory_record(payload: dict[str, Any]) -> dict[str, Any]:
     except pve_inventory.PveAlreadyRegisteredError as exc:
         raise _already_registered_error(exc) from exc
     record = pve_inventory.apply_setup(record, proof)
+    warnings = _bypassed_vcenter(record, str(proof.get("managed_by") or ""))
     try:
         record = _apply_inventory_identity(record, proof.get("identity") or {})
     except HyperVAlreadyRegisteredError as exc:
@@ -375,7 +386,19 @@ def create_inventory_record(payload: dict[str, Any]) -> dict[str, Any]:
         # responsive by doing it in the background. Lazy discovery in
         # `job create` still covers the case where this has not finished.
         schedule_inventory_discovery(record["id"])
-    return inventory_records.normalize_inventory_record(record)
+    created = inventory_records.normalize_inventory_record(record)
+    return {**created, "warnings": warnings} if warnings else created
+
+
+def _bypassed_vcenter(record: dict[str, Any], managed_by: str) -> list[str]:
+    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    if not managed_by:
+        metadata.pop("bypass_vcenter", None)
+        return []
+    metadata["managed_by_vcenter"] = managed_by
+    warning = bypass_warning(managed_by)
+    LOGGER.warning("Inventory %s: %s", record.get("name"), warning)
+    return [warning]
 
 
 def _proof_of_connection(result: Any) -> dict[str, Any]:
@@ -539,6 +562,7 @@ def test_inventory(record_id: str) -> dict[str, Any]:
     checked_at = utc_now()
     try:
         identity = provider.test_connection(record)
+        managed_by = str(identity.pop("managed_by", "") or "") if isinstance(identity, dict) else ""
     except EsxHostInClusterError as exc:
         if not isinstance(exc, EsxHostClusterUnknownError):
             update_hypervisor_fields(
@@ -595,6 +619,7 @@ def test_inventory(record_id: str) -> dict[str, Any]:
         "type": inventory_type_from_record(record),
         "status": "success",
         "message": "Connection successful",
+        **({"warnings": [bypass_warning(managed_by)]} if managed_by else {}),
     }
 
 

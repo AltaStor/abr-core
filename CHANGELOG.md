@@ -268,6 +268,12 @@ All notable changes to this project are documented in this file.
   the backup server was restarted, upgraded or killed in that wait, although the session followed its task again. The
   node helper of abr-pve-backup 1.0.22 keeps the run's secrets while the task runs, also without the server, so the task
   finds them once it gets the lock, and the session registers its restore point.
+- An ESXi host that a vCenter keeps outside any cluster was registered by `abr inventory add` beside its registered
+  vCenter, so its VMs were listed twice, and refused with a message about clusters when that vCenter was not
+  registered. A host that a vCenter manages is now refused either way, naming the vCenter to go through, with
+  `esx_host_managed_by_vcenter` (`esx_host_in_cluster` when that vCenter answers that the host is in a cluster);
+  `inventory add --bypass-vcenter` registers it directly for use while that vCenter is down, with a warning to remove
+  the inventory once it is back.
 - A Proxmox VE restore checked the free room of its storages by the last inventory scan, so an in-place restore onto a
   storage that had filled up since was accepted, stopped the VM, and failed after PVE had removed its disks. The room is
   now also read from the node, where the VM runs now, when the restore starts and again before the VM is stopped or
@@ -332,9 +338,8 @@ All notable changes to this project are documented in this file.
   downloads. A Proxmox VE restore now records its read and written bytes too.
 - An ESXi host that belongs to a vCenter cluster was registered on its own by `abr inventory add`, and `inventory
   test` passed it, since the host's own connection never shows its cluster. The server now asks the vCenter that
-  manages the host, and refuses a clustered host with `esx_host_in_cluster` naming the cluster; a host whose vCenter
-  is not registered here, cannot be reached or does not list the host is refused with `esx_host_cluster_unknown`. A
-  backup through such an inventory added earlier is refused before its snapshot when the host is in a cluster.
+  manages the host, and refuses a clustered host with `esx_host_in_cluster` naming the cluster. A backup through such
+  an inventory added earlier is refused before its snapshot when the host is in a cluster.
 - A local repository whose folder let others in, such as one made with mode 755, took backups and passed
   `abr repo verify`, but refused its configuration backup, and `abr repo rescan` showed it with nothing to import.
   `repo add`, `repo edit`, `repo verify`, `repo rescan` and a configuration backup now narrow such a folder to 750, what
