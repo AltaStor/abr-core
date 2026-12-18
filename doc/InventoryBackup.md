@@ -42,8 +42,9 @@ Each backup is one object in the folder `.abr-inventory` of each repository of t
 makes the folder, at mode 750, with the first backup; the repository's own folder is left as it is, so a folder that an
 administrator shares by hand keeps its mode. In an S3 repository with Object Lock the object is held as the VM backups
 are. Each repository keeps the newest backups of the inventory, 14 unless the job says otherwise; one still on hold
-stays until its hold ends. To take the backups somewhere else by hand, copy the folder: a server lists and opens what
-it finds there as soon as the repository is added.
+stays until its hold ends. One that the repository refuses to delete for another reason, such as an access key
+without `s3:DeleteObject`, stays too, and the run warns with the cause. To take the backups somewhere else by hand,
+copy the folder: a server lists and opens what it finds there as soon as the repository is added.
 
 The front of the object, the **envelope**, can be read without a password: the inventory's name, the platform and its
 version, the cluster and node names, the parts, counts and sizes, and whether the backup is partial. It holds no node

@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+from python.srv.core import s3_diagnosis
 from python.srv.core.storage_tool import StorageToolError
 from python.srv.services.inventory_backup import envelope, store
 from python.srv.services.inventory_backup.service import MadeBackup
@@ -39,6 +41,8 @@ class FakeStorage:
         self.listed: list[str] = []
         self.held: dict[str, int] = {}
         self.locked: set[str] = set()
+        # What the storage answers to a delete it refuses for its own reasons, by object
+        self.refusals: dict[str, str] = {}
         self.saved: list[tuple[str, str | None]] = []
         self.listing_error: StorageToolError | None = None
         self.save_error: StorageToolError | None = None
@@ -67,6 +71,8 @@ class FakeStorage:
         return [], sorted(shown)
 
     def remove_disk_tool_backup(self, repository, abr_path, name, *, timeout=None):
+        if name in self.refusals:
+            raise StorageToolError(self.refusals[name])
         if name in self.locked:
             raise StorageToolError(f"{name} is locked until later")
         del self.objects[name]
@@ -204,6 +210,13 @@ class RetentionTest(StoreTestCase):
         self.assertEqual(stored.removed, [])
         self.assertIn("abr-inventory-inv-7-20261215T083000Z could not be removed", stored.warnings[0])
 
+    def test_a_file_repository_never_takes_a_refusal_for_a_hold(self):
+        self.store_at(self.repository, 8)
+        self.storage.refusals["abr-inventory-inv-7-20261215T083000Z"] = "Error: the file is locked by another process"
+        stored = self.store_at(self.repository, 9, keep=1)
+        self.assertEqual(stored.held, [])
+        self.assertIn("the file is locked by another process", stored.warnings[0])
+
     def test_a_repository_that_cannot_be_listed_still_has_the_new_backup(self):
         self.storage.listing_error = StorageToolError("too old to list")
         stored = self.store_at(self.repository, 12)
@@ -253,3 +266,49 @@ class ListingTest(StoreTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RefusedDeleteTest(StoreTestCase):
+    """An S3 repository with Object Lock that refuses to delete an older backup: its hold, or a cause the run names."""
+
+    # The repository holds for 30 days: a backup of November 1 was held until December 1
+    PAST_HOLD = "abr-inventory-inv-7-20261101T083000Z"
+    IN_HOLD = "abr-inventory-inv-7-20261201T083000Z"
+    DENIED = "Error: deleteObject: AccessDenied: Access Denied.\nError: failed to remove backup '{name}'"
+
+    def setUp(self):
+        super().setUp()
+        now = datetime(2026, 12, 15, 13, 0, tzinfo=timezone.utc)
+        self.enterContext(mock.patch.object(store, "_now", return_value=now))
+        # The bucket answers a listing, so a refused delete is a key without the right to delete
+        reply = s3_diagnosis.S3Reply(200, "", "", "")
+        self.enterContext(mock.patch.object(s3_diagnosis, "ask_bucket", return_value=reply))
+
+    def refuse(self, name: str, text: str) -> store.Stored:
+        self.storage.objects[name] = b"x"
+        self.storage.refusals[name] = text.format(name=name)
+        return self.store_at(S3_REPOSITORY, 12, keep=1)
+
+    def test_a_key_that_may_not_delete_is_a_warning_with_the_right_it_needs(self):
+        stored = self.refuse(self.PAST_HOLD, self.DENIED)
+        self.assertEqual(stored.held, [])
+        self.assertEqual(len(stored.warnings), 1)
+        self.assertIn(f"The older backup {self.PAST_HOLD} could not be removed", stored.warnings[0])
+        self.assertIn("s3:DeleteObject", stored.warnings[0])
+        self.assertIn(self.PAST_HOLD, self.storage.objects)
+
+    def test_a_backup_within_its_hold_is_held_whatever_the_storage_says(self):
+        stored = self.refuse(self.IN_HOLD, self.DENIED)
+        self.assertEqual(stored.held, [self.IN_HOLD])
+        self.assertEqual(stored.warnings, [])
+
+    def test_a_hold_made_longer_is_still_a_hold_when_the_storage_names_it(self):
+        for text in (
+            "Error: deleteObject: InvalidRequest: Object is WORM protected and cannot be overwritten",
+            "Error: deleteObject: AccessDenied: Access Denied because object protected by object lock.",
+        ):
+            with self.subTest(text=text):
+                stored = self.refuse(self.PAST_HOLD, text)
+                self.assertEqual(stored.held, [self.PAST_HOLD])
+                self.assertEqual(stored.warnings, [])
+                del self.storage.objects[self.PAST_HOLD]

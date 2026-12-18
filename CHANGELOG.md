@@ -272,6 +272,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- An inventory-backup job's retention in an S3 repository with Object Lock took every refused delete for a hold and
+  kept the backup without a word, also when the access key may not delete objects. A backup now counts as held while
+  it is within the hold the repository's lock gave it, or when the storage names the hold; any other refusal is a
+  warning of the run that names the cause as `abr repo verify` does, such as a key without s3:DeleteObject.
 - The live bytes read of a Proxmox VE full backup (`processed_bytes`) counted each disk's capacity while it was read
   and dropped to the bytes vzdump read when the disk ended, so it went back at every disk and a rate computed from it
   went negative. A disk being read in full now counts against the data its storage says the volume holds (the
