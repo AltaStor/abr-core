@@ -6,6 +6,11 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- An agent skill for AI agents with a shell, such as Claude Code: `abr-cli` in the Agent Skills format, shipped with
+  the CLI in `/opt/altastor-backup/python/cli/agent_skills`. It teaches the agent to answer questions about the server
+  with `abr --output json` read commands, to start a job, a verification or a rescan only when the user asks, and never
+  to restore, stop, delete or change anything; the user signs in. A test keeps its commands in step with the CLI and
+  their functions in the read and operate categories. [doc/CLI.md](doc/CLI.md) says how to install it.
 - The server tells systemd the state of its catalog database as the service's status text (`systemctl show -p
   StatusText altastor-backup-server`), readable without a sign-in: waiting for it at the start, unavailable, or missing
   and to be restored, and empty while it answers. A running server checks the database every 10 seconds. The service

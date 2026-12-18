@@ -45,3 +45,26 @@ Important notes:
   `--force-full` remains accepted as a compatibility alias.
 
 Pre-v4.1 command examples are obsolete.
+
+## Agent skill
+
+The CLI package ships an agent skill, `abr-cli`, in the Agent Skills format: a folder with `SKILL.md` and a reference
+of the read commands. It teaches an AI agent that runs shell commands, such as Claude Code, to answer questions about
+the server with `abr --output json`: how the jobs did, why a run failed, when a VM was last backed up, how full the
+repositories are, whether the hypervisors answer, and who did what. The agent:
+
+- runs read commands only, within the signed-in user's role;
+- starts a job, a verification or a rescan only when the user asks, after showing the command;
+- never restores, stops, deletes or changes anything, and gives the user the command instead;
+- never handles a password: the user signs in with `abr auth login` in their own terminal.
+
+Install it for one user of Claude Code:
+
+```bash
+mkdir -p ~/.claude/skills && cp -r /opt/altastor-backup/python/cli/agent_skills/abr-cli ~/.claude/skills/
+```
+
+or into a project's `.claude/skills` folder. Other agents take the folder into their own skills folder. What the
+commands return goes to the model provider of the agent: the names of VMs, hosts, jobs and repositories, and log
+lines; never a password or a key, which the server does not return. A user whose role reads less gives the agent
+less to read.
