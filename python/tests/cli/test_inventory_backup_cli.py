@@ -5,13 +5,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import re
 import stat
 import tempfile
+import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from python.cli.commands import repository_commands
 from python.cli.exit_codes import PERMISSION_DENIED, VALIDATION_FAILED
 from python.srv.core.mongo_db_wrapper import JOBS
 from python.srv.services import rbac
@@ -96,6 +101,30 @@ class JobCommandTest(InventoryBackupCliCase):
         self.assertTrue(settings["recovery_public"])
         self.assertEqual(self.cli("job", "edit", "--name", "Lab config", "--no-recovery-key")[0], 0)
         self.assertEqual(self.job()["inventory_backup"]["recovery_public"], "")
+
+    def test_the_job_list_shows_every_repository_and_no_vms(self) -> None:
+        self.cli(
+            "job",
+            "create-inventory-backup",
+            "--name",
+            "Lab config",
+            "--inventory",
+            "lab cluster",
+            "--repo",
+            "Main",
+            "--repo",
+            "Offsite",
+        )
+
+        code, out, err = self.cli("job", "list")
+
+        self.assertEqual(code, 0, err)
+        row = next(line for line in out.splitlines() if "Lab config" in line)
+        # TYPE, INVENTORY, REPOSITORY, VMS, COMPRESSION and ENCRYPTED
+        self.assertEqual(
+            re.split(r"\s{2,}", row.strip())[2:8],
+            ["inventory-backup", "lab cluster", "Main, Offsite", "-", "-", "True"],
+        )
 
     def test_the_options_of_an_inventory_backup_job_are_refused_for_a_backup_job(self) -> None:
         code, _out, err = self.cli("job", "edit", "--name", "Lab VMs", "--keep", "7")
@@ -290,3 +319,57 @@ class ReadingCommandTest(InventoryBackupCliCase):
         for argv in (("inventory-backup", "list"), ("inventory-backup", "verify", "--name", FIRST, "--repo", "Main")):
             with self.subTest(argv=argv):
                 self.assertEqual(self.cli(*argv, role=rbac.AUDITOR)[0], PERMISSION_DENIED)
+
+
+class JobDefinitionsTest(unittest.TestCase):
+    """abr repo show-jobs: each job of the definitions a repository holds, in the words of its type."""
+
+    DOCUMENT = {
+        "created_at": "2026-12-18T10:00:00Z",
+        "inventories": [{"id": "pve-1", "name": "lab cluster", "kind": "proxmox-ve", "address": "192.0.2.10"}],
+        "repositories": [{"id": "r1", "name": "Main"}, {"id": "r2", "name": "Offsite"}],
+        "jobs": [
+            {
+                "name": "Lab VMs",
+                "job_type": "backup",
+                "enabled": True,
+                "inventory_id": "pve-1",
+                "vm_ids": ["100", "101"],
+                "repo_id": "r1",
+                "retention_days": 14,
+            },
+            {
+                "name": "Lab config",
+                "job_type": "inventory-backup",
+                "enabled": True,
+                "inventory_id": "pve-1",
+                "repo_id": "r1",
+                "inventory_backup": {"repository_ids": ["r1", "r2"], "keep": 14},
+            },
+            {
+                "name": "Catalog",
+                "job_type": "config-backup",
+                "enabled": False,
+                "repo_id": "r2",
+                "config_backup": {"repository_ids": ["r2"]},
+            },
+        ],
+    }
+
+    def test_each_job_says_what_it_backs_up_where_to_and_what_it_keeps(self) -> None:
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            repository_commands._print_job_definitions(
+                {"servers": [{"own": True, "documents": 1, "newest": self.DOCUMENT}]}
+            )
+
+        lines = printed.getvalue().splitlines()
+        self.assertEqual(
+            lines[1:4],
+            [
+                "  Job Lab VMs (backup, enabled): 2 VM(s) of lab cluster to Main, retention 14 day(s)",
+                "  Job Lab config (inventory-backup, enabled): configuration of lab cluster to Main, Offsite, "
+                "the newest 14 kept",
+                "  Job Catalog (config-backup, disabled): the server's catalog to Offsite",
+            ],
+        )
