@@ -392,6 +392,8 @@ class JobDTO(_LenientModel):
         ),
     )
     config_backup: DocObject = Field(default=None, description="Config-backup jobs only: the repositories the configuration backup goes into, whether the password is set (it is never shown), the names of the two copies kept, and the outcome per repository of the last run")
+    inventory_backup: DocObject = Field(default=None, description="Inventory-backup jobs only: the inventory, the repositories, whether the password is set (it is never shown), whether a recovery key is in use, the number of backups kept, and the outcome per repository of the last run")
+    new_recovery_key: DocStr = Field(default=None, description="Inventory-backup jobs only, in the answer of the request that made it: the recovery key, shown this once and kept nowhere")
     replication: DocObject = Field(default=None, description="Replication jobs only: source job and VM, target environment, host, datastore, network map, replica name, run_after_source, the replica: its VM, the restore point it is at and the time of the last successful update, and run_pending with pending_trigger (what asked for the next run and since when) when a trigger arrived while a run was going")
     schedule: ScheduleDTO | DocObject = None
     schedule_summary: str | None = None
@@ -1529,6 +1531,11 @@ CONFIG_BACKUP_REPOSITORIES = "The repositories the configuration backup goes int
 CONFIG_BACKUP_PASSWORD = "The password the configuration backups are encrypted with, at least 8 characters; kept encrypted with the server's credential key and never shown"
 CONFIG_BACKUP_TARGET = "Store the export as the configuration backup in the root of this repository, abr-config-backup, keeping the copy it replaces as abr-config-backup-previous, instead of handing it back"
 CONFIG_BACKUP_SOURCE = "Import the configuration backup stored in the root of this repository"
+INVENTORY_BACKUP_REPOSITORIES = "The repositories the inventory backups go into, by name (case-insensitive) or ID; omitted on creation: the repositories of the inventory's backup jobs"
+INVENTORY_BACKUP_PASSWORD = "The password the inventory backups are encrypted with, at least 8 characters; kept encrypted with the server's credential key and never shown. A backup made before a change keeps the password it was made with"
+INVENTORY_BACKUP_KEEP = "How many backups of the inventory each repository keeps, 1 to 3650 (14 on creation); a backup still under Object Lock stays until its hold ends"
+INVENTORY_BACKUP_RECOVERY_KEY = "true makes a new recovery key, which the answer shows once as new_recovery_key and which opens every backup made from then on besides the password; false stops using one. Only the key's public half is kept"
+INVENTORY_BACKUP_SECRET = "The password of the job that made the backup, or its recovery key (abrk1-...); omitted: the passwords of this server's inventory-backup jobs of the inventory are tried"
 REPLICATION_SOURCE_JOB = "The backup job whose restore points update the replica, by name (case-insensitive); or source_job_id. It must back up exactly one VM"
 REPLICATION_SOURCE_VM = "The VM of the source job to replicate, by name or ID; null or omitted: its only VM"
 REPLICATION_TARGET_INVENTORY = "The environment the replica lives in, by name; or target_inventory_id. Same platform as the source: VMware to VMware, Hyper-V to Hyper-V"
@@ -1566,6 +1573,20 @@ class CreateConfigBackupJobRequest(_LenientModel):
     password: LaxStr | None = Field(default=None, description=CONFIG_BACKUP_PASSWORD)
     schedule: Annotated[SkipValidation[ScheduleRequest] | LaxStr | None, _checked_booleans(ScheduleRequest)] = Field(default=None, description="When the catalog is exported; null or omitted: only manually")
     enabled: LaxBool | None = Field(default=None, description="Used only when no schedule is given; with a schedule its own enabled decides. null or omitted: true")
+    description: LaxStr | None = None
+
+
+class CreateInventoryBackupJobRequest(_LenientModel):
+    name: LaxStr | None = None
+    inventory: LaxStr | None = Field(default=None, description=f"{INVENTORY_NAME}; one whose platform has inventory backups (Proxmox VE)")
+    inventory_id: LaxStr | None = Field(default=None, description=INVENTORY_ID)
+    repos: list[LaxStr] | LaxStr | None = Field(default=None, description=INVENTORY_BACKUP_REPOSITORIES)
+    repo_ids: list[LaxStr] | LaxStr | None = Field(default=None, description=INVENTORY_BACKUP_REPOSITORIES)
+    password: LaxStr | None = Field(default=None, description=INVENTORY_BACKUP_PASSWORD)
+    keep: RawInt | None = Field(default=None, description=INVENTORY_BACKUP_KEEP)
+    recovery_key: LaxBool | None = Field(default=None, description=INVENTORY_BACKUP_RECOVERY_KEY)
+    schedule: Annotated[SkipValidation[ScheduleRequest] | LaxStr | None, _checked_booleans(ScheduleRequest)] = Field(default=None, description="When the configuration is backed up; null or omitted: daily at 02:00")
+    enabled: LaxBool | None = Field(default=None, description="false makes the job disabled; null or omitted: true")
     description: LaxStr | None = None
 
 
@@ -1616,9 +1637,11 @@ class UpdateJobRequest(_LenientModel):
     retry_count: RawInt | None = Field(default=None, description=JOB_RETRY_COUNT)
     retry_interval_minutes: RawInt | None = Field(default=None, description=JOB_RETRY_INTERVAL)
     copy_window: list[Any] | LaxStr | None = Field(default=None, description=COPY_WINDOW)
-    repos: list[LaxStr] | LaxStr | None = Field(default=None, description=f"Config-backup jobs only: {CONFIG_BACKUP_REPOSITORIES}; replaces the list")
-    repo_ids: list[LaxStr] | LaxStr | None = Field(default=None, description=f"Config-backup jobs only: {CONFIG_BACKUP_REPOSITORIES}; replaces the list")
-    password: LaxStr | None = Field(default=None, description=f"Config-backup jobs only: {CONFIG_BACKUP_PASSWORD}")
+    repos: list[LaxStr] | LaxStr | None = Field(default=None, description=f"Config-backup and inventory-backup jobs only: {CONFIG_BACKUP_REPOSITORIES}; replaces the list")
+    repo_ids: list[LaxStr] | LaxStr | None = Field(default=None, description=f"Config-backup and inventory-backup jobs only: {CONFIG_BACKUP_REPOSITORIES}; replaces the list")
+    password: LaxStr | None = Field(default=None, description=f"Config-backup and inventory-backup jobs only: {CONFIG_BACKUP_PASSWORD}")
+    keep: RawInt | None = Field(default=None, description=f"Inventory-backup jobs only: {INVENTORY_BACKUP_KEEP}")
+    recovery_key: LaxBool | None = Field(default=None, description=f"Inventory-backup jobs only: {INVENTORY_BACKUP_RECOVERY_KEY}")
 
 
 class StartJobRequest(_LenientModel):
@@ -2408,7 +2431,7 @@ class RepositoryRebuildResult(_LenientModel):
     jobs: DocObjectArray = Field(
         default=None, description="Jobs recreated, each with its source: config-backup, job-definitions or manifest; all disabled"
     )
-    inventories: DocObjectArray = Field(default=None, description="Inventories recreated, each with its source")
+    inventories: DocObjectArray = Field(default=None, description="Inventories recreated, each with its source, and inventory_backup, the inventory backup whose envelope gave a placeholder its name, cluster and nodes")
     sessions_recovered: DocInt = None
     encrypted_chains_without_keys: DocStrArray = None
     fallback_links: DocObjectArray = Field(default=None, description="Incrementals linked to the newest earlier session of their job and VM, with why")
@@ -2421,6 +2444,10 @@ class RepositoryRebuildResult(_LenientModel):
     config_backup: DocObject = None
     job_definitions: DocObject = Field(
         default=None, description="Whether job definitions of the repository were used, of which server and from when"
+    )
+    inventory_backups: DocObject = Field(
+        default=None,
+        description="inventories, how many inventories the repository holds inventory backups of; used, how many recreated inventories took their name, cluster and nodes from one; problems, envelopes that could not be read",
     )
     repository_settings: DocStrArray = Field(
         default=None, description="What the repository had before and an admin has to give again"
@@ -2651,6 +2678,101 @@ class ConfigBackupListResult(_LenientModel):
     copies: DocArray = Field(default=None, description="The current and the previous configuration backup: time, server, product version, counts and size; or the error that kept one from being read")
     missing: DocStrArray = Field(default=None, description="The copies the repository does not hold")
 
+
+class InventoryBackupDTO(_LenientModel):
+    repository_id: DocStr = None
+    repository_name: DocStr = None
+    name: DocStr = Field(default=None, description="abr-inventory-<inventory ID>-<UTC time>, the object's name in the repository's folder .abr-inventory without .abrm")
+    location: DocStr = Field(default=None, description="Where the object is: a path in a file repository, an s3:// address in an S3 one")
+    inventory_id: DocStr = None
+    inventory_name: DocStrOrNull = Field(default=None, description="The inventory's name when the backup was made; without the envelope, its name in the catalog")
+    catalog_inventory_name: DocStrOrNull = Field(default=None, description="The inventory's name in the catalog now, or null when the catalog does not hold it")
+    inventory_in_catalog: DocBool = None
+    created_at: DocStr = Field(default=None, description="When the backup was made, UTC")
+    platform: DocStr = Field(default=None, description="proxmox-ve")
+    platform_version: DocStrOrNull = None
+    product_version: DocStrOrNull = Field(default=None, description="The version of the backup server that made it")
+    server_id: DocStrOrNull = Field(default=None, description="The backup server that made it")
+    this_server: DocBool = Field(default=None, description="Whether this server made it")
+    cluster_name: DocStrOrNull = None
+    node_names: DocStrArray = None
+    parts: DocStrArray = Field(default=None, description="The parts the backup holds: cluster, and nodes/<name> for each node that answered")
+    counts: DocObject = Field(default=None, description="Files, links, guest configurations and nodes")
+    sizes: DocObject = Field(default=None, description="content_bytes, the files' sizes, and archive_bytes, the sealed archive's")
+    partial: DocBool = Field(default=None, description="true when a node did not answer or a part was cut short")
+    opens_with: DocStrArray = Field(default=None, description="password, and recovery_key when the job had a recovery key")
+    error: DocStr = Field(default=None, description="Why the envelope could not be read; the other fields from the envelope are then missing")
+
+
+class InventoryBackupList(_LenientModel):
+    items: list[InventoryBackupDTO] | DocArray = Field(default=None, description="Newest first")
+    repositories: DocObjectArray = Field(default=None, description="Each repository looked in, with status ok and the number of backups, or unavailable and why")
+
+
+class InventoryBackupOpenRequest(_LenientModel):
+    password: LaxStr | None = Field(default=None, description=INVENTORY_BACKUP_SECRET)
+    paths: list[LaxStr] | LaxStr | None = Field(default=None, description="The members to take, each with everything under it, as files names them; omitted: all")
+
+
+class InventoryBackupDiffRequest(_LenientModel):
+    password: LaxStr | None = Field(default=None, description=INVENTORY_BACKUP_SECRET)
+    other: LaxStr | None = Field(default=None, description="The backup to compare with, by name; omitted: the newest backup of the same inventory before this one in the same repository")
+    other_repository_id: LaxStr | None = Field(default=None, description="The repository of other, by ID; omitted: the same repository")
+    other_password: LaxStr | None = Field(default=None, description="The secret of other, when it was made with another; omitted: password")
+    content: LaxBool | None = Field(default=None, description="false leaves out the changed lines of text files")
+
+
+class InventoryBackupVerifyResult(_LenientModel):
+    repository_id: DocStr = None
+    repository_name: DocStr = None
+    name: DocStr = None
+    created_at: DocStr = None
+    result: DocStr = Field(default=None, description="ok; problems when the platform's own check found something wrong in an archive that is whole, such as a database copy that does not open; damaged when the archive is not what its manifest says")
+    problems: DocStrArray = None
+    opened_with: DocStr = Field(default=None, description="password or recovery_key when given, job_password when a password of this server's jobs opened it")
+    files: DocInt = None
+    links: DocInt = None
+    bytes: DocInt = None
+    partial: DocBool = None
+    warnings: DocStrArray = Field(default=None, description="What the run that made the backup warned about")
+
+
+class InventoryBackupFilesResult(InventoryBackupVerifyResult):
+    manifest: DocObject = Field(default=None, description="What the manifest records beside the members: the cluster, the node outcomes, versions and the files a node skipped")
+    items: DocObjectArray = Field(default=None, description="path, type (file or link), size, sha256 or link, mode, uid, gid, mtime, how (restore or reference) and secret, true for a member that holds secrets")
+
+
+class InventoryBackupDiffResult(_LenientModel):
+    from_: DocObject = Field(default=None, alias="from", description="The older backup")
+    to: DocObject = Field(default=None, description="The newer backup")
+    added: DocObjectArray = Field(default=None, description="Members only the newer holds")
+    removed: DocObjectArray = Field(default=None, description="Members only the older holds")
+    changed: DocObjectArray = Field(default=None, description="Members in both that differ: what (type, content, link, mode, owner) and, unless secret, sizes, link targets and the changed lines of a text file (diff) or why they are left out (diff_note)")
+    unchanged: DocInt = None
+
+
+class InventoryBackupGuideRequest(_LenientModel):
+    password: LaxStr | None = Field(default=None, description=INVENTORY_BACKUP_SECRET)
+    failure: LaxStr | None = Field(default=None, description="The failure the guide is for: node, a lost node while the cluster runs; cluster, a lost cluster or single node; file, a file changed or deleted by mistake; database, a damaged cluster database on one node")
+    node: LaxStr | None = Field(default=None, description="The node a node or database guide is about; may be left out for a single node")
+    path: LaxStr | None = Field(default=None, description="For a file guide: the member, as files names it, or a folder of members; omitted: how to find it")
+
+
+class InventoryBackupGuideResult(_LenientModel):
+    repository_id: DocStr = None
+    repository_name: DocStr = None
+    name: DocStr = None
+    created_at: DocStr = None
+    opened_with: DocStr = Field(default=None, description="password or recovery_key when given, job_password when a password of this server's jobs opened it")
+    failures: DocObjectArray = Field(default=None, description="The failures the platform writes guides for: id, title, needs and optional (node, path)")
+    failure: DocStr = None
+    title: DocStr = None
+    summary: DocStrArray = None
+    facts: DocObjectArray = Field(default=None, description="Groups of facts from the backup, such as one for the cluster and one for each node: title and facts, each a label and a value")
+    warnings: DocStrArray = None
+    steps: DocObjectArray = Field(default=None, description="The numbered steps: title, where it runs, text paragraphs, commands (each a whole shell command; lines starting with # are notes) and the members it uses")
+    data: DocObject = Field(default=None, description="What the guide was written from: the cluster, its nodes with versions, cards, disks, pools, storages and guests")
+    text: DocStr = Field(default=None, description="The guide as text for a terminal")
 
 
 class SupportBundleResult(_LenientModel):

@@ -1,0 +1,292 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
+"""The CLI's inventory-backup jobs and abr inventory-backup against the real API (in memory)."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+from python.cli.exit_codes import PERMISSION_DENIED, VALIDATION_FAILED
+from python.srv.core.mongo_db_wrapper import JOBS
+from python.srv.services import rbac
+from python.tests.cli import test_rbac_cli
+from python.tests.srv.inventory_backup.reading_fixture import PASSWORD, InventoryBackupFixture
+
+FIRST = "abr-inventory-pve-1-20261210T020000Z"
+SECOND = "abr-inventory-pve-1-20261211T020000Z"
+
+
+class InventoryBackupCliCase(InventoryBackupFixture, test_rbac_cli.CliApiCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.install()
+
+    def cli(self, *argv: str, role: str = rbac.ADMINISTRATOR, password: str = PASSWORD) -> tuple[int, str, str]:
+        with patch.dict(os.environ, {"ABR_INVENTORY_BACKUP_PASSWORD": password}):
+            return self.run_cli(role, *argv)
+
+    def job(self) -> dict:
+        return next(job for job in JOBS.values() if job.get("job_type") == "inventory-backup")
+
+
+class JobCommandTest(InventoryBackupCliCase):
+    def test_a_job_is_made_with_the_repositories_of_the_inventorys_backup_jobs_and_a_daily_schedule(self) -> None:
+        code, out, err = self.cli(
+            "job", "create-inventory-backup", "--name", "Lab config", "--inventory", "lab cluster"
+        )
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("inventory-backup", out)
+        settings = self.job()["inventory_backup"]
+        self.assertEqual(settings["repository_ids"], ["r1"])
+        self.assertEqual(self.job()["schedule"]["time"], "02:00")
+        self.assertNotIn(PASSWORD, out + err)
+
+    def test_the_recovery_key_is_printed_once_and_kept_nowhere(self) -> None:
+        code, out, err = self.cli(
+            "job",
+            "create-inventory-backup",
+            "--name",
+            "Lab config",
+            "--inventory",
+            "lab cluster",
+            "--repo",
+            "Main",
+            "--repo",
+            "Offsite",
+            "--keep",
+            "30",
+            "--recovery-key",
+        )
+
+        self.assertEqual(code, 0, err)
+        key = out.strip().splitlines()[-1]
+        self.assertTrue(key.startswith("abrk1-"), out)
+        self.assertNotIn(key, json.dumps(self.job()))
+        self.assertEqual(self.job()["inventory_backup"]["keep"], 30)
+        _, info, _ = self.cli("--output", "json", "job", "info", "--name", "Lab config")
+        self.assertNotIn(key, info)
+        self.assertTrue(json.loads(info)["inventory_backup"]["recovery_key"])
+
+    def test_an_edit_takes_the_count_the_recovery_key_and_the_password(self) -> None:
+        self.cli("job", "create-inventory-backup", "--name", "Lab config", "--inventory", "lab cluster")
+
+        code, out, err = self.cli(
+            "job",
+            "edit",
+            "--name",
+            "Lab config",
+            "--keep",
+            "7",
+            "--new-recovery-key",
+            "--set-password",
+            password="a new password",
+        )
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("abrk1-", out)
+        settings = self.job()["inventory_backup"]
+        self.assertEqual((settings["keep"], settings["encryption_key"]), (7, "a new password"))
+        self.assertTrue(settings["recovery_public"])
+        self.assertEqual(self.cli("job", "edit", "--name", "Lab config", "--no-recovery-key")[0], 0)
+        self.assertEqual(self.job()["inventory_backup"]["recovery_public"], "")
+
+    def test_the_options_of_an_inventory_backup_job_are_refused_for_a_backup_job(self) -> None:
+        code, _out, err = self.cli("job", "edit", "--name", "Lab VMs", "--keep", "7")
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("--keep apply to inventory-backup jobs only", err)
+
+    def test_a_backup_administrator_may_neither_make_nor_change_one(self) -> None:
+        code, _out, err = self.cli(
+            "job",
+            "create-inventory-backup",
+            "--name",
+            "Lab config",
+            "--inventory",
+            "lab cluster",
+            role=rbac.BACKUP_ADMINISTRATOR,
+        )
+        self.assertEqual(code, PERMISSION_DENIED, err)
+        self.assertIn("inventory_backup.open", err)
+
+        self.cli("job", "create-inventory-backup", "--name", "Lab config", "--inventory", "lab cluster")
+        code, _out, err = self.cli("job", "edit", "--name", "Lab config", "--disabled", role=rbac.BACKUP_ADMINISTRATOR)
+        self.assertEqual(code, PERMISSION_DENIED, err)
+
+
+class ReadingCommandTest(InventoryBackupCliCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.cli(
+            "job",
+            "create-inventory-backup",
+            "--name",
+            "Lab config",
+            "--inventory",
+            "lab cluster",
+            "--repo",
+            "Main",
+            "--repo",
+            "Offsite",
+        )
+        self.run_job(self.job()["id"])
+        self.change_cluster(
+            **{
+                "storage.cfg": b"dir: local\n\tpath /var/lib/vz\n\ndir: backup\n\tpath /mnt/backup\n",
+                "authkey": b"n" * 256,
+            }
+        )
+        self.run_job(self.job()["id"])
+
+    def test_the_list_shows_each_copy_with_its_cluster_and_nodes(self) -> None:
+        code, out, err = self.cli("inventory-backup", "list", "--inventory", "lab cluster")
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.count(SECOND), 2)
+        self.assertIn("abrc0", out)
+        self.assertIn("pve-a, pve-b", out)
+
+    def test_show_finds_the_newest_backup_of_an_inventory_and_says_where_else_it_is(self) -> None:
+        code, out, err = self.cli("--output", "json", "inventory-backup", "show", "--inventory", "lab cluster")
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["name"], SECOND)
+        self.assertIn(f"Reading {SECOND} from repository Main; it is also in Offsite", err)
+
+    def test_verify_opens_with_the_jobs_password_and_fails_on_a_damaged_backup(self) -> None:
+        code, out, err = self.cli("inventory-backup", "verify", "--name", FIRST, "--repo", "Main")
+        self.assertEqual(code, 0, err)
+        self.assertIn("match the manifest", out)
+
+        path = self.root / "r1" / ".abr-inventory" / f"{FIRST}.abrm"
+        path.write_bytes(path.read_bytes()[:-200] + b"A" * 198 + b'"}')
+        code, out, err = self.cli("inventory-backup", "verify", "--name", FIRST, "--repo", "Main")
+        self.assertEqual(code, VALIDATION_FAILED, out + err)
+        self.assertIn("is damaged", out)
+
+    def test_a_wrong_password_given_with_the_flag_is_refused(self) -> None:
+        code, _out, err = self.cli(
+            "inventory-backup", "verify", "--inventory", "lab cluster", "--password", password="not it at all"
+        )
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("cannot be opened: The password is not the one of this backup", err)
+
+    def test_files_marks_the_ones_that_hold_secrets(self) -> None:
+        code, out, err = self.cli(
+            "--output", "json", "inventory-backup", "files", "--inventory", "lab cluster", "--path", "cluster/corosync"
+        )
+
+        self.assertEqual(code, 0, err)
+        items = {item["path"]: item["secret"] for item in json.loads(out)["items"]}
+        self.assertEqual(items, {"cluster/corosync/authkey": True, "cluster/corosync/corosync.conf": False})
+
+    def test_extract_unpacks_inside_the_folder_and_leaves_out_a_link_that_leads_out(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())) / "config"
+
+        code, out, err = self.cli(
+            "--output",
+            "json",
+            "inventory-backup",
+            "extract",
+            "--inventory",
+            "lab cluster",
+            "--path",
+            "nodes/pve-a",
+            "--path",
+            "cluster/pve",
+            "--target",
+            str(folder),
+        )
+
+        self.assertEqual(code, 0, err)
+        answer = json.loads(out)
+        self.assertEqual(answer["left_out"], ["nodes/pve-a/files/root/.ssh/authorized_keys"])
+        hosts = folder / "nodes/pve-a/files/etc/hosts"
+        self.assertEqual(hosts.read_text(), "127.0.0.1 localhost\n10.0.0.1 pve-a\n")
+        self.assertEqual(stat.S_IMODE(hosts.stat().st_mode), 0o640)
+        self.assertEqual(os.readlink(folder / "cluster/pve/local"), "nodes/pve-a")
+        self.assertFalse(list(folder.glob(".abr-download-*")))
+
+    def test_extract_keeps_the_tar_and_will_not_replace_a_file_unasked(self) -> None:
+        archive = Path(self.enterContext(tempfile.TemporaryDirectory())) / "lab.tar.gz"
+
+        self.assertEqual(
+            self.cli("inventory-backup", "extract", "--inventory", "lab cluster", "--archive", str(archive))[0], 0
+        )
+        self.assertGreater(archive.stat().st_size, 100)
+        self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
+        code, _out, err = self.cli(
+            "inventory-backup", "extract", "--inventory", "lab cluster", "--archive", str(archive)
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("--force", err)
+
+    def test_diff_shows_the_changed_lines_and_hides_the_secrets(self) -> None:
+        code, out, err = self.cli("inventory-backup", "diff", "--inventory", "lab cluster", "--repo", "Main")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"From {FIRST} (Main)", out)
+        self.assertIn("+dir: backup", out)
+        self.assertIn("cluster/corosync/authkey: content, holds secrets, content not shown", out)
+        self.assertNotIn("nnnn", out)
+
+    def test_the_audit_masks_the_password_and_names_the_backup(self) -> None:
+        self.cli("inventory-backup", "verify", "--name", FIRST, "--repo", "Main", "--password")
+
+        [entry] = self.audit(function_id="inventory_backup.open", command="inventory-backup verify")
+        self.assertEqual(entry["details"]["backup"], FIRST)
+        self.assertNotIn(PASSWORD, json.dumps(entry))
+
+    def test_guide_prints_the_steps_for_the_node(self) -> None:
+        code, out, err = self.cli(
+            "inventory-backup", "guide", "node", "--node", "pve-b", "--inventory", "lab cluster", "--repo", "Main"
+        )
+
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.startswith("Restore guide: node pve-b is lost\n"), out[:200])
+        self.assertIn(f"abr inventory-backup extract --name {SECOND} --repo Main --path", out)
+        self.assertIn("pvecm delnode pve-b", out)
+        self.assertNotIn(PASSWORD, out + err)
+
+    def test_guide_gives_the_steps_as_data_and_names_the_failure_in_the_audit(self) -> None:
+        code, out, err = self.cli(
+            "--output",
+            "json",
+            "inventory-backup",
+            "guide",
+            "file",
+            "--inventory",
+            "lab cluster",
+            "--repo",
+            "Main",
+            "--path",
+            "cluster/pve/storage.cfg",
+        )
+
+        self.assertEqual(code, 0, err)
+        guide = json.loads(out)
+        self.assertEqual(guide["failure"], "file")
+        self.assertEqual(guide["steps"][0]["title"], "Download it")
+        [entry] = self.audit(function_id="inventory_backup.open", command="inventory-backup guide")
+        self.assertEqual(entry["details"]["path"], "cluster/pve/storage.cfg")
+
+    def test_guide_refuses_a_node_the_backup_lacks(self) -> None:
+        code, _out, err = self.cli(
+            "inventory-backup", "guide", "database", "--node", "pve-z", "--inventory", "lab cluster", "--repo", "Main"
+        )
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("holds no node pve-z", err)
+
+    def test_an_auditor_may_neither_list_nor_open_them(self) -> None:
+        for argv in (("inventory-backup", "list"), ("inventory-backup", "verify", "--name", FIRST, "--repo", "Main")):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.cli(*argv, role=rbac.AUDITOR)[0], PERMISSION_DENIED)

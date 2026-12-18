@@ -48,6 +48,8 @@ class CliApiCase(RbacApiCase):
         response = requests.Response()
         response.status_code = served.status_code
         response._content = served.content
+        # The body is read already, so that a download reads it in chunks as it would from the network
+        response._content_consumed = True
         response.headers.update(served.headers)
         response.url = url
         response.request = requests.Request(method, url).prepare()

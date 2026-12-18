@@ -137,6 +137,13 @@ FUNCTIONS: tuple[Function, ...] = (
     _f("job.delete", "Delete a job", DESTRUCTIVE),
     _f("job.start", "Start a job", OPERATE, starts_session=True),
     _f("job.retention", "Apply or preview a job's retention", DESTRUCTIVE),
+    _f("inventory_backup.view", "List the inventory backups in the repositories and read their envelopes", READ),
+    _f(
+        "inventory_backup.open",
+        "Open inventory backups, which hold a cluster's keys: verify them, list, download and compare their files; "
+        "create and change inventory-backup jobs",
+        ADMINISTER,
+    ),
     _f("session.view", "List and view sessions and their logs", READ),
     _f("session.stop", "Stop a running session", OPERATE),
     _f("backup.view", "List and view backups and restore points", READ),

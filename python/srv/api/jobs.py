@@ -6,6 +6,7 @@ from __future__ import annotations
 from fastapi import Body, Depends, Query
 
 from python.srv.services import backup_keys, config_backups, rbac
+from python.srv.services.inventory_backup import job_settings as inventory_backup_settings
 from python.srv.services.engine import (
     chain_retention,
     job_admin,
@@ -23,6 +24,7 @@ from .schemas import (
     CreateBackupCopyJobRequest,
     CreateConfigBackupJobRequest,
     CreateCopyJobRequest,
+    CreateInventoryBackupJobRequest,
     CreateJobRequest,
     CreateReplicationJobRequest,
     JobDeletedResult,
@@ -67,6 +69,20 @@ def create_config_backup_job(
     return job_create.create_config_backup_job(unset_excluded(payload))
 
 
+def create_inventory_backup_job(
+    payload: CreateInventoryBackupJobRequest = Body(default_factory=CreateInventoryBackupJobRequest),
+    session: dict = Depends(require_session),
+) -> JobDTO:
+    """A job that backs up the configuration of one inventory, a Proxmox VE cluster, into the root of its
+    repositories on its schedule, daily at 02:00 unless it says otherwise.
+
+    It needs job.create as well as inventory_backup.open, since its backups hold the cluster's keys under its
+    password. With recovery_key true the answer holds new_recovery_key, shown this once.
+    """
+    rbac.require(session, "job.create")
+    return job_create.create_inventory_backup_job(unset_excluded(payload))
+
+
 def list_jobs() -> JobList:
     return {"items": job_views.list_jobs()}
 
@@ -80,9 +96,13 @@ def patch_job(
     payload: UpdateJobRequest = Body(default_factory=UpdateJobRequest),
     session: dict = Depends(require_session),
 ) -> JobDTO:
-    """Changing a config-backup job needs system.export as well: it writes the whole catalog under its password."""
-    if config_backups.is_config_backup_job(job_records.resolve_job(record_id=job_id)):
+    """Changing a config-backup job needs system.export as well: it writes the whole catalog under its password.
+    Changing an inventory-backup job needs inventory_backup.open as well: its backups hold a cluster's keys."""
+    job = job_records.resolve_job(record_id=job_id)
+    if config_backups.is_config_backup_job(job):
         rbac.require(session, "system.export")
+    if inventory_backup_settings.is_inventory_backup_job(job):
+        rbac.require(session, "inventory_backup.open")
     return job_admin.edit_job_record(job_id, unset_excluded(payload))
 
 
@@ -129,6 +149,8 @@ register(router, [
     ("/replication", create_replication_job, ["POST"], "job.create"),
     # Its copies hold the whole catalog under a password of the caller, so it takes the right to export it
     ("/config-backup", create_config_backup_job, ["POST"], "system.export"),
+    # Its backups hold a cluster's keys under a password of the caller, so it takes the right to open them
+    ("/inventory-backup", create_inventory_backup_job, ["POST"], "inventory_backup.open"),
     ("", list_jobs, ["GET"], "job.view"),
     ("/{job_id}", get_job, ["GET"], "job.view"),
     ("/{job_id}", patch_job, ["PATCH"], "job.edit"),

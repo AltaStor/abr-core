@@ -51,6 +51,7 @@ from .api import audit as audit_api
 from .api import auth as auth_api
 from .api import backups as backups_api
 from .api import inventories as inventories_api
+from .api import inventory_backups as inventory_backups_api
 from .api import jobs as jobs_api
 from .api import notifications as notifications_api
 from .api import repositories as repositories_api
@@ -607,6 +608,7 @@ for domain in (
     repositories_api,
     inventories_api,
     jobs_api,
+    inventory_backups_api,
     sessions_api,
     backups_api,
     restore_api,

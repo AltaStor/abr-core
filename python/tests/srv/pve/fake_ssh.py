@@ -184,9 +184,13 @@ class FakeSshNode(paramiko.ServerInterface):
             process = subprocess.run(["sh", "-c", command], input=bytes(stdin), capture_output=True, cwd=self.root)
             answer = (process.returncode, process.stdout, process.stderr)
         status, stdout, stderr = answer
-        channel.sendall(stdout)
-        channel.sendall_stderr(stderr)
-        channel.send_exit_status(status)
+        try:
+            channel.sendall(stdout)
+            channel.sendall_stderr(stderr)
+            channel.send_exit_status(status)
+        except OSError:
+            # The client gave up on the answer, as it does when the answer is longer than it takes
+            pass
         channel.close()
 
 

@@ -11,7 +11,7 @@ from typing import Any
 from ..compact_help_formatter import CompactHelpFormatter
 from ..exit_codes import GENERAL_ERROR, INVALID_STATE, VALIDATION_FAILED
 from ..parsing.common_arguments import add_name_or_id_selector
-from ..parsing.secret_arguments import ENCRYPTION_KEY_ENV_VAR, add_secret_argument
+from ..parsing.secret_arguments import ENCRYPTION_KEY_ENV_VAR, add_secret_argument, read_new_password
 from ..parsing.validators import (
     day_of_month_type,
     duration_type,
@@ -25,6 +25,7 @@ from ..parsing.validators import (
 from ..progress_watch import session_watch_succeeded, watch_session
 from .base import CommandDependencies
 from .system_commands import PASSWORD_ENV_VAR as EXPORT_PASSWORD_ENV_VAR, prompt_new_export_password
+from .inventory_backup_commands import PASSWORD_ENV_VAR as INVENTORY_BACKUP_PASSWORD_ENV_VAR
 from .inventory_commands import INVENTORY_SCAN_TIMEOUT_SECONDS
 from .key_commands import add_key_parser, post_keys
 
@@ -96,6 +97,25 @@ def _backup_copy_rows(view: dict[str, Any]) -> dict[str, Any]:
         "copy_window": view.get("copy_window_summary") or "any time",
         "retry": f"{retry.get('count')} time(s), {retry.get('interval_minutes')} minute(s) apart",
     }
+
+
+def _inventory_backup_password() -> str:
+    """The password of inventory backups, from the environment or asked for twice."""
+    return os.environ.get(INVENTORY_BACKUP_PASSWORD_ENV_VAR) or read_new_password(
+        "Set the password of the inventory backups: ",
+        "Confirm the password: ",
+        missing=f"No password provided; set {INVENTORY_BACKUP_PASSWORD_ENV_VAR} or run interactively",
+    )
+
+
+def _print_new_recovery_key(result: object) -> None:
+    """The recovery key an answer carries is shown this once; the server keeps only its public half."""
+    key = result.get("new_recovery_key") if isinstance(result, dict) else None
+    if key:
+        print(
+            "Recovery key, shown this once: keep it apart from the password; it opens every backup the job makes from "
+            f"now on\n{key}"
+        )
 
 
 def _bandwidth_limit(value: str) -> int:
@@ -328,6 +348,61 @@ class JobCommands:
         self._add_schedule_arguments(create_config_backup)
         create_config_backup.set_defaults(handler=self.create_config_backup)
 
+        create_inventory_backup = commands.add_parser(
+            "create-inventory-backup",
+            help="Create an inventory-backup job: backs up the configuration of a Proxmox VE cluster on a schedule.",
+            description=(
+                "Create an inventory-backup job.\n\n"
+                "Each run collects the configuration of the inventory's cluster through its nodes: the cluster's "
+                "database and /etc/pve, the corosync key and configuration, and each node's own files and report. It "
+                "stores the encrypted archive in the root of each repository as abr-inventory-<inventory ID>-<time>, "
+                "next to the VM backups, and keeps the newest of them (--keep, 14 by default). Without --repo or "
+                "--repo-id the repositories of the inventory's backup jobs are taken; without --schedule the job runs "
+                "daily at 02:00. The archive holds the cluster's keys, protected by the password: set "
+                f"{INVENTORY_BACKUP_PASSWORD_ENV_VAR} to script this, or omit it to be prompted. --recovery-key makes "
+                "a second secret that opens the backups as well, shown once and kept nowhere. abr inventory-backup "
+                "lists, verifies, extracts and compares the backups.\n\n"
+                "Examples:\n"
+                '  abr job create-inventory-backup --name "PVE-config" --inventory "PVE-Lab"\n'
+                '  abr job create-inventory-backup --name "PVE-config" --inventory "PVE-Lab" --repo "SMB-Main" '
+                '--repo "S3-Offsite" --keep 30 --recovery-key --schedule daily --time 01:30'
+            ),
+            formatter_class=CompactHelpFormatter,
+        )
+        create_inventory_backup.add_argument("--name", required=True, help="Job name")
+        create_inventory_backup.add_argument(
+            "--inventory", help="The inventory whose configuration is backed up, by name"
+        )
+        create_inventory_backup.add_argument("--inventory-id", dest="inventory_id", help="The inventory by ID")
+        create_inventory_backup.add_argument(
+            "--repo",
+            dest="repos",
+            action="append",
+            metavar="NAME",
+            help="A repository the backups go into, by name; repeat for more (default: those of the inventory's "
+            "backup jobs)",
+        )
+        create_inventory_backup.add_argument(
+            "--repo-id", dest="repo_ids", action="append", metavar="ID", help="A repository by ID; repeat for more"
+        )
+        create_inventory_backup.add_argument(
+            "--keep",
+            type=int,
+            metavar="N",
+            help="How many backups of the inventory each repository keeps, 1-3650 (default 14)",
+        )
+        create_inventory_backup.add_argument(
+            "--recovery-key",
+            dest="recovery_key",
+            action="store_true",
+            help="Make a recovery key that opens the backups besides the password; it is shown once",
+        )
+        self._add_schedule_arguments(
+            create_inventory_backup,
+            schedule_help="Schedule type: daily, weekly, monthly, or periodic (default: daily at 02:00)",
+        )
+        create_inventory_backup.set_defaults(handler=self.create_inventory_backup)
+
         list_parser = commands.add_parser(
             "list",
             help="List jobs.",
@@ -355,7 +430,9 @@ class JobCommands:
             help="Edit job settings.",
             description=(
                 "Edit job settings.\n\n"
-                "Changing a config-backup job also needs system.export, since it writes the whole catalog.\n\n"
+                "Changing a config-backup job also needs system.export, since it writes the whole catalog, and "
+                "changing an inventory-backup job needs inventory_backup.open, since its backups hold a cluster's "
+                "keys.\n\n"
                 "Examples:\n"
                 '  abr job edit --name "Job-SQL-Server" --schedule daily --time 03:00\n'
                 '  abr job edit --id <job-id> --new-name "Job-SQL-Server-Renamed" --retention-days 30'
@@ -371,7 +448,33 @@ class JobCommands:
             "--set-password",
             dest="set_password",
             action="store_true",
-            help=f"Config-backup jobs only: give the password of the configuration backups again, from {EXPORT_PASSWORD_ENV_VAR} or a prompt",
+            help=(
+                "Config-backup and inventory-backup jobs only: give the password of their backups again, from "
+                f"{EXPORT_PASSWORD_ENV_VAR} or {INVENTORY_BACKUP_PASSWORD_ENV_VAR} or a prompt; backups made before "
+                "keep the password they were made with"
+            ),
+        )
+        edit.add_argument(
+            "--keep",
+            type=int,
+            metavar="N",
+            help="Inventory-backup jobs only: how many backups each repository keeps, 1-3650",
+        )
+        recovery = edit.add_mutually_exclusive_group()
+        recovery.add_argument(
+            "--new-recovery-key",
+            dest="recovery_key",
+            action="store_const",
+            const=True,
+            default=None,
+            help="Inventory-backup jobs only: make a new recovery key, shown once, for the backups made from now on",
+        )
+        recovery.add_argument(
+            "--no-recovery-key",
+            dest="recovery_key",
+            action="store_const",
+            const=False,
+            help="Inventory-backup jobs only: make the backups from now on without a recovery key",
         )
         edit.set_defaults(handler=self.edit)
 
@@ -808,8 +911,15 @@ class JobCommands:
         )
 
     @staticmethod
-    def _add_schedule_arguments(parser: argparse.ArgumentParser) -> None:
-        parser.add_argument("--schedule", help="Schedule type: daily, weekly, monthly, or periodic; without it the job runs manually or after the source")
+    def _add_schedule_arguments(parser: argparse.ArgumentParser, *, schedule_help: str | None = None) -> None:
+        parser.add_argument(
+            "--schedule",
+            help=schedule_help
+            or (
+                "Schedule type: daily, weekly, monthly, or periodic; without it the job runs manually or after the "
+                "source"
+            ),
+        )
         parser.add_argument("--time", type=parse_strict_hhmm, help="Schedule time in HH:MM")
         parser.add_argument("--days", type=parse_weekday_csv, help="Weekly schedule days as mon,tue,...")
         parser.add_argument("--day-of-month", dest="day_of_month", type=parse_day_of_month, help="Monthly schedule day from 1 to 31")
@@ -915,6 +1025,16 @@ class JobCommands:
         deps.context.print_output(result, self._columns())
         return 0
 
+    def create_inventory_backup(self, args: argparse.Namespace) -> int:
+        deps = CommandDependencies(args)
+        payload = deps.jobs.create_inventory_backup_job_payload(args)
+        payload["password"] = _inventory_backup_password()
+        result = self._decorate_job(deps.context.api_client.post("api/v1/jobs/inventory-backup", json=payload))
+        deps.context.print_output(result, self._columns())
+        if deps.context.output == "table":
+            _print_new_recovery_key(result)
+        return 0
+
     def create_copy(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
         payload = deps.jobs.create_copy_job_payload(args)
@@ -998,14 +1118,23 @@ class JobCommands:
         current = deps.context.api_client.get(f"api/v1/jobs/{job_id}")
         payload = deps.jobs.build_edit_payload(current, args)
         if getattr(args, "set_password", False):
-            if str(current.get("job_type") or "") != "config-backup":
-                raise ValueError(f"--set-password applies to config-backup jobs only, and {current.get('name')} is not one")
-            payload["password"] = os.environ.get(EXPORT_PASSWORD_ENV_VAR) or prompt_new_export_password()
+            job_type = str(current.get("job_type") or "")
+            if job_type == "config-backup":
+                payload["password"] = os.environ.get(EXPORT_PASSWORD_ENV_VAR) or prompt_new_export_password()
+            elif job_type == "inventory-backup":
+                payload["password"] = _inventory_backup_password()
+            else:
+                raise ValueError(
+                    "--set-password applies to config-backup and inventory-backup jobs only, and "
+                    f"{current.get('name')} is neither"
+                )
         result = self._decorate_job(
             deps.context.api_client.patch(f"api/v1/jobs/{job_id}", json=payload, timeout=INVENTORY_SCAN_TIMEOUT_SECONDS)
         )
         deps.context.print_output(result, self._columns())
         _print_job_warnings(result)
+        if deps.context.output == "table":
+            _print_new_recovery_key(result)
         return 0
 
     def delete(self, args: argparse.Namespace) -> int:

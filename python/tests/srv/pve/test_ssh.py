@@ -18,6 +18,7 @@ from python.srv.plugins.pve.ssh import (
     NodeShell,
     SshAuthError,
     SshCommandError,
+    SshError,
     SshHandshakeError,
     SshHostKeyError,
     SshUnreachableError,
@@ -156,6 +157,22 @@ class NodeShellTests(unittest.TestCase):
         self.assertEqual(shell.run("wc -c", input=b"x" * 300000).text.strip(), "300000")
         result = shell.run("echo out; echo err >&2; exit 3", check=False)
         self.assertEqual((result.status, result.text, result.error_text), (3, "out\n", "err\n"))
+
+    def test_an_answer_can_go_into_a_file_as_it_arrives(self):
+        shell = self.shell()
+        target = self.root / "answer.bin"
+        with target.open("wb") as out:
+            result = shell.run("head -c 3000000 /dev/zero; echo oops >&2", output=out)
+        self.assertEqual((result.status, result.stdout, result.error_text), (0, b"", "oops\n"))
+        self.assertEqual(target.stat().st_size, 3000000)
+
+    def test_an_answer_longer_than_its_limit_ends_the_command(self):
+        shell = self.shell()
+        with (self.root / "answer.bin").open("wb") as out:
+            with self.assertRaisesRegex(SshError, "answered with more than 1000 bytes"):
+                shell.run("head -c 3000000 /dev/zero", output=out, max_output=1000)
+        # The connection stays usable for the next command
+        self.assertEqual(shell.run("echo again").text, "again\n")
 
     def test_a_list_of_arguments_is_quoted_for_the_shell(self):
         shell = self.shell()

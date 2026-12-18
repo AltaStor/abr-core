@@ -66,6 +66,8 @@ EXPECTED_MATRIX = {
     "job.delete": "AB",
     "job.start": "ABO",
     "job.retention": "AB",
+    "inventory_backup.view": "A",
+    "inventory_backup.open": "A",
     "session.view": "ABORU",
     "session.stop": "ABO",
     "backup.view": "ABORU",

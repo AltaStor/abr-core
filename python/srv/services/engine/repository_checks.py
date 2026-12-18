@@ -15,8 +15,10 @@ from uuid import uuid4
 from python.srv.core.mongo_db_wrapper import BACKUPS, catalog_records
 from python.srv.core.storage_tool import (
     extract_s3_config,
+    group_may_write,
     immutability_is_enabled,
     is_file_repository,
+    keeps_group_write,
     normalize_immutability_config,
 )
 from python.srv.core.utils import utc_now
@@ -49,8 +51,6 @@ def narrow_repository_folder(repository: dict[str, Any]) -> str | None:
     reason, so both are left alone, as is a folder this server may not change.
     A folder an admin shares over SMB by hand keeps the group's write, which the hosts may need.
     Returns what to tell the admin when the folder was changed."""
-    from python.srv.services.repository_shares import is_shared
-
     value = str(repository.get("path") or "").strip()
     if not value or not is_file_repository(repository):
         return None
@@ -65,7 +65,7 @@ def narrow_repository_folder(repository: dict[str, Any]) -> str | None:
         if mount is not None and mount.fstype in SMB_FILESYSTEMS:
             return None
         excess = 0o777 & ~BACKUP_READER_FOLDER_MODE
-        if str(repository.get("type") or "").strip().lower() == "smb" and not is_shared(repository):
+        if keeps_group_write(repository):
             excess &= stat.S_IRWXO
         narrowed = mode & ~excess
         if narrowed == mode:
@@ -74,9 +74,14 @@ def narrow_repository_folder(repository: dict[str, Any]) -> str | None:
     except OSError as exc:
         LOGGER.warning("The mode of %s could not be changed: %s", path, exc)
         return None
+    rule = (
+        "others have no access to it"
+        if keeps_group_write(repository)
+        else "the group may not write into it and others have no access to it"
+    )
     note = (
-        f"Repository path {path} had mode {mode:04o} and has {narrowed:04o} now: abr-vmdk-tool opens a folder only when "
-        "the group may not write into it and others have no access to it"
+        f"Repository path {path} had mode {mode:04o} and has {narrowed:04o} now: "
+        f"abr-vmdk-tool opens a folder only when {rule}"
     )
     LOGGER.info("%s", note)
     return note
@@ -266,7 +271,9 @@ def _verify_local_repository(
     if not readable or not writable:
         return {"status": "error", "checks": checks, "message": f"Path is not readable and writable: {path}"}
     permissions = repository_records._local_path_permissions(path)
-    permission_warnings = repository_records._local_repository_permission_warnings(path, permissions)
+    permission_warnings = repository_records._local_repository_permission_warnings(
+        path, permissions, group_write=group_may_write(repository)
+    )
     mounted_by_server = bool((repository.get("metadata") or {}).get("managed_mount"))
     mode_problem = (None if mounted_by_server else repository_records._share_folder_mode_problem(path)) or _backup_folder_mode_problem(repository, path)
     checks.append(

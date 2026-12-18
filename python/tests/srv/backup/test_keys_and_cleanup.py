@@ -189,6 +189,15 @@ class CleanupTests(_Rebuild):
             self.assertTrue((self.root / relative / "scsi0.abrd").is_file(), relative)
         self.assertEqual([item["session"] for item in report["kept"]], [foreign])
 
+    def test_the_folder_of_inventory_backups_is_never_a_session(self) -> None:
+        name = "abr-inventory-pve-1-20261211T020000Z.abrm"
+        folder = self.folder(name, path=".abr-inventory")
+
+        report = self.cleanup()
+
+        self.assertEqual((report["orphans"], report["removed"], report["kept"]), ([], [], []))
+        self.assertTrue((self.root / folder / name).is_file())
+
     def test_nothing_is_removed_while_another_server_writes_into_the_repository(self) -> None:
         orphan = self.folder("scsi0.abri", "scsi0.abrd")
         marker = self.root / ".abr-catalog" / "repository.abrm"

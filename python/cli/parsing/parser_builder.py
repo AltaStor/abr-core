@@ -13,6 +13,7 @@ from ..commands import (
     AuditCommands,
     AuthCommands,
     BackupCommands,
+    InventoryBackupCommands,
     InventoryCommands,
     JobCommands,
     NotificationCommands,
@@ -47,6 +48,7 @@ class AltaStorParserBuilder:
         RepositoryCommands().register(registry)
         InventoryCommands().register(registry)
         JobCommands().register(registry)
+        InventoryBackupCommands().register(registry)
         SessionCommands().register(registry)
         BackupCommands().register(registry)
         RestoreCommands().register(registry)

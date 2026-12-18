@@ -97,6 +97,8 @@ other role is allowed exactly what it lists.
 | `job.delete` | destructive | ✓ | ✓ | – | – | – |
 | `job.start` | operate | ✓ | ✓ | ✓ | – | – |
 | `job.retention` | destructive | ✓ | ✓ | – | – | – |
+| `inventory_backup.view` | read | ✓ | – | – | – | – |
+| `inventory_backup.open` | administer | ✓ | – | – | – | – |
 | `session.view` | read | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `session.stop` | operate | ✓ | ✓ | ✓ | – | – |
 | `backup.view` | read | ✓ | ✓ | ✓ | ✓ | ✓ |
@@ -120,6 +122,15 @@ A config-backup job writes the whole catalog, credentials and encryption keys in
 given. Creating one therefore needs `system.export`, as `abr system export` does, and changing one needs it besides
 `job.edit`; such a job is not copied. Starting and deleting one need `job.start` and `job.delete` like any other job,
 since neither changes its password or its repositories.
+
+An inventory backup holds a cluster's configuration, and with it the cluster's keys: the corosync key, the
+database of `/etc/pve` with its `priv/` folder, and the nodes' SSH host keys. `inventory_backup.view` lists the
+backups and reads their envelopes, which hold no secret (the cluster and node names, the parts, counts and sizes).
+`inventory_backup.open` decrypts them: it verifies a backup, lists its files, downloads them, compares two
+backups and writes the restore guide from one. Creating an inventory-backup job needs it as well as `job.create`, and changing one needs it besides
+`job.edit`, since the job chooses the password and the repositories of the backups. Starting and deleting one need
+`job.start` and `job.delete` like any other job. Neither right is given to a built-in role but the Administrator's;
+a custom role may hold them.
 
 A catalog rebuild given the password of a configuration backup imports the jobs, encryption keys and credentials the
 backup holds. It therefore needs `system.import`, as `abr system import` does, besides `repository.rebuild`, and a dry

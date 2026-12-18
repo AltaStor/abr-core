@@ -624,6 +624,38 @@ class JobService:
             payload["description"] = description
         return payload
 
+    def create_inventory_backup_job_payload(self, args: Any) -> dict[str, Any]:
+        name = self._normalize_name(getattr(args, "name", None), label="Job name")
+        inventory = self._coalesce_string(getattr(args, "inventory", None))
+        inventory_id = self._coalesce_string(getattr(args, "inventory_id", None))
+        if not inventory and not inventory_id:
+            raise ValueError(
+                "job create-inventory-backup requires the inventory it backs up: --inventory or --inventory-id"
+            )
+        payload: dict[str, Any] = {"name": name, "inventory": inventory, "inventory_id": inventory_id}
+        repos = self._given_strings(getattr(args, "repos", None))
+        repo_ids = self._given_strings(getattr(args, "repo_ids", None))
+        if repos:
+            payload["repos"] = repos
+        if repo_ids:
+            payload["repo_ids"] = repo_ids
+        if getattr(args, "keep", None) is not None:
+            payload["keep"] = int(args.keep)
+        if getattr(args, "recovery_key", False):
+            payload["recovery_key"] = True
+        schedule_given = bool(getattr(args, "schedule", None)) or self._schedule_detail_fields_present(args)
+        schedule = self.build_schedule_payload(args) if schedule_given else None
+        if schedule is not None:
+            payload["schedule"] = schedule
+        else:
+            enabled_override = self._schedule_enabled_override(args)
+            if enabled_override is not None:
+                payload["enabled"] = enabled_override
+        description = self._coalesce_string(getattr(args, "description", None))
+        if description:
+            payload["description"] = description
+        return {key: value for key, value in payload.items() if value is not None}
+
     def create_backup_copy_job_payload(self, args: Any) -> dict[str, Any]:
         name = self._normalize_name(getattr(args, "name", None), label="Job name")
         repository_name = self._coalesce_string(getattr(args, "repository", None), getattr(args, "repo", None))
@@ -737,7 +769,7 @@ class JobService:
 
         repository_names = self._given_strings(getattr(args, "repo", None))
         repository_ids = self._given_strings(getattr(args, "repo_id", None))
-        if job_type == "config-backup":
+        if job_type in ("config-backup", "inventory-backup"):
             # The repositories given replace the job's whole list
             if repository_names:
                 payload["repos"] = repository_names
@@ -802,6 +834,19 @@ class JobService:
         task_parameter_updates = self._build_task_parameter_updates(args)
         if task_parameter_updates:
             payload["task_parameters"] = task_parameter_updates
+
+        recovery_key = getattr(args, "recovery_key", None)
+        if getattr(args, "keep", None) is not None or recovery_key is not None:
+            if job_type != "inventory-backup":
+                options = {"--keep": getattr(args, "keep", None), "--new-recovery-key/--no-recovery-key": recovery_key}
+                flags = [flag for flag, value in options.items() if value is not None]
+                raise ValueError(
+                    f"{', '.join(flags)} apply to inventory-backup jobs only, and {job.get('name')} is a {job_type} job"
+                )
+            if getattr(args, "keep", None) is not None:
+                payload["keep"] = int(args.keep)
+            if recovery_key is not None:
+                payload["recovery_key"] = bool(recovery_key)
 
         # --set-password alone is an edit too: the password is added once the job is known to take one
         if not payload and not getattr(args, "set_password", False):

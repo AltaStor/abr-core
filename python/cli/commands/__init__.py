@@ -4,6 +4,7 @@
 from .audit_commands import AuditCommands
 from .auth_commands import AuthCommands
 from .backup_commands import BackupCommands
+from .inventory_backup_commands import InventoryBackupCommands
 from .inventory_commands import InventoryCommands
 from .job_commands import JobCommands
 from .notification_commands import NotificationCommands
@@ -19,6 +20,7 @@ __all__ = [
     "AuditCommands",
     "AuthCommands",
     "BackupCommands",
+    "InventoryBackupCommands",
     "InventoryCommands",
     "JobCommands",
     "NotificationCommands",

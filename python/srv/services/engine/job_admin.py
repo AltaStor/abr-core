@@ -15,6 +15,7 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.core.utils import utc_now
 from python.srv.services import backup_retries, config_backups
+from python.srv.services.inventory_backup import job_settings as inventory_backup_settings
 from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.backup_copy import (
     apply_copy_settings,
@@ -184,6 +185,30 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         changed = config_backups.apply_config_backup_settings(updated, payload, creating=False) or changed
         with CATALOG_LOCK:
             return _finish_job_edit(updated, payload, changed, was_enabled)
+    if updated["job_type"] == inventory_backup_settings.JOB_TYPE:
+        from python.srv.services.inventory_backup import job as inventory_backup_job
+
+        foreign = sorted(
+            key
+            for key, value in payload.items()
+            if value is not None and key not in inventory_backup_settings.EDITABLE_FIELDS
+        )
+        common._ensure(
+            not foreign,
+            422,
+            "invalid_job",
+            f"{', '.join(foreign)} do not apply to inventory-backup job {updated.get('name')}: it takes a schedule, "
+            "its repositories, its password, the number of backups to keep and the recovery key option",
+        )
+        settings_changed, new_recovery_key = inventory_backup_job.apply_inventory_backup_settings(
+            updated, payload, creating=False
+        )
+        with CATALOG_LOCK:
+            answer = _finish_job_edit(updated, payload, settings_changed or changed, was_enabled)
+        if new_recovery_key:
+            # Shown once: nothing keeps it but the administrator
+            answer["new_recovery_key"] = new_recovery_key
+        return answer
     if any(key in payload and (key == "verify_schedule" or payload[key] is not None) for key in VERIFY_SETTING_KEYS):
         common._ensure(
             updated["job_type"] in BACKUP_KEEPING_JOB_TYPES,

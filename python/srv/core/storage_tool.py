@@ -45,11 +45,15 @@ IMMUTABILITY_MODES = ("none", "governance", "compliance")
 IMMUTABILITY_RETENTION_SCOPES = ("job_retention", "minimum_only")
 _IMMUTABILITY_RANKS = {"none": 0, "governance": 1, "compliance": 2}
 IMMUTABILITY_PROBE_FOLDER = ".abr-immutability-probe"
+# The folder of a repository that holds its inventory backups, which no session is in
+INVENTORY_BACKUP_FOLDER = ".abr-inventory"
 IMMUTABILITY_PROBE_NAME_PREFIX = "immutability-probe-"
 _IMMUTABILITY_PROBE_CLOCK_MARGIN_SECONDS = 3600
 _IMMUTABILITY_PROBE_UNDATED_SWEEP_LIMIT = 3
 IMMUTABILITY_PROBE_RETENTION_DAYS = 1
 RETENTION_TILL_OPTION = "--retention-till"
+# Has the tool open a folder its group may write into; others must still have no access.
+GROUP_WRITE_OPTION = "--group-write"
 RETENTION_TILL_KEY = "immutability_retention_till"
 SOURCE_NAMES_OPTION = "--source-names"
 MANIFEST_BACKUP_NAME = "manifest"
@@ -224,6 +228,21 @@ def is_s3_repository(repository: dict[str, Any] | None) -> bool:
     return str(repository.get("type") or "").strip().lower() == "s3"
 
 
+def repository_root(repository: dict[str, Any]) -> str:
+    """The root of a repository as the disk tool takes it: its folder, or its prefix in the bucket."""
+    if is_s3_repository(repository):
+        return normalize_s3_prefix(extract_s3_config(repository).get("prefix"))
+    return str(repository.get("path") or "")
+
+
+def inventory_backup_folder(repository: dict[str, Any]) -> str:
+    """The folder of a repository's inventory backups as the disk tool takes it: a folder, or a key prefix."""
+    root = repository_root(repository)
+    if is_s3_repository(repository):
+        return join_s3_prefix(root, INVENTORY_BACKUP_FOLDER)
+    return f"{root.rstrip('/')}/{INVENTORY_BACKUP_FOLDER}"
+
+
 # Repositories that are a folder of the appliance: a local one, or an SMB one,
 # whose path is where the appliance mounts the share its hosts reach.
 FILE_REPOSITORY_TYPES = frozenset({"local", "smb"})
@@ -233,6 +252,15 @@ def is_file_repository(repository: dict[str, Any] | None) -> bool:
     if not isinstance(repository, dict):
         return False
     return str(repository.get("type") or "").strip().lower() in FILE_REPOSITORY_TYPES
+
+
+def keeps_group_write(repository: dict[str, Any] | None) -> bool:
+    """Whether the folder of a repository keeps the group's write: an SMB repository whose folder an admin shares by
+    hand, for the hosts that write into it. A folder this server shares itself never does."""
+    if not isinstance(repository, dict):
+        return False
+    metadata = repository.get("metadata") if isinstance(repository.get("metadata"), dict) else {}
+    return str(repository.get("type") or "").strip().lower() == "smb" and not metadata.get("support_hyperv")
 
 
 def is_abr_repository(repository: dict[str, Any] | None) -> bool:
@@ -463,6 +491,8 @@ def disk_tool_storage_args(
         args = ["--mode", "file", "--folder", folder]
         if create_folder:
             args.append("--create-folder")
+        if group_may_write(repository, folder):
+            args.append(GROUP_WRITE_OPTION)
         return args
     if repo_type != "s3":
         raise StorageToolError(f"Unsupported ABR storage repository type: {repo_type or 'unknown'}")
@@ -571,6 +601,20 @@ def disk_tool_has_soap_api(tool_path: Path | None = None) -> bool:
     return _disk_tool_help_mentions(tool_path, "backup", "'soap'")
 
 
+def disk_tool_takes_group_write(tool_path: Path | None = None) -> bool:
+    return _disk_tool_help_mentions(tool_path, "list", GROUP_WRITE_OPTION)
+
+
+def group_may_write(repository: dict[str, Any] | None, folder: str | None = None) -> bool:
+    """Whether the disk tool is told to open a folder of a repository although the group may write into it.
+    Only the repository's own folder, where its objects are stored, is one: the folders of its backups are read by the
+    NBD plugin too, which takes nothing but 750. A tool that does not know the option refuses such a folder as before."""
+    if not keeps_group_write(repository):
+        return False
+    root = str((repository or {}).get("path") or "").strip().rstrip("/")
+    return (root if folder is None else folder.strip().rstrip("/")) == root and disk_tool_takes_group_write()
+
+
 def common_storage_path(paths: list[str]) -> str:
     if not paths:
         return ""
@@ -623,7 +667,8 @@ _VALUELESS_STORAGE_FLAGS = frozenset({"--path-style", "--no-verify-tls", "--crea
 
 
 def disk_tool_source_storage_args(repository: dict[str, Any], *, abr_path: str | None = None) -> list[str]:
-    args = disk_tool_storage_args(repository, abr_path=abr_path)
+    # A chain is read from the folder of a backup, which the tool opens only at 750 or stricter
+    args = [arg for arg in disk_tool_storage_args(repository, abr_path=abr_path) if arg != GROUP_WRITE_OPTION]
     renamed: list[str] = []
     index = 0
     while index < len(args):

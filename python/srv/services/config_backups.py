@@ -43,6 +43,7 @@ from python.srv.core.storage_tool import (
     load_metadata_to_file,
     normalize_immutability_config,
     normalize_s3_prefix,
+    repository_root,
     save_metadata,
 )
 from python.srv.core.utils import utc_now
@@ -69,13 +70,6 @@ ProgressCallback = Callable[[dict[str, Any]], None] | None
 
 
 # ---- the copies in a repository ----------------------------------------------------------------------------------
-
-
-def repository_root(repository: dict[str, Any]) -> str:
-    """The root of a repository as the disk tool takes it: its folder, or its prefix in the bucket."""
-    if is_s3_repository(repository):
-        return normalize_s3_prefix(extract_s3_config(repository).get("prefix"))
-    return str(repository.get("path") or "")
 
 
 def _where(repository: dict[str, Any], name: str) -> str:
@@ -376,33 +370,14 @@ def normalize_config_backup_fields(item: dict[str, Any]) -> None:
     item["repo_name"] = item["config_backup"]["repository_names"][0] if ids else ""
 
 
-def _selected_repositories(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
-    from python.srv.services.engine import repository_records
-
-    names = payload.get("repos") if payload.get("repos") is not None else payload.get("repo")
-    ids = payload.get("repo_ids") if payload.get("repo_ids") is not None else payload.get("repo_id")
-    if names is None and ids is None:
-        return None
-    chosen: list[dict[str, Any]] = []
-    for value in [names] if isinstance(names, str) else names or []:
-        if str(value or "").strip():
-            chosen.append(repository_records.resolve_repository(name=str(value).strip()))
-    for value in [ids] if isinstance(ids, str) else ids or []:
-        if str(value or "").strip():
-            chosen.append(repository_records.resolve_repository(record_id=str(value).strip()))
-    unique: dict[str, dict[str, Any]] = {}
-    for repository in chosen:
-        unique.setdefault(str(repository["id"]), repository)
-    return list(unique.values())
-
-
 def apply_config_backup_settings(job: dict[str, Any], payload: dict[str, Any], *, creating: bool) -> bool:
     """Take the repositories and the password of a config-backup job from a request. Answers whether any changed."""
     from python.srv.services.auth_service import MIN_PASSWORD_LENGTH
+    from python.srv.services.engine import repository_records
 
     settings = dict(_settings(job))
     changed = False
-    repositories = _selected_repositories(payload)
+    repositories = repository_records.selected_repositories(payload)
     if repositories is not None:
         if not repositories:
             raise api_error(422, "invalid_job", "A config-backup job needs at least one repository")

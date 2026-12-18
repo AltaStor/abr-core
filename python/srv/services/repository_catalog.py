@@ -433,6 +433,12 @@ def _job_definition(job: dict[str, Any]) -> dict[str, Any]:
     config_backup = job.get("config_backup")
     if isinstance(config_backup, dict):
         definition["config_backup"] = {"repository_ids": list(config_backup.get("repository_ids") or [])}
+    inventory_backup = job.get("inventory_backup")
+    if isinstance(inventory_backup, dict):
+        definition["inventory_backup"] = {
+            "repository_ids": list(inventory_backup.get("repository_ids") or []),
+            "keep": inventory_backup.get("keep"),
+        }
     return definition
 
 

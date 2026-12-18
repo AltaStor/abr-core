@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfoNotFoundError
 from python.srv.core.mongo_db_wrapper import (
     HYPERVISORS,
     JOBS,
+    REPOSITORIES,
     catalog_records,
     persist_job,
 )
@@ -18,6 +19,7 @@ from python.srv.core.utils import utc_now
 from python.srv.plugins.vcenter import disk_transport
 from python.srv.plugins.vcenter.vcenter_backup import QUIESCE_FAILURE_ACTIONS
 from python.srv.services import config_backups
+from python.srv.services.inventory_backup import job_settings as inventory_backup_settings
 from python.srv.services.api_errors import api_error
 from python.srv.services.engine import (
     common,
@@ -155,6 +157,10 @@ def normalize_job_record(record: dict[str, Any]) -> dict[str, Any]:
         replication_settings.normalize_replication_fields(item)
     if item["job_type"] == config_backups.JOB_TYPE:
         config_backups.normalize_config_backup_fields(item)
+    if item["job_type"] == inventory_backup_settings.JOB_TYPE:
+        inventory_backup_settings.normalize_inventory_backup_fields(
+            item, lambda value: str((REPOSITORIES.get(value) or {}).get("name") or "")
+        )
     raw_schedule = item.get("schedule") if isinstance(item.get("schedule"), dict) else None
     if raw_schedule is None and isinstance(metadata.get("schedule"), dict):
         raw_schedule = metadata.get("schedule")

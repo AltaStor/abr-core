@@ -10,6 +10,19 @@ All notable changes to this project are documented in this file.
   StatusText altastor-backup-server`), readable without a sign-in: waiting for it at the start, unavailable, or missing
   and to be restored, and empty while it answers. A running server checks the database every 10 seconds. The service
   needs `NotifyAccess=main`.
+- Inventory backups: the configuration of a Proxmox VE cluster, kept by an inventory-backup job in the repositories
+  that hold its VM backups, in their folder `.abr-inventory`. A backup holds a consistent copy of the cluster database, the files of `/etc/pve` and the
+  corosync key and configuration from a quorate node, and from every node a list of its files, each marked restore or
+  reference, with a report of its versions, disks, pools, network and accounts. The node helper collects them read-only
+  over SSH (abr-pve-backup's `collect-config`). The archive is encrypted with the job's password and an optional
+  recovery key, held under Object Lock where the repository holds backups so, and the newest 14 are kept; an envelope
+  in front names the inventory, cluster and nodes without a password. `abr job create-inventory-backup`, and
+  `abr inventory-backup list`, `show`, `verify`, `files`, `extract`, `diff` and `guide`; API under
+  `/api/v1/inventory-backups`. Two rights, `inventory_backup.view` and `inventory_backup.open`, the Administrator's.
+  `abr inventory-backup guide` writes the restore guide for a lost node, a lost cluster, a file changed by mistake or
+  a damaged database from the backup, with the cluster's own names, addresses, disks and files. A rebuild gives the
+  inventories it recreates their name, cluster and nodes from the envelope of their newest inventory backup.
+  [doc/InventoryBackup.md](doc/InventoryBackup.md) describes them.
 - `abr backup key add --id <chain>` and `abr job key add` try the given encryption keys on every encrypted restore point
   that has none, as after a rebuild without a configuration backup, and keep each with the points it opens. Needs
   abr-disk-tools with `info --key`. API `POST /api/v1/backups/{id}/keys` and `POST /api/v1/jobs/{id}/keys`.
@@ -393,6 +406,12 @@ All notable changes to this project are documented in this file.
   Unknown error" and did not say why, since the host refuses the event query vCenter answers. The server now reads
   the host's events another way and says that the VM was powered off and deleted or removed from the inventory on
   that host, by whom and when; when the host keeps no such events, it still says the VM is gone.
+- `GET /api/v1/sessions?type=` refused `config-backup` and `inventory-backup` with 422 invalid_argument, although the
+  runs of those jobs have these types. It takes the type of every job now.
+- An SMB repository whose folder an admin shares by hand keeps the group's write for the hosts, which abr-vmdk-tool
+  refused: its configuration backups, `abr repo rescan` and the rebuild failed. The server now tells the tool that the
+  group may write into that folder (`--group-write`, from abr-disk-tools with that option), and warns of it only when
+  others may reach it. The folders of the backups in it, and other repositories, are as before.
 - A vSphere backup counted the whole disk capacity as read, though a thin or thick disk only had its data read, and
   a vSphere restore counted the whole capacity as written. A backup now counts what abr-vmdk-tool read, and its live
   counter follows the data CBT says the disk holds; a restore counts the data its backups hold, and from S3 what it

@@ -29,7 +29,7 @@ import socket
 import stat
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import Any, BinaryIO, Callable, Sequence
 
 import paramiko
 from cryptography.hazmat.primitives import serialization
@@ -286,12 +286,34 @@ class NodeShell:
         input: bytes | str | None = None,
         timeout: float = COMMAND_TIMEOUT_SECONDS,
         check: bool = True,
+        output: BinaryIO | None = None,
+        max_output: int | None = None,
     ) -> CommandResult:
-        """Runs a command, a list of arguments quoted for the shell or a shell line, with input on its stdin."""
+        """Runs a command, a list of arguments quoted for the shell or a shell line, with input on its stdin.
+
+        With output the command's standard output goes into that file as it arrives and the result's stdout is empty,
+        so that an answer of hundreds of megabytes is never held in memory.
+        An output longer than max_output ends the command with an SshError.
+        """
         text = quote_command(command)
         channel = self._open(lambda transport: transport.open_session(timeout=self._timeout), "a session")
         stdout = bytearray()
         stderr = bytearray()
+        received = 0
+
+        def take(data: bytes) -> None:
+            nonlocal received
+            if output is None:
+                stdout.extend(data)
+                return
+            received += len(data)
+            if max_output is not None and received > max_output:
+                raise SshError(f"{text} on {self.address} answered with more than {max_output} bytes")
+            try:
+                output.write(data)
+            except OSError as exc:
+                raise SshError(f"The answer of {text} on {self.address} cannot be written: {exc}") from exc
+
         try:
             channel.exec_command(text)
             if input is not None:
@@ -300,7 +322,7 @@ class NodeShell:
             deadline = time.monotonic() + timeout
             while True:
                 if channel.recv_ready():
-                    stdout += channel.recv(65536)
+                    take(channel.recv(65536))
                 elif channel.recv_stderr_ready():
                     stderr += channel.recv_stderr(65536)
                 elif channel.exit_status_ready():
@@ -314,7 +336,7 @@ class NodeShell:
             # Output can still be on its way when the exit status arrives; the end of the output follows it.
             while True:
                 if channel.recv_ready():
-                    stdout += channel.recv(65536)
+                    take(channel.recv(65536))
                 elif channel.recv_stderr_ready():
                     stderr += channel.recv_stderr(65536)
                 elif channel.eof_received or channel.closed or not self._transport_active():

@@ -17,6 +17,7 @@ from python.srv.core.storage_tool import (
     IMMUTABILITY_RETENTION_SCOPES,
     build_s3_location,
     extract_s3_config,
+    group_may_write,
     is_abr_repository,
     is_file_repository,
     mask_credential_fields,
@@ -115,6 +116,7 @@ def _jobs_referencing_repository_id(repository_id: str) -> list[dict[str, Any]]:
         for job in job_records.normalized_job_records()
         if str(job.get("repo_id") or "") == repository_id
         or repository_id in ((job.get("config_backup") or {}).get("repository_ids") or [])
+        or repository_id in ((job.get("inventory_backup") or {}).get("repository_ids") or [])
     ]
     linked_jobs.sort(key=lambda item: (str(item.get("name") or "").lower(), str(item.get("id") or "")))
     return linked_jobs
@@ -200,7 +202,9 @@ def normalize_repository_record(record: dict[str, Any]) -> dict[str, Any]:
         if path_value and is_file_repository(item):
             permissions = _local_path_permissions(Path(path_value))
             storage["permissions"] = permissions
-            warnings.extend(_local_repository_permission_warnings(Path(path_value), permissions))
+            warnings.extend(
+                _local_repository_permission_warnings(Path(path_value), permissions, group_write=group_may_write(item))
+            )
         if path_value:
             try:
                 usage = shutil.disk_usage(path_value)
@@ -560,7 +564,9 @@ def _tighten_mode_hint(path: Path) -> str:
     return f"Run: chmod {PRODUCT_STORAGE_MODE:o} {path}"
 
 
-def _local_repository_permission_warnings(path: Path, permissions: dict[str, Any] | None) -> list[str]:
+def _local_repository_permission_warnings(
+    path: Path, permissions: dict[str, Any] | None, *, group_write: bool = False
+) -> list[str]:
     if not permissions:
         return []
     warnings: list[str] = []
@@ -573,7 +579,7 @@ def _local_repository_permission_warnings(path: Path, permissions: dict[str, Any
         )
     if (
         not permissions["world_writable"]
-        and _reader_refuses_folder_mode(int(permissions["mode"], 8))
+        and _reader_refuses_folder_mode(int(permissions["mode"], 8), group_write=group_write)
         and _share_folder_mode_problem(path) is None
     ):
         warnings.append(
@@ -595,8 +601,9 @@ def _local_repository_permission_warnings(path: Path, permissions: dict[str, Any
     return warnings
 
 
-def _reader_refuses_folder_mode(mode: int) -> bool:
-    return bool(mode & 0o777 & ~BACKUP_READER_FOLDER_MODE)
+def _reader_refuses_folder_mode(mode: int, *, group_write: bool = False) -> bool:
+    """Whether abr-vmdk-tool refuses a folder of this mode; group_write is a folder it is told the group may write into."""
+    return bool(mode & 0o777 & ~(BACKUP_READER_FOLDER_MODE | (stat.S_IWGRP if group_write else 0)))
 
 
 def _share_folder_mode_problem(path: Path) -> str | None:
@@ -623,6 +630,25 @@ def list_repository_records() -> list[dict[str, Any]]:
 
 def resolve_repository(name: str | None = None, record_id: str | None = None) -> dict[str, Any]:
     return normalize_repository_record(common.resolve_selector(catalog_records(REPOSITORIES), name=name, record_id=record_id, label="Repository"))
+
+
+def selected_repositories(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """The repositories a job request names with repo, repos, repo_id or repo_ids, each once; None when it names none."""
+    names = payload.get("repos") if payload.get("repos") is not None else payload.get("repo")
+    ids = payload.get("repo_ids") if payload.get("repo_ids") is not None else payload.get("repo_id")
+    if names is None and ids is None:
+        return None
+    chosen: list[dict[str, Any]] = []
+    for value in [names] if isinstance(names, str) else names or []:
+        if str(value or "").strip():
+            chosen.append(resolve_repository(name=str(value).strip()))
+    for value in [ids] if isinstance(ids, str) else ids or []:
+        if str(value or "").strip():
+            chosen.append(resolve_repository(record_id=str(value).strip()))
+    unique: dict[str, dict[str, Any]] = {}
+    for repository in chosen:
+        unique.setdefault(str(repository["id"]), repository)
+    return list(unique.values())
 
 
 def stored_repository(name: str | None = None, record_id: str | None = None) -> dict[str, Any]:

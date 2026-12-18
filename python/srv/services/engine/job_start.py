@@ -19,6 +19,7 @@ from python.srv.core.mongo_db_wrapper import (
 from python.srv.core.utils import utc_now
 from python.srv.plugins.vcenter import disk_transport
 from python.srv.services import config_backups
+from python.srv.services.inventory_backup import job_settings as inventory_backup_settings
 from python.srv.services.api_errors import api_error
 from python.srv.services.backup_copy import (
     create_copy_sessions,
@@ -458,6 +459,22 @@ def start_job_record(
             f"Config-backup job {job.get('name')} is already running (session {active[0]['id'] if active else ''})",
             session_id=active[0]["id"] if active else None,
         )
+    if job["job_type"] == inventory_backup_settings.JOB_TYPE:
+        common._ensure(
+            not (force_full or force_synthetic or target_repository_id),
+            422,
+            "invalid_job",
+            f"{job.get('name')} is an inventory-backup job: it saves the configuration of an inventory, so there is no "
+            "active or synthetic full to start; abr job start runs it without options",
+        )
+        active = session_records._active_sessions_for_job(str(job["id"]))
+        common._ensure(
+            not active,
+            409,
+            "job_already_running",
+            f"Inventory-backup job {job.get('name')} is already running (session {active[0]['id'] if active else ''})",
+            session_id=active[0]["id"] if active else None,
+        )
     if force_synthetic and job["job_type"] not in ("backup-copy", replication_settings.REPLICATION_JOB_TYPE):
         _ensure_chain_can_be_merged(job)
     if job["job_type"] == "backup-copy":
@@ -486,6 +503,10 @@ def start_job_record(
         sessions.append(replication_session.create_replication_session(job, trigger="manual", run_id=run_id))
     elif job["job_type"] == config_backups.JOB_TYPE:
         sessions.append(config_backups.create_config_backup_session(job, trigger="manual", run_id=run_id))
+    elif job["job_type"] == inventory_backup_settings.JOB_TYPE:
+        from python.srv.services.inventory_backup import job as inventory_backup_job
+
+        sessions.append(inventory_backup_job.create_inventory_backup_session(job, trigger="manual", run_id=run_id))
     elif job["job_type"] == "backup-copy":
         sessions.extend(
             create_copy_sessions(
