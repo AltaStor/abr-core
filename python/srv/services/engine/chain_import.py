@@ -16,6 +16,7 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.core.storage_tool import (
     IMMUTABILITY_PROBE_FOLDER,
+    INVENTORY_BACKUP_FOLDER,
     MANIFEST_BACKUP_NAME,
     StorageToolError,
     extract_s3_config,
@@ -44,7 +45,7 @@ LOGGER = logging.getLogger(__name__)
 # when the tool reports that there is no manifest.abrm.
 
 # Folders that hold no backup session: the server's own metadata, and the probes of repository checks
-_NOT_SESSION_FOLDERS = (".abr-catalog", IMMUTABILITY_PROBE_FOLDER)
+_NOT_SESSION_FOLDERS = (".abr-catalog", IMMUTABILITY_PROBE_FOLDER, INVENTORY_BACKUP_FOLDER)
 _LOCK_PROBE_PREFIX = "abr-lock-check-"
 
 

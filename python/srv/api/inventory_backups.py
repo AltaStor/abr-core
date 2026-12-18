@@ -54,7 +54,7 @@ def list_inventory_backups(
         default=True, description="false answers from the objects' names alone, without reading their envelopes"
     ),
 ) -> InventoryBackupList:
-    """The inventory backups in the root of every repository, or of the one named, newest first.
+    """The inventory backups in the folder .abr-inventory of every repository, or of the one named, newest first.
 
     Each item says where the backup is and, from its envelope, the platform, cluster and node names, the parts, the
     counts and sizes and whether it is partial. An envelope is read once and then kept, since a stored backup never

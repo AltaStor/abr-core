@@ -25,6 +25,7 @@ from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import job_admin, job_create, job_start, system_info
 from python.srv.services.inventory_backup import envelope, job, sealing, service, store
 from python.srv.services.inventory_backup.provider import provider_for
+from python.srv.services.share_mount import ShareNotMountedError
 from python.tests.srv.pve.fake_collect import StandInCluster
 
 PASSWORD = "correct horse battery staple"
@@ -36,9 +37,13 @@ class FolderStorage:
     def __init__(self) -> None:
         self.refuse: set[str] = set()
 
-    def save(self, repository: dict[str, Any], abr_path: str, name: str, text: str, *, source=None, **_: Any) -> None:
+    def save(
+        self, repository: dict[str, Any], abr_path: str, name: str, text: str, *, source=None, create_folder=False, **_
+    ) -> None:
         if repository["id"] in self.refuse:
             raise StorageToolError("Failed to write metadata: No space left on device")
+        if create_folder:
+            Path(abr_path).mkdir(mode=0o750, exist_ok=True)
         (Path(abr_path) / f"{name}.abrm").write_bytes(Path(source).read_bytes() if source else text.encode())
 
     def names(self, repository: dict[str, Any], abr_path: str | None = None, **_: Any):
@@ -76,7 +81,6 @@ class JobTestCase(unittest.TestCase):
         self.enterContext(patch.object(store, "save_metadata", self.storage.save))
         self.enterContext(patch.object(store, "list_repository_names", self.storage.names))
         self.enterContext(patch.object(store, "remove_disk_tool_backup", self.storage.remove))
-        self.enterContext(patch("python.srv.services.engine.repository_checks.narrow_repository_folder"))
         self.cluster = StandInCluster()
         self.addCleanup(self.cluster.cleanup)
         self.enterContext(patch.object(PveNode, "from_record", lambda record: self.cluster))
@@ -115,7 +119,7 @@ class JobTestCase(unittest.TestCase):
         return finished
 
     def stored(self, repository_id: str) -> list[str]:
-        return sorted(path.stem for path in (self.root / repository_id).glob("abr-inventory-*.abrm"))
+        return sorted(path.stem for path in (self.root / repository_id / ".abr-inventory").glob("abr-inventory-*.abrm"))
 
 
 class CreatingTest(JobTestCase):
@@ -238,7 +242,7 @@ class RunningTest(JobTestCase):
     def test_the_stored_object_is_the_one_the_envelope_describes_and_opens_with_the_password(self) -> None:
         created = self.create()
         self.run_job(created["id"])
-        path = self.root / "r1" / f"{self.stored('r1')[0]}.abrm"
+        path = self.root / "r1" / ".abr-inventory" / f"{self.stored('r1')[0]}.abrm"
         described = envelope.read_envelope(path)
         self.assertEqual(
             (described["inventory_id"], described["inventory_name"], described["platform"]),
@@ -256,7 +260,10 @@ class RunningTest(JobTestCase):
         self.run_job(created["id"])
         for name in self.stored("r1"):
             opened = service.open_backup(
-                self.root / "r1" / f"{name}.abrm", key, provider_for("proxmox-ve"), self.root / f"opened-{name}"
+                self.root / "r1" / ".abr-inventory" / f"{name}.abrm",
+                key,
+                provider_for("proxmox-ve"),
+                self.root / f"opened-{name}",
             )
             self.assertEqual(opened.envelope["inventory_id"], "pve-1")
 
@@ -274,6 +281,20 @@ class RunningTest(JobTestCase):
         )
         self.assertEqual((len(self.stored("r1")), len(self.stored("r2"))), (1, 0))
 
+    def test_a_share_that_is_not_mounted_gets_no_copy_and_is_named(self) -> None:
+        def mounted(repository: dict[str, Any]) -> None:
+            if repository["id"] == "r2":
+                raise ShareNotMountedError("The share of repository Offsite is not mounted at /mnt/offsite")
+
+        created = self.create()
+        with patch("python.srv.services.share_mount.ensure_share_mounted", mounted):
+            finished = self.run_job(created["id"])
+        self.assertEqual(finished["status"], "completed", finished)
+        self.assertIn(
+            "Repository Offsite: The share of repository Offsite is not mounted", finished["result"]["warnings"][0]
+        )
+        self.assertEqual((len(self.stored("r1")), (self.root / "r2" / ".abr-inventory").exists()), (1, False))
+
     def test_a_run_that_no_repository_took_fails(self) -> None:
         created = self.create(repos=["Main"])
         self.storage.refuse.add("r1")
@@ -289,7 +310,9 @@ class RunningTest(JobTestCase):
         self.assertIn("(partial)", finished["result"]["message"])
         warned = [update["warning"]["message"] for update in reported if update.get("warning")]
         self.assertTrue(any("Node pve-b is offline" in message for message in warned))
-        self.assertTrue(envelope.read_envelope(self.root / "r1" / f"{self.stored('r1')[0]}.abrm")["partial"])
+        self.assertTrue(
+            envelope.read_envelope(self.root / "r1" / ".abr-inventory" / f"{self.stored('r1')[0]}.abrm")["partial"]
+        )
 
     def test_a_cluster_that_gives_no_cluster_part_fails_the_run_and_stores_nothing(self) -> None:
         from python.srv.plugins.pve.ssh import SshUnreachableError

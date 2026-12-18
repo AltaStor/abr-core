@@ -45,6 +45,8 @@ IMMUTABILITY_MODES = ("none", "governance", "compliance")
 IMMUTABILITY_RETENTION_SCOPES = ("job_retention", "minimum_only")
 _IMMUTABILITY_RANKS = {"none": 0, "governance": 1, "compliance": 2}
 IMMUTABILITY_PROBE_FOLDER = ".abr-immutability-probe"
+# The folder of a repository that holds its inventory backups, which no session is in
+INVENTORY_BACKUP_FOLDER = ".abr-inventory"
 IMMUTABILITY_PROBE_NAME_PREFIX = "immutability-probe-"
 _IMMUTABILITY_PROBE_CLOCK_MARGIN_SECONDS = 3600
 _IMMUTABILITY_PROBE_UNDATED_SWEEP_LIMIT = 3
@@ -231,6 +233,14 @@ def repository_root(repository: dict[str, Any]) -> str:
     if is_s3_repository(repository):
         return normalize_s3_prefix(extract_s3_config(repository).get("prefix"))
     return str(repository.get("path") or "")
+
+
+def inventory_backup_folder(repository: dict[str, Any]) -> str:
+    """The folder of a repository's inventory backups as the disk tool takes it: a folder, or a key prefix."""
+    root = repository_root(repository)
+    if is_s3_repository(repository):
+        return join_s3_prefix(root, INVENTORY_BACKUP_FOLDER)
+    return f"{root.rstrip('/')}/{INVENTORY_BACKUP_FOLDER}"
 
 
 # Repositories that are a folder of the appliance: a local one, or an SMB one,

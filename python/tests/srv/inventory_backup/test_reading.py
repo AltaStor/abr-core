@@ -64,7 +64,7 @@ class ListingTest(ReadingTestCase):
         self.assertEqual(newest["node_names"], ["pve-a", "pve-b"])
         self.assertEqual((newest["partial"], newest["this_server"]), (False, True))
         self.assertEqual(newest["opens_with"], ["password"])
-        self.assertTrue(newest["location"].endswith(f"/r2/{SECOND}.abrm"))
+        self.assertTrue(newest["location"].endswith(f"/r2/.abr-inventory/{SECOND}.abrm"))
         self.assertEqual(
             listing["repositories"],
             [
@@ -172,7 +172,7 @@ class VerifyTest(ReadingTestCase):
         self.assertEqual(answer["partial"], False)
 
     def test_a_changed_byte_is_damage_and_not_an_error(self) -> None:
-        path = self.root / "r1" / f"{FIRST}.abrm"
+        path = self.root / "r1" / ".abr-inventory" / f"{FIRST}.abrm"
         document = json.loads(path.read_text())
         archive = bytearray(base64.b64decode(document["archive_base64"]))
         archive[len(archive) // 2] ^= 1

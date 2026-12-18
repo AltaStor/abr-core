@@ -4,8 +4,9 @@
 """Reading inventory backups where they are stored, without a node: listing, opening, verifying, extracting, comparing,
 and the restore guide each platform writes from a backup.
 
-Listing needs no secret, since the envelope is in clear: it goes over the root of every repository, or of the one
-named, and reads the envelope of each backup, which is kept in memory once read because an object never changes.
+Listing needs no secret, since the envelope is in clear: it goes over the folder of inventory backups of every
+repository, or of the one named, and reads the envelope of each backup, which is kept in memory once read because an
+object never changes.
 Opening takes the password of the job that made the backup or its recovery key.
 Without either, the server tries the passwords of its own inventory-backup jobs of the same inventory, so an
 administrator of the server that made the backup does not type them again.
@@ -30,9 +31,9 @@ from python.srv.core.mongo_db_wrapper import HYPERVISORS, REPOSITORIES, catalog_
 from python.srv.core.storage_tool import (
     MetadataNotFound,
     StorageToolError,
+    inventory_backup_folder,
     is_abr_repository,
     load_metadata_to_file,
-    repository_root,
 )
 from python.srv.services.api_errors import ApiError, api_error
 
@@ -131,7 +132,9 @@ def _inventory_filter(payload: dict[str, Any]) -> str | None:
 
 def _load(repository: dict[str, Any], name: str, target: Path) -> None:
     try:
-        load_metadata_to_file(repository, repository_root(repository), name, target, timeout=LOAD_TIMEOUT_SECONDS)
+        load_metadata_to_file(
+            repository, inventory_backup_folder(repository), name, target, timeout=LOAD_TIMEOUT_SECONDS
+        )
     except MetadataNotFound as exc:
         raise api_error(
             404, "inventory_backup_not_found", f"Repository {repository.get('name')} holds no inventory backup {name}"

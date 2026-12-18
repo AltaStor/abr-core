@@ -233,8 +233,8 @@ Besides the sessions, every repository holds under `.abr-catalog`:
   hold no key, credential or user name, but whoever can read the repository can
   read the job and VM names, the schedules and the inventory addresses.
 
-In its root a repository also holds the inventory backups of the
-inventory-backup jobs, `abr-inventory-<inventory ID>-<UTC time>`: the
+In its folder `.abr-inventory` a repository also holds the inventory backups
+of the inventory-backup jobs, `abr-inventory-<inventory ID>-<UTC time>`: the
 configuration of a Proxmox VE cluster, encrypted with the job's password, with
 an envelope in front that names the inventory, the cluster and the nodes
 ([InventoryBackup.md](InventoryBackup.md)).

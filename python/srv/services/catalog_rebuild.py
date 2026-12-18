@@ -62,8 +62,10 @@ from python.srv.core.secure_archive import (
     decrypt_payload,
 )
 from python.srv.core.storage_tool import (
+    INVENTORY_BACKUP_FOLDER,
     MANIFEST_BACKUP_NAME,
     StorageToolError,
+    inventory_backup_folder,
     load_metadata_to_file,
     disk_tool_reads_recursively,
     extract_s3_config,
@@ -72,7 +74,6 @@ from python.srv.core.storage_tool import (
     normalize_s3_prefix,
     read_backup_info_tree,
     read_storage_folder_info,
-    repository_root,
 )
 from python.srv.core.utils import utc_now
 from python.srv.services import (
@@ -534,14 +535,16 @@ ENVELOPE_LOAD_SECONDS = 300
 
 
 class InventoryBackups:
-    """The inventory backups in the root of a repository. The envelope of each, which needs no password, says what
-    its inventory was: its name, platform, cluster and nodes. It is read only for an inventory a rebuild recreates."""
+    """The inventory backups in the folder .abr-inventory of a repository, from the listing of the whole repository.
+    The envelope of each, which needs no password, says what its inventory was: its name, platform, cluster and nodes.
+    It is read only for an inventory a rebuild recreates."""
 
-    def __init__(self, repository: dict[str, Any], root_metadata: list[str]) -> None:
+    def __init__(self, repository: dict[str, Any], metadata: list[str]) -> None:
         self.repository = repository
         self.newest: dict[str, tuple[str, str]] = {}
-        for name in root_metadata:
-            parsed = inventory_envelope.parse_object_name(name)
+        for listed in metadata:
+            folder, _, name = listed.rpartition("/")
+            parsed = inventory_envelope.parse_object_name(name) if folder == INVENTORY_BACKUP_FOLDER else None
             if parsed is None:
                 continue
             inventory_id, compact = parsed
@@ -562,7 +565,11 @@ class InventoryBackups:
                 with tempfile.TemporaryDirectory(prefix="abr-rebuild-envelope-") as folder:
                     path = Path(folder) / "object.abrm"
                     load_metadata_to_file(
-                        self.repository, repository_root(self.repository), name, path, timeout=ENVELOPE_LOAD_SECONDS
+                        self.repository,
+                        inventory_backup_folder(self.repository),
+                        name,
+                        path,
+                        timeout=ENVELOPE_LOAD_SECONDS,
                     )
                     self._read[name] = inventory_envelope.read_envelope(path)
             except (StorageToolError, inventory_envelope.EnvelopeError) as exc:
@@ -1164,6 +1171,7 @@ class Rebuild:
             "restore_point_states": {"gfs": 0, "recycle_bin": 0},
         }
         self.definition_names: dict[str, list[str]] = {}
+        self.listed_metadata: list[str] = []
 
     # ---- steps ----
 
@@ -1183,6 +1191,7 @@ class Rebuild:
             ) from exc
         root_metadata = [name for name in metadata if "/" not in name]
         self.definition_names = repository_catalog.definitions_in_listing(metadata)
+        self.listed_metadata = metadata
         return found_sessions(abr_path, label, backups, metadata), root_metadata
 
     def _fetch_manifests(
@@ -1362,7 +1371,7 @@ class Rebuild:
         if definitions is not None:
             self.progress(78, "Reading the job definitions")
             self._apply_point_states(registered, definitions)
-        inventory_backups = InventoryBackups(self.repository, self.root_metadata)
+        inventory_backups = InventoryBackups(self.repository, self.listed_metadata)
         records = recreate_missing_records(
             [(item.point, item.manifest) for item in registered],
             self.repository,

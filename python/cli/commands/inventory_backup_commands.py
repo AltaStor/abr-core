@@ -95,7 +95,8 @@ class InventoryBackupCommands:
             "list",
             help="List the inventory backups in the repositories.",
             description=(
-                "List the inventory backups in the root of every repository, or of the one named, newest first, with "
+                "List the inventory backups in the folder .abr-inventory of every repository, or of the one named, "
+                "newest first, with "
                 "the cluster, its nodes, whether a backup is partial, its size and the server that made it. A "
                 "backup a job stored in several repositories is listed once for each.\n\n"
                 "Examples:\n"

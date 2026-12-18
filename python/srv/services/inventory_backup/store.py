@@ -1,18 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 
-"""Keeping inventory backups in a repository: the object in its root, its Object Lock hold, and the newest N.
+"""Keeping inventory backups in a repository: the object in its folder .abr-inventory, its Object Lock hold, and the
+newest N.
 
+The folder keeps the objects apart from the sessions and leaves the repository's own folder as it is.
+The disk tool makes it, at mode 750, when the first backup is stored, and lists it with list --metadata, which names
+the objects without .abrm.
 The object is written with the disk tool's meta_save from a file, so a large backup never goes through memory.
-Next to abr-config-backup it is listed by list --metadata, which names it without .abrm.
-In an S3 repository with Object Lock the object is held for the repository's retention, as its backups are, and a
-refused hold fails the backup for that repository.
+In an S3 repository the folder is a key prefix, and with Object Lock the object is held for the repository's
+retention, as its backups are; a refused hold fails the backup for that repository.
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from python.srv.core.storage_tool import (
@@ -20,11 +24,11 @@ from python.srv.core.storage_tool import (
     apply_repository_immutability,
     extract_s3_config,
     immutability_is_enabled,
+    inventory_backup_folder,
     is_s3_repository,
     list_repository_names,
     normalize_immutability_config,
     remove_disk_tool_backup,
-    repository_root,
     save_metadata,
 )
 
@@ -74,11 +78,10 @@ class Stored:
 
 def location(repository: dict[str, Any], name: str) -> str:
     """Where an object is, for messages: a path in a file repository, an s3:// address in an S3 one."""
-    root = repository_root(repository)
     if is_s3_repository(repository):
         bucket = str(extract_s3_config(repository).get("bucket") or "")
-        return f"s3://{bucket}/{root + '/' if root else ''}{name}.abrm"
-    return f"{root.rstrip('/')}/{name}.abrm"
+        return f"s3://{bucket}/{inventory_backup_folder(repository)}/{name}.abrm"
+    return f"{inventory_backup_folder(repository)}/{name}.abrm"
 
 
 def object_lock(repository: dict[str, Any]) -> dict[str, Any] | None:
@@ -90,13 +93,15 @@ def object_lock(repository: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def stored_names(repository: dict[str, Any], inventory_id: str | None = None) -> list[tuple[str, str, str]]:
-    """The inventory backups in the root of a repository as (name, inventory ID, compact time), newest first.
+    """The inventory backups of a repository as (name, inventory ID, compact time), newest first.
 
     Raises StorageToolError when the repository cannot be listed.
     """
-    _, metadata = list_repository_names(
-        repository, repository_root(repository), recursive=False, timeout=LIST_TIMEOUT_SECONDS
-    )
+    where = inventory_backup_folder(repository)
+    if not is_s3_repository(repository) and not Path(where).is_dir():
+        # The tool refuses a folder that is not there, which only means that no backup was stored yet
+        return []
+    _, metadata = list_repository_names(repository, where, recursive=False, timeout=LIST_TIMEOUT_SECONDS)
     found = []
     for name in metadata:
         parsed = parse_object_name(name)
@@ -106,18 +111,22 @@ def stored_names(repository: dict[str, Any], inventory_id: str | None = None) ->
 
 
 def store_backup(repository: dict[str, Any], made: MadeBackup, *, keep: int = DEFAULT_KEEP) -> Stored:
-    """Write the object into the root of the repository, hold it, and remove what falls out of the newest keep.
+    """Write the object into the repository's folder of inventory backups, hold it, and remove what falls out of the
+    newest keep.
 
-    The caller makes the folder of a file repository one the disk tool takes, as the configuration backups do.
+    The tool makes the folder when it is not there, so the caller makes sure that the share of an SMB repository is
+    mounted, or the folder and the object would go onto the server's own disk under the mount point.
 
     Raises StoreError when the repository does not take the object or refuses its hold.
     A failure to list or to remove older backups is a warning: the new backup is stored.
     """
     keep = max(1, int(keep))
-    root = repository_root(repository)
+    where = inventory_backup_folder(repository)
     label = f"repository {repository.get('name')}"
     try:
-        save_metadata(repository, root, made.name, "", source=made.path, timeout=SAVE_TIMEOUT_SECONDS)
+        save_metadata(
+            repository, where, made.name, "", source=made.path, timeout=SAVE_TIMEOUT_SECONDS, create_folder=True
+        )
     except StorageToolError as exc:
         raise StoreError(f"The inventory backup could not be stored in {label}: {exc}") from exc
     lock = object_lock(repository)
@@ -125,7 +134,7 @@ def store_backup(repository: dict[str, Any], made: MadeBackup, *, keep: int = DE
     if lock is not None:
         try:
             held = apply_repository_immutability(
-                repository, root, made.name, retention_days=int(lock["retention_days"]), timeout=SAVE_TIMEOUT_SECONDS
+                repository, where, made.name, retention_days=int(lock["retention_days"]), timeout=SAVE_TIMEOUT_SECONDS
             )
         except StorageToolError as exc:
             raise StoreError(
@@ -170,7 +179,9 @@ def _apply_retention(repository: dict[str, Any], made: MadeBackup, keep: int, st
     # Only backups made before this one are removed: after a clock that ran wrong, a later time is not an older backup
     for name in [name for name in names[keep:] if name != made.name and parse_object_name(name)[1] < new_time]:
         try:
-            remove_disk_tool_backup(repository, repository_root(repository), name, timeout=REMOVE_TIMEOUT_SECONDS)
+            remove_disk_tool_backup(
+                repository, inventory_backup_folder(repository), name, timeout=REMOVE_TIMEOUT_SECONDS
+            )
         except StorageToolError as exc:
             if locked:
                 # Object Lock refuses to delete what it still holds: a later run removes it when the hold ends

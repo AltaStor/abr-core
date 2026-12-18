@@ -411,12 +411,12 @@ srv.services.inventory_backup.job -> srv.core.mongo_db_wrapper
 srv.services.inventory_backup.job -> srv.services.auth_service
 srv.services.inventory_backup.job -> srv.services.engine.inventory_records
 srv.services.inventory_backup.job -> srv.services.engine.job_records
-srv.services.inventory_backup.job -> srv.services.engine.repository_checks
 srv.services.inventory_backup.job -> srv.services.engine.repository_records
 srv.services.inventory_backup.job -> srv.services.engine.session_records
 srv.services.inventory_backup.job -> srv.services.engine.system_info
 srv.services.inventory_backup.job -> srv.services.inventory_management
 srv.services.inventory_backup.job -> srv.services.server_identity
+srv.services.inventory_backup.job -> srv.services.share_mount
 srv.services.inventory_management -> srv.core.mongo_db_wrapper
 srv.services.inventory_management -> srv.plugins.hyperv
 srv.services.inventory_management -> srv.plugins.hyperv.hyperv

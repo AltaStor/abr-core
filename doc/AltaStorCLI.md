@@ -371,9 +371,10 @@ configuration backup, which say so (system export --repo on stderr, a config-bac
 job in its session's warnings): abr-vmdk-tool opens no other. A folder the server 
 may not change is kept, with a warning that names the chmod. The folder of an smb 
 repository that an admin shares by hand keeps the group's write, which its hosts may need, 
-and the server tells abr-vmdk-tool so (--group-write), so its configuration and inventory 
-backups, rescan and rebuild work; with disk tools that do not take that option it is warned 
-of as above. Others must have no access to it either way. 
+and the server tells abr-vmdk-tool so (--group-write), so its configuration backups, 
+rescan and rebuild work; with disk tools that do not take that option it is warned of as 
+above. Others must have no access to it either way. Inventory backups need neither: they go 
+into a folder of their own, .abr-inventory, that the disk tool makes at mode 750. 
 abr-vmdk-tool reads a backup only from a folder of mode 0750 or stricter (no write for 
 the group, nothing for others), the repository's own folder of such a repository excepted; the server makes every backup folder 0750 itself, but 
 on an SMB share every folder gets the mount's dir_mode, so a path on an SMB mount whose 
@@ -906,7 +907,7 @@ The password the backups are encrypted with comes from ABR_EXPORT_PASSWORD, or i
 
 abr job create-inventory-backup 
 
-Description: Create an inventory-backup job, which backs up the configuration of a Proxmox VE cluster, the inventory it names. Each run collects, through the ABR node helper of each node, the cluster part from a quorate node (the cluster's database copied safely and recovered on the server, the files of /etc/pve and the corosync key and configuration) and a node part from every node (its allowlisted files, such as /etc/hosts, /etc/network/interfaces and the SSH host keys, and a report of its storage and hardware). It seals them in one encrypted archive and stores it in the root of each of its repositories as the metadata object abr-inventory-<inventory ID>-<UTC time>, next to the VM backups. A node that does not answer makes the backup partial and is named in the session's warnings; without the cluster part there is no backup. 
+Description: Create an inventory-backup job, which backs up the configuration of a Proxmox VE cluster, the inventory it names. Each run collects, through the ABR node helper of each node, the cluster part from a quorate node (the cluster's database copied safely and recovered on the server, the files of /etc/pve and the corosync key and configuration) and a node part from every node (its allowlisted files, such as /etc/hosts, /etc/network/interfaces and the SSH host keys, and a report of its storage and hardware). It seals them in one encrypted archive and stores it in the folder .abr-inventory of each of its repositories (a key prefix in S3, a folder of mode 750 the disk tool makes otherwise) as the metadata object abr-inventory-<inventory ID>-<UTC time>, next to the VM backups. A node that does not answer makes the backup partial and is named in the session's warnings; without the cluster part there is no backup. 
 
 abr job create-inventory-backup --name <name> (--inventory <name> | --inventory-id <id>) [--repo <name> ...] [--repo-id <id> ...] [--keep <1..3650>] [--recovery-key] [--schedule <daily|weekly|monthly|periodic>] [--time <HH:MM>] [--days <mon,tue,...>] [--day-of-month <1..31>] [--every <15m|1h|6h|1d>] [--enabled | --disabled] [--description <text>] 
 
@@ -1000,7 +1001,7 @@ Opening a backup takes --password: the password of the job that made it, or its 
 
 abr inventory-backup list 
 
-Description: List the inventory backups in the root of every repository, or of the one named, newest first: the time, the inventory, the cluster and its nodes, whether the backup is partial, its size, the server that made it (this, or its server ID), the repository and the name. The details come from each backup's envelope, which is in clear and holds no secret; the server reads an envelope once and keeps it, since a stored backup never changes. --brief lists from the objects' names alone. A repository that cannot be listed is named in a warning and the others are listed. --inventory-id also lists the backups of an inventory the catalog no longer holds. 
+Description: List the inventory backups in the folder .abr-inventory of every repository, or of the one named, newest first: the time, the inventory, the cluster and its nodes, whether the backup is partial, its size, the server that made it (this, or its server ID), the repository and the name. The details come from each backup's envelope, which is in clear and holds no secret; the server reads an envelope once and keeps it, since a stored backup never changes. --brief lists from the objects' names alone. A repository that cannot be listed is named in a warning and the others are listed. --inventory-id also lists the backups of an inventory the catalog no longer holds. 
 
 abr inventory-backup list [--inventory <name> | --inventory-id <id>] [--repo <name> | --repo-id <id>] [--brief] [--output json] 
 

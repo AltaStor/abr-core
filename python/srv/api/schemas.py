@@ -2682,7 +2682,7 @@ class ConfigBackupListResult(_LenientModel):
 class InventoryBackupDTO(_LenientModel):
     repository_id: DocStr = None
     repository_name: DocStr = None
-    name: DocStr = Field(default=None, description="abr-inventory-<inventory ID>-<UTC time>, the object's name in the repository's root without .abrm")
+    name: DocStr = Field(default=None, description="abr-inventory-<inventory ID>-<UTC time>, the object's name in the repository's folder .abr-inventory without .abrm")
     location: DocStr = Field(default=None, description="Where the object is: a path in a file repository, an s3:// address in an S3 one")
     inventory_id: DocStr = None
     inventory_name: DocStrOrNull = Field(default=None, description="The inventory's name when the backup was made; without the envelope, its name in the catalog")

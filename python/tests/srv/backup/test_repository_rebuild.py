@@ -647,7 +647,8 @@ class InventoryBackupEnvelopeTests(_Rebuild):
         self.enterContext(patch.object(catalog_rebuild, "load_metadata_to_file", store.load_to_file))
 
     def inventory_backup(self, created_at: str, name: str, nodes: tuple[str, ...] = ("pve-1", "pve-2")) -> str:
-        """An inventory backup of INVENTORY in the repository's root, as an inventory-backup job leaves it."""
+        """An inventory backup of INVENTORY in the repository's folder .abr-inventory, as an inventory-backup job
+        leaves it."""
         document = inventory_envelope.make_envelope(
             platform="proxmox-ve",
             platform_version="9.3.1",
@@ -667,7 +668,8 @@ class InventoryBackupEnvelopeTests(_Rebuild):
         sealed = self.root.parent / "sealed"
         sealed.write_bytes(b"sealed archive")
         object_name = inventory_envelope.object_name(INVENTORY, created_at)
-        inventory_envelope.write_object(self.root / f"{object_name}.abrm", document, sealed)
+        (self.root / ".abr-inventory").mkdir(mode=0o750, exist_ok=True)
+        inventory_envelope.write_object(self.root / ".abr-inventory" / f"{object_name}.abrm", document, sealed)
         return object_name
 
     def test_the_newest_envelope_names_the_inventory_its_cluster_and_nodes(self) -> None:
@@ -687,6 +689,8 @@ class InventoryBackupEnvelopeTests(_Rebuild):
         self.assertEqual(report["inventories"][0]["inventory_backup"], newest)
         self.assertEqual(report["inventory_backups"], {"inventories": 1, "used": 1, "problems": []})
         self.assertEqual(inventory["metadata"], {"credentials": {}})
+        # The folder of inventory backups is no session of any kind
+        self.assertEqual((report["sessions_found"], report["classes"]["orphan"]), (1, 0))
 
     def test_the_name_in_the_manifests_wins_and_the_envelope_adds_the_cluster(self) -> None:
         self.session(JOB_DAILY, "t1", "2026-12-01T01:00:00+00:00")
@@ -701,7 +705,8 @@ class InventoryBackupEnvelopeTests(_Rebuild):
     def test_an_envelope_that_cannot_be_read_leaves_the_placeholder_as_before(self) -> None:
         self.session(JOB_DAILY, "t1", "2026-12-01T01:00:00+00:00", manifest_format=1)
         name = inventory_envelope.object_name(INVENTORY, "2026-12-11T02:00:00Z")
-        (self.root / f"{name}.abrm").write_text("not an envelope", encoding="utf-8")
+        (self.root / ".abr-inventory").mkdir(mode=0o750)
+        (self.root / ".abr-inventory" / f"{name}.abrm").write_text("not an envelope", encoding="utf-8")
 
         report = self.rebuild()
 

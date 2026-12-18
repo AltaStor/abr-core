@@ -165,7 +165,7 @@ class ReadingCommandTest(InventoryBackupCliCase):
         self.assertEqual(code, 0, err)
         self.assertIn("match the manifest", out)
 
-        path = self.root / "r1" / f"{FIRST}.abrm"
+        path = self.root / "r1" / ".abr-inventory" / f"{FIRST}.abrm"
         path.write_bytes(path.read_bytes()[:-200] + b"A" * 198 + b'"}')
         code, out, err = self.cli("inventory-backup", "verify", "--name", FIRST, "--repo", "Main")
         self.assertEqual(code, VALIDATION_FAILED, out + err)

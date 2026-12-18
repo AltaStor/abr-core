@@ -3,7 +3,7 @@
 
 """The object an inventory backup is stored as: an envelope in clear and the sealed archive.
 
-The object is one JSON document, like the configuration backups, kept in the root of a repository as
+The object is one JSON document, like the configuration backups, kept in a repository's folder .abr-inventory as
 abr-inventory-<inventory ID>-<UTC time>.abrm.
 The envelope says what the backup is without a secret: the platform and its versions, the inventory, the cluster and
 node names, the time, the parts present, counts and sizes, whether it is partial, and the key slots.

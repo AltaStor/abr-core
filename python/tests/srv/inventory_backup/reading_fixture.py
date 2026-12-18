@@ -52,7 +52,6 @@ class InventoryBackupFixture:
         self.enterContext(patch.object(store, "list_repository_names", self.storage.names))
         self.enterContext(patch.object(store, "remove_disk_tool_backup", self.storage.remove))
         self.enterContext(patch.object(reading, "load_metadata_to_file", self.load))
-        self.enterContext(patch("python.srv.services.engine.repository_checks.narrow_repository_folder"))
         self.cluster = StandInCluster()
         self.addCleanup(self.cluster.cleanup)
         self.enterContext(patch.object(PveNode, "from_record", lambda record: self.cluster))
@@ -107,4 +106,4 @@ class InventoryBackupFixture:
             node.answers["cluster"] = self.cluster.cluster_stream(name)
 
     def stored(self, repository_id: str) -> list[str]:
-        return sorted(path.stem for path in (self.root / repository_id).glob("abr-inventory-*.abrm"))
+        return sorted(path.stem for path in (self.root / repository_id / ".abr-inventory").glob("abr-inventory-*.abrm"))

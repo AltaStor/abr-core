@@ -3,8 +3,8 @@
 
 """Running an inventory-backup job, and what its settings need from the catalog.
 
-A run asks the platform's provider for the inventory's configuration, seals it, and stores the object in the root of
-each repository of the job, next to the VM backups it belongs to.
+A run asks the platform's provider for the inventory's configuration, seals it, and stores the object in each
+repository of the job, in its folder of inventory backups next to the VM backups it belongs to.
 A repository that fails is named while the others still get their copy.
 A node that does not answer makes the backup partial, and the session says which.
 The session fails when there is no backup to store or no repository took it.
@@ -290,7 +290,7 @@ def _store_everywhere(
     warnings: list[str],
 ) -> list[dict[str, Any]]:
     from python.srv.core.mongo_db_wrapper import REPOSITORIES
-    from python.srv.services.engine import repository_checks
+    from python.srv.services.share_mount import ensure_share_mounted
 
     results: list[dict[str, Any]] = []
     for position, repository_id in enumerate(repository_ids, start=1):
@@ -309,8 +309,8 @@ def _store_everywhere(
             stage="store",
         )
         try:
-            # The objects go into the repository's folder itself, which backups never open
-            repository_checks.narrow_repository_folder(repository)
+            # The tool makes the folder of inventory backups, so an unmounted share would take it onto the server's disk
+            ensure_share_mounted(repository)
             stored = store.store_backup(repository, made, keep=keep)
         except Exception as exc:  # noqa: BLE001 - one repository failing leaves the others to try
             message = f"Repository {repository.get('name')}: {getattr(exc, 'message', str(exc))}"

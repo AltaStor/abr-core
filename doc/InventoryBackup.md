@@ -37,10 +37,13 @@ named in the session and the backup is **partial**; without the cluster part the
 
 ## Where it is kept
 
-Each backup is one object in the root of each repository of the job, `abr-inventory-<inventory ID>-<UTC time>`, next to
-the VM backups and the configuration backups of the server. In an S3 repository with Object Lock it is held as the VM
-backups are. Each repository keeps the newest backups of the inventory, 14 unless the job says otherwise; one still on
-hold stays until its hold ends.
+Each backup is one object in the folder `.abr-inventory` of each repository of the job (a key prefix in S3),
+`.abr-inventory/abr-inventory-<inventory ID>-<UTC time>.abrm`, next to the VM backups of the inventory. The disk tool
+makes the folder, at mode 750, with the first backup; the repository's own folder is left as it is, so a folder that an
+administrator shares by hand keeps its mode. In an S3 repository with Object Lock the object is held as the VM backups
+are. Each repository keeps the newest backups of the inventory, 14 unless the job says otherwise; one still on hold
+stays until its hold ends. To take the backups somewhere else by hand, copy the folder: a server lists and opens what
+it finds there as soon as the repository is added.
 
 The front of the object, the **envelope**, can be read without a password: the inventory's name, the platform and its
 version, the cluster and node names, the parts, counts and sizes, and whether the backup is partial. It holds no node
