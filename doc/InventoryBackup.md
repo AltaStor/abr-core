@@ -42,8 +42,9 @@ Each backup is one object in the folder `.abr-inventory` of each repository of t
 makes the folder, at mode 750, with the first backup; the repository's own folder is left as it is, so a folder that an
 administrator shares by hand keeps its mode. In an S3 repository with Object Lock the object is held as the VM backups
 are. Each repository keeps the newest backups of the inventory, 14 unless the job says otherwise; one still on hold
-stays until its hold ends. To take the backups somewhere else by hand, copy the folder: a server lists and opens what
-it finds there as soon as the repository is added.
+stays until its hold ends. One that the repository refuses to delete for another reason, such as an access key
+without `s3:DeleteObject`, stays too, and the run warns with the cause. To take the backups somewhere else by hand,
+copy the folder: a server lists and opens what it finds there as soon as the repository is added.
 
 The front of the object, the **envelope**, can be read without a password: the inventory's name, the platform and its
 version, the cluster and node names, the parts, counts and sizes, and whether the backup is partial. It holds no node
@@ -93,7 +94,8 @@ abr inventory-backup diff --inventory "PVE-Lab"
 ```
 
 The backup server reads the backups in the repositories; no node is needed. Without `--password` it tries the
-passwords of its own inventory-backup jobs of the inventory. A comparison shows the lines that changed in a text file,
+passwords of its own inventory-backup jobs of the inventory; when none of them opens the backup, the command says to
+give the password with `--password`. A comparison shows the lines that changed in a text file,
 and for a file that holds keys only that it changed. **A download holds the cluster's keys in clear:** keep it where
 only root reads it, and remove it when you are done.
 
@@ -114,8 +116,9 @@ abr inventory-backup guide database --node pve2 --inventory "PVE-Lab"
 | `database`: the cluster database of one node is damaged | Puts a copy taken from a healthy node in its place; the node gets the later changes from the cluster when it joins |
 
 Each guide gives the facts the backup holds about the cluster and its nodes, warnings, and numbered steps that say
-where each runs, why, and the commands to type. With `--output json` the same comes as data. The rules the guides keep
-come from rehearsals on a cluster of two nodes with a QDevice:
+where each runs, why, and the commands to type. With `--output json` the same comes as data. A guide names up to 20
+guests of a node or cluster; a longer list is counted, its ABR step lists their files with `abr inventory-backup files`,
+and the data holds every guest. The rules the guides keep come from rehearsals on a cluster of two nodes with a QDevice:
 
 - **Same name and address.** The cluster and AltaStor know a node by them; renaming is not covered.
 - **Keep the QDevice.** `pvecm qdevice remove` is refused while a node is offline. The node's own QDevice files and the

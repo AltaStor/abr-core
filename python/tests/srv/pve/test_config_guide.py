@@ -217,6 +217,34 @@ class NodeGuideTest(unittest.TestCase):
         self.assertEqual([storage["id"] for storage in node["storages"]], ["local", "tank"])
         json.dumps(data)
 
+    def test_a_long_list_of_guests_is_counted_and_left_to_the_backups_file_list(self) -> None:
+        stored = fixture.two_nodes()
+        for number in range(300, 325):
+            stored.file(f"cluster/pve/nodes/pve-b/qemu-server/{number}.conf", f"name: vm{number}\n")
+        guide = fixture.guide(stored, "node", node="pve-b")
+        facts = [fact.value for group in guide.facts for fact in group.facts if fact.label == "Guests"]
+        step = next(step for step in guide.steps if step.title == "ABR")
+
+        self.assertEqual(len(facts), 1)
+        self.assertTrue(facts[0].startswith("VM 101 db, VM 300 vm300, "))
+        self.assertIn(
+            "VM 318 vm318 and 6 more, 26 in all, whose configurations are under cluster/pve/nodes/pve-b", facts[0]
+        )
+        self.assertNotIn("vm319", facts[0] + " ".join(step.text))
+        # The command goes on over two lines
+        self.assertEqual(
+            " ".join(step.commands[-1].replace("\\\n", " ").split()),
+            f"abr inventory-backup files --name {fixture.NAME} --repo Main --path cluster/pve/nodes/pve-b",
+        )
+        self.assertEqual(len(guide.data["nodes"][0]["guests"]), 26)
+
+    def test_a_short_list_of_guests_is_named_whole(self) -> None:
+        guide = fixture.guide(fixture.two_nodes(), "node", node="pve-a")
+        step = next(step for step in guide.steps if step.title == "ABR")
+
+        self.assertIn("Guests in the backup: VM 100 web (HA), CT 200 dns.", step.text)
+        self.assertEqual(len(step.commands), 2)
+
 
 class ClusterGuideTest(unittest.TestCase):
     def test_every_node_gets_the_database_with_the_corosync_files(self) -> None:

@@ -325,6 +325,30 @@ def _print_orphans(result: dict) -> None:
         print(f"Kept {item.get('session')}: {item.get('reason')}", file=sys.stderr)
 
 
+def _job_definition_text(job: dict, inventories: dict, repositories: dict) -> str:
+    """What one job of the definitions backs up, where to, and what it keeps, in the words of its type."""
+    inventory = inventories.get(str(job.get("inventory_id"))) or {}
+    inventory_name = inventory.get("name") or job.get("inventory_name") or "-"
+
+    def names(ids: list) -> str:
+        return ", ".join(str((repositories.get(str(value)) or {}).get("name") or value) for value in ids) or "-"
+
+    if job.get("job_type") == "inventory-backup":
+        settings = job.get("inventory_backup") or {}
+        return (
+            f"configuration of {inventory_name} to {names(settings.get('repository_ids') or [])}, "
+            f"the newest {settings.get('keep') or '-'} kept"
+        )
+    if job.get("job_type") == "config-backup":
+        return f"the server's catalog to {names((job.get('config_backup') or {}).get('repository_ids') or [])}"
+    repository = repositories.get(str(job.get("repo_id"))) or {}
+    return (
+        f"{len(job.get('vm_ids') or [])} VM(s) of {inventory_name} "
+        f"to {repository.get('name') or job.get('repo_name') or '-'}, "
+        f"retention {job.get('retention_days', '-')} day(s)"
+    )
+
+
 def _print_job_definitions(result: dict) -> None:
     """The newest job definitions of each server that wrote some into the repository."""
     servers = result.get("servers") or []
@@ -338,14 +362,10 @@ def _print_job_definitions(result: dict) -> None:
         inventories = {str(item.get("id")): item for item in document.get("inventories") or []}
         repositories = {str(item.get("id")): item for item in document.get("repositories") or []}
         for job in document.get("jobs") or []:
-            inventory = inventories.get(str(job.get("inventory_id"))) or {}
-            repository = repositories.get(str(job.get("repo_id"))) or {}
             state = "enabled" if job.get("enabled") else "disabled"
             print(
                 f"  Job {job.get('name')} ({job.get('job_type')}, {state}): "
-                f"{len(job.get('vm_ids') or [])} VM(s) of {inventory.get('name') or job.get('inventory_name') or '-'} "
-                f"to {repository.get('name') or job.get('repo_name') or '-'}, "
-                f"retention {job.get('retention_days', '-')} day(s)"
+                f"{_job_definition_text(job, inventories, repositories)}"
             )
         for inventory in document.get("inventories") or []:
             print(f"  Inventory {inventory.get('name')} ({inventory.get('kind')}) at {inventory.get('address') or '-'}")

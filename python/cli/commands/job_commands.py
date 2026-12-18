@@ -31,6 +31,8 @@ from .key_commands import add_key_parser, post_keys
 
 RETENTION_TIMEOUT_SECONDS = 21600
 REPLICA_DELETE_TIMEOUT_SECONDS = 1800
+# Jobs that back up settings, a server's catalog or a cluster's configuration, not VMs
+SETTINGS_JOB_TYPES = frozenset({"config-backup", "inventory-backup"})
 
 
 def _session_failure_exit_code(session: Any) -> int:
@@ -59,10 +61,13 @@ def _print_job_warnings(result: object) -> None:
         print(f"Warning: {warning}", file=sys.stderr)
 
 
-def _last_run_text(run: object) -> str:
+def _last_run_text(run: object, *, of_vms: bool = True) -> str:
     if not isinstance(run, dict) or not run.get("result"):
         return ""
     result = str(run["result"])
+    if not of_vms:
+        # A config-backup or inventory-backup run is one session, which backs up no VM
+        return result.capitalize()
     total = int(run.get("vm_count") or 0)
     if result == "failed" and not total:
         return "Failed (no source left)" if "no source left" in str(run.get("message") or "") else "Failed"
@@ -960,8 +965,33 @@ class JobCommands:
         decorated.setdefault("schedule_state", "enabled" if isinstance(schedule, dict) and bool(schedule.get("enabled", True)) else "disabled" if isinstance(schedule, dict) else "manual")
         if not decorated.get("schedule_summary"):
             decorated["schedule_summary"] = "Manual only"
-        decorated["last_result"] = _last_run_text(decorated.get("last_run"))
+        decorated["last_result"] = _last_run_text(
+            decorated.get("last_run"), of_vms=decorated.get("job_type") not in SETTINGS_JOB_TYPES
+        )
         return decorated
+
+    @staticmethod
+    def _table_row(item: dict[str, Any]) -> dict[str, Any]:
+        """A job as a table row: a config-backup or inventory-backup job backs up no VM and compresses none, always
+        encrypts its archives with its password, and writes into each of its repositories."""
+        settings = item.get("config_backup") or item.get("inventory_backup")
+        if item.get("job_type") not in SETTINGS_JOB_TYPES or not isinstance(settings, dict):
+            return item
+        names = [str(entry.get("name") or entry.get("id")) for entry in settings.get("repositories") or []]
+        repository = item.get("repository") if isinstance(item.get("repository"), dict) else {}
+        encryption = item.get("encryption") if isinstance(item.get("encryption"), dict) else {}
+        return {
+            **item,
+            "vm_count": "-",
+            "compression_level": "-",
+            "repository": {**repository, "name": ", ".join(names) or repository.get("name")},
+            "encryption": {**encryption, "enabled": True},
+        }
+
+    def _print_job(self, deps: CommandDependencies, result: dict[str, Any]) -> None:
+        deps.context.print_output(
+            self._table_row(result) if deps.context.output == "table" else result, self._columns()
+        )
 
     @classmethod
     def _columns(cls) -> list[tuple[str, str]]:
@@ -1022,7 +1052,7 @@ class JobCommands:
         payload = deps.jobs.create_config_backup_job_payload(args)
         payload["password"] = os.environ.get(EXPORT_PASSWORD_ENV_VAR) or prompt_new_export_password()
         result = self._decorate_job(deps.context.api_client.post("api/v1/jobs/config-backup", json=payload))
-        deps.context.print_output(result, self._columns())
+        self._print_job(deps, result)
         return 0
 
     def create_inventory_backup(self, args: argparse.Namespace) -> int:
@@ -1030,7 +1060,7 @@ class JobCommands:
         payload = deps.jobs.create_inventory_backup_job_payload(args)
         payload["password"] = _inventory_backup_password()
         result = self._decorate_job(deps.context.api_client.post("api/v1/jobs/inventory-backup", json=payload))
-        deps.context.print_output(result, self._columns())
+        self._print_job(deps, result)
         if deps.context.output == "table":
             _print_new_recovery_key(result)
         return 0
@@ -1052,7 +1082,7 @@ class JobCommands:
             if deps.context.output == "table":
                 shown = [
                     {**item, "last_run_at": f"{item.get('last_run_at')} (!)"} if _clock_anomalies(item) else item
-                    for item in items
+                    for item in map(self._table_row, items)
                 ]
             payload = {**payload, "items": shown}
         deps.context.print_output(payload, self._columns())
@@ -1131,7 +1161,7 @@ class JobCommands:
         result = self._decorate_job(
             deps.context.api_client.patch(f"api/v1/jobs/{job_id}", json=payload, timeout=INVENTORY_SCAN_TIMEOUT_SECONDS)
         )
-        deps.context.print_output(result, self._columns())
+        self._print_job(deps, result)
         _print_job_warnings(result)
         if deps.context.output == "table":
             _print_new_recovery_key(result)

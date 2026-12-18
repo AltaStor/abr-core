@@ -272,6 +272,23 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- An inventory-backup job's retention in an S3 repository with Object Lock took every refused delete for a hold and
+  kept the backup without a word, also when the access key may not delete objects. A backup now counts as held while
+  it is within the hold the repository's lock gave it, or when the storage names the hold; any other refusal is a
+  warning of the run that names the cause as `abr repo verify` does, such as a key without s3:DeleteObject.
+- `abr job list`, and the output of `abr job create-config-backup`, `create-inventory-backup` and `edit`, showed a
+  config-backup or inventory-backup job with 0 VMs, a compression level, ENCRYPTED False and only its first
+  repository, and the last run's result counted in VMs. The table now shows - for VMS and COMPRESSION, ENCRYPTED true,
+  since their archives are always encrypted, every repository, and the result alone; `--output json` is unchanged.
+- `abr repo show-jobs` showed an inventory-backup or config-backup job as "0 VM(s) ... retention - day(s)". Each job
+  now says in the words of its type what it backs up, into which repositories, and how many an inventory-backup job
+  keeps.
+- `abr inventory-backup verify`, `files`, `extract`, `diff` and `guide` without `--password`, for a backup that no
+  password of the server's jobs opens, said that the backup needs a password without naming the flag. The error now
+  says to give it with `--password`, which reads ABR_INVENTORY_BACKUP_PASSWORD or asks for it.
+- The restore guide of an inventory backup named every guest of a node or cluster, in the node's facts and again in
+  the ABR step, some 3,700 lines for 5,000 guests. It names the first 20 and counts the rest, the ABR step lists their
+  files with `abr inventory-backup files`, and the guide's data still holds every guest.
 - The live bytes read of a Proxmox VE full backup (`processed_bytes`) counted each disk's capacity while it was read
   and dropped to the bytes vzdump read when the disk ended, so it went back at every disk and a rate computed from it
   went negative. A disk being read in full now counts against the data its storage says the volume holds (the
