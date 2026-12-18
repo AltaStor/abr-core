@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import hmac
 import logging
@@ -16,6 +18,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
+from pymongo.errors import PyMongoError
+
 from python.srv.core.mongo_db_wrapper import (
     USERS,
     catalog_records,
@@ -27,6 +31,7 @@ from python.srv.core.mongo_db_wrapper import (
     persist_session,
     persist_user,
     renew_session,
+    replace_user_password,
 )
 from python.srv.core.server_defaults import env_int
 from python.srv.core.utils import utc_now
@@ -40,6 +45,12 @@ NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
 MAX_USER_NAME_LENGTH = 64
 MIN_PASSWORD_LENGTH = 8
 MAX_PASSWORD_LENGTH = 128
+PASSWORD_SCHEME = "pbkdf2_sha256"
+PASSWORD_ITERATIONS = 600_000
+MAX_PASSWORD_ITERATIONS = 10_000_000
+PASSWORD_SALT_BYTES = 16
+ITERATIONS_PATTERN = re.compile(r"[0-9]{1,8}")
+_TIMING_SALT = bytes(PASSWORD_SALT_BYTES)
 
 _LOCKOUT_LOCK = threading.Lock()
 _FAILED_ATTEMPTS: dict[str, list[float]] = {}
@@ -76,20 +87,72 @@ def login_lockout_seconds() -> int:
     return env_int("ABR_LOGIN_LOCKOUT_SECONDS")
 
 
-def hash_password(name: str, raw_password: str) -> str:
-    material = f"{name},{raw_password}".encode("utf-8")
-    return hashlib.sha256(material).hexdigest()
+def _derive(raw_password: str, salt: bytes, iterations: int) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", raw_password.encode("utf-8"), salt, iterations)
 
 
-def _verify_password(name: str, raw_password: str, stored_hash: str) -> bool:
-    return hmac.compare_digest(hash_password(name, raw_password), stored_hash)
+def hash_password(raw_password: str) -> str:
+    salt = os.urandom(PASSWORD_SALT_BYTES)
+    digest = _derive(raw_password, salt, PASSWORD_ITERATIONS)
+    return "$".join(
+        (PASSWORD_SCHEME, str(PASSWORD_ITERATIONS), base64.b64encode(salt).decode(), base64.b64encode(digest).decode())
+    )
+
+
+def _legacy_hash(name: str, raw_password: str) -> str:
+    return hashlib.sha256(f"{name},{raw_password}".encode()).hexdigest()
+
+
+def _derived_parts(stored: str) -> tuple[int, bytes, bytes] | None:
+    parts = stored.split("$")
+    if len(parts) != 4 or parts[0] != PASSWORD_SCHEME or not ITERATIONS_PATTERN.fullmatch(parts[1]):
+        return None
+    iterations = int(parts[1])
+    if not 1 <= iterations <= MAX_PASSWORD_ITERATIONS:
+        return None
+    try:
+        return iterations, base64.b64decode(parts[2], validate=True), base64.b64decode(parts[3], validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def _spend_hash_time(raw_password: str) -> None:
+    _derive(raw_password, _TIMING_SALT, PASSWORD_ITERATIONS)
+
+
+def _verify_password(user: dict[str, Any], raw_password: str) -> bool:
+    stored = str(user.get("passwd") or "")
+    if stored.startswith(PASSWORD_SCHEME + "$"):
+        parts = _derived_parts(stored)
+        if parts is None:
+            _spend_hash_time(raw_password)
+            return False
+        iterations, salt, digest = parts
+        return hmac.compare_digest(_derive(raw_password, salt, iterations), digest)
+    _spend_hash_time(raw_password)
+    return hmac.compare_digest(_legacy_hash(_hash_name(user, str(user["name"])), raw_password).encode(), stored.encode())
+
+
+def _needs_rehash(user: dict[str, Any]) -> bool:
+    parts = _derived_parts(str(user.get("passwd") or ""))
+    return parts is None or parts[0] != PASSWORD_ITERATIONS
 
 
 def _hash_name(user: dict[str, Any], name: str) -> str:
-    """The name a user's password hash was made with. A rename without a new
-    password keeps the old name for it in ``passwd_name``, since the hash can
-    only be made again from the password itself."""
+    """The name a user's legacy password hash was made with. A rename without
+    a new password keeps the old name for it in ``passwd_name``, since the hash
+    can only be made again from the password itself."""
     return str(user.get("passwd_name") or name)
+
+
+def _rehash_after_sign_in(user: dict[str, Any], raw_password: str) -> None:
+    if not _needs_rehash(user):
+        return
+    try:
+        replace_user_password(user["id"], str(user.get("passwd") or ""), hash_password(raw_password))
+    except (ApiError, PyMongoError) as exc:
+        LOGGER.warning("Could not store the new password hash of user %s; it is tried again at the next sign-in: %s",
+                       user.get("name"), exc)
 
 
 def _now_dt() -> datetime:
@@ -243,7 +306,7 @@ def create_user(
         "fullName": full_name,
         "role": role,
         "enabled": True,
-        "passwd": hash_password(name, password),
+        "passwd": hash_password(password),
         "created_at": now,
         "updated_at": now,
         # True only when the actual password fails the password policy (so a
@@ -296,10 +359,10 @@ def _update_user(
         problem = password_problem(updated["name"], password)
         if problem:
             raise api_error(422, "invalid_user", problem)
-        updated["passwd"] = hash_password(updated["name"], password)
+        updated["passwd"] = hash_password(password)
         updated.pop("passwd_name", None)
         updated["password_policy_exempt"] = False
-    elif updated["name"] != user["name"]:
+    elif updated["name"] != user["name"] and _derived_parts(str(user.get("passwd") or "")) is None:
         updated["passwd_name"] = _hash_name(user, user["name"])
     if "fullName" in payload and payload["fullName"] is not None:
         updated["fullName"] = str(payload["fullName"]).strip()
@@ -371,6 +434,11 @@ def _remove_user(user_id: str, *, acting_user_id: str | None = None) -> dict[str
 
 
 def change_password(user_id: str, current_password: str, new_password: str, *, keep_token: str) -> dict[str, Any]:
+    with _USER_CHANGE_LOCK:
+        return _change_password(user_id, current_password, new_password, keep_token=keep_token)
+
+
+def _change_password(user_id: str, current_password: str, new_password: str, *, keep_token: str) -> dict[str, Any]:
     user = USERS.get(user_id)
     if user is None:
         raise api_error(404, "user_not_found", f"User not found: {user_id}")
@@ -384,7 +452,7 @@ def change_password(user_id: str, current_password: str, new_password: str, *, k
     if _prune_and_count_failures(key, login_lockout_seconds()) >= login_max_attempts():
         raise api_error(429, "too_many_attempts", "Too many failed attempts. Try again later.")
 
-    if not _verify_password(_hash_name(user, name), current_password, user["passwd"]):
+    if not _verify_password(user, current_password):
         _record_failure(key)
         raise api_error(401, "invalid_credentials", "Current password is incorrect.")
     _clear_failures(key)
@@ -392,11 +460,11 @@ def change_password(user_id: str, current_password: str, new_password: str, *, k
     problem = password_problem(name, new_password)
     if problem:
         raise api_error(422, "invalid_user", problem)
-    if _verify_password(_hash_name(user, name), new_password, user["passwd"]):
+    if _verify_password(user, new_password):
         raise api_error(422, "invalid_user", "The new password must differ from the current one.")
 
     updated = dict(user)
-    updated["passwd"] = hash_password(name, new_password)
+    updated["passwd"] = hash_password(new_password)
     updated.pop("passwd_name", None)
     updated["password_policy_exempt"] = False
     updated["updated_at"] = utc_now()
@@ -443,8 +511,9 @@ def login(
         raise api_error(429, "too_many_attempts", "Too many failed login attempts. Try again later.")
 
     user = _find_user_by_name(name)
-    stored_hash = user["passwd"] if user is not None else hash_password(name, "")
-    valid = _verify_password(_hash_name(user, name), password, stored_hash) if user is not None else False
+    if user is None:
+        _spend_hash_time(password)
+    valid = user is not None and _verify_password(user, password)
 
     if user is None or not valid:
         _record_failure(key)
@@ -472,6 +541,7 @@ def login(
             raise api_error(401, "totp_required", "Enter the code from your authenticator app.")
         user = _use_second_factor(user, totp_code, recovery_code, status=401)
     _clear_failures(key)
+    _rehash_after_sign_in(user, password)
 
     now = _now_dt()
     token = secrets.token_urlsafe(32)
@@ -503,7 +573,7 @@ def _ensure_own_password(user: dict[str, Any], password: str) -> None:
     name = str(user["name"])
     if _prune_and_count_failures(name.strip().lower(), login_lockout_seconds()) >= login_max_attempts():
         raise api_error(429, "too_many_attempts", "Too many failed attempts. Try again later.")
-    if not _verify_password(_hash_name(user, name), password, user["passwd"]):
+    if not _verify_password(user, password):
         _record_failure(name.strip().lower())
         raise api_error(422, "invalid_password", "The password is incorrect.")
 

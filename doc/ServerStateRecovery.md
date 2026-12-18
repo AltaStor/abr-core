@@ -126,7 +126,16 @@ Do not start an older version on the upgraded catalog. To go back:
 3. Import the export there: `abr system import --file <path>`.
 
 The export carries the keys inside its own password-protected file, and the
-older server stores them the way it expects. Restore points written after the
+older server stores them the way it expects. User passwords are the exception:
+a version before the salted password hashes cannot check a password the newer
+one stored (every password set or changed there, and that of every user who
+signed in there). Such users cannot sign in on the older server. An
+Administrator who still can gives them a new password with
+`abr user edit --name <name> --reset-password`. When no Administrator can, as
+is usual when the export was made on the newer version, stop the server,
+remove the users (`mongosh backup_db --eval 'db.users.deleteMany({})'`) and
+start it again with `ABR_BOOTSTRAP_ADMIN_PASSWORD` set: it creates the first
+admin, who adds the other users. Restore points written after the
 export are not in it: their files stay in the repository, but the older
 server's catalog does not list them.
 

@@ -309,6 +309,10 @@ All notable changes to this project are documented in this file.
   `package_missing`) and apt's cause (`details.apt`: `lock`, `repositories`, `outdated`, `missing` or `other`), and no
   service or port. The message is unchanged. A node that cannot be reached, refuses a key or has a closed port is still
   `inventory_unreachable`.
+- User passwords were stored as a plain SHA-256 of the name and the password, without a salt, so a copy of the catalog
+  let anyone test guesses at the speed of a plain hash. They are now stored as PBKDF2-HMAC-SHA256 with 600,000
+  iterations and a random salt per user; a password stored the old way still signs in and is stored the new way at
+  that sign-in. An older version cannot check the new hashes.
 - A Proxmox VE node helper in `/etc/pve` of another build than the abr-pve-backup package on the node, as a newer one
   that another appliance put there and that stays, was used by backups and restores without any notice. A backup or a
   restore now warns of it in its session before the run (code `helper_mismatch`), with the helper's version and the
