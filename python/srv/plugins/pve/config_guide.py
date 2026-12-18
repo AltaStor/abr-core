@@ -48,6 +48,9 @@ from .config_report import (
 DATABASE_MEMBER = "cluster/config.db"
 COROSYNC_MEMBERS = ("cluster/corosync/authkey", "cluster/corosync/corosync.conf")
 CLI = "ABR CLI"
+# A guide names this many guests of a node or a cluster; a longer list is counted and left to the backup's file list
+GUESTS_SHOWN = 20
+GUESTS_FOLDER = "cluster/pve/nodes"
 FAILURES = [
     Failure("node", "A node is lost and the rest of the cluster runs", needs=["node"]),
     Failure("cluster", "The whole cluster, or a single node without a cluster, is lost"),
@@ -455,7 +458,7 @@ def node_facts(backup: Backup, node: NodeView) -> FactGroup:
             ],
         )
     group.add("Storages", [_storage_text(storage, state) for storage, state in _local_storages(backup, node)])
-    group.add("Guests", ", ".join(node.guests))
+    group.add("Guests", guest_text(node.guests, f"{GUESTS_FOLDER}/{node.name}"))
     if report:
         group.add("Local accounts", [f"{account['name']} (UID {account['uid']})" for account in report.user_accounts()])
         packages = report.manual_packages()
@@ -883,7 +886,17 @@ def packages_step(backup: Backup, nodes: list[NodeView], archive: str) -> Step:
     )
 
 
-def abr_step(backup: Backup, guests: list[str]) -> Step:
+def guest_text(guests: list[str], folder: str) -> str:
+    """The guests in one line: all of a short list, the first ones and a count of a long one."""
+    if len(guests) <= GUESTS_SHOWN:
+        return ", ".join(guests)
+    return (
+        f"{', '.join(guests[:GUESTS_SHOWN])} and {len(guests) - GUESTS_SHOWN} more, {len(guests)} in all, whose "
+        f"configurations are under {folder} in the backup"
+    )
+
+
+def abr_step(backup: Backup, guests: list[str], folder: str) -> Step:
     words = ["abr", "inventory", "edit", *backup.inventory_words(), "--password"]
     what, reach = ("node", "") if backup.standalone else ("cluster", " for the whole cluster")
     text = [
@@ -892,14 +905,13 @@ def abr_step(backup: Backup, guests: list[str]) -> Step:
         f"drops the abr storage{reach}. Then rescan the inventory and restore the guests whose disks were on the lost "
         "local storage."
     ]
+    commands = [command(words), command(["abr", "inventory", "rescan", *backup.inventory_words()])]
     if guests:
-        text.append("Guests in the backup: " + ", ".join(guests) + ".")
-    return Step(
-        "ABR",
-        CLI,
-        text,
-        [command(words), command(["abr", "inventory", "rescan", *backup.inventory_words()])],
-    )
+        text.append(f"Guests in the backup: {guest_text(guests, folder)}.")
+    if len(guests) > GUESTS_SHOWN:
+        text.append(f"The last command lists the files under {folder}, the configurations of every guest among them.")
+        commands.append(command(["abr", "inventory-backup", "files", *backup.selector(), "--path", folder]))
+    return Step("ABR", CLI, text, commands)
 
 
 def cleanup_step(nodes: list[NodeView], archive: str, local_archive: str) -> Step:
@@ -1042,7 +1054,7 @@ def node_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
             ["reboot", "hostname -f", "ip -br addr", "zpool status" if node.report and node.report.pools() else "vgs"],
         ),
         join,
-        abr_step(backup, node.guests),
+        abr_step(backup, node.guests, f"{GUESTS_FOLDER}/{node.name}"),
         cleanup_step([node], archive, archive_name),
     ]
     guide.steps = [step for step in steps if step is not None]
@@ -1152,7 +1164,7 @@ def cluster_guide(backup: Backup, options: Mapping[str, Any], *, failure: str = 
         check_text.append(f"The cluster must be quorate with {votes} votes once every node is up.")
     steps += [
         Step("Check the cluster" if not single else "Check the node", where, check_text, check),
-        abr_step(backup, [guest for node in nodes for guest in node.guests]),
+        abr_step(backup, [guest for node in nodes for guest in node.guests], GUESTS_FOLDER),
         cleanup_step(nodes, archive, archive_name),
     ]
     guide.steps = [step for step in steps if step is not None]

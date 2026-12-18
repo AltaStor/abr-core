@@ -286,6 +286,9 @@ All notable changes to this project are documented in this file.
 - `abr inventory-backup verify`, `files`, `extract`, `diff` and `guide` without `--password`, for a backup that no
   password of the server's jobs opens, said that the backup needs a password without naming the flag. The error now
   says to give it with `--password`, which reads ABR_INVENTORY_BACKUP_PASSWORD or asks for it.
+- The restore guide of an inventory backup named every guest of a node or cluster, in the node's facts and again in
+  the ABR step, some 3,700 lines for 5,000 guests. It names the first 20 and counts the rest, the ABR step lists their
+  files with `abr inventory-backup files`, and the guide's data still holds every guest.
 - The live bytes read of a Proxmox VE full backup (`processed_bytes`) counted each disk's capacity while it was read
   and dropped to the bytes vzdump read when the disk ended, so it went back at every disk and a rate computed from it
   went negative. A disk being read in full now counts against the data its storage says the volume holds (the

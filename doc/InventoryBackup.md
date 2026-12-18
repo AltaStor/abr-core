@@ -116,8 +116,9 @@ abr inventory-backup guide database --node pve2 --inventory "PVE-Lab"
 | `database`: the cluster database of one node is damaged | Puts a copy taken from a healthy node in its place; the node gets the later changes from the cluster when it joins |
 
 Each guide gives the facts the backup holds about the cluster and its nodes, warnings, and numbered steps that say
-where each runs, why, and the commands to type. With `--output json` the same comes as data. The rules the guides keep
-come from rehearsals on a cluster of two nodes with a QDevice:
+where each runs, why, and the commands to type. With `--output json` the same comes as data. A guide names up to 20
+guests of a node or cluster; a longer list is counted, its ABR step lists their files with `abr inventory-backup files`,
+and the data holds every guest. The rules the guides keep come from rehearsals on a cluster of two nodes with a QDevice:
 
 - **Same name and address.** The cluster and AltaStor know a node by them; renaming is not covered.
 - **Keep the QDevice.** `pvecm qdevice remove` is refused while a node is offline. The node's own QDevice files and the
