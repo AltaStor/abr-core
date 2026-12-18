@@ -93,12 +93,14 @@ answered. A node whose sshd drops the connection before its SSH banner is tried 
 minute: OpenSSH 10 holds back an address for a while after a few failed logins (`PerSourcePenalties`), as when the key
 was removed and the server kept trying it. A refused `abr inventory add` or `abr inventory edit` names in its details
 the service that failed, `ssh` or `api`, and its port (`details.service`, `details.port`). Before it changes anything
-on the cluster, the setup checks that the address answers over SSH and that the Proxmox VE API answers on the API port
-of at least one node, with an HTTPS request PVE answers without a token (`401` from `pve-api-daemon`): a port that is
-closed, or one where another service answers (a plain HTTP or SSH service, another web server), is refused with what
-answered there and nothing written to the nodes. A refusal for a port lists in `details.unreachable` each service and
-port that did not answer: one, or both when neither SSH nor the API answers at the address (`[{"service": "ssh",
-"port": 22}, {"service": "api", "port": 8006}]`), and the message names them too. Installing the package takes a while
+on the cluster, and before it signs in over SSH, the setup checks that the Proxmox VE API answers on the API port of the
+address it was given, with an HTTPS request PVE answers without a token (`401` from `pve-api-daemon`), and that the
+address answers over SSH: a port that is closed, or one where another service answers (a plain HTTP or SSH service,
+another web server), is refused with what answered there, without a sign-in and with nothing written to the nodes. So a
+closed API port is named even when the root password is wrong as well. In a cluster, add it through a node whose API
+answers. A refusal for a port lists in `details.unreachable` each service and port that did not answer: one, or both
+when neither SSH nor the API answers at the address (`[{"service": "ssh", "port": 22}, {"service": "api", "port":
+8006}]`), and the message names them too. Installing the package takes a while
 on a node that does not have it yet; `abr inventory add` and `abr inventory edit` wait for the whole setup, up to 15
 minutes as `abr inventory rescan` does.
 

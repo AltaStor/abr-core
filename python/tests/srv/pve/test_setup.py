@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from python.srv.plugins.pve import inventory as pve_inventory
 from python.srv.plugins.pve import setup
 from python.srv.plugins.pve.setup import (
     PveSetupError,
@@ -268,7 +269,7 @@ class SetupTests(unittest.TestCase):
         make_package(self.package, "0.2.0")
         FakeApi.calls = []
         self.enterContext(patch.object(setup, "PveApi", FakeApi))
-        self.api_port = self.enterContext(patch.object(setup, "_check_api_port"))
+        self.api_port = self.enterContext(patch.object(setup, "_api_problem", return_value=None))
 
     def set_up(self, previous=None, **options):
         messages: list[str] = []
@@ -554,27 +555,27 @@ class SetupTests(unittest.TestCase):
 
         self.assertEqual(waits, [])
 
-    def test_an_api_port_no_node_answers_is_refused_before_anything_changes(self):
-        self.api_port.side_effect = PveUnreachableError(
-            "No node of the PVE cluster answers on port 8006 (127.0.0.1: timed out); nothing on the cluster was changed"
-        )
+    def test_an_api_port_the_node_does_not_answer_on_is_refused_before_signing_in(self):
+        self.api_port.return_value = "connection refused"
 
-        with self.assertRaisesRegex(PveUnreachableError, "answers on port 8006 .*nothing on the cluster was changed"):
+        with self.assertRaises(PveUnreachableError) as caught:
             self.set_up()
 
-        self.api_port.assert_called_once_with(["127.0.0.1"], setup.DEFAULT_PORT)
+        self.assertEqual(
+            str(caught.exception),
+            "The Proxmox VE API on port 8006 of 127.0.0.1 does not answer: connection refused; AltaStor did not sign "
+            "in over SSH and nothing on the node was changed",
+        )
+        self.api_port.assert_called_once_with("127.0.0.1", setup.DEFAULT_PORT)
+        self.assertEqual(self.node.commands, [])
         self.assertEqual(self.cluster.authorized_keys(), ROOT_KEYS)
         self.assertFalse((self.root / "etc/pve/priv/abr-node-helper").exists())
         self.assertIsNone(self.cluster.installed)
-        self.assertNotIn("abr", self.cluster.storages)
-        self.assertFalse([command for command in self.node.commands if command.startswith("pveum")])
 
-    def test_the_api_port_of_the_inventory_is_asked_at_the_given_address_first(self):
+    def test_the_api_port_of_the_inventory_is_asked_at_the_given_address(self):
         self.set_up(api_port=8443)
 
-        self.api_port.assert_called_once()
-        addresses, port = self.api_port.call_args.args
-        self.assertEqual((addresses[0], port), ("127.0.0.1", 8443))
+        self.api_port.assert_called_once_with("127.0.0.1", 8443)
 
     def test_an_api_that_cannot_be_reached_while_setting_up_again_keeps_the_token(self):
         first, _ = self.set_up()
@@ -759,62 +760,73 @@ def _unreachable(message: str, cause: BaseException | None) -> SshUnreachableErr
 
 
 class FirstConnectionTests(unittest.TestCase):
-    def test_a_node_whose_ssh_and_api_both_stay_silent_is_named_with_both_ports(self):
-        silent = _unreachable("SSH to 192.0.2.10:22 cannot be reached: timed out", TimeoutError("timed out"))
-
+    def open_first(self, *, api, ssh=None, shell=None):
+        connect = patch.object(setup.socket, "create_connection", side_effect=ssh) if ssh else patch.object(setup.socket, "create_connection")
         with (
-            patch.object(setup, "open_shell", side_effect=silent),
-            patch.object(setup, "_api_problem", return_value="timed out") as probe,
-            self.assertRaises(setup.PortsUnreachableError) as caught,
+            patch.object(setup, "_api_problem", return_value=api) as probe,
+            connect as tcp,
+            patch.object(setup, "open_shell", side_effect=shell, return_value="shell") as sign_in,
         ):
-            setup._open_first("192.0.2.10", progress=None, ssh_port=22, api_port=8006, password="x")
+            try:
+                return setup._open_first("192.0.2.10", progress=None, ssh_port=22, api_port=8006, password="x"), sign_in, tcp
+            finally:
+                probe.assert_called_once_with("192.0.2.10", 8006)
 
-        probe.assert_called_once_with("192.0.2.10", 8006)
+    def test_a_node_whose_ssh_and_api_both_stay_silent_is_named_with_both_ports_without_signing_in(self):
+        with patch.object(setup, "open_shell") as sign_in, self.assertRaises(setup.PortsUnreachableError) as caught:
+            self.open_first(api="timed out", ssh=TimeoutError("timed out"))
+
         self.assertEqual(
             str(caught.exception),
             "SSH to 192.0.2.10:22 cannot be reached: timed out. The Proxmox VE API on port 8006 of 192.0.2.10 does not "
             "answer either: timed out",
         )
         self.assertEqual((caught.exception.port, caught.exception.ports), (22, [("ssh", 22), ("api", 8006)]))
+        sign_in.assert_not_called()
 
-    def test_a_node_whose_api_answers_keeps_the_ssh_failure_alone(self):
+    def test_an_api_port_that_does_not_answer_beside_an_open_ssh_is_named_alone_without_signing_in(self):
+        with self.assertRaises(PveUnreachableError) as caught:
+            self.open_first(api="connection refused")
+
+        self.assertEqual(
+            str(caught.exception),
+            "The Proxmox VE API on port 8006 of 192.0.2.10 does not answer: connection refused; AltaStor did not sign "
+            "in over SSH and nothing on the node was changed",
+        )
+        refusal = pve_inventory._registration_error(caught.exception, "192.0.2.10")
+        self.assertEqual((refusal.reason, refusal.service), ("unreachable", "api"))
+
+    def test_a_node_whose_api_answers_signs_in_and_keeps_an_ssh_failure_alone(self):
         silent = _unreachable("SSH to 192.0.2.10:22 cannot be reached: timed out", TimeoutError("timed out"))
 
-        with (
-            patch.object(setup, "open_shell", side_effect=silent),
-            patch.object(setup, "_api_problem", return_value=None),
-            self.assertRaises(SshUnreachableError) as caught,
-        ):
-            setup._open_first("192.0.2.10", progress=None, ssh_port=22, api_port=8006, password="x")
+        with self.assertRaises(SshUnreachableError) as caught:
+            self.open_first(api=None, shell=silent)
 
         self.assertIs(caught.exception, silent)
 
-    def test_a_name_that_does_not_resolve_or_a_broken_login_asks_nothing_of_the_api(self):
-        for failure in (
-            _unreachable("SSH to pve.invalid:22 cannot be reached: [Errno -2] Name or service not known", socket.gaierror(-2, "Name or service not known")),
-            _unreachable("SSH to 192.0.2.10:22 failed while logging in: EOF", EOFError()),
-        ):
-            with (
-                self.subTest(failure=str(failure)),
-                patch.object(setup, "open_shell", side_effect=failure),
-                patch.object(setup, "_api_problem") as probe,
-                self.assertRaises(SshUnreachableError) as caught,
-            ):
-                setup._open_first("192.0.2.10", progress=None, ssh_port=22, api_port=8006, password="x")
-            probe.assert_not_called()
-            self.assertIs(caught.exception, failure)
+    def test_a_node_whose_api_answers_is_signed_in_to_without_a_separate_ssh_probe(self):
+        shell, sign_in, tcp = self.open_first(api=None)
 
-    def test_an_ssh_that_answers_but_fails_its_handshake_asks_nothing_of_the_api(self):
+        self.assertEqual(shell, "shell")
+        sign_in.assert_called_once_with("192.0.2.10", progress=None, port=22, password="x")
+        tcp.assert_not_called()
+
+    def test_a_name_that_does_not_resolve_is_left_to_the_ssh_answer(self):
+        failure = _unreachable(
+            "SSH to pve.invalid:22 cannot be reached: [Errno -2] Name or service not known",
+            socket.gaierror(-2, "Name or service not known"),
+        )
+
+        with self.assertRaises(SshUnreachableError) as caught:
+            self.open_first(api="Name or service not known", ssh=socket.gaierror(-2, "Name or service not known"), shell=failure)
+
+        self.assertIs(caught.exception, failure)
+
+    def test_an_ssh_that_fails_its_handshake_after_the_api_answered_is_raised_as_it_is(self):
         broken = SshHandshakeError("SSH to 192.0.2.10:22 did not finish its handshake in 15 s", port=22)
 
-        with (
-            patch.object(setup, "open_shell", side_effect=broken),
-            patch.object(setup, "_api_problem") as probe,
-            self.assertRaises(SshHandshakeError),
-        ):
-            setup._open_first("192.0.2.10", progress=None, ssh_port=22, api_port=8006, password="x")
-
-        probe.assert_not_called()
+        with self.assertRaises(SshHandshakeError):
+            self.open_first(api=None, shell=broken)
 
 
 class ApiPortTests(unittest.TestCase):
@@ -868,25 +880,6 @@ class ApiPortTests(unittest.TestCase):
             setup._api_problem("fd00::5", 8006)
 
         self.assertEqual(get.call_args.args[0], "https://[fd00::5]:8006/api2/json/version")
-
-    def test_one_node_whose_api_answers_is_enough(self):
-        with patch.object(setup, "_api_problem", side_effect=["timed out", None]) as problem:
-            setup._check_api_port(["192.0.2.10", "192.0.2.11"], 8006)
-
-        self.assertEqual(problem.call_count, 2)
-
-    def test_no_node_whose_api_answers_is_refused_naming_each_and_that_nothing_changed(self):
-        with (
-            patch.object(setup, "_api_problem", side_effect=["timed out", "connection refused"]),
-            self.assertRaises(PveUnreachableError) as caught,
-        ):
-            setup._check_api_port(["192.0.2.10", "192.0.2.11"], 8006)
-
-        self.assertEqual(
-            str(caught.exception),
-            "No node of the PVE cluster answers on port 8006 (192.0.2.10: timed out; 192.0.2.11: connection refused); "
-            "nothing on the cluster was changed",
-        )
 
 
 class HelperMismatchTests(unittest.TestCase):

@@ -579,8 +579,6 @@ def set_up_cluster(
         cluster, nodes = _cluster(first, address)
         if check_new is not None:
             check_new(cluster, [node["name"] for node in nodes])
-        others = [str(node["address"]) for node in nodes if node["online"] and node["address"] and node["address"] != address]
-        _check_api_port([address, *others], api_port)
         subject = f"cluster {cluster}" if cluster else f"node {nodes[0]['name']}"
         _say(progress, f"Setting up {subject} for AltaStor through {address}")
 
@@ -726,33 +724,27 @@ def _api_problem(address: str, port: int) -> str | None:
 
 
 def _open_first(address: str, *, progress: Progress | None, ssh_port: int, api_port: int, **options: Any) -> NodeShell:
+    problem = _api_problem(address, api_port)
+    if problem is not None:
+        _refuse_closed_api(address, ssh_port, api_port, problem)
+    return open_shell(address, progress=progress, port=ssh_port, **options)
+
+
+def _refuse_closed_api(address: str, ssh_port: int, api_port: int, problem: str) -> None:
     try:
-        return open_shell(address, progress=progress, port=ssh_port, **options)
-    except SshHandshakeError:
-        raise
-    except SshUnreachableError as exc:
-        cause = exc.__cause__
-        if not isinstance(cause, OSError) or isinstance(cause, socket.gaierror):
-            raise
-        problem = _api_problem(address, api_port)
-        if problem is None:
-            raise
+        socket.create_connection((address, ssh_port), timeout=CONNECT_TIMEOUT_SECONDS).close()
+    except socket.gaierror:
+        return
+    except OSError as exc:
         raise PortsUnreachableError(
-            f"{exc}. The Proxmox VE API on port {api_port} of {address} does not answer either: {problem}",
-            port=exc.port or ssh_port,
-            ports=[("ssh", exc.port or ssh_port), ("api", api_port)],
+            f"SSH to {address}:{ssh_port} cannot be reached: {exc}. The Proxmox VE API on port {api_port} of "
+            f"{address} does not answer either: {problem}",
+            port=ssh_port,
+            ports=[("ssh", ssh_port), ("api", api_port)],
         ) from exc
-
-
-def _check_api_port(addresses: list[str], port: int) -> None:
-    failures = []
-    for address in addresses:
-        problem = _api_problem(address, port)
-        if problem is None:
-            return
-        failures.append(f"{address}: {problem}")
     raise PveUnreachableError(
-        f"No node of the PVE cluster answers on port {port} ({'; '.join(failures)}); nothing on the cluster was changed"
+        f"The Proxmox VE API on port {api_port} of {address} does not answer: {problem}; AltaStor did not sign in "
+        "over SSH and nothing on the node was changed"
     )
 
 
