@@ -94,7 +94,8 @@ abr inventory-backup diff --inventory "PVE-Lab"
 ```
 
 The backup server reads the backups in the repositories; no node is needed. Without `--password` it tries the
-passwords of its own inventory-backup jobs of the inventory. A comparison shows the lines that changed in a text file,
+passwords of its own inventory-backup jobs of the inventory; when none of them opens the backup, the command says to
+give the password with `--password`. A comparison shows the lines that changed in a text file,
 and for a file that holds keys only that it changed. **A download holds the cluster's keys in clear:** keep it where
 only root reads it, and remove it when you are done.
 

@@ -207,6 +207,20 @@ class ReadingCommandTest(InventoryBackupCliCase):
 
         self.assertNotEqual(code, 0)
         self.assertIn("cannot be opened: The password is not the one of this backup", err)
+        self.assertNotIn("Give it with --password", err)
+
+    def test_without_a_password_that_opens_it_the_error_names_the_flag(self) -> None:
+        self.cli("job", "edit", "--name", "Lab config", "--set-password", password="another password")
+
+        code, _out, err = self.cli("inventory-backup", "verify", "--name", FIRST, "--repo", "Main")
+        self.assertNotEqual(code, 0)
+        self.assertIn(f"No password of this server's inventory-backup jobs opens inventory backup {FIRST}", err)
+        self.assertIn("Give it with --password, which reads ABR_INVENTORY_BACKUP_PASSWORD or asks for it.", err)
+
+        del JOBS[self.job()["id"]]
+        code, _out, err = self.cli("inventory-backup", "files", "--name", FIRST, "--repo", "Main")
+        self.assertNotEqual(code, 0)
+        self.assertIn("no inventory-backup job of this server backs up its inventory. Give it with --password", err)
 
     def test_files_marks_the_ones_that_hold_secrets(self) -> None:
         code, out, err = self.cli(

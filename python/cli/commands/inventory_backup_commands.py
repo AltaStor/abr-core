@@ -11,13 +11,14 @@ passwords of its own jobs of the inventory.
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 import re
 import sys
 import tarfile
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -36,6 +37,9 @@ SECRET_HELP = (
     "The password of the job that made the backup, or its recovery key (abrk1-...); without this flag the server "
     "tries the passwords of its own inventory-backup jobs of the inventory"
 )
+# The server's answers that it has no password that opens a backup
+PASSWORD_ERRORS = frozenset({"password_required", "wrong_password"})
+PASSWORD_HINT = f"Give it with --password, which reads {PASSWORD_ENV_VAR} or asks for it."
 
 
 def _usage(message: str) -> CliStructuredError:
@@ -67,6 +71,43 @@ def _secret_body(
 ) -> dict[str, Any]:
     secret = resolve_secret(getattr(args, flag, None), env_var=PASSWORD_ENV_VAR, prompt=prompt)
     return {"password": secret} if secret else {}
+
+
+def _hint_password(handler: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namespace], int]:
+    """Name the flag that gives a password when the server found none that opens the backup.
+
+    The server's words serve every client, so the flag is named here; a password that was given and is wrong
+    needs no hint.
+    """
+
+    @functools.wraps(handler)
+    def run(args: argparse.Namespace) -> int:
+        try:
+            return handler(args)
+        except requests.HTTPError as exc:
+            error = _api_error(exc)
+            given = getattr(args, "password", None) or getattr(args, "other_password", None)
+            if given or error.get("code") not in PASSWORD_ERRORS:
+                raise
+            raise CliStructuredError(
+                code=str(error["code"]),
+                message=f"{str(error.get('message') or '').rstrip('.')}. {PASSWORD_HINT}",
+                exit_code=INVALID_USAGE,
+            ) from None
+
+    return run
+
+
+def _api_error(exc: requests.HTTPError) -> dict[str, Any]:
+    """The code and message of an API error, or nothing when the answer has none."""
+    try:
+        body = exc.response.json() if exc.response is not None else None
+    except ValueError:
+        return {}
+    if not isinstance(body, dict):
+        return {}
+    detail = body.get("error") if isinstance(body.get("error"), dict) else body.get("detail")
+    return detail if isinstance(detail, dict) else {}
 
 
 def _unavailable(listing: dict[str, Any]) -> None:
@@ -149,7 +190,7 @@ class InventoryBackupCommands:
         )
         _add_backup_selector(verify)
         add_secret_argument(verify, "--password", env_var=PASSWORD_ENV_VAR, help_text=SECRET_HELP)
-        verify.set_defaults(handler=self.verify)
+        verify.set_defaults(handler=_hint_password(self.verify))
 
         files = commands.add_parser(
             "files",
@@ -168,7 +209,7 @@ class InventoryBackupCommands:
         files.add_argument(
             "--path", dest="paths", action="append", help="Only this member and what is under it; repeat for more"
         )
-        files.set_defaults(handler=self.files)
+        files.set_defaults(handler=_hint_password(self.files))
 
         extract = commands.add_parser(
             "extract",
@@ -193,7 +234,7 @@ class InventoryBackupCommands:
         where.add_argument("--target", help="The folder to unpack into; made when it is not there")
         where.add_argument("--archive", help="The tar.gz file to write, as the server sends it")
         extract.add_argument("--force", action="store_true", help="Replace the --archive file when it exists")
-        extract.set_defaults(handler=self.extract)
+        extract.set_defaults(handler=_hint_password(self.extract))
 
         diff = commands.add_parser(
             "diff",
@@ -224,7 +265,7 @@ class InventoryBackupCommands:
             help_text="The secret of --with when it differs from --password",
         )
         diff.add_argument("--no-content", dest="content", action="store_false", help="Leave out the changed lines")
-        diff.set_defaults(handler=self.diff)
+        diff.set_defaults(handler=_hint_password(self.diff))
 
         guide = commands.add_parser(
             "guide",
@@ -252,7 +293,7 @@ class InventoryBackupCommands:
         guide.add_argument(
             "--path", help="For file: the member or folder, as files lists it; without it, how to find the file"
         )
-        guide.set_defaults(handler=self.guide)
+        guide.set_defaults(handler=_hint_password(self.guide))
 
     # ---- finding a backup --------------------------------------------------------------------------------------
 
