@@ -29,6 +29,7 @@ import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Collection, Mapping
 from urllib.parse import quote
 
@@ -1263,6 +1264,8 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         repository_name(repository),
                         lambda message, **extra: emit("prepare", 12, message, **extra),
                         repository,
+                        Path(common_path),
+                        writes=False,
                     )
                     if problem:
                         raise PveRestoreError(problem)

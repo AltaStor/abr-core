@@ -47,7 +47,7 @@ from python.srv.plugins.pve.pve_restore import (
     run_pve_restore,
 )
 from python.srv.plugins.pve.ssh import CommandResult
-from python.srv.services import backup_catalog
+from python.srv.services import backup_catalog, session_lock
 from python.srv.services.engine import inventory_admin, restore_targets, vm_platforms
 from python.tests.srv.pve.fake_helper import FakeHelper
 
@@ -1463,6 +1463,27 @@ class SessionTests(unittest.TestCase):
 
         self.assertEqual(cluster.api.started, [])
         self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
+
+    def test_a_host_account_the_file_server_refuses_is_named_by_reading_the_chain_folder(self):
+        cluster = FakeCluster()
+        cluster.shell_.unreachable = "mounting //nas/backup failed: mount error(13): Permission denied"
+        cause = (
+            "the file server refuses the host account abr-hosts (NT_STATUS_LOGON_FAILURE): give the repository the "
+            "account's current password with abr repo edit --host-password"
+        )
+
+        with (
+            patch.object(session_lock, "host_access_problem", return_value=cause) as diagnosed,
+            self.assertRaises(PveRestoreError) as raised,
+        ):
+            self.run_session(cluster)
+
+        self.assertTrue(str(raised.exception).startswith(f"Node {NODE} cannot reach repository S3: mounting //nas/backup"))
+        self.assertTrue(str(raised.exception).endswith(f"Permission denied. The cause: {cause}"), str(raised.exception))
+        (repository, folder), options = diagnosed.call_args
+        self.assertEqual(options, {"writes": False})
+        self.assertIsInstance(folder, Path)
+        self.assertEqual(cluster.api.started, [])
 
     def test_a_new_vm_under_a_name_a_vm_of_the_cluster_has_is_refused_before_anything_is_made(self):
         cluster = FakeCluster()

@@ -205,7 +205,12 @@ A repository the node cannot reach fails the session before vzdump starts, with 
 `Node pve1 cannot reach repository NAS: mounting //nas/backup failed: mount error(115): could not connect to
 192.0.2.7; Unable to find suitable address.`: the guest is not frozen, no fleecing image is made, and PVE records no
 failed backup task. The node opens an S3 bucket with the repository's keys and mounts an SMB share read-only with the
-hosts' account, without writing to either, and gives up after 90 seconds.
+hosts' account, without writing to either, and gives up after 90 seconds. For an SMB repository with a host account, the
+backup server then opens the share as the host account itself and adds what it finds as `The cause: ...`: a password
+the file server refuses (`the file server refuses the host account <account> (NT_STATUS_LOGON_FAILURE): give the
+repository the account's current password with abr repo edit --host-password`), a share the account may not open, or,
+for a backup, a session folder the account may not write into. A restore only reads the chain's folder, so it names only
+the first two.
 
 Before vzdump starts, the backup server also checks the room on the fleecing storage. PVE reserves the full size of
 the VM's disks for the fleecing images on thick LVM, and on ZFS unless the storage is sparse, so a backup needs that
@@ -485,6 +490,7 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | `Node ... cannot use repository ...: The S3 server at ... does not know the access key ...`, or `The manifest of restore point ... cannot be read from repository ...:` with the same causes (or `rejected the request signature`, `denied the access key ...`, `S3 bucket ... does not exist`, `refused the region ...`) | The S3 storage answered and refused the repository's settings, as `abr repo verify` names it: the backup or restore stopped before it wrote or changed anything. A key disabled, deleted or rotated on the storage: give the repository the current key with `abr repo edit --name <repo> --access-key <key> --secret-key` |
 | `S3 bucket ... is not accessible at endpoint ...: curlCode: 28` | The network between that node and the S3 endpoint: the node gave up after several attempts to connect |
 | `mounting //server/share failed` | The share's account and password, and that every node reaches the share on TCP 445 |
+| `mounting //server/share failed: mount error(13): Permission denied. The cause: the file server refuses the host account ...` | The host account's password was changed on the file server: give the repository the current one with `abr repo edit --name <repo> --host-password` |
 | `unsupported type 'abr'` in the output of `pvesm` or `pvesh` on a node | The node has no abr-pve-backup package while the cluster has the abr storage: a backup on that node installs the package, or remove the package from every node, which removes the storage with the last of them |
 | `storage 'abr' does not exist` | The cluster has no abr storage, as after abr-pve-backup was removed from every node: set it up again with `abr inventory edit --password` |
 | `does not have the abr-pve-backup package, and this appliance has none` | Put the package on the appliance (`ALTASTOR_PVE_PACKAGE_PATH`), or install it on the node |

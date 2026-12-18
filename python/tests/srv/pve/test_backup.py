@@ -924,6 +924,33 @@ class SessionTests(unittest.TestCase):
         self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
         self.assertEqual(len(self.discarded), 1)
 
+    def test_a_host_account_the_file_server_refuses_is_named_with_the_fix_at_the_nodes_check(self):
+        cluster = self._full_cluster()
+        cluster.shell_.unreachable = "mounting //nas/backup failed: mount error(13): Permission denied"
+        cause = (
+            "the file server refuses the host account NAS\\abr-hosts (NT_STATUS_LOGON_FAILURE): give the repository the "
+            "account's current password with abr repo edit --host-password"
+        )
+        with (
+            patch.object(pve_backup.session_lock, "host_access_problem", return_value=cause) as diagnosed,
+            self.assertRaises(PveBackupError) as raised,
+        ):
+            self.run_session(cluster)
+
+        self.assertEqual(
+            str(raised.exception),
+            "Node node1 cannot reach repository S3: mounting //nas/backup failed: mount error(13): Permission denied. "
+            f"The cause: {cause}",
+        )
+        diagnosed.assert_called_once_with(S3, self.task_root, writes=True)
+        self.assertEqual(cluster.api.started, [])
+
+    def test_a_node_check_that_passes_asks_the_file_server_nothing(self):
+        with patch.object(pve_backup.session_lock, "host_access_problem") as diagnosed:
+            self.run_session(self._full_cluster())
+
+        diagnosed.assert_not_called()
+
     def test_a_key_the_s3_storage_refuses_is_named_with_the_fix_and_no_cleanup_of_what_was_never_written(self):
         cluster = self._full_cluster()
         cluster.shell_.unreachable = (

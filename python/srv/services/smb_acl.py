@@ -431,6 +431,15 @@ LOGON_REFUSED = (
     "NT_STATUS_INVALID_WORKSTATION",
 )
 
+UNREACHABLE = (
+    "NT_STATUS_HOST_UNREACHABLE",
+    "NT_STATUS_NETWORK_UNREACHABLE",
+    "NT_STATUS_IO_TIMEOUT",
+    "NT_STATUS_CONNECTION_REFUSED",
+    "NT_STATUS_CONNECTION_RESET",
+    "NT_STATUS_CONNECTION_DISCONNECTED",
+)
+
 
 @dataclass(frozen=True)
 class ProbeRefusal:
@@ -497,6 +506,12 @@ def write_probe(acl: Smbcacls, folder: Path) -> ProbeRefusal | None:
     name = f"abr-write-probe-{secrets.token_hex(4)}"
     remote = "\\".join(part for part in (acl.access.remote_path(folder), name) if part)
     return smbclient(acl, f'put "{source}" "{remote}"; del "{remote}"', f"The write probe into {acl.label(folder)}")
+
+
+def read_probe(acl: Smbcacls, folder: Path) -> ProbeRefusal | None:
+    remote = acl.access.remote_path(folder)
+    listing = f'ls "{remote}\\*"' if remote else "ls"
+    return smbclient(acl, listing, f"The read probe of {acl.label(folder)}")
 
 
 def host_write_problems(
