@@ -36,6 +36,7 @@ CONFIG_READERS = 8
 
 DISK_KEY = re.compile(r"^(?:(?:ide|sata|scsi|virtio)\d+|efidisk0|tpmstate0)$")
 NET_KEY = re.compile(r"^net\d+$")
+UNUSED_KEY = re.compile(r"^unused\d+$")
 NIC_MODELS = (
     "virtio",
     "e1000",
@@ -78,6 +79,98 @@ class PveError(RuntimeError):
 
 # PVE's dns-name format, which a VM's name must follow.
 VM_NAME = re.compile(r"^(?=.{1,63}$)[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$")
+
+
+THICK_STORAGE_TYPES = frozenset({"lvm"})
+OWN_VOLUME_ROUNDING_BYTES = 128 << 20
+ROOM_READ_TIMEOUT_SECONDS = 10.0
+
+
+def _quick_cluster(record: Mapping[str, Any]) -> "PveNode":
+    access = access_from_record(record)
+    return PveNode(
+        access,
+        PveApi(
+            access.api_addresses,
+            port=access.port,
+            token_id=access.token_id,
+            token_secret=access.token_secret,
+            trusted_certificates=access.certificates,
+            read_timeout=ROOM_READ_TIMEOUT_SECONDS,
+        ),
+    )
+
+
+def cluster_vms_named(record: Mapping[str, Any], name: str) -> list[dict[str, str]]:
+    cluster = _quick_cluster(record)
+    try:
+        return cluster.vms_named(name)
+    finally:
+        cluster.disconnect()
+
+
+def cluster_bridge_use_refused(record: Mapping[str, Any], bridge: str) -> tuple[str, str] | None:
+    cluster = _quick_cluster(record)
+    try:
+        return cluster.bridge_use_refused(bridge)
+    finally:
+        cluster.disconnect()
+
+
+def storage_room(
+    record: Mapping[str, Any], node: str, vm_id: str | None = None
+) -> tuple[str, dict[str, dict[str, Any]], dict[str, str]]:
+    cluster = _quick_cluster(record)
+    try:
+        if vm_id:
+            try:
+                node = str(cluster.locate_vm(vm_id).get("node") or node)
+            except PveError:
+                vm_id = None
+        room, drives = cluster.room_for(node, vm_id)
+    finally:
+        cluster.disconnect()
+    return node, room, drives
+
+
+def room_shortfalls(
+    drive_storages: Mapping[str, str],
+    disk_room: Mapping[str, Mapping[str, Any]],
+    room: Mapping[str, Mapping[str, Any]],
+    *,
+    in_place: bool,
+) -> list[dict[str, Any]]:
+    written: dict[str, int] = {}
+    for drive, storage in drive_storages.items():
+        info = disk_room.get(drive)
+        if not isinstance(info, Mapping) or room.get(storage, {}).get("type") not in THICK_STORAGE_TYPES:
+            continue
+        written[storage] = written.get(storage, 0) + int(info.get("capacity_bytes") or 0)
+    shortfalls = []
+    for storage, needed in sorted(written.items()):
+        if in_place and room[storage].get("own") is None:
+            continue
+        free = int(room[storage]["free"])
+        freed = int(room[storage].get("own") or 0) if in_place else 0
+        if free + freed < needed:
+            shortfalls.append({"storage": storage, "required_bytes": needed, "free_bytes": free, "freed_bytes": freed})
+    return shortfalls
+
+
+def shortfall_text(shortfall: Mapping[str, Any], node: str) -> str:
+    def gib(value: Any) -> str:
+        return f"{int(value) / (1 << 30):.2f} GiB"
+
+    return (
+        f"Datastore '{shortfall['storage']}' on node {node} does not have enough free space for the disks that land "
+        f"on it: {gib(shortfall['required_bytes'])} required, {gib(shortfall['free_bytes'])} free"
+        + (
+            f" and {gib(shortfall['freed_bytes'])} that Proxmox VE frees when it removes the VM's own volumes there "
+            "before it writes the restored ones"
+            if shortfall["freed_bytes"]
+            else ""
+        )
+    )
 
 
 def vm_name_problem(name: str) -> str | None:
@@ -161,6 +254,35 @@ def vm_disks(vm_id: str, config: Mapping[str, Any]) -> list[dict[str, Any]]:
             }
         )
     return disks
+
+
+def vm_cdrom_drives(config: Mapping[str, Any]) -> list[dict[str, Any]]:
+    drives = []
+    for key in sorted(config, key=_drive_order):
+        if not DISK_KEY.match(key):
+            continue
+        properties = parse_property_string(str(config[key]), "file")
+        if properties.get("media") != "cdrom":
+            continue
+        media = properties.get("file") or "none"
+        drives.append({"name": key, "media": media, "storage": volume_storage(media)})
+    return drives
+
+
+def unused_volumes(config: Mapping[str, Any]) -> list[tuple[str, str]]:
+    found = []
+    for key in sorted((key for key in config if UNUSED_KEY.match(key)), key=lambda key: int(key[6:])):
+        volume = parse_property_string(str(config[key]), "file").get("file", "")
+        if volume:
+            found.append((key, volume))
+    return found
+
+
+def vm_unused_volumes(config: Mapping[str, Any], sizes: Mapping[str, int]) -> list[dict[str, Any]]:
+    return [
+        {"name": key, "path": volume, "storage": volume_storage(volume), "capacity_bytes": sizes.get(volume)}
+        for key, volume in unused_volumes(config)
+    ]
 
 
 def vm_network_adapters(vm_id: str, config: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -544,10 +666,60 @@ class PveNode(Hypervisor):
             return []
         return sorted(str(row.get("iface")) for row in rows if row.get("iface"))
 
+    def bridge_use_refused(self, bridge: str) -> tuple[str, str] | None:
+        path = f"/sdn/zones/localnetwork/{bridge}"
+        try:
+            answer = self.api.request("GET", "/access/permissions", {"path": path}).get("data") or {}
+        except PveApiError as exc:
+            logger.warning("Could not read AltaStor's permissions on %s: %s", path, exc)
+            return None
+        privileges = answer.get(path) if isinstance(answer, Mapping) else None
+        if isinstance(privileges, Mapping) and privileges.get("SDN.Use"):
+            return None
+        return self.access.token_id.split("!", 1)[0], path
+
     def image_storages(self, node: str) -> dict[str, dict[str, Any]]:
         """The enabled storages of a node that hold VM disks, by name, with whether they are active and their room."""
         rows = self.api.get(f"/nodes/{quote(node, safe='')}/storage", content="images", enabled=1) or []
         return {str(row.get("storage")): dict(row) for row in rows if row.get("storage")}
+
+    def room_for(
+        self, node: str, vm_id: str | None = None
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+        room: dict[str, dict[str, Any]] = {}
+        for name, row in self.image_storages(node).items():
+            if str(row.get("active", 1)) == "0":
+                continue
+            if row.get("total") is not None and row.get("used") is not None:
+                free = int(row["total"]) - int(row["used"])
+            elif row.get("avail") is not None:
+                free = int(row["avail"])
+            else:
+                continue
+            room[name] = {"free": max(free, 0), "type": str(row.get("type") or "")}
+        drives: dict[str, str] = {}
+        if vm_id:
+            config = self.vm_config(node, vm_id)
+            unsized: set[str] = set()
+            for storage in room.values():
+                storage["own"] = 0
+            for disk in vm_disks(vm_id, config):
+                drives[disk["drive"]] = disk["storage"]
+                if disk["storage"] not in room or not disk["backup"] or f"vm-{vm_id}-" not in disk["datastore_path"]:
+                    continue
+                extents = -(-int(disk["capacity_bytes"] or 0) // OWN_VOLUME_ROUNDING_BYTES)
+                room[disk["storage"]]["own"] += extents * OWN_VOLUME_ROUNDING_BYTES
+                if not disk["capacity_bytes"]:
+                    unsized.add(disk["storage"])
+            if config.get("parent"):
+                unsized.update(room)
+            for key, value in config.items():
+                volume = parse_property_string(str(value), "file").get("file", "")
+                if f"vm-{vm_id}-" in volume and (key.startswith("unused") or "media=cdrom" in str(value)):
+                    unsized.add(volume_storage(volume))
+            for storage in unsized & set(room):
+                room[storage]["own"] = None
+        return room, drives
 
     def next_vm_id(self) -> str:
         return str(self.api.get("/cluster/nextid"))
@@ -565,12 +737,32 @@ class PveNode(Hypervisor):
     def vm_config(self, node: str, vm_id: str) -> dict[str, Any]:
         return dict(self.api.get(f"/nodes/{quote(node, safe='')}/qemu/{quote(str(vm_id), safe='')}/config") or {})
 
+    def volume_sizes(self, node: str, vm_id: str, volumes: list[str]) -> dict[str, int]:
+        sizes: dict[str, int] = {}
+        for storage in sorted({volume_storage(volume) for volume in volumes} - {""}):
+            try:
+                rows = self.api.get(
+                    f"/nodes/{quote(node, safe='')}/storage/{quote(storage, safe='')}/content", vmid=vm_id
+                ) or []
+            except PveApiError as exc:
+                logger.warning("Could not list the volumes of VM %s on storage %s of node %s: %s", vm_id, storage, node, exc)
+                continue
+            sizes.update(
+                {
+                    str(row.get("volid")): int(row["size"])
+                    for row in rows
+                    if isinstance(row, dict) and row.get("volid") and row.get("size")
+                }
+            )
+        return sizes
+
     def _vm_record(
         self,
         item: Mapping[str, Any],
         config: Mapping[str, Any] | None,
         ip_address: str | None = None,
         power_state: str | None = None,
+        unused_sizes: Mapping[str, int] | None = None,
     ) -> dict[str, Any]:
         vm_id = str(item.get("vmid") or "")
         # The cluster's resource list lags by several seconds here too: a VM just made a template is not one in it yet.
@@ -580,6 +772,8 @@ class PveNode(Hypervisor):
         return {
             "vm_id": vm_id,
             "name": str(config.get("name") or item.get("name") or f"VM {vm_id}"),
+            "cdrom_drives": vm_cdrom_drives(config),
+            "unused_volumes": vm_unused_volumes(config, unused_sizes or {}),
             "power_state": power_state or str(item.get("status") or ""),
             "num_cpu": config_cpu_count(config) or int(item.get("maxcpu") or 0),
             "memory_mb": config_memory_mb(config) or int(item.get("maxmem") or 0) // (1 << 20),
@@ -626,7 +820,9 @@ class PveNode(Hypervisor):
             read_vms = list(pool.map(read, vms))
         records: Dict[str, List[Dict[str, Any]]] = {"virtual_machines": [], "disks": [], "network_adapters": []}
         for item, (config, ip_address, state) in zip(vms, read_vms):
-            record = self._vm_record(item, config, ip_address, state)
+            unused = [volume for _, volume in unused_volumes(config or {})]
+            sizes = self.volume_sizes(str(item.get("node")), str(item.get("vmid")), unused) if unused else {}
+            record = self._vm_record(item, config, ip_address, state, sizes)
             record["config_read"] = config is not None
             records["virtual_machines"].append(record)
             if config is not None:
@@ -643,6 +839,37 @@ class PveNode(Hypervisor):
             if item.get("type") == "qemu" and str(item.get("vmid")) == str(vm_id):
                 return dict(item)
         raise PveError(f"VM {vm_id} is not in the PVE cluster any more")
+
+    def vms_named(self, name: str) -> list[dict[str, str]]:
+        wanted = name.lower()
+        online = sorted(
+            str(item.get("name"))
+            for item in self.cluster_status(refresh=True)
+            if item.get("type") == "node" and item.get("online")
+        )
+        found: list[dict[str, str]] = []
+        unread: set[str] = set()
+        for node in online:
+            try:
+                vms = self.api.get(f"/nodes/{quote(node, safe='')}/qemu") or []
+            except PveApiError as exc:
+                logger.warning("Could not list the VMs of node %s: %s", node, exc)
+                unread.add(node)
+                continue
+            found.extend(
+                {"vmid": str(vm.get("vmid")), "node": node}
+                for vm in vms
+                if str(vm.get("name") or "").lower() == wanted
+            )
+        for item in self.api.get("/cluster/resources", type="vm") or []:
+            node = str(item.get("node") or "")
+            if (
+                item.get("type") == "qemu"
+                and (node not in online or node in unread)
+                and str(item.get("name") or "").lower() == wanted
+            ):
+                found.append({"vmid": str(item.get("vmid")), "node": node})
+        return sorted(found, key=lambda vm: (vm["node"], int(vm["vmid"]) if vm["vmid"].isdigit() else 0))
 
     def get_vm_disks(self, vm_name: str) -> List[Dict[str, Any]]:
         located = self.locate_vm(vm_name)

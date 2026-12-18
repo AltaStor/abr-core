@@ -15,7 +15,7 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.core.utils import utc_now
 from python.srv.services import backup_retries, config_backups
-from python.srv.services.api_errors import api_error
+from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.backup_copy import (
     apply_copy_settings,
     ensure_job_not_used_by_copies,
@@ -26,6 +26,7 @@ from python.srv.services.engine import (
     inventory_tree,
     job_create,
     job_records,
+    job_start,
     job_views,
     replica_update,
     replication_settings,
@@ -242,14 +243,20 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             updated["repo_id"] = repository["id"]
             updated["repo_name"] = repository["name"]
             changed = True
+        moved = False
         if "inventory" in payload or "inventory_id" in payload:
             inventory = inventory_records.resolve_inventory(name=payload.get("inventory"), record_id=payload.get("inventory_id"))
+            moved = str(inventory["id"]) != str(current.get("inventory_id") or "")
             updated["inventory_id"] = inventory["id"]
             updated["inventory_name"] = inventory["name"]
             changed = True
-        if "vms" in payload and payload["vms"] is not None:
-            tokens = payload["vms"] if isinstance(payload["vms"], list) else common._split_csv(str(payload["vms"]))
-            vm_ids, vm_names = job_create._resolve_vm_selection(str(updated["inventory_id"]), tokens, auto_discover=True)
+        vms_given = "vms" in payload and payload["vms"] is not None
+        if vms_given or moved:
+            if vms_given:
+                tokens = payload["vms"] if isinstance(payload["vms"], list) else common._split_csv(str(payload["vms"]))
+                vm_ids, vm_names = job_create._resolve_vm_selection(str(updated["inventory_id"]), tokens, auto_discover=True)
+            else:
+                vm_ids, vm_names = _job_vms_in_inventory(updated, current)
             job_records._ensure_unique_vms(vm_ids, vm_names)
             replication_settings.ensure_source_job_free(
                 current,
@@ -269,6 +276,50 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     job_create._ensure_job_guest_consistency(updated, payload.get("task_parameters"), current.get("task_parameters"))
     edited = _finish_job_edit(updated, payload, changed, was_enabled)
     return {**edited, "warnings": vm_warnings} if vm_warnings else edited
+
+
+def _job_vms_in_inventory(job: dict[str, Any], previous: dict[str, Any]) -> tuple[list[str], list[str]]:
+    inventory_id = str(job["inventory_id"])
+    ids = [str(vm_id) for vm_id in previous.get("vm_ids") or []]
+    names = job_start._job_vm_current_names(previous)
+    vm_ids: list[str] = []
+    vm_names: list[str] = []
+    missing: list[str] = []
+    for index, vm_id in enumerate(ids):
+        name = names[index] if index < len(names) else ""
+        found = _same_vm(inventory_id, vm_id, name) if name else None
+        if found is None:
+            missing.append(name or vm_id)
+            continue
+        vm_ids.extend(found[0])
+        vm_names.extend(found[1])
+    common._ensure(
+        not missing,
+        422,
+        "vm_not_in_inventory",
+        f"Inventory {job.get('inventory_name')} has no single VM named {', '.join(missing)}, which job {job.get('name')} "
+        "backs up: give the job's VMs in that inventory with --vm",
+        inventory_id=inventory_id,
+        vms=missing,
+    )
+    return vm_ids, vm_names
+
+
+def _same_vm(inventory_id: str, vm_id: str, name: str) -> tuple[list[str], list[str]] | None:
+    try:
+        return job_create._resolve_vm_selection(inventory_id, [name], auto_discover=True)
+    except ApiError as exc:
+        if exc.code == "vm_not_found":
+            return None
+        if exc.code != "ambiguous_vm":
+            raise
+    try:
+        found = job_create._resolve_vm_selection(inventory_id, [vm_id], auto_discover=True)
+    except ApiError as exc:
+        if exc.code in ("vm_not_found", "ambiguous_vm"):
+            return None
+        raise
+    return found if found[1][0].lower() == name.lower() else None
 
 
 def _confirm_recovered_job(updated: dict[str, Any], payload: dict[str, Any], was_enabled: bool) -> None:

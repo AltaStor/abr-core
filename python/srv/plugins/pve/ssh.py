@@ -249,7 +249,7 @@ class NodeShell:
                     transport.auth_password(self.user, self._password or "")
             except paramiko.AuthenticationException as exc:
                 how = "AltaStor's SSH key" if self._private_key else "this password"
-                raise SshAuthError(f"{self.target} refused {how}: {str(exc).rstrip('.')}", port=self.port) from exc
+                raise SshAuthError(f"{self.target} refused {how} ({str(exc).rstrip('.')})", port=self.port) from exc
             except (paramiko.SSHException, OSError, EOFError) as exc:
                 raise SshUnreachableError(
                     f"SSH to {self.address}:{self.port} failed while logging in: {exc}", port=self.port

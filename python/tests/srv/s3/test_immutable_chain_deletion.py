@@ -8,7 +8,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from python.srv.core import s3_diagnosis
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
+from python.srv.core.s3_diagnosis import S3Reply
 from python.srv.core.storage_tool import StorageToolError
 from python.srv.services import api_errors
 from python.srv.services.engine import (
@@ -24,6 +26,10 @@ from python.srv.services.engine import point_records as engine_point_records
 from python.srv.services.engine import point_storage as engine_point_storage
 
 IMMUTABLE = {"mode": "governance", "retention_days": 30}
+REFUSED_KEY = (
+    "S3 bucket 'bucket' is not accessible at endpoint http://s3.example:7834: No response body.. Create the bucket or "
+    "enable bucket auto-creation."
+)
 
 
 class ImmutableChainDeletionTests(unittest.TestCase):
@@ -138,19 +144,111 @@ class ImmutableChainDeletionTests(unittest.TestCase):
         self.assertFalse(full_folder.exists())
         self.assertFalse(inc_folder.exists())
 
-    def test_without_immutability_a_refused_point_still_leaves_the_catalog_and_its_local_copy(self) -> None:
+    def test_without_immutability_a_refused_point_stays_in_the_catalog_marked_for_deletion(self) -> None:
         self._repository(immutability=None)
         folder = self._point("full-1", "2026-01-01T00:00:00Z", full=True)
         remove, _ = self._refuse({"prefix/vm/full-1"})
 
         with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove), patch.object(
             point_storage, "_stored_backup_is_absent", return_value=False
-        ):
+        ), patch.object(s3_diagnosis, "ask_bucket", return_value=None):
+            result = chain_deletion.delete_backup_chain(self._chain_id())
+
+        self.assertFalse(result["deleted"])
+        self.assertFalse(result["artifacts_removed"])
+        self.assertEqual(BACKUPS["full-1"]["status"], "deleting")
+        self.assertEqual(result["refused_restore_point_ids"], ["full-1"])
+        self.assertEqual(result["pending_deletion_restore_point_ids"], ["full-1"])
+        self.assertNotIn("immutable_restore_points", result)
+        self.assertIn("Repository Repo could not delete the data of 1 restore point(s)", result["message"])
+        self.assertIn("WORM protected", result["message"])
+        self.assertNotIn("outside this repository", result["message"])
+        self.assertTrue((folder / "manifest.json").exists())
+
+    def _refused_key_delete(self) -> dict:
+        self._repository(immutability=None)
+        REPOSITORIES["repo-1"]["s3"].update(access_key="PLACEHOLDERKEY", secret_key="placeholder-secret")
+        self._point("full-1", "2026-01-01T00:00:00Z", full=True)
+        self._point("inc-1", "2026-01-02T00:00:00Z", full=False, parent="full-1")
+        tried: list[str] = []
+
+        def remove(repository, abr_path, name, timeout=120):
+            tried.append(abr_path)
+            raise StorageToolError(REFUSED_KEY)
+
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove), patch.object(
+            point_storage, "_stored_backup_is_absent", return_value=False
+        ), patch.object(s3_diagnosis, "ask_bucket", return_value=S3Reply(403, "InvalidAccessKeyId", "", "")):
+            result = chain_deletion.delete_backup_chain(self._chain_id())
+        self.assertEqual(tried, ["prefix/vm/inc-1"])
+        return result
+
+    def test_a_refused_access_key_is_named_and_the_chain_kept_for_another_try(self) -> None:
+        result = self._refused_key_delete()
+
+        self.assertFalse(result["deleted"])
+        self.assertEqual(result["refused_restore_point_ids"], ["inc-1"])
+        self.assertEqual(result["kept_for_chain_restore_point_ids"], ["full-1"])
+        self.assertEqual(result["pending_deletion_restore_point_ids"], ["inc-1", "full-1"])
+        self.assertEqual({BACKUPS[point]["status"] for point in ("full-1", "inc-1")}, {"deleting"})
+        message = result["message"]
+        self.assertIn("does not know the access key 'PLACEHOLDERKEY'", message)
+        self.assertIn("Their data stays in the repository, and the 2 restore point(s) stay in the catalog", message)
+        self.assertIn(f"abr backup delete --id {self._chain_id()} run again deletes them", message)
+        for wrong in ("outside this repository", "Create the bucket", "Object Lock"):
+            self.assertNotIn(wrong, message)
+
+    def test_a_refused_delete_is_tried_again_and_the_chain_goes_once_the_storage_accepts(self) -> None:
+        self._refused_key_delete()
+        chain_id = self._chain_id()
+
+        def refuse(repository, abr_path, name, timeout=120):
+            raise StorageToolError(REFUSED_KEY)
+
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=refuse), patch.object(
+            point_storage, "_stored_backup_is_absent", return_value=False
+        ), self.assertLogs("python.srv.services.engine.chain_deletion", "WARNING") as logs:
+            self.assertEqual(chain_deletion.retry_pending_deletions(server_time._parse_dt("2026-02-01T00:00:00Z")), 0)
+        self.assertIn("full-1", BACKUPS)
+        self.assertIn("inc-1", BACKUPS)
+        self.assertIn("the storage still refuses to delete their data", "\n".join(logs.output))
+
+        remove, removed = self._refuse(set())
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove):
+            self.assertEqual(chain_deletion.retry_pending_deletions(server_time._parse_dt("2026-02-01T00:00:00Z")), 2)
+        self.assertEqual([path for path, name in removed if name != "manifest"], ["prefix/vm/inc-1", "prefix/vm/full-1"])
+        self.assertNotIn(chain_id, point_records.grouped_backup_points())
+
+    def test_a_refused_chain_deleted_again_once_the_key_is_back_is_removed(self) -> None:
+        self._refused_key_delete()
+
+        remove, _ = self._refuse(set())
+        with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove):
             result = chain_deletion.delete_backup_chain(self._chain_id())
 
         self.assertTrue(result["deleted"])
+        self.assertTrue(result["artifacts_removed"])
         self.assertNotIn("full-1", BACKUPS)
-        self.assertFalse(folder.exists())
+        self.assertNotIn("inc-1", BACKUPS)
+
+    def test_a_file_outside_the_repository_still_leaves_the_catalog_with_the_outside_root_message(self) -> None:
+        self._repository(repo_type="local")
+        self._point("full-1", "2026-01-01T00:00:00Z", full=True)
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        BACKUPS["full-1"]["artifact"]["disks"] = [{"destination_path": str(Path(outside.name) / "disk.vmdk")}]
+        BACKUPS["full-1"]["artifact"]["disks"][0]["abr_path"] = str(Path(outside.name))
+        BACKUPS["full-1"]["artifact"]["disks"][0]["abr_backup_name"] = "disk"
+
+        with patch.object(point_storage, "remove_disk_tool_backup") as remove:
+            result = chain_deletion.delete_backup_chain(self._chain_id())
+
+        remove.assert_not_called()
+        self.assertTrue(result["deleted"])
+        self.assertFalse(result["artifacts_removed"])
+        self.assertNotIn("full-1", BACKUPS)
+        self.assertNotIn("refused_restore_point_ids", result)
+        self.assertIn("outside this repository's storage root", result["message"])
 
     def test_a_local_repository_still_wipes_its_folder_when_the_tool_fails(self) -> None:
         self._repository(repo_type="local")

@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 import httpx
 
+from python.srv.plugins.pve import pve
 from python.srv.plugins.pve.pve import (
     PveAccess,
     PveError,
@@ -19,6 +21,7 @@ from python.srv.plugins.pve.pve import (
     vm_disks,
     vm_network_adapters,
 )
+from python.srv.plugins.pve.pve_api import PveApiError
 from python.tests.srv.pve.fake_api import FakePve
 
 # The test cluster's VM 9002, with a CD-ROM, an empty drive, a disk left out of backups and an unused disk added.
@@ -262,6 +265,57 @@ class NodeTests(unittest.TestCase):
         )
         self.assertEqual(node.get_service_type(), "cluster")
 
+    def test_vms_by_name_are_read_from_each_online_node_whatever_the_resource_list_has_yet(self):
+        fake = _cluster(node2_online=False)
+        fake.routes[("GET", "/cluster/status")] = {
+            "data": [
+                {"type": "cluster", "name": "cluster1"},
+                {"type": "node", "name": "node1", "online": 1},
+                {"type": "node", "name": "node2", "online": 0},
+            ]
+        }
+        fake.routes[("GET", "/nodes/node1/qemu")] = {
+            "data": [
+                {"vmid": 9002, "name": "uefi-vm"},
+                {"vmid": 131, "name": "Taken-VM"},
+                {"vmid": 104, "name": "taken-vm", "template": 1},
+            ]
+        }
+        fake.routes[("GET", "/cluster/resources")] = {
+            "data": [
+                {"type": "qemu", "vmid": 9002, "name": "uefi-vm", "node": "node1"},
+                {"type": "qemu", "vmid": 131, "node": "node1"},
+                {"type": "qemu", "vmid": 9004, "name": "taken-vm", "node": "node2"},
+                {"type": "lxc", "vmid": 200, "name": "taken-vm", "node": "node1"},
+            ]
+        }
+        node = self.node(fake)
+        self.assertEqual(
+            node.vms_named("taken-VM"),
+            [{"vmid": "104", "node": "node1"}, {"vmid": "131", "node": "node1"}, {"vmid": "9004", "node": "node2"}],
+        )
+        self.assertEqual(node.vms_named("free-vm"), [])
+        self.assertNotIn("/api2/json/nodes/node2/qemu", [r.url.path for r in fake.requests])
+
+    def test_a_node_that_cannot_list_its_vms_is_answered_for_by_the_resource_list(self):
+        fake = _cluster()
+        fake.routes[("GET", "/cluster/status")] = {
+            "data": [{"type": "node", "name": "node1", "online": 1}, {"type": "node", "name": "node2", "online": 1}]
+        }
+        fake.routes[("GET", "/nodes/node1/qemu")] = {"data": [{"vmid": 9002, "name": "uefi-vm"}]}
+        fake.routes[("GET", "/nodes/node2/qemu")] = httpx.Response(
+            595, json={"data": None}, extensions={"reason_phrase": b"no route to host"}
+        )
+        fake.routes[("GET", "/cluster/resources")] = {
+            "data": [
+                {"type": "qemu", "vmid": 9002, "name": "uefi-vm", "node": "node1"},
+                {"type": "qemu", "vmid": 9004, "name": "mig-vm", "node": "node2"},
+            ]
+        }
+        with self.assertLogs("python.srv.plugins.pve.pve", "WARNING") as logs:
+            self.assertEqual(self.node(fake).vms_named("mig-vm"), [{"vmid": "9004", "node": "node2"}])
+        self.assertIn("Could not list the VMs of node node2", logs.output[0])
+
     def test_hosts_offer_the_storages_that_hold_vm_disks(self):
         hosts = self.node(_cluster()).list_hosts()
         first = hosts[0]
@@ -390,6 +444,75 @@ class NodeTests(unittest.TestCase):
         self.assertEqual(
             [nic["external_id"] for nic in inventory["network_adapters"]], ["9002:net0", "9002:net1", "9004:net0"]
         )
+
+    def _content(self, rows):
+        fake = _cluster()
+        if rows is not None:
+            fake.routes[("GET", "/nodes/node1/storage/local-lvm/content")] = {"data": rows}
+        return fake
+
+    def test_a_vm_reports_its_cdrom_drives_and_unused_volumes_apart_from_its_disks(self):
+        fake = self._content(
+            [
+                {"volid": "local-lvm:vm-9002-disk-9", "size": 2 << 30, "vmid": 9002},
+                {"volid": "local-lvm:vm-9002-disk-1", "size": 5 << 30, "vmid": 9002},
+            ]
+        )
+
+        inventory = self.node(fake).get_inventory()
+
+        vm = next(vm for vm in inventory["virtual_machines"] if vm["vm_id"] == "9002")
+        self.assertEqual(
+            vm["cdrom_drives"],
+            [
+                {"name": "sata0", "media": "none", "storage": ""},
+                {"name": "ide2", "media": "local:iso/debian-13.iso", "storage": "local"},
+            ],
+        )
+        self.assertEqual(
+            vm["unused_volumes"],
+            [{"name": "unused0", "path": "local-lvm:vm-9002-disk-9", "storage": "local-lvm", "capacity_bytes": 2 << 30}],
+        )
+        names = {disk["name"] for disk in inventory["disks"] if disk["vm_id"] == "9002"}
+        self.assertFalse(names & {"ide2", "sata0", "unused0"})
+        content = [request for request in fake.requests if request.url.path.endswith("/content")]
+        self.assertEqual(
+            [(request.url.path, request.url.params.get("vmid")) for request in content],
+            [("/api2/json/nodes/node1/storage/local-lvm/content", "9002")],
+        )
+        other = next(vm for vm in inventory["virtual_machines"] if vm["vm_id"] == "9004")
+        self.assertEqual(other["unused_volumes"], [])
+
+    def test_an_unused_volume_the_token_may_not_see_is_reported_without_a_size(self):
+        quiet = self.node(self._content([{"volid": "local-lvm:vm-9002-disk-1", "size": 5 << 30}])).get_inventory()
+        with self.assertLogs("python.srv.plugins.pve.pve", "WARNING") as logs:
+            refused = self.node(self._content(None)).get_inventory()
+
+        for inventory in (quiet, refused):
+            vm = next(vm for vm in inventory["virtual_machines"] if vm["vm_id"] == "9002")
+            self.assertEqual((vm["name"], vm["unused_volumes"][0]["capacity_bytes"]), ("uefi-vm", None))
+        self.assertIn("Could not list the volumes of VM 9002 on storage local-lvm", "\n".join(logs.output))
+
+    def _permissions(self, answer):
+        fake = _cluster()
+        fake.routes[("GET", "/access/permissions")] = answer
+        return self.node(fake), fake
+
+    def test_a_bridge_the_token_may_not_use_is_told_apart_from_one_it_may(self):
+        path = "/sdn/zones/localnetwork/vmbr2"
+        refused, fake = self._permissions({"data": {path: {}}})
+        allowed, _ = self._permissions({"data": {path: {"SDN.Use": 1, "SDN.Audit": 1}}})
+
+        self.assertEqual(refused.bridge_use_refused("vmbr2"), ("abr@pve", path))
+        self.assertIsNone(allowed.bridge_use_refused("vmbr2"))
+        asked = [request for request in fake.requests if request.url.path.endswith("/access/permissions")]
+        self.assertEqual([request.url.params.get("path") for request in asked], [path])
+
+    def test_unreadable_permissions_leave_the_bridge_as_missing(self):
+        node, _ = self._permissions(None)
+
+        with self.assertLogs("python.srv.plugins.pve.pve", "WARNING"):
+            self.assertIsNone(node.bridge_use_refused("vmbr2"))
 
     def test_a_vm_tells_its_guest_agent_setting_and_pool(self):
         fake = _cluster()
@@ -534,6 +657,226 @@ class NodeTests(unittest.TestCase):
         )
         self.assertEqual(metadata["config"]["digest"], "2365dec717aef5b6")
         self.assertEqual([disk["drive"] for disk in metadata["disks"]][:2], ["scsi0", "scsi1"])
+
+
+
+GIB = 1 << 30
+
+
+def _room_api(vm_node: str | None = "pve2", unused: bool = True) -> FakePve:
+    resources = [{"type": "qemu", "vmid": 103, "node": vm_node, "name": "app-01"}] if vm_node else []
+    storages = [
+        {"storage": "lvm", "type": "lvm", "total": 10 * GIB, "used": 9 * GIB, "avail": 1 * GIB, "active": 1},
+        {"storage": "dir", "type": "dir", "total": 100 * GIB, "used": 40 * GIB, "avail": 55 * GIB, "active": 1},
+        {"storage": "thin", "type": "lvmthin", "avail": 3 * GIB, "active": 1},
+        {"storage": "nfs", "type": "nfs", "active": 0},
+    ]
+    config = {
+        "scsi0": "lvm:vm-103-disk-0,size=3G",
+        "scsi1": "thin:vm-103-disk-1,size=8G",
+        "scsi2": "/dev/disk/by-id/ata-PHYS,size=100G",
+        "ide2": "none,media=cdrom",
+        **({"unused0": "lvm:vm-103-disk-9"} if unused else {}),
+    }
+    routes = {
+        ("GET", "/cluster/resources"): resources,
+        ("GET", "/nodes/pve1/storage"): storages,
+        ("GET", "/nodes/pve2/storage"): storages,
+        ("GET", "/nodes/pve2/qemu/103/config"): config,
+    }
+    return FakePve({key: {"data": value} for key, value in routes.items()})
+
+
+class StorageRoomTests(unittest.TestCase):
+    def room(self, fake: FakePve, vm_id: str | None):
+        access = PveAccess(host="pve1", token_id="abr@pve!abr", token_secret="s", ssh_key="k")
+        with patch.object(pve, "access_from_record", return_value=access), patch.object(
+            pve, "PveApi", lambda *args, **kwargs: fake.api()
+        ):
+            return pve.storage_room({"id": "inv"}, "pve1", vm_id)
+
+    def test_the_cluster_is_asked_for_vms_by_name_with_the_short_read_timeout(self):
+        fake = FakePve(
+            {
+                ("GET", "/cluster/status"): {"data": [{"type": "node", "name": "pve1", "online": 1}]},
+                ("GET", "/nodes/pve1/qemu"): {"data": [{"vmid": 104, "name": "web"}]},
+                ("GET", "/cluster/resources"): {"data": []},
+            }
+        )
+        made: list[dict] = []
+        access = PveAccess(host="pve1", token_id="abr@pve!abr", token_secret="s", ssh_key="k")
+
+        def api(*args, **kwargs):
+            made.append(kwargs)
+            return fake.api()
+
+        with patch.object(pve, "access_from_record", return_value=access), patch.object(pve, "PveApi", api):
+            self.assertEqual(pve.cluster_vms_named({"id": "inv"}, "WEB"), [{"vmid": "104", "node": "pve1"}])
+
+        self.assertEqual(made[0]["read_timeout"], pve.ROOM_READ_TIMEOUT_SECONDS)
+
+    def test_free_room_has_the_meaning_of_the_scan_figure(self):
+        _, room, drives = self.room(_room_api(), None)
+
+        self.assertEqual(room["lvm"], {"free": 1 * GIB, "type": "lvm"})
+        self.assertEqual(room["dir"]["free"], 60 * GIB)
+        self.assertEqual(room["thin"]["free"], 3 * GIB)
+        self.assertNotIn("nfs", room)
+        self.assertEqual(drives, {})
+
+    def test_a_new_vm_is_measured_on_the_node_it_goes_to(self):
+        fake = _room_api()
+
+        node, _, _ = self.room(fake, None)
+
+        self.assertEqual(node, "pve1")
+        self.assertEqual([request.url.path for request in fake.requests], ["/api2/json/nodes/pve1/storage"])
+
+    def test_a_vm_moved_since_the_backup_is_measured_on_the_node_it_runs_on_now_with_its_own_disks(self):
+        node, room, drives = self.room(_room_api("pve2", unused=False), "103")
+
+        self.assertEqual(node, "pve2")
+        self.assertEqual(drives, {"scsi0": "lvm", "scsi1": "thin", "scsi2": ""})
+        self.assertEqual(room["lvm"]["own"], 3 * GIB)
+        self.assertEqual(room["thin"]["own"], 8 * GIB)
+        self.assertEqual(room["dir"]["own"], 0)
+
+    def test_a_storage_holding_a_volume_of_the_vm_without_a_size_has_no_known_own_room(self):
+        _, room, _ = self.room(_room_api("pve2"), "103")
+
+        self.assertIsNone(room["lvm"]["own"])
+        self.assertEqual(room["thin"]["own"], 8 * GIB)
+
+    def test_a_cloud_init_drive_of_the_vm_leaves_its_storage_unknown_too(self):
+        fake = _room_api("pve2", unused=False)
+        fake.routes[("GET", "/nodes/pve2/qemu/103/config")]["data"]["ide2"] = "thin:vm-103-cloudinit,media=cdrom"
+
+        _, room, _ = self.room(fake, "103")
+
+        self.assertIsNone(room["thin"]["own"])
+        self.assertEqual(room["lvm"]["own"], 3 * GIB)
+
+    def test_each_own_volume_counts_up_to_the_largest_extent_it_may_take(self):
+        fake = _room_api("pve2", unused=False)
+        config = fake.routes[("GET", "/nodes/pve2/qemu/103/config")]["data"]
+        config["scsi0"] = "lvm:vm-103-disk-0,size=3073M"
+        config["efidisk0"] = "lvm:vm-103-disk-2,efitype=4m,size=528K"
+
+        _, room, _ = self.room(fake, "103")
+
+        self.assertEqual(room["lvm"]["own"], 3 * GIB + 256 * 1024 * 1024)
+
+    def test_a_drive_left_out_of_backups_or_of_another_vm_frees_nothing(self):
+        fake = _room_api("pve2", unused=False)
+        config = fake.routes[("GET", "/nodes/pve2/qemu/103/config")]["data"]
+        config["scsi3"] = "lvm:vm-103-disk-5,backup=0,size=50G"
+        config["scsi4"] = "lvm:vm-200-disk-0,size=20G"
+
+        _, room, drives = self.room(fake, "103")
+
+        self.assertEqual(room["lvm"]["own"], 3 * GIB)
+        self.assertEqual((drives["scsi3"], drives["scsi4"]), ("lvm", "lvm"))
+
+    def test_an_inactive_storage_is_left_to_the_storage_check(self):
+        fake = _room_api()
+        fake.routes[("GET", "/nodes/pve1/storage")]["data"].append(
+            {"storage": "off", "type": "lvm", "total": 0, "used": 0, "active": 0}
+        )
+
+        _, room, _ = self.room(fake, None)
+
+        self.assertNotIn("off", room)
+
+    def test_a_vm_with_snapshots_leaves_every_storage_unknown(self):
+        fake = _room_api("pve2", unused=False)
+        fake.routes[("GET", "/nodes/pve2/qemu/103/config")]["data"]["parent"] = "before-upgrade"
+
+        _, room, drives = self.room(fake, "103")
+
+        self.assertIsNone(room["lvm"]["own"])
+        self.assertIsNone(room["thin"]["own"])
+        self.assertEqual(drives["scsi0"], "lvm")
+
+    def test_a_vm_the_cluster_no_longer_has_is_measured_on_the_backup_node(self):
+        node, room, drives = self.room(_room_api(None), "103")
+
+        self.assertEqual((node, drives), ("pve1", {}))
+        self.assertNotIn("own", room["lvm"])
+
+    def test_an_unreachable_cluster_is_not_taken_for_a_missing_vm(self):
+        fake = _room_api()
+        fake.down = {"pve1"}
+
+        with self.assertRaises(PveApiError):
+            self.room(fake, "103")
+
+
+ROOM = {
+    "lvm": {"free": GIB // 2, "type": "lvm", "own": 3 * GIB},
+    "thin": {"free": GIB // 2, "type": "lvmthin", "own": 6 * GIB},
+}
+
+
+class RoomShortfallTests(unittest.TestCase):
+    def shortfalls(self, drives, disks, in_place=True):
+        return pve.room_shortfalls(drives, disks, ROOM, in_place=in_place)
+
+    def test_a_thick_storage_needs_the_full_disks_less_what_the_vm_frees_there(self):
+        disks = {"scsi0": {"capacity_bytes": 3 * GIB, "data_bytes": GIB}, "scsi1": {"capacity_bytes": GIB}}
+
+        short = self.shortfalls({"scsi0": "lvm", "scsi1": "lvm"}, disks)
+
+        self.assertEqual(
+            short,
+            [{"storage": "lvm", "required_bytes": 4 * GIB, "free_bytes": GIB // 2, "freed_bytes": 3 * GIB}],
+        )
+        self.assertEqual(self.shortfalls({"scsi0": "lvm"}, disks), [])
+
+    def test_a_storage_whose_own_room_is_unknown_is_not_refused_in_place(self):
+        room = {"lvm": {"free": 0, "type": "lvm", "own": None}}
+
+        self.assertEqual(pve.room_shortfalls({"scsi0": "lvm"}, {"scsi0": {"capacity_bytes": GIB}}, room, in_place=True), [])
+        self.assertEqual(
+            len(pve.room_shortfalls({"scsi0": "lvm"}, {"scsi0": {"capacity_bytes": GIB}}, room, in_place=False)), 1
+        )
+
+    def test_in_place_without_the_vms_configuration_nothing_is_refused(self):
+        room = {"lvm": {"free": 0, "type": "lvm"}}
+
+        self.assertEqual(pve.room_shortfalls({"scsi0": "lvm"}, {"scsi0": {"capacity_bytes": GIB}}, room, in_place=True), [])
+
+    def test_a_new_vm_frees_nothing(self):
+        short = self.shortfalls({"scsi0": "lvm"}, {"scsi0": {"capacity_bytes": GIB}}, in_place=False)
+
+        self.assertEqual(short[0]["freed_bytes"], 0)
+
+    def test_a_thin_storage_is_never_refused_however_little_room_it_shows(self):
+        disks = {"scsi0": {"capacity_bytes": 40 * GIB, "data_bytes": 8 * GIB}}
+
+        self.assertEqual(self.shortfalls({"scsi0": "thin"}, disks), [])
+        self.assertEqual(self.shortfalls({"scsi0": "thin"}, disks, in_place=False), [])
+
+    def test_a_physical_disk_an_unknown_storage_and_an_unknown_drive_take_no_room(self):
+        disks = {"scsi0": {"capacity_bytes": 100 * GIB}}
+
+        self.assertEqual(self.shortfalls({"scsi0": ""}, disks), [])
+        self.assertEqual(self.shortfalls({"scsi0": "nfs"}, disks), [])
+        self.assertEqual(self.shortfalls({"scsi9": "lvm"}, disks), [])
+
+    def test_the_refusal_names_the_storage_the_node_and_every_figure(self):
+        disks = {"scsi0": {"capacity_bytes": 4 * GIB}}
+
+        self.assertEqual(
+            pve.shortfall_text(self.shortfalls({"scsi0": "lvm"}, disks)[0], "n1"),
+            "Datastore 'lvm' on node n1 does not have enough free space for the disks that land on it: 4.00 GiB "
+            "required, 0.50 GiB free and 3.00 GiB that Proxmox VE frees when it removes the VM's own volumes there "
+            "before it writes the restored ones",
+        )
+        self.assertEqual(
+            pve.shortfall_text(self.shortfalls({"scsi0": "lvm"}, disks, False)[0], "n1"),
+            "Datastore 'lvm' on node n1 does not have enough free space for the disks that land on it: 4.00 GiB "
+            "required, 0.50 GiB free",
+        )
 
 
 if __name__ == "__main__":

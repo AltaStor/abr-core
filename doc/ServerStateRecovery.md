@@ -166,6 +166,29 @@ job, inventory and restore point.
 A server that could not start exits with a failure, so systemd starts it
 again after a delay. A MongoDB that was only late needs nothing more.
 
+The server tells systemd the state of its catalog database, which any user can
+read without signing in, as the appliance console does:
+
+```bash
+systemctl show -p StatusText --value altastor-backup-server
+```
+
+| Text | When |
+| --- | --- |
+| `Waiting for the catalog database` | the server starts, from its first moment, and waits for MongoDB |
+| `The catalog database is unavailable` | it gave up waiting or lost MongoDB while starting and exits, or MongoDB stopped answering while it runs |
+| `The catalog database is missing. Restore it` | it exits because the database is missing or empty, or holds the catalog of another server |
+| `The catalog marker of the server cannot be read` | it exits because `catalog-identity.json` cannot be read |
+| empty | the database answers |
+
+A running server asks the database every 10 seconds and gives up on an answer
+after 4 seconds, so a lost, hung or returned database shows within 15 seconds.
+systemd clears the text when it starts the server again; the new server sends
+its first text within a moment of its start. The texts are fixed and never
+carry the database address. The service needs `NotifyAccess=main` for systemd
+to take them; without `NOTIFY_SOCKET` (a server started by hand) nothing is
+sent.
+
 If MongoDB does not start or reports damage, stop the server, copy
 `/var/lib/mongodb` aside, run `mongod --repair` as the mongodb user and start
 again. If the database cannot be brought back, start the server once with an

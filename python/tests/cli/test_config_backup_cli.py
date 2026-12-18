@@ -6,13 +6,16 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from python.cli.parsing.parser_builder import AltaStorParserBuilder
 from python.cli.services.job_service import JobService
 from python.srv.core.mongo_db_wrapper import JOBS, REPOSITORIES
-from python.srv.services import rbac
+from python.srv.core.storage_tool import MetadataNotFound
+from python.srv.services import config_backups, rbac
 from python.tests.cli import test_rbac_cli
 
 FIRST_PASSWORD = "the first password"
@@ -79,6 +82,42 @@ class ConfigBackupJobCliTests(test_rbac_cli.CliApiCase):
 
         self.assertNotEqual(code, 0)
         self.assertIn("--set-password applies to config-backup jobs only", err)
+
+
+class ExportIntoARepositoryCliTests(test_rbac_cli.CliApiCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.addCleanup(REPOSITORIES.clear)
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        REPOSITORIES["r1"] = {"id": "r1", "name": "Main", "type": "local", "path": str(self.folder)}
+        self.enterContext(patch.object(config_backups, "save_metadata", self._save))
+        self.enterContext(patch.object(config_backups, "load_metadata_to_file", self._load))
+
+    def _save(self, _repository: dict, abr_path: str, name: str, text: str, **_kwargs: object) -> None:
+        (Path(abr_path) / f"{name}.abrm").write_text(text, encoding="utf-8")
+
+    def _load(self, _repository: dict, abr_path: str, name: str, target: Path, **_kwargs: object) -> None:
+        stored = Path(abr_path) / f"{name}.abrm"
+        if not stored.is_file():
+            raise MetadataNotFound(f"no metadata is stored under '{stored}'")
+        target.write_text(stored.read_text(encoding="utf-8"), encoding="utf-8")
+
+    def export(self) -> tuple[int, str, str]:
+        with patch.dict(os.environ, {"ABR_EXPORT_PASSWORD": FIRST_PASSWORD}):
+            return self.run_cli(rbac.ADMINISTRATOR, "system", "export", "--repo", "Main")
+
+    def test_an_export_that_narrowed_the_folder_warns_on_stderr_and_one_that_did_not_stays_quiet(self) -> None:
+        self.folder.chmod(0o755)
+
+        with self.assertLogs("python.srv.services.engine.repository_checks", "INFO"):
+            code, out, err = self.export()
+        again_code, _again_out, again_err = self.export()
+
+        self.assertEqual((code, again_code), (0, 0), err)
+        self.assertIn("Stored the configuration backup in repository Main", out)
+        self.assertIn(f"Warning: Repository path {self.folder} had mode 0755 and has 0750 now", err)
+        self.assertEqual(self.folder.stat().st_mode & 0o777, 0o750)
+        self.assertNotIn("Warning:", again_err)
 
 
 if __name__ == "__main__":

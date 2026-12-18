@@ -283,28 +283,40 @@ class DirectEsxiRegistrationTests(unittest.TestCase):
         refused = self._refused(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), vcenter)
 
         self.assertEqual((refused.status_code, refused.code), (409, "esx_host_in_cluster"))
-        self.assertEqual(refused.details, {"cluster": "cluster-a"})
-        self.assertIn("belongs to cluster 'cluster-a'", refused.message)
+        self.assertEqual(
+            refused.details,
+            {"cluster": "cluster-a", "management_server": VCENTER_ADDRESS, "vcenter_inventory": "managing-vcenter"},
+        )
+        self.assertIn(f"belongs to cluster 'cluster-a' of vCenter {VCENTER_ADDRESS}", refused.message)
+        self.assertIn("through inventory 'managing-vcenter'", refused.message)
         self.assertEqual(vcenter.asked, [("4c4c4544-host", PAYLOAD["address"])])
         self.assertEqual(list(HYPERVISORS), ["vc-1"])
 
-    def test_a_host_a_registered_vcenter_keeps_outside_any_cluster_is_registered(self) -> None:
+    def test_a_host_a_registered_vcenter_keeps_outside_any_cluster_is_refused_naming_that_vcenter(self) -> None:
         HYPERVISORS["vc-1"] = _vcenter_record()
         vcenter = _Endpoint("VirtualCenter")
 
-        with self._connect_to(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), vcenter):
-            created = engine_inventory_admin.create_inventory_record(dict(PAYLOAD))
+        refused = self._refused(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), vcenter)
 
-        self.assertEqual(created["status"], "available")
-        self.assertEqual(len(vcenter.asked), 1)
+        self.assertEqual((refused.status_code, refused.code), (409, "esx_host_managed_by_vcenter"))
+        self.assertEqual(refused.details, {"management_server": VCENTER_ADDRESS, "vcenter_inventory": "managing-vcenter"})
+        self.assertEqual(
+            refused.message,
+            f"This ESXi host is managed by vCenter {VCENTER_ADDRESS}; hosts managed by a vCenter are reached only "
+            "through it, so back up and restore its VMs through inventory 'managing-vcenter'. If that vCenter is down, "
+            "inventory add --bypass-vcenter (bypass_vcenter in the API) registers the host directly; that inventory "
+            "stays until it is removed.",
+        )
+        self.assertEqual(list(HYPERVISORS), ["vc-1"])
 
     def test_a_host_managed_by_a_vcenter_this_server_does_not_know_is_refused(self) -> None:
         refused = self._refused(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS))
 
-        self.assertEqual((refused.status_code, refused.code), (409, "esx_host_cluster_unknown"))
+        self.assertEqual((refused.status_code, refused.code), (409, "esx_host_managed_by_vcenter"))
         self.assertEqual(refused.details, {"management_server": VCENTER_ADDRESS})
-        self.assertIn(f"managed by vCenter {VCENTER_ADDRESS}, which is not registered", refused.message)
+        self.assertIn(f"managed by vCenter {VCENTER_ADDRESS}; hosts managed by a vCenter are reached only", refused.message)
         self.assertIn(f"register vCenter {VCENTER_ADDRESS} instead", refused.message)
+        self.assertNotIn("cluster", refused.message)
         self.assertEqual(list(HYPERVISORS), [])
 
     def test_a_host_whose_registered_vcenter_cannot_be_asked_is_refused_with_the_reason(self) -> None:
@@ -315,9 +327,13 @@ class DirectEsxiRegistrationTests(unittest.TestCase):
 
         refused = self._refused(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), vcenter)
 
-        self.assertEqual((refused.status_code, refused.code), (409, "esx_host_cluster_unknown"))
+        self.assertEqual((refused.status_code, refused.code), (409, "esx_host_managed_by_vcenter"))
         self.assertEqual(refused.details, {"management_server": VCENTER_ADDRESS, "vcenter_inventory": "managing-vcenter"})
-        self.assertIn("could not be asked whether the host belongs to a cluster: Cannot complete login", refused.message)
+        self.assertIn(
+            "Inventory 'managing-vcenter' could not be asked about this host just now: Cannot complete login due to an "
+            "incorrect user name or password.",
+            refused.message,
+        )
         self.assertEqual(list(HYPERVISORS), ["vc-1"])
 
     def test_the_managing_vcenter_is_found_by_the_address_its_name_resolves_to(self) -> None:
@@ -357,7 +373,7 @@ class DirectEsxiRegistrationTests(unittest.TestCase):
         with self._connect_to(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS)):
             result = engine_inventory_admin.test_inventory("inv-1")
 
-        self.assertEqual((result["status"], result["code"]), ("error", "esx_host_cluster_unknown"))
+        self.assertEqual((result["status"], result["code"]), ("error", "esx_host_managed_by_vcenter"))
         self.assertEqual(result["management_server"], VCENTER_ADDRESS)
         self.assertEqual(HYPERVISORS["inv-1"]["status"], "available")
 
@@ -379,7 +395,8 @@ class DirectEsxiRegistrationTests(unittest.TestCase):
 
         refused = self._refused(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), vcenter)
 
-        self.assertEqual((refused.status_code, refused.code), (409, "esx_host_cluster_unknown"))
+        self.assertEqual((refused.status_code, refused.code), (409, "esx_host_managed_by_vcenter"))
+        self.assertIn(f"managed by vCenter {VCENTER_ADDRESS}", refused.message)
         self.assertIn(f"{VCENTER_ADDRESS}:443 is not reachable from the backup server", refused.message)
         self.assertEqual(self.vcenter_probe.call_args.kwargs["timeout"], inventory_management.inventory_connect_timeout())
         self.assertEqual(list(HYPERVISORS), ["vc-1"])
@@ -390,7 +407,7 @@ class DirectEsxiRegistrationTests(unittest.TestCase):
 
         refused = self._refused(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), vcenter)
 
-        self.assertEqual((refused.status_code, refused.code), (409, "esx_host_cluster_unknown"))
+        self.assertEqual((refused.status_code, refused.code), (409, "esx_host_managed_by_vcenter"))
         self.assertIn(f"it does not list ESXi host {PAYLOAD['address']}", refused.message)
         self.assertEqual(list(HYPERVISORS), ["vc-1"])
 
@@ -404,7 +421,78 @@ class DirectEsxiRegistrationTests(unittest.TestCase):
 
         self.assertEqual(edited["status"], "available")
         self.assertIsNone(edited["status_error"])
-        self.assertTrue(any(f"managed by vCenter {VCENTER_ADDRESS}, which is not registered" in line for line in logs.output))
+        self.assertTrue(any(f"managed by vCenter {VCENTER_ADDRESS}; hosts managed" in line for line in logs.output))
+
+    def test_inventory_test_of_a_host_its_registered_vcenter_keeps_outside_a_cluster_answers_as_add_and_keeps_it(self) -> None:
+        HYPERVISORS["vc-1"] = _vcenter_record()
+        HYPERVISORS["inv-1"] = {**_record(), "status": "available"}
+
+        with self._connect_to(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), _Endpoint("VirtualCenter")):
+            result = engine_inventory_admin.test_inventory("inv-1")
+
+        self.assertEqual((result["status"], result["code"]), ("error", "esx_host_managed_by_vcenter"))
+        self.assertEqual(result["vcenter_inventory"], "managing-vcenter")
+        self.assertEqual(HYPERVISORS["inv-1"]["status"], "available")
+
+    def test_bypass_vcenter_registers_a_managed_host_with_a_warning(self) -> None:
+        self.vcenter_probe.side_effect = TimeoutError("timed out")
+        HYPERVISORS["vc-1"] = _vcenter_record()
+
+        with self._connect_to(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), _Endpoint("VirtualCenter")):
+            created = engine_inventory_admin.create_inventory_record({**PAYLOAD, "bypass_vcenter": True})
+
+        self.assertEqual(created["status"], "available")
+        self.assertEqual(
+            created["warnings"],
+            [
+                (
+                    f"This ESXi host is managed by vCenter {VCENTER_ADDRESS} and is reached directly only because "
+                    f"--bypass-vcenter was given; remove this inventory once vCenter {VCENTER_ADDRESS} is back: until "
+                    "then its VMs are listed twice, and a backup through it is refused while that vCenter answers and "
+                    "keeps the host in a cluster."
+                )
+            ],
+        )
+        metadata = HYPERVISORS[created["id"]]["metadata"]
+        self.assertEqual((metadata["bypass_vcenter"], metadata["managed_by_vcenter"]), (True, VCENTER_ADDRESS))
+        self.assertFalse(self.vcenter_probe.called)
+
+    def test_bypass_vcenter_also_takes_a_clustered_host(self) -> None:
+        HYPERVISORS["vc-1"] = _vcenter_record()
+        vcenter = _Endpoint("VirtualCenter", clusters_by_uuid={"4c4c4544-host": "cluster-a"})
+
+        with self._connect_to(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS), vcenter):
+            created = engine_inventory_admin.create_inventory_record({**PAYLOAD, "bypass_vcenter": True})
+
+        self.assertIn(created["id"], HYPERVISORS)
+        self.assertEqual(vcenter.asked, [])
+
+    def test_a_bypassed_inventory_tests_as_connected_with_the_warning(self) -> None:
+        HYPERVISORS["inv-1"] = _record()
+        HYPERVISORS["inv-1"]["metadata"]["bypass_vcenter"] = True
+
+        with self._connect_to(_Endpoint("HostAgent", management_server=VCENTER_ADDRESS)):
+            result = engine_inventory_admin.test_inventory("inv-1")
+
+        self.assertEqual((result["status"], result["message"]), ("success", "Connection successful"))
+        self.assertIn(f"managed by vCenter {VCENTER_ADDRESS}", result["warnings"][0])
+        self.assertNotIn("cluster_name", HYPERVISORS["inv-1"]["metadata"])
+
+    def test_bypass_vcenter_on_a_standalone_host_is_dropped_without_a_word(self) -> None:
+        with self._connect_to(_Endpoint("HostAgent")):
+            created = engine_inventory_admin.create_inventory_record({**PAYLOAD, "bypass_vcenter": True})
+
+        self.assertNotIn("warnings", created)
+        self.assertNotIn("bypass_vcenter", HYPERVISORS[created["id"]]["metadata"])
+
+    def test_bypass_vcenter_is_refused_for_another_platform(self) -> None:
+        with self.assertRaises(ApiError) as caught:
+            engine_inventory_admin.create_inventory_record(
+                {"name": "hv", "type": "hyper-v", "address": "192.0.2.30", "username": "u", "password": "p", "bypass_vcenter": True}
+            )
+
+        self.assertEqual((caught.exception.status_code, caught.exception.code), (422, "invalid_inventory"))
+        self.assertIn("--bypass-vcenter", caught.exception.message)
 
 
 class RegistrationCheckShapeTests(unittest.TestCase):

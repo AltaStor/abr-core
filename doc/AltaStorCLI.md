@@ -366,7 +366,8 @@ only thing keeping other accounts on the host away from the backup data. Restric
 it to 750, the mode the product uses for its own storage, and add it again. 
 A local folder that the group may write into or others may reach, such as one of mode 
 755, is narrowed to 750 by repo add, repo edit, repo verify, repo rescan and a 
-configuration backup, which say so: abr-vmdk-tool opens no other. A folder the server 
+configuration backup, which say so (system export --repo on stderr, a config-backup 
+job in its session's warnings): abr-vmdk-tool opens no other. A folder the server 
 may not change is kept, with a warning that names the chmod. The folder of an smb 
 repository that an admin shares by hand keeps the group's write, with that warning. 
 abr-vmdk-tool reads a backup only from a folder of mode 0750 or stricter (no write for 
@@ -551,7 +552,7 @@ abr inventory add
 
 Description: Register a new virtualization inventory source. 
 
-abr inventory add --name <name> --type <vsphere|hyper-v|proxmox-ve|xcp-ng> --address <host/ip> [--port <int>] [--protocol <https|http>] [--username <user>] [--password [<pass>]] [--token [<token>]] [--insecure] [--api <vddk|soap>] [--vddk-lib <path|librevddk>] 
+abr inventory add --name <name> --type <vsphere|hyper-v|proxmox-ve|xcp-ng> --address <host/ip> [--port <int>] [--protocol <https|http>] [--username <user>] [--password [<pass>]] [--token [<token>]] [--insecure] [--api <vddk|soap>] [--vddk-lib <path|librevddk>] [--bypass-vcenter] 
 
 The password comes from ABR_INVENTORY_PASSWORD and the token from ABR_INVENTORY_TOKEN, or the password is asked for interactively. A value typed after --password or --token is still accepted, but every local user can read it (ps, /proc) while the command runs, and it stays in the shell history. 
 
@@ -642,28 +643,39 @@ Over soap:
 - a replication rebuilds the replica from each new restore point (SOAP cannot
   write into a disk that has a snapshot), and its session says so.
 
-A vsphere inventory can be a vCenter Server or a standalone ESXi host. When an
-ESXi host is also managed by a vCenter, register the vCenter instead: through a
-direct host connection the server cannot stop that vCenter's Storage vMotion and
-DRS from moving the VM while its disks are being read.
+A vsphere inventory can be a vCenter Server or a standalone ESXi host. An ESXi
+host that a vCenter manages is reached only through that vCenter, in a cluster
+or not and whether that vCenter is registered here or not: through a direct
+host connection the server cannot stop vMotion, Storage vMotion and DRS from
+moving a VM while its disks are being read, and the host's VMs would be listed
+twice. The host itself reports the vCenter that manages it.
 
-An ESXi host that belongs to a cluster is refused: inventory add answers 409
-esx_host_in_cluster and names the cluster in error.details.cluster, inventory
-test reports the same code, and inventory test and inventory edit mark an
-inventory of such a host unavailable. A host does not know its own cluster, so
-the server asks the vCenter that manages it (the address the host reports as
-its management server), which has to be registered here as an inventory. When
-it is not, cannot be reached, refuses the login, or does not list the host to
-the account registered for it, the host is refused with
-esx_host_cluster_unknown, whose error.details.management_server is that
-vCenter's address and whose message says why it could not be asked. A host its
-vCenter keeps outside any cluster is registered as before. For an ESXi
-inventory added earlier, inventory test reports esx_host_cluster_unknown but
-leaves the inventory's status as it was, and inventory edit saves the change
-and writes the reason to the server log. A backup through such an inventory is
-refused before its snapshot when that vCenter says the host is in a cluster;
-when the vCenter cannot be asked, the backup goes on and the server log says
-why.
+inventory add refuses such a host with 409 esx_host_managed_by_vcenter: the
+message names the vCenter, error.details.management_server is its address, and
+when it is registered here error.details.vcenter_inventory names its inventory
+(and the message says why it could not be asked about the host, when it could
+not). A host keeps the address of the vCenter it was last managed by, so a host
+taken over from a vCenter that no longer exists is refused the same way until
+that vCenter releases it; --bypass-vcenter registers it meanwhile.
+When that vCenter is registered and answers and keeps the host in a cluster,
+the refusal is esx_host_in_cluster instead, with the cluster in
+error.details.cluster. inventory test of an ESXi inventory added earlier
+answers with the same code; it marks the inventory unavailable only for a
+clustered host and otherwise leaves its status as it was, and inventory edit
+saves the change and writes the reason to the server log. A backup through
+such an inventory is refused before its snapshot when that vCenter says the
+host is in a cluster; when the vCenter cannot be asked, the backup goes on and
+the server log says why.
+
+--bypass-vcenter (bypass_vcenter in the API) is for disaster recovery, when the
+vCenter that manages a host is down: inventory add then registers the host
+directly, in a cluster or not, and answers with a warning that names the
+vCenter and asks to remove the inventory once it is back; inventory test gives
+that warning too. The server does not check that the vCenter is down, and
+nothing removes the inventory for you: while it stays the host's VMs are listed
+twice, and once the vCenter answers again a backup through it is refused when
+the host is in a cluster. It takes a vsphere inventory only and is dropped for
+a vCenter and for a host no vCenter manages.
 
 abr inventory list 
 
@@ -905,6 +917,8 @@ abr job edit --name <name> [--vm <vm> ... | --vms "<vm1,vm2,...>"] [--repository
 
 --time, --days, --day-of-month or --every without --schedule change the job's regular schedule and keep its type, as --active-full-time and the other full schedule details do for their schedule; a detail the type does not take is refused ("Daily schedules do not accept --days"), and a job without a regular schedule needs --schedule first. job create has no type to keep, so it refuses schedule details without their type.
 
+--inventory moves a backup job to another inventory. With --vm or --vms the job backs up those VMs of the new inventory; without them it keeps its VMs by their current names: each must be one VM of that name in the new inventory (when the name is there twice, the one with the job's VM ID), or the edit is refused (422 vm_not_in_inventory), naming the VMs it cannot find there and leaving the job as it was. --inventory with the job's own inventory changes nothing.
+
 A backup copy job takes the options of job create-backup-copy as well: --mode, --source-job, --source-job-id, --source-repo, --source-repo-id (each replaces that list; none empties it), --run-after-job (none clears it), --copy-window (replaces the rules; none means any time), --retry-count, --retry-interval and --all-vms (copy every VM of the sources again). They are refused on a backup job, and --inventory, --on-quiesce-failure and --guest-consistency on a backup copy job, with the reason. 
 
 A replication job takes the options of job create-replication. Until its replica is created all of them may change. Once it exists, the job's name, description, schedule, --enabled/--disabled, --run-after-source and --replica-name may still change; the source job and VM, the target environment, host, datastore, network mapping and start restore point are refused with 422 replication_setting_locked ("Cannot be changed after the replica is created. Create a new Replication Job instead."), while giving the value they already have passes. A new --replica-name renames the replica VM on the next run (abr job info shows it as pending_rename until then; on VMware the VM's folder keeps its old name); it is refused when a VM of that name is already on the target, and when such a VM appears before the run, the run keeps the old name, warns, and tries again next time. 
@@ -1027,6 +1041,7 @@ Behavior:
 • Without the recycle bin, or for a chain already in it, this command physically and permanently deletes data blocks from the storage.
 • Interrupted delete: each restore point is marked deleting before its data is removed, newest first, so a delete (or a retention pass) cut short by a server crash never leaves a half-removed point offered for restore. Such a point stays deleting, abr backup verify skips it with a warning, and the server finishes removing it on its own when it starts again (and every BACKUPSERVER_DELETE_RETRY_SECONDS after). The older points the delete had not reached yet are left as they were; run abr backup delete again to remove them.
 • S3 Object Lock: restore points whose data the lock still holds, and the older points they need to restore, are not deleted yet. They are marked for deletion (status deleting) and the server removes them by itself once the lock expires, whether or not their job still exists or runs (it tries every BACKUPSERVER_DELETE_RETRY_SECONDS, 900 s by default). The command says how many were kept and until when, and exits non-zero since the chain is not gone yet. Until then they cannot be restored, and no job builds on them, merges them, copies them or extends their lock; abr backup list shows "N point(s) deleting after <date>" in STATUS, and abr backup info shows pending_deletion and each point's status. Running abr backup delete again tries the storage again at once. 
+• Storage that refuses the delete: when an S3 repository refuses to delete a restore point's data for any other reason (an access key the storage no longer knows, a secret key that does not belong to it, a key that may not delete objects, a storage that does not answer), the delete fails and names the cause as abr repo verify does, for example "does not know the access key ... Check the access key" or "needs permission to delete objects (s3:DeleteObject)". The data stays in the bucket, and that point and the older points it needs to restore stay in the catalog marked for deletion (status deleting), as under Object Lock: they cannot be restored, and the job's next run starts a new chain. The result lists them in refused_restore_point_ids and pending_deletion_restore_point_ids, and the command exits non-zero. The server tries the storage again every BACKUPSERVER_DELETE_RETRY_SECONDS (900 s by default) and removes them once it accepts; running abr backup delete again after fixing the key (abr repo edit) removes them at once. Only data outside the repository's own folder is still left untouched with the catalog entry removed.
  
 
 abr backup undelete 
@@ -1120,13 +1135,13 @@ abr restore start
 
 Description: Start a full VM restore workflow from a selected restore point or backup chain. When vCenter reports that it could not create the restore's VM but the host makes it after all, the restore waits up to 60 seconds for a VM with that name, on the target host and with the restore's annotation, removes it and says so in the session; one it cannot remove leaves a restore_vm_left warning that names it. A restore onto a new VM name that another restore in the same inventory is still restoring onto (queued or running) is refused at start (409 restore_target_busy, which names that session); two restores that reach vCenter at the same moment with one name create the VM once, and the other fails without touching it. 
 
-abr restore start --restore-point <id> --target-inventory <name> --target-host <host-or-id> --datastore <name-or-id> --new-name <name> [--network-map <src=dst>] [--nic-network <adapter=dst>] [--datastore-map <src=dst>] [--disk-datastore <disk=dst>] [--power-on] [--preserve-mac] [--wait] 
+abr restore start --restore-point <id> --target-inventory <name> --target-host <host-or-id> --datastore <name-or-id> --new-name <name> [--network-map <src=dst>] [--nic-network <adapter=dst>] [--datastore-map <src=dst>] [--disk-datastore <disk=dst>] [--power-on] [--preserve-mac] [--disconnect-nics] [--wait] 
 
 Alternate source resolution:
-abr restore start --backup <backup-id> [--vm <name-or-id>] --target-inventory <name> --target-host <host-or-id> --datastore <name-or-id> --new-name <name> [--network-map <src=dst>] [--nic-network <adapter=dst>] [--datastore-map <src=dst>] [--disk-datastore <disk=dst>] [--power-on] [--preserve-mac] [--wait] 
+abr restore start --backup <backup-id> [--vm <name-or-id>] --target-inventory <name> --target-host <host-or-id> --datastore <name-or-id> --new-name <name> [--network-map <src=dst>] [--nic-network <adapter=dst>] [--datastore-map <src=dst>] [--disk-datastore <disk=dst>] [--power-on] [--preserve-mac] [--disconnect-nics] [--wait] 
 
 Legacy compatibility:
-abr restore start --point-id <id> [--name <new-name>] [--target-inventory <name>] [--target-host <host>] [--target-datastore <name>] [--network-map <src=dst>] [--nic-network <adapter=dst>] [--datastore-map <src=dst>] [--disk-datastore <disk=dst>] [--repo <name>] [--power-on] [--preserve-mac] [--in-place] [--force] [--wait] 
+abr restore start --point-id <id> [--name <new-name>] [--target-inventory <name>] [--target-host <host>] [--target-datastore <name>] [--network-map <src=dst>] [--nic-network <adapter=dst>] [--datastore-map <src=dst>] [--disk-datastore <disk=dst>] [--repo <name>] [--power-on] [--preserve-mac] [--disconnect-nics] [--in-place] [--force] [--wait] 
 
 VMware restore points:
 A VMware restore point records, for each network adapter, its model (VMXNET3, E1000E, E1000, VMXNET2, VMXNET, PCNet32, SR-IOV, PVRDMA), its MAC address and its address type, and for the VM its cores per socket (and on vSphere 8 whether they are chosen automatically) and whether it has a vTPM. abr restore context --output json shows them: model, mac_address and mac_address_source (restore_point, or inventory for a point made before MAC addresses were recorded) on each adapter of source_vm.nics, cores_per_socket and tpm_enabled on source_vm, and supports_preserve_mac with preserve_mac_unavailable_reason under capabilities.
@@ -1161,9 +1176,11 @@ Requires that the backup captured the VM's original host and datastore -- if the
  
 2. Out-of-Place / Advanced DR (Restore as a new VM on another host) 
 Description: A duplicate VM is deployed on a secondary host or recovery site for testing or disaster recovery. The new name may contain spaces ("SQL 01 DR"); on vSphere the VM and all its disks go into one datastore folder named after it with dashes for the spaces ([DR-SSD] SQL-01-DR/), and a name whose VM or datastore folder already exists is refused before anything is made. 
-Syntax: abr restore start --restore-point <id> --new-name <new-name> --target-inventory <name> --target-host <host> --datastore <name> [--network-map <src=dst>] [--nic-network <adapter=dst>] [--datastore-map <src=dst>] [--disk-datastore <disk=dst>] [--power-on] 
+Syntax: abr restore start --restore-point <id> --new-name <new-name> --target-inventory <name> --target-host <host> --datastore <name> [--network-map <src=dst>] [--nic-network <adapter=dst>] [--datastore-map <src=dst>] [--disk-datastore <disk=dst>] [--power-on] [--disconnect-nics] 
 Example: abr restore start --restore-point rp-2026-05-16-0200-f1 --new-name VM-SQL-01-DR --target-inventory DR-Inventory --target-host esxi-dr-01.company.local --datastore DR-SSD --network-map Production=DR-Network --datastore-map SATA-BULK=DR-SATA --power-on 
 Example (one disk and one adapter placed on their own): abr restore start --restore-point rp-2026-05-16-0200-f1 --new-name VM-SQL-01-DR --target-inventory DR-Inventory --target-host esxi-dr-01.company.local --datastore DR-SSD --disk-datastore "Hard disk 2=DR-SATA" --nic-network "Network adapter 2=DR-DMZ" --power-on 
+
+--disconnect-nics leaves the restored VM's network adapters disconnected (connect_nics: false in the API), for a copy restored beside a source VM that still runs: the copy gets new MAC addresses, but its guest keeps the source's IP settings. A VMware adapter keeps its network but does not connect, now or at power-on; a Hyper-V adapter gets no virtual switch; a Proxmox VE adapter keeps its bridge with its link down. Connect them by hand once the guest's addresses are changed. It is for a restore as a new VM; with --in-place the CLI refuses it.
 
 Windows guests: a VM restored to a new location is a new machine to Windows, so with its default SAN policy (OfflineShared) it brings the system disk up but leaves the data disks Offline in Disk Management. The data is there; bring the disks online in the guest with PowerShell: Get-Disk | Where-Object IsOffline | Set-Disk -IsOffline $false (and Set-Disk -IsReadOnly $false for a disk that comes up read-only), or set the policy in the source VM beforehand, so later restores come up online: diskpart, then san policy=OnlineAll. 
 

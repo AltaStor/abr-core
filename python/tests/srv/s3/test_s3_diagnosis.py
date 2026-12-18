@@ -19,10 +19,12 @@ from python.srv.core.s3_diagnosis import (
     REGION,
     S3Failure,
     S3Reply,
+    describe_delete_failure,
     describe_probe_failure,
     describe_s3_failure,
     signed_list_request,
     tool_detail,
+    without_create_hint,
 )
 from python.srv.core.storage_tool import ProbeStepError, StorageToolError
 
@@ -133,6 +135,54 @@ class ToolTextTests(unittest.TestCase):
 
         self.assertEqual(failure.check, CONNECTIVITY)
         self.assertIn("Timeout was reached", failure.message)
+
+
+class CreateHintTests(unittest.TestCase):
+    def test_the_tools_advice_to_create_the_bucket_is_taken_out_and_the_rest_kept(self):
+        self.assertEqual(
+            without_create_hint(
+                "S3 bucket 'b' is not accessible at endpoint http://s3:9000: No response body.. Create the bucket or "
+                "enable bucket auto-creation.; Failed to initialize backup manager!"
+            ),
+            "S3 bucket 'b' is not accessible at endpoint http://s3:9000: No response body.; Failed to initialize backup "
+            "manager!",
+        )
+        self.assertEqual(without_create_hint("curlCode: 7, Couldn't connect to server"), "curlCode: 7, Couldn't connect to server")
+        self.assertEqual(without_create_hint(None), "")
+
+
+class DeleteFailureTests(unittest.TestCase):
+    DENIED = (
+        "deleteObject: AccessDenied: User: k is not authorized to perform: s3:DeleteObject\n"
+        "deleteObject: AccessDenied: User: k is not authorized to perform: s3:DeleteObject on scsi0.abri\n"
+        "failed to remove backup 'scsi0'"
+    )
+
+    def _with_reply(self, text, reply) -> S3Failure:
+        with patch.object(s3_diagnosis, "ask_bucket", return_value=reply):
+            return describe_delete_failure(CONFIG, text)
+
+    def test_a_denied_delete_from_a_bucket_the_key_may_list_names_the_delete_permission(self) -> None:
+        failure = self._with_reply(self.DENIED, S3Reply(200, "", "", ""))
+
+        self.assertEqual(failure.check, DELETE_PERMISSION)
+        self.assertIn("may use S3 bucket 'backups' but not delete from it", failure.message)
+        self.assertIn("not delete from it: deleteObject: AccessDenied: User: k is not authorized to perform: s3:DeleteObject. ", failure.message)
+        self.assertNotIn("scsi0", failure.message)
+        self.assertNotIn("--create-bucket", failure.message)
+
+    def test_a_denied_delete_from_a_bucket_the_key_may_not_list_stays_a_bucket_access_refusal(self) -> None:
+        for reply in (S3Reply(403, "AccessDenied", "Access Denied", ""), None):
+            with self.subTest(reply=reply):
+                self.assertEqual(self._with_reply(self.DENIED, reply).check, BUCKET_ACCESS)
+
+    def test_a_refused_key_and_a_lock_are_described_as_before(self) -> None:
+        refused = self._with_reply(NO_BODY, S3Reply(403, "InvalidAccessKeyId", "", ""))
+        locked = self._with_reply("deleteObject: AccessDenied: object is WORM protected", S3Reply(200, "", "", ""))
+
+        self.assertEqual(refused.check, CREDENTIALS)
+        self.assertIn("does not know the access key 'PLACEHOLDERKEY'", refused.message)
+        self.assertEqual(locked.check, BUCKET_ACCESS)
 
 
 class ServerAnswerTests(unittest.TestCase):

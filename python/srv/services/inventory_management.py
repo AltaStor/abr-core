@@ -21,7 +21,7 @@ from python.srv.plugins.hyperv import (
 )
 from python.srv.plugins.hyperv.hyperv import DEFAULT_WINRM_PROTOCOL, WINRM_PORTS, winrm_protocol, with_protocol
 from python.srv.plugins.pve import inventory as pve_inventory
-from python.srv.plugins.vcenter.host_cluster import EsxHostInClusterError, direct_host_cluster
+from python.srv.plugins.vcenter.host_cluster import EsxHostInClusterError, direct_host_refusal
 from python.srv.services.discovery import (
     build_hyperv_resources,
     build_pve_resources,
@@ -142,7 +142,7 @@ class InventoryProvider(ABC):
 
 
 class VsphereInventoryProvider(InventoryProvider):
-    def test_connection(self, record: dict[str, Any]) -> None:
+    def test_connection(self, record: dict[str, Any]) -> dict[str, Any] | None:
         metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
         credentials = _credentials_from_record(record)
         host = metadata.get("host")
@@ -162,12 +162,14 @@ class VsphereInventoryProvider(InventoryProvider):
 
         try:
             with VCenterNode(str(host), str(username), str(password), port=port, verify_ssl=verify_ssl) as node:
-                # Reject a standalone ESXi host that has been added to a cluster:
-                # it must be backed up through its managing vCenter, not directly.
                 if node.get_service_type() == "HostAgent":
-                    cluster_name = direct_host_cluster(node, record, connect=VCenterNode, inventories=catalog_records(HYPERVISORS))
-                    if cluster_name:
-                        raise EsxHostInClusterError(cluster_name)
+                    refusal, management_server = direct_host_refusal(
+                        node, record, connect=VCenterNode, inventories=catalog_records(HYPERVISORS)
+                    )
+                    if refusal is not None:
+                        raise refusal
+                    if management_server:
+                        return {"managed_by": management_server}
         except (EsxHostInClusterError, StoredCredentialUnreadable):
             raise
         except Exception as exc:
@@ -499,14 +501,15 @@ def assert_inventory_registrable(record: dict[str, Any]) -> dict[str, Any]:
         )
     provider = InventoryProviderRegistry.resolve(record)
     try:
-        provider.test_connection(record)
+        found = provider.test_connection(record)
     except EsxHostInClusterError:
         raise
     except Exception as exc:
         raise _connection_failure(
             exc, host, port, verify_ssl=bool(metadata.get("verify_ssl", True))
         ) from exc
-    return {"identity": {}}
+    managed_by = str((found or {}).get("managed_by") or "")
+    return {"identity": {}, **({"managed_by": managed_by} if managed_by else {})}
 
 
 def assert_hyperv_identity_is_new(record: dict[str, Any], identity: dict[str, Any]) -> None:

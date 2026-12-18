@@ -558,6 +558,8 @@ def build_pve_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
                     "tags": vm.get("tags"),
                     "pool": vm.get("pool"),
                     "guest_agent": vm.get("guest_agent"),
+                    "cdrom_drives": vm.get("cdrom_drives"),
+                    "unused_volumes": vm.get("unused_volumes"),
                     "config_digest": vm.get("config_digest"),
                 },
             }

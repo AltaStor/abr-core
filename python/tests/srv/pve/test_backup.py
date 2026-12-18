@@ -15,6 +15,7 @@ from python.srv.core.mongo_db_wrapper import (
     HYPERVISORS,
     RESOURCES_BY_HV,
 )
+from python.srv.core.s3_diagnosis import S3Reply
 from python.srv.core.task_executor import TaskStopRequested
 from python.srv.plugins.pve import pve_backup
 from python.srv.plugins.pve.node_helper import NodeHelperError, NodeHelperUnsupported
@@ -704,6 +705,7 @@ class FakeCluster:
         self.task_logs: dict[str, list[str]] = {}
         self.storages: list[dict] = [{"storage": "local-lvm", "active": 1}]
         self.storage_configs: list[dict] = []
+        self.cluster_name: str | None = "pve-lab"
 
     def vm_state(self, node, vmid):
         return self.state
@@ -727,7 +729,7 @@ class FakeCluster:
         return self.shell_
 
     def get_service_type(self):
-        return "cluster"
+        return "cluster" if self.cluster_name else "node"
 
 
 class SessionTests(unittest.TestCase):
@@ -760,6 +762,14 @@ class SessionTests(unittest.TestCase):
             ("list_disk_tool_backups", lambda *args, **kw: set()),
         ):
             self.enterContext(patch.object(pve_backup, target, value))
+        self.asked_bucket: list[dict] = []
+        self.bucket_reply: S3Reply | None = None
+        self.enterContext(
+            patch(
+                "python.srv.core.s3_diagnosis.ask_bucket",
+                lambda config: self.asked_bucket.append(config) or self.bucket_reply,
+            )
+        )
         # The manifest goes into the repository through the disk tool, which these tests stand in for
         self.saved_manifests: list[tuple] = []
         self.enterContext(
@@ -880,6 +890,99 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(cluster.api.started, [])
         self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
         self.assertEqual(len(self.discarded), 1)
+
+    def test_a_key_the_s3_storage_refuses_is_named_with_the_fix_and_no_cleanup_of_what_was_never_written(self):
+        cluster = self._full_cluster()
+        cluster.shell_.unreachable = (
+            "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: No response body.. Create the "
+            "bucket or enable bucket auto-creation.; Failed to initialize backup manager!; failed to initialize 's3' "
+            "backup storage at 'backups'"
+        )
+        self.bucket_reply = S3Reply(403, "InvalidAccessKeyId", "Your account is disabled; please contact your administrator.", "")
+
+        def unreadable(*args, **kwargs):
+            raise pve_backup.StorageToolError("InvalidAccessKeyId")
+
+        with (
+            patch.object(pve_backup, "list_disk_tool_backups", unreadable),
+            self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING") as logs,
+            self.assertRaises(PveBackupError) as raised,
+        ):
+            self.run_session(cluster)
+
+        self.assertEqual(
+            str(raised.exception),
+            "Node node1 cannot use repository S3: The S3 server at http://s3.example.com:9000/ does not know the access "
+            "key 'abr-dev'. Check the access key. If the key was changed on the S3 server, give the repository the "
+            'current one: abr repo edit --name "S3" --access-key <key> --secret-key',
+        )
+        self.assertEqual(self.asked_bucket[0]["secret_key"], "s3-secret")
+        self.assertIn("No response body", "\n".join(logs.output))
+        self.assertEqual(cluster.api.started, [])
+        self.assertEqual(self.discarded[0][2], [])
+
+    def test_a_wrong_secret_key_and_a_bucket_the_key_may_not_use_are_named_as_repo_verify_names_them(self):
+        for reply, expected in (
+            (
+                S3Reply(403, "SignatureDoesNotMatch", "The request signature we calculated does not match", ""),
+                (
+                    "Node node1 cannot use repository S3: The S3 server at http://s3.example.com:9000/ rejected the "
+                    "request signature: the secret key does not belong to the access key 'abr-dev'. Check the secret "
+                    'key. If the key was changed on the S3 server, give the repository the current one: abr repo edit '
+                    '--name "S3" --access-key <key> --secret-key'
+                ),
+            ),
+            (
+                S3Reply(403, "AccessDenied", "Access Denied.", ""),
+                (
+                    "Node node1 cannot use repository S3: The S3 server at http://s3.example.com:9000/ denied the "
+                    "access key 'abr-dev' access to bucket 'backups'"
+                ),
+            ),
+            (
+                S3Reply(404, "NoSuchBucket", "The specified bucket does not exist", ""),
+                "Node node1 cannot use repository S3: S3 bucket 'backups' does not exist at http://s3.example.com:9000/",
+            ),
+        ):
+            with self.subTest(code=reply.code):
+                cluster = self._full_cluster()
+                cluster.shell_.unreachable = (
+                    "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: No response body.. "
+                    "Create the bucket or enable bucket auto-creation."
+                )
+                self.bucket_reply = reply
+                with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING"), self.assertRaises(PveBackupError) as raised:
+                    self.run_session(cluster)
+                self.assertTrue(str(raised.exception).startswith(expected), str(raised.exception))
+                self.assertNotIn("Create the bucket or enable", str(raised.exception))
+
+    def test_a_node_the_s3_storage_does_not_answer_is_named_as_before_without_asking_the_storage(self):
+        cluster = self._full_cluster()
+        cluster.shell_.unreachable = (
+            "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: curlCode: 28, Timeout was "
+            "reached. Create the bucket or enable bucket auto-creation."
+        )
+        with self.assertRaises(PveBackupError) as raised:
+            self.run_session(cluster)
+        self.assertEqual(
+            str(raised.exception),
+            "Node node1 cannot reach repository S3: S3 bucket 'backups' is not accessible at endpoint "
+            "http://s3.example.com:9000: curlCode: 28, Timeout was reached.",
+        )
+        self.assertEqual(self.asked_bucket, [])
+
+    def test_a_storage_the_server_uses_keeps_what_the_node_got(self):
+        cluster = self._full_cluster()
+        cluster.shell_.unreachable = "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: No response body."
+        self.bucket_reply = S3Reply(200, "", "", "us-east-1")
+        with self.assertRaises(PveBackupError) as raised:
+            self.run_session(cluster)
+        self.assertEqual(
+            str(raised.exception),
+            "Node node1 cannot reach repository S3: S3 bucket 'backups' is not accessible at endpoint "
+            "http://s3.example.com:9000: No response body.",
+        )
+        self.assertEqual(len(self.asked_bucket), 1)
 
     def test_a_helper_too_old_to_check_lets_the_backup_go_on_with_a_warning(self):
         cluster = self._full_cluster()
@@ -1296,6 +1399,58 @@ class SessionTests(unittest.TestCase):
         with self.assertRaisesRegex(PveBackupError, "Fleecing storage local-lvm has 1.0 GiB free"):
             self.run_session(cluster)
         self.assertEqual(cluster.api.started, [])
+
+    def _with_object_lock(self, lock_days: int) -> dict:
+        locked = {**S3, "metadata": {"s3": {**S3["metadata"]["s3"], "immutability": {"mode": "governance", "retention_days": 7}}}}
+        plan = {"lock_days": lock_days, "expires_at": "2027-01-19T00:00:00+00:00"}
+        self.enterContext(patch.object(pve_backup, "_resolve_repository", lambda task: locked))
+        self.enterContext(patch.dict(pve_backup.REPOSITORIES, {"repo-s3": locked}))
+        self.enterContext(patch.object(pve_backup, "_resolve_immutability_plan", lambda task, repository: dict(plan)))
+        return plan
+
+    def _messages(self) -> list[str]:
+        return [str(update.get("message")) for update in self.progress if update.get("message")]
+
+    def test_a_backup_into_an_object_lock_repository_says_until_when_it_is_held(self):
+        plan = self._with_object_lock(8)
+        with self.assertLogs(pve_backup.logger, "INFO") as logs:
+            outcome = self.run_session(self._full_cluster())
+
+        line = "Object Lock (governance) holds this backup for 8 day(s), until 2027-01-19T00:00:00+00:00; it cannot be deleted before then"
+        messages = self._messages()
+        self.assertIn(line, messages)
+        summary = next(index for index, message in enumerate(messages) if "Proxmox VE backup of web completed" in message)
+        self.assertLess(messages.index(line), summary)
+        self.assertIn("Proxmox VE backup session task-1: Object Lock holds its data for 8 day(s), until 2027-01-19T00:00:00+00:00", "\n".join(logs.output))
+        self.assertEqual(outcome["immutability_generation"], plan)
+
+    def test_a_repository_without_a_lock_adds_no_lock_line(self):
+        plan = self._with_object_lock(0)
+        outcome = self.run_session(self._full_cluster())
+
+        self.assertFalse(any("Object Lock" in message for message in self._messages()))
+        self.assertEqual(outcome["immutability_generation"], plan)
+
+    def test_a_vm_on_a_cluster_is_named_with_its_cluster_in_the_session_and_the_manifest(self):
+        outcome = self.run_session(self._full_cluster())
+
+        self.assertIn("VM web (9002) is running on node node1 of cluster pve-lab, which has abr-pve-backup 0.1.0", self._messages())
+        self.assertEqual((outcome["cluster_name"], self._saved_manifest()["cluster_name"]), ("pve-lab", "pve-lab"))
+
+    def test_a_standalone_node_names_no_cluster(self):
+        cluster = self._full_cluster()
+        cluster.cluster_name = None
+        outcome = self.run_session(cluster)
+
+        self.assertIn("VM web (9002) is running on node node1, which has abr-pve-backup 0.1.0", self._messages())
+        self.assertIsNone(outcome["cluster_name"])
+        self.assertIsNone(self._saved_manifest()["cluster_name"])
+
+    def test_a_repository_the_catalog_does_not_hold_has_no_lock_plan(self):
+        outcome = self.run_session(self._full_cluster())
+
+        self.assertIsNone(outcome["immutability_generation"])
+        self.assertFalse(any("Object Lock" in message for message in self._messages()))
 
     def _saved_manifest(self) -> dict:
         # The manifest goes to the tool on its standard input: no manifest file is written into the session folder
@@ -1780,6 +1935,28 @@ class StoppedVmTests(SessionTests):
             ("task-0", BASE_UPID, "task-0"),
         )
         self.assertEqual(manifest["vm_config"]["guest_config"], "name: web\n")
+
+    def test_a_point_without_changes_in_an_object_lock_repository_says_until_when_it_is_held(self):
+        self.previous = _stopped_previous()
+        plan = self._with_object_lock(8)
+        with self.assertLogs(pve_backup.logger, "INFO") as logs:
+            outcome = self.run_session(self.stopped_cluster(), {"resolved_backup_type": "Incremental"})
+
+        self.assertTrue(outcome["unchanged"])
+        self.assertIn(
+            "Object Lock (governance) holds this backup for 8 day(s), until 2027-01-19T00:00:00+00:00; it cannot be deleted before then",
+            self._messages(),
+        )
+        self.assertIn("Proxmox VE backup session task-1: Object Lock holds its data for 8 day(s)", "\n".join(logs.output))
+        self.assertEqual(outcome["immutability_generation"], plan)
+
+    def test_a_point_without_changes_names_the_cluster_of_the_node(self):
+        self.previous = _stopped_previous()
+        outcome = self.run_session(self.stopped_cluster(), {"resolved_backup_type": "Incremental"})
+
+        self.assertTrue(outcome["unchanged"])
+        self.assertTrue(any("node node1 of cluster pve-lab has run only backups of it since" in message for message in self._messages()))
+        self.assertEqual(self._saved_manifest()["cluster_name"], "pve-lab")
 
     def test_a_point_without_changes_whose_lock_fails_warns_once_with_its_code(self):
         self.previous = _stopped_previous()

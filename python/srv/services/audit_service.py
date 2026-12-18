@@ -50,6 +50,7 @@ SERVER_INTERFACE = "scheduler"
 
 MASK = "********"
 MAX_TEXT_LENGTH = 256
+MAX_ERROR_LENGTH = 1024
 MAX_ITEMS = 50
 MAX_DEPTH = 6
 LIST_LIMIT_DEFAULT = 100
@@ -192,7 +193,28 @@ def _error_of(exc: BaseException | None, status: int) -> dict[str, Any] | None:
         code, message = "validation_error", "Request validation failed"
     if not message:
         message = exc.__class__.__name__ if exc is not None else f"HTTP {status}"
-    return {"code": str(code or ("internal_error" if exc is not None else "http_error")), "message": mask(str(message))}
+    return {"code": str(code or ("internal_error" if exc is not None else "http_error")), "message": _error_text(str(message))}
+
+
+def _error_text(message: str) -> str:
+    text = " ".join(_URL_CREDENTIALS.sub(rf"\1{MASK}@", redact_text(message)).split())
+    return text if len(text) <= MAX_ERROR_LENGTH else f"{text[:MAX_ERROR_LENGTH]}… ({len(text)} characters)"
+
+
+def _log_level(function_id: str, result: str) -> int:
+    if result == DENIED:
+        return logging.WARNING
+    function = rbac.FUNCTIONS_BY_ID.get(function_id)
+    if result == FAILED and (function is None or function.category != rbac.READ):
+        return logging.WARNING
+    return logging.INFO
+
+
+def _error_suffix(status: int | None, error: dict[str, Any] | None) -> str:
+    if not error:
+        return ""
+    status_text = f" status={status}" if status is not None else ""
+    return f"{status_text} error={error.get('code')}: {' '.join(str(error.get('message') or '').split())}"
 
 
 def record(
@@ -243,8 +265,8 @@ def record(
     if target:
         target_text = f" target={target.get('type')}:{target.get('name') or target.get('id')}"
     LOGGER.log(
-        logging.WARNING if result == DENIED else logging.INFO,
-        "Audit: %s user=%s role=%s function=%s%s result=%s%s",
+        _log_level(function_id, result),
+        "Audit: %s user=%s role=%s function=%s%s result=%s%s%s",
         entry["interface"],
         user or "-",
         role or "-",
@@ -252,6 +274,7 @@ def record(
         mask(target_text),
         result,
         f" session={session_id}" if session_id else "",
+        _error_suffix(status, error) if result != ALLOWED else "",
     )
     return entry
 

@@ -39,6 +39,7 @@ from ...core.mongo_db_wrapper import (
     TASKS,
     catalog_records,
 )
+from ...core.s3_diagnosis import without_create_hint
 from ...core.server_defaults import env_int
 from ...core.storage_tool import (
     DiskToolCorruptBackup,
@@ -62,6 +63,8 @@ from .pve import (
     guest_config_smbios_uuid,
     identity_uid,
     parse_property_string,
+    room_shortfalls,
+    shortfall_text,
     smbios_uuid,
     vm_disks,
     vm_name_problem,
@@ -78,6 +81,7 @@ from .pve_backup import (
     node_repository,
     repository_name,
     repository_problem,
+    s3_refusal,
 )
 from .setup import PveSetupError, ensure_package, package_path
 from .ssh import NodeShell, SshError
@@ -494,7 +498,19 @@ def _load_manifest(point: dict[str, Any], manifest_path: str = "", repository_id
     placement = {"repository_id": repository_id or point.get("repository_id"), "manifest_path": manifest_path}
     try:
         manifest = session_manifests.restore_manifest(point, placement=placement)
-    except (session_manifests.ManifestNotFound, session_manifests.ManifestUnreadable) as exc:
+    except session_manifests.ManifestUnreadable as exc:
+        repository = REPOSITORIES.get(str(placement["repository_id"] or ""))
+        refusal = s3_refusal(repository, str(exc))
+        if refusal is not None:
+            logger.warning("The manifest of restore point %s cannot be read: %s", point.get("id"), exc)
+            raise PveRestoreError(
+                f"The manifest of restore point {point.get('id')} cannot be read from repository "
+                f"{repository_name(repository)}: {refusal}"
+            ) from exc
+        raise PveRestoreError(
+            f"The manifest of restore point {point.get('id')} cannot be read: {without_create_hint(str(exc))}"
+        ) from exc
+    except session_manifests.ManifestNotFound as exc:
         raise PveRestoreError(f"The manifest of restore point {point.get('id')} cannot be read: {exc}") from exc
     if str(manifest.get("hypervisor_kind") or "") != HYPERVISOR_KIND:
         raise PveRestoreError(f"Restore point {point.get('id')} was not written by a Proxmox VE backup")
@@ -892,6 +908,25 @@ def _check_storages(cluster: PveNode, node: str, storages: dict[str, str]) -> No
             raise PveRestoreError(f"Storage {storage} for disk {drive} is not active on node {node}")
 
 
+def _check_room(
+    cluster: PveNode,
+    node: str,
+    storages: Mapping[str, str],
+    disk_room: Mapping[str, Mapping[str, Any]],
+    vm_id: str | None,
+) -> None:
+    if not disk_room:
+        return
+    try:
+        room, _ = cluster.room_for(node, vm_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("The free space of the storages on node %s could not be read again before the restore: %s", node, exc)
+        return
+    shortfalls = room_shortfalls(storages, disk_room, room, in_place=vm_id is not None)
+    if shortfalls:
+        raise PveRestoreError(f"{shortfall_text(shortfalls[0], node)}. The restore stopped before it changed any VM")
+
+
 def nbd_devices(shell: NodeShell) -> tuple[int, int]:
     """The kernel NBD devices of a node and how many are in use; 0 devices when the nbd module is not loaded."""
     return shell.helper.nbd_devices()
@@ -916,16 +951,26 @@ def _check_bridges(cluster: PveNode, node: str, adapters: list[dict[str, Any]], 
     bridges = set(cluster.bridges(node))
     known = ", ".join(sorted(bridges)) or "its bridges"
     for adapter in adapters:
-        if adapter["target_network"] and adapter["target_network"] not in bridges:
-            fix = (
-                f"add the bridge to the node, or restore the VM as a new VM and map the adapter to one of {known}"
-                if in_place
-                else f"map it to one of {known}"
-            )
+        bridge = adapter["target_network"]
+        if not bridge or bridge in bridges:
+            continue
+        other = (
+            f"restore the VM as a new VM and map the adapter to one of {known}"
+            if in_place
+            else f"map it to one of {known}"
+        )
+        refused = cluster.bridge_use_refused(bridge)
+        if refused is not None:
+            user, path = refused
             raise PveRestoreError(
-                f"Network adapter {adapter['label']} would land on bridge {adapter['target_network']}, which node "
-                f"{node} does not have; {fix}"
+                f"Network adapter {adapter['label']} would land on bridge {bridge}, which AltaStor may not use: its "
+                f"Proxmox VE user {user} has no SDN.Use on {path}, so node {node} does not list the bridge to it "
+                f"either. Give {user} SDN.Use on {path} in Proxmox VE, or {other}"
             )
+        fix = f"add the bridge to the node, or {other}" if in_place else other
+        raise PveRestoreError(
+            f"Network adapter {adapter['label']} would land on bridge {bridge}, which node {node} does not have; {fix}"
+        )
 
 
 def _find_unrecorded(
@@ -1126,6 +1171,13 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         raise PveRestoreError(f"Node {node} is not part of this Proxmox VE cluster")
                     if not online[node]:
                         raise PveRestoreError(f"Node {node} is offline")
+                    taken = cluster.vms_named(target_name)
+                    if taken:
+                        raise PveRestoreError(
+                            f"A VM named {target_name} already exists in Proxmox VE ("
+                            + ", ".join(f"VM {vm['vmid']} on node {vm['node']}" for vm in taken)
+                            + "); it is left as it is and no VM is created. Restore under another name"
+                        )
                     storages = disk_targets(disks, parameters, None)
                     _check_bridges(cluster, node, adapters)
                 for disk in [disk for disk in disks if is_passthrough(disk)]:
@@ -1210,6 +1262,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         secrets,
                         repository_name(repository),
                         lambda message, **extra: emit("prepare", 12, message, **extra),
+                        repository,
                     )
                     if problem:
                         raise PveRestoreError(problem)
@@ -1222,6 +1275,13 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         bridges={adapter["label"]: adapter["target_network"] for adapter in adapters},
                         link_down=mode == "new_vm" and not connect,
                         left_out=left_out,
+                    )
+                    _check_room(
+                        cluster,
+                        node,
+                        storages,
+                        parameters.get("disk_room") or {},
+                        source_vmid if mode == "in_place" else None,
                     )
                     if mode == "in_place":
                         _stop_vm(cluster, node, source_vmid, source_name, emit)

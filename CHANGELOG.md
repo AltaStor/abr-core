@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- The server tells systemd the state of its catalog database as the service's status text (`systemctl show -p
+  StatusText altastor-backup-server`), readable without a sign-in: waiting for it at the start, unavailable, or missing
+  and to be restored, and empty while it answers. A running server checks the database every 10 seconds. The service
+  needs `NotifyAccess=main`.
 - `abr backup key add --id <chain>` and `abr job key add` try the given encryption keys on every encrypted restore point
   that has none, as after a rebuild without a configuration backup, and keep each with the points it opens. Needs
   abr-disk-tools with `info --key`. API `POST /api/v1/backups/{id}/keys` and `POST /api/v1/jobs/{id}/keys`.
@@ -268,6 +272,58 @@ All notable changes to this project are documented in this file.
   the backup server was restarted, upgraded or killed in that wait, although the session followed its task again. The
   node helper of abr-pve-backup 1.0.22 keeps the run's secrets while the task runs, also without the server, so the task
   finds them once it gets the lock, and the session registers its restore point.
+- A Proxmox VE restore onto a bridge on which AltaStor's PVE user had no `SDN.Use` was refused saying the node did not
+  have the bridge, or, after a rescan, that the network was not in the inventory: PVE hides such a bridge from the
+  user. The refusal now names the missing `SDN.Use`, the user and the bridge's ACL path.
+- Proxmox VE discovery left a VM's CD-ROM drives and unused volumes out of its record, so `abr inventory list-vms`
+  did not show that a VM had an unused volume, whose data no backup holds. `proxmox.cdrom_drives` (with the ISO or
+  `none`) and `proxmox.unused_volumes` (with the storage and size) now list them, each marked as not backed up. The
+  size needs the new `VM.Config.Disk` privilege, which an inventory set up before gets with `abr inventory edit
+  --password`.
+- `abr backup delete` of a chain in an S3 repository that refused to delete its data (an access key the storage no
+  longer knows, a wrong secret key, a key without s3:DeleteObject, or a storage that did not answer) exited 0, removed
+  the chain from the catalog and said its files lay outside the repository, while every object stayed in the bucket.
+  The delete now fails naming what the storage refused, as `abr repo verify` does, and keeps the restore points in the
+  catalog marked for deletion: the server tries again every `BACKUPSERVER_DELETE_RETRY_SECONDS`, and running the
+  delete again once the storage accepts removes them at once.
+- A Proxmox VE backup or restore from an S3 repository whose access key the storage refused (disabled, deleted or
+  rotated there) failed saying the node could not reach the repository, advised creating the bucket, and asked to
+  remove by hand what the run had written, which was nothing. The session now names what the storage refused, as
+  `abr repo verify` does, with `abr repo edit` for a changed key, and gives no clean-up advice for a run that did not
+  start.
+- A Proxmox VE restore as a new VM under the name of a VM made after the inventory's last rescan completed and left
+  two VMs of that name, while after a rescan the same restore was refused. `abr restore start` now asks the cluster's
+  nodes and is refused with 409 `target_vm_exists` either way, and the session asks again before it makes the VM and
+  fails, naming the VMID and node of the VM that has the name, which stays as it is.
+- `abr job edit --inventory` without `--vm` moved a backup job to another inventory and kept the VM IDs of the old one,
+  so every run failed saying the VM was no longer in the inventory. The job's VMs are now found by name in the new
+  inventory, and the edit is refused with `vm_not_in_inventory`, naming the VMs, when one is not there.
+- A Proxmox VE backup of a VM on a cluster did not name the cluster: its session log named the node only and the restore
+  point's `vm.cluster` was null. The session names the node "of cluster <name>", and the manifest keeps the cluster's
+  name; a standalone node has none.
+- A Proxmox VE backup into an S3 repository with Object Lock did not say in its session log that the lock holds it. It
+  now names the lock mode, the days and the date before which the point cannot be deleted, in the session log and the
+  server log, as a Hyper-V backup does.
+- A request the server refused up front, such as a Proxmox VE node refusing the root password at `abr inventory add` or
+  an in-place restore refused for room, left only "result=failed" in the server log. The audit line of a denied or
+  failed request now ends with its HTTP status and cause as the CLI got them, credentials masked, at WARNING (a failed
+  read stays INFO). A refused SSH login reads "refused this password (Authentication failed)".
+- `abr restore start` could not leave a restored VM's network adapters disconnected, though the API can
+  (`connect_nics: false`). `--disconnect-nics` does so for a restore as a new VM on vSphere, Hyper-V and Proxmox VE, for a
+  copy restored beside a source VM that still runs.
+- An ESXi host that a vCenter keeps outside any cluster was registered by `abr inventory add` beside its registered
+  vCenter, so its VMs were listed twice, and refused with a message about clusters when that vCenter was not
+  registered. A host that a vCenter manages is now refused either way, naming the vCenter to go through, with
+  `esx_host_managed_by_vcenter` (`esx_host_in_cluster` when that vCenter answers that the host is in a cluster);
+  `inventory add --bypass-vcenter` registers it directly for use while that vCenter is down, with a warning to remove
+  the inventory once it is back.
+- A Proxmox VE restore checked the free room of its storages by the last inventory scan, so an in-place restore onto a
+  storage that had filled up since was accepted, stopped the VM, and failed after PVE had removed its disks. The room is
+  now also read from the node, where the VM runs now, when the restore starts and again before the VM is stopped or
+  created, and a restore whose disks cannot fit on a thick LVM storage even after the VM's own volumes are removed is
+  refused.
+- `abr system export --repo` and a config-backup job narrowed a local repository folder of mode 755 to 750 without a
+  word; the export now warns of it on stderr and the job in its session's warnings, as `abr repo verify` does.
 - A first setup of a Proxmox VE cluster that failed, for example because apt could not install the package on the
   second node, left the abr-pve-backup package on the nodes it reached, with its dependencies, although the key, the
   token, the user and the role were taken back. The setup now removes the package it installed from nodes that had none,
@@ -289,8 +345,9 @@ All notable changes to this project are documented in this file.
   keep the names they had.
 - Adding or setting up a Proxmox VE cluster whose API port did not answer, or answered as another service, wrote the
   node helper and the SSH key and went through the packages and the storage before it failed on the API. The setup now
-  asks the Proxmox VE API on the cluster's nodes before it changes anything, and the refusal lists each port that did
-  not answer, SSH and the API both when neither does.
+  asks the Proxmox VE API at the address it was given before it signs in over SSH or changes anything, so a closed API
+  port is named even beside a wrong root password, and the refusal lists each port that did not answer, SSH and the API
+  both when neither does.
 - After a start on an empty catalog had shared the Initial Repo's folder under a new name, the catalog brought back
   could not get its own share of that folder back: every start was refused because the folder was already shared, and
   said it would try again. The server now removes a share of the folder that no repository of its catalog records,
@@ -311,7 +368,9 @@ All notable changes to this project are documented in this file.
   datastore of all nodes with one node's free space, so a nearly full volume of the chosen node could be shown as
   free and a restore to it failed only on the host. Such a volume is now a datastore of each node, with its own free
   space and an ID naming the node; the volume the nodes share stays one datastore. The same holds for a storage each
-  Proxmox VE node has of its own. A datastore given by name or by its former ID is the one of the target host.
+  Proxmox VE node has of its own. A datastore given by name or by its former ID is the one of the target host. A
+  Hyper-V node's volumes are read as the node mounts them: the cluster-wide volume list also holds the other nodes'
+  disks under the same letters, which gave one node another node's free space and capacity.
 - Ctrl+C on a running `abr` command printed a Python traceback. It now prints one line saying what was stopped: a
   download says it wrote nothing or that its output is incomplete, a command following a session names it and how to
   stop it on the server. The exit status stays that of SIGINT (130).
@@ -325,9 +384,8 @@ All notable changes to this project are documented in this file.
   downloads. A Proxmox VE restore now records its read and written bytes too.
 - An ESXi host that belongs to a vCenter cluster was registered on its own by `abr inventory add`, and `inventory
   test` passed it, since the host's own connection never shows its cluster. The server now asks the vCenter that
-  manages the host, and refuses a clustered host with `esx_host_in_cluster` naming the cluster; a host whose vCenter
-  is not registered here, cannot be reached or does not list the host is refused with `esx_host_cluster_unknown`. A
-  backup through such an inventory added earlier is refused before its snapshot when the host is in a cluster.
+  manages the host, and refuses a clustered host with `esx_host_in_cluster` naming the cluster. A backup through such
+  an inventory added earlier is refused before its snapshot when the host is in a cluster.
 - A local repository whose folder let others in, such as one made with mode 755, took backups and passed
   `abr repo verify`, but refused its configuration backup, and `abr repo rescan` showed it with nothing to import.
   `repo add`, `repo edit`, `repo verify`, `repo rescan` and a configuration backup now narrow such a folder to 750, what

@@ -9,13 +9,21 @@ from typing import Any
 from uuid import uuid4
 
 from python.srv.core.mongo_db_wrapper import (
+    HYPERVISORS,
     REPOSITORIES,
     TASKS,
     catalog_records,
     persist_task,
 )
 from python.srv.core.utils import utc_now
-from python.srv.plugins.pve.pve import vm_name_problem
+from python.srv.plugins.pve.pve import (
+    cluster_bridge_use_refused,
+    cluster_vms_named,
+    room_shortfalls,
+    shortfall_text,
+    storage_room,
+    vm_name_problem,
+)
 from python.srv.plugins.vcenter import disk_transport
 from python.srv.services import deleted_backups
 from python.srv.services.api_errors import ApiError, api_error
@@ -48,6 +56,7 @@ from python.srv.services.engine.constants import (
 )
 
 LOGGER = logging.getLogger(__name__)
+ROOM_READ_BUDGET_SECONDS = 10.0
 
 
 _RESTORE_START_LOCK = threading.Lock()
@@ -71,6 +80,176 @@ def _target_inventory_unavailable(inventory: dict[str, Any]) -> ApiError:
         inventory_id=inventory.get("id"),
         error=reason,
     )
+
+
+def _read_proxmox(inventory: dict[str, Any], thread_name: str, read: Any) -> tuple[Any, str | None]:
+    record = HYPERVISORS.get(str(inventory.get("id") or "")) or inventory
+    answer: dict[str, Any] = {}
+
+    def reader() -> None:
+        try:
+            answer["value"] = read(record)
+        except Exception as exc:  # noqa: BLE001
+            answer["error"] = exc
+
+    thread = threading.Thread(target=reader, name=thread_name, daemon=True)
+    thread.start()
+    thread.join(ROOM_READ_BUDGET_SECONDS)
+    if "value" in answer:
+        return answer["value"], ""
+    if "error" in answer:
+        return None, str(answer["error"])
+    return None, None
+
+
+def _no_answer() -> str:
+    return f"no answer within {ROOM_READ_BUDGET_SECONDS:.0f} s"
+
+
+def _proxmox_storage_room(
+    inventory: dict[str, Any], node: str, vm_id: str | None, *, answering: bool = True
+) -> tuple[str, dict[str, dict[str, Any]], dict[str, str]] | None:
+    if answering:
+        room, error = _read_proxmox(inventory, "pve-storage-room", lambda record: storage_room(record, node, vm_id))
+        if room is not None:
+            return room
+    else:
+        error = "it gave no answer to the VM names just before"
+    LOGGER.warning(
+        "The free space of the storages on node %s could not be read from Proxmox VE (%s); the restore is checked "
+        "against the inventory scan only",
+        node,
+        error or _no_answer(),
+    )
+    return None
+
+
+def proxmox_bridge_use_refused(inventory_id: str, bridge: str) -> tuple[str, str] | None:
+    inventory = HYPERVISORS.get(str(inventory_id or "")) or {}
+    if str(inventory.get("kind") or "") != "proxmox-ve" or not bridge:
+        return None
+    refused, error = _read_proxmox(
+        inventory, "pve-bridge-use", lambda record: cluster_bridge_use_refused(record, bridge)
+    )
+    if refused is None and error != "":
+        LOGGER.warning(
+            "AltaStor's permissions on bridge %s of Proxmox VE inventory %s could not be read (%s)",
+            bridge,
+            inventory.get("name") or inventory_id,
+            error or _no_answer(),
+        )
+    return refused
+
+
+def _hidden_bridge_refusal(inventory_id: str, error: ApiError) -> ApiError:
+    if error.code != "network_not_found" or not error.message.startswith("Target network not found"):
+        return error
+    network = str(error.details.get("network") or error.details.get("target_network_id") or "")
+    bridge = network.split("::network::", 1)[-1]
+    refused = proxmox_bridge_use_refused(inventory_id, bridge)
+    if refused is None:
+        return error
+    user, acl_path = refused
+    return api_error(
+        404,
+        "network_not_found",
+        f"Bridge {bridge} is not in inventory {restore_targets._inventory_label(inventory_id)} because AltaStor may "
+        f"not use it: its Proxmox VE user {user} has no SDN.Use on {acl_path}, so Proxmox VE does not list the bridge "
+        f"to it. Give {user} SDN.Use on {acl_path} in Proxmox VE and rescan the inventory, or map the adapter to "
+        "another bridge",
+        inventory_id=inventory_id,
+        network=bridge,
+        user=user,
+        acl_path=acl_path,
+        missing_privilege="SDN.Use",
+    )
+
+
+def _ensure_proxmox_name_free(inventory: dict[str, Any], vm_name: str) -> bool:
+    taken, error = _read_proxmox(inventory, "pve-vm-names", lambda record: cluster_vms_named(record, vm_name))
+    if taken is None:
+        LOGGER.warning(
+            "The VM names of Proxmox VE inventory %s could not be read (%s); the restore checks name %s against the "
+            "inventory scan now and against the cluster before it makes the VM",
+            inventory.get("name") or inventory.get("id"),
+            error or _no_answer(),
+            vm_name,
+        )
+        return error is not None
+    common._ensure(
+        not taken,
+        409,
+        "target_vm_exists",
+        "VM with target name already exists",
+        inventory_id=inventory["id"],
+        vm_name=vm_name,
+        vms=taken,
+    )
+    return True
+
+
+def _ensure_room(
+    source_vm: dict[str, Any],
+    datastores: dict[str, dict[str, Any]],
+    disk_target_by_index: dict[int, str],
+    datastore_placement: Any,
+    target_datastore_name: str,
+    restore_mode: str,
+    disk_provisioning: str | None,
+    *,
+    proxmox: bool = False,
+    live_room: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, str]:
+    placement: dict[str, str] = {}
+    for target_name, target_datastore in datastores.items():
+        landing = [
+            disk
+            for position, disk in enumerate(source_vm.get("disks") or [], start=1)
+            if isinstance(disk, dict)
+            and restore_request._restore_disk_target_name(disk, position, disk_target_by_index, datastore_placement, target_datastore_name) == target_name
+        ]
+        if not landing:
+            continue
+        name = str(target_datastore.get("name") or target_name)
+        scanned = common._safe_int(target_datastore.get("free_bytes"))
+        if live_room and name in live_room and scanned is not None:
+            target_datastore = {**target_datastore, "free_bytes": max(scanned, int(live_room[name]["free"]))}
+        restore_targets._ensure_restore_target_capacity(
+            landing, target_datastore, restore_mode, disk_provisioning, original_removed_first=proxmox
+        )
+        placement.update({str(disk["label"]): name for disk in landing if disk.get("label")})
+    return placement
+
+
+def _ensure_no_shortfall(
+    node: str,
+    source_vm: dict[str, Any],
+    restore_mode: str,
+    room: dict[str, dict[str, Any]],
+    drives: dict[str, str],
+    placement: dict[str, str],
+) -> dict[str, dict[str, Any]]:
+    in_place = restore_mode == "in_place"
+    disk_room = {
+        str(disk["label"]): {"capacity_bytes": disk.get("capacity_bytes"), "data_bytes": disk.get("used_bytes")}
+        for disk in source_vm.get("disks") or []
+        if isinstance(disk, dict) and disk.get("label") and not str(disk.get("datastore_path") or "").startswith("/")
+    }
+    drive_storages = {
+        drive: drives[drive] if in_place and drive in drives else placement.get(drive, "") for drive in disk_room
+    }
+    shortfalls = room_shortfalls(drive_storages, disk_room, room, in_place=in_place)
+    if shortfalls:
+        raise api_error(
+            409,
+            "insufficient_datastore_space",
+            shortfall_text(shortfalls[0], node),
+            datastore=shortfalls[0]["storage"],
+            free_bytes=shortfalls[0]["free_bytes"],
+            freed_bytes=shortfalls[0]["freed_bytes"],
+            required_bytes=shortfalls[0]["required_bytes"],
+        )
+    return disk_room
 
 
 def _skipped_newer_points(payload: dict[str, Any], point: dict[str, Any]) -> list[dict[str, Any]]:
@@ -297,21 +476,19 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
     )
     disk_target_by_index = {int(item["index"]): str(item["target_datastore"]) for item in disk_targets}
     disk_provisioning = str(request.get("disk_provisioning") or "").strip() or None
-    for target_name, target_datastore in {**placement_datastores, **disk_target_datastores}.items():
-        landing = [
-            disk
-            for position, disk in enumerate(source_vm.get("disks") or [], start=1)
-            if isinstance(disk, dict)
-            and restore_request._restore_disk_target_name(disk, position, disk_target_by_index, datastore_placement, target_datastore_name) == target_name
-        ]
-        if landing:
-            restore_targets._ensure_restore_target_capacity(
-                landing,
-                target_datastore,
-                restore_mode,
-                disk_provisioning,
-                original_removed_first=str(target_inventory.get("kind") or "") == "proxmox-ve",
-            )
+    proxmox = str(target_inventory.get("kind") or "") == "proxmox-ve"
+    cluster_answering = True
+    disk_room: dict[str, dict[str, Any]] = {}
+    if not proxmox:
+        _ensure_room(
+            source_vm,
+            {**placement_datastores, **disk_target_datastores},
+            disk_target_by_index,
+            datastore_placement,
+            target_datastore_name,
+            restore_mode,
+            disk_provisioning,
+        )
 
     if restore_mode == "in_place":
         target_vm_name = str(source_vm.get("name") or point.get("vm_name") or "").strip()
@@ -343,6 +520,8 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
             inventory_id=target_inventory["id"],
             vm_name=target_vm_name,
         )
+        if str(target_inventory.get("kind") or "") == "proxmox-ve":
+            cluster_answering = _ensure_proxmox_name_free(target_inventory, target_vm_name)
 
     common._ensure(
         restore_mode != "in_place"
@@ -355,23 +534,26 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
         "invalid_restore",
         "In-place restore keeps every network adapter on its own network and cannot take a network mapping",
     )
-    requested_network_mappings = [
-        *(request.get("network_mappings") if isinstance(request.get("network_mappings"), list) else []),
-        *restore_request._resolve_restore_nic_network_mappings(
-            source_vm,
-            inventory_id=str(target_inventory["id"]),
+    try:
+        requested_network_mappings = [
+            *(request.get("network_mappings") if isinstance(request.get("network_mappings"), list) else []),
+            *restore_request._resolve_restore_nic_network_mappings(
+                source_vm,
+                inventory_id=str(target_inventory["id"]),
+                host=host,
+                requested=request.get("nic_network_map"),
+            ),
+        ]
+        network_map, network_adapter_map = restore_request._resolve_restore_network_selection(
+            point=point,
+            manifest=manifest,
+            target_inventory_id=str(target_inventory["id"]),
+            mappings=requested_network_mappings,
+            legacy_network_map=request.get("legacy_network_map"),
             host=host,
-            requested=request.get("nic_network_map"),
-        ),
-    ]
-    network_map, network_adapter_map = restore_request._resolve_restore_network_selection(
-        point=point,
-        manifest=manifest,
-        target_inventory_id=str(target_inventory["id"]),
-        mappings=requested_network_mappings,
-        legacy_network_map=request.get("legacy_network_map"),
-        host=host,
-    )
+        )
+    except ApiError as exc:
+        raise _hidden_bridge_refusal(str(target_inventory["id"]), exc) from None
 
     preserve_firmware_raw = request.get("preserve_firmware")
     if preserve_firmware_raw is None:
@@ -398,6 +580,28 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
             transport_parameters["vsphere_transport"], library=disk_transport.parameters_library(transport_parameters)
         )
         common._ensure(problem is None, 503, "transport_unavailable", str(problem), transport=transport_parameters["vsphere_transport"])
+
+    if proxmox:
+        live = _proxmox_storage_room(
+            target_inventory,
+            resolved_target_host_name,
+            str(source_vm.get("id") or "") or None if restore_mode == "in_place" else None,
+            answering=cluster_answering,
+        )
+        landing_storages = _ensure_room(
+            source_vm,
+            {**placement_datastores, **disk_target_datastores},
+            disk_target_by_index,
+            datastore_placement,
+            target_datastore_name,
+            restore_mode,
+            disk_provisioning,
+            proxmox=True,
+            live_room=live[1] if live else None,
+        )
+        if live:
+            disk_room = _ensure_no_shortfall(live[0], source_vm, restore_mode, live[1], live[2], landing_storages)
+
     task = {
         "id": str(uuid4()),
         "job_id": None,
@@ -437,6 +641,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
             "preserve_mac_addresses": preserve_mac_addresses,
             "firmware": requested_firmware,
             **({"disk_type": disk_provisioning} if disk_provisioning else {}),
+            **({"disk_room": disk_room} if disk_room else {}),
             **({"encryption_key": encryption_key} if encryption_key else {}),
             **job_records.session_transport_parameters(target_inventory),
         },

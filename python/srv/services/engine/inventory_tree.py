@@ -224,6 +224,27 @@ def _proxmox_vm_details(
             }
             for disk in sorted(disks, key=lambda disk: _pve_drive_order(str(disk.get("name") or "")))
         ],
+        "cdrom_drives": [
+            {
+                "name": str(drive.get("name") or ""),
+                "media": _nullable_str(drive.get("media")),
+                "storage": _nullable_str(drive.get("storage")),
+                "backup": False,
+            }
+            for drive in payload.get("cdrom_drives") or []
+            if isinstance(drive, dict)
+        ],
+        "unused_volumes": [
+            {
+                "name": str(volume.get("name") or ""),
+                "storage": _nullable_str(volume.get("storage")),
+                "path": _nullable_str(volume.get("path")),
+                "capacity_bytes": _nullable_number(volume.get("capacity_bytes")),
+                "backup": False,
+            }
+            for volume in payload.get("unused_volumes") or []
+            if isinstance(volume, dict)
+        ],
     }
 
 

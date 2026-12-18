@@ -12,6 +12,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any, TypeVar
 
+import pymongo
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from python.srv.db.db_manager import Database
@@ -147,6 +148,7 @@ def get_database() -> Database | None:
 DATABASE_OK = "ok"
 DATABASE_UNAVAILABLE = "unavailable"
 DATABASE_NOT_CONFIGURED = "not_configured"
+DATABASE_ANSWER_SECONDS = 4.0
 
 
 def database_status() -> str:
@@ -163,6 +165,18 @@ def database_status() -> str:
         return DATABASE_UNAVAILABLE
 
     return DATABASE_OK
+
+
+def database_answers() -> bool:
+    db = get_database()
+    if db is None:
+        return False
+    try:
+        with pymongo.timeout(DATABASE_ANSWER_SECONDS):
+            db.ping()
+    except PyMongoError:
+        return False
+    return True
 
 
 def close_database() -> None:

@@ -254,6 +254,8 @@ class SystemCommands:
             lock = stored.get("object_lock") or {}
             if lock:
                 print(f"Both are held under Object Lock ({lock.get('mode')}) until {lock.get('held_until')}")
+            for warning in result.get("warnings") or []:
+                print(f"Warning: {warning}", file=sys.stderr)
         if counts:
             print("Included: " + _label_counts(counts))
 

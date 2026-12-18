@@ -3,11 +3,16 @@
 
 from __future__ import annotations
 
+import sys
+
+from python.srv.core import systemd_status
+
+systemd_status.report_server_start(sys.orig_argv)
+
 import asyncio
 import logging
 import os
 import ssl
-import sys
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,6 +76,7 @@ from .core.mongo_db_wrapper import (
     TASKS,
     USERS,
     close_database,
+    database_answers,
     load_backups,
     load_custom_roles,
     load_jobs,
@@ -112,6 +118,7 @@ MAX_CONCURRENT_BACKUPS = env_int("MAX_CONCURRENT_BACKUPS")
 TASK_POOL: TaskProcessPool | None = None
 JOB_SCHEDULER: JobScheduler | None = None
 CERT_RENEWAL_TASK: asyncio.Task | None = None
+DATABASE_WATCH = systemd_status.DatabaseWatch(database_answers)
 
 
 @dataclass
@@ -248,7 +255,10 @@ async def lifespan(_: FastAPI):
             server_identity.check_catalog_database()
         except server_identity.CatalogDatabaseMissing as exc:
             logger.critical("The server does not start: %s", exc)
+            systemd_status.report(exc.status)
             raise
+        systemd_status.report(systemd_status.ALL_WELL)
+        DATABASE_WATCH.start()
         HYPERVISORS.clear()
         HYPERVISORS.update(load_registered_hypervisors())
         JOBS.clear()
@@ -421,6 +431,8 @@ async def lifespan(_: FastAPI):
         yield
     except Exception as exc:
         logger.exception("Critical error during application lifespan: %s", exc)
+        if isinstance(exc, PyMongoError):
+            systemd_status.report(systemd_status.UNAVAILABLE)
         raise
     finally:
         logger.info("BackupServer is shutting down. Cleaning up resources...")
@@ -429,6 +441,7 @@ async def lifespan(_: FastAPI):
         from python.srv.services.engine import inventory_admin
 
         inventory_admin.AUTO_DISCOVER_ON_INVENTORY_ADD = False
+        DATABASE_WATCH.stop()
         if CERT_RENEWAL_TASK:
             logger.debug("Stopping TLS certificate renewal check...")
             CERT_RENEWAL_TASK.cancel()

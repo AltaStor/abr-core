@@ -69,13 +69,16 @@ root's password, on the node given, and:
 4. installs the package on every node that is up, and adds the storage `abr` of type `abr` for backups.
 
 The role holds what backups, restores and the inventory need: `Datastore.AllocateSpace`, `Datastore.Audit`,
-`Pool.Audit`, `SDN.Use`, `Sys.Audit`, `VM.Allocate`, `VM.Audit`, `VM.Backup`, `VM.Config.CPU`, `VM.Config.HWType`,
+`Pool.Audit`, `SDN.Use`, `Sys.Audit`, `VM.Allocate`, `VM.Audit`, `VM.Backup`, `VM.Config.CPU`, `VM.Config.Disk`,
+`VM.Config.HWType`,
 `VM.Config.Memory`, `VM.Config.Network`, `VM.Config.Options`, `VM.GuestAgent.Audit` and `VM.PowerMgmt`. The CPU,
 hardware and memory privileges let a failed in-place restore put the VM's settings back (see Recovery); an inventory
 set up before has them after its next setup. `VM.GuestAgent.Audit` lets a rescan ask the QEMU guest agent of each
 running VM that turns it on for the VM's address (its first IPv4 address, else IPv6); an inventory set up without it
 shows no addresses until its next setup. `Pool.Audit` lets the inventory name the pool a VM is in; an inventory set up
-before shows no pools until its next setup. A rescan also reads each node's CPU model.
+before shows no pools until its next setup. `VM.Config.Disk` lets a rescan read the size of a VM's unused volumes,
+which PVE lists only to it; an inventory set up before shows them without a size until its next setup. A rescan also
+reads each node's CPU model.
 The setup can run again: `abr inventory edit --password` sets the cluster up anew with the same key, and says what it
 changed. A first setup that fails takes back what it made on the cluster, and left nothing of AltaStor
 there that the cluster did not have before: the API token, the user `abr@pve` and the role `AltaStorBackup` when the
@@ -90,12 +93,14 @@ answered. A node whose sshd drops the connection before its SSH banner is tried 
 minute: OpenSSH 10 holds back an address for a while after a few failed logins (`PerSourcePenalties`), as when the key
 was removed and the server kept trying it. A refused `abr inventory add` or `abr inventory edit` names in its details
 the service that failed, `ssh` or `api`, and its port (`details.service`, `details.port`). Before it changes anything
-on the cluster, the setup checks that the address answers over SSH and that the Proxmox VE API answers on the API port
-of at least one node, with an HTTPS request PVE answers without a token (`401` from `pve-api-daemon`): a port that is
-closed, or one where another service answers (a plain HTTP or SSH service, another web server), is refused with what
-answered there and nothing written to the nodes. A refusal for a port lists in `details.unreachable` each service and
-port that did not answer: one, or both when neither SSH nor the API answers at the address (`[{"service": "ssh",
-"port": 22}, {"service": "api", "port": 8006}]`), and the message names them too. Installing the package takes a while
+on the cluster, and before it signs in over SSH, the setup checks that the Proxmox VE API answers on the API port of the
+address it was given, with an HTTPS request PVE answers without a token (`401` from `pve-api-daemon`), and that the
+address answers over SSH: a port that is closed, or one where another service answers (a plain HTTP or SSH service,
+another web server), is refused with what answered there, without a sign-in and with nothing written to the nodes. So a
+closed API port is named even when the root password is wrong as well. In a cluster, add it through a node whose API
+answers. A refusal for a port lists in `details.unreachable` each service and port that did not answer: one, or both
+when neither SSH nor the API answers at the address (`[{"service": "ssh", "port": 22}, {"service": "api", "port":
+8006}]`), and the message names them too. Installing the package takes a while
 on a node that does not have it yet; `abr inventory add` and `abr inventory edit` wait for the whole setup, up to 15
 minutes as `abr inventory rescan` does.
 
@@ -294,7 +299,10 @@ the Inventory and the job form. `proxmox` also gives what a restore to another n
 consistency depends on: `firmware` (`efi` for OVMF, `bios` for SeaBIOS), `machine` (`null` for PVE's default),
 `guest_agent` (whether the configuration turns the QEMU guest agent on), `tags`, `pool`, `ha_state`, and per network
 adapter `name`, `model`, `mac`, `bridge`, `vlan` (`null` without a tag), `connected` (false for `link_down=1`) and
-`firewall`. `abr inventory list-vms --output json` prints the same.
+`firewall`. The drives and volumes a backup leaves out are listed too, each with `backup` false: `cdrom_drives` with
+`name`, `media` (the ISO volume, `none` for an empty drive, `cdrom` for the node's own drive) and `storage`, and
+`unused_volumes` with `name`, `storage`, `path` and `capacity_bytes` (`null` when the token may not list the VM's
+volumes, as with an inventory set up before the role got `VM.Config.Disk`). `abr inventory list-vms --output json` prints the same.
 
 ## What a restore point holds
 
@@ -305,6 +313,8 @@ state the stopped-VM check compares.
 
 Per disk: its configuration key (`scsi0`, `efidisk0`, `tpmstate0`), volume and storage, size, the bitmap asked for and
 the one PVE granted, full or incremental, and where its backup is in the repository.
+
+Per point: the cluster's name (`cluster_name`, shown as `vm.cluster` by `abr backup info`), none for a standalone node.
 
 ## Recovery
 
@@ -321,10 +331,19 @@ each disk, and the bridge and link state of each network adapter.
   `--disk-datastore "scsi1=<storage>"` one disk by its configuration key, which wins over the mapping;
 - `--network-map` moves the adapters of one source bridge to another, and `--nic-network "net1=<bridge>"` one adapter;
 - the name must suit PVE: letters, digits and hyphens, in parts separated by dots, up to 63 characters.
+- the name must be free in the cluster: PVE itself lets VMs share a name, but a restore as a new VM refuses a name
+  that a VM or template of the cluster has, in any letter case. It asks the nodes themselves, so a VM made after the
+  inventory's last rescan counts too; for a node that is offline it takes the names the cluster last reported.
+  `abr restore start` asks them before it starts the session and is refused with 409 `target_vm_exists` (exit 4),
+  as for a name the scan saw; when the cluster does not answer within 10 seconds the start goes by the scan, and the
+  session asks again before it makes the VM and fails, naming the VM that has the name.
 
 Before anything is written the restore checks that the node is in the cluster and online, that it has a free kernel
 NBD device (the package gives each node 64, and a restore holds one while PVE copies a disk), that every target storage
-holds VM disks on that node and is active, and that every mapped bridge exists there. The node then opens the repository
+holds VM disks on that node and is active, and that every mapped bridge exists there. PVE does not list a bridge on
+which AltaStor's user (`abr@pve`) has no `SDN.Use`, so such a bridge is refused naming the right and its ACL path
+(`/sdn/zones/localnetwork/<bridge>`), not as a bridge the node lacks; when an inventory scan already missed it, the
+request is refused the same way instead of as a network not in the inventory. The node then opens the repository
 as the restore will, and a repository it cannot reach fails the session before an in-place restore stops the VM or a
 new VM is created. A restore that fails or is
 stopped removes the VM it had created; when PVE has removed that VM itself, the session says so, and it asks to remove
@@ -351,6 +370,18 @@ order, each setting it can: the session says what was put back, names whatever w
 it the missing ones), and calls the VM "VM <VMID>, formerly <name>" when the name could not be put back. A VM PVE left
 locked is named with `qm unlock <VMID>`. Restoring it again from an intact point brings the drives and the boot order
 back, also over a shell an earlier failure left.
+
+The free room of the target storages is also read from the node when the restore starts (in place, from the node the
+VM runs on now), and the room check above takes the larger of that figure and the last scan's. On top of it, a restore
+onto a thick LVM storage is refused, naming the storage, the node and every figure, when its disks cannot fit in what
+the storage has free now plus, in place, what the VM's own volumes there free once PVE removes them. Other storages are
+left to the check above; so is, in place, a storage where that freed room is not known (a VM with snapshots, a
+cloud-init drive, an unused or sizeless volume of the VM there) and a VM whose configuration the node did not show.
+Right before an in-place restore turns the VM off, or a new VM is created, the session makes this last check again
+with the storages the disks land on then (in place, where the VM keeps each disk now) and fails without changing any VM
+when one has filled up since the start. A node that does not tell its room within 10 seconds, or answers with an error,
+leaves the restore to the scan figure as before, with a warning in the server log, and the session then skips its
+check too.
 
 `--power-on` starts the VM after the restore; a VM that does not start is restored all the same, with a warning. A
 restore's task is followed by its UPID too, so a restore survives a restart of the backup server. Two restores of one
@@ -421,8 +452,10 @@ so every storage that holds VM disk images is expected to work.
 ## Monitoring and logging
 
 Every backup and restore is a session in *Activity* (and `abr session list` / `abr session log`), with its progress and
-log: the node and the package version, each disk with its bitmap and whether it was backed up in full or incrementally
-and why, the PVE task's UPID and the lines of its log that matter, warnings and the cause of a failure. The PVE task log
+log: the node, its cluster and the package version, each disk with its bitmap and whether it was backed up in full or incrementally
+and why, the PVE task's UPID and the lines of its log that matter, warnings and the cause of a failure. A backup into an
+S3 repository with Object Lock says how long the lock holds it ("Object Lock (governance) holds this backup for 8
+day(s), until <date>; it cannot be deleted before then"), as the server log does. The PVE task log
 on the node holds the provider's own lines, starting with one that names the run's ID. Credentials and encryption keys
 are never written to either; on the node they never reach a file, and live only in the node helper's memory until the
 task takes them, and then in the processes that use them.
@@ -438,6 +471,7 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | `PVE VMs need an S3 or SMB repository` | Point the job at an S3 or SMB repository, or share the local repository over SMB (`abr repo share add`) |
 | `S3 repository ... has no access key of its own` | Give the repository an access key and secret key; the nodes cannot use the appliance's AWS profile |
 | `Node ... cannot reach repository ...` | The node could not open the repository, so the run did not start and the VM was left as it is; the rest of the message is what the node got, as the next two rows explain |
+| `Node ... cannot use repository ...: The S3 server at ... does not know the access key ...`, or `The manifest of restore point ... cannot be read from repository ...:` with the same causes (or `rejected the request signature`, `denied the access key ...`, `S3 bucket ... does not exist`, `refused the region ...`) | The S3 storage answered and refused the repository's settings, as `abr repo verify` names it: the backup or restore stopped before it wrote or changed anything. A key disabled, deleted or rotated on the storage: give the repository the current key with `abr repo edit --name <repo> --access-key <key> --secret-key` |
 | `S3 bucket ... is not accessible at endpoint ...: curlCode: 28` | The network between that node and the S3 endpoint: the node gave up after several attempts to connect |
 | `mounting //server/share failed` | The share's account and password, and that every node reaches the share on TCP 445 |
 | `unsupported type 'abr'` in the output of `pvesm` or `pvesh` on a node | The node has no abr-pve-backup package while the cluster has the abr storage: a backup on that node installs the package, or remove the package from every node, which removes the storage with the last of them |
@@ -466,8 +500,10 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | `All ... kernel NBD devices of node ... are in use` | Too many restores at once on that node, or other NBD users; run the restore when one has ended |
 | `NBD device(s) ... on node ... are still attached` | A restore task was killed and the node helper could not release its device: run the `nbd-client -d` command the message gives, as root on the node. Until then LVM commands on the node may hang on the device |
 | `cannot name a Proxmox VE VM` | Choose a name of letters, digits and hyphens, in parts separated by dots |
+| `A VM named ... already exists in Proxmox VE (VM ... on node ...)` | Restore under another name with `--new-name`; the VM named stays as it is |
 | `Storage ... does not hold VM disks on node ...` | Restore to a storage that holds VM disks on that node and is enabled there |
 | `would land on bridge ..., which node ... does not have` | Map the adapter to a bridge of the target node with `--network-map` or `--nic-network`; an in-place restore takes no mapping, so add the bridge to the node or restore the VM as a new VM |
+| `would land on bridge ..., which AltaStor may not use: its Proxmox VE user ... has no SDN.Use on ...` or `Bridge ... is not in inventory ... because AltaStor may not use it` | A PVE ACL takes the bridge away from `abr@pve`: give it `SDN.Use` on that path (for example by removing the ACL entry that restricts it), then rescan the inventory, or map the adapter to another bridge |
 | `VM ... is not the VM this job backed up: its SMBIOS UUID is ...` | The job's VM was deleted and another created under its VMID; back the new VM up with a job of its own and remove it from this job |
 | `In-place recovery replaces VM ..., which is now named ...` | The VMID belongs to another VM now; restore as a new VM, or rename the VM back if it is the same one |
 | `the backup data is damaged: backup ... fails its CRC32C check` | The restore point's backup data is damaged on the repository; run `abr backup verify --id <chain>` to mark the damaged points, and restore from an earlier intact point |

@@ -258,9 +258,26 @@ class ProxmoxDiskDTO(_LenientModel):
     passthrough: bool | None = None
 
 
+class ProxmoxCdromDriveDTO(_LenientModel):
+    name: DocStr = None
+    media: DocStr = None
+    storage: DocStr = None
+    backup: bool | None = None
+
+
+class ProxmoxUnusedVolumeDTO(_LenientModel):
+    name: DocStr = None
+    storage: DocStr = None
+    path: DocStr = None
+    capacity_bytes: DocInt = None
+    backup: bool | None = None
+
+
 class ProxmoxVmDetailsDTO(_LenientModel):
     template: bool | None = None
     disks: list[ProxmoxDiskDTO] | DocArray = None
+    cdrom_drives: list[ProxmoxCdromDriveDTO] | DocArray = None
+    unused_volumes: list[ProxmoxUnusedVolumeDTO] | DocArray = None
 
 
 class InventoryTreeNodeDTO(_LenientModel):
@@ -473,6 +490,7 @@ class InventoryDTO(_LenientModel):
     active_session_count: int = 0
     can_delete: bool = True
     delete_disabled_reason: str | None = None
+    warnings: DocStrArray = Field(default=None, description="Said by inventory add when bypass_vcenter registered a host its vCenter manages")
 
 
 class InventoryList(_LenientModel):
@@ -1289,6 +1307,7 @@ class CreateInventoryRequest(_LenientModel):
     api: LaxStr | None = Field(default=None, description="vSphere only: how disks are read and written, vddk (the VMware VDDK) or soap (the vSphere SOAP API through abr-vmdk-tool); inherit or omitted uses the server-wide API (GET /system/vsphere)")
     transport: LaxStr | None = Field(default=None, description="The same as api (its earlier name); give one of them")
     vddk_library: LaxStr | None = Field(default=None, description="vSphere only: the full path of the VDDK library file on the backup server, which must export VixDiskLib_InitEx, or librevddk for the LibreVDDK library of the server; inherit, empty or omitted uses the server-wide one")
+    bypass_vcenter: LaxBool | None = Field(default=None, description="vSphere only: true registers an ESXi host that a vCenter manages directly, for use while that vCenter is down; without it such a host is refused. The inventory stays until it is removed")
 
 
 class UpdateInventoryRequest(_LenientModel):
@@ -2486,7 +2505,10 @@ class InventoryTestResult(_LenientModel):
     code: DocStr = None
     message: DocStr = None
     cluster: DocStr = None
+    management_server: DocStr = Field(default=None, description="The vCenter that manages a refused ESXi host")
+    vcenter_inventory: DocStr = Field(default=None, description="The inventory that vCenter is registered as here, if it is")
     error: DocStr = None
+    warnings: DocStrArray = None
 
 
 class BackupDeleteResult(_LenientModel):

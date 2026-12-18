@@ -17,11 +17,13 @@ from python.srv.core.mongo_db_wrapper import (
     REPOSITORIES,
     RESOURCES_BY_HV,
 )
+from python.srv.core.s3_diagnosis import S3Reply
 from python.srv.core.task_executor import TaskStopRequested
 from python.srv.plugins.pve import pve_restore
 from python.srv.plugins.pve.node_helper import NodeHelperError
 from python.srv.plugins.pve.pve import (
     PveAccess,
+    PveError,
     guest_config_identity_uid,
     identity_uid,
     restore_metadata,
@@ -615,6 +617,7 @@ class FakeCluster:
         self.taken: list[str] = []
         self.storages = {"local-lvm": {"storage": "local-lvm", "active": 1}, "local-zfs": {"active": 1}}
         self.node_bridges = ["vmbr0", "vmbr1"]
+        self.hidden_bridges: dict[str, str] = {}
         self.state = "running"
         self.config = dict(CONFIG)
         self.config_after_start: dict | None = None
@@ -628,6 +631,8 @@ class FakeCluster:
         self.pve_tasks: list[dict] = []
         self.task_logs: dict[str, list[str]] = {}
         self.task_queries: list[dict] = []
+        self.named: dict[str, list[dict]] = {}
+        self.name_queries: list[str] = []
 
     def __enter__(self):
         return self
@@ -644,11 +649,20 @@ class FakeCluster:
     def next_vm_id(self):
         return self.next_ids.pop(0)
 
+    def vms_named(self, name):
+        self.name_queries.append(name)
+        return [vm for key, vms in self.named.items() if key.lower() == name.lower() for vm in vms]
+
     def image_storages(self, node):
         return self.storages
 
     def bridges(self, node):
         return list(self.node_bridges)
+
+    def bridge_use_refused(self, bridge):
+        if bridge in self.hidden_bridges:
+            return self.hidden_bridges[bridge], f"/sdn/zones/localnetwork/{bridge}"
+        return None
 
     def locate_vm(self, vmid):
         return dict(self.located)
@@ -696,6 +710,8 @@ class SessionTests(unittest.TestCase):
             )
         )
         self.enterContext(patch.dict("os.environ", ENV))
+        self.bucket_reply: S3Reply | None = None
+        self.enterContext(patch("python.srv.core.s3_diagnosis.ask_bucket", lambda config: self.bucket_reply))
 
     def run_session(self, cluster: FakeCluster, parameters: dict | None = None, result: dict | None = None) -> dict:
         task = {
@@ -986,10 +1002,12 @@ class SessionTests(unittest.TestCase):
                 "log_lines": 40,
             }
         }
+        cluster.named["web-restored"] = [{"vmid": "120", "node": NODE}]
         outcome = self.run_session(cluster, result=earlier)
         self.assertEqual(cluster.api.started, [])
         self.assertEqual(cluster.api.followed, [{"upid": UPID, "log_start": 40}])
         self.assertEqual(outcome["target_vm_id"], "120")
+        self.assertEqual(cluster.name_queries, [])
 
     def test_an_in_place_restore_turns_the_vm_off_and_restores_over_it(self):
         cluster = FakeCluster()
@@ -1295,6 +1313,38 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(cluster.puts, [])
         self.assertEqual(cluster.state, "running")
 
+    def test_an_in_place_restore_onto_a_bridge_abr_may_not_use_names_the_missing_right(self):
+        cluster = FakeCluster()
+        cluster.node_bridges = ["vmbr0"]
+        cluster.hidden_bridges = {"vmbr1": "abr@pve"}
+
+        with self.assertRaises(PveRestoreError) as raised:
+            self.run_session(cluster, {"restore_mode": "in_place", "force": True, "power_on": True})
+
+        self.assertEqual(
+            str(raised.exception),
+            "Network adapter net1 would land on bridge vmbr1, which AltaStor may not use: its Proxmox VE user abr@pve "
+            f"has no SDN.Use on /sdn/zones/localnetwork/vmbr1, so node {NODE} does not list the bridge to it either. "
+            "Give abr@pve SDN.Use on /sdn/zones/localnetwork/vmbr1 in Proxmox VE, or restore the VM as a new VM and "
+            "map the adapter to one of vmbr0",
+        )
+        self.assertEqual(cluster.api.started, [])
+        self.assertEqual(cluster.state, "running")
+
+    def test_a_new_vm_on_a_bridge_abr_may_not_use_is_refused_naming_the_right_and_creates_nothing(self):
+        cluster = FakeCluster()
+        cluster.node_bridges = ["vmbr0"]
+        cluster.hidden_bridges = {"vmbr1": "abr@pve"}
+
+        with self.assertRaises(PveRestoreError) as raised:
+            self.run_session(cluster)
+
+        message = str(raised.exception)
+        self.assertIn("which AltaStor may not use: its Proxmox VE user abr@pve has no SDN.Use", message)
+        self.assertTrue(message.endswith("or map it to one of vmbr0"), message)
+        self.assertNotIn("does not have", message)
+        self.assertEqual(cluster.api.started, [])
+
     def test_the_node_checks_the_repository_without_the_encryption_key(self):
         cluster = FakeCluster()
         self.run_session(cluster, {"encryption_key": "secret-key"})
@@ -1325,6 +1375,85 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(cluster.state, "running")
         self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
 
+    def test_a_restore_from_a_repository_whose_key_the_storage_refuses_names_the_key_and_creates_no_vm(self):
+        cluster = FakeCluster()
+        cluster.shell_.unreachable = (
+            "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: No response body.. Create the "
+            "bucket or enable bucket auto-creation."
+        )
+        self.bucket_reply = S3Reply(403, "InvalidAccessKeyId", "The Access Key Id you provided does not exist", "")
+
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING"), self.assertRaises(PveRestoreError) as raised:
+            self.run_session(cluster)
+
+        self.assertRegex(
+            str(raised.exception),
+            rf"^Node {NODE} cannot use repository S3: The S3 server at \S+ does not know the access key '[^']+'\. Check "
+            r"the access key\. If the key was changed on the S3 server, give the repository the current one: abr repo "
+            r'edit --name "S3" --access-key <key> --secret-key$',
+        )
+        self.assertEqual(cluster.api.started, [])
+        self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
+
+    def test_a_manifest_the_server_cannot_read_with_a_refused_key_names_the_key(self):
+        from python.srv.services import session_manifests
+
+        unreadable = session_manifests.ManifestUnreadable(
+            "the manifest in pve/web/task-c cannot be read: S3 bucket 'backups' is not accessible at endpoint "
+            "http://s3.example.com:9000: No response body.. Create the bucket or enable bucket auto-creation."
+        )
+        self.bucket_reply = S3Reply(403, "InvalidAccessKeyId", "Your account is disabled; please contact your administrator.", "")
+        cluster = FakeCluster()
+
+        with (
+            patch.object(session_manifests, "restore_manifest", side_effect=unreadable),
+            self.assertLogs("python.srv.plugins.pve.pve_restore", "WARNING"),
+            self.assertRaises(PveRestoreError) as raised,
+        ):
+            self.run_session(cluster)
+
+        self.assertEqual(
+            str(raised.exception),
+            "The manifest of restore point point-c cannot be read from repository S3: The S3 server at "
+            "http://s3.example.com:9000 does not know the access key 'abr-dev'. Check the access key. If the key was "
+            'changed on the S3 server, give the repository the current one: abr repo edit --name "S3" --access-key '
+            "<key> --secret-key",
+        )
+        self.assertEqual(cluster.api.started, [])
+
+    def test_a_manifest_the_server_cannot_read_for_another_reason_keeps_the_reason_without_the_create_bucket_advice(self):
+        from python.srv.services import session_manifests
+
+        not_answering = (
+            "the manifest in pve/web/task-c cannot be read: S3 bucket 'backups' is not accessible at endpoint "
+            "http://s3.example.com:9000: curlCode: 7, Couldn't connect to server. Create the bucket or enable "
+            "bucket auto-creation."
+        )
+        served = (
+            "the manifest in pve/web/task-c cannot be read: S3 bucket 'backups' is not accessible at endpoint "
+            "http://s3.example.com:9000: No response body."
+        )
+        for text, reply, shown in (
+            (
+                not_answering,
+                None,
+                (
+                    "The manifest of restore point point-c cannot be read: the manifest in pve/web/task-c cannot be "
+                    "read: S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: curlCode: 7, "
+                    "Couldn't connect to server."
+                ),
+            ),
+            (served, S3Reply(200, "", "", "us-east-1"), f"The manifest of restore point point-c cannot be read: {served}"),
+        ):
+            with self.subTest(shown=shown[-40:]):
+                self.bucket_reply = reply
+                with (
+                    patch.object(session_manifests, "restore_manifest", side_effect=session_manifests.ManifestUnreadable(text)),
+                    self.assertRaises(PveRestoreError) as raised,
+                ):
+                    self.run_session(FakeCluster())
+                self.assertEqual(str(raised.exception), shown)
+
     def test_a_restore_to_a_new_vm_from_a_repository_the_node_cannot_reach_creates_no_vm(self):
         cluster = FakeCluster()
         cluster.shell_.unreachable = "mounting //nas/backup failed: mount error(13): Permission denied"
@@ -1334,6 +1463,40 @@ class SessionTests(unittest.TestCase):
 
         self.assertEqual(cluster.api.started, [])
         self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
+
+    def test_a_new_vm_under_a_name_a_vm_of_the_cluster_has_is_refused_before_anything_is_made(self):
+        cluster = FakeCluster()
+        cluster.named["Web-Restored"] = [{"vmid": "104", "node": NODE}, {"vmid": "131", "node": "node2"}]
+
+        with self.assertRaisesRegex(
+            PveRestoreError,
+            r"^A VM named web-restored already exists in Proxmox VE \(VM 104 on node node1, VM 131 on node node2\); "
+            r"it is left as it is and no VM is created\. Restore under another name$",
+        ):
+            self.run_session(cluster)
+
+        self.assertEqual(cluster.name_queries, ["web-restored"])
+        self.assertEqual(cluster.api.started, [])
+        self.assertEqual(cluster.next_ids, ["120", "121", "122"])
+        self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
+        self.assertEqual(self.runs(), [])
+
+    def test_a_new_vm_under_a_free_name_asks_the_cluster_once_and_is_restored(self):
+        cluster = FakeCluster()
+        cluster.named["web"] = [{"vmid": "9002", "node": NODE}]
+
+        self.run_session(cluster)
+
+        self.assertEqual(cluster.name_queries, ["web-restored"])
+        self.assertEqual(len(cluster.api.started), 1)
+
+    def test_an_in_place_restore_does_not_ask_for_its_own_name(self):
+        cluster = FakeCluster()
+        cluster.named["web"] = [{"vmid": "9002", "node": NODE}]
+
+        self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+
+        self.assertEqual(cluster.name_queries, [])
 
     def test_an_in_place_restore_ignores_a_mapping_and_checks_the_bridges_the_vm_was_backed_up_with(self):
         cluster = FakeCluster()
@@ -1424,6 +1587,97 @@ class RestoreContextTests(unittest.TestCase):
             [(nic["label"], nic["source_network"], nic["mac_address"]) for nic in source["nics"]],
             [("net0", "vmbr0", "BC:24:11:00:00:01"), ("net1", "vmbr1", "BC:24:11:00:00:02")],
         )
+
+
+class _RoomCluster:
+    def __init__(self, room):
+        self.room = room
+        self.asked = []
+
+    def room_for(self, node, vm_id=None):
+        self.asked.append((node, vm_id))
+        if isinstance(self.room, Exception):
+            raise self.room
+        return self.room, {}
+
+
+class RoomBeforeTheVmIsTouchedTests(unittest.TestCase):
+    GIB = 1 << 30
+
+    def disks(self, **sizes):
+        return {drive: {"capacity_bytes": gib * self.GIB, "data_bytes": self.GIB} for drive, gib in sizes.items()}
+
+    def test_a_storage_filled_since_the_restore_started_stops_it_before_any_vm_changes(self):
+        cluster = _RoomCluster({"local-lvm": {"free": self.GIB // 2, "type": "lvm", "own": 3 * self.GIB}})
+
+        with self.assertRaises(PveRestoreError) as raised:
+            pve_restore._check_room(
+                cluster, "n1", {"scsi0": "local-lvm", "scsi1": "local-lvm"}, self.disks(scsi0=3, scsi1=1), "103"
+            )
+
+        self.assertEqual(
+            str(raised.exception),
+            "Datastore 'local-lvm' on node n1 does not have enough free space for the disks that land on it: 4.00 GiB "
+            "required, 0.50 GiB free and 3.00 GiB that Proxmox VE frees when it removes the VM's own volumes there "
+            "before it writes the restored ones. The restore stopped before it changed any VM",
+        )
+        self.assertEqual(cluster.asked, [("n1", "103")])
+
+    def test_disks_that_fit_once_the_vms_own_volumes_are_gone_go_on(self):
+        cluster = _RoomCluster({"local-lvm": {"free": self.GIB // 2, "type": "lvm", "own": 3 * self.GIB}})
+
+        pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm"}, self.disks(scsi0=3), "103")
+
+    def test_a_new_vm_frees_nothing(self):
+        cluster = _RoomCluster({"local-lvm": {"free": 2 * self.GIB, "type": "lvm", "own": 3 * self.GIB}})
+
+        with self.assertRaises(PveRestoreError):
+            pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm"}, self.disks(scsi0=3), None)
+        self.assertEqual(cluster.asked, [("n1", None)])
+
+    def test_a_disk_moved_since_the_backup_is_counted_where_it_is_now(self):
+        cluster = _RoomCluster(
+            {"local-lvm": {"free": 10 * self.GIB, "type": "lvm"}, "zfs": {"free": self.GIB, "type": "lvm", "own": 0}}
+        )
+
+        with self.assertRaises(PveRestoreError) as raised:
+            pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm", "scsi1": "zfs"}, self.disks(scsi0=3, scsi1=2), "103")
+
+        self.assertIn("Datastore 'zfs' on node n1", str(raised.exception))
+
+    def test_a_drive_left_out_of_the_restore_takes_no_room(self):
+        cluster = _RoomCluster({"local-lvm": {"free": self.GIB, "type": "lvm"}})
+
+        pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm"}, self.disks(scsi0=1, scsi1=500), "103")
+
+    def test_a_restore_started_before_the_check_existed_is_not_asked_about(self):
+        cluster = _RoomCluster({})
+
+        pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm"}, {}, "103")
+
+        self.assertEqual(cluster.asked, [])
+
+    def test_a_storage_the_node_does_not_report_now_is_left_to_the_storage_check(self):
+        cluster = _RoomCluster({"other": {"free": 0, "type": "lvm"}})
+
+        pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm"}, self.disks(scsi0=4), "103")
+
+        self.assertEqual(cluster.asked, [("n1", "103")])
+
+    def test_a_thin_storage_is_not_judged_by_the_room_it_shows(self):
+        cluster = _RoomCluster({"local-lvm": {"free": 0, "type": "lvmthin", "own": 0}})
+
+        pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm"}, self.disks(scsi0=4), "103")
+
+    def test_a_node_that_cannot_tell_its_room_now_lets_the_restore_go_on_as_before(self):
+        for error in (PveApiError("GET /nodes/n1/storage: timed out"), PveError("no answer"), OSError("reset"), KeyError("total")):
+            with self.subTest(error=type(error).__name__):
+                cluster = _RoomCluster(error)
+
+                with self.assertLogs(pve_restore.logger, "WARNING") as logged:
+                    pve_restore._check_room(cluster, "n1", {"scsi0": "local-lvm"}, self.disks(scsi0=4), "103")
+
+                self.assertIn("could not be read again before the restore", logged.output[0])
 
 
 if __name__ == "__main__":
