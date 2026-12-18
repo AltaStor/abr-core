@@ -176,6 +176,13 @@ def _disk_name(disk: dict[str, Any], identity: str) -> str:
     return str(disk.get("disk_label") or disk.get("drive") or disk.get("abr_backup_name") or identity)
 
 
+def merged_disk(position: int, total: int, template: dict[str, Any]) -> str:
+    """How the session log names a disk it merges: its number and the VM's name for it (scsi0, Hard disk 1, a Hyper-V
+    slot), as a full or an incremental names it, or its backup name when the restore point has no label."""
+    label = _disk_name(template, "").strip()
+    return f"disk {position + 1}/{total}" + (f" ({label})" if label else "")
+
+
 def disks_of_newest(points: list[dict[str, Any]], merges: list[dict[str, Any]]) -> list[dict[str, Any]]:
     order = {_disk_identity(disk, position): position for position, disk in enumerate(_artifact_disks(points[-1]))}
     return sorted((merge for merge in merges if merge["identity"] in order), key=lambda merge: order[merge["identity"]])
@@ -591,11 +598,12 @@ def run_synthetic_full(
             backup_name = str(template.get("abr_backup_name") or "")
             base = int(position * 100 / total)
             span = max(int(100 / total), 1)
-            _emit(base, f"Merging disk {position + 1}/{total}")
+            disk = merged_disk(position, total, template)
+            _emit(base, f"Merging {disk}")
             in_flight = backup_name
 
-            def _on_progress(percent: int, _block: int, base=base, span=span, position=position) -> None:
-                _emit(base + int(percent * span / 100), f"Merging disk {position + 1}/{total}: {percent}%")
+            def _on_progress(percent: int, _block: int, base=base, span=span, disk=disk) -> None:
+                _emit(base + int(percent * span / 100), f"Merging {disk}: {percent}%")
 
             try:
                 result = copy_disk_tool_chain(
@@ -622,15 +630,12 @@ def run_synthetic_full(
                 detail = _no_room_detail(repository, points, free_at_start)
                 if not detail and DAMAGED_DATA.search(str(exc)):
                     detail = f"{exc}. {damaged_chain_note(points, task_id)}"
-                raise SyntheticFullError(
-                    f"Merging disk {position + 1}/{total} failed: {detail or exc}"
-                ) from exc
+                raise SyntheticFullError(f"Merging {disk} failed: {detail or exc}") from exc
             except OSError as exc:
                 if exc.errno != errno.ENOSPC:
                     raise
                 raise SyntheticFullError(
-                    f"Merging disk {position + 1}/{total} failed: "
-                    + _out_of_space_message(repository, _free_bytes_at_start(repository))
+                    f"Merging {disk} failed: " + _out_of_space_message(repository, _free_bytes_at_start(repository))
                 ) from exc
 
             written_names.append(backup_name)

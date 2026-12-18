@@ -259,6 +259,9 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A synthetic full's session log numbered the disks it merged ("Merging disk 2/2 failed: ...") without naming them,
+  while a full and an incremental name each disk. Each merge line now names the disk as the VM does (scsi0, Hard disk
+  1, a Hyper-V slot), or by its backup name: "Merging disk 2/2 (scsi1)", "Merging disk 2/2 (scsi1) failed: ...".
 - A Proxmox VE setup (`abr inventory add`, or `abr inventory edit --password`) that reached the nodes and failed on one
   of them, as when apt could not install abr-pve-backup because dpkg's lock was held, answered 422
   `inventory_unreachable` with `details.service` `ssh` and port 22, as for a node SSH cannot reach. It now answers 422

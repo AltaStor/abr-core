@@ -627,6 +627,34 @@ class SyntheticFullRunTests(unittest.TestCase):
         removed = [call.args[2] for call in remove_mock.call_args_list]
         self.assertEqual(removed, ["01-disk.vmdk", "02-disk.vmdk"])
 
+    @patch("python.srv.services.synthetic_full.remove_disk_tool_backup")
+    @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
+    def test_the_log_names_each_disk_it_merges_and_the_one_that_failed(self, copy_mock, _remove) -> None:
+        for point_id, mode in (("p1", "full"), ("p2", "incremental"), ("p3", "incremental")):
+            task_id = f"task-{point_id}"
+            BACKUPS[point_id]["artifact"]["disks"] = [_pve(task_id, "scsi0", mode), _pve(task_id, "scsi1", mode)]
+        copy_mock.side_effect = lambda **options: options["on_progress"](50, 0) or {
+            "raw_data_size": 1, "stored_data_size": 1, "merged_from": 3
+        }
+        updates: list[dict[str, object]] = []
+
+        synthetic_full.run_synthetic_full(self._task(), progress_callback=updates.append)
+
+        merging = [str(update["message"]) for update in updates if str(update["message"]).startswith("Merging disk")]
+        self.assertEqual(
+            merging,
+            ["Merging disk 1/2 (scsi0)", "Merging disk 1/2 (scsi0): 50%", "Merging disk 2/2 (scsi1)", "Merging disk 2/2 (scsi1): 50%"],
+        )
+
+        copy_mock.side_effect = [{"raw_data_size": 1, "stored_data_size": 1, "merged_from": 3}, StorageToolError("disk full")]
+        with self.assertRaises(SyntheticFullError) as caught:
+            synthetic_full.run_synthetic_full(self._task())
+        self.assertEqual(str(caught.exception), "Merging disk 2/2 (scsi1) failed: disk full")
+
+    def test_a_merged_disk_without_a_label_is_named_by_its_backup_name(self) -> None:
+        self.assertEqual(synthetic_full.merged_disk(0, 2, {"abr_backup_name": "02-disk.vmdk"}), "disk 1/2 (02-disk.vmdk)")
+        self.assertEqual(synthetic_full.merged_disk(1, 2, {}), "disk 2/2")
+
     def _available_chain(self) -> None:
         for point_id, parent in (("p1", None), ("p2", "p1"), ("p3", "p2")):
             BACKUPS[point_id]["status"] = "available"
