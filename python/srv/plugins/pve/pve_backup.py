@@ -511,10 +511,13 @@ class TaskLog:
 
     Every progress report also says what the run has read and stored so far, as a VMware or Hyper-V session does
     (ABR-694): a disk that is done counts with the bytes the provider reported for it; a disk in a full backup counts
-    its percent of its size, as the vSphere data mover's percent is counted; a disk in an incremental, whose percent is
-    of its dirty blocks alone, counts once it is done. What is stored is measured in the session's folder when this
-    server sees it (a local or SMB repository), and is otherwise the sum of the disks that are done. tick() reports the
-    same between the provider's lines, which come only every ten percent of a disk."""
+    its percent of the data it holds when its storage tells that (held), as a vSphere disk follows the data CBT says it
+    holds, and of its size otherwise; a disk in an incremental, whose percent is of its dirty blocks alone, counts once
+    it is done. The bytes read never go back while the run goes on (ABR-806): a disk that ends with fewer bytes read
+    than its percent counted holds the counter where it was until the next disks pass it. What is stored is measured in
+    the session's folder when this server sees it (a local or SMB repository), and is otherwise the sum of the disks
+    that are done. tick() reports the same between the provider's lines, which come only every ten percent of a
+    disk."""
 
     def __init__(
         self,
@@ -523,11 +526,18 @@ class TaskLog:
         start: int = 15,
         span: int = 73,
         *,
+        held: dict[str, int] | None = None,
         measure_stored: Callable[[], int] | None = None,
         tick_seconds: float = 5.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.capacity = {device: max(int(size), 0) for device, size in sizes.items()}
+        # What a full backup of the disk will read, as far as is known before it does.
+        self.expected = {
+            device: min(int((held or {}).get(device) or size), size) if size else int((held or {}).get(device) or 0)
+            for device, size in self.capacity.items()
+        }
+        self.read_floor = 0
         self.sizes = {device: max(size, 1) for device, size in sizes.items()}
         self.percent: dict[str, int] = {}
         self.kind: dict[str, str] = {}
@@ -555,7 +565,8 @@ class TaskLog:
             if device in self.read_done:
                 read += self.read_done[device]
             elif self.kind.get(device) == "full":
-                read += self.capacity.get(device, 0) * self.percent.get(device, 0) // 100
+                read += self.expected.get(device, 0) * self.percent.get(device, 0) // 100
+        read = self.read_floor = max(read, self.read_floor)
         stored = sum(self.stored_done.values())
         if self.measure_stored is not None:
             try:
@@ -612,6 +623,15 @@ class TaskLog:
             self._report(f"{match.group(1)}: dirty bitmap {match.group(2)}")
         elif text.startswith("ERROR:") or text.startswith("TASK ERROR:"):
             self.emit("transfer", self.progress(), text, log_level="error")
+
+
+def _volume_data_bytes(cluster: PveNode, node: str, vmid: str, disks: list[dict[str, Any]]) -> dict[str, int]:
+    """The data each disk's volume holds, where its storage tells it; only the live counter of a full uses it."""
+    try:
+        return cluster.volume_data_bytes(node, vmid, [str(disk["datastore_path"]) for disk in disks])
+    except Exception as exc:  # noqa: BLE001 - a live counter that follows the capacity is no reason to fail a backup
+        logger.info("Could not read how much data the disks of VM %s hold (%s); the live read counter follows their size", vmid, exc)
+        return {}
 
 
 _FREEZE_ISSUED = "issuing guest-agent 'fs-freeze' command"
@@ -1355,9 +1375,11 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                     "started_at": str((resumed or {}).get("started_at") or utc_now()),
                     "power_state": str((resumed or {}).get("power_state") or located.get("status") or ""),
                 }
+                held = _volume_data_bytes(cluster, node, vmid, disks)
                 log = TaskLog(
                     {drive_device(disk["drive"]): int(disk["capacity_bytes"]) for disk in disks},
                     emit,
+                    held={drive_device(disk["drive"]): held[disk["datastore_path"]] for disk in disks if disk["datastore_path"] in held},
                     # The nodes write an S3 repository's objects straight to the bucket: nothing here to measure.
                     measure_stored=None if is_s3_repository(repository) else lambda: _dir_size_bytes(task_root),
                 )

@@ -483,6 +483,24 @@ class NodeTests(unittest.TestCase):
         other = next(vm for vm in inventory["virtual_machines"] if vm["vm_id"] == "9004")
         self.assertEqual(other["unused_volumes"], [])
 
+    def test_the_data_a_volume_holds_is_what_its_storage_says_is_used_up_to_its_size(self):
+        fake = self._content(
+            [
+                {"volid": "local-lvm:vm-9002-disk-0", "size": 5 << 30, "used": 1 << 30},
+                {"volid": "local-lvm:vm-9002-disk-1", "size": 5 << 30, "used": 6 << 30},
+                {"volid": "local-lvm:vm-9002-disk-2", "size": 5 << 30, "used": 0},
+                {"volid": "local-lvm:vm-9002-disk-3", "size": 5 << 30},
+                {"volid": "local-lvm:vm-9002-disk-9", "size": 2 << 30, "used": 1 << 20},
+            ]
+        )
+        wanted = [f"local-lvm:vm-9002-disk-{number}" for number in range(4)]
+
+        held = self.node(fake).volume_data_bytes("node1", "9002", wanted)
+
+        self.assertEqual(held, {"local-lvm:vm-9002-disk-0": 1 << 30, "local-lvm:vm-9002-disk-1": 5 << 30})
+        with self.assertLogs("python.srv.plugins.pve.pve", "WARNING"):
+            self.assertEqual(self.node(self._content(None)).volume_data_bytes("node1", "9002", wanted), {})
+
     def test_an_unused_volume_the_token_may_not_see_is_reported_without_a_size(self):
         quiet = self.node(self._content([{"volid": "local-lvm:vm-9002-disk-1", "size": 5 << 30}])).get_inventory()
         with self.assertLogs("python.srv.plugins.pve.pve", "WARNING") as logs:

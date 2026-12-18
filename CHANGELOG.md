@@ -259,6 +259,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- The live bytes read of a Proxmox VE full backup (`processed_bytes`) counted each disk's capacity while it was read
+  and dropped to the bytes vzdump read when the disk ended, so it went back at every disk and a rate computed from it
+  went negative. A disk being read in full now counts against the data its storage says the volume holds (the
+  storage content's `used`, as a qcow2 file or a ZFS volume tell it), and against its size where the storage does
+  not tell it; the counter never goes back while the backup runs. The completed session still counts what vzdump read.
 - A synthetic full's session log numbered the disks it merged ("Merging disk 2/2 failed: ...") without naming them,
   while a full and an incremental name each disk. Each merge line now names the disk as the VM does (scsi0, Hard disk
   1, a Hyper-V slot), or by its backup name: "Merging disk 2/2 (scsi1)", "Merging disk 2/2 (scsi1) failed: ...".

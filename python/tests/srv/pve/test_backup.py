@@ -376,6 +376,39 @@ class TaskLogTests(unittest.TestCase):
             [(0, 0), (300, 0), (300, 0), (300, 0), (320, 7), (1010, 307)],
         )
 
+    def _full_of_two_disks(self, **options) -> list[int]:
+        events: list[dict] = []
+        log = TaskLog(
+            {"drive-scsi0": 3000, "drive-scsi1": 2000},
+            lambda stage, progress, message, **extra: events.append(extra),
+            **options,
+        )
+        for disk, read in (("scsi0", 970), ("scsi1", 1070)):
+            log.line(f"INFO: drive-{disk}: full backup to {disk}, bitmap new")
+            for percent in (10, 50, 90):
+                log.line(f"INFO: drive-{disk}: {percent}%")
+            log.line(f"INFO: drive-{disk}: full backup {disk}, {read} bytes read, {read // 3} stored")
+        return [extra["processed_bytes"] for extra in events]
+
+    def test_the_bytes_read_of_a_full_never_go_back_when_a_disk_ends_below_its_size(self):
+        # ABR-806: each disk's percent counts by its size, and the disk ends with the bytes vzdump read of it.
+        read = self._full_of_two_disks()
+
+        self.assertEqual(read, [0, 300, 1500, 2700, 2700, 2700, 2700, 2700, 2770, 2770])
+        self.assertEqual(read, sorted(read))
+
+    def test_a_full_disk_counts_its_percent_of_the_data_its_storage_says_it_holds(self):
+        read = self._full_of_two_disks(held={"drive-scsi0": 1000, "drive-scsi1": 1100})
+
+        self.assertEqual(read, [0, 100, 500, 900, 970, 970, 1080, 1520, 1960, 2040])
+
+    def test_held_data_above_the_size_counts_as_the_size(self):
+        log = TaskLog({"drive-scsi0": 1000}, lambda *args, **extra: None, held={"drive-scsi0": 5000})
+        log.line("INFO: drive-scsi0: full backup to scsi0, bitmap new")
+        log.line("INFO: drive-scsi0: 50%")
+
+        self.assertEqual(log.counters()["processed_bytes"], 500)
+
     def test_what_is_stored_is_measured_in_the_sessions_folder_and_reported_between_lines(self):
         events: list[tuple] = []
         now = {"t": 0.0}

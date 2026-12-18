@@ -737,8 +737,8 @@ class PveNode(Hypervisor):
     def vm_config(self, node: str, vm_id: str) -> dict[str, Any]:
         return dict(self.api.get(f"/nodes/{quote(node, safe='')}/qemu/{quote(str(vm_id), safe='')}/config") or {})
 
-    def volume_sizes(self, node: str, vm_id: str, volumes: list[str]) -> dict[str, int]:
-        sizes: dict[str, int] = {}
+    def _volume_rows(self, node: str, vm_id: str, volumes: list[str]) -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = []
         for storage in sorted({volume_storage(volume) for volume in volumes} - {""}):
             try:
                 rows = self.api.get(
@@ -747,14 +747,25 @@ class PveNode(Hypervisor):
             except PveApiError as exc:
                 logger.warning("Could not list the volumes of VM %s on storage %s of node %s: %s", vm_id, storage, node, exc)
                 continue
-            sizes.update(
-                {
-                    str(row.get("volid")): int(row["size"])
-                    for row in rows
-                    if isinstance(row, dict) and row.get("volid") and row.get("size")
-                }
-            )
-        return sizes
+            found.extend(row for row in rows if isinstance(row, dict) and row.get("volid"))
+        return found
+
+    def volume_sizes(self, node: str, vm_id: str, volumes: list[str]) -> dict[str, int]:
+        return {
+            str(row["volid"]): int(row["size"]) for row in self._volume_rows(node, vm_id, volumes) if row.get("size")
+        }
+
+    def volume_data_bytes(self, node: str, vm_id: str, volumes: list[str]) -> dict[str, int]:
+        """How much data each volume holds, for those whose storage tells it ("used" of the storage's content: a qcow2
+        file's allocated size, a ZFS volume's used space), never more than the volume's size. A storage that tells
+        nothing useful there, as many do, leaves its volumes out."""
+        held: dict[str, int] = {}
+        for row in self._volume_rows(node, vm_id, volumes):
+            used, size = row.get("used"), row.get("size")
+            if str(row["volid"]) not in volumes or not isinstance(used, int) or isinstance(used, bool) or used <= 0:
+                continue
+            held[str(row["volid"])] = min(used, int(size)) if isinstance(size, int) and size > 0 else used
+        return held
 
     def _vm_record(
         self,
