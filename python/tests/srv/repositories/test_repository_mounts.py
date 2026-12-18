@@ -6,6 +6,7 @@ from __future__ import annotations
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -18,7 +19,7 @@ from python.srv.core.mongo_db_wrapper import (
     REPOSITORIES,
     TASKS,
 )
-from python.srv.services import api_errors, repository_mounts, session_lock, share_mount
+from python.srv.services import api_errors, repository_catalog, repository_mounts, session_lock, share_mount
 from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.engine import (
     point_records,
@@ -511,6 +512,104 @@ class StartupTests(_MountsCase):
 
         self.assertIn("cannot be decrypted with this server's credential key", failures[self.repository["id"]])
         self.assertEqual(self.broker.calls, [])
+
+
+class AttemptInProgressTests(_MountsCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.repository = self.add()
+        self.broker.mounts.clear()
+        self.broker.write()
+        self.started = threading.Event()
+        self.release = threading.Event()
+        answer = self.broker
+
+        def slow(socket_path, operation, arguments, *, timeout):
+            if operation == "mount":
+                self.started.set()
+                self.release.wait(10)
+                raise broker_client.BrokerRefused("refused", "mount error 115 (could not connect to nas.example): the server did not answer")
+            return answer(socket_path, operation, arguments, timeout=timeout)
+
+        handle = patch.object(repository_mounts.broker_client, "call", side_effect=slow)
+        handle.start()
+        self.addCleanup(handle.stop)
+
+    def attempt(self) -> threading.Thread:
+        outcome: list[BaseException | None] = []
+
+        def run() -> None:
+            try:
+                repository_mounts.ensure_mounted(REPOSITORIES[self.repository["id"]])
+                outcome.append(None)
+            except BaseException as exc:
+                outcome.append(exc)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.addCleanup(lambda: self.assertIsInstance(outcome[0] if outcome else None, ApiError))
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(self.release.set)
+        self.assertTrue(self.started.wait(5))
+        return thread
+
+    def test_reading_the_repository_does_not_wait_for_a_mount_attempt(self) -> None:
+        thread = self.attempt()
+        started = time.monotonic()
+
+        listed = repository_records.normalize_repository_record(REPOSITORIES[self.repository["id"]])
+
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertTrue(thread.is_alive())
+        self.assertEqual(listed["status"], "unavailable")
+        self.assertIn("nothing is mounted there, and an attempt to mount it is in progress", listed["storage"]["error"])
+        self.release.set()
+        thread.join(5)
+
+    def test_the_last_reason_stays_shown_while_the_next_attempt_runs_and_the_flag_goes_when_it_ends(self) -> None:
+        self.release.set()
+        self.attempt().join(5)
+        self.release.clear()
+        self.started.clear()
+        thread = self.attempt()
+
+        error = repository_records.normalize_repository_record(REPOSITORIES[self.repository["id"]])["storage"]["error"]
+
+        self.assertIn(
+            "nothing is mounted there, and an attempt to mount it is in progress; the last attempt to mount it said: The share "
+            "of repository NAS could not be mounted: mount error 115",
+            error,
+        )
+        self.release.set()
+        thread.join(5)
+        self.assertFalse(repository_mounts.attempt_running(self.repository["id"]))
+        error = repository_records.normalize_repository_record(REPOSITORIES[self.repository["id"]])["storage"]["error"]
+        self.assertNotIn("in progress", error)
+        self.assertIn("mount error 115", error)
+
+    def test_the_state_of_another_repository_is_recorded_and_read_while_a_mount_attempt_runs(self) -> None:
+        thread = self.attempt()
+        started = time.monotonic()
+
+        repository_mounts._note("other", "refused")
+
+        self.assertEqual(repository_mounts.problem("other"), "refused")
+        self.assertLess(time.monotonic() - started, 2)
+        self.release.set()
+        thread.join(5)
+
+    def test_reading_the_job_definitions_is_refused_at_once_while_a_mount_attempt_runs(self) -> None:
+        thread = self.attempt()
+        started = time.monotonic()
+
+        with self.assertRaises(ApiError) as refused:
+            repository_catalog.show_job_definitions(self.repository["id"])
+
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual((refused.exception.status_code, refused.exception.code), (409, "repository_share_not_mounted"))
+        self.assertIn("an attempt to mount it is in progress", refused.exception.message)
+        self.release.set()
+        thread.join(5)
 
 
 class RetryAfterOutageTests(_MountsCase):

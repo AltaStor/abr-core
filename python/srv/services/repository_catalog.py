@@ -749,9 +749,17 @@ class Definitions:
 
 def show_job_definitions(repository_id: str) -> dict[str, Any]:
     """The newest job definitions of every server that wrote some into a repository."""
+    from python.srv.services import repository_mounts, share_mount
     from python.srv.services.engine import point_storage, repository_records
 
     repository = repository_records.stored_repository(record_id=repository_id)
+    unmounted = None
+    if repository_mounts.attempt_running(str(repository.get("id") or "")):
+        unmounted = share_mount.unmounted_share_message(repository)
+    if unmounted:
+        raise api_error(
+            409, "repository_share_not_mounted", unmounted, repository=repository.get("name"), path=repository.get("path")
+        )
     point_storage._ensure_share_mounted(repository)
     try:
         folder = catalog_path(repository)

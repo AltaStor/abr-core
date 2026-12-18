@@ -116,8 +116,11 @@ def _managed_check(repository: dict[str, Any], mountinfo: Path | None) -> dict[s
     mount = found[-1] if found else None
     if mount is not None and repository_mounts._same_source(mount, repository):
         return _check("ok", f"{point} is {unc}, mounted by this server")
-    reason = repository_mounts.problem(str(repository.get("id") or ""))
+    record_id = str(repository.get("id") or "")
+    reason = repository_mounts.problem(record_id)
     there = "nothing is mounted there" if mount is None else f"{mount.source} is mounted there instead"
+    if repository_mounts.attempt_running(record_id):
+        there += ", and an attempt to mount it is in progress"
     return _check(
         "failed",
         f"The share {unc} is not mounted at {point}: {there}" + (f"; the last attempt said: {reason}" if reason else ""),

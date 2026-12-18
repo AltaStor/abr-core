@@ -117,6 +117,7 @@ MANAGED_MARK = "managed_mount"
 RETRY_PAUSES_SECONDS = (30, 60, 120, 300, 600, 900)
 SAMPLE_POINTS = 5
 STATE: dict[str, dict[str, Any]] = {}
+STATE_LOCK = threading.Lock()
 LOCK = threading.RLock()
 logger = logging.getLogger(__name__)
 
@@ -159,17 +160,34 @@ def is_mounted(record: dict[str, Any]) -> bool:
 
 
 def problem(record_id: str) -> str | None:
-    with LOCK:
+    with STATE_LOCK:
         state = STATE.get(record_id) or {}
     return state.get("error")
 
 
+def attempt_running(record_id: str) -> bool:
+    with STATE_LOCK:
+        return bool((STATE.get(record_id) or {}).get("attempt_started_at"))
+
+
 def _note(record_id: str, error: str | None) -> None:
-    with LOCK:
+    with STATE_LOCK:
         if error is None:
             STATE.pop(record_id, None)
         else:
             STATE[record_id] = {**(STATE.get(record_id) or {}), "error": error, "at": utc_now()}
+
+
+def _attempt_started(record_id: str) -> None:
+    with STATE_LOCK:
+        STATE[record_id] = {**(STATE.get(record_id) or {}), "attempt_started_at": utc_now()}
+
+
+def _attempt_ended(record_id: str) -> None:
+    with STATE_LOCK:
+        state = STATE.get(record_id)
+        if state is not None:
+            state.pop("attempt_started_at", None)
 
 
 def _password(record: dict[str, Any]) -> str:
@@ -233,6 +251,7 @@ def ensure_mounted(record: dict[str, Any]) -> None:
         if is_mounted(record):
             _note(record_id, None)
             return
+        _attempt_started(record_id)
         try:
             if current_mount(record) is not None:
                 unmount(record)
@@ -242,6 +261,8 @@ def ensure_mounted(record: dict[str, Any]) -> None:
             if exc.code != "repository_share_busy":
                 mount_in_background()
             raise
+        finally:
+            _attempt_ended(record_id)
         _note(record_id, None)
 
 
@@ -374,7 +395,7 @@ def _keep_mounting(sleep: Any = time.sleep) -> None:
             return
         pause = RETRY_PAUSES_SECONDS[min(attempt, len(RETRY_PAUSES_SECONDS) - 1)]
         next_at = datetime.now(timezone.utc) + timedelta(seconds=pause)
-        with LOCK:
+        with STATE_LOCK:
             for record_id in failures:
                 STATE.setdefault(record_id, {})["next_attempt_at"] = next_at.isoformat(timespec="seconds")
         attempt += 1
@@ -388,12 +409,12 @@ def _retry_until_mounted() -> None:
     try:
         _keep_mounting()
     finally:
-        with LOCK:
+        with STATE_LOCK:
             RETRIER.pop("thread", None)
 
 
 def mount_in_background() -> threading.Thread:
-    with LOCK:
+    with STATE_LOCK:
         running = RETRIER.get("thread")
         if running is not None and running.is_alive():
             return running
