@@ -259,6 +259,13 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A Proxmox VE setup (`abr inventory add`, or `abr inventory edit --password`) that reached the nodes and failed on one
+  of them, as when apt could not install abr-pve-backup because dpkg's lock was held, answered 422
+  `inventory_unreachable` with `details.service` `ssh` and port 22, as for a node SSH cannot reach. It now answers 422
+  `inventory_setup_failed` with the node (`details.node`), what failed there (`details.failure`: `package_install` or
+  `package_missing`) and apt's cause (`details.apt`: `lock`, `repositories`, `outdated`, `missing` or `other`), and no
+  service or port. The message is unchanged. A node that cannot be reached, refuses a key or has a closed port is still
+  `inventory_unreachable`.
 - A Proxmox VE node helper in `/etc/pve` of another build than the abr-pve-backup package on the node, as a newer one
   that another appliance put there and that stays, was used by backups and restores without any notice. A backup or a
   restore now warns of it in its session before the run (code `helper_mismatch`), with the helper's version and the

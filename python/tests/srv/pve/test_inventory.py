@@ -13,7 +13,8 @@ from python.srv.plugins import build_hypervisor_plugin
 from python.srv.plugins.pve import inventory as pve_inventory
 from python.srv.plugins.pve.pve import PveError, PveNode
 from python.srv.plugins.pve.pve_api import PveAuthError, PveUnreachableError
-from python.srv.plugins.pve.setup import PveSetupError
+from python.srv.plugins.pve.node_helper import AptError
+from python.srv.plugins.pve.setup import PveSetupError, install_failure
 from python.srv.plugins.pve.ssh import (
     SshAuthError,
     SshError,
@@ -146,6 +147,53 @@ class RegistrationTests(unittest.TestCase):
                 )
                 self.assertEqual(HYPERVISORS, {})
 
+    def test_a_setup_that_fails_on_a_reached_node_says_so_not_that_ssh_is_unreachable(self):
+        locked = AptError("lock", "E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend)")
+        installing = PveSetupError(
+            install_failure("node2", "1.0.20", locked), node="node2", failure="package_install", apt="lock"
+        )
+        installing.__cause__ = locked
+        # A first setup that fails takes back what it made and adds what it could not take back.
+        taken_back = PveSetupError(f"{installing}. Remove abr-pve-backup from node node1 with apt-get purge")
+        taken_back.__cause__ = installing
+        missing = PveSetupError("Node node2 does not have the abr-pve-backup package", node="node2", failure="package_missing")
+        cases = (
+            (installing, {"node": "node2", "failure": "package_install", "apt": "lock"}),
+            (taken_back, {"node": "node2", "failure": "package_install", "apt": "lock"}),
+            (missing, {"node": "node2", "failure": "package_missing"}),
+            (PveSetupError("pve1.example.com has no cluster root CA in /etc/pve/pve-root-ca.pem"), {}),
+        )
+        for failure, named in cases:
+            with self.subTest(failure=str(failure)[:40]):
+                self.set_up.failure = failure
+                with self.assertRaises(api_errors.ApiError) as raised:
+                    self.add()
+
+                self.assertEqual((raised.exception.status_code, raised.exception.code), (422, "inventory_setup_failed"))
+                self.assertEqual(raised.exception.message, str(failure))
+                self.assertEqual(
+                    raised.exception.details, {"address": "pve1.example.com", "reason": "setup", **named}
+                )
+                self.assertEqual(HYPERVISORS, {})
+
+    def test_a_setup_again_that_fails_on_a_reached_node_says_so_and_changes_nothing(self):
+        created = self.add()
+        before = json.loads(json.dumps(HYPERVISORS[created["id"]]))
+        locked = AptError("lock", "E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend)")
+        self.set_up.failure = PveSetupError(
+            install_failure("node2", "1.0.20", locked), node="node2", failure="package_install", apt="lock"
+        )
+        self.set_up.failure.__cause__ = locked
+        with self.assertRaises(api_errors.ApiError) as raised:
+            engine_inventory_admin.edit_inventory_record(created["id"], {"password": "root-secret"})
+
+        self.assertEqual(raised.exception.code, "inventory_setup_failed")
+        self.assertEqual(
+            (raised.exception.details["node"], raised.exception.details["apt"]), ("node2", "lock")
+        )
+        self.assertNotIn("service", raised.exception.details)
+        self.assertEqual(HYPERVISORS[created["id"]], before)
+
     def test_a_refused_add_names_both_ports_when_neither_answers(self):
         from python.srv.plugins.pve.setup import PortsUnreachableError
 
@@ -187,10 +235,10 @@ class RegistrationTests(unittest.TestCase):
         HYPERVISORS[created["id"]]["metadata"]["pve"]["ssh_port"] = 2222
         for failure in (
             SshHostKeyError("The SSH host key of pve1.example.com (SHA256:x) is not the one AltaStor pinned for this node"),
-            PveSetupError("apt could not install abr-pve-backup"),
+            PveSetupError("Node node2 at pve2.example.com: SSH to pve2.example.com failed: Connection reset by peer"),
         ):
             if isinstance(failure, PveSetupError):
-                failure.__cause__ = SshError("apt-get install failed with exit status 100: E: broken")
+                failure.__cause__ = SshError("SSH to pve2.example.com failed: Connection reset by peer")
             with self.subTest(failure=type(failure).__name__):
                 self.set_up.failure = failure
                 with self.assertRaises(api_errors.ApiError) as raised:
@@ -247,9 +295,11 @@ class RegistrationTests(unittest.TestCase):
     def test_editing_with_the_password_fails_when_the_setup_cannot_reach_the_node_and_changes_nothing(self):
         created = self.add()
         before = json.loads(json.dumps(HYPERVISORS[created["id"]]))
+        node_lost = PveSetupError("Node node2 at 192.0.2.18: SSH to 192.0.2.18:22 failed: Error reading SSH protocol banner")
+        node_lost.__cause__ = SshUnreachableError("SSH to 192.0.2.18:22 failed: Error reading SSH protocol banner", port=22)
         for failure, reason in (
             (SshUnreachableError("SSH to 192.0.2.17:22 failed: Error reading SSH protocol banner"), "unreachable"),
-            (PveSetupError("Node node2 at 192.0.2.18: SSH to 192.0.2.18:22 failed: Error reading SSH protocol banner"), "setup"),
+            (node_lost, "setup"),
         ):
             with self.subTest(reason=reason):
                 self.set_up.failure = failure

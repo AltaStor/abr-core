@@ -92,7 +92,11 @@ leaves the inventory as it was: the API token is replaced only once every online
 answered. A node whose sshd drops the connection before its SSH banner is tried again every 5 seconds for about a
 minute: OpenSSH 10 holds back an address for a while after a few failed logins (`PerSourcePenalties`), as when the key
 was removed and the server kept trying it. A refused `abr inventory add` or `abr inventory edit` names in its details
-the service that failed, `ssh` or `api`, and its port (`details.service`, `details.port`). Before it changes anything
+the service that failed, `ssh` or `api`, and its port (`details.service`, `details.port`). A setup that reached the
+nodes and failed on one of them, such as an install apt could not finish because dpkg's lock was held, is refused with
+`inventory_setup_failed` instead, without a service or port: `details.node` names the node, `details.failure` what
+failed there (`package_install` or `package_missing`) and `details.apt` apt's cause (`lock`, `repositories`,
+`outdated`, `missing` or `other`). Before it changes anything
 on the cluster, and before it signs in over SSH, the setup checks that the Proxmox VE API answers on the API port of the
 address it was given, with an HTTPS request PVE answers without a token (`401` from `pve-api-daemon`), and that the
 address answers over SSH: a port that is closed, or one where another service answers (a plain HTTP or SSH service,

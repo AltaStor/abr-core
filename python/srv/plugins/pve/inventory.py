@@ -17,7 +17,8 @@ from ...core.mongo_db_wrapper import HYPERVISORS, catalog_records
 from .pve import PLATFORM, PveError, PveNode, access_from_record
 from .pve_api import PveApiError, PveAuthError, PveCertificateError, PvePermissionError, PveUnreachableError
 from .setup import PveSetupError, cluster_view, package_path, restrict_key, set_up_cluster, tear_down, token_name
-from .ssh import NodeShell, SshAuthError, SshError, SshHostKeyError, SshUnreachableError
+from .node_helper import NodeHelperError
+from .ssh import NodeShell, SshAuthError, SshCommandError, SshError, SshHostKeyError, SshUnreachableError
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +40,9 @@ class PveAlreadyRegisteredError(RuntimeError):
 
 class PveRegistrationError(RuntimeError):
     """Why a cluster cannot be registered or reached; reason is auth, host_key, certificate, permission, unreachable
-    or setup."""
+    or setup. service and port name the access that failed (ssh or api). A setup that reached the nodes and failed on
+    one of them has no service, and names the node, what failed there (failure) and apt's cause (apt), as
+    PveSetupError has them."""
 
     def __init__(
         self,
@@ -49,22 +52,39 @@ class PveRegistrationError(RuntimeError):
         service: str | None = None,
         port: int | None = None,
         ports: list[tuple[str, int]] | None = None,
+        node: str | None = None,
+        failure: str | None = None,
+        apt: str | None = None,
     ) -> None:
         super().__init__(message)
         self.reason = reason
         self.service = service
         self.port = port
         self.ports = ports or []
+        self.node = node
+        self.failure = failure
+        self.apt = apt
 
 
 def failed_access(exc: BaseException | None) -> tuple[str | None, int | None]:
+    """The service whose access failed, ssh or api, and its port, from the error and its causes. A command that ran on
+    a node and failed there, such as apt through the node helper, is not an access failure: SSH got through."""
     while exc is not None:
-        if isinstance(exc, SshError):
+        if isinstance(exc, SshError) and not isinstance(exc, (NodeHelperError, SshCommandError)):
             return "ssh", exc.port
         if isinstance(exc, PveApiError):
             return "api", None
         exc = exc.__cause__
     return None, None
+
+
+def _failed_setup(exc: BaseException | None) -> PveSetupError | None:
+    """The setup error in the error's causes that names the node it failed on, as a take-back wraps it."""
+    while exc is not None:
+        if isinstance(exc, PveSetupError) and (exc.node or exc.failure):
+            return exc
+        exc = exc.__cause__
+    return None
 
 
 def _metadata(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -129,7 +149,17 @@ def _registration_error(exc: BaseException, address: str) -> PveRegistrationErro
     else:
         message, reason = str(exc), "setup"
     ports = list(getattr(exc, "ports", None) or [])
-    return PveRegistrationError(message, reason=reason, service=service, port=port, ports=ports)
+    setup = _failed_setup(exc)
+    return PveRegistrationError(
+        message,
+        reason=reason,
+        service=service,
+        port=port,
+        ports=ports,
+        node=setup.node if setup else None,
+        failure=setup.failure if setup else None,
+        apt=setup.apt if setup else None,
+    )
 
 
 def register(record: Mapping[str, Any]) -> dict[str, Any]:

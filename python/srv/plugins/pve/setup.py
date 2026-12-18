@@ -99,7 +99,17 @@ PACKAGE_NAME = re.compile(r"^abr-pve-backup_([0-9][A-Za-z0-9.+~-]*)_([a-z0-9]+)\
 
 
 class PveSetupError(RuntimeError):
-    pass
+    """A setup that could not finish. node names the node it failed on, when it failed on one; failure says what
+    failed there: "package_install" when apt could not install the package, with apt's kind of failure (AptError.kind)
+    in apt, or "package_missing" when this appliance has no package to install."""
+
+    def __init__(
+        self, message: str, *, node: str | None = None, failure: str | None = None, apt: str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.node = node
+        self.failure = failure
+        self.apt = apt
 
 
 Progress = Callable[[str], None]
@@ -311,12 +321,16 @@ def _install_package(
             raise PveSetupError(
                 f"Node {node} is {architecture}, and this appliance has no {PACKAGE} package for {architecture}: "
                 f"AltaStor does not support Proxmox VE on {architecture} yet. Install {PACKAGE} on the node, or put "
-                f"{PACKAGE}_<version>_{architecture}.deb on this appliance in tools/abr-pve-backup/"
+                f"{PACKAGE}_<version>_{architecture}.deb on this appliance in tools/abr-pve-backup/",
+                node=node,
+                failure="package_missing",
             )
         raise PveSetupError(
             f"Node {node} does not have the {PACKAGE} package, and this appliance has none to install. Install "
             f"{PACKAGE} on every node, or put it on this appliance in tools/abr-pve-backup/ or at "
-            "ALTASTOR_PVE_PACKAGE_PATH"
+            "ALTASTOR_PVE_PACKAGE_PATH",
+            node=node,
+            failure="package_missing",
         )
     version = package_version(package)
     installed, current = shell.helper.package_status(version)
@@ -328,9 +342,18 @@ def _install_package(
     try:
         now = shell.helper.install_package(package)
     except NodeHelperError as exc:
-        raise PveSetupError(install_failure(node, version, exc)) from exc
+        raise PveSetupError(
+            install_failure(node, version, exc),
+            node=node,
+            failure="package_install",
+            apt=exc.kind if isinstance(exc, AptError) else None,
+        ) from exc
     if now != version:
-        raise PveSetupError(f"Node {node} has {PACKAGE} {now or 'not installed'} after installing {version}")
+        raise PveSetupError(
+            f"Node {node} has {PACKAGE} {now or 'not installed'} after installing {version}",
+            node=node,
+            failure="package_install",
+        )
     return now
 
 
@@ -814,7 +837,7 @@ def _set_up(
                     made.packages.append(node)
                 versions[node["name"]] = ensure_package(shell, node["name"], package, progress, warnings.append)
         except SshError as exc:
-            raise PveSetupError(f"Node {node['name']} at {node['address']}: {exc}") from exc
+            raise PveSetupError(f"Node {node['name']} at {node['address']}: {exc}", node=node["name"]) from exc
     for change in _ensure_storage(first, made):
         _say(progress, f"Changed: {change}")
 

@@ -389,6 +389,9 @@ def _endpoint_reachable(host: str, port: int, timeout: float = 1.0) -> bool:
 
 
 class InventoryUnreachableError(RuntimeError):
+    """An inventory that could not be reached, signed in to, or set up. A Proxmox VE setup that reached the nodes and
+    failed on one of them (reason setup, no service) names the node, what failed there and apt's cause."""
+
     def __init__(
         self,
         message: str,
@@ -397,12 +400,23 @@ class InventoryUnreachableError(RuntimeError):
         service: str | None = None,
         port: int | None = None,
         ports: list[tuple[str, int]] | None = None,
+        node: str | None = None,
+        failure: str | None = None,
+        apt: str | None = None,
     ) -> None:
         super().__init__(message)
         self.reason = reason
         self.service = service
         self.port = port
         self.ports = ports or []
+        self.node = node
+        self.failure = failure
+        self.apt = apt
+
+    @property
+    def reached(self) -> bool:
+        """The setup reached the cluster and failed on it: no access failed, so it is not an unreachable inventory."""
+        return self.reason == "setup" and not self.service and not self.ports
 
 
 class HyperVAlreadyRegisteredError(RuntimeError):
@@ -471,7 +485,14 @@ def assert_inventory_registrable(record: dict[str, Any]) -> dict[str, Any]:
             return pve_inventory.register(record)
         except pve_inventory.PveRegistrationError as exc:
             raise InventoryUnreachableError(
-                str(exc), reason=exc.reason, service=exc.service, port=exc.port, ports=exc.ports
+                str(exc),
+                reason=exc.reason,
+                service=exc.service,
+                port=exc.port,
+                ports=exc.ports,
+                node=exc.node,
+                failure=exc.failure,
+                apt=exc.apt,
             ) from exc
     if inventory_type not in ("vsphere", "hyper-v"):
         return {}

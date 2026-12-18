@@ -357,14 +357,7 @@ def create_inventory_record(payload: dict[str, Any]) -> dict[str, Any]:
             **exc.details,
         ) from exc
     except InventoryUnreachableError as exc:
-        raise api_error(
-            422,
-            "inventory_unreachable",
-            str(exc),
-            address=address,
-            reason=exc.reason,
-            **_failed_access(exc, record.get("metadata"), effective_port),
-        ) from exc
+        raise _refused_access(exc, str(exc), address, record.get("metadata"), effective_port) from exc
     except pve_inventory.PveAlreadyRegisteredError as exc:
         raise _already_registered_error(exc) from exc
     record = pve_inventory.apply_setup(record, proof)
@@ -450,13 +443,32 @@ def _inventory_left_as_it_was(record: dict[str, Any], exc: InventoryUnreachableE
         if inventory_type_from_record(record) == "vsphere"
         else f"{exc}. Inventory {record.get('name')} is left as it was"
     )
+    return _refused_access(exc, message, host, metadata, port)
+
+
+def _refused_access(
+    exc: InventoryUnreachableError, message: str, address: str, metadata: Any, api_port: int
+) -> ApiError:
+    """422 inventory_unreachable with the service and port that failed; a setup that reached the cluster and failed on
+    a node, such as a package apt could not install, is inventory_setup_failed and names the node and the cause
+    instead, so that no one checks the network or port 22 for it."""
+    if exc.reached:
+        found = {"node": exc.node, "failure": exc.failure, "apt": exc.apt}
+        return api_error(
+            422,
+            "inventory_setup_failed",
+            message,
+            address=address,
+            reason=exc.reason,
+            **{key: value for key, value in found.items() if value},
+        )
     return api_error(
         422,
         "inventory_unreachable",
         message,
-        address=host,
+        address=address,
         reason=exc.reason,
-        **_failed_access(exc, metadata, port),
+        **_failed_access(exc, metadata, api_port),
     )
 
 
