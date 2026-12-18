@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from python.srv.core import systemd_status
 from python.srv.core.credential_encryption import credential_key_path
 from python.srv.core.mongo_db_wrapper import (
     DATABASE_OK,
@@ -51,6 +52,10 @@ _SERVER_ID: str | None = None
 class CatalogDatabaseMissing(RuntimeError):
     """The catalog database this server had cannot be reached, or is missing or empty."""
 
+    def __init__(self, message: str, *, status: str = systemd_status.MISSING) -> None:
+        super().__init__(message)
+        self.status = status
+
 
 def marker_path() -> Path:
     return credential_key_path().parent / MARKER_NAME
@@ -64,7 +69,8 @@ def _read_marker() -> dict[str, Any] | None:
         return None
     except (OSError, ValueError) as exc:
         raise CatalogDatabaseMissing(
-            f"The catalog marker {path} cannot be read ({exc}). Fix or remove it, then start the server again."
+            f"The catalog marker {path} cannot be read ({exc}). Fix or remove it, then start the server again.",
+            status=systemd_status.MARKER_UNREADABLE,
         ) from exc
     return payload if isinstance(payload, dict) and payload.get("server_id") else None
 
@@ -128,6 +134,7 @@ def _wait_for_database() -> None:
     except ValueError:
         wait = DEFAULT_DATABASE_WAIT_SECONDS
     deadline = time.monotonic() + wait
+    systemd_status.report(systemd_status.WAITING)
     while True:
         if database_status() == DATABASE_OK:
             return
@@ -135,7 +142,8 @@ def _wait_for_database() -> None:
             raise CatalogDatabaseMissing(
                 f"The catalog database cannot be reached at {mongodb_uri()} after {wait} seconds. The server does not "
                 "start without it, so that it never runs with an empty catalog. Start MongoDB, or repair it as "
-                "doc/ServerStateRecovery.md tells. The service is started again until the database answers."
+                "doc/ServerStateRecovery.md tells. The service is started again until the database answers.",
+                status=systemd_status.UNAVAILABLE,
             )
         logger.warning("The catalog database is not reachable yet; waiting for it to start")
         time.sleep(min(5.0, max(0.5, deadline - time.monotonic())))
@@ -156,7 +164,9 @@ def check_catalog_database() -> None:
     _wait_for_database()
     db = get_database()
     if db is None:
-        raise CatalogDatabaseMissing(f"The catalog database cannot be opened at {mongodb_uri()}.")
+        raise CatalogDatabaseMissing(
+            f"The catalog database cannot be opened at {mongodb_uri()}.", status=systemd_status.UNAVAILABLE
+        )
     marker = _read_marker()
     identity = db.get("system_state", "id", STATE_ID)
     empty_allowed = os.environ.get(EMPTY_CATALOG_ENV, "").strip().lower() in {"1", "true", "yes"}

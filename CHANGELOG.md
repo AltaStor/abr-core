@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- The server tells systemd the state of its catalog database as the service's status text (`systemctl show -p
+  StatusText altastor-backup-server`), readable without a sign-in: waiting for it at the start, unavailable, or missing
+  and to be restored, and empty while it answers. A running server checks the database every 10 seconds. The service
+  needs `NotifyAccess=main`.
 - `abr backup key add --id <chain>` and `abr job key add` try the given encryption keys on every encrypted restore point
   that has none, as after a rebuild without a configuration backup, and keep each with the points it opens. Needs
   abr-disk-tools with `info --key`. API `POST /api/v1/backups/{id}/keys` and `POST /api/v1/jobs/{id}/keys`.
