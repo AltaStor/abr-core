@@ -561,13 +561,21 @@ def load_backups() -> dict[str, dict[str, Any]]:
     return _load_with_encryption_keys(db, "backups", "restore points")
 
 
+BACKUP_DROPPABLE_FIELDS = ("manifest_pending", "manifest_error")
+
+
 def persist_backup(record: dict[str, Any]) -> None:
     normalized = _normalize_record(record)
     with CATALOG_LOCK:
         db = get_database()
         if db is not None:
             stored = _encryption_keys_for_storage(normalized)
-            _run_db_write(lambda: db.upsert("backups", "id", stored))
+            before = BACKUPS.get(record["id"]) or {}
+            dropped = tuple(field for field in BACKUP_DROPPABLE_FIELDS if field in before and field not in stored)
+            if dropped:
+                _run_db_write(lambda: db.upsert("backups", "id", stored, unset=dropped))
+            else:
+                _run_db_write(lambda: db.upsert("backups", "id", stored))
         BACKUPS[record["id"]] = normalized
 
 

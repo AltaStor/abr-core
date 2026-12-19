@@ -177,6 +177,29 @@ class WritingTests(_Repository):
         self.assertNotIn("manifest_pending", BACKUPS["p1"])
         self.assertEqual(json.loads((folder / "manifest.abrm").read_text()), {"point_id": "p1"})
 
+    def test_a_saved_manifest_is_no_longer_pending_in_the_catalog_database(self) -> None:
+        stored: dict[str, dict] = {}
+
+        class Database:
+            def upsert(self, collection, id_field, document, *, unset=()):
+                record = stored.setdefault(document[id_field], {})
+                record.update(document)
+                for field in unset:
+                    record.pop(field, None)
+
+        folder = self.session("t1")
+        with patch.object(self.tool, "save", side_effect=StorageToolError("bucket unreachable")):
+            session_manifests.write_session_manifest(self.repository, str(folder), {"point_id": "p1"}, [])
+        self.addCleanup(session_manifests.drop_manifest, "p1")
+        stored["p1"] = dict(self.point("p1", folder, manifest_pending=True, manifest_error="bucket unreachable"))
+
+        with patch("python.srv.core.mongo_db_wrapper.get_database", return_value=Database()):
+            session_manifests.save_pending_manifests(self.repository)
+
+        self.assertNotIn("manifest_pending", stored["p1"])
+        self.assertNotIn("manifest_error", stored["p1"])
+        self.assertEqual(stored["p1"]["repository_id"], "repo-1")
+
     def test_a_verify_answers_which_manifests_it_saved(self) -> None:
         folder = self.session("t1")
         with patch.object(self.tool, "save", side_effect=StorageToolError("bucket unreachable")):

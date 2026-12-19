@@ -294,6 +294,8 @@ All notable changes to this project are documented in this file.
 - The restore guide of an inventory backup named every guest of a node or cluster, in the node's facts and again in
   the ABR step, some 3,700 lines for 5,000 guests. It names the first 20 and counts the rest, the ABR step lists their
   files with `abr inventory-backup files`, and the guide's data still holds every guest.
+- A manifest `abr repo verify` or `abr repo rescan` saved into its repository stayed `manifest_pending` in the
+  catalog database, so after a restart of the server its restore point and repository showed it as missing again.
 - A vSphere or Hyper-V backup, a synthetic full or a backup copy whose manifest the repository did not take completed
   with no warning, though its restore point was marked `manifest_pending`; the session now warns `manifest_pending`
   with the repository's reason and the VM, as a Proxmox VE backup did.
