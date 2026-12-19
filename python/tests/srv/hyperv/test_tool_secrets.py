@@ -33,6 +33,18 @@ class S3RepositoryInvocationTests(unittest.TestCase):
 
         self.assertEqual(args[args.index("--access-key") + 1], "MINIOACCESS")
         self.assertEqual(args[args.index("--secret-key") + 1], "s3-secret-value")
+        self.assertNotIn("MINIOACCESS", repr(env))
+
+    def test_a_repository_with_its_own_keys_spares_the_host_the_wait_for_the_ec2_metadata_service(self) -> None:
+        _args, env = vhdx_tool.storage_invocation(S3_REPOSITORY, abr_path="lab/vm")
+
+        self.assertEqual(env, {"AWS_EC2_METADATA_DISABLED": "true"})
+
+    def test_a_repository_without_keys_leaves_the_metadata_service_to_the_tool(self) -> None:
+        keyless = {**S3_REPOSITORY, "s3": {key: value for key, value in S3_REPOSITORY["s3"].items() if "key" not in key}}
+
+        _args, env = vhdx_tool.storage_invocation(keyless, abr_path="lab/vm")
+
         self.assertEqual(env, {})
 
 

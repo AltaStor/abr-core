@@ -297,6 +297,10 @@ All notable changes to this project are documented in this file.
   where process auditing keeps it. It travels as a PSRP secure string and reaches the tool on its standard input, as
   the secret key does, when the server's abr-vhdx-tool reads it there (abr-disk-tools with `access-key` in
   `--stdin-keys`).
+- Hyper-V with an S3 repository: every run of abr-vhdx-tool on a host began with a wait of about 24 seconds, in which
+  its S3 client asked the EC2 instance metadata service for a region and Windows gave up on the connection. The server
+  runs the tool once to check the repository and once for each disk, so a backup of a VM with two disks lost over a
+  minute. For a repository with keys of its own the tool is now started with `AWS_EC2_METADATA_DISABLED=true`.
 - An inventory-backup job's retention in an S3 repository with Object Lock took every refused delete for a hold and
   kept the backup without a word, also when the access key may not delete objects. A backup now counts as held while
   it is within the hold the repository's lock gave it, or when the storage names the hold; any other refusal is a
