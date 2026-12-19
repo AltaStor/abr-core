@@ -242,6 +242,33 @@ Besides the sessions, every repository holds under `.abr-catalog`:
   hold no key, credential or user name, but whoever can read the repository can
   read the job and VM names, the schedules and the inventory addresses.
 
+In an S3 repository with Object Lock the sessions, their manifests and each
+document of job definitions are held for the repository's retention; the marker
+is not held, as `abr repo add` writes it again whenever a server adds the
+location. A lock keeps every version as it was written: no held version can be
+deleted or overwritten in place, and the earlier versions stay in the bucket.
+It does not stop whoever has the repository's S3 key from writing a newer
+version of an object, a new marker or a newer document of job definitions, and
+the server reads the newest. That is why `.abr-catalog` is taken no further
+than the manifests confirm it:
+
+- `abr repo add` takes the repository ID the manifests of the location's
+  sessions name. The marker's ID is taken only when a manifest names it too, or
+  when the manifests name none; when they name others and not the marker's, the
+  repository gets a new ID. A changed or missing marker alone does not change
+  the repository ID.
+- A rebuild registers the restore points, their IDs, jobs, VMs and chains from
+  the manifests, or from the configuration backup with `--use-config-backup`,
+  never from `.abr-catalog`.
+- What only the job definitions hold comes back as a proposal for the admin: a
+  job is disabled until `abr job edit --enabled`, so its schedule and retention
+  do nothing before the admin has checked them, and a point the definitions put
+  in the recycle bin is kept at least 7 more days, so it can still be undeleted.
+  The rebuild report gives the server and the time of the newest document it
+  read, under `job_definitions`.
+- A marker that names another server that wrote lately makes `abr repo add`
+  refuse the location until `--force`.
+
 In its folder `.abr-inventory` a repository also holds the inventory backups
 of the inventory-backup jobs, `abr-inventory-<inventory ID>-<UTC time>`: the
 configuration of a Proxmox VE cluster, encrypted with the job's password, with

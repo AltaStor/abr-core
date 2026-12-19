@@ -20,7 +20,7 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import repository_catalog
+from python.srv.services import repository_catalog, session_manifests
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import job_records, repository_admin, session_records
 from python.tests.srv.backup.test_repository_rebuild import (
@@ -303,14 +303,16 @@ class RebuildWithJobDefinitionsTests(_Catalog):
 
 
 class RepoAddTests(_Catalog):
-    def location(self, *, server: str = OLD_SERVER, age: timedelta = timedelta(days=7)) -> Path:
+    def location(
+        self, *, server: str = OLD_SERVER, age: timedelta = timedelta(days=7), marker_id: str = "repo-old"
+    ) -> Path:
         """A folder another server wrote sessions and its marker into."""
         self.session(JOB_DAILY, "t1", "2026-12-01T01:00:00+00:00", server_id=server)
         folder = self.root / ".abr-catalog"
         folder.mkdir()
         marker = {
             "format": "altastor-repository",
-            "repository_id": "repo-old",
+            "repository_id": marker_id,
             "repository_name": "Main",
             "server_id": server,
             "written_at": (datetime.now(timezone.utc) - age).isoformat(),
@@ -341,6 +343,69 @@ class RepoAddTests(_Catalog):
         REPOSITORIES.clear()
 
         self.assertEqual(self.add()["id"], "repo-old")
+
+    def test_the_manifests_name_the_id_when_the_marker_names_another(self) -> None:
+        self.location(marker_id="repo-forged")
+
+        created = self.add()
+
+        self.assertEqual(created["id"], "repo-old")
+        self.assertEqual(created["found"]["repository_id"], "repo-old")
+        self.assertTrue(created["found"]["adopted"])
+
+    def name_in_manifest(self, folder: Path, repository_id: str | None) -> None:
+        path = folder / "manifest.abrm"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["repository_id"] = repository_id
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    def test_the_marker_names_the_id_when_a_manifest_names_it_too(self) -> None:
+        self.location(marker_id="repo-new")
+        newer = self.session(JOB_DAILY, "t2", "2026-12-02T01:00:00+00:00", server_id=OLD_SERVER)
+        self.name_in_manifest(newer, "repo-new")
+
+        self.assertEqual(self.add()["id"], "repo-new")
+
+    def test_no_id_is_taken_when_the_manifests_name_others_than_the_marker(self) -> None:
+        self.location(marker_id="repo-forged")
+        newer = self.session(JOB_DAILY, "t2", "2026-12-02T01:00:00+00:00", server_id=OLD_SERVER)
+        self.name_in_manifest(newer, "repo-other")
+
+        created = self.add()
+
+        self.assertNotIn(created["id"], {"repo-forged", "repo-old", "repo-other"})
+        self.assertFalse(created["found"]["adopted"])
+
+    def test_the_marker_names_the_id_when_the_manifests_name_none(self) -> None:
+        self.location(marker_id="repo-marked")
+        self.name_in_manifest(self.root / JOB_DAILY / "9500" / "t1", None)
+
+        self.assertEqual(self.add()["id"], "repo-marked")
+
+    def test_the_marker_names_the_id_when_the_manifests_cannot_be_read(self) -> None:
+        self.location(marker_id="repo-marked")
+        (self.root / JOB_DAILY / "9500" / "t1" / "manifest.abrm").write_text("{not json", encoding="utf-8")
+
+        self.assertEqual(self.add()["id"], "repo-marked")
+
+    def test_with_a_marker_only_the_newest_manifests_are_read(self) -> None:
+        self.location()
+
+        fetch = session_manifests.fetch_repository_manifests
+        with patch.object(session_manifests, "fetch_repository_manifests", wraps=fetch) as whole:
+            self.assertEqual(self.add()["id"], "repo-old")
+
+        whole.assert_not_called()
+
+    def test_without_a_marker_the_manifests_are_read_whole(self) -> None:
+        self.session(JOB_DAILY, "t1", "2026-12-01T01:00:00+00:00")
+        REPOSITORIES.clear()
+
+        fetch = session_manifests.fetch_repository_manifests
+        with patch.object(session_manifests, "fetch_repository_manifests", wraps=fetch) as whole:
+            self.assertEqual(self.add()["id"], "repo-old")
+
+        whole.assert_called()
 
     def test_a_location_another_server_wrote_lately_needs_force(self) -> None:
         self.location(age=timedelta(hours=3))

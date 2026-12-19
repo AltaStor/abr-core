@@ -274,8 +274,19 @@ def inspect_location(repository: dict[str, Any]) -> dict[str, Any] | None:
         written.append(_stamp_time(names[0]))
     if any(written):
         found["last_written_at"] = max(value for value in written if value).isoformat()
-    if found["repository_id"] is None and sessions:
-        found["repository_id"] = _manifest_repository_id(repository, abr_path, list(sessions.values()))
+    if sessions:
+        marked = found["repository_id"]
+        named = _manifest_repository_ids(repository, abr_path, list(sessions.values()), sample=marked is not None)
+        if marked and named and marked not in named:
+            logger.warning(
+                "The marker at the location of repository %s names repository ID %s, which none of its manifests names "
+                "(%s)",
+                repository.get("name"),
+                marked,
+                ", ".join(sorted(named)),
+            )
+        if marked is None or (named and marked not in named):
+            found["repository_id"] = next(iter(named)) if len(named) == 1 else None
     return found
 
 
@@ -283,16 +294,18 @@ def inspect_location(repository: dict[str, Any]) -> dict[str, Any] | None:
 _MANIFEST_SAMPLE = 16
 
 
-def _manifest_repository_id(repository: dict[str, Any], abr_path: str, sessions: list[Any]) -> str | None:
-    """The repository ID the manifests of the sessions name, when they agree."""
+def _manifest_repository_ids(
+    repository: dict[str, Any], abr_path: str, sessions: list[Any], *, sample: bool
+) -> set[str]:
+    """The repository IDs the manifests of the sessions name: of all of them in one read when the tool can, else, or
+    when sample asks, of the newest few."""
     from python.srv.services import catalog_rebuild, session_manifests
 
-    blobs = session_manifests.fetch_repository_manifests(repository, abr_path)
+    blobs = None if sample else session_manifests.fetch_repository_manifests(repository, abr_path)
     if blobs is None:
         sessions = sorted(sessions, key=lambda session: session.leaf, reverse=True)[:_MANIFEST_SAMPLE]
     catalog_rebuild.read_manifests(repository, sessions, blobs=blobs)
-    named = {str((session.manifest or {}).get("repository_id") or "") for session in sessions} - {""}
-    return named.pop() if len(named) == 1 else None
+    return {str((session.manifest or {}).get("repository_id") or "") for session in sessions} - {""}
 
 
 def used_by_another_server(found: dict[str, Any]) -> bool:
