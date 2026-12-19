@@ -363,7 +363,11 @@ unlocks the VM first, the session log says so, and the session names a device it
 `nbd-client -d` command that does. When PVE cannot copy a disk (`copy failed`, `qemu-img convert ... failed`), the
 backup server checks the backups of that restore point's chain on the appliance, as `abr backup verify` does, and when
 one fails its CRC32C check the session says the backup data is damaged, names the backup, the disk and the restore
-point, and gives PVE's own message after it.
+point, and gives PVE's own message after it. Before that check the server asks the node whether it still reaches the
+repository; when it does not, the session says the node lost the repository during the copy with the node's reason,
+names the share, or the bucket with its endpoint or region, when that reason does not, says that the backup data is
+whole when the check found it so, and gives PVE's message after it. When the S3 service refuses the key, or the file
+server the host account, the session names that as a restore start does instead.
 
 **In place** (`abr restore start --in-place --force`) restores over the VM itself, keeping its VMID, MAC addresses and
 SMBIOS uuid, with each disk on the storage the VM keeps it on now. Each storage needs free room for the VM's disks on it
@@ -523,6 +527,7 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | `would land on bridge ..., which AltaStor may not use: its Proxmox VE user ... has no SDN.Use on ...` or `Bridge ... is not in inventory ... because AltaStor may not use it` | A PVE ACL takes the bridge away from `abr@pve`: give it `SDN.Use` on that path (for example by removing the ACL entry that restricts it), then rescan the inventory, or map the adapter to another bridge |
 | `VM ... is not the VM this job backed up: its SMBIOS UUID is ...` | The job's VM was deleted and another created under its VMID; back the new VM up with a job of its own and remove it from this job |
 | `In-place recovery replaces VM ..., which is now named ...` | The VMID belongs to another VM now; restore as a new VM, or rename the VM back if it is the same one |
+| `node ... lost repository ... during the copy: ...`, after `the backup data is whole;` when the check on the appliance found it so | The node lost the repository while PVE copied a disk (network, file server or S3 service gone); the node's own reason is named, and the share, or the bucket with its endpoint or region, when that reason does not name it. Check that the node reaches the file server on TCP 445 or the S3 endpoint, then restore again |
 | `the backup data is damaged: backup ... fails its CRC32C check` | The restore point's backup data is damaged on the repository; run `abr backup verify --id <chain>` to mark the damaged points, and restore from an earlier intact point |
 | `PVE had removed the disks of ... before the restore failed` | Restore the VM again from the same restore point once the cause is fixed |
 | `start backups of this storage from AltaStor`, `AltaStor restore points are restored from AltaStor` (PVE task log) | The backup or restore was started in PVE; start it from AltaStor |

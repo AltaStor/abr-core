@@ -292,8 +292,14 @@ def unusable_repository_message(
         logger.warning("Node %s could not open repository %s: %s", node, name, reason)
         return f"Node {node} cannot use repository {name}: {refusal}"
     message = f"Node {node} cannot reach repository {name}: {without_create_hint(reason)}"
-    cause = session_lock.host_access_problem(repository, session, writes=writes) if session is not None else None
+    cause = repository_access_cause(repository, session, writes=writes)
     return f"{message}. The cause: {cause}" if cause else message
+
+
+def repository_access_cause(
+    repository: dict[str, Any] | None, session: Path | None, *, writes: bool = True
+) -> str | None:
+    return session_lock.host_access_problem(repository, session, writes=writes) if session is not None else None
 
 
 def immutability_option(repository: dict[str, Any]) -> dict[str, Any] | None:

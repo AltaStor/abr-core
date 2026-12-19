@@ -77,9 +77,11 @@ from .pve_backup import (
     RUN_FOLDER,
     STARTING,
     WORKER_MODE,
+    PveBackupError,
     drive_device,
     find_started_task,
     node_repository,
+    repository_access_cause,
     repository_name,
     repository_problem,
     s3_refusal,
@@ -624,8 +626,9 @@ def damaged_layer(
     chains: Mapping[str, list[dict[str, Any]]],
     encryption_key: str,
     emit: Callable[..., None],
-) -> str | None:
+) -> tuple[str | None, bool]:
     emit("finalize", 90, "PVE could not copy the backup data; checking that data on this appliance")
+    whole = True
     for drive, layers in chains.items():
         for layer in layers:
             try:
@@ -641,10 +644,63 @@ def damaged_layer(
                     + (f"; {check}" if check else "")
                     + ")"
                     + (f". Run abr backup verify --id {chain_id} to mark the damaged restore points" if chain_id else "")
-                )
+                ), False
             except StorageToolError as exc:
+                whole = False
                 logger.warning("Could not check backup %s of disk %s: %s", layer["abr_backup_name"], drive, exc)
-    return None
+    return None, whole
+
+
+def _repository_place(run_repository: Mapping[str, Any]) -> tuple[str, list[str]]:
+    if run_repository.get("mode") == "s3":
+        s3 = run_repository.get("s3") or {}
+        bucket = str(run_repository.get("folder") or "")
+        endpoint = str(s3.get("endpoint") or "")
+        if endpoint:
+            return f"S3 bucket {bucket} at endpoint {endpoint}", [bucket, endpoint]
+        region = str(s3.get("region") or "")
+        return f"S3 bucket {bucket}" + (f" in region {region}" if region else ""), [bucket, region]
+    share = str((run_repository.get("smb") or {}).get("share") or "")
+    return f"share {share}", [share]
+
+
+_NODE_CHECK_ERRORS = (PveBackupError, SshError, OSError, ValueError, KeyError)
+
+
+def _names(reason: str, part: str) -> bool:
+    return bool(part) and re.search(rf"(?<![\w./-]){re.escape(part)}(?![\w/-]|\.\w)", reason) is not None
+
+
+def lost_repository(
+    shell: NodeShell,
+    node: str,
+    repository: Mapping[str, Any],
+    common_path: str,
+    node_address: str,
+    emit: Callable[..., None],
+) -> str | None:
+    name = repository_name(dict(repository))
+    try:
+        run_repository, secrets = node_repository(dict(repository), common_path, node_address)
+        checking = f"PVE could not copy the backup data; checking that node {node} still reaches repository {name}"
+        emit("finalize", 90, checking)
+        needed = {key: value for key, value in secrets.items() if key in ("secret_key", "smb_password")}
+        reason = shell.helper.check_repository(run_repository, needed)
+        if not reason:
+            return None
+        refusal = s3_refusal(dict(repository), reason)
+        cause = None if refusal else repository_access_cause(dict(repository), Path(common_path), writes=False)
+    except _NODE_CHECK_ERRORS as exc:
+        logger.warning("Could not ask node %s whether it reaches repository %s: %s", node, name, exc)
+        return None
+    if refusal:
+        return f"node {node} cannot use repository {name}: {refusal.rstrip('. ')}"
+    reason = without_create_hint(reason).rstrip(". ")
+    place, parts = _repository_place(run_repository)
+    where = "" if all(_names(reason, part) for part in parts) else f" ({place})"
+    if cause:
+        return f"node {node} cannot reach repository {name}{where}: {reason}. The cause: {cause}"
+    return f"node {node} lost repository {name}{where} during the copy: {reason}"
 
 
 def _vm_path(node: str, vmid: str) -> str:
@@ -1411,13 +1467,15 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                 if stopped():
                     raise TaskStopRequested("Session stop requested" + note + left)
                 reason = _failure(status, result, log.errors)
-                damage = damaged_layer(repository, chains, encryption_key, emit) if copy_failed(reason, log.errors) else None
-                raise PveRestoreError(
-                    f"The restore to VM {target_vmid} on node {node} failed: "
-                    + (f"{damage}. PVE reported: {reason}" if damage else reason)
-                    + note
-                    + left
-                )
+                cause = reason
+                if copy_failed(reason, log.errors):
+                    lost = lost_repository(shell, node, repository, common_path, node_address, emit)
+                    damage, whole = damaged_layer(repository, chains, encryption_key, emit)
+                    if damage:
+                        cause = f"{damage}. PVE reported: {reason}"
+                    elif lost:
+                        cause = ("the backup data is whole; " if whole else "") + f"{lost}. PVE reported: {reason}"
+                raise PveRestoreError(f"The restore to VM {target_vmid} on node {node} failed: " + cause + note + left)
             for warning in (result or {}).get("warnings") or []:
                 emit("finalize", 91, f"The provider warned: {warning}", log_level="warn")
             if log.errors and not stopped():

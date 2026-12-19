@@ -70,6 +70,8 @@ class FakeHelper:
     def check_repository(self, repository: dict, secrets: dict[str, str]) -> str | None:
         self.shell.checked = [*getattr(self.shell, "checked", []), (repository, dict(secrets))]
         answer = getattr(self.shell, "unreachable", None)
+        if isinstance(answer, list):
+            answer = answer.pop(0) if len(answer) > 1 else answer[0]
         if isinstance(answer, Exception):
             raise answer
         return answer

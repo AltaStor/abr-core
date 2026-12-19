@@ -277,6 +277,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A Proxmox VE restore whose node lost the repository while PVE copied a disk failed with only qemu-img's exit code.
+  The session now says the node lost the repository during the copy, with the node's reason and the share, or the
+  bucket with its endpoint or region, and says that the backup data is whole when the check on the appliance found it
+  so.
 - An inventory-backup job's retention in an S3 repository with Object Lock took every refused delete for a hold and
   kept the backup without a word, also when the access key may not delete objects. A backup now counts as held while
   it is within the hold the repository's lock gave it, or when the storage names the hold; any other refusal is a
