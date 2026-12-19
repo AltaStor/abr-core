@@ -136,9 +136,29 @@ class RestoreCommands:
             dest="preserve_mac",
             action="store_true",
             help=(
-                "Give the restored VM's adapters the MAC addresses the restore point records (VMware restore points "
-                "that record them only). Off by default: the source VM may still be on the same network"
+                "Give the restored VM's adapters the MAC addresses the restore point records (VMware and Hyper-V "
+                "restore points that record them). Off by default: the source VM may still be on the same network"
             ),
+        )
+        cluster = start.add_mutually_exclusive_group()
+        cluster.add_argument(
+            "--cluster-role",
+            dest="cluster_role",
+            action="store_const",
+            const=True,
+            default=None,
+            help=(
+                "Hyper-V, a restore as a new VM: make the restored VM highly available in the cluster of its host. "
+                "Its files must be on a Cluster Shared Volume or share. The default when the source VM was highly "
+                "available"
+            ),
+        )
+        cluster.add_argument(
+            "--no-cluster-role",
+            dest="cluster_role",
+            action="store_const",
+            const=False,
+            help="Hyper-V: leave the restored VM a VM of its host alone, even when the source VM was highly available",
         )
         start.add_argument(
             "--disconnect-nics",

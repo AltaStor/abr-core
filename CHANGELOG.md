@@ -304,6 +304,11 @@ All notable changes to this project are documented in this file.
   its S3 client asked the EC2 instance metadata service for a region and Windows gave up on the connection. The server
   runs the tool once to check the repository and once for each disk, so a backup of a VM with two disks lost over a
   minute. For a repository with keys of its own the tool is now started with `AWS_EC2_METADATA_DISABLED=true`.
+- Hyper-V restore as a new VM onto a cluster node: the restored VM is made highly available, with a cluster role of its
+  own, when the source VM was and its configuration and disks are on a Cluster Shared Volume or a share. Before, a
+  restored VM was never added to the cluster. `abr restore start --cluster-role` asks for the role whatever the source
+  was, `--no-cluster-role` leaves it out (API `cluster_role`). A role asked for that cannot be given refuses the
+  restore before anything is written; a copy of a highly available VM on local storage is restored with a warning.
 - Hyper-V restore as a new VM: the VM lost the processor's reserve, limit and weight, nested virtualization, the memory
   weight, the automatic start delay and stop action, the checkpoint type, its configuration version, its legacy
   adapters and its DVD drives; a VM that stopped with ShutDown came back with Save, and ProductionOnly became

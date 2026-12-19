@@ -359,6 +359,16 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
         "restore_option_unsupported",
         "Resource pool selection is not currently supported by this backend",
     )
+    cluster_role = request.get("cluster_role")
+    if cluster_role is not None:
+        common._ensure(
+            vm_platforms._point_inventory_type(point) == "hyper-v" and restore_mode != "in_place",
+            422,
+            "restore_option_unsupported",
+            "cluster_role is for a Hyper-V VM restored as a new VM; an in-place restore keeps the VM's own role",
+            point_id=point_id,
+            option="cluster_role",
+        )
     preserve_mac_addresses = bool(request.get("preserve_mac_addresses"))
     if preserve_mac_addresses:
         mac_problem = capabilities.get("preserve_mac_unavailable_reason") or (
@@ -639,6 +649,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
             "power_on": power_on,
             "connect_nics": connect_nics,
             "preserve_mac_addresses": preserve_mac_addresses,
+            **({"cluster_role": bool(cluster_role)} if cluster_role is not None else {}),
             "firmware": requested_firmware,
             **({"disk_type": disk_provisioning} if disk_provisioning else {}),
             **({"disk_room": disk_room} if disk_room else {}),

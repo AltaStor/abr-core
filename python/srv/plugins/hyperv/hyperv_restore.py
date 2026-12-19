@@ -34,6 +34,7 @@ place, points the VM back at its original disks.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -515,6 +516,9 @@ def run_hyperv_restore(
     tool_timeout_seconds = _resolve_tool_timeout_seconds(parameters)
 
     mode = "in_place" if str(parameters.get("restore_mode") or "") == "in_place" else "new_vm"
+    # A replica keeps to the replication job's own handling of its VM.
+    replica_role = bool(parameters.get("replica_marker"))
+    cluster_role = False
     point_id = str(parameters.get("point_id") or "")
     point = BACKUPS.get(point_id) if point_id else None
     point_created = str(restore_point_taken_at(point) or manifest.get("created_at") or "")
@@ -757,6 +761,23 @@ def run_hyperv_restore(
                     )
                     _warn(progress_callback, "validate", 9, message)
                     warnings.append(message)
+                asked_role = parameters.get("cluster_role")
+                cluster_role, no_role = cluster_role_choice(
+                    None if asked_role is None or replica_role else bool(asked_role),
+                    bool(vm_config.get("clustered")) and not replica_role,
+                    node.cluster_name,
+                    [vm_base_folder(vm_config_datastore(default_datastore, plan)), *(item["path"] for item in plan)],
+                )
+                if asked_role and not cluster_role:
+                    raise HyperVRestoreError(f"{target_vm_name} cannot be made highly available: {no_role}")
+                if no_role:
+                    where = "a Cluster Shared Volume" if node.cluster_name else "a node of a cluster"
+                    message = (
+                        f"{source_vm_name} was highly available, but {target_vm_name} will not be: {no_role}. "
+                        f"Restore it to {where} to keep that"
+                    )
+                    _warn(progress_callback, "validate", 9, message)
+                    warnings.append(message)
 
             existing, created_folders = node.create_folders(
                 node_name, sorted({item["folder"] for item in plan}), [item["path"] for item in plan]
@@ -947,6 +968,8 @@ def run_hyperv_restore(
             created_vm_id = None
             written_files = []
             created_folders = []
+            if mode == "new_vm" and cluster_role:
+                _add_cluster_role(node, target_vm_id, target_vm_name, node.cluster_name, warnings, progress_callback)
             if mode == "in_place":
                 _restore_adapters(
                     node,
@@ -1185,6 +1208,61 @@ def _setting_change(item: dict[str, Any]) -> str:
     if setting == "notes":
         return "notes"
     return f"{setting} ({item.get('before') or 'none'} -> {item.get('after') or 'none'})"
+
+
+def on_shared_storage(path: str) -> bool:
+    """Whether every node of a cluster reaches a path: a Cluster Shared Volume or an SMB share."""
+    text = str(path or "")
+    return text.startswith("\\\\") or bool(re.match(r"^[A-Za-z]:\\ClusterStorage\\", text, re.IGNORECASE))
+
+
+def cluster_role_choice(
+    asked: bool | None, source_clustered: bool, cluster_name: str | None, paths: list[str]
+) -> tuple[bool, str]:
+    """Whether a VM restored as new gets a cluster role, and why it does not when that is worth saying.
+
+    Unless the restore asks, it gets one when the source VM had one and the new VM can have one:
+    its node is in a cluster and its configuration and disks are on storage every node reaches.
+    """
+    if asked is False:
+        return False, ""
+    local = [path for path in paths if not on_shared_storage(path)]
+    if not cluster_name:
+        reason = "its host is not a node of a cluster"
+    elif local:
+        verb = "is" if len(local) == 1 else "are"
+        reason = f"{', '.join(local)} {verb} not on a Cluster Shared Volume or a share that every node reaches"
+    else:
+        return bool(asked) or source_clustered, ""
+    return False, reason if asked or source_clustered else ""
+
+
+def _add_cluster_role(
+    node: HyperVNode,
+    vm_id: str,
+    vm_name: str,
+    cluster: str | None,
+    warnings: list[str],
+    progress_callback: ProgressCallback,
+) -> None:
+    """Makes a restored VM highly available; a failure leaves it as it is, with a warning."""
+    try:
+        group = node.add_cluster_role(vm_id)
+    except HyperVError as exc:
+        message = (
+            f"{vm_name} is restored, but could not be made highly available in cluster {cluster}: {exc}. "
+            "Add its role in Failover Cluster Manager (Configure Role, Virtual Machine)"
+        )
+        _warn(progress_callback, "configure", 93, message)
+        warnings.append(message)
+        return
+    _emit(
+        progress_callback,
+        "configure",
+        93,
+        f"{vm_name} is highly available in cluster {cluster}: role {group.get('group') or vm_name}"
+        + (f" on {group['owner']}" if group.get("owner") else ""),
+    )
 
 
 def _complete_new_vm(

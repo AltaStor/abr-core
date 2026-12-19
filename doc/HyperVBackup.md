@@ -296,7 +296,15 @@ legacy adapter of a generation 1 VM is created as one. A DVD drive gets its
 media when the host has that file, else it stays empty with a warning. With
 `--preserve-mac` each adapter gets the MAC address the backup recorded as a
 static one; without it the adapters get new ones, since the source VM may still
-be on the network. The VM's configuration goes to the `--datastore` volume, under
+be on the network.
+
+On a node of a failover cluster the new VM becomes highly available, with a
+cluster role of its own, when the source VM was and the VM's configuration and
+disks go to a Cluster Shared Volume or an SMB share. `--cluster-role` asks for
+the role whatever the source was, and is refused before anything is written
+when the host is not a cluster node or a file would be on local storage;
+`--no-cluster-role` leaves the VM to its host. A copy of a highly available VM
+restored to local storage gets no role, and the session says why. The VM's configuration goes to the `--datastore` volume, under
 `<volume>\Hyper-V\<new name>`. `--datastore-map` places the disks of each source storage location,
 and `--disk-datastore "SCSI0:1=E:"` one disk by its slot, which wins over the
 mapping of its location; both move only disks, never the configuration; `--network-map` connects the adapters of each source

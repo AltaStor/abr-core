@@ -1220,6 +1220,12 @@ CONNECT_NICS = (
     "true, null or omitted connects the restored VM's network adapters at power-on; false leaves them disconnected on a restore "
     "as a new VM; an in-place restore puts them back as the restore point records them"
 )
+CLUSTER_ROLE = (
+    "Hyper-V, a restore as a new VM: true makes the restored VM highly available in the cluster of its host, refused "
+    "when that host is not a cluster node or a file of the VM is not on a Cluster Shared Volume or share; false leaves "
+    "it a VM of its host alone; null or omitted does the first when the source VM was highly available and the second "
+    "otherwise"
+)
 RESTORE_POINT_ID = "ID of the restore point to restore, as GET /restore/points lists it; restore_point_id and point_id are the same field"
 RESTORE_BACKUP = (
     "Backup chain ID as GET /backups lists it (backup::<job>::<vm>::<repository>); without a restore point ID the newest "
@@ -1752,6 +1758,7 @@ class StartRestoreOptions(_LenientModel):
     preserve_mac_addresses: LaxBool | None = Field(default=None, description=PRESERVE_MAC)
     preserve_firmware: LaxBool | None = Field(default=None, description=PRESERVE_FIRMWARE)
     connect_nics: LaxBool | None = Field(default=None, description=CONNECT_NICS)
+    cluster_role: LaxBool | None = Field(default=None, description=CLUSTER_ROLE)
     disk_provisioning: LaxStr | None = None
 
 
@@ -1822,6 +1829,7 @@ class StartRestoreRequest(_LenientModel):
     preserve_mac_addresses: LaxBool | None = Field(default=None, description=PRESERVE_MAC)
     preserve_firmware: LaxBool | None = Field(default=None, description=PRESERVE_FIRMWARE)
     connect_nics: LaxBool | None = Field(default=None, description=CONNECT_NICS)
+    cluster_role: LaxBool | None = Field(default=None, description=CLUSTER_ROLE)
     disk_provisioning: LaxStr | None = Field(default=None, description="thin, thick or eager-zeroed; disk_provisioning and disk_type are the same field; null or omitted keeps the source's")
     disk_type: LaxStr | None = Field(default=None, description="thin, thick or eager-zeroed; disk_provisioning and disk_type are the same field; null or omitted keeps the source's")
     encryption_key: LaxStr | None = None

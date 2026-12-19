@@ -160,6 +160,76 @@ class CompleteNewVmTests(unittest.TestCase):
         self.assertEqual(warnings, [r"The DVD drive IDE1:0 of restored is empty: HV-01 has no D:\iso\setup.iso"])
 
 
+CSV = r"C:\ClusterStorage\Volume2"
+SHARED = [rf"{CSV}\Hyper-V\copy", rf"{CSV}\Hyper-V\copy\Virtual Hard Disks\disk0.vhdx"]
+
+
+class ClusterRoleChoiceTests(unittest.TestCase):
+    def test_a_copy_of_a_highly_available_vm_on_shared_storage_gets_a_role(self) -> None:
+        self.assertEqual(hyperv_restore.cluster_role_choice(None, True, "HV-CLUSTER", SHARED), (True, ""))
+
+    def test_a_copy_of_a_vm_of_one_host_gets_none_unless_asked(self) -> None:
+        self.assertEqual(hyperv_restore.cluster_role_choice(None, False, "HV-CLUSTER", SHARED), (False, ""))
+        self.assertEqual(hyperv_restore.cluster_role_choice(True, False, "HV-CLUSTER", SHARED), (True, ""))
+
+    def test_no_role_is_given_when_the_restore_says_so(self) -> None:
+        self.assertEqual(hyperv_restore.cluster_role_choice(False, True, "HV-CLUSTER", SHARED), (False, ""))
+
+    def test_a_file_on_a_local_volume_keeps_the_role_away_and_is_named(self) -> None:
+        paths = [SHARED[0], r"D:\VMs\copy\disk1.vhdx"]
+
+        wanted, reason = hyperv_restore.cluster_role_choice(None, True, "HV-CLUSTER", paths)
+
+        self.assertFalse(wanted)
+        self.assertIn(r"D:\VMs\copy\disk1.vhdx is not on a Cluster Shared Volume or a share", reason)
+
+    def test_a_host_outside_a_cluster_gets_no_role(self) -> None:
+        self.assertEqual(
+            hyperv_restore.cluster_role_choice(True, True, None, SHARED), (False, "its host is not a node of a cluster")
+        )
+
+    def test_a_vm_of_one_host_needs_no_reason(self) -> None:
+        self.assertEqual(hyperv_restore.cluster_role_choice(None, False, None, [r"D:\VMs\copy"]), (False, ""))
+
+    def test_a_share_is_shared_storage(self) -> None:
+        self.assertTrue(hyperv_restore.on_shared_storage(r"\\filer\vms\copy\disk0.vhdx"))
+        self.assertTrue(hyperv_restore.on_shared_storage(r"c:\clusterstorage\volume1\copy"))
+        self.assertFalse(hyperv_restore.on_shared_storage(r"C:\ClusterStorageX\copy"))
+
+
+class AddClusterRoleTests(unittest.TestCase):
+    def _add(self, error: Exception | None = None) -> tuple[list, list[str]]:
+        class Node:
+            def add_cluster_role(self, vm_id):
+                if error:
+                    raise error
+                return {"group": "copy", "owner": "AS-HV-TEST-02"}
+
+        notes: list = []
+        warnings: list[str] = []
+        with (
+            patch.object(hyperv_restore, "_emit", side_effect=lambda *a, **k: notes.append(("info", a[3]))),
+            patch.object(hyperv_restore, "_warn", side_effect=lambda *a, **k: notes.append(("warn", a[3]))),
+        ):
+            hyperv_restore._add_cluster_role(Node(), "VM-1", "copy", "HV-CLUSTER", warnings, None)
+        return notes, warnings
+
+    def test_the_session_names_the_role_and_its_node(self) -> None:
+        notes, warnings = self._add()
+
+        self.assertEqual(
+            notes, [("info", "copy is highly available in cluster HV-CLUSTER: role copy on AS-HV-TEST-02")]
+        )
+        self.assertEqual(warnings, [])
+
+    def test_a_role_that_cannot_be_added_is_a_warning(self) -> None:
+        _, warnings = self._add(HyperVError("the configuration is on local storage"))
+
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("could not be made highly available in cluster HV-CLUSTER", warnings[0])
+        self.assertIn("Configure Role, Virtual Machine", warnings[0])
+
+
 class InPlaceMacTests(unittest.TestCase):
     def _sent(self, keep_mac: bool) -> list[dict]:
         sent: list = []

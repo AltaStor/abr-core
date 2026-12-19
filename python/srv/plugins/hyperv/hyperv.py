@@ -1642,6 +1642,11 @@ class HyperVNode(Hypervisor):
         logger.info("Attached %s to VM %s at %s", datastore_path, vm_name, disk_label)
         return attached
 
+    def add_cluster_role(self, vm_name: str) -> Dict[str, Any]:
+        """Make a VM highly available in the cluster of its node; returns the cluster group and its owner."""
+        rows = self._run_vm_script(vm_name, "add_cluster_role.ps1", {})
+        return dict(rows[0]) if rows else {}
+
     def set_boot_disk(self, vm_name: str, slot: str, boot_order: List[Dict[str, Any]] | None = None) -> None:
         self._run_vm_script(vm_name, "set_boot.ps1", {"slot": slot, "boot_order": boot_order or []})
 

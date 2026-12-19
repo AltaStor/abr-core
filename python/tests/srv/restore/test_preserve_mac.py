@@ -150,6 +150,21 @@ class PreserveMacTests(unittest.TestCase):
         reason = capabilities["preserve_mac_unavailable_reason"]
         self.assertIn("records no MAC address for Backup (the VM had not run with it)", reason)
 
+    def test_a_cluster_role_is_refused_for_a_point_of_another_platform(self) -> None:
+        self.point("rp-cluster", RECORDED)
+
+        with self.assertRaises(ApiError) as caught:
+            restore_start.plan_restore_session(
+                {
+                    "restore_point_id": "rp-cluster",
+                    "target": {"inventory_id": self.inventory["id"], "host_id": "esx-01.local", "datastore_id": "tstds", "vm_name": "x"},
+                    "options": {"cluster_role": False},
+                }
+            )
+
+        self.assertEqual((caught.exception.status_code, caught.exception.code), (422, "restore_option_unsupported"))
+        self.assertIn("cluster_role is for a Hyper-V VM restored as a new VM", caught.exception.message)
+
     def test_the_option_is_refused_with_the_reason(self) -> None:
         cases = (
             ("rp-old", OLDER, "vcenter", "was made before MAC addresses were recorded in backups"),
