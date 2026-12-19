@@ -55,6 +55,8 @@ NODE_SNAPSHOT_TIMEOUT_SECONDS = 90
 RECONNECT_PAUSE_SECONDS = 10
 CONNECTION_ERRORS = (requests.ConnectionError, requests.Timeout)
 SCRIPT_DIR = Path(__file__).resolve().parent / "scripts"
+WORK_FOLDER_LIBRARY = "work_folder.ps1"
+NOTICE_NAMES_SHOWN = 5
 _LOGGED_CONNECTIONS: set[tuple[str, int, str, str]] = set()
 _LOGGED_CONNECTIONS_LOCK = threading.Lock()
 
@@ -216,6 +218,47 @@ def _answers_without_tls(exc: BaseException) -> bool:
     return "wrong_version_number" in text or "wrong version number" in text or "record layer failure" in text
 
 
+def _named(items: List[str]) -> str:
+    shown = ", ".join(items[:NOTICE_NAMES_SHOWN])
+    return shown if len(items) <= NOTICE_NAMES_SHOWN else f"{shown} and {len(items) - NOTICE_NAMES_SHOWN} more"
+
+
+def unsafe_work_folder_message(node: str, work_folder: str, reasons: List[str]) -> str:
+    return (
+        f"The folder for AltaStor's files on Hyper-V node {node}, {work_folder}, cannot be trusted: {'; '.join(reasons)}. "
+        "The tool and the scripts in it run as the inventory account, so nothing is run from it. Leave that folder and "
+        "the folders above it to the administrators of the node alone, or set ALTASTOR_HYPERV_WORK_DIR on this server "
+        "to a folder that only they can change"
+    )
+
+
+def work_folder_notices(node: str, folder: str, state: Dict[str, Any]) -> List[str]:
+    """What the check of a node's work folder changed or found, in words for a session."""
+    notices = [f"Hyper-V node {node}: {item}" for item in state.get("repaired") or []]
+    removed = [str(item) for item in state.get("removed") or []]
+    if removed:
+        notices.append(
+            f"Hyper-V node {node}: removed {len(removed)} file(s) and folder(s) that other accounts had put into the "
+            f"folder for AltaStor's files ({_named(removed)})"
+        )
+    unexpected = [str(item) for item in state.get("unexpected") or []]
+    foreign = [str(item) for item in state.get("foreign") or []]
+    if unexpected or foreign:
+        found = []
+        if unexpected:
+            found.append(f"files that do not belong to it ({_named(unexpected)})")
+        if foreign:
+            found.append(f"files of another owner ({_named(foreign)})")
+        notices.append(f"Hyper-V node {node}: {folder} held {' and '.join(found)}; it is replaced with a fresh copy")
+    return notices
+
+
+def _bundle_difference(state: Dict[str, Any]) -> str:
+    if state.get("unexpected") or state.get("foreign"):
+        return "it holds files that are not this appliance's"
+    return "some differ there"
+
+
 def tool_location(args: List[str]) -> str:
     for flag in ("--path", "--folder"):
         if flag in args:
@@ -352,6 +395,7 @@ class HyperVNode(Hypervisor):
         self._vm_states: Dict[str, Dict[str, Any]] = {}
         self._tool_paths: Dict[str, str] = {}
         self._bundles: Dict[str, str] = {}
+        self._host_notices: Dict[str, List[str]] = {}
         self._lock = threading.Lock()
 
     def connect(self) -> None:
@@ -370,6 +414,7 @@ class HyperVNode(Hypervisor):
         with self._lock:
             self._bundles.clear()
             self._tool_paths.clear()
+            self._host_notices.clear()
         self._snapshots.clear()
         self._vm_nodes.clear()
         self._vm_states.clear()
@@ -842,13 +887,15 @@ class HyperVNode(Hypervisor):
         *,
         depth: int = 6,
         inline: bool = False,
+        libraries: Tuple[str, ...] = (),
     ) -> List[Dict[str, Any]]:
         payload = json.dumps(args, ensure_ascii=True)
         folder = None if inline else self._bundle_folder(node)
+        parts = ("common.ps1", *libraries, name)
         if folder:
-            body = f". {_bundle_script_block(folder, 'common.ps1')}\n. {_bundle_script_block(folder, name)}"
+            body = "\n".join(f". {_bundle_script_block(folder, part)}" for part in parts)
         else:
-            body = load_script("common.ps1") + "\n" + load_script(name)
+            body = "\n".join(load_script(part) for part in parts)
         script = f"$AbrArgs = {_ps_quote(payload)} | ConvertFrom-Json\n& {{\n{body}\n}}"
         return self._run_json(script, node, depth=depth)
 
@@ -1128,9 +1175,22 @@ class HyperVNode(Hypervisor):
         if known:
             return known
         bundle = vhdx_tool.host_bundle(SCRIPT_DIR)
-        folder = bundle.folder(vhdx_tool.remote_work_dir())
+        work_folder = vhdx_tool.remote_work_dir()
+        folder = bundle.folder(work_folder)
         expected = [{"name": name, "sha256": digest} for name, _path, digest in bundle.files]
-        state = (self._run_script("bundle_check.ps1", {"folder": folder, "expected": expected}, node, inline=True) or [{}])[0]
+        state = (
+            self._run_bundle_script(
+                "bundle_check.ps1", {"work_folder": work_folder, "folder": folder, "expected": expected}, node
+            )
+            or [{}]
+        )[0]
+        unsafe = [str(item) for item in state.get("unsafe") or []]
+        if unsafe:
+            raise HyperVError(unsafe_work_folder_message(node or self.host, work_folder, unsafe))
+        for notice in work_folder_notices(node or self.host, folder, state):
+            logger.warning("%s", notice)
+            with self._lock:
+                self._host_notices.setdefault(key, []).append(notice)
         if state.get("complete"):
             logger.info("Hyper-V node %s already holds this appliance's files in %s", node, folder)
         else:
@@ -1138,6 +1198,15 @@ class HyperVNode(Hypervisor):
         with self._lock:
             self._bundles[key] = folder
         return folder
+
+    def _run_bundle_script(self, name: str, args: Dict[str, Any], node: str | None) -> List[Dict[str, Any]]:
+        """Run one of the scripts that put the bundle on a node; they are sent whole, since nothing there is trusted yet."""
+        return self._run_script(name, args, node, inline=True, libraries=(WORK_FOLDER_LIBRARY,))
+
+    def take_host_notices(self, node: str) -> List[str]:
+        """What had to be put right in the work folder of a node, told once to the session that met it."""
+        with self._lock:
+            return self._host_notices.pop(str(node or self.host).lower(), [])
 
     def _deploy_bundle(
         self,
@@ -1157,18 +1226,16 @@ class HyperVNode(Hypervisor):
             "Uploading this appliance's files to %s on Hyper-V node %s (%s)",
             folder,
             node,
-            "some differ there" if state.get("exists") else "it is not there",
+            _bundle_difference(state) if state.get("exists") else "it is not there",
         )
         started = time.monotonic()
-        self._run_script("stage_bundle.ps1", {"staging": staging, "files": texts}, node, inline=True)
+        self._run_bundle_script("stage_bundle.ps1", {"staging": staging, "files": texts}, node)
         client = self._client_for(node) if node else self._client
         for name, path, _digest in bundle.files:
             if not name.startswith("scripts\\"):
                 client.copy(str(path), f"{staging}\\{name}")
         result = (
-            self._run_script(
-                "finalize_bundle.ps1", {"staging": staging, "folder": folder, "expected": expected}, node, inline=True
-            )
+            self._run_bundle_script("finalize_bundle.ps1", {"staging": staging, "folder": folder, "expected": expected}, node)
             or [{}]
         )[0]
         logger.info(

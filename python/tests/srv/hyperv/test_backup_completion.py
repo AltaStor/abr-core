@@ -42,6 +42,9 @@ class FakeNode:
     def ensure_disk_tool(self, node):
         return r"C:\Program Files\AltaStor\abr-vhdx-tool.exe"
 
+    def take_host_notices(self, node):
+        return list(getattr(self, "host_notices", []))
+
     def create_recovery_checkpoint(self, vm_id, consistency="application"):
         return {"checkpoint_id": "cp-1", "computer": "NODE-A"}
 
@@ -189,6 +192,14 @@ class HyperVBackupCompletionTests(unittest.TestCase):
 
         self.assertNotIn("manifest_pending", result)
         self.assertEqual([update["warning"] for update in updates if isinstance(update.get("warning"), dict)], [])
+
+    def test_what_was_put_right_in_the_hosts_work_folder_is_a_warning_of_the_session(self) -> None:
+        notice = r"Hyper-V node NODE-A: C:\ProgramData\AltaStor\abr-hyperv was open to other accounts and is closed now"
+        with patch.object(FakeNode, "host_notices", [notice], create=True):
+            result, _task_root, _root, _durable, _discard, _fsynced = self._run({"resolved_backup_type": "ActiveFull"}, None)
+
+        self.assertEqual(result["warnings"], [notice])
+        self.assertEqual(self._saved_manifest()["warnings"], [notice])
 
     def test_the_finished_backup_is_flushed_to_stable_storage_before_it_completes(self) -> None:
         result, task_root, destination_root, durable, discard, fsynced = self._run({"resolved_backup_type": "ActiveFull"}, None)

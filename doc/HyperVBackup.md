@@ -22,7 +22,22 @@ file intact, nothing is uploaded; otherwise the files go to a staging folder,
 are checked, and are moved into place. Another build of the appliance gets a
 folder of its own, so several appliances can share a host without replacing
 each other's files. For the rest of the run the scripts are read from that
-folder instead of being sent with every command. `ALTASTOR_VHDX_TOOL_PATH` names
+folder instead of being sent with every command.
+
+The tool and the scripts run as the inventory account, an administrator of the
+host, so nobody else may be able to change them. Before every run the appliance
+closes the work folder to every account but SYSTEM and the Administrators group,
+with inheritance off, and removes from it what other accounts put there while
+it was open, links and junctions included. A folder of a build that holds a
+file of no build, a file of another owner or a link is replaced with a fresh
+copy. What had to be put right is a warning of the session. The run is refused
+when the work folder, or a folder above it, is a link or a junction, or when a
+folder above it lets another account replace the folders in it: then set
+`ALTASTOR_HYPERV_WORK_DIR` to a folder that only administrators can change.
+Old folders of the appliance stay usable, since every appliance connects as an
+administrator. abr-vhdx-tool itself takes the Windows libraries it needs from
+System32 alone, never from the folder it lies in, and its OpenSSL reads no
+configuration file. `ALTASTOR_VHDX_TOOL_PATH` names
 the appliance's copy of `abr-vhdx-tool.exe`. Unset, the server takes the one the
 `altastor-backup-vhdx-tools` package installs,
 `/opt/altastor-backup/tools/abr-vhdx-tool/x64/abr-vhdx-tool.exe`, or a copy placed

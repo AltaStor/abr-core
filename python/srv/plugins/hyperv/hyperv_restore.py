@@ -730,6 +730,9 @@ def run_hyperv_restore(
 
             # ---- restore the disks --------------------------------------
             tool_path = node.ensure_disk_tool(node_name)
+            for notice in node.take_host_notices(node_name):
+                _warn(progress_callback, "restore", 11, notice)
+                warnings.append(notice)
             _emit(progress_callback, "restore", 11, f"abr-vhdx-tool is ready on {node_name} at {tool_path}")
             for item in plan:
                 disk = item["disk"]

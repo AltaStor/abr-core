@@ -7,32 +7,27 @@
 $staging = [string]$AbrArgs.staging
 $folder = [string]$AbrArgs.folder
 function Test-AbrBundle([string]$Dir) {
-    foreach ($file in @($AbrArgs.expected)) {
-        $path = Join-Path $Dir ([string]$file.name)
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
-        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne [string]$file.sha256) { return $false }
-    }
-    return $true
+    return Test-AbrBundleComplete (Get-AbrBundleState $Dir @($AbrArgs.expected))
 }
 if (-not (Test-AbrBundle $staging)) {
-    Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+    try { Remove-AbrTree $staging } catch { }
     throw "ABR_BUNDLE_MISMATCH: the files uploaded to $staging do not match their SHA-256"
 }
 if (Test-AbrBundle $folder) {
-    Remove-Item -LiteralPath $staging -Recurse -Force
+    Remove-AbrTree $staging
     [pscustomobject]@{ status = 'present'; folder = $folder }
     return
 }
 if (Test-Path -LiteralPath $folder) {
     $stale = "$folder.stale-" + [guid]::NewGuid().ToString('N').Substring(0, 8)
     Rename-Item -LiteralPath $folder -NewName (Split-Path -Path $stale -Leaf)
-    Remove-Item -LiteralPath $stale -Recurse -Force -ErrorAction SilentlyContinue
+    try { Remove-AbrTree $stale } catch { }
 }
 try {
     Move-Item -LiteralPath $staging -Destination $folder
 } catch {
     if (-not (Test-AbrBundle $folder)) { throw }
-    Remove-Item -LiteralPath $staging -Recurse -Force
+    Remove-AbrTree $staging
     [pscustomobject]@{ status = 'present'; folder = $folder }
     return
 }

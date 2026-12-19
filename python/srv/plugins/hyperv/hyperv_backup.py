@@ -730,6 +730,9 @@ def run_hyperv_backup(
             )
             _remove_stranded_checkpoints(node, task, vm_id, progress_callback)
             tool_path = node.ensure_disk_tool(source_node)
+            for notice in node.take_host_notices(source_node):
+                _warn(progress_callback, "prepare", 10, notice, code="host_work_folder", vm_name=vm_name)
+                warnings.append(notice)
             _emit(progress_callback, "prepare", 10, f"abr-vhdx-tool is ready on {source_node} at {tool_path}")
             _check_repository_access(
                 node,

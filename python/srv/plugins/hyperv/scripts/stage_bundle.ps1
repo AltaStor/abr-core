@@ -6,9 +6,10 @@
 $staging = [string]$AbrArgs.staging
 $root = Split-Path -Path $staging -Parent
 $null = New-Item -ItemType Directory -Path $root -Force
-Get-ChildItem -LiteralPath $root -Directory -Filter '.staging-*' -ErrorAction SilentlyContinue |
+Get-ChildItem -LiteralPath $root -Directory -Force -Filter '.staging-*' -ErrorAction SilentlyContinue |
     Where-Object { $_.LastWriteTime -lt (Get-Date).AddHours(-1) } |
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    ForEach-Object { try { Remove-AbrTree $_.FullName } catch { } }
+if (Test-Path -LiteralPath $staging) { Remove-AbrTree $staging }
 $null = New-Item -ItemType Directory -Path (Join-Path $staging 'scripts') -Force
 foreach ($file in @($AbrArgs.files)) {
     [IO.File]::WriteAllBytes((Join-Path $staging ([string]$file.name)), [Convert]::FromBase64String([string]$file.content))

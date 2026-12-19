@@ -284,6 +284,15 @@ All notable changes to this project are documented in this file.
   The session now says the node lost the repository during the copy, with the node's reason and the share, or the
   bucket with its endpoint or region, and says that the backup data is whole when the check on the appliance found it
   so.
+- Hyper-V: the folder on a host that holds abr-vhdx-tool and the scripts, `C:\ProgramData\AltaStor\abr-hyperv`,
+  inherited the permissions of `C:\ProgramData`, so any local user could put files into it, and Windows loads the
+  libraries the tool imports from the tool's own folder first: a way for a local user to run code as the inventory
+  account. Before every run the server now leaves the folder to SYSTEM and the Administrators group alone, removes what
+  other accounts put there, links and junctions included, and replaces a build's folder that holds anything but its own
+  files; the session warns of what it put right. A run is refused when the folder or one above it is a link, or when a
+  folder above lets another account replace it. Folders are removed without following links, which the cleanup of old
+  staging folders did. Needs no new tool; abr-disk-tools with the System32 library search closes the same door from
+  the tool's side. [doc/HyperVBackup.md](doc/HyperVBackup.md) describes it.
 - Hyper-V with an S3 repository: the access key no longer shows on the command line of abr-vhdx-tool on the hosts,
   where process auditing keeps it. It travels as a PSRP secure string and reaches the tool on its standard input, as
   the secret key does, when the server's abr-vhdx-tool reads it there (abr-disk-tools with `access-key` in
