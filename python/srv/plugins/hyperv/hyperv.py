@@ -1176,16 +1176,23 @@ class HyperVNode(Hypervisor):
     def remove_reference_point(self, vm_name: str, reference_point_id: str) -> bool:
         """Remove a reference point an earlier backup left; one already gone is
         not an error. Returns whether one was removed."""
-        rows = self._run_vm_script(
-            vm_name, "remove_reference_point.ps1", {"reference_point_id": str(reference_point_id)}
-        )
-        removed = bool((rows[0] if rows else {}).get("removed"))
-        logger.info(
-            "Reference point %s of VM %s %s",
-            reference_point_id,
-            vm_name,
-            "removed" if removed else "was already gone",
-        )
+        return bool(self.remove_reference_points(vm_name, [reference_point_id]).get(str(reference_point_id)))
+
+    def remove_reference_points(self, vm_name: str, reference_point_ids: List[str]) -> Dict[str, bool]:
+        """Remove reference points of a VM in one call; one already gone is not an error.
+        Returns, for each, whether it was removed."""
+        wanted = [str(item) for item in reference_point_ids if str(item or "")]
+        if not wanted:
+            return {}
+        rows = self._run_vm_script(vm_name, "remove_reference_point.ps1", {"reference_point_ids": wanted})
+        removed = {str(row.get("id") or ""): bool(row.get("removed")) for row in rows}
+        for reference in wanted:
+            logger.info(
+                "Reference point %s of VM %s %s",
+                reference,
+                vm_name,
+                "removed" if removed.get(reference) else "was already gone",
+            )
         return removed
 
     # -- abr-vhdx-tool ------------------------------------------------------

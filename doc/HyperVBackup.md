@@ -190,7 +190,14 @@ It mirrors the VMware backup step for step:
    disk's new RCT id, which the manifest keeps for the next incremental.
 6. The checkpoint is turned into a **reference point**: Hyper-V merges it back
    into the VM's disks and keeps the change tracking position it marked. The
-   reference point of the job's previous backup is then removed.
+   session records the new reference point at once.
+7. Once the restore point is in the catalog, the reference points that the
+   job's earlier backups of the VM left are removed, in one call, after an
+   active full as after an incremental. A reference point that another job,
+   another server or another product made is never touched, since the catalog
+   does not name it. One already gone is not an error; one that cannot be
+   removed is a warning of the session (`reference_point_left`), and the
+   job's next backup tries again.
 
 When the host loses its repository while a disk is written (an SMB share during
 a network outage, a file server failover or a Samba restart; an S3 storage that
@@ -245,7 +252,10 @@ written is being removed. A folder still held by then, or one on a share that is
 not mounted yet, is named in the session's message with the reason and left to
 the next backup of the job. A failed run keeps the
 previous backup's reference point, so the next incremental still has its
-position. If the checkpoint cannot be turned into a reference point, it is
+position, and removes the reference point it made itself, also when it fails
+after the checkpoint was turned into one. A session the server lost at that
+point leaves its reference point recorded, and the next backup of the VM
+removes it. If the checkpoint cannot be turned into a reference point, it is
 removed instead, and the next backup is a full one.
 
 ## What a restore point holds

@@ -304,6 +304,13 @@ All notable changes to this project are documented in this file.
   its S3 client asked the EC2 instance metadata service for a region and Windows gave up on the connection. The server
   runs the tool once to check the repository and once for each disk, so a backup of a VM with two disks lost over a
   minute. For a repository with keys of its own the tool is now started with `AWS_EC2_METADATA_DISABLED=true`.
+- Hyper-V: a backup removed the reference point of the job's previous backup before its own restore point was in the
+  catalog, so a session that failed after that left the VM without the reference point the last registered backup
+  relied on, and with one of its own that no restore point named. The earlier reference points are now removed once
+  the new restore point is registered, and a session that ends without a restore point removes the one it made; one
+  the server lost is removed by the next backup of the VM. An active full now removes the reference point of the
+  previous chain too: until now every active full left one more on the VM. Only reference points that the job's own
+  backups made are removed.
 - Hyper-V restore as a new VM onto a cluster node: the restored VM is made highly available, with a cluster role of its
   own, when the source VM was and its configuration and disks are on a Cluster Shared Volume or a share. Before, a
   restored VM was never added to the cluster. `abr restore start --cluster-role` asks for the role whatever the source

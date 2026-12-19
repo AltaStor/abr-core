@@ -462,6 +462,7 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
         normalized_record["segment_id"] = normalized_record["id"]
     persist_backup(normalized_record)
     session_lock.request_lock_pass_for(normalized_record)
+    _retire_reference_points(task, normalized_record)
     if generation.get("starts_new_generation") and generation.get("expires_at"):
         try:
             report = object_lock.extend_segment_object_lock(
@@ -833,6 +834,130 @@ def stranded_backup_snapshots(
             continue
         pending.append((task_id, snapshot[1]))
     return pending
+
+
+def _task_backup_reference(task: dict[str, Any]) -> tuple[str, str] | None:
+    result = task.get("result") if isinstance(task.get("result"), dict) else {}
+    reference = result.get("backup_reference") if isinstance(result.get("backup_reference"), dict) else {}
+    vm_id, reference_id = str(reference.get("vm_id") or "").strip(), str(reference.get("id") or "").strip()
+    return (vm_id, reference_id) if vm_id and reference_id else None
+
+
+def forget_task_backup_reference(task_id: str) -> None:
+    """The reference point a session made is in the catalog with its restore point, or gone: the session lets go."""
+    record = TASKS.get(task_id)
+    if not isinstance(record, dict):
+        return
+    result = record.get("result")
+    if not isinstance(result, dict) or "backup_reference" not in result:
+        return
+    trimmed = {key: value for key, value in result.items() if key != "backup_reference"}
+    persist_task({**record, "result": trimmed, "updated_at": utc_now()})
+
+
+def stranded_backup_references(hypervisor_id: str, vm_id: str, exclude_task_id: str = "") -> list[tuple[str, str]]:
+    """The reference points that ended sessions made on a VM and that no restore point records."""
+    pending: list[tuple[str, str]] = []
+    for record in catalog_records(TASKS):
+        task_id = str(record.get("id") or "")
+        if not task_id or task_id == exclude_task_id or str(record.get("status") or "") in _ACTIVE_TASK_STATES:
+            continue
+        if str(record.get("hypervisor_id") or "") != hypervisor_id:
+            continue
+        reference = _task_backup_reference(record)
+        if reference is None or reference[0].lower() != vm_id.lower():
+            continue
+        if _task_output_is_registered(task_id):
+            # The restore point records it; only the session's note of it was left behind.
+            forget_task_backup_reference(task_id)
+            continue
+        pending.append((task_id, reference[1]))
+    return pending
+
+
+def point_reference_point(point: dict[str, Any]) -> str:
+    """The Hyper-V reference point that a restore point's backup left on its VM, for the next incremental."""
+    details = point.get("details") if isinstance(point.get("details"), dict) else {}
+    platform = details.get("platform") if isinstance(details.get("platform"), dict) else {}
+    return str(platform.get("reference_point_id") or "").strip()
+
+
+def superseded_reference_points(point: dict[str, Any]) -> list[str]:
+    """The reference points that earlier backups of the job left on the VM, which a new restore point supersedes.
+
+    Only the backups of the same job, VM and inventory count: a reference point that another job, another server or
+    another product made is never among them. A point whose reference point is already gone is skipped.
+    """
+    current = point_reference_point(point)
+    if not current:
+        return []
+    found: list[str] = []
+    for other in catalog_records(BACKUPS):
+        if str(other.get("id") or "") == str(point.get("id") or "") or other.get("copy_source"):
+            continue
+        if other.get("reference_point_retired") or not _same_job_vm(other, point):
+            continue
+        reference = point_reference_point(other)
+        if reference and reference != current and reference not in found:
+            found.append(reference)
+    return found
+
+
+def _retire_reference_points(task: dict[str, Any], point: dict[str, Any]) -> None:
+    """Removes from the VM the reference points that a new Hyper-V restore point supersedes.
+
+    It runs once the point is in the catalog, so a backup that fails before that leaves the VM with the reference
+    point the job's last registered backup relies on. It is safe to repeat: one already gone is not an error, and a
+    failure is tried again after the job's next backup.
+    """
+    result = task.get("result") if isinstance(task.get("result"), dict) else {}
+    if result.get("operation") != "backup" or result.get("hypervisor_kind") != "hyper-v" or point.get("copy_source"):
+        return
+    task_id = str(task.get("id") or "")
+    pending = superseded_reference_points(point)
+    vm_id = str(point.get("vm_id") or "")
+    if pending:
+        hypervisor = HYPERVISORS.get(str(point.get("inventory_id") or ""))
+        try:
+            if not isinstance(hypervisor, dict):
+                raise RuntimeError("its inventory is no longer registered")
+            from python.srv.plugins import build_hypervisor_plugin
+
+            with build_hypervisor_plugin(hypervisor) as node:
+                node.remove_reference_points(vm_id, pending)
+            for reference in pending:
+                _mark_reference_retired(point, reference)
+        except Exception as exc:
+            logger.warning("Could not remove the earlier reference points of VM %s: %s", vm_id, exc)
+            _record_session_warning(
+                task,
+                f"The earlier reference point(s) {', '.join(pending)} of {point.get('vm_name') or vm_id} could not be "
+                f"removed ({exc}); the job's next backup tries again",
+                component="catalog",
+                code="reference_point_left",
+            )
+        else:
+            session_records._append_task_log(
+                task,
+                level="info",
+                message=(
+                    f"Removed the reference point(s) of earlier backups from {point.get('vm_name') or vm_id}: "
+                    + ", ".join(pending)
+                ),
+                component="catalog",
+            )
+    forget_task_backup_reference(task_id)
+    result.pop("backup_reference", None)
+
+
+def _same_job_vm(one: dict[str, Any], other: dict[str, Any]) -> bool:
+    return all(str(one.get(key) or "") == str(other.get(key) or "") for key in ("job_id", "vm_id", "inventory_id"))
+
+
+def _mark_reference_retired(point: dict[str, Any], reference: str) -> None:
+    for other in catalog_records(BACKUPS):
+        if point_reference_point(other) == reference and _same_job_vm(other, point):
+            persist_backup({**other, "reference_point_retired": True})
 
 
 def left_session_data(job_id: str, exclude_task_id: str = "") -> list[tuple[str, dict[str, Any]]]:

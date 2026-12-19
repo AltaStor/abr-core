@@ -773,6 +773,7 @@ def run_hyperv_backup(
     )
 
     checkpoint_id: str | None = None
+    new_reference = ""
     written_backup_names: list[str] = []
     stop_requested_after_completion = False
     disk_outputs: list[dict[str, Any]] = []
@@ -793,6 +794,7 @@ def run_hyperv_backup(
                 f"VM {vm_name} is {state.get('state')} on {source_node} (configuration version {state.get('version')})",
             )
             _remove_stranded_checkpoints(node, task, vm_id, progress_callback)
+            _remove_stranded_references(node, task, vm_id, progress_callback)
             tool_path = node.ensure_disk_tool(source_node)
             for notice in node.take_host_notices(source_node):
                 _warn(progress_callback, "prepare", 10, notice, code="host_work_folder", vm_name=vm_name)
@@ -972,16 +974,11 @@ def run_hyperv_backup(
                     disk["change_id"] = ""
             checkpoint_id = None
             _record_backup_snapshot(progress_callback, vm_id, None)
-
-            previous_reference = str((previous or {}).get("reference_point_id") or "")
-            same_job = str((previous or {}).get("job_id") or "") == str(task.get("job_id") or "")
-            if reference_point_id and previous_reference and previous_reference != reference_point_id and same_job:
-                try:
-                    node.remove_reference_point(vm_id, previous_reference)
-                except HyperVError as exc:
-                    message = f"Could not remove the previous reference point {previous_reference} of {vm_name}: {exc}"
-                    _warn(progress_callback, "finalize", 90, message, code="reference_point_left", vm_name=vm_name)
-                    warnings.append(message)
+            # The new reference point is the session's until its restore point is in the catalog: a session that
+            # fails from here on removes it, and one the server lost is cleaned up by the next backup of the VM.
+            # The reference points of the job's earlier backups go once the new restore point is registered.
+            new_reference = reference_point_id
+            _record_backup_reference(progress_callback, vm_id, reference_point_id or None)
 
             # ---- manifest ---------------------------------------------------
             excluded_disks = [
@@ -1144,10 +1141,12 @@ def run_hyperv_backup(
         }
     except ProcessCancelled as exc:
         logger.info("Hyper-V backup session %s of VM %s stopped; discarding what it had written.", task_id, vm_name)
+        _drop_new_reference(connection, vm_id, vm_name, new_reference, progress_callback)
         message = _stopped(progress_callback, repository, abr_path, written_backup_names, task_root, destination_root)
         raise TaskStopRequested(message) from exc
     except TaskStopRequested:
         logger.info("Hyper-V backup session %s of VM %s stopped; discarding what it had written.", task_id, vm_name)
+        _drop_new_reference(connection, vm_id, vm_name, new_reference, progress_callback)
         message = _stopped(progress_callback, repository, abr_path, written_backup_names, task_root, destination_root)
         raise TaskStopRequested(message) from None
     except Exception as exc:
@@ -1159,6 +1158,7 @@ def run_hyperv_backup(
             time.time() - start_time,
             exc,
         )
+        _drop_new_reference(connection, vm_id, vm_name, new_reference, progress_callback)
         _stranded, reason = _discard_session(repository, abr_path, written_backup_names, task_root, destination_root)
         if reason:
             _record_left_data(progress_callback, repository, task_root, reason, warn=True)
@@ -1497,6 +1497,79 @@ def _back_up_disks(
             transferred_bytes=total_stored,
         )
     return outputs
+
+
+def _record_backup_reference(progress_callback: ProgressCallback, vm_id: str, reference_point_id: str | None) -> None:
+    """Keeps the reference point a session made with the session, until its restore point is registered."""
+    if progress_callback is None:
+        return
+    reference = {"vm_id": vm_id, "id": reference_point_id} if reference_point_id else None
+    try:
+        progress_callback({"updated_at": utc_now(), "log_entry": False, "backup_reference": reference})
+    except TaskStopRequested:
+        pass
+
+
+def _drop_new_reference(
+    connection: dict[str, Any], vm_id: str, vm_name: str, reference_point_id: str, progress_callback: ProgressCallback
+) -> None:
+    """Removes the reference point of a session that ends without a restore point, so the VM keeps the one that the
+    job's last registered backup relies on as its newest; the next backup of the VM tries again when this fails."""
+    if not reference_point_id:
+        return
+    try:
+        with open_node(connection) as node:
+            node.remove_reference_point(vm_id, reference_point_id)
+    except Exception as exc:
+        logger.warning(
+            "Reference point %s of VM %s, made by a session that ended without a restore point, could not be "
+            "removed (%s); the next backup of the VM removes it",
+            reference_point_id,
+            vm_name,
+            exc,
+        )
+        return
+    _record_backup_reference(progress_callback, vm_id, None)
+    try:
+        message = f"Removed reference point {reference_point_id} of {vm_name}: this session keeps no restore point"
+        _emit(progress_callback, "cleanup", 96, message)
+    except TaskStopRequested:
+        pass
+
+
+def _remove_stranded_references(
+    node: HyperVNode, task: dict[str, Any], vm_id: str, progress_callback: ProgressCallback
+) -> None:
+    """Removes the reference points that earlier sessions made on the VM and that no restore point records."""
+    from ...services.backup_catalog import forget_task_backup_reference, stranded_backup_references
+
+    try:
+        pending = stranded_backup_references(
+            str(task.get("hypervisor_id") or ""), vm_id, exclude_task_id=str(task.get("id") or "")
+        )
+    except Exception:
+        logger.exception("Could not look up reference points left by interrupted backups of VM %s", vm_id)
+        return
+    for task_id, reference_point_id in pending:
+        _emit(
+            progress_callback,
+            "snapshot",
+            12,
+            f"Removing reference point {reference_point_id} of session {task_id}, which keeps no restore point",
+        )
+        try:
+            node.remove_reference_point(vm_id, reference_point_id)
+        except Exception as exc:
+            _warn(
+                progress_callback,
+                "snapshot",
+                12,
+                f"Could not remove reference point {reference_point_id} of session {task_id}: {exc}",
+                code="reference_point_left",
+                vm_name=_task_vm_name(task),
+            )
+            continue
+        forget_task_backup_reference(task_id)
 
 
 def _cleanup_checkpoint(

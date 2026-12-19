@@ -131,12 +131,13 @@ class BackupRun:
             stack.enter_context(
                 patch.object(storage_tool, "_fsync_path", side_effect=lambda path: (fsynced.append(Path(path).name), real_fsync(path)))
             )
+            callback = updates.append if updates is not None else None
             if flush_error is None:
-                result = hyperv_backup.run_hyperv_backup(task, updates.append if updates is not None else None)
+                result = hyperv_backup.run_hyperv_backup(task, callback)
             else:
                 with self.assertLogs(hyperv_backup.logger, level="ERROR"):
                     with self.assertRaises(hyperv_backup.HyperVBackupError) as raised:
-                        hyperv_backup.run_hyperv_backup(task)
+                        hyperv_backup.run_hyperv_backup(task, progress_callback=callback)
                 result = raised.exception
         return result, task_root, destination_root, durable, discard, fsynced
 
@@ -245,6 +246,45 @@ class HyperVBackupCompletionTests(BackupRun, unittest.TestCase):
         self.assertIn("The repository 'repo' ran out of space", str(error))
         self.assertNotIn("Errno", str(error))
         discard.assert_called_once()
+
+
+def _recorded_references(progress: list) -> list:
+    """What a session told the engine of its reference point, in order."""
+    return [item["backup_reference"] for item in progress if isinstance(item, dict) and "backup_reference" in item]
+
+
+class ReferencePointOrderTests(BackupRun, unittest.TestCase):
+    PREVIOUS = {
+        "job_id": "job-1",
+        "reference_point_id": "rp-old",
+        "disks": [{"index": 1, "uuid": "disk-uuid", "change_id": "rct-1"}],
+    }
+    INCREMENTAL = {"resolved_backup_type": "Incremental", "parent_point_id": "point-1", "parent_task_id": "task-1"}
+
+    def test_the_previous_reference_point_stays_until_the_new_restore_point_is_registered(self) -> None:
+        node = FakeNode()
+
+        result, *_ = self._run(self.INCREMENTAL, self.PREVIOUS, node=node)
+
+        self.assertEqual(result["reference_point_id"], "rp-new")
+        self.assertEqual(node.removed_reference_points, [])
+
+    def test_the_new_reference_point_is_recorded_with_the_session(self) -> None:
+        progress: list = []
+
+        self._run(self.INCREMENTAL, self.PREVIOUS, updates=progress)
+
+        self.assertEqual(_recorded_references(progress), [{"vm_id": "vm-1", "id": "rp-new"}])
+
+    def test_a_backup_that_fails_after_the_conversion_removes_its_new_reference_point(self) -> None:
+        node, progress = FakeNode(), []
+
+        failure = OSError(5, "Input/output error")
+
+        self._run(self.INCREMENTAL, self.PREVIOUS, flush_error=failure, node=node, updates=progress)
+
+        self.assertEqual(node.removed_reference_points, ["rp-new"])
+        self.assertEqual(_recorded_references(progress), [{"vm_id": "vm-1", "id": "rp-new"}, None])
 
 
 TOOL_WRITE_ERROR = (
