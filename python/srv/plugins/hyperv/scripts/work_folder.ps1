@@ -229,3 +229,38 @@ function Get-AbrBundleState([string]$Folder, $Expected) {
 function Test-AbrBundleComplete($State) {
     return [bool]($State.exists -and -not ($State.mismatched.Count + $State.unexpected.Count + $State.foreign.Count))
 }
+
+# Marks a bundle folder as used now. Windows does not change a folder's time when its files are read.
+function Set-AbrBundleUsed([string]$Folder) {
+    [IO.Directory]::SetLastWriteTimeUtc($Folder, [DateTime]::UtcNow)
+}
+
+# Removes the bundle folders of other builds that were not used for the given number of days, and tells their names.
+# A folder whose tool runs, or in which a file is open, is left alone.
+# Folders that a replaced bundle left behind go after an hour. Zero days keeps everything.
+function Remove-AbrUnusedBundles([string]$WorkFolder, [string]$Keep, [int]$Days) {
+    $removed = @()
+    $running = @(Get-CimInstance Win32_Process -Filter "Name='abr-vhdx-tool.exe'" -ErrorAction SilentlyContinue |
+        ForEach-Object { [string]$_.ExecutablePath } | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() })
+    foreach ($entry in (New-Object IO.DirectoryInfo $WorkFolder).GetDirectories()) {
+        if ($entry.FullName -eq $Keep -or (Test-AbrLink $entry)) { continue }
+        $age = [DateTime]::UtcNow - $entry.LastWriteTimeUtc
+        $leftover = $entry.Name -match '\.stale-[0-9a-f]{8}$'
+        $bundle = $entry.Name -match '^[0-9a-f]{64}$'
+        if ($leftover) { if ($age.TotalHours -lt 1) { continue } }
+        elseif (-not $bundle -or $Days -le 0 -or $age.TotalDays -lt $Days) { continue }
+        $prefix = $entry.FullName.ToLowerInvariant() + '\'
+        if ($running | Where-Object { $_.StartsWith($prefix) }) { continue }
+        try {
+            # A rename fails while a file in the folder is open, so a folder in use stays whole.
+            $doomed = $entry.FullName
+            if (-not $leftover) {
+                $doomed = "$($entry.FullName).stale-" + [guid]::NewGuid().ToString('N').Substring(0, 8)
+                [IO.Directory]::Move($entry.FullName, $doomed)
+            }
+            Remove-AbrTree $doomed
+            $removed += $entry.Name
+        } catch { }
+    }
+    return ,$removed
+}

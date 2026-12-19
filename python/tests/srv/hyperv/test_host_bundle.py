@@ -54,7 +54,7 @@ class _Host:
             return [{"staging": args["staging"], "written": len(args["files"])}]
         if name == "finalize_bundle.ps1":
             self.folders[args["folder"]] = {f["name"]: f["sha256"] for f in args["expected"]}
-            return [{"status": "deployed", "folder": args["folder"]}]
+            return [{"status": "deployed", "folder": args["folder"], "removed": self.work_folder.get("unused", [])}]
         if name == "tool_info.ps1":
             return [{"exists": True, "sha256": "x", "version": "1.0"}]
         return []
@@ -182,7 +182,7 @@ class HostBundleTests(unittest.TestCase):
 
         notices = node.take_host_notices("hv01")
         self.assertEqual(len(notices), 2)
-        self.assertIn("Hyper-V node hv01: C:\\work was open to other accounts".replace("\\\\", "\\"), notices[0])
+        self.assertIn(r"Hyper-V node hv01: C:\work was open to other accounts", notices[0])
         self.assertIn(r"removed 1 file(s) and folder(s) that other accounts had put", notices[1])
         self.assertIn(r"C:\work\x\VERSION.dll", notices[1])
         self.assertEqual(node.take_host_notices("hv01"), [])
@@ -202,6 +202,26 @@ class HostBundleTests(unittest.TestCase):
         self.assertEqual(host.folders[folder], files)
         (notice,) = node.take_host_notices("hv01")
         self.assertIn("held files that do not belong to it (VERSION.dll); it is replaced with a fresh copy", notice)
+
+    def test_a_new_bundle_asks_the_host_to_drop_the_folders_not_used_for_the_set_days(self) -> None:
+        host = _Host(unused=["a" * 64, "b" * 64])
+        node, _client = self._node(host)
+
+        with self.assertLogs(hyperv.logger, level="INFO") as logs:
+            node.ensure_host_bundle("hv01")
+
+        self.assertEqual(host.calls[2][1]["keep_days"], 30)
+        removal = [line for line in logs.output if "removed 2 folder(s) of other builds" in line]
+        self.assertTrue(removal and "not used for 30 days" in removal[0])
+
+    def test_the_days_an_unused_folder_stays_are_a_setting_and_zero_keeps_all(self) -> None:
+        host = _Host()
+        node, _client = self._node(host)
+
+        with patch.dict("os.environ", {"ALTASTOR_HYPERV_BUNDLE_KEEP_DAYS": "0"}):
+            node.ensure_host_bundle("hv01")
+
+        self.assertEqual(host.calls[2][1]["keep_days"], 0)
 
     def test_another_version_goes_to_its_own_folder_and_leaves_the_first_alone(self) -> None:
         host = _Host()
@@ -302,6 +322,19 @@ class WorkFolderScriptTests(unittest.TestCase):
     def test_a_staged_bundle_is_checked_as_strictly_as_one_in_place(self) -> None:
         finalize = self._script("finalize_bundle.ps1")
         self.assertIn("Test-AbrBundleComplete (Get-AbrBundleState $Dir @($AbrArgs.expected))", finalize)
+
+    def test_a_bundle_in_use_is_marked_and_a_new_one_drops_the_long_unused(self) -> None:
+        names = ("bundle_check.ps1", "finalize_bundle.ps1", "work_folder.ps1")
+        check, finalize, library = (self._script(name) for name in names)
+        self.assertIn("if ($complete) { Set-AbrBundleUsed $folder }", check)
+        self.assertLess(finalize.index("Set-AbrBundleUsed $folder"), finalize.index("Remove-AbrUnusedBundles"))
+        self.assertIn("[int]$AbrArgs.keep_days", finalize)
+        # A folder is renamed before it is removed, which fails while a file in it is open.
+        unused = library[library.index("function Remove-AbrUnusedBundles"):]
+        renamed = unused.index("[IO.Directory]::Move($entry.FullName, $doomed)")
+        self.assertLess(renamed, unused.index("Remove-AbrTree $doomed"))
+        self.assertIn("$Days -le 0", unused)
+        self.assertIn("Name='abr-vhdx-tool.exe'", unused)
 
     def test_the_scripts_stay_ascii_for_windows_powershell(self) -> None:
         for path in sorted(SCRIPTS.glob("*.ps1")):

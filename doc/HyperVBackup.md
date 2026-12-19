@@ -35,7 +35,16 @@ when the work folder, or a folder above it, is a link or a junction, or when a
 folder above it lets another account replace the folders in it: then set
 `ALTASTOR_HYPERV_WORK_DIR` to a folder that only administrators can change.
 Old folders of the appliance stay usable, since every appliance connects as an
-administrator. abr-vhdx-tool itself takes the Windows libraries it needs from
+administrator.
+
+Every run marks the folder it runs from with the time. When a new build is
+uploaded, the folders of other builds that were not used for
+`ALTASTOR_HYPERV_BUNDLE_KEEP_DAYS` (30 days; 0 keeps them all) are removed,
+unless their tool is running or a file in them is open. An appliance that
+still needs a removed folder uploads it again at its next run; one of a
+version that does not mark its folder yet counts from the day of its upload.
+
+abr-vhdx-tool itself takes the Windows libraries it needs from
 System32 alone, never from the folder it lies in, and its OpenSSL reads no
 configuration file. `ALTASTOR_VHDX_TOOL_PATH` names
 the appliance's copy of `abr-vhdx-tool.exe`. Unset, the server takes the one the

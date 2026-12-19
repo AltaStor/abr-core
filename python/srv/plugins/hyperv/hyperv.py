@@ -303,6 +303,10 @@ def reconnect_seconds() -> int:
     return env_int("ALTASTOR_HYPERV_RECONNECT_SECONDS")
 
 
+def bundle_keep_days() -> int:
+    return env_int("ALTASTOR_HYPERV_BUNDLE_KEEP_DAYS", minimum=0)
+
+
 def winrm_protocol(value: Any) -> str | None:
     protocol = str(value or "").strip().lower()
     if not protocol:
@@ -1235,7 +1239,11 @@ class HyperVNode(Hypervisor):
             if not name.startswith("scripts\\"):
                 client.copy(str(path), f"{staging}\\{name}")
         result = (
-            self._run_bundle_script("finalize_bundle.ps1", {"staging": staging, "folder": folder, "expected": expected}, node)
+            self._run_bundle_script(
+                "finalize_bundle.ps1",
+                {"staging": staging, "folder": folder, "expected": expected, "keep_days": bundle_keep_days()},
+                node,
+            )
             or [{}]
         )[0]
         logger.info(
@@ -1245,6 +1253,16 @@ class HyperVNode(Hypervisor):
             "was put in place by another run meanwhile" if result.get("status") == "present" else "uploaded",
             time.monotonic() - started,
         )
+        removed = [str(item) for item in result.get("removed") or []]
+        if removed:
+            logger.info(
+                "Hyper-V node %s: removed %d folder(s) of other builds under %s that were not used for %d days (%s)",
+                node,
+                len(removed),
+                vhdx_tool.remote_work_dir(),
+                bundle_keep_days(),
+                _named(removed),
+            )
 
     def ensure_disk_tool(self, node: str) -> str:
         """The path of abr-vhdx-tool.exe on a node: the copy in this

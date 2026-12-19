@@ -293,6 +293,9 @@ All notable changes to this project are documented in this file.
   folder above lets another account replace it. Folders are removed without following links, which the cleanup of old
   staging folders did. Needs no new tool; abr-disk-tools with the System32 library search closes the same door from
   the tool's side. [doc/HyperVBackup.md](doc/HyperVBackup.md) describes it.
+- Hyper-V: the folders that earlier builds of the server left under `C:\ProgramData\AltaStor\abr-hyperv` on the hosts,
+  each with a copy of abr-vhdx-tool, were never removed. Every run now marks the folder it runs from, and the upload of
+  a new build removes the folders not used for `ALTASTOR_HYPERV_BUNDLE_KEEP_DAYS` (30 days, 0 keeps all) and not in use.
 - Hyper-V with an S3 repository: the access key no longer shows on the command line of abr-vhdx-tool on the hosts,
   where process auditing keeps it. It travels as a PSRP secure string and reaches the tool on its standard input, as
   the secret key does, when the server's abr-vhdx-tool reads it there (abr-disk-tools with `access-key` in

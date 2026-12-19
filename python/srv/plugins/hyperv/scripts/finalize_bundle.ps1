@@ -4,6 +4,7 @@
 # Checks a staged host bundle and moves it into place under its SHA-256 name.
 # A complete bundle already there (another run put it there first) is kept and
 # the staging folder dropped; an incomplete one is replaced.
+# A new bundle is the moment to remove the folders of builds that were not used for a long time.
 $staging = [string]$AbrArgs.staging
 $folder = [string]$AbrArgs.folder
 function Test-AbrBundle([string]$Dir) {
@@ -31,4 +32,6 @@ try {
     [pscustomobject]@{ status = 'present'; folder = $folder }
     return
 }
-[pscustomobject]@{ status = 'deployed'; folder = $folder }
+Set-AbrBundleUsed $folder
+$removed = @(Remove-AbrUnusedBundles (Split-Path -Path $folder -Parent) $folder ([int]$AbrArgs.keep_days))
+[pscustomobject]@{ status = 'deployed'; folder = $folder; removed = $removed }
