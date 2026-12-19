@@ -1113,6 +1113,21 @@ class HyperVNode(Hypervisor):
             disk["current_datastore_path"] = disk.pop("checkpoint_path")
         return disks
 
+    def disk_volumes(self, vm_name: str) -> List[Dict[str, Any]]:
+        """Each hard disk of a VM with the volume its file lies on and the room that volume has."""
+        return [
+            {
+                "slot": str(row.get("slot") or ""),
+                "path": str(row.get("path") or ""),
+                "size": int(row.get("size") or 0),
+                "volume": str(row.get("volume") or ""),
+                "known": bool(row.get("known")),
+                "free": int(row.get("free") or 0),
+                "capacity": int(row.get("capacity") or 0),
+            }
+            for row in self._run_vm_script(vm_name, "disk_volumes.ps1", {})
+        ]
+
     def get_vm_restore_metadata(self, vm_name: str) -> Dict[str, Any]:
         rows = self._run_vm_script(vm_name, "vm_config.ps1", {})
         if not rows:

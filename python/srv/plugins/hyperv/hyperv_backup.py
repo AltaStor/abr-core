@@ -537,6 +537,70 @@ def _remove_stranded_checkpoints(
         forget_task_backup_snapshot(task_id)
 
 
+def checkpoint_room(
+    disks: list[dict[str, Any]], vm_name: str, node: str, floor: int, percent: int
+) -> tuple[str | None, list[str]]:
+    """Whether the volumes of a running VM's disks have room for a backup: why it cannot start, and warnings.
+
+    While a backup holds its recovery checkpoint the guest writes to new files beside the disks, and they are merged
+    back at the end. A volume that fills in that time stops every VM on it.
+    A volume that does not tell its free space is not checked.
+    """
+    volumes: dict[str, dict[str, Any]] = {}
+    for disk in disks:
+        if not disk.get("known") or not disk.get("volume"):
+            continue
+        entry = volumes.setdefault(
+            str(disk["volume"]).lower(), {"volume": disk["volume"], "free": disk["free"], "size": 0, "slots": []}
+        )
+        entry["free"] = min(int(entry["free"]), int(disk["free"]))
+        entry["size"] += int(disk.get("size") or 0)
+        entry["slots"].append(str(disk.get("slot") or ""))
+    refusals: list[str] = []
+    warnings: list[str] = []
+    for entry in volumes.values():
+        size, free = int(entry["size"]), int(entry["free"])
+        if size <= 0:
+            continue
+        where = f"Volume {entry['volume']} on {node}, which holds disk(s) {', '.join(entry['slots'])} of {vm_name},"
+        if free < min(floor, size):
+            refusals.append(
+                f"{where} has only {_gib(free)} free: too little for what the guest writes there while the backup "
+                "holds its checkpoint"
+            )
+        elif free * 100 < size * percent:
+            warnings.append(
+                f"{where} has {_gib(free)} free, less than {percent}% of the size of those disks ({_gib(size)}). The "
+                "guest writes to new files there while the backup holds its checkpoint: if the volume fills, the VMs "
+                "on it stop"
+            )
+    if refusals:
+        return "; ".join(refusals) + ". Free room on the volume, or move the VM's disks, and run the backup again", warnings
+    return None, warnings
+
+
+def _check_checkpoint_room(
+    node: HyperVNode, vm_id: str, vm_name: str, source_node: str, warnings: list[str], progress_callback: ProgressCallback
+) -> None:
+    try:
+        disks = node.disk_volumes(vm_id)
+    except HyperVError as exc:
+        logger.warning("Could not read the free space of the volumes of VM %s on %s: %s", vm_name, source_node, exc)
+        return
+    refusal, low = checkpoint_room(
+        disks,
+        vm_name,
+        source_node,
+        env_int("ALTASTOR_HYPERV_CHECKPOINT_MIN_FREE_MIB", minimum=0) << 20,
+        env_int("ALTASTOR_HYPERV_CHECKPOINT_WARN_PERCENT", minimum=0),
+    )
+    if refusal:
+        raise HyperVBackupError(refusal)
+    for message in low:
+        _warn(progress_callback, "prepare", 13, message, code="checkpoint_room_low", vm_name=vm_name)
+        warnings.append(message)
+
+
 def _requested(disks: list[dict[str, Any]], requested_disks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not requested_disks:
         return disks
@@ -745,6 +809,10 @@ def run_hyperv_backup(
                 repository,
                 session=task_root,
             )
+
+            # Only a running guest writes while the checkpoint is held.
+            if str(state.get("state") or "") in QUIESCABLE_STATES:
+                _check_checkpoint_room(node, vm_id, vm_name, source_node, warnings, progress_callback)
 
             # A checkpoint can only be application consistent when there is
             # a running guest to quiesce.

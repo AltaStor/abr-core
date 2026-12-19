@@ -45,6 +45,9 @@ class FakeNode:
     def take_host_notices(self, node):
         return list(getattr(self, "host_notices", []))
 
+    def disk_volumes(self, vm_id):
+        return []
+
     def create_recovery_checkpoint(self, vm_id, consistency="application"):
         return {"checkpoint_id": "cp-1", "computer": "NODE-A"}
 
@@ -61,9 +64,20 @@ class FakeNode:
         self.removed_reference_points.append(reference_point_id)
 
 
-class HyperVBackupCompletionTests(unittest.TestCase):
-    def _run(self, parameters: dict, previous: dict | None, *, flush_error: OSError | None = None, refused: Exception | None = None, updates: list | None = None):
-        node = FakeNode()
+class BackupRun:
+    """Runs a Hyper-V backup against a fake node, with the catalog, the repository and the disk copy patched out."""
+
+    def _run(
+        self,
+        parameters: dict,
+        previous: dict | None,
+        *,
+        flush_error: OSError | None = None,
+        refused: Exception | None = None,
+        updates: list | None = None,
+        node: FakeNode | None = None,
+    ):
+        node = node or FakeNode()
         task = {"id": "task-2", "job_id": "job-1", "hypervisor_id": "inv-1", "parameters": parameters}
         repository = {"id": "repo-1", "name": "repo", "type": "local"}
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -129,6 +143,8 @@ class HyperVBackupCompletionTests(unittest.TestCase):
     def _saved_manifest(self) -> dict:
         return json.loads(self.save_metadata.call_args.args[3])
 
+
+class HyperVBackupCompletionTests(BackupRun, unittest.TestCase):
     def test_a_session_lies_under_the_job_and_the_vms_id_or_in_the_folder_of_its_parent(self) -> None:
         from python.srv.core.mongo_db_wrapper import BACKUPS
         from python.srv.plugins.vcenter import vcenter_backup

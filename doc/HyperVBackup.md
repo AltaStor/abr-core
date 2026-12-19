@@ -169,15 +169,26 @@ It mirrors the VMware backup step for step:
    A node that cannot reach it, or whose share account may only read, fails the
    run with the reason before the VM is touched: no checkpoint is taken and the
    previous backup's reference point stays.
-3. The checkpoint freezes the VM's disks: from then on the VM writes to new
+3. For a running VM the volumes that hold its disks are asked for their free
+   space, since the VM writes beside its disks while the backup holds the
+   checkpoint, and a volume that fills stops every VM on it. With less than
+   `ALTASTOR_HYPERV_CHECKPOINT_MIN_FREE_MIB` free (1024 MiB; or less than the
+   size of the VM's disks there, when they are smaller) the run fails before
+   the checkpoint is taken. With less than
+   `ALTASTOR_HYPERV_CHECKPOINT_WARN_PERCENT` (10 %) of the size of those disks
+   it goes on with a warning. 0 turns either check off. A drive, a mounted
+   folder, a Cluster Shared Volume and a share are all measured; a volume that
+   does not tell its free space is not checked, and a VM that is off, saved or
+   paused writes nothing.
+4. The checkpoint freezes the VM's disks: from then on the VM writes to new
    differencing disks, and the files the backup reads no longer change. Taking
    it also turns RCT on for the VM's disks.
-4. Each disk is backed up by abr-vhdx-tool on the node that owns the VM:
+5. Each disk is backed up by abr-vhdx-tool on the node that owns the VM:
    `backup --vhdx <checkpoint disk>` for a full backup, with
    `--type incremental --change-id <RCT id>` for an incremental, against the
    RCT id the previous backup recorded for that disk. The tool reports the
    disk's new RCT id, which the manifest keeps for the next incremental.
-5. The checkpoint is turned into a **reference point**: Hyper-V merges it back
+6. The checkpoint is turned into a **reference point**: Hyper-V merges it back
    into the VM's disks and keeps the change tracking position it marked. The
    reference point of the job's previous backup is then removed.
 
@@ -377,6 +388,8 @@ Lock validation. Credentials and encryption keys are never written to either.
 | `lost the repository share` | The network between that node and the file server, and the file server itself. The run waited for the share and wrote the disk again; it fails only when the share stays away longer than `ALTASTOR_HYPERV_RECONNECT_SECONDS` or the disk fails on every attempt |
 | `lost the S3 storage`, `the S3 storage ... did not answer` | The network between that node and the S3 endpoint (firewall, load balancer, proxy) and the S3 service itself. During a run the backup waited for it and wrote the disk again, the same as for a share |
 | `ran out of space` | Free space in the repository's filesystem (the share), or point the job at another repository |
+| `has only ... free: too little for what the guest writes there` | The volume that holds the VM's disks on the host is nearly full: free room there or move the disks. The backup took no checkpoint. `ALTASTOR_HYPERV_CHECKPOINT_MIN_FREE_MIB` sets the floor |
+| `less than N% of the size of those disks` | A warning: the same volume is getting full; the backup ran. `ALTASTOR_HYPERV_CHECKPOINT_WARN_PERCENT` sets the share |
 | `did not answer WinRM over HTTPS on port ...` | No HTTPS listener on that port of the host: set one up, or set the inventory to HTTP (`abr inventory edit --protocol http`) |
 | `the port answers without TLS` | The port is an HTTP listener: give the HTTPS listener's port, or set the inventory to HTTP |
 | `The TLS certificate of Hyper-V host ... was not trusted` | Give the host a certificate the server trusts, or accept it with `--insecure` (*Skip TLS verification*) |
