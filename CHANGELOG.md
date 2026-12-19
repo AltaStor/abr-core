@@ -294,6 +294,10 @@ All notable changes to this project are documented in this file.
 - The restore guide of an inventory backup named every guest of a node or cluster, in the node's facts and again in
   the ABR step, some 3,700 lines for 5,000 guests. It names the first 20 and counts the rest, the ABR step lists their
   files with `abr inventory-backup files`, and the guide's data still holds every guest.
+- A restore request with `connect_nics: null` left the restored VM's network adapters disconnected, although the API
+  says null connects them; it now connects them, as when the field is left out. A vSphere in-place restore with
+  `connect_nics: false` no longer leaves the VM's adapters disconnected: as on Hyper-V and Proxmox VE, an in-place
+  restore puts them back as the restore point records them.
 - `abr repo info` and `abr repo list` of an SMB repository the server mounts itself waited for each mount attempt the
   server made while the SMB server did not answer, up to 90 s, and the CLI timed out after 30 s. They now answer at
   once with the last reason and that an attempt to mount it is in progress.
