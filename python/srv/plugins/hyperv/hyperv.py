@@ -1312,9 +1312,11 @@ class HyperVNode(Hypervisor):
         should_cancel: Any = None,
         timeout: float | None = None,
         on_notice: Any = None,
+        on_allocation: Any = None,
     ) -> Dict[str, Any]:
         """Run abr-vhdx-tool on a node and wait for it, relaying its
-        ``NN%`` lines to ``on_progress``.
+        ``NN%`` lines to ``on_progress`` and how far a fixed disk is with
+        its creation to ``on_allocation``.
 
         Returns ``exit_code``, the ``--json`` ``result`` and the other
         ``lines`` it printed. A stop request or a timeout stops the run and
@@ -1347,7 +1349,11 @@ class HyperVNode(Hypervisor):
         if env.get("ABR_SMB_SHARE") and share_password:
             secure["SharePassword"] = share_password
         started = time.monotonic()
-        output = _ToolOutput(on_progress, [value for _, value in secrets] + ([share_password] if share_password else []))
+        output = _ToolOutput(
+            on_progress,
+            [value for _, value in secrets] + ([share_password] if share_password else []),
+            on_allocation=on_allocation,
+        )
         window = reconnect_seconds()
         pool = RunspacePool(client.wsman)
         pool.open()
@@ -1682,8 +1688,9 @@ class _ToolOutput:
     """Sorts what abr-vhdx-tool prints: ``NN%`` progress lines, the exit code
     the runner script appends, and everything else."""
 
-    def __init__(self, on_progress: Any = None, secrets: List[str] | None = None) -> None:
+    def __init__(self, on_progress: Any = None, secrets: List[str] | None = None, *, on_allocation: Any = None) -> None:
         self.on_progress = on_progress
+        self.on_allocation = on_allocation
         self.lines: List[str] = []
         self.exit_code: int | None = None
         self._secrets = [secret for secret in secrets or [] if secret]
@@ -1703,6 +1710,9 @@ class _ToolOutput:
                 if self.on_progress is not None:
                     self.on_progress(percent)
                 continue
+            allocated = vhdx_tool.allocation_percent(line)
+            if allocated is not None and self.on_allocation is not None:
+                self.on_allocation(allocated)
             self.lines.append(line)
 
 

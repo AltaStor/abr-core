@@ -304,6 +304,14 @@ All notable changes to this project are documented in this file.
   its S3 client asked the EC2 instance metadata service for a region and Windows gave up on the connection. The server
   runs the tool once to check the repository and once for each disk, so a backup of a VM with two disks lost over a
   minute. For a repository with keys of its own the tool is now started with `AWS_EC2_METADATA_DISABLED=true`.
+- Hyper-V restore: a dynamic disk came back with the default block size of 32 MiB, whatever its source had. A disk made
+  with 1 MiB blocks so took more room on the host than before, and more than the restore's room check had counted. The
+  restored disk now gets the block size the backup recorded (abr-vhdx-tool `restore --block-size`).
+- Hyper-V restore: a disk asked for as fixed was restored as a dynamic disk and converted with `Convert-VHD`, which
+  wrote the data twice, needed room for both files, showed no progress and could not be stopped. It is now created as a fixed
+  VHDX and restored into (`restore --fixed`), the room check counts one file, and the session log says how far Windows
+  is with filling the new disk with zeros. Both need abr-disk-tools with these options; with an older tool a restore
+  works as before.
 - Hyper-V: a backup took its recovery checkpoint without looking at the free space of the volumes that hold the VM's
   disks. A running VM writes beside its disks while the checkpoint is held, and a volume that fills stops every VM on
   it. The backup of a running VM now reads the free space of those volumes first: below

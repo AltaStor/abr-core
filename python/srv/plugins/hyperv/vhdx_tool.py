@@ -58,6 +58,7 @@ HYPERV_REPOSITORY_MESSAGE = (
 )
 
 _PROGRESS_LINE = re.compile(r"^\s*(\d{1,3})%\s*$")
+_ALLOCATION_LINE = re.compile(r"^Allocating '.*': (\d{1,3})% done$")
 # What the tool says when it cannot take an incremental against the given RCT
 # id (vhdx_disk.cpp, collectChanges). It refuses before anything is written,
 # so the run can start over as a full backup.
@@ -107,6 +108,12 @@ def file_sha256(path: Path) -> str:
 _tool_mentions: dict[tuple[str, int, int, str], bool] = {}
 _RESTORES_CHAINS_TEXT = "restore takes either --name or --source-names"
 _STDIN_ACCESS_KEY_TEXT = "source-access-key="
+_BLOCK_SIZE_TEXT = "--block-size BYTES"
+_FIXED_DISK_TEXT = "Create the target as a fixed disk"
+
+# The block sizes a VHDX can have: a power of two in this range.
+VHDX_MIN_BLOCK_SIZE = 1 << 20
+VHDX_MAX_BLOCK_SIZE = 256 << 20
 
 
 def _local_tool_mentions(text: str) -> bool:
@@ -140,6 +147,38 @@ def restores_chains() -> bool:
 def takes_access_keys_on_stdin() -> bool:
     """Whether the tool this server deploys reads the S3 access keys from its standard input."""
     return _local_tool_mentions(_STDIN_ACCESS_KEY_TEXT)
+
+
+def takes_block_size() -> bool:
+    """Whether the tool this server deploys gives a disk it creates a block size."""
+    return _local_tool_mentions(_BLOCK_SIZE_TEXT)
+
+
+def creates_fixed_disks() -> bool:
+    """Whether the tool this server deploys can create its restore target as a fixed disk."""
+    return _local_tool_mentions(_FIXED_DISK_TEXT)
+
+
+def vhdx_block_size(value: Any) -> int:
+    """The block size to give a new VHDX: the source disk's when a VHDX can have it, else 0 for the default."""
+    try:
+        size = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    valid = VHDX_MIN_BLOCK_SIZE <= size <= VHDX_MAX_BLOCK_SIZE and size & (size - 1) == 0
+    return size if valid else 0
+
+
+def created_disk_layout(provisioning: str, block_size: Any) -> tuple[list[str], bool]:
+    """How the tool lays out a disk that a restore creates: its options, and whether the disk needs converting after.
+
+    A fixed disk is created as one when the tool can do that. With an older tool it is restored as a dynamic disk
+    and converted on the host. A dynamic disk gets the block size of its source, so that it takes no more room.
+    """
+    if provisioning == "fixed":
+        return (["--fixed"], False) if creates_fixed_disks() else ([], True)
+    size = vhdx_block_size(block_size) if takes_block_size() else 0
+    return (["--block-size", str(size)] if size else []), False
 
 
 def chain_read_invocation(repository: dict[str, Any]) -> list[str]:
@@ -312,6 +351,12 @@ def _s3_environment(repository: dict[str, Any]) -> dict[str, str]:
 def progress_percent(line: str) -> int | None:
     match = _PROGRESS_LINE.match(line)
     return int(match.group(1)) if match else None
+
+
+def allocation_percent(line: str) -> int | None:
+    """How far Windows is with filling a new fixed disk with zeros, from the line the tool prints meanwhile."""
+    match = _ALLOCATION_LINE.match(line.strip())
+    return min(100, int(match.group(1))) if match else None
 
 
 def parse_result(lines: Iterable[str]) -> dict[str, Any] | None:

@@ -264,9 +264,20 @@ its backup is in the repository.
 
 A Hyper-V restore point is restored to a Hyper-V inventory only. Its disks are
 written by abr-vhdx-tool on the target node, straight from the repository:
-`restore --vhdx` creates a dynamic VHDX from the full backup, then applies each
-incremental up to the restore point onto it (`--force`), in order. A disk
-asked for as fixed is converted on the host afterwards.
+`restore --vhdx` creates the VHDX from the full backup, then applies each
+incremental up to the restore point onto it (`--force`), in order.
+
+A dynamic disk is created with the block size the backup recorded for its
+source (`--block-size`), so it takes the room the source took: a disk made
+with 1 MiB blocks, as recommended for Linux guests, would take more with the
+default of 32 MiB. A disk asked for as fixed is created as a fixed VHDX
+(`--fixed`) and restored into. On NTFS, and on a Cluster Shared Volume over
+it, Windows fills a new fixed disk with zeros first, which takes time in
+proportion to its size; the session log says how far that is. Both need
+abr-disk-tools with these options. With an older tool a dynamic disk gets the
+default block size, and a fixed disk is restored as a dynamic one and
+converted on the host afterwards, which writes its data twice and needs room
+for both files meanwhile.
 
 **Out of place** (`abr restore start --new-name ... --target-host ... --datastore ...`,
 or *New location* in the console's restore wizard) builds a new VM on the chosen

@@ -18,9 +18,11 @@ A VM with checkpoints is refused: replacing a disk under a checkpoint chain
 would break the chain.
 
 Each disk is written by abr-vhdx-tool on the target node, straight from the
-repository: ``restore --vhdx`` creates a dynamic VHDX from the full backup and
-applies the incrementals up to the restore point onto it, in order. A disk
-asked for as fixed is converted on the host afterwards.
+repository: ``restore --vhdx`` creates the VHDX from the full backup and
+applies the incrementals up to the restore point onto it, in order. A dynamic
+disk gets the block size of its source, and a fixed one is created as fixed.
+With a tool from before it could do that, a fixed disk is restored as a
+dynamic one and converted on the host afterwards.
 
 Everything is checked against the host before the first byte moves: the
 target storage exists on the host and has room, the mapped virtual switches
@@ -77,6 +79,8 @@ HYPERVISOR_KIND = "hyper-v"
 
 ProgressCallback = Callable[[dict[str, object]], None] | None
 
+# The steps, in percent, in which a session is told how far the creation of a fixed disk is.
+ALLOCATION_REPORT_STEP = 25
 _THIN_REQUESTS = {"thin", "dynamic", "thin-provisioned", "thin_provisioned"}
 _THICK_REQUESTS = {"thick", "fixed", "thick_eager", "thick_lazy", "eagerzeroedthick", "lazyzeroedthick"}
 
@@ -115,6 +119,17 @@ def _load_manifest(parameters: dict[str, Any]) -> dict[str, Any]:
     if str(manifest.get("hypervisor_kind") or "") != HYPERVISOR_KIND:
         raise HyperVRestoreError(f"Restore point {point_id} was not written by a Hyper-V backup")
     return manifest
+
+
+def _layout_note(item: dict[str, Any]) -> str:
+    """What the session is told of the layout a restored disk is created with."""
+    layout = item.get("layout") or []
+    if "--fixed" in layout:
+        return ", into a fixed VHDX that Windows fills with zeros first"
+    if "--block-size" in layout:
+        size = int(layout[layout.index("--block-size") + 1])
+        return f", into a VHDX with the source's block size of {size // 2**20} MiB"
+    return ""
 
 
 def _provisioning(disk: dict[str, Any], requested: str | None) -> str:
@@ -253,7 +268,9 @@ def _restore_disk_layers(
     span: int,
     timeout: int,
     progress_callback: Any,
+    layout: list[str] | None = None,
 ) -> None:
+    """Restore a disk from its runs, the first of which creates the target with the given layout."""
     attempts = env_int("ALTASTOR_HYPERV_STORAGE_ATTEMPTS")
     attempt = 1
     while True:
@@ -275,6 +292,8 @@ def _restore_disk_layers(
             ]
             if position:
                 command.append("--force")
+            else:
+                command.extend(layout or [])
             if encryption_key:
                 command.extend(["--key", encryption_key])
             layer_base = progress + int(position * span / len(runs))
@@ -297,6 +316,7 @@ def _restore_disk_layers(
                 should_cancel=lambda: cancel_requested(task_id),
                 timeout=timeout,
                 on_notice=lambda message, layer_base=layer_base: _warn(progress_callback, "transfer", layer_base, message),
+                on_allocation=_allocation_reporter(progress_callback, layer_base, slot),
             )
             result = run.get("result") or {}
             if run.get("exit_code") == 0 and result.get("status") in (None, "ok"):
@@ -351,6 +371,20 @@ def _restore_disk_layers(
         )
 
 
+def _allocation_reporter(progress_callback: Any, progress: int, slot: str) -> Callable[[int], None]:
+    """Tells the session how far Windows is with filling a new fixed disk with zeros, a quarter at a time."""
+    told = {"percent": 0}
+
+    def report(percent: int) -> None:
+        if percent - told["percent"] < ALLOCATION_REPORT_STEP:
+            return
+        told["percent"] = percent
+        message = f"Windows is filling the new fixed disk {slot} with zeros: {percent}% done"
+        _emit(progress_callback, "transfer", progress, message)
+
+    return report
+
+
 def _restore_runs(layers: list[dict[str, Any]], repository: dict[str, Any]) -> list[dict[str, Any]]:
     names = [str(layer["abr_backup_name"]) for layer in layers]
     if len(layers) < 2 or any("," in name for name in names) or not vhdx_tool.restores_chains():
@@ -392,8 +426,9 @@ def vm_config_datastore(default_datastore: str, plan: list[dict[str, Any]]) -> s
 def storage_needs(plan: list[dict[str, Any]], config_datastore: str) -> dict[str, int]:
     needs: dict[str, int] = {}
     for item in plan:
+        # A disk that is converted afterwards also needs room for the dynamic disk it is converted from.
         needs[item["datastore"]] = needs.get(item["datastore"], 0) + item["needed_bytes"] + (
-            item["written_bytes"] if item["provisioning"] == "fixed" else 0
+            item["written_bytes"] if item["converted"] else 0
         )
     if config_datastore and config_datastore.lower() not in {name.lower() for name in needs}:
         needs[config_datastore] = 0
@@ -627,6 +662,7 @@ def run_hyperv_restore(
                     source_allocated=source_allocated_bytes(disk, source_disks),
                 )
                 needed = int(disk.get("capacity_bytes") or 0) if provisioning == "fixed" else written
+                layout, converted = vhdx_tool.created_disk_layout(provisioning, disk.get("block_size"))
                 _emit(
                     progress_callback,
                     "validate",
@@ -643,6 +679,8 @@ def run_hyperv_restore(
                         "layers": layers,
                         "written_bytes": written,
                         "provisioning": provisioning,
+                        "layout": layout,
+                        "converted": converted,
                         "datastore": target_datastore,
                         "folder": folder,
                         "path": target_path,
@@ -741,14 +779,15 @@ def run_hyperv_restore(
                 layers = item["layers"]
                 progress = 12 + int((index - 1) * 70 / len(plan))
                 span = max(2, int(70 / len(plan)))
-                target = item["path"] if item["provisioning"] == "dynamic" else item["path"][:-5] + ".dynamic.vhdx"
+                target = item["path"][:-5] + ".dynamic.vhdx" if item["converted"] else item["path"]
                 _emit(
                     progress_callback,
                     "restore",
                     progress,
                     f"Restoring disk {index}/{len(plan)} ({slot}) from repository {repository.get('name') or ''} "
                     f"to {target} on {node_name}: "
-                    + ("full backup" if len(layers) == 1 else f"full backup and {len(layers) - 1} incremental(s)"),
+                    + ("full backup" if len(layers) == 1 else f"full backup and {len(layers) - 1} incremental(s)")
+                    + _layout_note(item),
                     processed_bytes=total_read,
                 )
                 written_files.append(target)
@@ -768,10 +807,11 @@ def run_hyperv_restore(
                     span=span,
                     timeout=_disk_timeout_seconds(tool_timeout_seconds, int(disk.get("capacity_bytes") or 0) / 1024**3),
                     progress_callback=progress_callback,
+                    layout=item["layout"],
                 )
                 total_read += item["written_bytes"]
                 total_sent += item["written_bytes"]
-                if item["provisioning"] == "fixed":
+                if item["converted"]:
                     _emit(
                         progress_callback,
                         "transfer",

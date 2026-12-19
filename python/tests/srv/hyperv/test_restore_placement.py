@@ -40,8 +40,8 @@ class DiskPlacementTests(unittest.TestCase):
 
 
 
-def planned(datastore: str, needed: int = 10, written: int = 4, provisioning: str = "dynamic") -> dict:
-    return {"datastore": datastore, "needed_bytes": needed, "written_bytes": written, "provisioning": provisioning}
+def planned(datastore: str, needed: int = 10, written: int = 4, converted: bool = False) -> dict:
+    return {"datastore": datastore, "needed_bytes": needed, "written_bytes": written, "converted": converted}
 
 
 class VmConfigurationVolumeTests(unittest.TestCase):
@@ -56,9 +56,17 @@ class VmConfigurationVolumeTests(unittest.TestCase):
         self.assertEqual(hyperv_restore.vm_config_datastore("", []), "")
 
     def test_the_configuration_volume_is_checked_even_when_every_disk_goes_elsewhere(self) -> None:
-        needs = hyperv_restore.storage_needs([planned("C:"), planned("C:", provisioning="fixed")], "Z:")
+        needs = hyperv_restore.storage_needs([planned("C:"), planned("C:", converted=True)], "Z:")
 
         self.assertEqual(needs, {"C:": 10 + 10 + 4, "Z:": 0})
+
+    def test_only_a_disk_that_is_converted_needs_room_for_two_files(self) -> None:
+        fixed_directly = planned("D:", needed=100, written=30)
+        fixed_by_conversion = planned("E:", needed=100, written=30, converted=True)
+
+        needs = hyperv_restore.storage_needs([fixed_directly, fixed_by_conversion], "")
+
+        self.assertEqual(needs, {"D:": 100, "E:": 130})
 
     def test_a_configuration_volume_that_also_takes_disks_is_counted_once(self) -> None:
         self.assertEqual(hyperv_restore.storage_needs([planned("D:")], "d:"), {"D:": 10})
