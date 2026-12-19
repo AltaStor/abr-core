@@ -14,7 +14,7 @@ from python.srv.core.mongo_db_wrapper import (
     delete_job,
 )
 from python.srv.core.utils import utc_now
-from python.srv.services import backup_retries, config_backups
+from python.srv.services import backup_retries, catalog_events, config_backups
 from python.srv.services.inventory_backup import job_settings as inventory_backup_settings
 from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.backup_copy import (
@@ -417,7 +417,11 @@ def _finish_job_edit(updated: dict[str, Any], payload: dict[str, Any], changed: 
             updated[next_run_key] = job_records._execution_schedule_next_run(updated.get(schedule_key))
         updated["next_incremental_run_at"] = job_records._execution_schedule_next_run(updated.get("schedule"))
         updated["verify_next_run_at"] = job_records._execution_schedule_next_run(updated.get("verify_schedule"))
-    return job_views.job_to_dto(job_records._persist_canonical_job(updated))
+    saved = job_records._persist_canonical_job(updated)
+    if payload.get("vms") is not None:
+        # A VM taken out of a Hyper-V job keeps the reference point of its last backup, which no job needs now.
+        catalog_events.protection_changed(str(saved.get("inventory_id") or ""))
+    return job_views.job_to_dto(saved)
 
 
 def delete_job_record(job_id: str, *, delete_replica: bool = False) -> dict[str, Any]:
@@ -445,6 +449,8 @@ def delete_job_record(job_id: str, *, delete_replica: bool = False) -> dict[str,
     removed = replica_update.delete_replica(job_records.normalize_job_record(job)) if delete_replica else None
     session_records._keep_job_name_on_sessions(job)
     delete_job(job_id)
+    # The VMs of a Hyper-V job keep the reference point of its last backup, which no job needs now.
+    catalog_events.protection_changed(str(job.get("inventory_id") or job.get("hypervisor_id") or ""))
     result: dict[str, Any] = {"id": str(job.get("id") or job_id), "deleted": True}
     if removed is not None:
         result.update(removed)

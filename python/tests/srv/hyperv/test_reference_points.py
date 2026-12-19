@@ -7,13 +7,13 @@ import contextlib
 import unittest
 from unittest.mock import patch
 
-from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, TASKS
-from python.srv.services import backup_catalog
+from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, TASKS
+from python.srv.services import backup_catalog, catalog_events, reference_points
 
-CATALOGS = (BACKUPS, HYPERVISORS, TASKS)
+CATALOGS = (BACKUPS, HYPERVISORS, JOBS, TASKS)
 
 
-def _point(point_id: str, reference: str, *, job: str = "job-1", vm: str = "vm-1", **extra) -> dict:
+def _point(point_id: str, reference: str, *, job: str = "job-1", vm: str = "vm-1", created: str = "", **extra) -> dict:
     return {
         "id": point_id,
         "job_id": job,
@@ -21,6 +21,7 @@ def _point(point_id: str, reference: str, *, job: str = "job-1", vm: str = "vm-1
         "vm_name": "web",
         "inventory_id": "inv-1",
         "hypervisor_kind": "hyper-v",
+        "created_at": created or f"2026-12-19T10:00:0{point_id[-1]}+00:00",
         "details": {"platform": {"reference_point_id": reference}},
         **extra,
     }
@@ -29,14 +30,12 @@ def _point(point_id: str, reference: str, *, job: str = "job-1", vm: str = "vm-1
 class _Node:
     def __init__(self, error: Exception | None = None) -> None:
         self.error = error
-        self.removed: list[tuple[str, str]] = []
-        self.calls = 0
+        self.calls: list[tuple[str, list[str]]] = []
 
     def remove_reference_points(self, vm_id, reference_point_ids):
-        self.calls += 1
+        self.calls.append((vm_id, list(reference_point_ids)))
         if self.error:
             raise self.error
-        self.removed.extend((vm_id, reference) for reference in reference_point_ids)
         return {reference: True for reference in reference_point_ids}
 
 
@@ -44,95 +43,148 @@ class _Catalogs(unittest.TestCase):
     def setUp(self) -> None:
         for catalog in CATALOGS:
             catalog.clear()
+        reference_points._MEMORY.clear()
         self.addCleanup(lambda: [catalog.clear() for catalog in CATALOGS])
+        self.addCleanup(reference_points._MEMORY.clear)
+        HYPERVISORS["inv-1"] = {"id": "inv-1", "kind": "hyper-v"}
+        JOBS["job-1"] = {"id": "job-1", "vm_ids": ["vm-1"]}
+        self.node = _Node()
+        def connect(_hypervisor):
+            return contextlib.nullcontext(self.node)
 
-    def add(self, *points: dict) -> None:
+        self.enterContext(patch("python.srv.plugins.build_hypervisor_plugin", side_effect=connect))
+
+    def backed_up(self, *points: dict) -> None:
+        """Points as registered backups leave them: in the catalog, with their reference points recorded."""
         for point in points:
             BACKUPS[point["id"]] = point
+            reference_points.record_point(point)
+
+    def left(self) -> list[str]:
+        return sorted(document["reference_point_id"] for document in reference_points.recorded())
 
 
-class SupersededTests(_Catalogs):
-    def test_the_reference_points_of_the_jobs_earlier_backups_of_the_vm_are_superseded(self) -> None:
-        self.add(_point("p1", "rp-1"), _point("p2", "rp-2"), _point("p2b", "rp-2"))
+class WhatIsNeededTests(_Catalogs):
+    def test_a_job_needs_only_the_newest_reference_point_of_each_vm(self) -> None:
+        self.backed_up(_point("p1", "rp-1"), _point("p2", "rp-2"), _point("p3", "rp-3"))
 
-        self.assertEqual(backup_catalog.superseded_reference_points(_point("p3", "rp-3")), ["rp-1", "rp-2"])
+        stale = reference_points.unneeded()
 
-    def test_those_of_other_jobs_vms_copies_and_removed_ones_are_not(self) -> None:
-        self.add(
-            _point("other-job", "rp-a", job="job-2"),
-            _point("other-vm", "rp-b", vm="vm-2"),
-            _point("copy", "rp-c", copy_source={"point_id": "p1"}),
-            _point("gone", "rp-d", reference_point_retired=True),
-            _point("same", "rp-3"),
-        )
+        self.assertEqual([document["reference_point_id"] for document in stale[("inv-1", "vm-1")]], ["rp-1", "rp-2"])
 
-        self.assertEqual(backup_catalog.superseded_reference_points(_point("p3", "rp-3")), [])
+    def test_a_deleted_job_needs_none(self) -> None:
+        self.backed_up(_point("p1", "rp-1"))
+        del JOBS["job-1"]
 
-    def test_a_point_without_a_reference_point_supersedes_nothing(self) -> None:
-        self.add(_point("p1", "rp-1"))
+        self.assertEqual(list(reference_points.unneeded()), [("inv-1", "vm-1")])
 
-        self.assertEqual(backup_catalog.superseded_reference_points(_point("p2", "")), [])
+    def test_a_vm_taken_out_of_the_job_needs_none(self) -> None:
+        self.backed_up(_point("p1", "rp-1"))
+        JOBS["job-1"] = {"id": "job-1", "vm_ids": ["vm-2"]}
+
+        self.assertEqual(list(reference_points.unneeded()), [("inv-1", "vm-1")])
+
+    def test_a_newest_point_whose_chain_was_deleted_is_not_needed(self) -> None:
+        self.backed_up(_point("p1", "rp-1"))
+        del BACKUPS["p1"]
+
+        self.assertEqual(list(reference_points.unneeded()), [("inv-1", "vm-1")])
+
+    def test_copies_and_other_platforms_are_not_recorded(self) -> None:
+        copy = _point("p1", "rp-1", copy_source={"point_id": "p0"})
+        vsphere = {**_point("p2", "rp-2"), "hypervisor_kind": "vcenter"}
+
+        self.backed_up(copy, vsphere)
+
+        self.assertEqual(self.left(), [])
 
 
-class RetireTests(_Catalogs):
-    TASK = {
-        "id": "task-3",
-        "result": {
-            "operation": "backup",
-            "hypervisor_kind": "hyper-v",
-            "backup_reference": {"vm_id": "vm-1", "id": "rp-3"},
-        },
-    }
+class SweepTests(_Catalogs):
+    def test_the_unneeded_reference_points_of_a_vm_go_in_one_call_and_are_forgotten(self) -> None:
+        self.backed_up(_point("p1", "rp-1"), _point("p2", "rp-2"), _point("p3", "rp-3"))
 
-    def _retire(self, node: _Node, point: dict, task: dict | None = None) -> dict:
-        task = {**(task or self.TASK), "result": dict((task or self.TASK)["result"])}
-        TASKS[task["id"]] = dict(task)
-        HYPERVISORS["inv-1"] = {"id": "inv-1", "kind": "hyper-v"}
-        with patch("python.srv.plugins.build_hypervisor_plugin", return_value=contextlib.nullcontext(node)):
-            backup_catalog._retire_reference_points(task, point)
+        report = reference_points.sweep()
+
+        self.assertEqual(self.node.calls, [("vm-1", ["rp-1", "rp-2"])])
+        self.assertEqual(report["removed"], [("vm-1", "rp-1"), ("vm-1", "rp-2")])
+        self.assertEqual(self.left(), ["rp-3"])
+
+    def test_a_vm_that_cannot_be_reached_keeps_its_records_for_the_next_sweep(self) -> None:
+        self.backed_up(_point("p1", "rp-1"), _point("p2", "rp-2"))
+        self.node.error = RuntimeError("WinRM refused")
+
+        with self.assertLogs(reference_points.logger, level="WARNING"):
+            report = reference_points.sweep()
+
+        self.assertEqual(report["failures"][0]["references"], ["rp-1"])
+        self.assertEqual(self.left(), ["rp-1", "rp-2"])
+
+    def test_the_records_of_a_removed_inventory_are_forgotten(self) -> None:
+        self.backed_up(_point("p1", "rp-1"))
+        del JOBS["job-1"], HYPERVISORS["inv-1"]
+
+        reference_points.sweep()
+
+        self.assertEqual((self.node.calls, self.left()), ([], []))
+
+    def test_a_sweep_can_keep_to_one_vm(self) -> None:
+        self.backed_up(_point("p1", "rp-1"), _point("p2", "rp-2"))
+        self.backed_up(_point("q1", "rq-1", vm="vm-2"), _point("q2", "rq-2", vm="vm-2"))
+        JOBS["job-1"] = {"id": "job-1", "vm_ids": ["vm-1", "vm-2"]}
+
+        reference_points.sweep("inv-1", "VM-1")
+
+        self.assertEqual(self.node.calls, [("vm-1", ["rp-1"])])
+
+
+class SeedTests(_Catalogs):
+    def test_earlier_versions_reference_points_are_taken_from_the_restore_points_once(self) -> None:
+        for point in (_point("p1", "rp-1"), _point("p2", "rp-2"), _point("p3", "")):
+            BACKUPS[point["id"]] = point
+
+        self.assertEqual(reference_points.seed_from_catalog(), 2)
+        self.assertEqual(reference_points.seed_from_catalog(), 0)
+        self.assertEqual(self.left(), ["rp-1", "rp-2"])
+
+
+class RegistrationTests(_Catalogs):
+    TASK = {"id": "task-3", "result": {"operation": "backup", "hypervisor_kind": "hyper-v"}}
+
+    def _register(self, point: dict, result: dict | None = None) -> dict:
+        task = {"id": "task-3", "result": dict(result or self.TASK["result"])}
+        TASKS["task-3"] = {**task, "result": {**task["result"], "backup_reference": {"vm_id": "vm-1", "id": "rp-x"}}}
+        BACKUPS[point["id"]] = point
+        reference_points.install()
+        self.addCleanup(catalog_events.remove_handlers)
+        catalog_events.point_registered(task, point)
         return task
 
-    def test_after_registration_the_earlier_points_go_and_are_marked(self) -> None:
-        self.add(_point("p1", "rp-1"), _point("p2", "rp-2"), _point("p3", "rp-3"))
-        node = _Node()
+    def test_a_new_point_is_recorded_and_the_earlier_ones_of_its_vm_go(self) -> None:
+        self.backed_up(_point("p1", "rp-1"), _point("p2", "rp-2"))
 
-        task = self._retire(node, BACKUPS["p3"])
+        task = self._register(_point("p3", "rp-3"))
 
-        self.assertEqual(node.removed, [("vm-1", "rp-1"), ("vm-1", "rp-2")])
-        self.assertEqual(node.calls, 1)
-        self.assertTrue(BACKUPS["p1"].get("reference_point_retired") and BACKUPS["p2"].get("reference_point_retired"))
-        self.assertFalse(BACKUPS["p3"].get("reference_point_retired"))
-        self.assertNotIn("backup_reference", task["result"])
+        self.assertEqual(self.node.calls, [("vm-1", ["rp-1", "rp-2"])])
+        self.assertEqual(self.left(), ["rp-3"])
         self.assertNotIn("backup_reference", TASKS["task-3"]["result"])
+        self.assertIn("rp-1, rp-2", task["logs"][-1]["message"])
 
-    def test_a_second_pass_removes_nothing_more(self) -> None:
-        self.add(_point("p1", "rp-1"), _point("p2", "rp-2"))
-        self._retire(_Node(), BACKUPS["p2"])
-        node = _Node()
+    def test_a_reference_point_that_cannot_be_removed_is_a_warning_of_the_session(self) -> None:
+        self.backed_up(_point("p1", "rp-1"))
+        self.node.error = RuntimeError("WinRM refused")
 
-        self._retire(node, BACKUPS["p2"])
-
-        self.assertEqual(node.removed, [])
-
-    def test_a_point_that_cannot_be_removed_is_a_warning_and_stays_for_the_next_backup(self) -> None:
-        self.add(_point("p1", "rp-1"), _point("p2", "rp-2"))
-
-        with self.assertLogs(backup_catalog.logger, level="WARNING"):
-            task = self._retire(_Node(RuntimeError("WinRM refused")), BACKUPS["p2"])
+        with self.assertLogs(reference_points.logger, level="WARNING"):
+            task = self._register(_point("p2", "rp-2"))
 
         self.assertEqual(task["warnings"][0]["code"], "reference_point_left")
         self.assertIn("rp-1", task["warnings"][0]["message"])
-        self.assertFalse(BACKUPS["p1"].get("reference_point_retired"))
 
-    def test_other_sessions_touch_no_reference_point(self) -> None:
-        self.add(_point("p1", "rp-1"), _point("p2", "rp-2"))
-        node = _Node()
+    def test_other_sessions_record_and_remove_nothing(self) -> None:
+        self.backed_up(_point("p1", "rp-1"))
 
-        synthetic = {"id": "task-4", "result": {"operation": "synthetic_full", "hypervisor_kind": "hyper-v"}}
+        self._register(_point("p2", "rp-2"), {"operation": "synthetic_full", "hypervisor_kind": "hyper-v"})
 
-        self._retire(node, BACKUPS["p2"], synthetic)
-
-        self.assertEqual(node.removed, [])
+        self.assertEqual((self.node.calls, self.left()), ([], ["rp-1"]))
 
 
 class StrandedTests(_Catalogs):
@@ -159,6 +211,17 @@ class StrandedTests(_Catalogs):
 
         self.assertEqual(backup_catalog.stranded_backup_references("inv-1", "vm-1"), [])
         self.assertNotIn("backup_reference", TASKS["t1"]["result"])
+
+
+class RequestTests(unittest.TestCase):
+    def test_only_a_hyperv_inventory_is_swept(self) -> None:
+        HYPERVISORS["inv-v"] = {"id": "inv-v", "kind": "vcenter"}
+        self.addCleanup(HYPERVISORS.pop, "inv-v", None)
+
+        with patch.object(reference_points.threading, "Thread") as thread:
+            reference_points.request_sweep("inv-v")
+
+        thread.assert_not_called()
 
 
 if __name__ == "__main__":

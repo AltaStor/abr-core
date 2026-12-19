@@ -98,6 +98,7 @@ from .services import (
     initial_repository,
     notification_detectors,
     notification_service,
+    reference_points,
     repository_mounts,
     repository_shares,
     server_identity,
@@ -339,6 +340,17 @@ async def lifespan(_: FastAPI):
                 )
         except Exception:
             logger.exception("Could not reconcile tasks left running by an earlier run; continuing startup.")
+        try:
+            reference_points.install()
+            # Once: the reference points that earlier versions left are known only from the restore points.
+            seeded = reference_points.seed_from_catalog()
+            if seeded:
+                logger.info(
+                    "Recorded %d Hyper-V reference point(s) that restore points of earlier versions name.", seeded
+                )
+            reference_points.request_sweep()
+        except Exception:
+            logger.exception("Could not look for Hyper-V reference points that no job needs; continuing startup.")
         RESOURCES_BY_HV.clear()
         RESOURCES_BY_HV.update(load_resources())
         CUSTOM_ROLES.clear()

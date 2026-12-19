@@ -311,6 +311,12 @@ All notable changes to this project are documented in this file.
   the server lost is removed by the next backup of the VM. An active full now removes the reference point of the
   previous chain too: until now every active full left one more on the VM. Only reference points that the job's own
   backups made are removed.
+- Hyper-V: the reference points of a deleted job, of a deleted chain and of a VM taken out of a job stayed on the VMs.
+  The catalog now records every reference point a backup leaves (collection `reference_points`), and those that no job
+  needs any more are removed after a backup of the VM, after a job, a chain or a VM's place in a job goes, after a
+  rescan and when the server starts. The first start records the reference points that the existing restore points
+  name, so the ones earlier versions left are removed too. Reference points that another server or product made are
+  never touched.
 - Hyper-V restore as a new VM onto a cluster node: the restored VM is made highly available, with a cluster role of its
   own, when the source VM was and its configuration and disks are on a Cluster Shared Volume or a share. Before, a
   restored VM was never added to the cluster. `abr restore start --cluster-role` asks for the role whatever the source
