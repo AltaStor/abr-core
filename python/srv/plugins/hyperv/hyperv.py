@@ -22,7 +22,12 @@ from ...core.credential_encryption import StoredCredentialUnreadable, is_encrypt
 from ...core.mongo_db_wrapper import HYPERVISORS, JOBS, catalog_records, update_hypervisor_fields
 from ...core.server_defaults import env_int
 from ...core.share_accounts import hosts_account, missing_hosts_account
-from ...core.storage_tool import mask_secret_values, redact_disk_tool_command, split_disk_tool_secrets
+from ...core.storage_tool import (
+    STDIN_KEYS_FLAG,
+    mask_secret_values,
+    redact_disk_tool_command,
+    split_disk_tool_secrets,
+)
 from ..hypervisor import Hypervisor, ProgressCallback, guest_ip_address
 from . import vhdx_tool
 
@@ -32,10 +37,15 @@ HTTPS_PORT = 5986
 HTTP_PORT = 5985
 TOOL_SECRET_PARAMETERS = {
     "key": "Key",
+    "access-key": "AccessKey",
     "secret-key": "SecretKey",
     "source-key": "SourceKey",
+    "source-access-key": "SourceAccessKey",
     "source-secret-key": "SourceSecretKey",
 }
+# The S3 access keys are no secret by themselves, but they are half of the credentials.
+# A host's process auditing records command lines, so they reach the tool on its standard input too.
+TOOL_ACCESS_KEY_OPTIONS = {"--access-key": "access-key", "--source-access-key": "source-access-key"}
 WINRM_PORTS = {"https": HTTPS_PORT, "http": HTTP_PORT}
 DEFAULT_WINRM_PROTOCOL = "https"
 PROBE_TIMEOUT_SECONDS = 5
@@ -212,6 +222,25 @@ def tool_location(args: List[str]) -> str:
             position = args.index(flag) + 1
             return str(args[position]) if position < len(args) else ""
     return ""
+
+
+def split_access_keys(command: List[str]) -> Tuple[List[str], List[Tuple[str, str]]]:
+    """Take the S3 access keys out of a tool command, for a tool that reads them from its standard input."""
+    argv: List[str] = []
+    keys: List[Tuple[str, str]] = []
+    index = 0
+    while index < len(command):
+        name = TOOL_ACCESS_KEY_OPTIONS.get(command[index])
+        value = str(command[index + 1]) if name and index + 1 < len(command) else ""
+        if not value or "\n" in value or "\r" in value:
+            argv.append(command[index])
+            index += 1
+            continue
+        keys.append((name, value))
+        index += 2
+    if keys and STDIN_KEYS_FLAG not in argv:
+        argv.append(STDIN_KEYS_FLAG)
+    return argv, keys
 
 
 def _stop_pipeline(shell: Any, node: str) -> None:
@@ -1211,7 +1240,10 @@ class HyperVNode(Hypervisor):
         if env.get("ABR_SMB_SHARE") and not env.get("ABR_SMB_USER"):
             # The inventory's account is never lent to a repository's share: it may be a domain administrator.
             raise HyperVError(f"No account is given to open the repository share {env['ABR_SMB_SHARE']} with")
-        secure = {TOOL_SECRET_PARAMETERS[name]: value for name, value in secrets}
+        access_keys: List[Tuple[str, str]] = []
+        if vhdx_tool.takes_access_keys_on_stdin():
+            tool_args, access_keys = split_access_keys(tool_args)
+        secure = {TOOL_SECRET_PARAMETERS[name]: value for name, value in [*secrets, *access_keys]}
         if env.get("ABR_SMB_SHARE") and share_password:
             secure["SharePassword"] = share_password
         started = time.monotonic()

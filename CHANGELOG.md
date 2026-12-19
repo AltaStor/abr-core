@@ -284,6 +284,10 @@ All notable changes to this project are documented in this file.
   The session now says the node lost the repository during the copy, with the node's reason and the share, or the
   bucket with its endpoint or region, and says that the backup data is whole when the check on the appliance found it
   so.
+- Hyper-V with an S3 repository: the access key no longer shows on the command line of abr-vhdx-tool on the hosts,
+  where process auditing keeps it. It travels as a PSRP secure string and reaches the tool on its standard input, as
+  the secret key does, when the server's abr-vhdx-tool reads it there (abr-disk-tools with `access-key` in
+  `--stdin-keys`).
 - An inventory-backup job's retention in an S3 repository with Object Lock took every refused delete for a hold and
   kept the backup without a word, also when the access key may not delete objects. A backup now counts as held while
   it is within the hold the repository's lock gave it, or when the storage names the hold; any other refusal is a

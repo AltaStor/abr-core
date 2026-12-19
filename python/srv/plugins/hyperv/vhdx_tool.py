@@ -103,6 +103,7 @@ def file_sha256(path: Path) -> str:
 
 _tool_mentions: dict[tuple[str, int, int, str], bool] = {}
 _RESTORES_CHAINS_TEXT = "restore takes either --name or --source-names"
+_STDIN_ACCESS_KEY_TEXT = "source-access-key="
 
 
 def _local_tool_mentions(text: str) -> bool:
@@ -131,6 +132,11 @@ def supports_retention_till() -> bool:
 
 def restores_chains() -> bool:
     return _local_tool_mentions(_RESTORES_CHAINS_TEXT)
+
+
+def takes_access_keys_on_stdin() -> bool:
+    """Whether the tool this server deploys reads the S3 access keys from its standard input."""
+    return _local_tool_mentions(_STDIN_ACCESS_KEY_TEXT)
 
 
 def chain_read_invocation(repository: dict[str, Any]) -> list[str]:

@@ -112,7 +112,9 @@ input (`--stdin-keys`), never on its command line, where process-creation
 auditing (event 4688) would keep them. They travel to the host as PSRP secure
 strings, parameters of the remote command rather than script text, so they
 also stay out of PowerShell's script block logging. The S3 access key, an
-identifier rather than a secret, stays on the command line.
+identifier rather than a secret but half of the credentials, goes the same
+way when the appliance's abr-vhdx-tool reads it from its standard input; with
+an older tool it stays on the command line.
 
 Supported disks are VHDX, VHD and differencing disks (a VM with checkpoints of
 its own). Pass-through physical disks and shared VHD Sets (`.vhds`) are skipped

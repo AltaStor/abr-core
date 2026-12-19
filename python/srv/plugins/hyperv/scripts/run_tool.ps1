@@ -3,7 +3,8 @@
 
 param(
     [string]$Tool, [string[]]$ToolArgs, [hashtable]$ToolEnv, [securestring]$SharePassword,
-    [securestring]$Key, [securestring]$SecretKey, [securestring]$SourceKey, [securestring]$SourceSecretKey
+    [securestring]$Key, [securestring]$AccessKey, [securestring]$SecretKey,
+    [securestring]$SourceKey, [securestring]$SourceAccessKey, [securestring]$SourceSecretKey
 )
 
 function ConvertTo-PlainText([securestring]$Value) {
@@ -77,7 +78,10 @@ public static class AbrSmbConnection {
     }
 }
 
-$secrets = [ordered]@{ 'key' = $Key; 'secret-key' = $SecretKey; 'source-key' = $SourceKey; 'source-secret-key' = $SourceSecretKey }
+$secrets = [ordered]@{
+    'key' = $Key; 'access-key' = $AccessKey; 'secret-key' = $SecretKey
+    'source-key' = $SourceKey; 'source-access-key' = $SourceAccessKey; 'source-secret-key' = $SourceSecretKey
+}
 $stdin = @($secrets.GetEnumerator() | Where-Object { $_.Value } | ForEach-Object { '{0}={1}' -f $_.Key, (ConvertTo-PlainText $_.Value) })
 foreach ($name in $names) { Set-Item -Path "Env:$name" -Value ([string]$ToolEnv[$name]) }
 $savedEncoding = $global:OutputEncoding
