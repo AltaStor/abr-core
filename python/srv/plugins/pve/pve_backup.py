@@ -2169,12 +2169,6 @@ def _write_manifest(
         manifest, task=task, repository=repository, abr_path=abr_path, point_id=point_id, parent=parent
     )
     state = session_manifests.write_session_manifest(repository, abr_path, completed, written)
-    if state.get("manifest_pending"):
-        message = (
-            f"The repository did not take the manifest of this session ({state.get('manifest_error')}); the server "
-            "keeps it and saves it again with repo verify or repo rescan"
-        )
-        emit("finalize", 92, message, log_level="warn", warning={"code": "manifest_pending", "message": message})
     try:
         make_durable(task_root, up_to=destination_root)
     except OSError as exc:
@@ -2185,4 +2179,8 @@ def _write_manifest(
             f"The backup was written but could not be flushed to stable storage in {task_root}: {exc}. It is not kept, "
             "so a crash cannot leave a restore point with empty files."
         ) from exc
+    pending = session_manifests.pending_warning(state)
+    if pending:
+        vm_name = str(completed.get("vm_name") or "")
+        emit("finalize", 92, pending["message"], log_level="warn", warning={**pending, **({"vm_name": vm_name} if vm_name else {})})
     return {"point_id": point_id, "session": completed.get("session") or "", **state}

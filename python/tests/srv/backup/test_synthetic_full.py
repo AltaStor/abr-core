@@ -742,11 +742,15 @@ class SyntheticFullRunTests(unittest.TestCase):
         self._merge_into_files(copy_mock, remove_mock)
         refused = StorageToolError("Failed to write metadata: No space left on device")
 
+        updates: list[dict] = []
         with patch("python.srv.services.session_manifests.save_metadata", side_effect=refused) as save:
-            result = synthetic_full.run_synthetic_full(self._task())
+            result = synthetic_full.run_synthetic_full(self._task(), progress_callback=updates.append)
 
         self.assertEqual(save.call_count, 3)
         self.assertTrue(result["manifest_pending"])
+        warnings = [update["warning"] for update in updates if isinstance(update.get("warning"), dict)]
+        self.assertEqual([warning["code"] for warning in warnings], ["manifest_pending"])
+        self.assertIn("No space left", warnings[0]["message"])
         self.assertIn("No space left", result["manifest_error"])
         remove_mock.assert_not_called()
         self.assertEqual(session_manifests.stored_manifest(result["point_id"])["point_id"], result["point_id"])

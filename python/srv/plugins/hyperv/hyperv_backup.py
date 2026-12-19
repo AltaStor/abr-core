@@ -980,14 +980,6 @@ def run_hyperv_backup(
             manifest_state = session_manifests.write_session_manifest(
                 repository, abr_path, manifest_payload, written_backup_names
             )
-            if manifest_state.get("manifest_pending"):
-                pending = (
-                    f"{repository_label} did not take the manifest of this session "
-                    f"({manifest_state.get('manifest_error')}); the server keeps it and saves it again with repo "
-                    "verify or repo rescan"
-                )
-                warnings.append(pending)
-                logger.warning("Hyper-V backup session %s: %s", task_id, pending)
             try:
                 make_durable(task_root, up_to=destination_root)
             except OSError as exc:
@@ -998,6 +990,13 @@ def run_hyperv_backup(
                     f"The backup of {vm_name} was written but could not be flushed to stable storage in "
                     f"{task_root}: {exc}. It is not kept, so a crash cannot leave a restore point with empty files."
                 ) from exc
+            pending = session_manifests.pending_warning(manifest_state)
+            if pending:
+                warnings.append(pending["message"])
+                try:
+                    _warn(progress_callback, "finalize", 91, pending["message"], code="manifest_pending", vm_name=vm_name)
+                except TaskStopRequested:
+                    stop_requested_after_completion = True
             session_lock_state = _lock_session(repository, task_root, warnings, progress_callback, vm_name)
 
         if not stop_requested_after_completion and cancel_requested(task_id):

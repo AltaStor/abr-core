@@ -256,8 +256,11 @@ catalog database. Backups, copies and synthetic fulls read the catalog's copy;
 restores read the repository: `manifest.abrm`, or the `manifest.json` of a
 session written by 26.11 or earlier when it has no `manifest.abrm`. A
 repository that does not take a manifest when its session ends leaves the
-point marked `manifest_pending`; `abr repo verify` and `abr repo rescan` save
-it from the catalog's copy, and the dashboard names the repository until then.
+point marked `manifest_pending`, and the session completes with the warning
+`manifest_pending` and the repository's reason, on vSphere, Hyper-V and
+Proxmox VE and for a synthetic full or a backup copy; `abr repo verify` and
+`abr repo rescan` save it from the catalog's copy, and the dashboard names the
+repository until then.
 
 The server gives the sessions written by 26.11 or earlier their
 `manifest.abrm` after the upgrade: the disk tool reads their `manifest.json`,

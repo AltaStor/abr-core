@@ -125,6 +125,7 @@ srv.services.backup_copy -> srv.services.engine.point_records
 srv.services.backup_copy -> srv.services.engine.repository_records
 srv.services.backup_copy -> srv.services.engine.schedules
 srv.services.backup_copy -> srv.services.engine.session_records
+srv.services.backup_copy -> srv.services.session_manifests
 srv.services.backup_copy -> srv.services.share_mount
 srv.services.backup_copy -> srv.services.synthetic_full
 srv.services.backup_mode -> srv.core.mongo_db_wrapper

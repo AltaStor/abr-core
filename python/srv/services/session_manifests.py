@@ -413,6 +413,16 @@ def write_session_manifest(
     return {"manifest_pending": True, "manifest_error": error}
 
 
+def pending_warning(state: dict[str, Any]) -> dict[str, str] | None:
+    if not state.get("manifest_pending"):
+        return None
+    message = (
+        f"The repository did not take the manifest of this session ({state.get('manifest_error')}); the server "
+        "keeps it and saves it again with repo verify or repo rescan"
+    )
+    return {"code": "manifest_pending", "message": message}
+
+
 def save_pending_manifests(repository: dict[str, Any]) -> dict[str, Any]:
     """Save the manifests the repository did not take when their sessions ended, from the catalog's copies."""
     from python.srv.core.mongo_db_wrapper import persist_backup

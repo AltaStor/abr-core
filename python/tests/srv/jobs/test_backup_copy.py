@@ -984,12 +984,23 @@ class CopyRunsToTheEndTests(_Catalog):
 
     def test_a_copy_whose_manifest_the_repository_does_not_take_is_kept_with_its_manifest_pending(self) -> None:
         refused = StorageToolError("Failed to write metadata: No space left on device")
+        updates: list[dict] = []
         with patch("python.srv.services.session_manifests.save_metadata", side_effect=refused):
-            result = backup_copy.run_backup_copy(self.task)
+            result = backup_copy.run_backup_copy(self.task, updates.append)
 
         self.assertTrue(result["manifest_pending"])
         self.assertEqual(self.removed, [])
         self.assertIsNotNone(session_manifests.stored_manifest(result["point_id"]))
+        warnings = [update["warning"] for update in updates if isinstance(update.get("warning"), dict)]
+        self.assertEqual([warning["code"] for warning in warnings], ["manifest_pending"])
+        self.assertIn("No space left", warnings[0]["message"])
+
+    def test_a_copy_whose_manifest_the_repository_takes_gives_no_warning(self) -> None:
+        updates: list[dict] = []
+
+        backup_copy.run_backup_copy(self.task, updates.append)
+
+        self.assertEqual([update["warning"] for update in updates if isinstance(update.get("warning"), dict)], [])
 
     def test_an_unexpected_error_after_the_disks_were_copied_removes_them(self) -> None:
         with patch.object(backup_copy, "_source_manifest", side_effect=RuntimeError("catalog gone")), self.assertRaises(

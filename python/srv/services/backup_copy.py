@@ -1073,6 +1073,15 @@ def run_backup_copy(
             if wait:
                 _wait_before_retry(task_id, wait, job)
 
+    from python.srv.services import session_manifests
+
+    pending = session_manifests.pending_warning(result)
+    if pending:
+        try:
+            emit(99, pending["message"], log_level="warn", warning={**pending, "vm_name": vm_name})
+        except TaskStopRequested:
+            logger.info("Backup copy session %s: a stop came after the copy was complete; it is kept", task_id)
+
     duration = time.time() - started
     message = (
         f"Copied {vm_name}: restore point {target.get('id')} of job {target.get('job_name')} from repository "
