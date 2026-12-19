@@ -40,6 +40,14 @@ RECORDED = {
     ],
 }
 OLDER = {"name": "win-01", "num_cpu": 4, "firmware": "efi", "network_adapters": [{"label": "Network adapter 1", "network": "VM Network", "connected": True}]}
+HYPERV = {
+    "name": "win-01",
+    "generation": 2,
+    "network_adapters": [
+        {"label": "Network Adapter", "network": "Management", "mac": "00155D5A0F01", "dynamic_mac": False},
+        {"label": "Backup", "network": "Storage", "mac": "00155D0A0B0C", "dynamic_mac": True},
+    ],
+}
 
 
 class PreserveMacTests(unittest.TestCase):
@@ -126,12 +134,27 @@ class PreserveMacTests(unittest.TestCase):
 
         self.assertFalse(TASKS[session["restore_session_id"]]["parameters"]["preserve_mac_addresses"])
 
+    def test_a_hyperv_point_whose_adapters_have_addresses_can_keep_them(self) -> None:
+        capabilities = restore_listing.get_restore_context(self.point("rp-hv", HYPERV, "hyper-v"))["capabilities"]
+
+        self.assertTrue(capabilities["supports_preserve_mac"])
+        self.assertIsNone(capabilities["preserve_mac_unavailable_reason"])
+
+    def test_a_hyperv_vm_that_never_ran_with_its_dynamic_address_cannot(self) -> None:
+        adapters = [HYPERV["network_adapters"][0], {**HYPERV["network_adapters"][1], "mac": "000000000000"}]
+
+        point = self.point("rp-hv-new", {**HYPERV, "network_adapters": adapters}, "hyper-v")
+        capabilities = restore_listing.get_restore_context(point)["capabilities"]
+
+        self.assertFalse(capabilities["supports_preserve_mac"])
+        reason = capabilities["preserve_mac_unavailable_reason"]
+        self.assertIn("records no MAC address for Backup (the VM had not run with it)", reason)
+
     def test_the_option_is_refused_with_the_reason(self) -> None:
         cases = (
             ("rp-old", OLDER, "vcenter", "was made before MAC addresses were recorded in backups"),
             ("rp-none", {**RECORDED, "network_adapters": []}, "vcenter", "records no network adapters"),
             ("rp-unset", {**RECORDED, "network_adapters": [{**RECORDED["network_adapters"][0], "mac": None}]}, "vcenter", "records no MAC address for Network adapter 1"),
-            ("rp-hv", RECORDED, "hyper-v", "not supported for Hyper-V restore points yet"),
             ("rp-pve", RECORDED, "proxmox-ve", "not supported for Proxmox VE restore points yet"),
         )
         for point_id, vm_config, kind, reason in cases:

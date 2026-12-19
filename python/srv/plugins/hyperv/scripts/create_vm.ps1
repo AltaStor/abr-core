@@ -4,8 +4,21 @@
 # A VM with the hardware the backup recorded and no disks yet; the restore
 # attaches them next. Anything that fails part way removes the VM again.
 $memory = [int64]$AbrArgs.memory_mb * 1MB
-$vm = New-VM -Name $AbrArgs.name -Generation ([int16]$AbrArgs.generation) -MemoryStartupBytes $memory `
-    -NoVHD -Path $AbrArgs.path
+$create = @{
+    Name = $AbrArgs.name; Generation = [int16]$AbrArgs.generation; MemoryStartupBytes = $memory; NoVHD = $true
+    Path = $AbrArgs.path
+}
+
+# The configuration version of the backup, when this host can create it.
+# A newer version cannot be undone, and a cluster with nodes of two Windows versions needs the older one.
+$version = [string]$AbrArgs.version
+$versionKept = $false
+if ($version -and (@(Get-VMHostSupportedVersion | ForEach-Object { [string]$_.Version }) -contains $version)) {
+    $create.Version = $version
+    $versionKept = $true
+}
+$vm = New-VM @create
+$missingMedia = @()
 try {
     Set-VMProcessor -VM $vm -Count ([int64]$AbrArgs.num_cpu)
     if ($AbrArgs.dynamic_memory) {
@@ -33,13 +46,38 @@ try {
     }
     Get-VMNetworkAdapter -VM $vm | Remove-VMNetworkAdapter
     foreach ($adapter in @($AbrArgs.network_adapters)) {
-        if ($adapter.switch) {
-            $nic = Add-VMNetworkAdapter -VM $vm -Name $adapter.name -SwitchName $adapter.switch -Passthru
-        } else {
-            $nic = Add-VMNetworkAdapter -VM $vm -Name $adapter.name -Passthru
-        }
+        $add = @{ VM = $vm; Name = $adapter.name; Passthru = $true }
+        if ($adapter.switch) { $add.SwitchName = $adapter.switch }
+        # Only a generation 1 VM has legacy adapters.
+        if ($adapter.legacy -and [int]$AbrArgs.generation -eq 1) { $add.IsLegacy = $true }
+        if ($adapter.mac) { $add.StaticMacAddress = [string]$adapter.mac }
+        $nic = Add-VMNetworkAdapter @add
         if ([int]$adapter.vlan_id -gt 0) {
             Set-VMNetworkAdapterVlan -VMNetworkAdapter $nic -Access -VlanId ([int]$adapter.vlan_id)
+        }
+    }
+
+    # The DVD drives of the backup, in their slots. A new generation 1 VM comes with one of its own,
+    # which goes when the backup recorded none there. Media that this host does not have leaves the drive empty.
+    if ($null -ne $AbrArgs.dvd_drives) {
+        $wanted = @($AbrArgs.dvd_drives)
+        $slots = @($wanted | ForEach-Object { [string]$_.slot })
+        foreach ($drive in @(Get-VMDvdDrive -VM $vm)) {
+            if ($slots -notcontains (Get-AbrDriveSlot $drive)) { Remove-VMDvdDrive -VMDvdDrive $drive }
+        }
+        foreach ($item in $wanted) {
+            $at = @{
+                VM = $vm; ControllerNumber = [int]$item.controller_number
+                ControllerLocation = [int]$item.controller_location
+            }
+            $drive = Get-VMDvdDrive @at -ErrorAction SilentlyContinue
+            if (-not $drive) { $drive = Add-VMDvdDrive @at -Passthru }
+            $media = [string]$item.path
+            if ($media -and (Test-Path -LiteralPath $media -PathType Leaf)) {
+                Set-VMDvdDrive -VMDvdDrive $drive -Path $media
+            } elseif ($media) {
+                $missingMedia += [pscustomobject]@{ slot = [string]$item.slot; path = $media }
+            }
         }
     }
     $tpm = $false
@@ -57,5 +95,7 @@ try {
     name = $vm.Name
     path = [string]$vm.ConfigurationLocation
     version = [string]$vm.Version
+    version_kept = $versionKept
+    missing_media = @($missingMedia)
     tpm_enabled = $tpm
 }

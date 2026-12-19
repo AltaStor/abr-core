@@ -63,6 +63,7 @@ from .hyperv import (
     HyperVUnreachableError,
     _slot_sort_key,
     reconnect_seconds,
+    recorded_mac,
 )
 from .hyperv_backup import (
     WORKER_MODE,
@@ -867,7 +868,11 @@ def run_hyperv_restore(
                     f"{vm_config.get('num_cpu')} vCPU, {vm_config.get('memory_mb')} MB)",
                 )
                 replica_marker = str(parameters.get("replica_marker") or "")
-                shell_config = {**vm_config, "network_adapters": adapters}
+                shell_config = {
+                    **vm_config,
+                    "network_adapters": adapters,
+                    "keep_mac_addresses": bool(parameters.get("preserve_mac_addresses")) and not replica_marker,
+                }
                 if replica_marker:
                     shell_config["notes"] = "\n".join(part for part in (str(vm_config.get("notes") or ""), replica_marker) if part)
                 created = node.create_vm_shell(
@@ -884,6 +889,7 @@ def run_hyperv_restore(
                 target_vm_id = created_vm_id
                 if replica_marker:
                     _emit(progress_callback, "configure", 86, f"Created VM {target_vm_name} on {node_name}", created_vm_id=created_vm_id)
+                _complete_new_vm(node, created, target_vm_name, node_name, shell_config, warnings, progress_callback)
                 for item in plan:
                     node.attach_existing_disk(created_vm_id, item["path"], item["slot"])
                 node.set_boot_disk(created_vm_id, boot_slot, vm_config.get("boot_order") or [])
@@ -942,7 +948,15 @@ def run_hyperv_restore(
             written_files = []
             created_folders = []
             if mode == "in_place":
-                _restore_adapters(node, target_vm_id, target_vm_name, vm_config, warnings, progress_callback)
+                _restore_adapters(
+                    node,
+                    target_vm_id,
+                    target_vm_name,
+                    vm_config,
+                    warnings,
+                    progress_callback,
+                    keep_mac=bool(parameters.get("preserve_mac_addresses")),
+                )
                 boot_restored = _restore_boot_order(
                     node, target_vm_id, target_vm_name, vm_config, restored_slots, warnings, progress_callback
                 )
@@ -1173,6 +1187,51 @@ def _setting_change(item: dict[str, Any]) -> str:
     return f"{setting} ({item.get('before') or 'none'} -> {item.get('after') or 'none'})"
 
 
+def _complete_new_vm(
+    node: HyperVNode,
+    created: dict[str, Any],
+    vm_name: str,
+    node_name: str,
+    config: dict[str, Any],
+    warnings: list[str],
+    progress_callback: ProgressCallback,
+) -> None:
+    """Gives a new VM the rest of the backup's settings, and says what it could not get.
+
+    The processor's reserve, limit and weight, nested virtualization, the memory weight, the automatic start and
+    stop actions and the checkpoint type are set as an in-place restore sets them. The VM and its disks are in place
+    by then, so what fails here is a warning, not a failed restore.
+    """
+    def warn(message: str) -> None:
+        _warn(progress_callback, "configure", 86, message)
+        warnings.append(message)
+
+    vm_id = str(created["vm_id"])
+    try:
+        changed = node.set_vm_hardware(vm_id, config)
+    except HyperVError as exc:
+        warn(
+            f"{vm_name} is created, but not all of the backup's processor, memory and start settings could be set: "
+            f"{exc}"
+        )
+    else:
+        if changed:
+            _emit(
+                progress_callback,
+                "configure",
+                86,
+                f"{vm_name} set to the backup's " + ", ".join(_setting_change(item) for item in changed),
+            )
+    wanted, got = str(config.get("version") or ""), str(created.get("version") or "")
+    if wanted and got and wanted != got and not created.get("version_kept"):
+        warn(
+            f"{vm_name} has configuration version {got}, the default of {node_name}: {node_name} cannot create the "
+            f"backup's version {wanted}. A VM of a newer version does not run on a node of an older Windows"
+        )
+    for media in created.get("missing_media") or []:
+        warn(f"The DVD drive {media['slot']} of {vm_name} is empty: {node_name} has no {media['path']}")
+
+
 def _restore_adapters(
     node: HyperVNode,
     vm_id: str,
@@ -1180,6 +1239,8 @@ def _restore_adapters(
     vm_config: dict[str, Any],
     warnings: list[str],
     progress_callback: ProgressCallback,
+    *,
+    keep_mac: bool = False,
 ) -> None:
     recorded = vm_config.get("network_adapters")
     if not isinstance(recorded, list):
@@ -1195,7 +1256,8 @@ def _restore_adapters(
             "vlan_id": int(adapter.get("vlan_id") or 0),
             "adapter_id": str(adapter.get("adapter_id") or ""),
             "mac": str(adapter.get("mac") or ""),
-            "dynamic_mac": adapter.get("dynamic_mac") is not False,
+            # With the MAC addresses kept, an adapter the restore adds gets the recorded one as a static address.
+            "dynamic_mac": adapter.get("dynamic_mac") is not False and not (keep_mac and recorded_mac(adapter)),
             "legacy": bool(adapter.get("legacy")),
         }
         for adapter in recorded

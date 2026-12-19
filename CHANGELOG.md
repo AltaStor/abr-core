@@ -304,6 +304,13 @@ All notable changes to this project are documented in this file.
   its S3 client asked the EC2 instance metadata service for a region and Windows gave up on the connection. The server
   runs the tool once to check the repository and once for each disk, so a backup of a VM with two disks lost over a
   minute. For a repository with keys of its own the tool is now started with `AWS_EC2_METADATA_DISABLED=true`.
+- Hyper-V restore as a new VM: the VM lost the processor's reserve, limit and weight, nested virtualization, the memory
+  weight, the automatic start delay and stop action, the checkpoint type, its configuration version, its legacy
+  adapters and its DVD drives; a VM that stopped with ShutDown came back with Save, and ProductionOnly became
+  Production. The new VM now gets these as an in-place restore sets them back, and the session lists what differed
+  from a new VM's defaults. The configuration version is kept when the host can create it, else a warning names it. A
+  DVD drive whose media the host lacks stays empty with a warning. `--preserve-mac` (`preserve_mac_addresses`) now
+  works for Hyper-V restore points too and gives each adapter its recorded MAC address as a static one.
 - Hyper-V restore: a dynamic disk came back with the default block size of 32 MiB, whatever its source had. A disk made
   with 1 MiB blocks so took more room on the host than before, and more than the restore's room check had counted. The
   restored disk now gets the block size the backup recorded (abr-vhdx-tool `restore --block-size`).

@@ -1210,8 +1210,9 @@ PRESERVE_MAC = (
     "true gives each adapter of a VM restored as a new VM, and each adapter an in-place restore adds, the MAC address the "
     "restore point records, as a manual address (an address ESXi does not power a VM on with gets a new one, with a "
     "warning); "
-    "accepted for VMware restore points that record MAC addresses and refused with 422 restore_option_unsupported "
-    "for older points and for Hyper-V and Proxmox VE (GET /restore/context says whether it is available and why "
+    "accepted for VMware and Hyper-V restore points that record MAC addresses (a Hyper-V adapter gets the address as a "
+    "static one) and refused with 422 restore_option_unsupported for older points, for a Hyper-V VM that had not run "
+    "with its dynamic addresses, and for Proxmox VE (GET /restore/context says whether it is available and why "
     "not); false, null or omitted gives the restored VM new MAC addresses"
 )
 PRESERVE_FIRMWARE = "true keeps the source VM's firmware (BIOS or EFI); false lets the target decide; null or omitted: the restore context's default"

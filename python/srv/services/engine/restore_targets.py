@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 from urllib.parse import urlparse
 
@@ -198,12 +199,26 @@ def _source_network_fallbacks(manifest_vm_config: dict[str, Any], discovered_nic
 
 def _preserve_mac_problem(point: dict[str, Any], manifest: dict[str, Any]) -> str | None:
     point_id = str(point.get("id") or "")
-    if vm_platforms._point_inventory_type(point) != "vsphere":
+    platform = vm_platforms._point_inventory_type(point)
+    if platform not in ("vsphere", "hyper-v"):
         return f"Keeping the MAC addresses is not supported for {vm_platforms._point_platform_label(point)} restore points yet"
     vm_config = manifest.get("vm_config") if isinstance(manifest.get("vm_config"), dict) else {}
     adapters = [adapter for adapter in vm_config.get("network_adapters") or [] if isinstance(adapter, dict)]
     if not adapters:
         return f"Restore point {point_id} records no network adapters, so there are no MAC addresses to keep"
+    if platform == "hyper-v":
+        # Hyper-V gives an adapter with a dynamic address one only when the VM first runs; until then it has zeros.
+        unset = [
+            str(adapter.get("label") or f"Network adapter {index}")
+            for index, adapter in enumerate(adapters, 1)
+            if re.sub(r"[^0-9A-Fa-f]", "", str(adapter.get("mac") or "")).strip("0") == ""
+        ]
+        if unset:
+            return (
+                f"Restore point {point_id} records no MAC address for {', '.join(unset)} (the VM had not run with it), "
+                "so it cannot keep them; restore it without keeping the MAC addresses"
+            )
+        return None
     without = [str(adapter.get("label") or f"Network adapter {index}") for index, adapter in enumerate(adapters, start=1) if not str(adapter.get("mac") or "").strip()]
     if without and any("model" in adapter for adapter in adapters):
         return (

@@ -259,6 +259,15 @@ def _bundle_difference(state: Dict[str, Any]) -> str:
     return "some differ there"
 
 
+def recorded_mac(adapter: Dict[str, Any]) -> str:
+    """The MAC address a backup recorded for an adapter, as twelve hex digits; empty when it has none.
+
+    An adapter with a dynamic address that never ran has only zeros.
+    """
+    mac = re.sub(r"[^0-9A-Fa-f]", "", str(adapter.get("mac") or "")).upper()
+    return mac if len(mac) == 12 and mac != "000000000000" else ""
+
+
 def tool_location(args: List[str]) -> str:
     for flag in ("--path", "--folder"):
         if flag in args:
@@ -1531,16 +1540,19 @@ class HyperVNode(Hypervisor):
 
         ``datastore_name`` is the folder the VM's configuration goes under,
         ``config_metadata`` the backup's ``vm_config`` with each network
-        adapter's ``target_switch`` filled in (empty leaves it unconnected).
+        adapter's ``target_switch`` filled in (empty leaves it unconnected),
+        and ``keep_mac_addresses`` to give each adapter its recorded MAC address.
         ``disk_layout`` only decides how many SCSI controllers to add; the
         disks are attached afterwards with attach_existing_disk.
         """
         node = self.resolve_node(host_name)
-        scsi_needed = 0
-        for disk in disk_layout or []:
-            if str(disk.get("controller_type") or "").upper() == "SCSI":
-                scsi_needed = max(scsi_needed, int(disk.get("controller_number") or 0) + 1)
         config = config_metadata
+        dvd_drives = config.get("dvd_drives")
+        scsi_needed = 0
+        for drive in [*(disk_layout or []), *(dvd_drives if isinstance(dvd_drives, list) else [])]:
+            if isinstance(drive, dict) and str(drive.get("controller_type") or "").upper() == "SCSI":
+                scsi_needed = max(scsi_needed, int(drive.get("controller_number") or 0) + 1)
+        keep_mac = bool(config.get("keep_mac_addresses"))
         args = {
             "name": vm_name,
             "path": datastore_name,
@@ -1556,15 +1568,33 @@ class HyperVNode(Hypervisor):
             "tpm_enabled": bool(config.get("tpm_enabled")),
             "notes": str(config.get("notes") or ""),
             "scsi_controllers": max(scsi_needed, len(config.get("scsi_controllers") or [])),
+            "version": str(config.get("version") or ""),
             "network_adapters": [
                 {
                     "name": str(adapter.get("label") or "Network Adapter"),
                     "switch": str(adapter.get("target_switch") or ""),
                     "vlan_id": int(adapter.get("vlan_id") or 0) if str(adapter.get("vlan_mode") or "") == "Access" else 0,
+                    "legacy": bool(adapter.get("legacy")),
+                    "mac": recorded_mac(adapter) if keep_mac else "",
                 }
                 for adapter in config.get("network_adapters") or []
-                if isinstance(adapter, dict) and not adapter.get("legacy")
+                if isinstance(adapter, dict)
             ],
+            # None leaves the drives a new VM comes with; a backup from before they were recorded has none.
+            "dvd_drives": (
+                [
+                    {
+                        "slot": str(drive.get("slot") or ""),
+                        "controller_number": int(drive.get("controller_number") or 0),
+                        "controller_location": int(drive.get("controller_location") or 0),
+                        "path": str(drive.get("path") or ""),
+                    }
+                    for drive in dvd_drives
+                    if isinstance(drive, dict)
+                ]
+                if isinstance(dvd_drives, list)
+                else None
+            ),
         }
         rows = self._run_script("create_vm.ps1", args, node)
         created = dict(rows[0]) if rows else {}
@@ -1573,7 +1603,19 @@ class HyperVNode(Hypervisor):
             raise HyperVError(f"Hyper-V did not report the VM {vm_name} it was asked to create on {node}")
         self._vm_nodes[vm_id] = node
         logger.info("Created VM %s (%s) on %s under %s", vm_name, vm_id, node, datastore_name)
-        return {"vm_id": vm_id, "name": vm_name, "node": node, "path": str(created.get("path") or "")}
+        return {
+            "vm_id": vm_id,
+            "name": vm_name,
+            "node": node,
+            "path": str(created.get("path") or ""),
+            "version": str(created.get("version") or ""),
+            "version_kept": bool(created.get("version_kept")),
+            "missing_media": [
+                {"slot": str(item.get("slot") or ""), "path": str(item.get("path") or "")}
+                for item in created.get("missing_media") or []
+                if isinstance(item, dict)
+            ],
+        }
 
     def attach_existing_disk(
         self,

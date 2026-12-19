@@ -283,9 +283,20 @@ for both files meanwhile.
 or *New location* in the console's restore wizard) builds a new VM on the chosen
 host: the disks go under `<volume>\Hyper-V\<new name>\Virtual Hard Disks`
 (at the root of a Cluster Shared Volume or share), the VM gets the backup's
-generation, processors, memory, Secure Boot settings and adapters, each adapter
-on the virtual switch the network mapping names, and boots from the disk it
-booted from. The VM's configuration goes to the `--datastore` volume, under
+generation, configuration version, processors, memory, Secure Boot settings,
+adapters and DVD drives, each adapter on the virtual switch the network mapping
+names, and boots from the disk it booted from. It also gets what an in-place
+restore sets back (below): the processor's reserve, limit and weight, nested
+virtualization, the memory weight, the automatic start and stop actions and the
+checkpoint type; the session lists what differed from a new VM's defaults, and
+a setting that cannot be set is a warning. The configuration version is kept
+when the host can create it, else the VM gets the host's default with a
+warning: a VM of a newer version does not run on nodes of an older Windows. A
+legacy adapter of a generation 1 VM is created as one. A DVD drive gets its
+media when the host has that file, else it stays empty with a warning. With
+`--preserve-mac` each adapter gets the MAC address the backup recorded as a
+static one; without it the adapters get new ones, since the source VM may still
+be on the network. The VM's configuration goes to the `--datastore` volume, under
 `<volume>\Hyper-V\<new name>`. `--datastore-map` places the disks of each source storage location,
 and `--disk-datastore "SCSI0:1=E:"` one disk by its slot, which wins over the
 mapping of its location; both move only disks, never the configuration; `--network-map` connects the adapters of each source
