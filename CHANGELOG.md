@@ -234,6 +234,13 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Proxmox VE backups run side by side, one at a time on each node, since Proxmox VE allows one VM backup at a time on a
+  node, and no longer count against `MAX_CONCURRENT_BACKUPS`: vzdump and the data mover run on the VM's node, and the
+  backup server only follows them. The task pool counts them by the node that held the VM at the inventory's last scan,
+  as it counts Hyper-V backups per host, so the backups of a job whose VMs are spread over several nodes take about a
+  node's share of the time.
+  A backup copy of a Hyper-V or Proxmox VE chain counts against `MAX_CONCURRENT_BACKUPS`, since its data moves
+  through the backup server; a Hyper-V copy used to take a place on the host instead.
 - Hyper-V: a backup records the trunk and private VLAN settings of a VM's network adapters, and their MAC address
   spoofing, DHCP and router guard, port mirroring, priority tagging, teaming, device naming, bandwidth and other limits,
   queue and SR-IOV weights and cluster monitoring. Restores as a new VM and in place set them back and name them in the

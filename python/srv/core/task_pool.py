@@ -86,19 +86,32 @@ def vm_key_for_task(task: dict[str, object]) -> tuple[str, str] | None:
     return (str(task.get("hypervisor_id") or ""), external_id)
 
 
+# Platforms whose backups run their data mover on the node that holds the VM.
+HOST_SIDE_KINDS = ("hyper-v", "proxmox-ve")
+
+
 def host_key_for_task(task: dict[str, object]) -> tuple[str, str] | None:
     """The host whose data mover a backup keeps busy, or ``None`` when the data moves through this server.
 
-    A Hyper-V backup runs abr-vhdx-tool on the node that owns the VM, so the server only follows it. Such backups are
-    counted per node, as the inventory's last scan placed the VM, against ALTASTOR_HYPERV_BACKUPS_PER_HOST instead of
-    MAX_CONCURRENT_BACKUPS. A VM the scan placed on no node is counted with the inventory as its host.
+    A Hyper-V backup runs abr-vhdx-tool on the node that owns the VM, and a Proxmox VE backup runs vzdump and its data
+    mover on the VM's node, so the server only follows them. Such backups are counted per node, as the inventory's last
+    scan placed the VM, against backups_per_host instead of MAX_CONCURRENT_BACKUPS. A VM the scan placed on no node is
+    counted with the inventory as its host. A backup copy moves its data through this server.
     """
     inventory_id = str(task.get("hypervisor_id") or "")
-    if not inventory_id or str((HYPERVISORS.get(inventory_id) or {}).get("kind") or "") != "hyper-v":
+    kind = str((HYPERVISORS.get(inventory_id) or {}).get("kind") or "")
+    if not inventory_id or kind not in HOST_SIDE_KINDS or backup_copy.is_backup_copy_task(task):
         return None
     vm = (RESOURCES_BY_HV.get(inventory_id) or {}).get(("virtual_machine", str(task.get("resource_external_id") or "")))
     payload = (vm or {}).get("payload") or {}
     return (inventory_id, str(payload.get("host_name") or "").lower())
+
+
+def backups_per_host(host_key: tuple[str, str]) -> int:
+    """How many backups run at a time on one host: Proxmox VE allows one VM backup at a time on a node."""
+    if str((HYPERVISORS.get(host_key[0]) or {}).get("kind") or "") == "proxmox-ve":
+        return 1
+    return env_int("ALTASTOR_HYPERV_BACKUPS_PER_HOST")
 
 
 def _keep_unfinished_run_facts(result: dict[str, object], previous_result: dict[str, object], task: dict[str, object]) -> None:
@@ -242,7 +255,6 @@ class TaskProcessPool:
         available_slots, running_backups, busy_vm_keys, busy_hosts = self._capacity_snapshot()
         if available_slots <= 0:
             return
-        per_host = env_int("ALTASTOR_HYPERV_BACKUPS_PER_HOST")
         # Backups that run on their hosts leave a worker free for restores and other tasks.
         host_side_cap = max(1, self._worker_count - 1)
         # Pull a window wide enough to skip over backups that are at the cap (or
@@ -266,6 +278,7 @@ class TaskProcessPool:
                     logger.debug("Backup copy task '%s' held: its copy window is closed.", task_id)
                     continue
                 if host_key is not None:
+                    per_host = backups_per_host(host_key)
                     if busy_hosts.get(host_key, 0) >= per_host or sum(busy_hosts.values()) >= host_side_cap:
                         logger.debug(
                             "Backup task '%s' held: %d backup(s) already run on host %s, %d on all hosts.",

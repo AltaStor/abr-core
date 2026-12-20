@@ -1469,7 +1469,9 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                 secrets["key"] = encryption_key
             shell = cluster.shell(node)
             lock = _node_lock(str(hypervisor.get("id")), node)
-            waiting = f"Waiting for another backup on node {node} to end: vzdump runs one at a time on a node"
+            waiting = (
+                f"Waiting for another backup on node {node} to end: Proxmox VE allows one VM backup at a time on a node"
+            )
             if not _acquire_node(lock, stopped, lambda: emit("prepare", 8, waiting)):
                 raise TaskStopRequested("Session stop requested")
             try:
