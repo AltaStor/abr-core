@@ -495,6 +495,30 @@ class VCenterNodeCbtTests(unittest.TestCase):
         self.assertIn("ctkEnabled", keys)
         self.assertIn("scsi0:0.ctkEnabled", keys)
 
+    def test_each_change_tracking_key_names_the_controller_its_disk_is_on(self) -> None:
+        node = VCenterNode("vc.local", "administrator", "secret")
+        fake_vm = _FakeCbtVm(change_tracking_enabled=False, extra_config=[])
+        devices = fake_vm.config.hardware.device
+        devices.clear()
+        for key, controller, unit in (
+            (1000, vim.vm.device.ParaVirtualSCSIController(busNumber=0, sharedBus="noSharing"), 0),
+            (15000, vim.vm.device.VirtualAHCIController(busNumber=0), 1),
+            (31000, vim.vm.device.VirtualNVMEController(busNumber=1), 2),
+            (200, vim.vm.device.VirtualIDEController(busNumber=0), 1),
+        ):
+            controller.key = key
+            devices.extend([controller, _FakeDisk(key, unit)])
+        node._get_vm = lambda vm_name: fake_vm  # type: ignore[method-assign]
+        node._wait_for_task = lambda task: None  # type: ignore[method-assign]
+
+        node.ensure_cbt_enabled("demo-vm")
+
+        keys = [option.key for option in fake_vm.reconfig_specs[0].extraConfig]
+        self.assertEqual(
+            keys,
+            ["ctkEnabled", "scsi0:0.ctkEnabled", "sata0:1.ctkEnabled", "nvme1:2.ctkEnabled", "ide0:1.ctkEnabled"],
+        )
+
     def test_ensure_cbt_enabled_is_noop_when_global_and_disk_flags_exist(self) -> None:
         node = VCenterNode("vc.local", "administrator", "secret")
         fake_vm = _FakeCbtVm(

@@ -149,10 +149,22 @@ def _is_virtual_disk_device(device: Any) -> bool:
     return isinstance(device, vim.vm.device.VirtualDisk) or type(device).__name__.endswith("Disk")
 
 
-def _is_scsi_controller_device(device: Any) -> bool:
+def _is_disk_controller_device(device: Any) -> bool:
     return isinstance(device, vim.vm.device.VirtualSCSIController) or (
         hasattr(device, "key") and hasattr(device, "busNumber")
     )
+
+
+def _vmx_controller_prefix(controller: Any) -> str:
+    """How the keys of a VMX file name the bus of a controller, as in sata0:1.ctkEnabled."""
+    for cls, prefix in (
+        (vim.vm.device.VirtualSATAController, "sata"),
+        (vim.vm.device.VirtualNVMEController, "nvme"),
+        (vim.vm.device.VirtualIDEController, "ide"),
+    ):
+        if isinstance(controller, cls):
+            return prefix
+    return "scsi"
 
 
 _SCSI_CONTROLLER_TYPE_NAMES: dict[type, str] = {
@@ -1125,7 +1137,7 @@ class VCenterNode(Hypervisor):
 
         controllers_by_key: dict[int, Any] = {}
         for device in getattr(getattr(config, "hardware", None), "device", []) or []:
-            if _is_scsi_controller_device(device):
+            if _is_disk_controller_device(device):
                 controllers_by_key[int(device.key)] = device
 
         extra_config_values = {
@@ -1144,7 +1156,7 @@ class VCenterNode(Hypervisor):
             unit_number = getattr(device, "unitNumber", None)
             if bus_number is None or unit_number is None:
                 continue
-            key = f"scsi{int(bus_number)}:{int(unit_number)}.ctkEnabled"
+            key = f"{_vmx_controller_prefix(controller)}{int(bus_number)}:{int(unit_number)}.ctkEnabled"
             if _is_truthy_vmware_flag(extra_config_values.get(key)):
                 continue
             missing_disk_keys.append(key)
