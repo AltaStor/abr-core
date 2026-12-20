@@ -33,6 +33,7 @@ place, points the VM back at its original disks.
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 import threading
@@ -51,12 +52,11 @@ from ...services.backup_mode import restore_point_copied_at, restore_point_taken
 from ..vcenter.vcenter_backup import (
     VCenterBackupError,
     _disk_timeout_seconds,
-    _disk_tool_progress_reporter,
     _emit_progress,
     _resolve_tool_timeout_seconds,
 )
 from ..vcenter.vcenter_restore import _resolve_abr_restore_layers
-from . import vhdx_tool
+from . import disk_lanes, vhdx_tool
 from .hyperv import (
     RECONNECT_PAUSE_SECONDS,
     HyperVError,
@@ -266,13 +266,17 @@ def _restore_disk_layers(
     slot: str,
     vm_name: str,
     label: str,
-    progress: int,
-    span: int,
+    meter: disk_lanes.DisksProgress,
+    index: int,
     timeout: int,
     progress_callback: Any,
     layout: list[str] | None = None,
+    halted: Callable[[], bool] = lambda: False,
 ) -> None:
-    """Restore a disk from its runs, the first of which creates the target with the given layout."""
+    """Restore a disk from its runs, the first of which creates the target with the given layout.
+
+    halted() turns true when another disk of the restore failed, and stops the run.
+    """
     attempts = env_int("ALTASTOR_HYPERV_STORAGE_ATTEMPTS")
     attempt = 1
     while True:
@@ -298,27 +302,21 @@ def _restore_disk_layers(
                 command.extend(layout or [])
             if encryption_key:
                 command.extend(["--key", encryption_key])
-            layer_base = progress + int(position * span / len(runs))
-            report = _disk_tool_progress_reporter(
-                progress_callback,
-                base_progress=layer_base,
-                progress_span=max(1, int(span / len(runs))),
-                message_prefix=(
-                    label
-                    if layer.get("source_names")
-                    else f"{label}, backup {position + 1}/{len(runs)}"
-                ),
-                worker_mode=WORKER_MODE,
+            report = meter.reporter(
+                index,
+                label if layer.get("source_names") else f"{label}, backup {position + 1}/{len(runs)}",
+                start=position / len(runs),
+                share=1 / len(runs),
             )
             run = node.run_disk_tool(
                 node_name,
                 command,
                 env=storage_env,
                 on_progress=lambda percent, report=report: report(percent, 0),
-                should_cancel=lambda: cancel_requested(task_id),
+                should_cancel=lambda: halted() or cancel_requested(task_id),
                 timeout=timeout,
-                on_notice=lambda message, layer_base=layer_base: _warn(progress_callback, "transfer", layer_base, message),
-                on_allocation=_allocation_reporter(progress_callback, layer_base, slot),
+                on_notice=lambda message: _warn(progress_callback, "transfer", meter.position, message),
+                on_allocation=_allocation_reporter(progress_callback, meter, slot),
             )
             result = run.get("result") or {}
             if run.get("exit_code") == 0 and result.get("status") in (None, "ok"):
@@ -348,7 +346,7 @@ def _restore_disk_layers(
             task_id,
             lost,
             storage,
-            lambda message, progress=progress: _warn(progress_callback, "transfer", progress, message),
+            lambda message: _warn(progress_callback, "transfer", meter.position, message),
             _storage_opens(node, node_name, storage_args, storage_env, task_id),
         )
         if waited is None:
@@ -368,12 +366,12 @@ def _restore_disk_layers(
         _warn(
             progress_callback,
             "transfer",
-            progress,
+            meter.position,
             f"{lost}; {again}, so the disk is restored again from the start (attempt {attempt} of {attempts})",
         )
 
 
-def _allocation_reporter(progress_callback: Any, progress: int, slot: str) -> Callable[[int], None]:
+def _allocation_reporter(progress_callback: Any, meter: disk_lanes.DisksProgress, slot: str) -> Callable[[int], None]:
     """Tells the session how far Windows is with filling a new fixed disk with zeros, a quarter at a time."""
     told = {"percent": 0}
 
@@ -382,7 +380,7 @@ def _allocation_reporter(progress_callback: Any, progress: int, slot: str) -> Ca
             return
         told["percent"] = percent
         message = f"Windows is filling the new fixed disk {slot} with zeros: {percent}% done"
-        _emit(progress_callback, "transfer", progress, message)
+        _emit(progress_callback, "transfer", meter.position, message)
 
     return report
 
@@ -794,28 +792,31 @@ def run_hyperv_restore(
                 _warn(progress_callback, "restore", 11, notice)
                 warnings.append(notice)
             _emit(progress_callback, "restore", 11, f"abr-vhdx-tool is ready on {node_name} at {tool_path}")
-            for item in plan:
+            meter = disk_lanes.DisksProgress(functools.partial(_emit, progress_callback), base=12, span=70, count=len(plan))
+            lanes = disk_lanes.parallel_disks(len(plan))
+            if lanes > 1:
+                _emit(progress_callback, "restore", 12, f"Restoring {lanes} of the {len(plan)} disks at a time")
+
+            def restore_disk(connection: Any, item: dict[str, Any], halted: Callable[[], bool]) -> dict[str, Any]:
                 disk = item["disk"]
                 index = item["index"]
                 slot = item["slot"]
                 layers = item["layers"]
-                progress = 12 + int((index - 1) * 70 / len(plan))
-                span = max(2, int(70 / len(plan)))
                 target = item["path"][:-5] + ".dynamic.vhdx" if item["converted"] else item["path"]
                 _emit(
                     progress_callback,
                     "restore",
-                    progress,
+                    meter.position,
                     f"Restoring disk {index}/{len(plan)} ({slot}) from repository {repository.get('name') or ''} "
                     f"to {target} on {node_name}: "
                     + ("full backup" if len(layers) == 1 else f"full backup and {len(layers) - 1} incremental(s)")
                     + _layout_note(item),
-                    processed_bytes=total_read,
+                    processed_bytes=meter.read_bytes,
                 )
                 written_files.append(target)
                 runs = _restore_runs(layers, repository)
                 _restore_disk_layers(
-                    node,
+                    connection,
                     node_name,
                     runs,
                     target,
@@ -825,45 +826,46 @@ def run_hyperv_restore(
                     slot=slot,
                     vm_name=target_vm_name,
                     label=f"Restoring disk {index}/{len(plan)}",
-                    progress=progress,
-                    span=span,
+                    meter=meter,
+                    index=index,
                     timeout=_disk_timeout_seconds(tool_timeout_seconds, int(disk.get("capacity_bytes") or 0) / 1024**3),
                     progress_callback=progress_callback,
                     layout=item["layout"],
+                    halted=halted,
                 )
-                total_read += item["written_bytes"]
-                total_sent += item["written_bytes"]
                 if item["converted"]:
                     _emit(
                         progress_callback,
                         "transfer",
-                        progress + span - 1,
+                        meter.position,
                         f"Converting disk {slot} to a fixed VHDX at {item['path']}",
                     )
-                    node.convert_disk(node_name, target, item["path"], "Fixed")
+                    connection.convert_disk(node_name, target, item["path"], "Fixed")
                     written_files.remove(target)
                     written_files.append(item["path"])
-                restored.append(
-                    {
-                        "slot": slot,
-                        "path": item["path"],
-                        "previous_path": item["previous_path"] or None,
-                        "provisioning": item["provisioning"],
-                        "capacity_bytes": int(disk.get("capacity_bytes") or 0),
-                        "data_bytes": item["written_bytes"],
-                        "datastore": item["datastore"],
-                        "restored_from": [layer["abr_backup_name"] for layer in layers],
-                    }
-                )
+                position = meter.done(index, item["written_bytes"], item["written_bytes"])
                 _emit(
                     progress_callback,
                     "transfer",
-                    progress + span,
+                    position,
                     f"Disk {index}/{len(plan)} ({slot}) restored to {item['path']} ({item['provisioning']}, "
                     f"about {_gib(item['written_bytes'])})",
-                    processed_bytes=total_read,
-                    transferred_bytes=total_sent,
+                    processed_bytes=meter.read_bytes,
+                    transferred_bytes=meter.sent_bytes,
                 )
+                return {
+                    "slot": slot,
+                    "path": item["path"],
+                    "previous_path": item["previous_path"] or None,
+                    "provisioning": item["provisioning"],
+                    "capacity_bytes": int(disk.get("capacity_bytes") or 0),
+                    "data_bytes": item["written_bytes"],
+                    "datastore": item["datastore"],
+                    "restored_from": [layer["abr_backup_name"] for layer in layers],
+                }
+
+            restored.extend(disk_lanes.run_in_lanes(node, plan, restore_disk, lanes=lanes))
+            total_read, total_sent = meter.read_bytes, meter.sent_bytes
 
             # ---- build or update the VM -------------------------------------
             # A generation 2 "Drive" boot entry is a DVD drive as often as a

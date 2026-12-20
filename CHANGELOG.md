@@ -234,6 +234,10 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Hyper-V: a backup and a restore run two disks of a VM at a time, each with its own abr-vhdx-tool on the node and its
+  own WinRM connection; until now one disk ran after the other. `ALTASTOR_HYPERV_PARALLEL_DISKS` sets how many, 1
+  runs them one after the other. The session's progress is the mean of the disks', and a disk that fails stops the
+  others still running.
 - The server log names the module each line of the backup engine comes from, `python.srv.services.engine.<module>`
   (for example `python.srv.services.engine.chain_retention` or `python.srv.services.engine.job_start`), where they used
   to say `python.srv.services.abr_v41`, or `python.srv.services.internal.replication.<module>` for replication; a log

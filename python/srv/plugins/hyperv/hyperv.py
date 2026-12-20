@@ -2,6 +2,7 @@
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 
 import base64
+import copy
 import functools
 import ipaddress
 import json
@@ -433,6 +434,29 @@ class HyperVNode(Hypervisor):
         self._vm_states.clear()
         self._nodes = []
         self._client = None
+
+    def lane(self) -> "HyperVNode":
+        """A connection beside this one, for a tool run at the same time as others.
+
+        NTLM seals the messages of a connection with its own sequence numbers, so runs at once cannot share a client.
+        The lane shares what this connection learned of the cluster, its nodes, the tools and the work folders.
+        """
+        other = copy.copy(self)
+        other._client = None
+        other._clients = {}
+        other.connect()
+        return other
+
+    def release(self) -> None:
+        """Close the WinRM clients of a lane and keep what it learned, which other connections share."""
+        clients = {id(client): client for client in [self._client, *self._clients.values()] if client is not None}
+        self._clients = {}
+        self._client = None
+        for client in clients.values():
+            try:
+                client.close()
+            except Exception as exc:
+                logger.debug("Could not close a WinRM client: %s", exc)
 
     @property
     def cluster_name(self) -> str | None:

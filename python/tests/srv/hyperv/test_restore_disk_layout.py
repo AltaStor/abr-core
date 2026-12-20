@@ -3,14 +3,21 @@
 
 from __future__ import annotations
 
+import functools
 import unittest
 from unittest.mock import patch
 
 from python.srv.plugins.hyperv import hyperv_restore, vhdx_tool
+from python.srv.plugins.hyperv.disk_lanes import DisksProgress
 from python.srv.plugins.hyperv.hyperv import _ToolOutput
 
 MIB = 2**20
 TARGET = r"D:\Hyper-V\vm\disk.vhdx"
+
+
+def _meter(progress_callback) -> DisksProgress:
+    """The progress of a restore of one disk, kept as the restore keeps it."""
+    return DisksProgress(functools.partial(hyperv_restore._emit, progress_callback), base=12, span=70, count=1)
 
 
 def _tool(*, block_size: bool, fixed: bool):
@@ -74,7 +81,7 @@ class AllocationProgressTests(unittest.TestCase):
 
     def test_a_session_is_told_a_quarter_at_a_time(self) -> None:
         notes: list[dict] = []
-        report = hyperv_restore._allocation_reporter(notes.append, 12, "SCSI0:1")
+        report = hyperv_restore._allocation_reporter(notes.append, _meter(notes.append), "SCSI0:1")
 
         for percent in (4, 20, 26, 39, 55, 78, 99):
             report(percent)
@@ -117,8 +124,8 @@ class RestoreCommandTests(unittest.TestCase):
                 slot="SCSI0:0",
                 vm_name="vm",
                 label="Restoring disk 1/1",
-                progress=12,
-                span=70,
+                meter=_meter(lambda note: None),
+                index=1,
                 timeout=600,
                 progress_callback=lambda note: None,
                 layout=layout,

@@ -31,6 +31,7 @@ import errno
 import logging
 import re
 import shutil
+import functools
 import time
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, NamedTuple
@@ -59,7 +60,6 @@ from ..vcenter.vcenter_backup import (
     _compression_ratio,
     _discard_task_backups,
     _disk_timeout_seconds,
-    _disk_tool_progress_reporter,
     _emit_progress,
     _record_backup_snapshot,
     _resolve_backup_storage_layout,
@@ -74,7 +74,7 @@ from ..vcenter.vcenter_backup import (
     _sanitize_name,
     _stop_message,
 )
-from . import vhdx_tool
+from . import disk_lanes, vhdx_tool
 from .hyperv import (
     QUIESCABLE_STATES,
     HyperVError,
@@ -1325,20 +1325,22 @@ def _back_up_disks(
     progress_callback: ProgressCallback,
     warnings: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Back every disk up with abr-vhdx-tool on the VM's node.
+    """Back the disks up with abr-vhdx-tool on the VM's node, ALTASTOR_HYPERV_PARALLEL_DISKS at a time.
 
     A disk whose position resilient change tracking no longer knows is backed up in full, by itself.
     The tool refuses such an incremental before it writes anything, so the disk starts over at once.
+    When a disk fails, the disks still running are stopped.
     """
-    outputs: list[dict[str, Any]] = []
-    total_read = 0
-    total_stored = 0
-    for index, disk in enumerate(disks, start=1):
+    meter = disk_lanes.DisksProgress(functools.partial(_emit, progress_callback), base=25, span=60, count=len(disks))
+    lanes = disk_lanes.parallel_disks(len(disks))
+    if lanes > 1:
+        _emit(progress_callback, "transfer", 25, f"Backing up {lanes} of the {len(disks)} disks of {vm_name} at a time")
+
+    def back_up(connection: HyperVNode, item: tuple[int, dict[str, Any]], halted: Callable[[], bool]) -> dict[str, Any]:
+        index, disk = item
         disk_started = time.time()
         slot = disk["slot"]
         backup_name = _backup_name(index, disk)
-        progress = min(25 + int((index - 1) * 60 / len(disks)), 85)
-        span = max(2, min(25 + int(index * 60 / len(disks)), 85) - progress)
         change_id = change_ids.get(slot, "") if incremental else ""
 
         def command(change_id: str) -> list[str]:
@@ -1360,41 +1362,39 @@ def _back_up_disks(
                 args.extend(["--key", encryption_key])
             return args
 
+        def reporter(change_id: str) -> Callable[[int, int], None]:
+            # An incremental reads only what changed, so its percentage tells no bytes.
+            size = 0 if change_id else int(disk["capacity_bytes"] or 0)
+            return meter.reporter(index, f"Backing up disk {index}/{len(disks)}", disk_bytes=size)
+
+        def notice(message: str, code: str) -> None:
+            _warn(progress_callback, "transfer", meter.position, message, code=code, vm_name=vm_name)
+
         args = command(change_id)
         kind = f"incremental since {change_id}" if change_id else "full"
         _emit(
             progress_callback,
             "transfer",
-            progress,
+            meter.position,
             f"Backing up disk {index}/{len(disks)} ({slot}, {disk['checkpoint_path']}) on {source_node}: {kind}, "
             f"as {backup_name} in {repository_label}",
             current_disk=disk["checkpoint_path"],
-            processed_bytes=total_read,
+            processed_bytes=meter.read_bytes,
         )
-        report = _disk_tool_progress_reporter(
-            progress_callback,
-            base_progress=progress,
-            progress_span=span,
-            message_prefix=f"Backing up disk {index}/{len(disks)}",
-            base_read_bytes=total_read,
-            disk_total_bytes=0 if change_id else int(disk["capacity_bytes"] or 0),
-            worker_mode=WORKER_MODE,
-        )
+        report = reporter(change_id)
         written_backup_names.append(backup_name)
         attempts = env_int("ALTASTOR_HYPERV_STORAGE_ATTEMPTS")
         attempt = 1
         while True:
             free_before = _repository_free_bytes(repository, abr_path)
-            run = node.run_disk_tool(
+            run = connection.run_disk_tool(
                 source_node,
                 args,
                 env=storage_env,
                 on_progress=lambda percent: report(percent, 0),
-                should_cancel=lambda: cancel_requested(task_id),
+                should_cancel=lambda: halted() or cancel_requested(task_id),
                 timeout=_disk_timeout_seconds(tool_timeout_seconds, disk["capacity_gb"]),
-                on_notice=lambda message, progress=progress: _warn(
-                    progress_callback, "transfer", progress, message, code="disk_tool_notice", vm_name=vm_name
-                ),
+                on_notice=lambda message: notice(message, "disk_tool_notice"),
             )
             result = run.get("result") or {}
             if run.get("exit_code") == 0 and result.get("status") in (None, "ok"):
@@ -1412,20 +1412,12 @@ def _back_up_disks(
                     f"Resilient change tracking of {vm_name} no longer knows the previous backup's position of disk "
                     f"{slot} ({detail}); backing that disk up in full"
                 )
-                _warn(progress_callback, "transfer", progress, message, code="change_tracking_reset", vm_name=vm_name)
+                notice(message, "change_tracking_reset")
                 if warnings is not None:
                     warnings.append(message)
                 change_id = ""
                 args = command(change_id)
-                report = _disk_tool_progress_reporter(
-                    progress_callback,
-                    base_progress=progress,
-                    progress_span=span,
-                    message_prefix=f"Backing up disk {index}/{len(disks)}",
-                    base_read_bytes=total_read,
-                    disk_total_bytes=int(disk["capacity_bytes"] or 0),
-                    worker_mode=WORKER_MODE,
-                )
+                report = reporter(change_id)
                 continue
             needed = None if change_id else int(disk.get("allocated_bytes") or 0) or None
             no_room = out_of_space_detail(repository, detail, free_before, needed, abr_path)
@@ -1439,7 +1431,7 @@ def _back_up_disks(
                 "%s lost %s while writing disk %s of %s (attempt %d of %d): %s",
                 source_node, storage.what, slot, vm_name, attempt, attempts, detail,
             )
-            reason = _storage_opens(node, source_node, storage_args, storage_env, task_id)
+            reason = _storage_opens(connection, source_node, storage_args, storage_env, task_id)
             if not reason and filled_before_failing(detail, free_before):
                 raise HyperVBackupError(
                     f"Backing up disk {slot} of {vm_name} failed: "
@@ -1449,14 +1441,14 @@ def _back_up_disks(
                 )
             lost = f"{source_node} lost {storage.what} while writing disk {slot} of {vm_name}"
             waited = _wait_for_storage(
-                node,
+                connection,
                 source_node,
                 storage_args,
                 storage_env,
                 task_id,
                 lost,
                 storage,
-                lambda message, progress=progress: _warn(progress_callback, "transfer", progress, message, code="storage_lost", vm_name=vm_name),
+                lambda message: notice(message, "storage_lost"),
                 reason,
             )
             if waited is None:
@@ -1472,67 +1464,62 @@ def _back_up_disks(
             _remove_partial_disk(repository, abr_path, backup_name)
             attempt += 1
             again = f"it {storage.back} again after {waited} s" if waited else f"it {storage.comes_back} again"
-            _warn(
-                progress_callback,
-                "transfer",
-                progress,
+            notice(
                 f"{lost}; {again}, so the disk is backed up again from the start (attempt {attempt} of {attempts})",
-                code="disk_retried",
-                vm_name=vm_name,
+                "disk_retried",
             )
         logical = int(result.get("raw_data_size") or 0)
         stored = int(result.get("stored_data_size") or 0)
-        total_read += logical
-        total_stored += stored
+        position = meter.done(index, logical, stored)
         rct_id = str(result.get("rct_id") or "")
-        outputs.append(
-            {
-                "index": index,
-                "disk_label": slot,
-                "slot": slot,
-                "controller_type": disk["controller_type"],
-                "controller_number": disk["controller_number"],
-                "controller_location": disk["controller_location"],
-                "datastore_path": disk["datastore_path"],
-                "checkpoint_path": disk["checkpoint_path"],
-                "chain_paths": disk["chain_paths"],
-                "uuid": disk["uuid"] or None,
-                "capacity_bytes": disk["capacity_bytes"],
-                "capacity_gb": disk["capacity_gb"],
-                "allocated_bytes": int(disk.get("allocated_bytes") or 0),
-                "logical_sector_size": int(result.get("sector_size") or disk["logical_sector_size"]),
-                "physical_sector_size": int(result.get("physical_sector_size") or disk["physical_sector_size"]),
-                "block_size": disk["block_size"],
-                "vhd_format": disk["vhd_format"],
-                "vhd_type": disk["vhd_type"],
-                "source_disk_type_code": disk["source_disk_type_code"],
-                "source_disk_type_name": disk["source_disk_type_name"],
-                "source_disk_eager_zeroed": disk["source_disk_eager_zeroed"],
-                "change_id": rct_id,
-                "previous_change_id": change_id,
-                "store_mode": "incremental" if change_id else "full",
-                "logical_bytes": logical,
-                "stored_bytes": stored,
-                "compression_ratio": _compression_ratio(logical, stored),
-                "destination_path": "",
-                "parent_path": "",
-                "storage_mode": _storage_mode(repository),
-                "repository_type": _storage_mode(repository),
-                "repository_id": str(repository.get("id") or ""),
-                "abr_path": abr_path,
-                "abr_backup_name": backup_name,
-            }
-        )
+        output = {
+            "index": index,
+            "disk_label": slot,
+            "slot": slot,
+            "controller_type": disk["controller_type"],
+            "controller_number": disk["controller_number"],
+            "controller_location": disk["controller_location"],
+            "datastore_path": disk["datastore_path"],
+            "checkpoint_path": disk["checkpoint_path"],
+            "chain_paths": disk["chain_paths"],
+            "uuid": disk["uuid"] or None,
+            "capacity_bytes": disk["capacity_bytes"],
+            "capacity_gb": disk["capacity_gb"],
+            "allocated_bytes": int(disk.get("allocated_bytes") or 0),
+            "logical_sector_size": int(result.get("sector_size") or disk["logical_sector_size"]),
+            "physical_sector_size": int(result.get("physical_sector_size") or disk["physical_sector_size"]),
+            "block_size": disk["block_size"],
+            "vhd_format": disk["vhd_format"],
+            "vhd_type": disk["vhd_type"],
+            "source_disk_type_code": disk["source_disk_type_code"],
+            "source_disk_type_name": disk["source_disk_type_name"],
+            "source_disk_eager_zeroed": disk["source_disk_eager_zeroed"],
+            "change_id": rct_id,
+            "previous_change_id": change_id,
+            "store_mode": "incremental" if change_id else "full",
+            "logical_bytes": logical,
+            "stored_bytes": stored,
+            "compression_ratio": _compression_ratio(logical, stored),
+            "destination_path": "",
+            "parent_path": "",
+            "storage_mode": _storage_mode(repository),
+            "repository_type": _storage_mode(repository),
+            "repository_id": str(repository.get("id") or ""),
+            "abr_path": abr_path,
+            "abr_backup_name": backup_name,
+        }
         _emit(
             progress_callback,
             "transfer",
-            progress + span,
+            position,
             f"Disk {index}/{len(disks)} ({slot}) backed up: {_gib(logical)} read, {_gib(stored)} stored in "
             f"{time.time() - disk_started:.1f}s" + (f"; RCT id {rct_id}" if rct_id else "; no change tracking"),
-            processed_bytes=total_read,
-            transferred_bytes=total_stored,
+            processed_bytes=meter.read_bytes,
+            transferred_bytes=meter.sent_bytes,
         )
-    return outputs
+        return output
+
+    return disk_lanes.run_in_lanes(node, list(enumerate(disks, start=1)), back_up, lanes=lanes)
 
 
 def _record_backup_reference(progress_callback: ProgressCallback, vm_id: str, reference_point_id: str | None) -> None:

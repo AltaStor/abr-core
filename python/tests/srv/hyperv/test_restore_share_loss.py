@@ -3,15 +3,22 @@
 
 from __future__ import annotations
 
+import functools
 import unittest
 from unittest.mock import patch
 
 from python.srv.plugins.hyperv import hyperv_restore
+from python.srv.plugins.hyperv.disk_lanes import DisksProgress
 from python.srv.plugins.hyperv.hyperv_restore import HyperVRestoreError
 
 SHARE = r"\\server\share"
 READ_LOST = "Error reading file, expected 1052430 bytes, got 0 bytes!; Failed to read from data file!; failed to load data range 804"
 NEW_READ_LOST = "reading 1052430 bytes at 4096 failed, after 0 bytes: No such file or directory"
+
+
+def _meter(progress_callback) -> DisksProgress:
+    """The progress of a restore of one disk, kept as the restore keeps it."""
+    return DisksProgress(functools.partial(hyperv_restore._emit, progress_callback), base=12, span=70, count=1)
 
 
 def ok() -> dict:
@@ -67,8 +74,8 @@ class RestoreShareLossTests(unittest.TestCase):
             slot="SCSI0:0",
             vm_name="vm",
             label="Restoring disk 1/1",
-            progress=12,
-            span=70,
+            meter=_meter(self.notes.append),
+            index=1,
             timeout=600,
             progress_callback=self.notes.append,
         )
@@ -117,8 +124,8 @@ class RestoreShareLossTests(unittest.TestCase):
             slot="SCSI0:0",
             vm_name="vm",
             label="Restoring disk 1/1",
-            progress=12,
-            span=70,
+            meter=_meter(self.notes.append),
+            index=1,
             timeout=600,
             progress_callback=self.notes.append,
         )

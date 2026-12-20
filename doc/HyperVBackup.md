@@ -188,6 +188,9 @@ It mirrors the VMware backup step for step:
    `--type incremental --change-id <RCT id>` for an incremental, against the
    RCT id the previous backup recorded for that disk. The tool reports the
    disk's new RCT id, which the manifest keeps for the next incremental.
+   `ALTASTOR_HYPERV_PARALLEL_DISKS` disks (2 by default) run at a time, each
+   with its own tool run and WinRM connection; when one fails, the others still
+   running are stopped and the run fails with the first failure.
 6. The checkpoint is turned into a **reference point**: Hyper-V merges it back
    into the VM's disks and keeps the change tracking position it marked. The
    session records the new reference point at once.
@@ -291,7 +294,8 @@ its backup is in the repository.
 A Hyper-V restore point is restored to a Hyper-V inventory only. Its disks are
 written by abr-vhdx-tool on the target node, straight from the repository:
 `restore --vhdx` creates the VHDX from the full backup, then applies each
-incremental up to the restore point onto it (`--force`), in order.
+incremental up to the restore point onto it (`--force`), in order. Up to
+`ALTASTOR_HYPERV_PARALLEL_DISKS` disks are restored at a time, as in a backup.
 
 A dynamic disk is created with the block size the backup recorded for its
 source (`--block-size`), so it takes the room the source took: a disk made
