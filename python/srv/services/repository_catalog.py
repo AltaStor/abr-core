@@ -41,6 +41,7 @@ from python.srv.core.mongo_db_wrapper import (
 from python.srv.core.storage_tool import (
     MetadataNotFound,
     StorageToolError,
+    added_read_only,
     apply_repository_immutability,
     disk_tool_lists_metadata,
     extract_s3_config,
@@ -630,7 +631,7 @@ def _abr_repositories() -> list[dict[str, Any]]:
     return [
         dict(repository)
         for repository in catalog_records(REPOSITORIES)
-        if str(repository.get("type") or "").lower() in {"local", "smb", "s3"}
+        if str(repository.get("type") or "").lower() in {"local", "smb", "s3"} and not added_read_only(repository)
     ]
 
 

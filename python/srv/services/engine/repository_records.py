@@ -18,6 +18,7 @@ from python.srv.core.server_defaults import shipped_default
 from python.srv.core.storage_tool import (
     IMMUTABILITY_MODES,
     IMMUTABILITY_RETENTION_SCOPES,
+    added_read_only,
     build_s3_location,
     extract_s3_config,
     group_may_write,
@@ -244,7 +245,9 @@ def normalize_repository_record(record: dict[str, Any]) -> dict[str, Any]:
             permissions = _local_path_permissions(Path(path_value))
             storage["permissions"] = permissions
             warnings.extend(
-                _local_repository_permission_warnings(Path(path_value), permissions, group_write=group_may_write(item))
+                _local_repository_permission_warnings(
+                    Path(path_value), permissions, group_write=group_may_write(item), read_only=added_read_only(item)
+                )
             )
         if path_value:
             try:
@@ -605,8 +608,32 @@ def _tighten_mode_hint(path: Path) -> str:
     return f"Run: chmod {PRODUCT_STORAGE_MODE:o} {path}"
 
 
+def _mounted_read_only(path: Path) -> bool:
+    try:
+        return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+    except OSError:
+        return False
+
+
+def read_only_note(path: Path, *, refused: OSError | None = None) -> str:
+    if _mounted_read_only(path):
+        cause = "is on a file system mounted read-only"
+    elif not os.access(path, os.W_OK):
+        permissions = _local_path_permissions(path)
+        mode = f", mode {permissions['mode']} {permissions['owner']}:{permissions['group']}" if permissions else ""
+        cause = f"cannot be written by the service account ({_service_account_name()}{mode})"
+    elif refused is not None:
+        cause = f"refuses the server's writes ({refused.strerror or refused})"
+    else:
+        cause = "was added read-only, as it refused the server's writes"
+    return (
+        f"Repository path {path} {cause}: its sessions can be rebuilt, restored and browsed, but nothing can be "
+        "written into it (no backups, no manifests for older sessions, no repository marker)"
+    )
+
+
 def _local_repository_permission_warnings(
-    path: Path, permissions: dict[str, Any] | None, *, group_write: bool = False
+    path: Path, permissions: dict[str, Any] | None, *, group_write: bool = False, read_only: bool = False
 ) -> list[str]:
     if not permissions:
         return []
@@ -628,7 +655,9 @@ def _local_repository_permission_warnings(
             "abr-vmdk-tool refuses, so configuration backups, rescan and rebuild of this repository fail. "
             f"{_tighten_mode_hint(path)}"
         )
-    if not permissions["readable"] or not permissions["writable"]:
+    if permissions["readable"] and read_only:
+        warnings.append(f"{read_only_note(path)}.")
+    elif not permissions["readable"] or not permissions["writable"]:
         missing = " or ".join(
             label
             for label, granted in (("readable", permissions["readable"]), ("writable", permissions["writable"]))

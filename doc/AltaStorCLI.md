@@ -385,7 +385,9 @@ dir_mode=0750, as the server does for the shares it mounts itself.
 A repository is checked against its storage before it is registered, and refused if it 
 cannot be used: the endpoint has to answer, the credentials have to authenticate, and the 
 target has to survive a write, a read-back and a delete. A local path has to exist and be 
-readable and writable by the service account, and may not be the server's state folder 
+readable and writable by the service account (a folder it can only read is added when it holds 
+backup sessions, read-only, to rebuild, restore and browse them; see ServerStateRecovery.md), 
+and may not be the server's state folder 
 (/var/lib/altastor-backup, with the credentials key and the catalog identity), the service 
 account's home folder or a folder above either, whatever other repositories exist: repo add, 
 and repo edit when it moves a repository there, refuse it (422 repository_path_in_server_state); 

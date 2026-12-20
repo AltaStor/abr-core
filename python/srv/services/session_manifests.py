@@ -46,6 +46,7 @@ from python.srv.core.storage_tool import (
     load_metadata,
     load_metadata_tree,
     normalize_s3_prefix,
+    read_only_now,
     retention_till_text,
     save_metadata,
 )
@@ -429,6 +430,8 @@ def save_pending_manifests(repository: dict[str, Any]) -> dict[str, Any]:
 
     saved: list[str] = []
     failed: list[dict[str, str]] = []
+    if read_only_now(repository):
+        return {"saved": saved, "failed": failed}
     for point in catalog_records(BACKUPS):
         if str(point.get("repository_id") or "") != str(repository.get("id") or "") or not point.get("manifest_pending"):
             continue
@@ -523,6 +526,8 @@ def migrate_legacy_manifests(repository: dict[str, Any]) -> dict[str, Any]:
 
     saved: list[str] = []
     failed: list[dict[str, str]] = []
+    if read_only_now(repository):
+        return {"saved": saved, "failed": failed}
     points = _to_migrate(repository)
     if not points or not disk_tool_lists_metadata() or unmounted_share_message(repository):
         return {"saved": saved, "failed": failed}

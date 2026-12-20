@@ -259,6 +259,24 @@ def is_file_repository(repository: dict[str, Any] | None) -> bool:
     return str(repository.get("type") or "").strip().lower() in FILE_REPOSITORY_TYPES
 
 
+def added_read_only(repository: dict[str, Any] | None) -> bool:
+    metadata = (repository or {}).get("metadata")
+    return isinstance(metadata, dict) and metadata.get("read_only") is True
+
+
+def read_only_now(repository: dict[str, Any] | None) -> bool:
+    path = str((repository or {}).get("path") or "").strip()
+    if not added_read_only(repository) or not path:
+        return False
+    if not os.access(path, os.W_OK):
+        return True
+    try:
+        with tempfile.NamedTemporaryFile(dir=path, prefix=".abr-probe-"):
+            return False
+    except OSError:
+        return True
+
+
 def keeps_group_write(repository: dict[str, Any] | None) -> bool:
     """Whether the folder of a repository keeps the group's write: an SMB repository whose folder an admin shares by
     hand, for the hosts that write into it. A folder this server shares itself never does."""

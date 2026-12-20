@@ -416,6 +416,12 @@ All notable changes to this project are documented in this file.
 - Proxmox VE: a restore whose session lost its task removed, or tried to remove, the VM that the task went on to
   restore. It now asks PVE how the task stands, and leaves the VM to a task that still runs or ended OK, naming the
   task; a new VM is removed only when its task failed.
+- abr repo add refused a folder the server cannot write into ("Path is not readable and writable"), so after a
+  catalog loss the sessions on a share mounted read-only could not be rebuilt without making the share writable. A
+  folder that holds backup sessions is now added read-only, with a warning that nothing can be written into it: it can
+  be rebuilt, restored from and browsed, backups into it fail, and the server writes no manifest, marker or job
+  definitions into it until abr repo verify finds it writable again. An empty folder that cannot be written is still
+  refused.
 - The shares broker shared the server's own state folder, /var/lib/altastor-backup with its credentials key and
   catalog identity, when asked, read-write as the service user, and repo add refused a local repository there only
   because the Initial Repo lies inside it. The broker now refuses the state folder, the service user's home folder and
