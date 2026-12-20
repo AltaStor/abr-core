@@ -308,6 +308,9 @@ All notable changes to this project are documented in this file.
   and the next command on it, such as turning the checkpoint into a reference point, could not be read by the host. The
   server now signs in again and sends the command once more. Only inventories over HTTP were affected, with Kerberos and
   NTLM alike, since backups and restores run two disks at a time.
+- CLI: one poll the server did not answer ended `--wait` and `session info --watch` with an error, although the session
+  ran on. A watch now tries again for two minutes, with growing pauses, and then says that the session may still be
+  running and how to follow it again, with the new exit code 8.
 - A vSphere backup on an ESXi host registered directly ran abr-vmdk-tool up to five more times for a disk that failed,
   whatever the failure was, each time with the whole time budget of the disk. Half of these runs left out the snapshot,
   so that they would have read the disk while the VM went on writing to it. The disk now fails at once with its cause.

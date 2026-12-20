@@ -8,8 +8,11 @@ import threading
 import time
 from typing import Any, Callable
 
+import requests
+
 from .api.client import AltaStorApiClient
-from .errors import CommandStopped
+from .errors import CliStructuredError, CommandStopped
+from .exit_codes import WATCH_LOST
 
 TERMINAL_SESSION_STATES = {"completed", "failed", "stopped", "canceled"}
 SUCCESSFUL_SESSION_STATES = {"completed"}
@@ -22,6 +25,11 @@ def session_watch_succeeded(session: dict[str, Any]) -> bool:
 _WAIT_STOPPED = "Stopped waiting for the server; a request it already received still runs to the end there."
 _BAR_WIDTH = 30
 _PLAIN_PRINT_INTERVAL_SECONDS = 5.0
+
+# How long a watch goes on without an answer: longer than a restart of the server takes
+_LOST_AFTER_SECONDS = 120.0
+_LONGEST_PAUSE_SECONDS = 15.0
+_UNAVAILABLE_STATUSES = {502, 503, 504}
 
 
 def _format_bar(progress: Any) -> str:
@@ -70,12 +78,47 @@ def watch_session(
         ) from None
 
 
+def _may_answer_later(exc: requests.RequestException) -> bool:
+    return exc.response is None or exc.response.status_code in _UNAVAILABLE_STATUSES
+
+
+def _poll_session(api_client: AltaStorApiClient, session_id: str, stream: Any, is_tty: bool) -> dict[str, Any]:
+    """Reads the session. A server that does not answer is asked again with growing pauses, since the session runs on
+    there without the CLI."""
+    lost_at: float | None = None
+    pause = 1.0
+    while True:
+        try:
+            return api_client.get(f"api/v1/sessions/{session_id}", refresh=True)
+        except requests.RequestException as exc:
+            if not _may_answer_later(exc):
+                raise
+            now = time.monotonic()
+            if lost_at is None:
+                lost_at = now
+                stream.write(("\n" if is_tty else "") + "The server does not answer; trying again.\n")
+                stream.flush()
+            elif now - lost_at >= _LOST_AFTER_SECONDS:
+                raise CliStructuredError(
+                    code="session_watch_lost",
+                    message=(
+                        f"The server has not answered for {int(now - lost_at)} s while this command followed session "
+                        f"{session_id}, which may still be running there ({exc}). Follow it again with: "
+                        f"abr session info --id {session_id} --watch"
+                    ),
+                    exit_code=WATCH_LOST,
+                    details={"session_id": session_id},
+                ) from exc
+            time.sleep(pause)
+            pause = min(pause * 2, _LONGEST_PAUSE_SECONDS)
+
+
 def _follow_session(api_client: AltaStorApiClient, session_id: str, poll_seconds: float, stream: Any, is_tty: bool) -> dict[str, Any]:
     session: dict[str, Any] = {}
     last_line_length = 0
     last_plain_print = 0.0
     while True:
-        session = api_client.get(f"api/v1/sessions/{session_id}", refresh=True)
+        session = _poll_session(api_client, session_id, stream, is_tty)
         state = str(session.get("state") or "")
         line = f"{_format_bar(session.get('progress'))} {_latest_message(session)}"
 

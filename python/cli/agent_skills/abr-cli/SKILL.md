@@ -54,7 +54,7 @@ server allows only what that user's role allows.
   `{"error": {"code": ..., "message": ..., "details": ...}}`; the lines before it are log lines. Exit codes:
   1 general error, 2 invalid usage, 3 not found, 4 invalid state (also a check that did not pass, such as a
   degraded health or a failed verification, which still prints its answer), 5 not signed in, 6 validation failed,
-  7 permission denied.
+  7 permission denied, 8 the server stopped answering while the command followed a session, which may still run.
 - Use only the options the reference shows or `abr <command> --help` lists; never guess one. `session list`, for
   example, takes `--since` but no `--until`: drop the later sessions with jq on `started_at`.
 - `--name` selects inventories, repositories and jobs; `--id` selects sessions, backup chains and restore points.
