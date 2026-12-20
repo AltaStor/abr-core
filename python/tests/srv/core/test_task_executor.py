@@ -5843,6 +5843,88 @@ class TaskExecutorTests(unittest.TestCase):
         recorded = [update["swap_plan"] for update in updates if "swap_plan" in update]
         self.assertEqual([bool(item) for item in recorded], [True, False])
 
+    def _run_new_vm_restore(self, task_id: str, progress_callback=None, *, power_on: bool = True) -> dict[str, object]:
+        self._register_vcenter_hypervisor()
+        fake_module = types.SimpleNamespace(VCenterNode=FakeVCenterNode)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            task = self._in_place_restore_task(temp_dir, point_id=f"point-{task_id}", task_id=task_id, power_on=power_on)
+            del task["parameters"]["restore_mode"]
+            task["parameters"]["target_vm_name"] = "demo-vm-restored"
+            manifest_path = pathlib.Path(temp_dir) / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["vm_config"]["boot_order"] = [{"type": "cdrom"}]
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}), patch(
+                "python.srv.plugins.vcenter.vcenter_restore.run_capped",
+                side_effect=lambda command, **kwargs: FakeCompletedProcess(returncode=0, stdout="ok"),
+            ):
+                return run_task(task, progress_callback=progress_callback)
+
+    def _assert_restored_vm_kept(self, result, updates, code: str, message: str) -> None:
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(FakeVCenterNode.destroyed_vms, [])
+        self.assertEqual(
+            [update["warning"] for update in updates if update.get("warning")],
+            [{"code": code, "message": message, "vm_name": "demo-vm-restored"}],
+        )
+
+    def test_a_restored_vm_that_does_not_start_is_kept_with_a_warning(self) -> None:
+        updates: list[dict[str, object]] = []
+
+        def refuse(node, vm_name: str, vm_moref: str | None = None) -> None:
+            raise RuntimeError("vCenter task failed: Insufficient resources to satisfy configured failover level.")
+
+        with patch.object(FakeVCenterNode, "power_on_vm", refuse):
+            result = self._run_new_vm_restore("task-no-start", updates.append)
+
+        self._assert_restored_vm_kept(
+            result,
+            updates,
+            "power_on_failed",
+            "demo-vm-restored is restored but did not start: vCenter task failed: "
+            "Insufficient resources to satisfy configured failover level.",
+        )
+        self.assertIsNone(result["result"]["power_state"])
+
+    def test_a_restored_vm_whose_boot_order_fails_is_kept_and_still_started(self) -> None:
+        updates: list[dict[str, object]] = []
+
+        def refuse(node, *args, **kwargs) -> None:
+            raise RuntimeError("vCenter task failed: Invalid configuration for device")
+
+        with patch.object(FakeVCenterNode, "apply_boot_order", refuse):
+            result = self._run_new_vm_restore("task-no-boot-order", updates.append)
+
+        self._assert_restored_vm_kept(
+            result,
+            updates,
+            "boot_order_not_restored",
+            "demo-vm-restored is restored but its boot order could not be set: "
+            "vCenter task failed: Invalid configuration for device",
+        )
+        self.assertEqual(FakeVCenterNode.powered_on_vms, ["demo-vm-restored"])
+
+    def test_a_stop_after_the_last_disk_keeps_the_vm_and_does_not_start_it(self) -> None:
+        TASKS["task-late-restore-stop"] = {"id": "task-late-restore-stop"}
+        self.addCleanup(TASKS.clear)
+        updates: list[dict[str, object]] = []
+
+        def stop_at_the_boot_order(update: dict[str, object]) -> None:
+            updates.append(update)
+            if str(update.get("message") or "").startswith("Boot order restored"):
+                TASKS["task-late-restore-stop"]["cancel_requested"] = True
+                raise TaskStopRequested("Session stop requested")
+
+        result = self._run_new_vm_restore("task-late-restore-stop", stop_at_the_boot_order)
+
+        self._assert_restored_vm_kept(
+            result,
+            updates,
+            "stopped_after_completion",
+            "Stop requested after every disk of demo-vm-restored was written: the VM was kept and not powered on",
+        )
+        self.assertEqual(FakeVCenterNode.powered_on_vms, [])
+
     def test_vcenter_vm_restore_accepts_differential_manifest(self) -> None:
         HYPERVISORS["hv-vc"] = {
             "id": "hv-vc",

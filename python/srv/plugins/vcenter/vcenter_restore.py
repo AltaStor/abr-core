@@ -953,7 +953,21 @@ def _report_boot_order(progress_callback: ProgressCallback, report: list[dict[st
     )
     for message in messages:
         logger.info("%s", message)
-        _emit_progress(progress_callback, "finalize", 84, message, worker_mode="vcenter-abr-vmdk-tool")
+        _note_after_swap(progress_callback, "finalize", 84, message, worker_mode="vcenter-abr-vmdk-tool")
+
+
+def _warn_restored_vm(
+    progress_callback: ProgressCallback, task: dict[str, Any], vm_name: str, code: str, message: str
+) -> None:
+    logger.warning("%s (task %s)", message, task.get("id"))
+    _note_after_swap(
+        progress_callback,
+        "finalize",
+        92,
+        message,
+        worker_mode="vcenter-abr-vmdk-tool",
+        warning={"code": code, "message": message, "vm_name": vm_name},
+    )
 
 
 def _report_network_adapters(
@@ -1221,6 +1235,7 @@ def run_vcenter_restore(
             in_place_disks: list[dict[str, Any]] = []
             kept_disks: list[dict[str, Any]] = []
             swapping = False
+            vm_complete = False
             swap_plan: dict[str, Any] = {}
             if is_in_place:
                 _recover_earlier_in_place(node, task, progress_callback)
@@ -1593,13 +1608,18 @@ def run_vcenter_restore(
                         }
                     )
 
+                # Every disk of a new VM is written, so nothing below may destroy it: what still fails is a warning, and a
+                # stop request leaves the VM as it is
+                vm_complete = not is_in_place
+                note = _note_after_swap if vm_complete else _emit_progress
+
                 if thick_kept_thin:
                     message = (
                         f"Over the vSphere SOAP API restored disks are thin: disk(s) {', '.join(str(i) for i in thick_kept_thin)} "
                         "asked for thick provisioning and stay thin"
                     )
                     logger.warning("%s (task %s)", message, task.get("id"))
-                    _emit_progress(
+                    note(
                         progress_callback,
                         "transfer",
                         80,
@@ -1609,13 +1629,23 @@ def run_vcenter_restore(
                     )
                 source_boot_order = vm_config.get("boot_order")
                 if isinstance(source_boot_order, list) and source_boot_order and not is_in_place:
-                    boot_order_report = node.apply_boot_order(
-                        create_vm_name,
-                        source_boot_order,
-                        network_adapters=created_vm.get("network_adapters"),
-                        vm_moref=str(created_vm.get("vm_moref") or ""),
-                    )
-                    _report_boot_order(progress_callback, boot_order_report)
+                    try:
+                        boot_order_report = node.apply_boot_order(
+                            create_vm_name,
+                            source_boot_order,
+                            network_adapters=created_vm.get("network_adapters"),
+                            vm_moref=str(created_vm.get("vm_moref") or ""),
+                        )
+                    except Exception as exc:
+                        _warn_restored_vm(
+                            progress_callback,
+                            task,
+                            target_vm_name,
+                            "boot_order_not_restored",
+                            f"{target_vm_name} is restored but its boot order could not be set: {exc}",
+                        )
+                    else:
+                        _report_boot_order(progress_callback, boot_order_report)
 
                 if is_in_place:
                     swap_plan = {
@@ -1661,8 +1691,17 @@ def run_vcenter_restore(
                         logger.warning("Failed to schedule post-restore inventory rescan for hypervisor %s", task.get("hypervisor_id"), exc_info=True)
 
                 power_state: dict[str, Any] | None = None
-                if bool(parameters.get("power_on")):
-                    _emit_progress(
+                if vm_complete and cancel_requested(task_id):
+                    _warn_restored_vm(
+                        progress_callback,
+                        task,
+                        target_vm_name,
+                        "stopped_after_completion",
+                        f"Stop requested after every disk of {target_vm_name} was written: the VM was kept"
+                        + (" and not powered on" if parameters.get("power_on") else ""),
+                    )
+                elif bool(parameters.get("power_on")):
+                    note(
                         progress_callback,
                         "finalize",
                         90,
@@ -1670,14 +1709,27 @@ def run_vcenter_restore(
                         worker_mode="vcenter-abr-vmdk-tool",
                         target_vm_name=target_vm_name,
                     )
-                    power_state = node.power_on_vm(
-                        target_vm_name,
-                        vm_moref=original["vm_id"] if is_in_place else str(created_vm.get("vm_moref") or ""),
-                    )
+                    try:
+                        power_state = node.power_on_vm(
+                            target_vm_name,
+                            vm_moref=original["vm_id"] if is_in_place else str(created_vm.get("vm_moref") or ""),
+                        )
+                    except Exception as exc:
+                        if not vm_complete:
+                            raise
+                        _warn_restored_vm(
+                            progress_callback,
+                            task,
+                            target_vm_name,
+                            "power_on_failed",
+                            f"{target_vm_name} is restored but did not start: {exc}",
+                        )
             except Exception as exc:
                 if is_in_place and swapping:
                     if swap_plan.get("undone"):
                         _note_after_swap(progress_callback, "finalize", 86, "", swap_plan={}, staging_vm_id="", log_entry=False)
+                    raise
+                if vm_complete:
                     raise
                 outcome = "stopped" if isinstance(exc, TaskStopRequested) else "failed"
                 created_moref = str(created_vm.get("vm_moref") or "")

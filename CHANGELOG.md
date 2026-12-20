@@ -308,6 +308,10 @@ All notable changes to this project are documented in this file.
   and the next command on it, such as turning the checkpoint into a reference point, could not be read by the host. The
   server now signs in again and sends the command once more. Only inventories over HTTP were affected, with Kerberos and
   NTLM alike, since backups and restores run two disks at a time.
+- A vSphere restore to a new VM destroyed the finished VM when it could not be powered on, as when HA admission control
+  refused it, or when its boot order could not be set. Once the last disk is written the VM is now kept: the restore
+  completes with the warning `power_on_failed` or `boot_order_not_restored`. A stop request that comes later keeps the
+  VM too and does not power it on (`stopped_after_completion`).
 - A vSphere backup whose data and manifest were stored was deleted when the first removal of its snapshot failed, as
   when another task held the VM for a moment. The restore point is now kept: the removal is tried once more, and a
   snapshot that stays is the session warning `snapshot_left` and removed by the next backup of the VM.
