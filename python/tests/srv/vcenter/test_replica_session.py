@@ -62,7 +62,7 @@ class ExpiringNode:
     def reauthenticate(self) -> None:
         self.reauthenticated += 1
 
-    def _wait_for_task(self, task: Any) -> None:
+    def _wait_for_task(self, task: Any, **_limits: Any) -> None:
         pass
 
 
@@ -106,7 +106,7 @@ class RemovalAlreadyDoneTests(unittest.TestCase):
         node.vm.snapshot = SimpleNamespace(rootSnapshotList=[tree])
         node.vm.runtime = SimpleNamespace(consolidationNeeded=False)
 
-        def wait(task: Any) -> None:
+        def wait(task: Any, **_limits) -> None:
             raise RuntimeError("vCenter task failed: The object 'vim.vm.Snapshot:snapshot-1' has already been deleted")
 
         node._wait_for_task = wait
@@ -196,7 +196,7 @@ class PoweredOnSinceTests(unittest.TestCase):
 
 
 class RunLogsTests(unittest.TestCase):
-    NODE = SimpleNamespace(_wait_for_task=lambda task: None)
+    NODE = SimpleNamespace(_wait_for_task=lambda task, **_limits: None)
 
     def test_a_log_in_the_folder_means_the_vm_ran(self) -> None:
         vm = _logged_vm(["vmware.log"])

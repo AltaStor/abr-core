@@ -28,7 +28,6 @@ from ...core.storage_tool import (
     is_s3_repository,
     read_storage_backup_info,
     redact_disk_tool_command,
-    run_disk_tool_process,
 )
 from ...core.subprocess_util import ProcessCancelled, run_capped
 from ...core.task_executor import TaskStopRequested, cancel_requested
@@ -56,8 +55,10 @@ from .vcenter_backup import (
     _get_hypervisor,
     _get_resource,
     _get_vm_resource,
+    _run_watched_disk_tool,
     _sanitize_name,
     _unexpected_data_mover_end,
+    stop_check_for,
 )
 from .vcenter_disk_types import (
     DISK_PLACEMENT_FIELDS,
@@ -774,7 +775,7 @@ def _restore_failure(target: Any, source: Any, completed: Any) -> str:
 
 def _run_restore_layer(command: list[str], **kwargs: Any):
     try:
-        return run_disk_tool_process(run_capped, command, **kwargs)
+        return _run_watched_disk_tool(command, **{"activity": "restoring", "run": "restore", "runner": run_capped, **kwargs})
     except ProcessCancelled as exc:
         raise TaskStopRequested("Session stop requested") from exc
 
@@ -1336,6 +1337,9 @@ def run_vcenter_restore(
                 if getattr(exc, "created_vm_name", None):
                     _remove_vm_left_by_failed_creation(node, exc, progress_callback)
                 raise
+            # A stop request from here on also ends the waits for vCenter. Before, it would leave behind a VM whose
+            # creation vCenter goes on with.
+            node.stop_check = stop_check_for(task_id)
             soap_cluster = node.compute_resource_name(target_host_name) if over_soap else None
             thick_kept_thin: list[int] = []
             try:
@@ -1539,6 +1543,10 @@ def run_vcenter_restore(
                             )
                             completed = _run_restore_layer(
                                 command,
+                                data_host=target_host_name,
+                                disk_label=f"disk {index}/{len(disk_entries)}",
+                                datastore_path=restore_target,
+                                progress_callback=progress_callback,
                                 env=tool_env,
                                 check=False,
                                 capture_output=True,
@@ -1607,6 +1615,7 @@ def run_vcenter_restore(
                 # Every disk of a new VM is written, so nothing below may destroy it: what still fails is a warning, and a
                 # stop request leaves the VM as it is
                 vm_complete = not is_in_place
+                node.stop_check = None
                 note = _note_after_swap if vm_complete else _emit_progress
 
                 if thick_kept_thin:
@@ -1721,6 +1730,7 @@ def run_vcenter_restore(
                             f"{target_vm_name} is restored but did not start: {exc}",
                         )
             except Exception as exc:
+                node.stop_check = None
                 if is_in_place and swapping:
                     if swap_plan.get("undone"):
                         _note_after_swap(progress_callback, "finalize", 86, "", swap_plan={}, staging_vm_id="", log_entry=False)
@@ -1893,6 +1903,8 @@ def run_vcenter_restore(
         if not vm:
             raise VCenterBackupError(f"VM '{vm_name}' not found on {host}.")
         vm_moref = vm._moId
+        vm_host_name = str(getattr(getattr(getattr(vm, "runtime", None), "host", None), "name", "") or "")
+        node.stop_check = stop_check_for(str(task.get("id") or ""))
         thumbprint = node.get_thumbprint()
         logger.debug("Found VM %s with MoRef %s", vm_name, vm_moref)
 
@@ -1905,7 +1917,7 @@ def run_vcenter_restore(
                     f"VM {vm_name} is running: over the vSphere SOAP API a disk is restored into a powered-off VM only. "
                     "Power it off, restore the disk unattached, or use the VDDK transport"
                 )
-            soap_cluster = node.compute_resource_name(str(getattr(vm.runtime.host, "name", "") or ""))
+            soap_cluster = node.compute_resource_name(vm_host_name)
         else:
             node.create_managed_disk(
                 datastore_name=restore_target_datastore_name,
@@ -2011,6 +2023,10 @@ def run_vcenter_restore(
                     )
                     completed = _run_restore_layer(
                         command,
+                        data_host=vm_host_name,
+                        disk_label="the disk",
+                        datastore_path=restored_datastore_path,
+                        progress_callback=progress_callback,
                         env=tool_env,
                         check=False,
                         capture_output=True,

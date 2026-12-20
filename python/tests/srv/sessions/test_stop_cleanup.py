@@ -176,20 +176,27 @@ class BackupStillStoredTests(unittest.TestCase):
 
 
 class RestoreLayerCancellationTests(unittest.TestCase):
+    TARGET = {
+        "data_host": "esx-01.local",
+        "disk_label": "disk 1/1",
+        "datastore_path": "[ds] vm/vm.vmdk",
+        "progress_callback": None,
+    }
+
     def test_a_cancelled_layer_becomes_a_stop_rather_than_a_failure(self) -> None:
         with patch(
             "python.srv.plugins.vcenter.vcenter_restore.run_capped",
             side_effect=ProcessCancelled("cancellation requested"),
         ):
             with self.assertRaises(TaskStopRequested):
-                _run_restore_layer(["abr-vmdk-tool", "restore"], check=False)
+                _run_restore_layer(["abr-vmdk-tool", "restore"], check=False, **self.TARGET)
 
     def test_an_uninterrupted_layer_returns_the_completed_process(self) -> None:
         with patch(
             "python.srv.plugins.vcenter.vcenter_restore.run_capped",
             return_value="completed",
         ):
-            self.assertEqual(_run_restore_layer(["abr-vmdk-tool", "restore"]), "completed")
+            self.assertEqual(_run_restore_layer(["abr-vmdk-tool", "restore"], **self.TARGET), "completed")
 
 
 if __name__ == "__main__":

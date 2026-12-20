@@ -189,7 +189,7 @@ class FakeNode:
 
         return SimpleNamespace(name=name, browser=SimpleNamespace(SearchDatastore_Task=search))
 
-    def _wait_for_task(self, task: Any) -> Any:
+    def _wait_for_task(self, task: Any, **_limits: Any) -> Any:
         return task
 
     def destroy_vm(self, name: str, vm_moref: str | None = None) -> None:
@@ -694,7 +694,7 @@ class ConfigTests(unittest.TestCase):
     def run_config(self, current: dict, wanted: dict, available: set[str]) -> tuple[list[str], list[str], list[dict]]:
         applied: list[dict] = []
         self.vm = FakeVm("vm-104", "app-01", [])
-        node = SimpleNamespace(host="vc.example.test", apply_boot_order=lambda *args, **kwargs: [], _get_vm_by_moref=lambda vm_id: self.vm, _wait_for_task=lambda task: task)
+        node = SimpleNamespace(host="vc.example.test", apply_boot_order=lambda *args, **kwargs: [], _get_vm_by_moref=lambda vm_id: self.vm, _wait_for_task=lambda task, **_limits: task)
         with (
             patch.object(vcenter_replica, "read_config", return_value=current),
             patch.object(vcenter_replica, "networks", return_value=available),

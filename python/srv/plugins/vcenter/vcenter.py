@@ -50,6 +50,8 @@ _T = TypeVar("_T")
 ACCESS_LOCK_METHOD = "RelocateVM_Task"
 ACCESS_LOCK_SOURCE = "abr-vmdk-tool"
 CONSOLIDATION_RETRY_SECONDS = 5
+TASK_POLL_SECONDS = 2
+STOPPED_TASK_GRACE_SECONDS = 20
 
 
 def _keepalive_interval_seconds() -> int:
@@ -62,6 +64,19 @@ def _connect_seconds() -> int:
 
 def _unanswered_seconds() -> int:
     return env_int("BACKUPSERVER_VSPHERE_UNANSWERED_SECONDS")
+
+
+def disk_task_seconds() -> int:
+    """How long vCenter may take for a task that moves or erases disk data, which grows with the disks."""
+    return env_int("BACKUPSERVER_VSPHERE_DISK_TASK_SECONDS")
+
+
+def _format_limit(seconds: float) -> str:
+    return f"{seconds / 3600:g} h" if seconds >= 3600 else f"{seconds:g} s"
+
+
+def _task_name(task: Any) -> str:
+    return str(getattr(task.info, "descriptionId", None) or getattr(task.info, "name", None) or "without a name")
 
 
 def _give_up_when_unanswered(sock: Any, seconds: float) -> None:
@@ -525,6 +540,8 @@ class VCenterNode(Hypervisor):
         # Guards the connection itself (re-login / reconnect), so the keepalive
         # thread below can never swap self.si out from under a caller.
         self._session_lock = threading.RLock()
+        # Asked while this node waits for a vCenter task; it raises when the session was told to stop
+        self.stop_check: Callable[[], None] | None = None
         self._carried_alarms: dict[str, list[Any]] = {}
 
     def _retrieve_properties(self, object_types: Any, paths: list[str], root: Any = None) -> list[tuple]:
@@ -776,15 +793,60 @@ class VCenterNode(Hypervisor):
             "snapshot_moref": ss_moref,
         }
 
-    def _wait_for_task(self, task: Any) -> Any:
+    def _wait_for_task(self, task: Any, *, limit_seconds: float | None = None) -> Any:
+        """Waits until vCenter has ended a task and returns its result, for at most limit_seconds.
+
+        On a stop request (stop_check) vCenter is asked to cancel the task and gets a moment to end it. A task that
+        succeeds all the same is returned as any other, so that the caller knows of what it made and can undo it.
+        """
+        limit = limit_seconds if limit_seconds is not None else env_int("BACKUPSERVER_VSPHERE_TASK_SECONDS")
         pending = (vim.TaskInfo.State.queued, vim.TaskInfo.State.running)
+        deadline = time.monotonic() + limit
+        stopped: Exception | None = None
         while task.info.state in pending:
-            time.sleep(2)
+            now = time.monotonic()
+            if stopped is None and self.stop_check is not None:
+                try:
+                    self.stop_check()
+                except Exception as exc:
+                    stopped = exc
+                    deadline = min(deadline, now + STOPPED_TASK_GRACE_SECONDS)
+                    self._cancel_task(task)
+            if now >= deadline:
+                name = _task_name(task)
+                if stopped is not None:
+                    logger.warning("Stopped waiting for the vCenter task %s, which goes on in vCenter", name)
+                    raise stopped
+                raise RuntimeError(
+                    f"vCenter did not finish its task {name} within {_format_limit(limit)}, so the wait for it ended; "
+                    "it may still be running there"
+                )
+            time.sleep(TASK_POLL_SECONDS)
 
         if task.info.state == vim.TaskInfo.State.success:
             return task.info.result
+        if stopped is not None:
+            raise stopped
 
         raise RuntimeError(f"vCenter task failed: {_fault_message(task.info.error)}")
+
+    @staticmethod
+    def _cancel_task(task: Any) -> None:
+        if not getattr(task.info, "cancelable", False):
+            return
+        try:
+            task.CancelTask()
+        except Exception as exc:
+            logger.info("vCenter did not take back its task %s: %s", _task_name(task), _fault_message(exc))
+
+    @contextmanager
+    def _uninterrupted(self) -> Iterator[None]:
+        """Keeps stop requests from ending the wait for a task in the middle of steps that belong together."""
+        check, self.stop_check = self.stop_check, None
+        try:
+            yield
+        finally:
+            self.stop_check = check
 
     @_retry_on_expired_session
     def _get_vm(self, vm_name: str) -> Optional[Any]:
@@ -1109,22 +1171,23 @@ class VCenterNode(Hypervisor):
         caller afterwards regenerates fresh, valid .ctk files under a new
         CBT generation.
         """
-        logger.info("Disabling CBT for VM '%s' to clear corrupted tracker state.", vm_name)
-        disable_task = vm.ReconfigVM_Task(spec=vim.vm.ConfigSpec(changeTrackingEnabled=False))
-        self._wait_for_task(disable_task)
+        with self._uninterrupted():
+            logger.info("Disabling CBT for VM '%s' to clear corrupted tracker state.", vm_name)
+            disable_task = vm.ReconfigVM_Task(spec=vim.vm.ConfigSpec(changeTrackingEnabled=False))
+            self._wait_for_task(disable_task)
 
-        flush_name = f"CBTReset_{int(time.time())}"
-        flush_task = vm.CreateSnapshot_Task(
-            name=flush_name,
-            description="Temporary snapshot to reset Change Block Tracking.",
-            memory=False,
-            quiesce=False,
-        )
-        self._wait_for_task(flush_task)
-        self.remove_snapshot(vm_name, flush_name)
+            flush_name = f"CBTReset_{int(time.time())}"
+            flush_task = vm.CreateSnapshot_Task(
+                name=flush_name,
+                description="Temporary snapshot to reset Change Block Tracking.",
+                memory=False,
+                quiesce=False,
+            )
+            self._wait_for_task(flush_task)
+            self.remove_snapshot(vm_name, flush_name)
 
-        logger.info("Re-enabling CBT for VM '%s' after reset.", vm_name)
-        self.ensure_cbt_enabled(vm_name)
+            logger.info("Re-enabling CBT for VM '%s' after reset.", vm_name)
+            self.ensure_cbt_enabled(vm_name)
 
     def ensure_cbt_enabled(self, vm_name: str) -> bool:
         vm = self._get_vm(vm_name)
@@ -1972,7 +2035,7 @@ class VCenterNode(Hypervisor):
             return
 
         task = target.snapshot.RemoveSnapshot_Task(removeChildren=False)
-        self._wait_for_task(task)
+        self._wait_for_task(task, limit_seconds=disk_task_seconds())
         logger.info("Snapshot '%s' removed from VM '%s'.", snapshot_name, vm_name)
 
     @_retry_on_expired_session
@@ -1984,7 +2047,7 @@ class VCenterNode(Hypervisor):
         deadline = time.monotonic() + env_int("BACKUPSERVER_CONSOLIDATION_SETTLE_SECONDS")
         while True:
             try:
-                self._wait_for_task(vm.ConsolidateVMDisks_Task())
+                self._wait_for_task(vm.ConsolidateVMDisks_Task(), limit_seconds=disk_task_seconds())
             except Exception as exc:
                 if time.monotonic() >= deadline:
                     raise
@@ -2156,7 +2219,7 @@ class VCenterNode(Hypervisor):
             datacenter=datacenter,
             spec=spec,
         )
-        self._wait_for_task(task)
+        self._wait_for_task(task, limit_seconds=disk_task_seconds())
         logger.info("Created managed disk '%s'.", disk_path)
         return {
             "datastore_path": disk_path,
@@ -2204,7 +2267,7 @@ class VCenterNode(Hypervisor):
             name=disk_path,
             datacenter=datacenter,
         )
-        self._wait_for_task(task)
+        self._wait_for_task(task, limit_seconds=disk_task_seconds())
         logger.info("Deleted managed disk '%s'.", disk_path)
 
     def _vm_matches_orphan_cleanup_fallback(self, vm: Any, error: Exception) -> bool:
@@ -2281,7 +2344,7 @@ class VCenterNode(Hypervisor):
 
         try:
             task = vm.Destroy_Task()
-            self._wait_for_task(task)
+            self._wait_for_task(task, limit_seconds=disk_task_seconds())
             logger.info(
                 "Destroyed VM '%s' (moRef=%s) on %s via %s.",
                 resolved_name,

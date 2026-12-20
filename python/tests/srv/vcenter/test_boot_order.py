@@ -90,7 +90,7 @@ class BootOrderApplyTests(unittest.TestCase):
         vm.ReconfigVM_Task = lambda spec: vm.specs.append(spec)
         node._get_vm = lambda name: vm  # type: ignore[method-assign]
         node._get_vm_by_moref = lambda moref: None  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: None  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: None  # type: ignore[method-assign]
         return node, vm
 
     def _applied(self, vm: object) -> list[tuple[str, int | None]]:

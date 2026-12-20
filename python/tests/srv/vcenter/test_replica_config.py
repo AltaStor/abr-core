@@ -76,7 +76,7 @@ class ConfigNode:
         backing = vim.vm.device.VirtualEthernetCard.NetworkBackingInfo(deviceName=adapter["network"], network=vim.Network(f"network-{adapter['network']}"))
         return SimpleNamespace(device=SimpleNamespace(backing=backing))
 
-    def _wait_for_task(self, _task: Any) -> None:
+    def _wait_for_task(self, _task: Any, **_limits: Any) -> None:
         pass
 
 
@@ -181,7 +181,7 @@ class SwapKeyTests(unittest.TestCase):
             config=SimpleNamespace(hardware=SimpleNamespace(device=[disk(2001, 1000, 1, "[ds] r/a.vmdk"), disk(2016, 1001, 0, "[ds] r/b.vmdk")])),
             ReconfigVM_Task=lambda spec: specs.append(spec) or "task",
         )
-        node = SimpleNamespace(host="vc", _get_vm_by_moref=lambda vm_id: vm, _wait_for_task=lambda task: task)
+        node = SimpleNamespace(host="vc", _get_vm_by_moref=lambda vm_id: vm, _wait_for_task=lambda task, **_limits: task)
         changes = [
             {"slot": "1000:1", "staging_slot": "1000:1", "new_path": "[ds] r/a-new.vmdk"},
             {"slot": "1001:0", "staging_slot": "1001:0", "new_path": "[ds] r/b-new.vmdk"},

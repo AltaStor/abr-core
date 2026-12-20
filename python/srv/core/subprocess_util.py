@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from typing import IO, Any, Callable, Mapping, Sequence
 
 from .server_defaults import env_int
+from .tcp_counters import process_tcp_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +79,8 @@ def _process_io_bytes(pid: int) -> int | None:
 
 
 class _StallWatch:
+    """Ends a process that has moved no data for stall_seconds, through its files or its TCP connections."""
+
     def __init__(
         self,
         pid: int,
@@ -89,14 +92,32 @@ class _StallWatch:
         self.on_stall = on_stall
         self.notice_seconds = DATA_PATH_NOTICE_SECONDS
         self.mark = _process_io_bytes(pid)
+        self.network_mark: dict[int, int] | None = None
         self.active_at = time.monotonic()
         self.notices = 0
+
+    def _network_moved(self) -> bool:
+        """Whether the connections carried data since they were last marked. Asked only while the files are quiet."""
+        carried = process_tcp_bytes(self.pid)
+        if carried is None:
+            return False
+        if self.network_mark is None:
+            self.network_mark = carried
+            return False
+        moved = sum(max(0, count - self.network_mark.get(inode, 0)) for inode, count in carried.items())
+        if moved < DATA_PATH_ACTIVITY_BYTES:
+            return False
+        self.network_mark = carried
+        return True
 
     def check(self) -> None:
         now = time.monotonic()
         counter = _process_io_bytes(self.pid)
-        if counter is None or self.mark is None or counter - self.mark >= DATA_PATH_ACTIVITY_BYTES:
+        files_moved = counter is None or self.mark is None or counter - self.mark >= DATA_PATH_ACTIVITY_BYTES
+        if files_moved or self._network_moved():
             self.mark = counter
+            if files_moved:
+                self.network_mark = None
             self.active_at = now
             self.notices = 0
             return

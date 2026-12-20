@@ -92,7 +92,7 @@ def _shell_node(wait_for_task=None) -> tuple[VCenterNode, _VmFolder]:
     node._get_host = lambda host_name: host  # type: ignore[method-assign]
     node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
     node._get_datacenter = lambda obj: types.SimpleNamespace(vmFolder=folder)  # type: ignore[method-assign]
-    node._wait_for_task = wait_for_task or (lambda task: created)  # type: ignore[method-assign]
+    node._wait_for_task = wait_for_task or (lambda task, **_limits: created)  # type: ignore[method-assign]
     return node, folder
 
 
@@ -281,7 +281,7 @@ class AttachPlacementTests(unittest.TestCase):
         node = VCenterNode("vc.local", "administrator", "secret")
         vm = _vm(devices)
         node._get_vm = lambda vm_name: vm  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: None  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: None  # type: ignore[method-assign]
         return node, vm
 
     def _shell_devices(self) -> list[object]:
@@ -477,7 +477,7 @@ class AdoptRestoredDiskTests(unittest.TestCase):
         node = VCenterNode("vc.local", "administrator", "secret")
         node._get_vm = lambda name: vm  # type: ignore[method-assign]
         node._get_vm_by_moref = lambda moref: vm  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: None  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: None  # type: ignore[method-assign]
         uuids: list = []
         node.set_disk_uuid = lambda path, uuid, **kwargs: uuids.append((path, uuid, [op for change in vm.reconfigs for op, _ in change]))  # type: ignore[method-assign]
         return node, uuids

@@ -19,7 +19,7 @@ from typing import ClassVar
 try:
     from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, RESOURCES_BY_HV, TASKS
     from python.srv.core.storage_tool import StorageToolError
-    from python.srv.core.subprocess_util import ProcessCancelled
+    from python.srv.core.subprocess_util import DataPathStalled, ProcessCancelled
     from python.srv.core.task_executor import TaskStopRequested, run_task
     from python.srv.plugins.vcenter.vcenter_disk_types import VddkDiskType
     # Loads the server's modules before a test puts a fake vCenter module in their place
@@ -37,7 +37,7 @@ except ModuleNotFoundError:
         sys.path.insert(0, str(site_packages))
     from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, RESOURCES_BY_HV, TASKS
     from python.srv.core.storage_tool import StorageToolError
-    from python.srv.core.subprocess_util import ProcessCancelled
+    from python.srv.core.subprocess_util import DataPathStalled, ProcessCancelled
     from python.srv.core.task_executor import TaskStopRequested, run_task
     from python.srv.plugins.vcenter.vcenter_disk_types import VddkDiskType
     # Loads the server's modules before a test puts a fake vCenter module in their place
@@ -82,6 +82,7 @@ class FakeVCenterNode:
     boot_order_calls: list[dict[str, object]] | None = None
     snapshots_created: list[str] = []
     snapshots_removed: list[str] = []
+    snapshot_creations_awaited: ClassVar[list[str]] = []
     attachments: list[dict[str, object]] = []
     created_vms: list[dict[str, object]] = []
     shell_options: ClassVar[list[dict[str, object]]] = []
@@ -287,6 +288,9 @@ class FakeVCenterNode:
         if self.vm_firmware is not None:
             metadata["firmware"] = self.vm_firmware
         return metadata
+
+    def wait_for_snapshot_creation(self, vm_name: str) -> None:
+        FakeVCenterNode.snapshot_creations_awaited.append(vm_name)
 
     def remove_snapshot(self, vm_name: str, snapshot_name: str) -> None:
         self.snapshots_removed.append(snapshot_name)
@@ -502,6 +506,7 @@ class TaskExecutorTests(unittest.TestCase):
         FakeVCenterNode.detached_disks.clear()
         FakeVCenterNode.deleted_managed_disks.clear()
         FakeVCenterNode.destroyed_vms.clear()
+        FakeVCenterNode.snapshot_creations_awaited.clear()
         FakeVCenterNode.destroyed_vm_requests.clear()
         FakeVCenterNode.powered_off_vms.clear()
         FakeVCenterNode.powered_on_vms.clear()
@@ -1903,6 +1908,23 @@ class TaskExecutorTests(unittest.TestCase):
             result = self._run_backup("task-stop-create", progress)
 
         self.assertEqual(result["status"], "stopped")
+        self.assertEqual(FakeVCenterNode.snapshots_removed, ["demo-vm-snapshot"])
+
+    def test_a_stop_that_leaves_vcenter_creating_the_snapshot_waits_for_it_and_removes_it(self) -> None:
+        self._register_vcenter_hypervisor()
+        TASKS["task-stop-creating"] = {"id": "task-stop-creating"}
+        self.addCleanup(TASKS.clear)
+
+        def stop_the_wait(node, vm_name: str, *, quiesce: bool = True, snapshot_name: str | None = None) -> str:
+            TASKS["task-stop-creating"]["cancel_requested"] = True
+            node.stop_check()
+            raise AssertionError("the wait goes on after a stop request")
+
+        with patch.object(FakeVCenterNode, "create_backup_snapshot", stop_the_wait):
+            result = self._run_backup("task-stop-creating", lambda update: None)
+
+        self.assertEqual(result["status"], "stopped")
+        self.assertEqual(FakeVCenterNode.snapshot_creations_awaited, ["demo-vm"])
         self.assertEqual(FakeVCenterNode.snapshots_removed, ["demo-vm-snapshot"])
 
     def test_a_stopped_backup_says_which_snapshot_it_could_not_remove(self) -> None:
@@ -5848,7 +5870,9 @@ class TaskExecutorTests(unittest.TestCase):
         recorded = [update["swap_plan"] for update in updates if "swap_plan" in update]
         self.assertEqual([bool(item) for item in recorded], [True, False])
 
-    def _run_new_vm_restore(self, task_id: str, progress_callback=None, *, power_on: bool = True) -> dict[str, object]:
+    def _run_new_vm_restore(
+        self, task_id: str, progress_callback=None, *, power_on: bool = True, run=None
+    ) -> dict[str, object]:
         self._register_vcenter_hypervisor()
         fake_module = types.SimpleNamespace(VCenterNode=FakeVCenterNode)
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -5861,7 +5885,7 @@ class TaskExecutorTests(unittest.TestCase):
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             with patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}), patch(
                 "python.srv.plugins.vcenter.vcenter_restore.run_capped",
-                side_effect=lambda command, **kwargs: FakeCompletedProcess(returncode=0, stdout="ok"),
+                side_effect=run or (lambda command, **kwargs: FakeCompletedProcess(returncode=0, stdout="ok")),
             ):
                 return run_task(task, progress_callback=progress_callback)
 
@@ -5908,6 +5932,28 @@ class TaskExecutorTests(unittest.TestCase):
             "vCenter task failed: Invalid configuration for device",
         )
         self.assertEqual(FakeVCenterNode.powered_on_vms, ["demo-vm-restored"])
+
+    def test_every_restore_of_a_disk_is_watched_for_a_stalled_data_path(self) -> None:
+        watched: list[object] = []
+
+        def fake_run(command: list[str], **kwargs) -> FakeCompletedProcess:
+            watched.append(kwargs.get("stall_seconds"))
+            return FakeCompletedProcess(returncode=0, stdout="ok")
+
+        self._run_new_vm_restore("task-watched", run=fake_run)
+        self._run_stopped_disk_restore(fake_run)
+
+        self.assertEqual(watched, [180, 180])
+
+    def test_a_stalled_restore_fails_and_removes_its_vm(self) -> None:
+        def fake_run(command: list[str], **kwargs) -> FakeCompletedProcess:
+            raise DataPathStalled(181.0)
+
+        result = self._run_new_vm_restore("task-stalled", run=fake_run)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("No data moved for 181s while restoring disk 1/1", result["result"]["message"])
+        self.assertEqual(FakeVCenterNode.destroyed_vms, ["demo-vm-restored"])
 
     def test_a_point_without_data_for_a_disk_is_refused_before_anything_is_created(self) -> None:
         with patch("python.srv.plugins.vcenter.vcenter_restore._resolve_abr_restore_layers", return_value=[]):

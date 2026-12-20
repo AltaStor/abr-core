@@ -102,7 +102,7 @@ def _shell_node(*, cards: list[object] | None = WINDOWS_CARDS, provider: str | N
     node._get_host = lambda host_name: host  # type: ignore[method-assign]
     node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
     node._get_datacenter = lambda obj: types.SimpleNamespace(vmFolder=folder)  # type: ignore[method-assign]
-    node._wait_for_task = lambda task: created  # type: ignore[method-assign]
+    node._wait_for_task = lambda task, **_limits: created  # type: ignore[method-assign]
     node._find_network = lambda datacenter, host, name: vim.Network("network-7")  # type: ignore[method-assign]
     node.si = types.SimpleNamespace(RetrieveContent=lambda: _content(provider))
     node.get_service_type = lambda: service  # type: ignore[method-assign]
@@ -326,7 +326,7 @@ class NewVmShellTests(unittest.TestCase):
         created = types.SimpleNamespace(_moId="vm-restore-001", config=types.SimpleNamespace(firmware="efi"))
         answers = [RuntimeError("Permission to perform this operation was denied"), created]
 
-        def wait(task: object) -> object:
+        def wait(task: object, **_limits) -> object:
             answer = answers.pop(0)
             if isinstance(answer, Exception):
                 raise answer
@@ -343,7 +343,7 @@ class NewVmShellTests(unittest.TestCase):
 
     def test_a_vm_left_by_a_failed_creation_is_not_created_again(self) -> None:
         node, folder, _browser = _shell_node()
-        node._wait_for_task = lambda task: (_ for _ in ()).throw(RuntimeError("busy"))  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: (_ for _ in ()).throw(RuntimeError("busy"))  # type: ignore[method-assign]
         lookups = iter([None, object()])
         node._get_vm = lambda vm_name: next(lookups)  # type: ignore[method-assign]
 
@@ -434,7 +434,7 @@ class InPlaceTests(unittest.TestCase):
     def run_config(self, current: dict, wanted: dict) -> tuple[list[str], list[str], list[dict]]:
         applied: list[dict] = []
         vm = _ConfigVm(getattr(self, "vm_devices", []))
-        node = types.SimpleNamespace(host="vc.example.test", apply_boot_order=lambda *args, **kwargs: [], _get_vm_by_moref=lambda vm_id: vm, _wait_for_task=lambda task: task)
+        node = types.SimpleNamespace(host="vc.example.test", apply_boot_order=lambda *args, **kwargs: [], _get_vm_by_moref=lambda vm_id: vm, _wait_for_task=lambda task, **_limits: task)
         with (
             patch.object(vcenter_replica, "read_config", return_value=current),
             patch.object(vcenter_replica, "networks", return_value={"VM Network"}),
@@ -496,7 +496,7 @@ class InPlaceTests(unittest.TestCase):
         self.assertIsNone(applied[0]["add"][0]["manual_mac"])
 
     def tpm_node(self, vm: _ConfigVm, *, provider: str | None = "key-provider-1", fail: Exception | None = None) -> object:
-        def wait(task: object) -> object:
+        def wait(task: object, **_limits) -> object:
             if fail is not None:
                 raise fail
             return task
@@ -551,7 +551,7 @@ class ReplicaTests(unittest.TestCase):
         node = types.SimpleNamespace(
             host="vc.example.test",
             _get_vm_by_moref=lambda vm_id: vm,
-            _wait_for_task=lambda task: task,
+            _wait_for_task=lambda task, **_limits: task,
         )
         item = {"label": "Network adapter 1", "network": "dr-lan", "source_network": "lan", "connected": True, "vlan_id": 0, "legacy": False}
         with (

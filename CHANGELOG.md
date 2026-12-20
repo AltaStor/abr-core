@@ -308,6 +308,15 @@ All notable changes to this project are documented in this file.
   and the next command on it, such as turning the checkpoint into a reference point, could not be read by the host. The
   server now signs in again and sends the command once more. Only inventories over HTTP were affected, with Kerberos and
   NTLM alike, since backups and restores run two disks at a time.
+- A vSphere restore or replica update whose ESXi host stopped answering held its session until someone stopped it. Both
+  now give up like a backup, when no data moved for `BACKUPSERVER_DATA_PATH_STALL_SECONDS` (180), and say which disk and
+  host it was. The watch also counts what the data mover sends and receives over the network: before, a healthy backup
+  over the vSphere SOAP API into an S3 repository could be taken for a stalled one and stopped.
+- A vSphere session waited for a vCenter task without an end, and saw a stop request only after it. It now waits for at
+  most `BACKUPSERVER_VSPHERE_TASK_SECONDS` (1 hour), or `BACKUPSERVER_VSPHERE_DISK_TASK_SECONDS` (24 hours) for tasks
+  that move or erase disk data, and fails with the task's name. On a stop request vCenter is asked to cancel the task
+  and the session ends within seconds. Only for a backup snapshot that vCenter goes on creating it waits longer, up to
+  `BACKUPSERVER_SNAPSHOT_CREATION_WAIT_SECONDS` (10 minutes), to remove it.
 - vSphere: change tracking was asked for with a SCSI key in the VMX file (`scsi0:1.ctkEnabled`) also for disks on SATA,
   NVMe and IDE controllers. Each key now names the controller the disk is on, such as `sata0:1.ctkEnabled`.
 - vSphere: a disk smaller than 1 GiB was restored into a disk of 1 GiB, which abr-vmdk-tool refuses over the VDDK

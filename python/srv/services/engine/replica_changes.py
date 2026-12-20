@@ -330,7 +330,11 @@ def _update_mode_one(
                 report=report,
                 should_cancel=lambda: cancel_requested(session_id),
                 timeout_seconds=None,
-                **({"tool_env": tool_environment(task.get("parameters"))} if platform is vcenter_replica else {}),
+                **(
+                    {"tool_env": tool_environment(task.get("parameters")), "progress_callback": progress_callback}
+                    if platform is vcenter_replica
+                    else {}
+                ),
             )
             written += int(outcome.get("written_bytes") or 0) or layer_bytes(item["layers"], int(item.get("index") or index))
             if cancel_requested(session_id):

@@ -435,6 +435,16 @@ def _take_backup_snapshot(
     return snapshot_name, {"consistency": "crash_consistent", "consistency_reason": reason}
 
 
+def stop_check_for(task_id: str) -> Callable[[], None]:
+    """What a VCenterNode asks while it waits for vCenter on behalf of this session."""
+
+    def check() -> None:
+        if cancel_requested(task_id):
+            raise TaskStopRequested("Session stop requested")
+
+    return check
+
+
 def _record_backup_snapshot(
     progress_callback: ProgressCallback,
     vm_name: str,
@@ -1460,8 +1470,12 @@ def _run_watched_disk_tool(
     disk_label: str,
     datastore_path: str,
     progress_callback: ProgressCallback,
+    activity: str = "backing up",
+    run: str = "backup",
+    runner: Callable[..., Any] | None = None,
     **kwargs: Any,
 ):
+    """Runs the data mover and gives up on it when no data moves for BACKUPSERVER_DATA_PATH_STALL_SECONDS."""
     limit = env_int("BACKUPSERVER_DATA_PATH_STALL_SECONDS")
     host_text = f"ESXi host {data_host}" if data_host else "the ESXi host"
 
@@ -1472,7 +1486,8 @@ def _run_watched_disk_tool(
             {
                 "stage": "transfer",
                 "message": (
-                    f"No data from {host_text} for {int(idle_seconds)}s while backing up {disk_label}; "
+                    f"No data {'from' if run == 'backup' else 'to'} {host_text} for {int(idle_seconds)}s while "
+                    f"{activity} {disk_label}; "
                     f"waiting up to {limit}s for the connection to come back"
                 ),
                 "updated_at": utc_now(),
@@ -1481,16 +1496,22 @@ def _run_watched_disk_tool(
         )
 
     try:
-        return run_disk_tool_process(run_capped, command, stall_seconds=limit, on_stall=on_stall, **kwargs)
+        return run_disk_tool_process(runner or run_capped, command, stall_seconds=limit, on_stall=on_stall, **kwargs)
     except DataPathStalled as exc:
         logger.error(
-            "Data path to %s lost while backing up %s (%s): no data for %ds; stopped the data mover. %s",
+            "Data path to %s lost while %s %s (%s): no data for %ds; stopped the data mover. %s",
             host_text,
+            activity,
             disk_label,
             datastore_path,
             int(exc.idle_seconds),
             (exc.stderr or exc.stdout or "").strip() if isinstance(exc.stderr or exc.stdout, str) else "",
         )
+        if run != "backup":
+            raise VCenterBackupError(
+                f"No data moved for {int(exc.idle_seconds)}s while {activity} {disk_label} ({datastore_path}), so the "
+                f"{run} was stopped. Check the network between the backup server and {host_text}, and the repository"
+            ) from exc
         raise VCenterBackupError(
             f"Lost the connection to {host_text} while backing up {disk_label} ({datastore_path}): no data "
             f"reached the backup server for {int(exc.idle_seconds)}s, so the backup was stopped. Check the "
@@ -1951,6 +1972,7 @@ def run_vcenter_backup(
     task_id = str(task.get("id") or "")
     written_backup_names: list[str] = []
     stop_requested_after_completion = False
+    snapshot_unfinished = False
     outcome: dict[str, Any] = {}
     access_lock_moref: str | None = None
     watch_since: Any = None
@@ -1963,6 +1985,7 @@ def run_vcenter_backup(
         # below failing with "The session is not authenticated". Keep it warm
         # for as long as we hold the node.
         with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl) as node, node.session_keepalive():
+            node.stop_check = stop_check_for(task_id)
             service_type = node.get_service_type()
             is_virtual_center = service_type == "VirtualCenter"
             if vsphere_transport == SOAP and not is_virtual_center and not query_changed_areas_only:
@@ -2043,6 +2066,10 @@ def run_vcenter_backup(
                 snapshot_name, snapshot_consistency = _take_backup_snapshot(
                     node, task, vm_name, progress_callback, planned_snapshot
                 )
+            except TaskStopRequested:
+                # vCenter may still be making the snapshot: the cleanup waits for it and removes it
+                snapshot_name, snapshot_unfinished = planned_snapshot, True
+                raise
             except Exception:
                 _record_backup_snapshot(progress_callback, vm_name, None)
                 raise
@@ -3530,6 +3557,7 @@ def run_vcenter_backup(
                 )
             # The backup is stored with its manifest. What is left only tidies up the VM, so its failure must not reach
             # the handlers below, which discard the backup.
+            node.stop_check = None
             try:
                 node.remove_snapshot(vm_name, snapshot_name)
             except Exception as exc:
@@ -3676,6 +3704,8 @@ def run_vcenter_backup(
                 except TaskStopRequested:
                     pass
                 with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl) as node:
+                    if snapshot_unfinished:
+                        node.wait_for_snapshot_creation(vm_name)
                     node.remove_snapshot(vm_name, snapshot_name)
                     outcome["snapshot_removed"] = True
                     _consolidate_disks(node, task, progress_callback, vm_name)
