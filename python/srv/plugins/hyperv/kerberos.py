@@ -194,43 +194,6 @@ def is_another_host(exc: BaseException) -> bool:
     return _error_code(exc) in (_HOST_UNKNOWN, _TICKET_OF_ANOTHER_HOST)
 
 
-def keep_signed_in(client: Any) -> None:
-    """Let a WinRM client outlive its ticket by signing in again long before the ticket ends.
-
-    A sign-in is of no use once its ticket has expired, on either side: the host refuses the messages sealed with it,
-    and an answer the host gave before can no longer be opened here, so what a command printed would be lost. The
-    commands that run on the host belong to the account and not to the sign-in, so they go on.
-    """
-    transport = client.wsman.transport
-    send = transport.send
-    signed_in_at = time.monotonic()
-
-    def send_signed_in(message: bytes, **options: Any) -> bytes:
-        nonlocal signed_in_at
-        if time.monotonic() - signed_in_at < SIGN_IN_AGAIN_SECONDS:
-            return send(message, **options)
-
-        session, encryption = transport.session, transport.encryption
-        transport.session = transport.encryption = None
-        try:
-            answer = send(message, **options)
-        except Exception as exc:
-            if not is_sign_in_failure(exc):
-                raise
-            # Nothing was sent, and the ticket in use is still good: the next try follows as if this one had worked.
-            logger.warning("Could not sign in to %s again with Kerberos: %s", transport.endpoint, failure_reason(exc))
-            transport.session, transport.encryption = session, encryption
-            answer = send(message, **options)
-        else:
-            logger.debug("Signed in to %s again with Kerberos", transport.endpoint)
-            if session is not None:
-                session.close()
-        signed_in_at = time.monotonic()
-        return answer
-
-    transport.send = send_signed_in
-
-
 def _error_code(exc: BaseException | None) -> int:
     for _ in range(5):
         if exc is None:
