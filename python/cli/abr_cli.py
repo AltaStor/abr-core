@@ -11,8 +11,8 @@ import requests
 from python.cli.core.logger_conf import setup_logging
 
 from .command_not_implemented_error import CommandNotImplementedError
-from .errors import CliError, cli_error_from_exception
-from .exit_codes import GENERAL_ERROR, INVALID_USAGE, PERMISSION_DENIED, UNAUTHORIZED
+from .errors import CliError, cli_error_from_exception, cli_error_from_response
+from .exit_codes import GENERAL_ERROR, INVALID_USAGE, UNAUTHORIZED
 from .parsing.parser_builder import LOG_LEVEL_CHOICES, AltaStorParserBuilder
 
 logger = logging.getLogger(__name__)
@@ -87,46 +87,15 @@ def main(argv: list[str] | None = None) -> int:
         )
     except requests.RequestException as exc:
         message = str(exc)
-        cli_error: CliError | None = None
-        if exc.response is not None:
+        cli_error = cli_error_from_response(exc.response, message) if exc.response is not None else None
+        if cli_error is not None:
+            message = cli_error.message
+        elif exc.response is not None:
             try:
                 body = exc.response.json()
             except ValueError:
                 body = exc.response.text
-            error = body.get("error") if isinstance(body, dict) else None
-            detail = (
-                error
-                if isinstance(error, dict)
-                else body.get("detail")
-                if isinstance(body, dict)
-                else None
-            )
-            if isinstance(detail, dict):
-                cli_error = CliError(
-                    code=str(detail.get("code") or "runtime_error"),
-                    message=str(detail.get("message") or message),
-                    exit_code=PERMISSION_DENIED
-                    if exc.response.status_code == 403
-                    else UNAUTHORIZED
-                    if exc.response.status_code == 401
-                    else 4
-                    if exc.response.status_code in {409, 503}
-                    else 3
-                    if exc.response.status_code == 404
-                    else INVALID_USAGE
-                    if exc.response.status_code in {400, 422}
-                    else GENERAL_ERROR,
-                    details=detail.get("details")
-                    if isinstance(detail.get("details"), dict)
-                    else {
-                        key: value
-                        for key, value in detail.items()
-                        if key not in {"code", "message"}
-                    },
-                )
-                message = cli_error.message
-            else:
-                message = f"{message}: {body}"
+            message = f"{message}: {body}"
         logger.error("API Request failed: %s", message)
         status_code = exc.response.status_code if exc.response is not None else None
         if status_code == 401 and (cli_error is None or cli_error.code == "unauthorized"):

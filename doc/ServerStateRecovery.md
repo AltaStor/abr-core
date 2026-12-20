@@ -324,6 +324,11 @@ abr repo rebuild --name <name> --use-config-backup   # with the repository's con
 abr repo rebuild --all
 ```
 
+`--all` goes through every repository. One that cannot be read, such as a
+repository whose folder is gone or whose share is not mounted, is named with
+its error, the others are still rebuilt, and the command ends with a non-zero
+exit code.
+
 It lists the whole repository with one call of the disk tool and reads the
 manifests of the new sessions with another (`meta_load --recursive`). A third
 (`info --recursive`) gives the exact size of the disks of older sessions, whose

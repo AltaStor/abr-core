@@ -277,6 +277,9 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `abr repo rebuild --all` ended at the first repository it could not read, with that repository's error alone,
+  and the repositories after it were neither rebuilt nor named. It now goes on through every repository, names each
+  one it could not rebuild with its error, and ends with a non-zero exit code.
 - A Proxmox VE restore whose node lost the repository while PVE copied a disk failed with only qemu-img's exit code.
   The session now says the node lost the repository during the copy, with the node's reason and the share, or the
   bucket with its endpoint or region, and says that the backup data is whole when the check on the appliance found it
