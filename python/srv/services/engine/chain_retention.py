@@ -354,7 +354,13 @@ def apply_retention_to_chain(
     now = server_time._now_utc()
     retention_days = int(job.get("retention_days") or 0)
     cutoff = now - timedelta(days=retention_days)
-    point_records._apply_gfs_marks(points, dict(job.get("gfs") or {}), kept_before=cutoff)
+    schedule = job.get("schedule") if isinstance(job.get("schedule"), dict) else {}
+    point_records._apply_gfs_marks(
+        points,
+        dict(job.get("gfs") or {}),
+        kept_before=cutoff,
+        zone=server_time._load_timezone(schedule.get("timezone")),
+    )
     retention_dates = _retention_dates(points)
 
     def expired(point: dict[str, Any]) -> bool:

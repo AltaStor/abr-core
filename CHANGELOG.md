@@ -416,6 +416,11 @@ All notable changes to this project are documented in this file.
 - Proxmox VE: a restore whose session lost its task removed, or tried to remove, the VM that the task went on to
   restore. It now asks PVE how the task stands, and leaves the VM to a task that still runs or ended OK, naming the
   task; a new VM is removed only when its task failed.
+- GFS counted its weeks, months and years in UTC, so on an appliance east of UTC a full made after local midnight on
+  a Monday, on the 1st or on 1 January was put in the period before, and the full the period was meant to keep was
+  marked a day later. They are now counted in the time zone of the job's schedule, or the appliance's own zone for a
+  job whose schedule names none. A full that already has its mark keeps it, also when two marked fulls now fall in one
+  period; that period still counts once.
 - After the server's clock was set back, the job definitions were not written into the repositories again, after
   backups or daily, until the clock passed the time of their last write, and nothing was logged. A last write dated
   later than the clock now counts as long ago: they are written at the next check, and the server log says why. The

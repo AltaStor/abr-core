@@ -14,6 +14,7 @@ from python.srv.services.engine import (
     job_records,
     point_records,
     point_storage,
+    server_time,
 )
 
 
@@ -51,6 +52,9 @@ class MinFullsCase(unittest.TestCase):
         deleter = patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=True)
         deleter.start()
         self.addCleanup(deleter.stop)
+        zone = patch.object(server_time, "_server_timezone_name", return_value="UTC")
+        zone.start()
+        self.addCleanup(zone.stop)
 
     @staticmethod
     def store(*points: dict) -> None:
