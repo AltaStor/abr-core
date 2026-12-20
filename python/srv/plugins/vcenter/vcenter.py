@@ -42,6 +42,7 @@ from .vcenter_hardware import (
     plan_nic_model,
     tpm_obstacle,
 )
+from .vcenter_identity import FoundVm, inventory_ids
 
 logger = logging.getLogger(__name__)
 
@@ -465,6 +466,16 @@ class _FetchedVm:
         ]
 
 
+def _found_vm(obj: Any, props: dict[str, Any]) -> FoundVm:
+    config = getattr(props.get("summary"), "config", None)
+    return FoundVm(
+        moref=str(getattr(obj, "_moId", "") or ""),
+        bios_uuid=str(getattr(config, "uuid", "") or ""),
+        instance_uuid=str(getattr(config, "instanceUuid", "") or ""),
+        name=str(props.get("name") or ""),
+    )
+
+
 def _nic_network_name(vm: Any, device: Any) -> str | None:
     """Name of the network a NIC is on, as a restore will look it up.
 
@@ -563,6 +574,10 @@ class VCenterNode(Hypervisor):
         self.stop_check: Callable[[], None] | None = None
         self._thumbprint = ""
         self._carried_alarms: dict[str, list[Any]] = {}
+        # The VM this session means by a name, as (name, MoRef)
+        self._session_vm: tuple[str, str] | None = None
+        # The VM records of the last scan by ID, which an inventory scan keeps to
+        self.known_vms: dict[str, dict[str, Any]] = {}
 
     def _retrieve_properties(self, object_types: Any, paths: list[str], root: Any = None) -> list[tuple]:
         types = list(object_types) if isinstance(object_types, (list, tuple)) else [object_types]
@@ -870,10 +885,62 @@ class VCenterNode(Hypervisor):
 
     @_retry_on_expired_session
     def _get_vm(self, vm_name: str) -> Optional[Any]:
+        if self._session_vm is not None and self._session_vm[0] == vm_name:
+            return self._vm_object(self._session_vm[1])
         for vm, name in self._named_objects(vim.VirtualMachine):
             if name == vm_name:
                 return vm
         return None
+
+    def _vm_object(self, moref: str) -> Optional[Any]:
+        vm = vim.VirtualMachine(moref, self.si._stub)
+        try:
+            vm.name
+        except vmodl.fault.ManagedObjectNotFound:
+            return None
+        return vm
+
+    @_retry_on_expired_session
+    def use_vm(self, vm_name: str, *, moref: str = "", instance_uuid: str = "", bios_uuid: str = "") -> str:
+        """Settle which VM this session means by a name, and return its MoRef. Every later call with the name uses it.
+
+        The VM is found by its MoRef, or by its instance UUID when it was registered again since the last scan.
+        Only a record from before these were kept is looked up by its BIOS UUID, or else by the name."""
+        vm = self._vm_object(moref) if moref else None
+        if vm is not None and instance_uuid:
+            reported = str(getattr(getattr(vm.summary, "config", None), "instanceUuid", "") or "")
+            if reported and reported.lower() != instance_uuid.lower():
+                vm = None
+        if vm is None and instance_uuid:
+            vm = self.si.RetrieveContent().searchIndex.FindByUuid(
+                datacenter=None, uuid=instance_uuid, vmSearch=True, instanceUuid=True
+            )
+        if vm is None and (moref or instance_uuid):
+            raise ValueError(
+                f"VM '{vm_name}' is not on {self.host} any more: no VM there has its "
+                f"{f'instance UUID {instance_uuid}' if instance_uuid else f'ID {moref}'}. If another VM has taken its place, "
+                "run inventory rescan and choose that VM"
+            )
+        if vm is None:
+            vm = self._vm_of_old_record(vm_name, bios_uuid)
+        self._session_vm = (vm_name, str(vm._moId))
+        return self._session_vm[1]
+
+    def _vm_of_old_record(self, vm_name: str, bios_uuid: str) -> Any:
+        index = self.si.RetrieveContent().searchIndex
+        found = list(index.FindAllByUuid(datacenter=None, uuid=bios_uuid, vmSearch=True, instanceUuid=False) or []) if bios_uuid else []
+        if len(found) != 1:
+            named = [vm for vm, name in self._named_objects(vim.VirtualMachine) if name == vm_name]
+            ids = {str(vm._moId) for vm in found}
+            found = [vm for vm in named if str(vm._moId) in ids] if ids else named
+        if not found:
+            raise ValueError(f"VM '{vm_name}' not found on {self.host}.")
+        if len(found) > 1:
+            raise ValueError(
+                f"{len(found)} VMs on {self.host} are named '{vm_name}', and the inventory does not tell yet which one is meant. "
+                "Run inventory rescan and try again"
+            )
+        return found[0]
 
     def _get_vm_by_moref(self, vm_moref: str) -> Optional[Any]:
         if not vm_moref:
@@ -1971,14 +2038,7 @@ class VCenterNode(Hypervisor):
         return VmCreationFailed(message, vm_name=vm_name, host_name=host_name, annotation=annotation)
 
     def _vm_holding_access_lock(self, vm_name: str, vm_moref: str | None) -> Optional[Any]:
-        if vm_moref:
-            vm = vim.VirtualMachine(vm_moref, self.si._stub)
-            try:
-                vm.name
-            except vmodl.fault.ManagedObjectNotFound:
-                return None
-            return vm
-        return self._get_vm(vm_name)
+        return self._vm_object(vm_moref) if vm_moref else self._get_vm(vm_name)
 
     def _enable_methods(self, entity: Any, methods: List[str]) -> None:
         stub = self.si._stub
@@ -2800,11 +2860,16 @@ class VCenterNode(Hypervisor):
                     host_names[key] = None
             return host_names[key]
 
-        fetched = self._retrieve_properties(vim.VirtualMachine, ["name", "summary", "config", "network", "guest.net"])
-        for obj, props in fetched:
-            vm_display_name = props.get("name")
-            if not isinstance(vm_display_name, str) or vm_display_name.startswith("vCLS-"):
-                continue
+        fetched = [
+            (obj, props)
+            for obj, props in self._retrieve_properties(
+                vim.VirtualMachine, ["name", "summary", "config", "network", "guest.net"]
+            )
+            if isinstance(props.get("name"), str) and not props["name"].startswith("vCLS-")
+        ]
+        identities = [_found_vm(obj, props) for obj, props in fetched]
+        for (obj, props), identity, vm_uuid in zip(fetched, identities, inventory_ids(identities, self.known_vms), strict=True):
+            vm_display_name = props["name"]
             vm = _FetchedVm(obj, props, networks)
             try:
                 summary = vm.summary
@@ -2815,11 +2880,12 @@ class VCenterNode(Hypervisor):
                     )
 
                 runtime = summary.runtime
-                vm_uuid = config.uuid
                 firmware = _normalize_vm_firmware(vm.config.firmware)
 
                 vm_entry = {
                     "vm_id": vm_uuid,
+                    "instance_uuid": identity.instance_uuid or None,
+                    "moref": identity.moref or None,
                     "name": config.name,
                     "power_state": str(runtime.powerState),
                     "num_cpu": config.numCpu,

@@ -69,6 +69,7 @@ from .vcenter_disk_types import (
     normalize_disk_type_selection,
 )
 from .vcenter_hardware import nic_model_label
+from .vcenter_identity import recorded_identity
 
 _PLACEHOLDER_DISK_UUIDS = {"n/a", "none", "null", "unknown"}
 
@@ -1904,10 +1905,11 @@ def run_vcenter_restore(
         disk_start_time = time.time()
         service_type = node.get_service_type()
         is_virtual_center = service_type == "VirtualCenter"
+        try:
+            vm_moref = node.use_vm(vm_name, **recorded_identity(vm_resource))
+        except ValueError as exc:
+            raise VCenterBackupError(str(exc)) from exc
         vm = node._get_vm(vm_name)
-        if not vm:
-            raise VCenterBackupError(f"VM '{vm_name}' not found on {host}.")
-        vm_moref = vm._moId
         vm_host_name = str(getattr(getattr(getattr(vm, "runtime", None), "host", None), "name", "") or "")
         node.stop_check = stop_check_for(str(task.get("id") or ""))
         thumbprint = node.get_thumbprint()

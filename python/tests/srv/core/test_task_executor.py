@@ -121,6 +121,8 @@ class FakeVCenterNode:
     consolidation_needed: bool = False
     raise_on_consolidate: Exception | None = None
     consolidations: list[str] = []
+    used_vms: ClassVar[list[dict[str, str]]] = []
+    raise_on_use_vm: Exception | None = None
     snapshot_change_ids: list[dict[str, object]] = [
         {
             "disk_label": "Hard disk 1",
@@ -242,6 +244,12 @@ class FakeVCenterNode:
 
     def cluster_of_host(self, uuid: str, address: str) -> str | None:
         return FakeVCenterNode.host_cluster
+
+    def use_vm(self, vm_name: str, **identity: str) -> str:
+        FakeVCenterNode.used_vms.append({"vm_name": vm_name, **identity})
+        if FakeVCenterNode.raise_on_use_vm is not None:
+            raise FakeVCenterNode.raise_on_use_vm
+        return "vm-123"
 
     def vm_host_name(self, vm_name: str) -> str | None:
         return "esx-01.local"
@@ -507,6 +515,8 @@ class TaskExecutorTests(unittest.TestCase):
         FakeVCenterNode.deleted_managed_disks.clear()
         FakeVCenterNode.destroyed_vms.clear()
         FakeVCenterNode.snapshot_creations_awaited.clear()
+        FakeVCenterNode.used_vms.clear()
+        FakeVCenterNode.raise_on_use_vm = None
         FakeVCenterNode.destroyed_vm_requests.clear()
         FakeVCenterNode.powered_off_vms.clear()
         FakeVCenterNode.powered_on_vms.clear()
@@ -1753,7 +1763,7 @@ class TaskExecutorTests(unittest.TestCase):
         recorded = [update for update in updates if "backup_snapshot" in update]
         self.assertEqual(
             [update["backup_snapshot"] for update in recorded],
-            [{"vm_name": "demo-vm", "name": "demo-vm-snapshot"}, None],
+            [{"vm_name": "demo-vm", "name": "demo-vm-snapshot", "vm_moref": "vm-123"}, None],
         )
         self.assertTrue(all(update.get("log_entry") is False for update in recorded))
         created_at = updates.index(recorded[0])
@@ -1791,7 +1801,7 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(FakeVCenterNode.snapshots_created, ["demo-vm-snapshot"])
         self.assertEqual(FakeVCenterNode.snapshots_removed, ["demo-vm-snapshot"])
         recorded = [update["backup_snapshot"] for update in updates if "backup_snapshot" in update]
-        self.assertEqual(recorded, [{"vm_name": "demo-vm", "name": "demo-vm-snapshot"}, None])
+        self.assertEqual(recorded, [{"vm_name": "demo-vm", "name": "demo-vm-snapshot", "vm_moref": "vm-123"}, None])
 
     def test_a_soap_backup_on_an_esxi_host_without_vcenter_is_refused_before_any_snapshot(self) -> None:
         self._register_vcenter_hypervisor()
@@ -1874,7 +1884,7 @@ class TaskExecutorTests(unittest.TestCase):
         with patch.object(FakeVCenterNode, "create_backup_snapshot", create):
             self._run_backup("task-name-first", progress)
 
-        self.assertEqual(recorded_at_create, [{"vm_name": "demo-vm", "name": "demo-vm-snapshot"}])
+        self.assertEqual(recorded_at_create, [{"vm_name": "demo-vm", "name": "demo-vm-snapshot", "vm_moref": "vm-123"}])
         self.assertEqual(FakeVCenterNode.snapshots_created, ["demo-vm-snapshot"])
 
     def test_a_snapshot_that_fails_to_be_created_is_not_left_recorded(self) -> None:
@@ -1890,7 +1900,7 @@ class TaskExecutorTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "failed")
         recorded = [update["backup_snapshot"] for update in updates if "backup_snapshot" in update]
-        self.assertEqual(recorded, [{"vm_name": "demo-vm", "name": "demo-vm-snapshot"}, None])
+        self.assertEqual(recorded, [{"vm_name": "demo-vm", "name": "demo-vm-snapshot", "vm_moref": "vm-123"}, None])
         self.assertEqual(FakeVCenterNode.snapshots_removed, [])
 
     def test_a_stop_that_arrives_while_the_snapshot_is_created_removes_it(self) -> None:
@@ -1955,7 +1965,7 @@ class TaskExecutorTests(unittest.TestCase):
             [{"code": "snapshot_left", "message": message, "vm_name": "demo-vm", "snapshot_name": "demo-vm-snapshot"}],
         )
         recorded = [update["backup_snapshot"] for update in updates if "backup_snapshot" in update]
-        self.assertEqual(recorded, [{"vm_name": "demo-vm", "name": "demo-vm-snapshot"}])
+        self.assertEqual(recorded, [{"vm_name": "demo-vm", "name": "demo-vm-snapshot", "vm_moref": "vm-123"}])
 
     def _run_backup_whose_snapshot_removal_fails(self, task_id: str, failures: int):
         """Runs a backup whose first snapshot removals fail. Returns its result, progress and discarded backups."""
@@ -1999,8 +2009,57 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual([update["warning"]["code"] for update in updates if update.get("warning")], ["snapshot_left"])
         # The next backup of the VM finds the snapshot by this record
         recorded = [update["backup_snapshot"] for update in updates if "backup_snapshot" in update]
-        self.assertEqual(recorded, [{"vm_name": "demo-vm", "name": "demo-vm-snapshot"}])
+        self.assertEqual(recorded, [{"vm_name": "demo-vm", "name": "demo-vm-snapshot", "vm_moref": "vm-123"}])
         discard.assert_not_called()
+
+    def test_a_backup_and_its_cleanup_work_on_the_vm_of_the_inventory_record(self) -> None:
+        self._register_vcenter_hypervisor()
+        record = RESOURCES_BY_HV["hv-vc"][("virtual_machine", "vm-uuid-1")]
+        record["payload"] = {**record["payload"], "moref": "vm-100", "instance_uuid": "instance-1"}
+
+        def refuse(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("the disks cannot be read")
+
+        with patch.object(FakeVCenterNode, "get_vm_disks", refuse):
+            result = self._run_backup("task-own-vm", lambda update: None)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(
+            FakeVCenterNode.used_vms,
+            [
+                {"vm_name": "demo-vm", "moref": "vm-100", "instance_uuid": "instance-1"},
+                {"vm_name": "demo-vm", "moref": "vm-123", "instance_uuid": "instance-1"},
+            ],
+        )
+        self.assertEqual(FakeVCenterNode.snapshots_removed, ["demo-vm-snapshot"])
+
+    def test_a_backup_of_a_vm_that_is_gone_fails_before_any_snapshot(self) -> None:
+        self._register_vcenter_hypervisor()
+        FakeVCenterNode.raise_on_use_vm = ValueError("VM 'demo-vm' is not on vc.local any more")
+
+        result = self._run_backup("task-vm-gone", lambda update: None)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("is not on vc.local any more", str(result.get("message") or result))
+        self.assertEqual(FakeVCenterNode.snapshots_created, [])
+
+    def test_a_snapshot_left_on_a_namesake_is_neither_removed_nor_forgotten(self) -> None:
+        self._register_vcenter_hypervisor()
+        self.addCleanup(TASKS.clear)
+        left = {"vm_name": "demo-vm", "name": "FullBackup_namesake", "vm_moref": "vm-999"}
+        TASKS["task-namesake"] = {
+            "id": "task-namesake",
+            "task_type": "backup",
+            "status": "failed",
+            "hypervisor_id": "hv-vc",
+            "result": {"backup_snapshot": dict(left)},
+        }
+
+        result = self._run_backup("task-next-backup", lambda update: None)
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(FakeVCenterNode.snapshots_removed, ["demo-vm-snapshot"])
+        self.assertEqual(TASKS["task-namesake"]["result"]["backup_snapshot"], left)
 
     def test_a_backup_removes_the_snapshot_an_interrupted_backup_left_on_the_same_vm(self) -> None:
         self._register_vcenter_hypervisor()

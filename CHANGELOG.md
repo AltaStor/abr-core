@@ -308,6 +308,16 @@ All notable changes to this project are documented in this file.
   and the next command on it, such as turning the checkpoint into a reference point, could not be read by the host. The
   server now signs in again and sends the command once more. Only inventories over HTTP were affected, with Kerberos and
   NTLM alike, since backups and restores run two disks at a time.
+- vSphere: a backup found its VM by name and took the first match, while vCenter allows one name in several folders
+  and datacenters, so a job could snapshot and read another VM of the same name. VMs that share a BIOS UUID, as a
+  clone or an imported OVF may with its source, had one inventory record between them, and only one of them could be
+  chosen. The inventory now also keeps the instance UUID and the MoRef of each VM, and a backup, its clean-up and a
+  disk restore find the VM by them. A VM whose BIOS UUID another VM holds is listed with its instance UUID as ID. All
+  other VMs keep their ID, so jobs and restore points go on as they are. A VM that is gone fails its backup with that
+  reason, also when another VM has taken its name. Run an inventory rescan after the upgrade: until then a VM is found
+  by its BIOS UUID.
+- A snapshot that an interrupted vSphere backup had left could be forgotten when another VM of the same name was
+  backed up next. The session now notes whose snapshot it is.
 - After an inventory rescan, a job whose VM was gone went over to any VM with the same name, also to one that had
   stood beside it all along and may have a job of its own. It now moves only to the one VM that took the name since
   the last scan, as a VM that was restored or renamed. Otherwise the job keeps its VM, and its sessions fail and say

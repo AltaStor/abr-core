@@ -73,6 +73,7 @@ from ...services.backup_mode import (
     resolve_job_backup_mode,
 )
 from .vcenter_disk_types import DISK_PLACEMENT_FIELDS
+from .vcenter_identity import recorded_identity
 
 logger = logging.getLogger(__name__)
 
@@ -449,6 +450,7 @@ def _record_backup_snapshot(
     progress_callback: ProgressCallback,
     vm_name: str,
     snapshot_name: str | None,
+    vm_moref: str = "",
 ) -> None:
     if progress_callback is None:
         return
@@ -456,7 +458,7 @@ def _record_backup_snapshot(
         "updated_at": utc_now(),
         "log_entry": False,
         "backup_snapshot": (
-            {"vm_name": vm_name, "name": snapshot_name} if snapshot_name else None
+            {"vm_name": vm_name, "name": snapshot_name, **({"vm_moref": vm_moref} if vm_moref else {})} if snapshot_name else None
         ),
     }
     try:
@@ -591,6 +593,7 @@ def _remove_stranded_backup_snapshots(
     node: Any,
     task: dict[str, Any],
     vm_name: str,
+    vm_moref: str,
     progress_callback: ProgressCallback,
 ) -> None:
     from ...services.backup_catalog import forget_task_backup_snapshot, stranded_backup_snapshots
@@ -600,6 +603,7 @@ def _remove_stranded_backup_snapshots(
             str(task.get("hypervisor_id") or ""),
             vm_name,
             exclude_task_id=str(task.get("id") or ""),
+            vm_moref=vm_moref,
         )
     except Exception:
         logger.exception("Could not look up snapshots left by interrupted backups of VM %s", vm_name)
@@ -1794,6 +1798,7 @@ def run_vcenter_backup(
     hypervisor = _get_hypervisor(task)
     vm_resource, vm_name, requested_disks = _resolve_backup_target(task)
     vm_id = str(vm_resource.get("external_id", ""))
+    vm_identity = recorded_identity(vm_resource)
     logger.info(
         "Starting vCenter backup task %s for VM %s (hypervisor=%s)",
         task.get("id"),
@@ -1954,6 +1959,7 @@ def run_vcenter_backup(
     access_lock_moref: str | None = None
     watch_since: Any = None
     watch_moref = ""
+    session_moref = ""
 
     try:
         # The data mover carries the disk over its own VDDK connection, so this
@@ -1997,6 +2003,10 @@ def run_vcenter_backup(
                         "backed up through its managing vCenter; re-register the "
                         "vCenter and retarget this job."
                     )
+            try:
+                session_moref = node.use_vm(vm_name, **vm_identity)
+            except ValueError as exc:
+                raise VCenterBackupError(str(exc)) from exc
             # A VM whose ESXi host has dropped its connection to vCenter can't
             # take a snapshot -- vCenter rejects it with a raw
             # vim.fault.HostNotConnected before a task even starts. Check this
@@ -2017,7 +2027,7 @@ def run_vcenter_backup(
             # "Nonmatching change UUID" (vim.fault.FileFault). Ensuring CBT on the
             # full anchors the chain on a valid CBT baseline so incrementals chain
             # correctly.
-            _remove_stranded_backup_snapshots(node, task, vm_name, progress_callback)
+            _remove_stranded_backup_snapshots(node, task, vm_name, session_moref, progress_callback)
             _emit_progress(
                 progress_callback,
                 "cbt",
@@ -2038,7 +2048,7 @@ def run_vcenter_backup(
             except Exception:
                 logger.debug("Could not read the vCenter time at the start of backup %s", task.get("id"), exc_info=True)
             planned_snapshot = node.new_backup_snapshot_name()
-            _record_backup_snapshot(progress_callback, vm_name, planned_snapshot)
+            _record_backup_snapshot(progress_callback, vm_name, planned_snapshot, session_moref)
             try:
                 snapshot_name, snapshot_consistency = _take_backup_snapshot(
                     node, task, vm_name, progress_callback, planned_snapshot
@@ -2051,7 +2061,7 @@ def run_vcenter_backup(
                 _record_backup_snapshot(progress_callback, vm_name, None)
                 raise
             if snapshot_name != planned_snapshot:
-                _record_backup_snapshot(progress_callback, vm_name, snapshot_name)
+                _record_backup_snapshot(progress_callback, vm_name, snapshot_name, session_moref)
             backup_params = node.get_backup_parameters(vm_name, snapshot_name)
             vm_moref = str(backup_params.get("vm_moref") or "")
             watch_moref = vm_moref
@@ -3568,6 +3578,7 @@ def run_vcenter_backup(
                 except TaskStopRequested:
                     pass
                 with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl) as node:
+                    node.use_vm(vm_name, **{**vm_identity, "moref": session_moref})
                     if snapshot_unfinished:
                         node.wait_for_snapshot_creation(vm_name)
                     node.remove_snapshot(vm_name, snapshot_name)
