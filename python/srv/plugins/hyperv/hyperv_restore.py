@@ -18,9 +18,11 @@ A VM with checkpoints is refused: replacing a disk under a checkpoint chain
 would break the chain.
 
 Each disk is written by abr-vhdx-tool on the target node, straight from the
-repository: ``restore --vhdx`` creates a dynamic VHDX from the full backup and
-applies the incrementals up to the restore point onto it, in order. A disk
-asked for as fixed is converted on the host afterwards.
+repository: ``restore --vhdx`` creates the VHDX from the full backup and
+applies the incrementals up to the restore point onto it, in order. A dynamic
+disk gets the block size of its source, and a fixed one is created as fixed.
+With a tool from before it could do that, a fixed disk is restored as a
+dynamic one and converted on the host afterwards.
 
 Everything is checked against the host before the first byte moves: the
 target storage exists on the host and has room, the mapped virtual switches
@@ -31,7 +33,9 @@ place, points the VM back at its original disks.
 
 from __future__ import annotations
 
+import functools
 import logging
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -48,12 +52,11 @@ from ...services.backup_mode import restore_point_copied_at, restore_point_taken
 from ..vcenter.vcenter_backup import (
     VCenterBackupError,
     _disk_timeout_seconds,
-    _disk_tool_progress_reporter,
     _emit_progress,
     _resolve_tool_timeout_seconds,
 )
 from ..vcenter.vcenter_restore import _resolve_abr_restore_layers
-from . import vhdx_tool
+from . import disk_lanes, vhdx_tool
 from .hyperv import (
     RECONNECT_PAUSE_SECONDS,
     HyperVError,
@@ -61,6 +64,10 @@ from .hyperv import (
     HyperVUnreachableError,
     _slot_sort_key,
     reconnect_seconds,
+    recorded_adapter_settings,
+    recorded_mac,
+    recorded_vlan,
+    vlan_text,
 )
 from .hyperv_backup import (
     WORKER_MODE,
@@ -77,6 +84,8 @@ HYPERVISOR_KIND = "hyper-v"
 
 ProgressCallback = Callable[[dict[str, object]], None] | None
 
+# The steps, in percent, in which a session is told how far the creation of a fixed disk is.
+ALLOCATION_REPORT_STEP = 25
 _THIN_REQUESTS = {"thin", "dynamic", "thin-provisioned", "thin_provisioned"}
 _THICK_REQUESTS = {"thick", "fixed", "thick_eager", "thick_lazy", "eagerzeroedthick", "lazyzeroedthick"}
 
@@ -115,6 +124,17 @@ def _load_manifest(parameters: dict[str, Any]) -> dict[str, Any]:
     if str(manifest.get("hypervisor_kind") or "") != HYPERVISOR_KIND:
         raise HyperVRestoreError(f"Restore point {point_id} was not written by a Hyper-V backup")
     return manifest
+
+
+def _layout_note(item: dict[str, Any]) -> str:
+    """What the session is told of the layout a restored disk is created with."""
+    layout = item.get("layout") or []
+    if "--fixed" in layout:
+        return ", into a fixed VHDX that Windows fills with zeros first"
+    if "--block-size" in layout:
+        size = int(layout[layout.index("--block-size") + 1])
+        return f", into a VHDX with the source's block size of {size // 2**20} MiB"
+    return ""
 
 
 def _provisioning(disk: dict[str, Any], requested: str | None) -> str:
@@ -249,11 +269,17 @@ def _restore_disk_layers(
     slot: str,
     vm_name: str,
     label: str,
-    progress: int,
-    span: int,
+    meter: disk_lanes.DisksProgress,
+    index: int,
     timeout: int,
     progress_callback: Any,
+    layout: list[str] | None = None,
+    halted: Callable[[], bool] = lambda: False,
 ) -> None:
+    """Restore a disk from its runs, the first of which creates the target with the given layout.
+
+    halted() turns true when another disk of the restore failed, and stops the run.
+    """
     attempts = env_int("ALTASTOR_HYPERV_STORAGE_ATTEMPTS")
     attempt = 1
     while True:
@@ -275,28 +301,25 @@ def _restore_disk_layers(
             ]
             if position:
                 command.append("--force")
+            else:
+                command.extend(layout or [])
             if encryption_key:
                 command.extend(["--key", encryption_key])
-            layer_base = progress + int(position * span / len(runs))
-            report = _disk_tool_progress_reporter(
-                progress_callback,
-                base_progress=layer_base,
-                progress_span=max(1, int(span / len(runs))),
-                message_prefix=(
-                    label
-                    if layer.get("source_names")
-                    else f"{label}, backup {position + 1}/{len(runs)}"
-                ),
-                worker_mode=WORKER_MODE,
+            report = meter.reporter(
+                index,
+                label if layer.get("source_names") else f"{label}, backup {position + 1}/{len(runs)}",
+                start=position / len(runs),
+                share=1 / len(runs),
             )
             run = node.run_disk_tool(
                 node_name,
                 command,
                 env=storage_env,
                 on_progress=lambda percent, report=report: report(percent, 0),
-                should_cancel=lambda: cancel_requested(task_id),
+                should_cancel=lambda: halted() or cancel_requested(task_id),
                 timeout=timeout,
-                on_notice=lambda message, layer_base=layer_base: _warn(progress_callback, "transfer", layer_base, message),
+                on_notice=lambda message: _warn(progress_callback, "transfer", meter.position, message),
+                on_allocation=_allocation_reporter(progress_callback, meter, slot),
             )
             result = run.get("result") or {}
             if run.get("exit_code") == 0 and result.get("status") in (None, "ok"):
@@ -326,7 +349,7 @@ def _restore_disk_layers(
             task_id,
             lost,
             storage,
-            lambda message, progress=progress: _warn(progress_callback, "transfer", progress, message),
+            lambda message: _warn(progress_callback, "transfer", meter.position, message),
             _storage_opens(node, node_name, storage_args, storage_env, task_id),
         )
         if waited is None:
@@ -346,9 +369,23 @@ def _restore_disk_layers(
         _warn(
             progress_callback,
             "transfer",
-            progress,
+            meter.position,
             f"{lost}; {again}, so the disk is restored again from the start (attempt {attempt} of {attempts})",
         )
+
+
+def _allocation_reporter(progress_callback: Any, meter: disk_lanes.DisksProgress, slot: str) -> Callable[[int], None]:
+    """Tells the session how far Windows is with filling a new fixed disk with zeros, a quarter at a time."""
+    told = {"percent": 0}
+
+    def report(percent: int) -> None:
+        if percent - told["percent"] < ALLOCATION_REPORT_STEP:
+            return
+        told["percent"] = percent
+        message = f"Windows is filling the new fixed disk {slot} with zeros: {percent}% done"
+        _emit(progress_callback, "transfer", meter.position, message)
+
+    return report
 
 
 def _restore_runs(layers: list[dict[str, Any]], repository: dict[str, Any]) -> list[dict[str, Any]]:
@@ -392,8 +429,9 @@ def vm_config_datastore(default_datastore: str, plan: list[dict[str, Any]]) -> s
 def storage_needs(plan: list[dict[str, Any]], config_datastore: str) -> dict[str, int]:
     needs: dict[str, int] = {}
     for item in plan:
+        # A disk that is converted afterwards also needs room for the dynamic disk it is converted from.
         needs[item["datastore"]] = needs.get(item["datastore"], 0) + item["needed_bytes"] + (
-            item["written_bytes"] if item["provisioning"] == "fixed" else 0
+            item["written_bytes"] if item["converted"] else 0
         )
     if config_datastore and config_datastore.lower() not in {name.lower() for name in needs}:
         needs[config_datastore] = 0
@@ -479,6 +517,9 @@ def run_hyperv_restore(
     tool_timeout_seconds = _resolve_tool_timeout_seconds(parameters)
 
     mode = "in_place" if str(parameters.get("restore_mode") or "") == "in_place" else "new_vm"
+    # A replica keeps to the replication job's own handling of its VM.
+    replica_role = bool(parameters.get("replica_marker"))
+    cluster_role = False
     point_id = str(parameters.get("point_id") or "")
     point = BACKUPS.get(point_id) if point_id else None
     point_created = str(restore_point_taken_at(point) or manifest.get("created_at") or "")
@@ -627,6 +668,7 @@ def run_hyperv_restore(
                     source_allocated=source_allocated_bytes(disk, source_disks),
                 )
                 needed = int(disk.get("capacity_bytes") or 0) if provisioning == "fixed" else written
+                layout, converted = vhdx_tool.created_disk_layout(provisioning, disk.get("block_size"))
                 _emit(
                     progress_callback,
                     "validate",
@@ -643,6 +685,8 @@ def run_hyperv_restore(
                         "layers": layers,
                         "written_bytes": written,
                         "provisioning": provisioning,
+                        "layout": layout,
+                        "converted": converted,
                         "datastore": target_datastore,
                         "folder": folder,
                         "path": target_path,
@@ -718,6 +762,23 @@ def run_hyperv_restore(
                     )
                     _warn(progress_callback, "validate", 9, message)
                     warnings.append(message)
+                asked_role = parameters.get("cluster_role")
+                cluster_role, no_role = cluster_role_choice(
+                    None if asked_role is None or replica_role else bool(asked_role),
+                    bool(vm_config.get("clustered")) and not replica_role,
+                    node.cluster_name,
+                    [vm_base_folder(vm_config_datastore(default_datastore, plan)), *(item["path"] for item in plan)],
+                )
+                if asked_role and not cluster_role:
+                    raise HyperVRestoreError(f"{target_vm_name} cannot be made highly available: {no_role}")
+                if no_role:
+                    where = "a Cluster Shared Volume" if node.cluster_name else "a node of a cluster"
+                    message = (
+                        f"{source_vm_name} was highly available, but {target_vm_name} will not be: {no_role}. "
+                        f"Restore it to {where} to keep that"
+                    )
+                    _warn(progress_callback, "validate", 9, message)
+                    warnings.append(message)
 
             existing, created_folders = node.create_folders(
                 node_name, sorted({item["folder"] for item in plan}), [item["path"] for item in plan]
@@ -730,28 +791,35 @@ def run_hyperv_restore(
 
             # ---- restore the disks --------------------------------------
             tool_path = node.ensure_disk_tool(node_name)
+            for notice in node.take_host_notices(node_name):
+                _warn(progress_callback, "restore", 11, notice)
+                warnings.append(notice)
             _emit(progress_callback, "restore", 11, f"abr-vhdx-tool is ready on {node_name} at {tool_path}")
-            for item in plan:
+            meter = disk_lanes.DisksProgress(functools.partial(_emit, progress_callback), base=12, span=70, count=len(plan))
+            lanes = disk_lanes.parallel_disks(len(plan))
+            if lanes > 1:
+                _emit(progress_callback, "restore", 12, f"Restoring {lanes} of the {len(plan)} disks at a time")
+
+            def restore_disk(connection: Any, item: dict[str, Any], halted: Callable[[], bool]) -> dict[str, Any]:
                 disk = item["disk"]
                 index = item["index"]
                 slot = item["slot"]
                 layers = item["layers"]
-                progress = 12 + int((index - 1) * 70 / len(plan))
-                span = max(2, int(70 / len(plan)))
-                target = item["path"] if item["provisioning"] == "dynamic" else item["path"][:-5] + ".dynamic.vhdx"
+                target = item["path"][:-5] + ".dynamic.vhdx" if item["converted"] else item["path"]
                 _emit(
                     progress_callback,
                     "restore",
-                    progress,
+                    meter.position,
                     f"Restoring disk {index}/{len(plan)} ({slot}) from repository {repository.get('name') or ''} "
                     f"to {target} on {node_name}: "
-                    + ("full backup" if len(layers) == 1 else f"full backup and {len(layers) - 1} incremental(s)"),
-                    processed_bytes=total_read,
+                    + ("full backup" if len(layers) == 1 else f"full backup and {len(layers) - 1} incremental(s)")
+                    + _layout_note(item),
+                    processed_bytes=meter.read_bytes,
                 )
                 written_files.append(target)
                 runs = _restore_runs(layers, repository)
                 _restore_disk_layers(
-                    node,
+                    connection,
                     node_name,
                     runs,
                     target,
@@ -761,44 +829,46 @@ def run_hyperv_restore(
                     slot=slot,
                     vm_name=target_vm_name,
                     label=f"Restoring disk {index}/{len(plan)}",
-                    progress=progress,
-                    span=span,
+                    meter=meter,
+                    index=index,
                     timeout=_disk_timeout_seconds(tool_timeout_seconds, int(disk.get("capacity_bytes") or 0) / 1024**3),
                     progress_callback=progress_callback,
+                    layout=item["layout"],
+                    halted=halted,
                 )
-                total_read += item["written_bytes"]
-                total_sent += item["written_bytes"]
-                if item["provisioning"] == "fixed":
+                if item["converted"]:
                     _emit(
                         progress_callback,
                         "transfer",
-                        progress + span - 1,
+                        meter.position,
                         f"Converting disk {slot} to a fixed VHDX at {item['path']}",
                     )
-                    node.convert_disk(node_name, target, item["path"], "Fixed")
+                    connection.convert_disk(node_name, target, item["path"], "Fixed")
                     written_files.remove(target)
                     written_files.append(item["path"])
-                restored.append(
-                    {
-                        "slot": slot,
-                        "path": item["path"],
-                        "previous_path": item["previous_path"] or None,
-                        "provisioning": item["provisioning"],
-                        "capacity_bytes": int(disk.get("capacity_bytes") or 0),
-                        "data_bytes": item["written_bytes"],
-                        "datastore": item["datastore"],
-                        "restored_from": [layer["abr_backup_name"] for layer in layers],
-                    }
-                )
+                position = meter.done(index, item["written_bytes"], item["written_bytes"])
                 _emit(
                     progress_callback,
                     "transfer",
-                    progress + span,
+                    position,
                     f"Disk {index}/{len(plan)} ({slot}) restored to {item['path']} ({item['provisioning']}, "
                     f"about {_gib(item['written_bytes'])})",
-                    processed_bytes=total_read,
-                    transferred_bytes=total_sent,
+                    processed_bytes=meter.read_bytes,
+                    transferred_bytes=meter.sent_bytes,
                 )
+                return {
+                    "slot": slot,
+                    "path": item["path"],
+                    "previous_path": item["previous_path"] or None,
+                    "provisioning": item["provisioning"],
+                    "capacity_bytes": int(disk.get("capacity_bytes") or 0),
+                    "data_bytes": item["written_bytes"],
+                    "datastore": item["datastore"],
+                    "restored_from": [layer["abr_backup_name"] for layer in layers],
+                }
+
+            restored.extend(disk_lanes.run_in_lanes(node, plan, restore_disk, lanes=lanes))
+            total_read, total_sent = meter.read_bytes, meter.sent_bytes
 
             # ---- build or update the VM -------------------------------------
             # A generation 2 "Drive" boot entry is a DVD drive as often as a
@@ -824,7 +894,11 @@ def run_hyperv_restore(
                     f"{vm_config.get('num_cpu')} vCPU, {vm_config.get('memory_mb')} MB)",
                 )
                 replica_marker = str(parameters.get("replica_marker") or "")
-                shell_config = {**vm_config, "network_adapters": adapters}
+                shell_config = {
+                    **vm_config,
+                    "network_adapters": adapters,
+                    "keep_mac_addresses": bool(parameters.get("preserve_mac_addresses")) and not replica_marker,
+                }
                 if replica_marker:
                     shell_config["notes"] = "\n".join(part for part in (str(vm_config.get("notes") or ""), replica_marker) if part)
                 created = node.create_vm_shell(
@@ -841,6 +915,7 @@ def run_hyperv_restore(
                 target_vm_id = created_vm_id
                 if replica_marker:
                     _emit(progress_callback, "configure", 86, f"Created VM {target_vm_name} on {node_name}", created_vm_id=created_vm_id)
+                _complete_new_vm(node, created, target_vm_name, node_name, shell_config, warnings, progress_callback)
                 for item in plan:
                     node.attach_existing_disk(created_vm_id, item["path"], item["slot"])
                 node.set_boot_disk(created_vm_id, boot_slot, vm_config.get("boot_order") or [])
@@ -898,8 +973,18 @@ def run_hyperv_restore(
             created_vm_id = None
             written_files = []
             created_folders = []
+            if mode == "new_vm" and cluster_role:
+                _add_cluster_role(node, target_vm_id, target_vm_name, node.cluster_name, warnings, progress_callback)
             if mode == "in_place":
-                _restore_adapters(node, target_vm_id, target_vm_name, vm_config, warnings, progress_callback)
+                _restore_adapters(
+                    node,
+                    target_vm_id,
+                    target_vm_name,
+                    vm_config,
+                    warnings,
+                    progress_callback,
+                    keep_mac=bool(parameters.get("preserve_mac_addresses")),
+                )
                 boot_restored = _restore_boot_order(
                     node, target_vm_id, target_vm_name, vm_config, restored_slots, warnings, progress_callback
                 )
@@ -1130,6 +1215,130 @@ def _setting_change(item: dict[str, Any]) -> str:
     return f"{setting} ({item.get('before') or 'none'} -> {item.get('after') or 'none'})"
 
 
+def on_shared_storage(path: str) -> bool:
+    """Whether every node of a cluster reaches a path: a Cluster Shared Volume or an SMB share."""
+    text = str(path or "")
+    return text.startswith("\\\\") or bool(re.match(r"^[A-Za-z]:\\ClusterStorage\\", text, re.IGNORECASE))
+
+
+def cluster_role_choice(
+    asked: bool | None, source_clustered: bool, cluster_name: str | None, paths: list[str]
+) -> tuple[bool, str]:
+    """Whether a VM restored as new gets a cluster role, and why it does not when that is worth saying.
+
+    Unless the restore asks, it gets one when the source VM had one and the new VM can have one:
+    its node is in a cluster and its configuration and disks are on storage every node reaches.
+    """
+    if asked is False:
+        return False, ""
+    local = [path for path in paths if not on_shared_storage(path)]
+    if not cluster_name:
+        reason = "its host is not a node of a cluster"
+    elif local:
+        verb = "is" if len(local) == 1 else "are"
+        reason = f"{', '.join(local)} {verb} not on a Cluster Shared Volume or a share that every node reaches"
+    else:
+        return bool(asked) or source_clustered, ""
+    return False, reason if asked or source_clustered else ""
+
+
+def _add_cluster_role(
+    node: HyperVNode,
+    vm_id: str,
+    vm_name: str,
+    cluster: str | None,
+    warnings: list[str],
+    progress_callback: ProgressCallback,
+) -> None:
+    """Makes a restored VM highly available; a failure leaves it as it is, with a warning."""
+    try:
+        group = node.add_cluster_role(vm_id)
+    except HyperVError as exc:
+        message = (
+            f"{vm_name} is restored, but could not be made highly available in cluster {cluster}: {exc}. "
+            "Add its role in Failover Cluster Manager (Configure Role, Virtual Machine)"
+        )
+        _warn(progress_callback, "configure", 93, message)
+        warnings.append(message)
+        return
+    _emit(
+        progress_callback,
+        "configure",
+        93,
+        f"{vm_name} is highly available in cluster {cluster}: role {group.get('group') or vm_name}"
+        + (f" on {group['owner']}" if group.get("owner") else ""),
+    )
+
+
+def _complete_new_vm(
+    node: HyperVNode,
+    created: dict[str, Any],
+    vm_name: str,
+    node_name: str,
+    config: dict[str, Any],
+    warnings: list[str],
+    progress_callback: ProgressCallback,
+) -> None:
+    """Gives a new VM the rest of the backup's settings, and says what it could not get.
+
+    The processor's reserve, limit and weight, nested virtualization, the memory weight, the automatic start and
+    stop actions and the checkpoint type are set as an in-place restore sets them. The VM and its disks are in place
+    by then, so what fails here is a warning, not a failed restore.
+    """
+    def warn(message: str) -> None:
+        _warn(progress_callback, "configure", 86, message)
+        warnings.append(message)
+
+    vm_id = str(created["vm_id"])
+    try:
+        changed = node.set_vm_hardware(vm_id, config)
+    except HyperVError as exc:
+        warn(
+            f"{vm_name} is created, but not all of the backup's processor, memory and start settings could be set: "
+            f"{exc}"
+        )
+    else:
+        if changed:
+            _emit(
+                progress_callback,
+                "configure",
+                86,
+                f"{vm_name} set to the backup's " + ", ".join(_setting_change(item) for item in changed),
+            )
+    wanted, got = str(config.get("version") or ""), str(created.get("version") or "")
+    if wanted and got and wanted != got and not created.get("version_kept"):
+        warn(
+            f"{vm_name} has configuration version {got}, the default of {node_name}: {node_name} cannot create the "
+            f"backup's version {wanted}. A VM of a newer version does not run on a node of an older Windows"
+        )
+    for media in created.get("missing_media") or []:
+        warn(f"The DVD drive {media['slot']} of {vm_name} is empty: {node_name} has no {media['path']}")
+    for adapter in created.get("adapters") or []:
+        _report_adapter_settings(adapter, vm_name, warnings, progress_callback, 86)
+
+
+def _report_adapter_settings(
+    row: dict[str, Any], vm_name: str, warnings: list[str], progress_callback: ProgressCallback, progress: int
+) -> None:
+    """Says which settings of a network adapter were set back, and warns of those the host refused."""
+    label = row.get("label") or "network adapter"
+    changed = [item for item in row.get("changed") or [] if isinstance(item, dict)]
+    if changed:
+        _emit(
+            progress_callback,
+            "configure",
+            progress,
+            f"Network adapter {label} of {vm_name} set to the backup's " + ", ".join(map(_setting_change, changed)),
+        )
+    for item in row.get("failed") or []:
+        message = (
+            f"Network adapter {label} of {vm_name} does not have the backup's {item.get('setting')} "
+            f"({item.get('after')}): {item.get('reason')}"
+        )
+        _warn(progress_callback, "configure", progress, message)
+        warnings.append(message)
+
+
 def _restore_adapters(
     node: HyperVNode,
     vm_id: str,
@@ -1137,6 +1346,8 @@ def _restore_adapters(
     vm_config: dict[str, Any],
     warnings: list[str],
     progress_callback: ProgressCallback,
+    *,
+    keep_mac: bool = False,
 ) -> None:
     recorded = vm_config.get("network_adapters")
     if not isinstance(recorded, list):
@@ -1148,11 +1359,12 @@ def _restore_adapters(
         {
             "label": str(adapter.get("label") or ""),
             "switch": str(adapter.get("network") or ""),
-            "vlan_mode": str(adapter.get("vlan_mode") or ""),
-            "vlan_id": int(adapter.get("vlan_id") or 0),
+            "vlan": recorded_vlan(adapter),
+            "settings": recorded_adapter_settings(adapter),
             "adapter_id": str(adapter.get("adapter_id") or ""),
             "mac": str(adapter.get("mac") or ""),
-            "dynamic_mac": adapter.get("dynamic_mac") is not False,
+            # With the MAC addresses kept, an adapter the restore adds gets the recorded one as a static address.
+            "dynamic_mac": adapter.get("dynamic_mac") is not False and not (keep_mac and recorded_mac(adapter)),
             "legacy": bool(adapter.get("legacy")),
         }
         for adapter in recorded
@@ -1201,18 +1413,18 @@ def _restore_adapters(
                 f"Network adapter {label} of {vm_name} reconnected from {row.get('previous') or 'no switch'} "
                 f"to {row.get('switch') or 'no switch'}, as in the backup",
             )
-        if row.get("vlan_changed"):
-            wanted_vlan = next((item for item in wanted if item["label"] == row.get("label")), {})
-            vlan_text = (
-                f"VLAN {wanted_vlan.get('vlan_id')}" if wanted_vlan.get("vlan_mode") == "Access" else "untagged"
-            )
+        previous_vlan = row.get("previous_vlan")
+        # An adapter whose VLAN did not change has none here, which PowerShell writes as an empty object.
+        if isinstance(previous_vlan, dict) and previous_vlan.get("mode"):
+            now = next((item["vlan"] for item in wanted if item["label"] == row.get("label")), {})
             _emit(
                 progress_callback,
                 "configure",
                 92,
-                f"Network adapter {label} of {vm_name} set back from {row.get('previous_vlan') or 'its VLAN'} "
-                f"to {vlan_text}, as in the backup",
+                f"Network adapter {label} of {vm_name} set back from {vlan_text(previous_vlan)} "
+                f"to {vlan_text(now)}, as in the backup",
             )
+        _report_adapter_settings(row, vm_name, warnings, progress_callback, 92)
 
 
 def _first_boot_entry(config: dict[str, Any]) -> dict[str, Any]:

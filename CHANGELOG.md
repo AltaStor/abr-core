@@ -234,6 +234,32 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Hyper-V: a backup records the trunk and private VLAN settings of a VM's network adapters, and their MAC address
+  spoofing, DHCP and router guard, port mirroring, priority tagging, teaming, device naming, bandwidth and other limits,
+  queue and SR-IOV weights and cluster monitoring. Restores as a new VM and in place set them back and name them in the
+  session; one the host refuses is a warning. Until now only an access VLAN was recorded, so a firewall or router VM
+  came back untagged and without MAC address spoofing. Restore points taken before do not have these settings.
+- Hyper-V: a domain account signs in to the hosts with Kerberos; until now every connection used NTLM, which an account
+  in Protected Users may not use and which domains are switching off. Each scan of an inventory asks a host for the
+  account's domain, its domain controllers and the DNS names of the nodes, so the server needs no setup, also outside
+  the domain. NTLM remains for local accounts, for the first connection and when Kerberos fails, with the reason in the
+  server log. A wrong password is not tried a second time with NTLM. A run that outlives its ticket signs in again and
+  goes on. Needs the Python modules `gssapi` and `krb5`; without them the server uses NTLM as before.
+  [doc/HyperVBackup.md](doc/HyperVBackup.md) describes it.
+- Hyper-V: an inventory scan reads the guest OS, checkpoints, network adapters, processor count and startup memory of
+  the VMs of a node with one CIM query each, where Hyper-V's cmdlets took about a third of a second for each VM or
+  adapter; a node with 22 VMs is scanned in about a third less time. Disk drives are still read with the cmdlets, since
+  jobs choose disks by their slots. A node may take 90 s and 2 s more for each VM it had at the inventory's last scan
+  before it is shown as unavailable; until now every node had 90 s.
+- Hyper-V: backups no longer wait for each other through `MAX_CONCURRENT_BACKUPS` (1), which was set for the backups
+  this server reads itself: a Hyper-V backup's data mover runs on the host. Two backups run at a time on each node
+  (`ALTASTOR_HYPERV_BACKUPS_PER_HOST`), counted by the node that owns the VM at the inventory's last scan, and together
+  they leave one of the `BACKUP_WORKER_COUNT` workers free for restores and other tasks. A job of many VMs on several
+  hosts so runs several VMs at once instead of one after the other.
+- Hyper-V: a backup and a restore run two disks of a VM at a time, each with its own abr-vhdx-tool on the node and its
+  own WinRM connection; until now one disk ran after the other. `ALTASTOR_HYPERV_PARALLEL_DISKS` sets how many, 1
+  runs them one after the other. The session's progress is the mean of the disks', and a disk that fails stops the
+  others still running.
 - The server log names the module each line of the backup engine comes from, `python.srv.services.engine.<module>`
   (for example `python.srv.services.engine.chain_retention` or `python.srv.services.engine.job_start`), where they used
   to say `python.srv.services.abr_v41`, or `python.srv.services.internal.replication.<module>` for replication; a log
@@ -284,6 +310,70 @@ All notable changes to this project are documented in this file.
   The session now says the node lost the repository during the copy, with the node's reason and the share, or the
   bucket with its endpoint or region, and says that the backup data is whole when the check on the appliance found it
   so.
+- Hyper-V: the folder on a host that holds abr-vhdx-tool and the scripts, `C:\ProgramData\AltaStor\abr-hyperv`,
+  inherited the permissions of `C:\ProgramData`, so any local user could put files into it, and Windows loads the
+  libraries the tool imports from the tool's own folder first: a way for a local user to run code as the inventory
+  account. Before every run the server now leaves the folder to SYSTEM and the Administrators group alone, removes what
+  other accounts put there, links and junctions included, and replaces a build's folder that holds anything but its own
+  files; the session warns of what it put right. A run is refused when the folder or one above it is a link, or when a
+  folder above lets another account replace it. Folders are removed without following links, which the cleanup of old
+  staging folders did. Needs no new tool; abr-disk-tools with the System32 library search closes the same door from
+  the tool's side. [doc/HyperVBackup.md](doc/HyperVBackup.md) describes it.
+- Hyper-V: the folders that earlier builds of the server left under `C:\ProgramData\AltaStor\abr-hyperv` on the hosts,
+  each with a copy of abr-vhdx-tool, were never removed. Every run now marks the folder it runs from, and the upload of
+  a new build removes the folders not used for `ALTASTOR_HYPERV_BUNDLE_KEEP_DAYS` (30 days, 0 keeps all) and not in use.
+- Hyper-V with an S3 repository: the access key no longer shows on the command line of abr-vhdx-tool on the hosts,
+  where process auditing keeps it. It travels as a PSRP secure string and reaches the tool on its standard input, as
+  the secret key does, when the server's abr-vhdx-tool reads it there (abr-disk-tools with `access-key` in
+  `--stdin-keys`).
+- Hyper-V with an S3 repository: every run of abr-vhdx-tool on a host began with a wait of about 24 seconds, in which
+  its S3 client asked the EC2 instance metadata service for a region and Windows gave up on the connection. The server
+  runs the tool once to check the repository and once for each disk, so a backup of a VM with two disks lost over a
+  minute. For a repository with keys of its own the tool is now started with `AWS_EC2_METADATA_DISABLED=true`.
+- Hyper-V: a backup removed the reference point of the job's previous backup before its own restore point was in the
+  catalog, so a session that failed after that left the VM without the reference point the last registered backup
+  relied on, and with one of its own that no restore point named. The earlier reference points are now removed once
+  the new restore point is registered, and a session that ends without a restore point removes the one it made; one
+  the server lost is removed by the next backup of the VM. An active full now removes the reference point of the
+  previous chain too: until now every active full left one more on the VM. Only reference points that the job's own
+  backups made are removed.
+- Hyper-V: the reference points of a deleted job, of a deleted chain and of a VM taken out of a job stayed on the VMs.
+  The catalog now records every reference point a backup leaves (collection `reference_points`), and those that no job
+  needs any more are removed after a backup of the VM, after a job, a chain or a VM's place in a job goes, after a
+  rescan and when the server starts. The first start records the reference points that the existing restore points
+  name, so the ones earlier versions left are removed too. Reference points that another server or product made are
+  never touched.
+- Hyper-V: one disk that could not be backed up incrementally turned the whole incremental into a full backup of the
+  VM: a disk added since the previous backup, a VHD disk, a disk that changed size, or one whose position resilient
+  change tracking lost. In the last case the run also discarded what it had written and started over. Now only that
+  disk is backed up in full, with a warning, and the other disks go on incrementally; a session in which every disk
+  starts over is still a full backup (`IncrementalFallbackToFull`).
+- Hyper-V restore as a new VM onto a cluster node: the restored VM is made highly available, with a cluster role of its
+  own, when the source VM was and its configuration and disks are on a Cluster Shared Volume or a share. Before, a
+  restored VM was never added to the cluster. `abr restore start --cluster-role` asks for the role whatever the source
+  was, `--no-cluster-role` leaves it out (API `cluster_role`). A role asked for that cannot be given refuses the
+  restore before anything is written; a copy of a highly available VM on local storage is restored with a warning.
+- Hyper-V restore as a new VM: the VM lost the processor's reserve, limit and weight, nested virtualization, the memory
+  weight, the automatic start delay and stop action, the checkpoint type, its configuration version, its legacy
+  adapters and its DVD drives; a VM that stopped with ShutDown came back with Save, and ProductionOnly became
+  Production. The new VM now gets these as an in-place restore sets them back, and the session lists what differed
+  from a new VM's defaults. The configuration version is kept when the host can create it, else a warning names it. A
+  DVD drive whose media the host lacks stays empty with a warning. `--preserve-mac` (`preserve_mac_addresses`) now
+  works for Hyper-V restore points too and gives each adapter its recorded MAC address as a static one.
+- Hyper-V restore: a dynamic disk came back with the default block size of 32 MiB, whatever its source had. A disk made
+  with 1 MiB blocks so took more room on the host than before, and more than the restore's room check had counted. The
+  restored disk now gets the block size the backup recorded (abr-vhdx-tool `restore --block-size`).
+- Hyper-V restore: a disk asked for as fixed was restored as a dynamic disk and converted with `Convert-VHD`, which
+  wrote the data twice, needed room for both files, showed no progress and could not be stopped. It is now created as
+  a fixed VHDX and restored into (`restore --fixed`), the room check counts one file, and the session log says how far
+  Windows is with filling the new disk with zeros. Both need abr-disk-tools with these options; with an older tool a
+  restore works as before.
+- Hyper-V: a backup took its recovery checkpoint without looking at the free space of the volumes that hold the VM's
+  disks. A running VM writes beside its disks while the checkpoint is held, and a volume that fills stops every VM on
+  it. The backup of a running VM now reads the free space of those volumes first: below
+  `ALTASTOR_HYPERV_CHECKPOINT_MIN_FREE_MIB` (1024 MiB, or the size of the VM's disks there when that is less) it fails
+  before the checkpoint, and below `ALTASTOR_HYPERV_CHECKPOINT_WARN_PERCENT` (10 %) of the size of those disks it runs
+  with the warning `checkpoint_room_low`. 0 turns either check off.
 - An inventory-backup job's retention in an S3 repository with Object Lock took every refused delete for a hold and
   kept the backup without a word, also when the access key may not delete objects. A backup now counts as held while
   it is within the hold the repository's lock gave it, or when the storage names the hold; any other refusal is a

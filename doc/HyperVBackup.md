@@ -22,7 +22,31 @@ file intact, nothing is uploaded; otherwise the files go to a staging folder,
 are checked, and are moved into place. Another build of the appliance gets a
 folder of its own, so several appliances can share a host without replacing
 each other's files. For the rest of the run the scripts are read from that
-folder instead of being sent with every command. `ALTASTOR_VHDX_TOOL_PATH` names
+folder instead of being sent with every command.
+
+The tool and the scripts run as the inventory account, an administrator of the
+host, so nobody else may be able to change them. Before every run the appliance
+closes the work folder to every account but SYSTEM and the Administrators group,
+with inheritance off, and removes from it what other accounts put there while
+it was open, links and junctions included. A folder of a build that holds a
+file of no build, a file of another owner or a link is replaced with a fresh
+copy. What had to be put right is a warning of the session. The run is refused
+when the work folder, or a folder above it, is a link or a junction, or when a
+folder above it lets another account replace the folders in it: then set
+`ALTASTOR_HYPERV_WORK_DIR` to a folder that only administrators can change.
+Old folders of the appliance stay usable, since every appliance connects as an
+administrator.
+
+Every run marks the folder it runs from with the time. When a new build is
+uploaded, the folders of other builds that were not used for
+`ALTASTOR_HYPERV_BUNDLE_KEEP_DAYS` (30 days; 0 keeps them all) are removed,
+unless their tool is running or a file in them is open. An appliance that
+still needs a removed folder uploads it again at its next run; one of a
+version that does not mark its folder yet counts from the day of its upload.
+
+abr-vhdx-tool itself takes the Windows libraries it needs from
+System32 alone, never from the folder it lies in, and its OpenSSL reads no
+configuration file. `ALTASTOR_VHDX_TOOL_PATH` names
 the appliance's copy of `abr-vhdx-tool.exe`. Unset, the server takes the one the
 `altastor-backup-vhdx-tools` package installs,
 `/opt/altastor-backup/tools/abr-vhdx-tool/x64/abr-vhdx-tool.exe`, or a copy placed
@@ -61,6 +85,41 @@ $cert = New-SelfSignedCertificate -DnsName $env:COMPUTERNAME -CertStoreLocation 
 New-Item -Path WSMan:\localhost\Listener -Transport HTTPS -Address * -CertificateThumbPrint $cert.Thumbprint -Force
 New-NetFirewallRule -DisplayName 'WinRM HTTPS' -Direction Inbound -Protocol TCP -LocalPort 5986 -Action Allow
 ```
+
+### Signing in: Kerberos first, then NTLM
+
+A domain account signs in to the hosts with Kerberos, and with NTLM where
+Kerberos cannot be used. Nothing has to be set for it: the server may be
+outside the domain, use another DNS and know the hosts by their addresses.
+Every scan of the inventory asks a host for the DNS name of the account's
+domain, the domain controllers nearest to the host and the DNS names of all
+nodes, and keeps them with the inventory. The next connections use them. The
+server log says which one was used: `Connected to Hyper-V host ... with
+Kerberos`.
+
+NTLM is used
+
+- for a local account of the hosts, which no domain knows;
+- for the first connection of an inventory, and after its username changed,
+  until a scan has asked a host. Where NTLM is switched off or the account is
+  in *Protected Users*, register the inventory with the host's DNS name and
+  the account as `user@domain` with the DNS name of its domain
+  (`backup@corp.example.com`), on a server whose DNS or `/etc/krb5.conf` knows
+  the domain: the first connection then uses Kerberos too;
+- when Kerberos fails, for example because no domain controller answers the
+  server on port 88 (TCP and UDP) or the clocks differ by more than five
+  minutes. The server log gives the reason, and Kerberos is tried again after
+  10 minutes. A wrong or expired password and a locked account are not tried a
+  second time with NTLM, so they count as one bad attempt.
+
+The server writes the domain controllers into `krb5-hyperv.conf` in the folder
+of its credentials key. `/etc/krb5.conf`, or the file `KRB5_CONFIG` names,
+comes first, so settings made there win. A backup may take longer than a
+ticket lasts, so a run signs in again every five minutes; when no domain
+controller answers at that moment, the sign-in it has stays in use.
+
+Kerberos needs the Python modules `gssapi` and `krb5` on the server. Without
+them it uses NTLM alone and says so once in its log.
 
 ### A shared local repository
 
@@ -112,7 +171,14 @@ input (`--stdin-keys`), never on its command line, where process-creation
 auditing (event 4688) would keep them. They travel to the host as PSRP secure
 strings, parameters of the remote command rather than script text, so they
 also stay out of PowerShell's script block logging. The S3 access key, an
-identifier rather than a secret, stays on the command line.
+identifier rather than a secret but half of the credentials, goes the same
+way when the appliance's abr-vhdx-tool reads it from its standard input; with
+an older tool it stays on the command line.
+
+For a repository with keys of its own the tool is started with
+`AWS_EC2_METADATA_DISABLED=true`. Its S3 client would otherwise ask the EC2
+instance metadata service for a region first, and on a host outside EC2 that
+question takes 21 seconds to time out, in every run of the tool.
 
 Supported disks are VHDX, VHD and differencing disks (a VM with checkpoints of
 its own). Pass-through physical disks and shared VHD Sets (`.vhds`) are skipped
@@ -129,6 +195,13 @@ It mirrors the VMware backup step for step:
 | abr-vmdk-tool reads the snapshot disk through VDDK, CBT says what changed | abr-vhdx-tool on the host reads the checkpoint's disk, RCT says what changed |
 | Remove the snapshot | Turn the checkpoint into a reference point |
 
+The work is done on the hosts and the server only follows it, so Hyper-V
+backups do not count against `MAX_CONCURRENT_BACKUPS`. Up to
+`ALTASTOR_HYPERV_BACKUPS_PER_HOST` of them (2 by default) run at a time on each
+node, counted by the node that owned the VM at the inventory's last scan, and
+together they leave one of the `BACKUP_WORKER_COUNT` workers free for restores
+and other tasks. Two backups of the same VM never run at once.
+
 1. Any recovery checkpoint an interrupted backup of the same VM left behind is
    removed first. The same cleanup runs when the server starts.
 2. abr-vhdx-tool on the node that owns the VM checks that it can reach the
@@ -138,17 +211,47 @@ It mirrors the VMware backup step for step:
    A node that cannot reach it, or whose share account may only read, fails the
    run with the reason before the VM is touched: no checkpoint is taken and the
    previous backup's reference point stays.
-3. The checkpoint freezes the VM's disks: from then on the VM writes to new
+3. For a running VM the volumes that hold its disks are asked for their free
+   space, since the VM writes beside its disks while the backup holds the
+   checkpoint, and a volume that fills stops every VM on it. With less than
+   `ALTASTOR_HYPERV_CHECKPOINT_MIN_FREE_MIB` free (1024 MiB; or less than the
+   size of the VM's disks there, when they are smaller) the run fails before
+   the checkpoint is taken. With less than
+   `ALTASTOR_HYPERV_CHECKPOINT_WARN_PERCENT` (10 %) of the size of those disks
+   it goes on with a warning. 0 turns either check off. A drive, a mounted
+   folder, a Cluster Shared Volume and a share are all measured; a volume that
+   does not tell its free space is not checked, and a VM that is off, saved or
+   paused writes nothing.
+4. The checkpoint freezes the VM's disks: from then on the VM writes to new
    differencing disks, and the files the backup reads no longer change. Taking
    it also turns RCT on for the VM's disks.
-4. Each disk is backed up by abr-vhdx-tool on the node that owns the VM:
+5. Each disk is backed up by abr-vhdx-tool on the node that owns the VM:
    `backup --vhdx <checkpoint disk>` for a full backup, with
    `--type incremental --change-id <RCT id>` for an incremental, against the
    RCT id the previous backup recorded for that disk. The tool reports the
    disk's new RCT id, which the manifest keeps for the next incremental.
-5. The checkpoint is turned into a **reference point**: Hyper-V merges it back
+   `ALTASTOR_HYPERV_PARALLEL_DISKS` disks (2 by default) run at a time, each
+   with its own tool run and WinRM connection; when one fails, the others still
+   running are stopped and the run fails with the first failure.
+6. The checkpoint is turned into a **reference point**: Hyper-V merges it back
    into the VM's disks and keeps the change tracking position it marked. The
-   reference point of the job's previous backup is then removed.
+   session records the new reference point at once.
+7. Once the restore point is in the catalog, the reference points of the VM
+   that no job needs any more are removed, in one call, after an active full
+   as after an incremental. One already gone is not an error; one that cannot
+   be removed is a warning of the session (`reference_point_left`), and the
+   next sweep tries again.
+
+The catalog records every reference point that a backup of this server left,
+by inventory, VM and job, apart from the restore points. A job needs only the
+newest reference point it left on a VM, while the job exists, still protects
+the VM, and the restore point of that reference point is in the catalog. The
+rest are removed after a backup of the VM, in the background after a job or a
+chain is deleted or a VM is taken out of a job, after a rescan of the
+inventory, and when the server starts. The first start of this version
+records the reference points that the existing restore points name, so those
+that earlier versions left go too. A reference point that another server or
+another product made is never touched, since the catalog does not name it.
 
 When the host loses its repository while a disk is written (an SMB share during
 a network outage, a file server failover or a Samba restart; an S3 storage that
@@ -180,15 +283,22 @@ it turns into a full during the run (`IncrementalFallbackToFull`). A chain an
 older server started in a folder named after the VM continues there until its
 next planned full.
 
-An incremental becomes a full backup, with a warning in the session and the
-reason `IncrementalFallbackToFull`, when:
+An incremental backs up in full only the disks that need it, each with a
+warning in the session, and goes on incrementally with the others:
 
-- a disk has no RCT id from the previous backup (a disk added since, a VHD disk,
-  a VM of configuration version below 8.0);
-- RCT no longer knows the previous id (a disk that was moved, compacted, merged
-  by hand or replaced). The tool refuses such an incremental before writing
-  anything; whatever this run had already written is discarded and the run
-  starts over as a full.
+- a disk with no RCT id from the previous backup, such as a disk added since or
+  a VHD disk (`change_tracking_missing`);
+- a disk that changed size since the previous backup (`disk_size_changed`);
+- a disk whose previous id RCT no longer knows, such as a disk that was moved,
+  compacted, merged by hand or replaced (`change_tracking_reset`). The tool
+  refuses such an incremental before writing anything, so that disk starts over
+  at once and the disks already written are kept.
+
+Such a restore point holds full backups of some disks and incrementals of the
+others, as on VMware and Proxmox VE: a restore and a synthetic full start each
+disk's chain at its own newest full backup. When every disk starts over, as for
+a VM of configuration version below 8.0, the session is a full backup with the
+reason `IncrementalFallbackToFull`.
 
 Whatever happens, the checkpoint does not outlive the run, and a failed or
 stopped run leaves no disk image in the repository: a stop ends abr-vhdx-tool
@@ -203,16 +313,29 @@ written is being removed. A folder still held by then, or one on a share that is
 not mounted yet, is named in the session's message with the reason and left to
 the next backup of the job. A failed run keeps the
 previous backup's reference point, so the next incremental still has its
-position. If the checkpoint cannot be turned into a reference point, it is
+position, and removes the reference point it made itself, also when it fails
+after the checkpoint was turned into one. A session the server lost at that
+point leaves its reference point recorded, and the next backup of the VM
+removes it. If the checkpoint cannot be turned into a reference point, it is
 removed instead, and the next backup is a full one.
 
 ## What a restore point holds
 
 Per VM (`vm_config` in the manifest): generation, configuration version,
 processor count, startup/dynamic memory, firmware (BIOS/UEFI, Secure Boot and
-its template, boot order), TPM, network adapters (switch, MAC, VLAN), the
+its template, boot order), TPM, network adapters (switch, MAC, VLAN with its
+trunk or private settings, and the settings below), the
 controller slot of every hard disk and DVD drive, automatic start/stop actions
 and notes; the reference point the backup left.
+
+Of each network adapter also: MAC address spoofing, DHCP guard, router
+advertisement guard, port mirroring, IEEE priority tagging, NIC teaming in the
+guest, device naming, the limits of broadcasts and of dynamic IP addresses, the
+bandwidth limits, the weights of virtual machine queues and SR-IOV, the IPsec
+offload limit and whether the cluster watches its network. A restore as a new
+VM and one in place set back those that differ. A setting the host refuses, for
+example SR-IOV on a switch without it, is a warning. Access control lists and
+isolation by virtual subnet are not recorded.
 
 Per disk: controller slot, the base disk path and identifier, virtual size,
 logical and physical sector size, block size, VHDX type, the RCT id, and where
@@ -222,17 +345,48 @@ its backup is in the repository.
 
 A Hyper-V restore point is restored to a Hyper-V inventory only. Its disks are
 written by abr-vhdx-tool on the target node, straight from the repository:
-`restore --vhdx` creates a dynamic VHDX from the full backup, then applies each
-incremental up to the restore point onto it (`--force`), in order. A disk
-asked for as fixed is converted on the host afterwards.
+`restore --vhdx` creates the VHDX from the full backup, then applies each
+incremental up to the restore point onto it (`--force`), in order. Up to
+`ALTASTOR_HYPERV_PARALLEL_DISKS` disks are restored at a time, as in a backup.
+
+A dynamic disk is created with the block size the backup recorded for its
+source (`--block-size`), so it takes the room the source took: a disk made
+with 1 MiB blocks, as recommended for Linux guests, would take more with the
+default of 32 MiB. A disk asked for as fixed is created as a fixed VHDX
+(`--fixed`) and restored into. On NTFS, and on a Cluster Shared Volume over
+it, Windows fills a new fixed disk with zeros first, which takes time in
+proportion to its size; the session log says how far that is. Both need
+abr-disk-tools with these options. With an older tool a dynamic disk gets the
+default block size, and a fixed disk is restored as a dynamic one and
+converted on the host afterwards, which writes its data twice and needs room
+for both files meanwhile.
 
 **Out of place** (`abr restore start --new-name ... --target-host ... --datastore ...`,
 or *New location* in the console's restore wizard) builds a new VM on the chosen
 host: the disks go under `<volume>\Hyper-V\<new name>\Virtual Hard Disks`
 (at the root of a Cluster Shared Volume or share), the VM gets the backup's
-generation, processors, memory, Secure Boot settings and adapters, each adapter
-on the virtual switch the network mapping names, and boots from the disk it
-booted from. The VM's configuration goes to the `--datastore` volume, under
+generation, configuration version, processors, memory, Secure Boot settings,
+adapters and DVD drives, each adapter on the virtual switch the network mapping
+names, and boots from the disk it booted from. It also gets what an in-place
+restore sets back (below): the processor's reserve, limit and weight, nested
+virtualization, the memory weight, the automatic start and stop actions and the
+checkpoint type; the session lists what differed from a new VM's defaults, and
+a setting that cannot be set is a warning. The configuration version is kept
+when the host can create it, else the VM gets the host's default with a
+warning: a VM of a newer version does not run on nodes of an older Windows. A
+legacy adapter of a generation 1 VM is created as one. A DVD drive gets its
+media when the host has that file, else it stays empty with a warning. With
+`--preserve-mac` each adapter gets the MAC address the backup recorded as a
+static one; without it the adapters get new ones, since the source VM may still
+be on the network.
+
+On a node of a failover cluster the new VM becomes highly available, with a
+cluster role of its own, when the source VM was and the VM's configuration and
+disks go to a Cluster Shared Volume or an SMB share. `--cluster-role` asks for
+the role whatever the source was, and is refused before anything is written
+when the host is not a cluster node or a file would be on local storage;
+`--no-cluster-role` leaves the VM to its host. A copy of a highly available VM
+restored to local storage gets no role, and the session says why. The VM's configuration goes to the `--datastore` volume, under
 `<volume>\Hyper-V\<new name>`. `--datastore-map` places the disks of each source storage location,
 and `--disk-datastore "SCSI0:1=E:"` one disk by its slot, which wins over the
 mapping of its location; both move only disks, never the configuration; `--network-map` connects the adapters of each source
@@ -294,9 +448,9 @@ what it changed:
 - the boot order, when the VM booted from one of the restored disks (generation
   2) or always (generation 1);
 - the network adapters: an adapter of the backup that the VM no longer has is
-  created again with its name, switch, access VLAN and, if it had one, its
+  created again with its name, switch, VLAN, settings and, if it had one, its
   static MAC address; an adapter added after the backup is removed; one moved to
-  another switch or VLAN goes back. Adapters are matched by the id the backup
+  another switch or VLAN, or with other settings, goes back. Adapters are matched by the id the backup
   recorded; when that adapter is gone, one that already has its name, switch,
   VLAN and static MAC address is kept as it is (an adapter an earlier in-place
   restore recreated, for one). Restore points taken before the id was recorded
@@ -346,15 +500,19 @@ Lock validation. Credentials and encryption keys are never written to either.
 | `lost the repository share` | The network between that node and the file server, and the file server itself. The run waited for the share and wrote the disk again; it fails only when the share stays away longer than `ALTASTOR_HYPERV_RECONNECT_SECONDS` or the disk fails on every attempt |
 | `lost the S3 storage`, `the S3 storage ... did not answer` | The network between that node and the S3 endpoint (firewall, load balancer, proxy) and the S3 service itself. During a run the backup waited for it and wrote the disk again, the same as for a share |
 | `ran out of space` | Free space in the repository's filesystem (the share), or point the job at another repository |
+| `has only ... free: too little for what the guest writes there` | The volume that holds the VM's disks on the host is nearly full: free room there or move the disks. The backup took no checkpoint. `ALTASTOR_HYPERV_CHECKPOINT_MIN_FREE_MIB` sets the floor |
+| `less than N% of the size of those disks` | A warning: the same volume is getting full; the backup ran. `ALTASTOR_HYPERV_CHECKPOINT_WARN_PERCENT` sets the share |
 | `did not answer WinRM over HTTPS on port ...` | No HTTPS listener on that port of the host: set one up, or set the inventory to HTTP (`abr inventory edit --protocol http`) |
 | `the port answers without TLS` | The port is an HTTP listener: give the HTTPS listener's port, or set the inventory to HTTP |
 | `The TLS certificate of Hyper-V host ... was not trusted` | Give the host a certificate the server trusts, or accept it with `--insecure` (*Skip TLS verification*) |
+| `Could not sign in to Hyper-V host ... with Kerberos` (server log) | The reason that follows: the server reaches no domain controller on port 88, its clock is off, or the domain does not know the host's name. NTLM is used meanwhile |
+| `rejected the credentials for ...: the password is wrong` | The domain refused the account (also `has expired`, `is disabled or locked out`): set the password with `abr inventory edit --password` |
 | `abr-vhdx-tool is not installed on ...` | Install the `altastor-backup-vhdx-tools` package on the appliance, set `ALTASTOR_VHDX_TOOL_PATH`, or install the tool on the host at `ALTASTOR_HYPERV_TOOL_PATH` |
 | `needs an elevated (administrator) process` | The registered account is not a local administrator of that node |
 | `is in the OffCritical state` | The host lost the VM's storage or configuration |
 | `is busy (MergingDisks)` | A checkpoint merge from an earlier operation is still running; retry later |
 | `Application-consistent checkpoint ... failed` | The guest's *Backup (volume shadow copy)* integration service or VSS writers |
-| `no longer knows the previous backup's position` | Expected after a disk was moved or replaced; the run took a full backup |
+| `no longer knows the previous backup's position` | Expected after a disk was moved or replaced; that disk was backed up in full and the others incrementally |
 | `Virtual switch(es) ... do not exist on` | Map the adapters to switches the target host has; in place, recreate the switch the VM was connected to, or restore out of place |
-| `did not list its VMs within 90s` (server log) | That node's Hyper-V management service or cluster storage; the node is shown as unavailable and the rest of the cluster goes on |
+| `did not list its VMs within` (server log) | That node's Hyper-V management service or cluster storage; the node is shown as unavailable and the rest of the cluster goes on. A node may take 90 s, and 2 s more for each VM it had at the inventory's last scan |
 | `has N checkpoint(s); replacing its disks would break` | Delete the VM's checkpoints, or restore out of place |

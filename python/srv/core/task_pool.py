@@ -19,6 +19,8 @@ from ..services.backup_catalog import (
     register_backup_from_completed_task,
 )
 from .mongo_db_wrapper import (
+    HYPERVISORS,
+    RESOURCES_BY_HV,
     TASK_LOCK,
     TASKS,
     claim_task,
@@ -26,6 +28,7 @@ from .mongo_db_wrapper import (
     persist_task,
 )
 from .repository_failure import describe_repository_failure, repository_refused
+from .server_defaults import env_int
 from .task_executor import TaskStopRequested, run_task
 from .utils import utc_now
 
@@ -83,6 +86,21 @@ def vm_key_for_task(task: dict[str, object]) -> tuple[str, str] | None:
     return (str(task.get("hypervisor_id") or ""), external_id)
 
 
+def host_key_for_task(task: dict[str, object]) -> tuple[str, str] | None:
+    """The host whose data mover a backup keeps busy, or ``None`` when the data moves through this server.
+
+    A Hyper-V backup runs abr-vhdx-tool on the node that owns the VM, so the server only follows it. Such backups are
+    counted per node, as the inventory's last scan placed the VM, against ALTASTOR_HYPERV_BACKUPS_PER_HOST instead of
+    MAX_CONCURRENT_BACKUPS. A VM the scan placed on no node is counted with the inventory as its host.
+    """
+    inventory_id = str(task.get("hypervisor_id") or "")
+    if not inventory_id or str((HYPERVISORS.get(inventory_id) or {}).get("kind") or "") != "hyper-v":
+        return None
+    vm = (RESOURCES_BY_HV.get(inventory_id) or {}).get(("virtual_machine", str(task.get("resource_external_id") or "")))
+    payload = (vm or {}).get("payload") or {}
+    return (inventory_id, str(payload.get("host_name") or "").lower())
+
+
 def _keep_unfinished_run_facts(result: dict[str, object], previous_result: dict[str, object], task: dict[str, object]) -> None:
     for field in ("processed_bytes", "transferred_bytes"):
         if not result.get(field) and previous_result.get(field):
@@ -99,7 +117,7 @@ def _keep_unfinished_run_facts(result: dict[str, object], previous_result: dict[
 def _keep_backup_snapshot(result: dict[str, object], previous_result: dict[str, object]) -> None:
     # pve_run keeps a Proxmox VE run's task and whether vzdump succeeded: PVE moved the VM's dirty bitmaps on with a
     # successful run also when the session failed afterwards, so the next backup must not chain onto them.
-    for field in ("backup_snapshot", "left_session_data", "swap_plan", "pve_run"):
+    for field in ("backup_snapshot", "backup_reference", "left_session_data", "swap_plan", "pve_run"):
         if field not in result and isinstance(previous_result.get(field), dict):
             result[field] = previous_result[field]
     if "replica_touched" not in result and previous_result.get("replica_touched") is True:
@@ -142,6 +160,8 @@ class TaskProcessPool:
         # future -> (task_id, task_type, vm_key); task_type lets us count running
         # backups, vm_key lets us refuse a second backup of a VM already in flight.
         self._futures: dict[Future[dict[str, object]], tuple[str, str, tuple[str, str] | None]] = {}
+        # future -> host of a backup whose data mover runs on that host, counted per host.
+        self._backup_hosts: dict[Future[dict[str, object]], tuple[str, str]] = {}
         self._futures_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._poller: threading.Thread | None = None
@@ -219,9 +239,12 @@ class TaskProcessPool:
         )
 
     def _dispatch_available_work(self) -> None:
-        available_slots, running_backups, busy_vm_keys = self._capacity_snapshot()
+        available_slots, running_backups, busy_vm_keys, busy_hosts = self._capacity_snapshot()
         if available_slots <= 0:
             return
+        per_host = env_int("ALTASTOR_HYPERV_BACKUPS_PER_HOST")
+        # Backups that run on their hosts leave a worker free for restores and other tasks.
+        host_side_cap = max(1, self._worker_count - 1)
         # Pull a window wide enough to skip over backups that are at the cap (or
         # whose VM is busy) and still reach any queued restores/light tasks behind
         # them.
@@ -237,11 +260,19 @@ class TaskProcessPool:
                 continue
             task_type = str(queued_task.get("task_type", ""))
             vm_key = vm_key_for_task(queued_task) if task_type == "backup" else None
+            host_key = host_key_for_task(queued_task) if task_type == "backup" else None
             if task_type == "backup":
                 if backup_copy.waits_for_window(queued_task):
                     logger.debug("Backup copy task '%s' held: its copy window is closed.", task_id)
                     continue
-                if running_backups >= self._max_concurrent_backups:
+                if host_key is not None:
+                    if busy_hosts.get(host_key, 0) >= per_host or sum(busy_hosts.values()) >= host_side_cap:
+                        logger.debug(
+                            "Backup task '%s' held: %d backup(s) already run on host %s, %d on all hosts.",
+                            task_id, busy_hosts.get(host_key, 0), host_key[1] or host_key[0], sum(busy_hosts.values()),
+                        )
+                        continue
+                elif running_backups >= self._max_concurrent_backups:
                     # Leave it queued; a later poll picks it up once a slot frees.
                     logger.debug(
                         "Backup task '%s' held: %d/%d backups already running.",
@@ -265,21 +296,29 @@ class TaskProcessPool:
             self._submit_claimed_task(claimed)
             available_slots -= 1
             if task_type == "backup":
-                running_backups += 1
+                if host_key is not None:
+                    busy_hosts[host_key] = busy_hosts.get(host_key, 0) + 1
+                else:
+                    running_backups += 1
                 if vm_key is not None:
                     busy_vm_keys.add(vm_key)
 
-    def _capacity_snapshot(self) -> tuple[int, int, set[tuple[str, str]]]:
+    def _capacity_snapshot(self) -> tuple[int, int, set[tuple[str, str]], dict[tuple[str, str], int]]:
         with self._futures_lock:
             available = self._worker_count - len(self._futures)
             running_backups = 0
             busy_vm_keys: set[tuple[str, str]] = set()
-            for (_tid, ttype, vm_key) in self._futures.values():
+            busy_hosts: dict[tuple[str, str], int] = {}
+            for future, (_tid, ttype, vm_key) in self._futures.items():
                 if ttype == "backup":
-                    running_backups += 1
+                    host_key = self._backup_hosts.get(future)
+                    if host_key is not None:
+                        busy_hosts[host_key] = busy_hosts.get(host_key, 0) + 1
+                    else:
+                        running_backups += 1
                     if vm_key is not None:
                         busy_vm_keys.add(vm_key)
-        return available, running_backups, busy_vm_keys
+        return available, running_backups, busy_vm_keys, busy_hosts
 
     def _available_slots(self) -> int:
         with self._futures_lock:
@@ -309,8 +348,11 @@ class TaskProcessPool:
             with _IN_FLIGHT_LOCK:
                 _IN_FLIGHT.discard(task_id)
             raise
+        host_key = host_key_for_task(task) if task_type == "backup" else None
         with self._futures_lock:
             self._futures[future] = (task_id, task_type, vm_key)
+            if host_key is not None:
+                self._backup_hosts[future] = host_key
         future.add_done_callback(self._complete_task)
 
     def _report_progress(self, task_id: str, update: dict[str, object]) -> None:
@@ -365,6 +407,7 @@ class TaskProcessPool:
         finally:
             with self._futures_lock:
                 entry = self._futures.pop(future, None)
+                self._backup_hosts.pop(future, None)
             if entry is not None:
                 with _IN_FLIGHT_LOCK:
                     _IN_FLIGHT.discard(entry[0])

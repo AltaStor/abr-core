@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
+"""Events of the catalog that other parts of the server act on, without the catalog knowing them.
+
+The catalog and the engine tell what happened here; the server installs the handlers when it starts. This module
+imports nothing of the server, so whoever tells an event adds no import cycle. Without a handler an event does nothing,
+as in a process that is not the server.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
+
+_POINT_REGISTERED: list[Callable[[dict[str, Any], dict[str, Any]], None]] = []
+_CHAIN_OR_JOB_GONE: list[Callable[[str], None]] = []
+
+
+def on_point_registered(handler: Callable[[dict[str, Any], dict[str, Any]], None]) -> None:
+    """Calls the handler with the task and the restore point each time a backup's point enters the catalog."""
+    if handler not in _POINT_REGISTERED:
+        _POINT_REGISTERED.append(handler)
+
+
+def on_protection_changed(handler: Callable[[str], None]) -> None:
+    """Calls the handler with an inventory ID when a job, a chain or a VM's place in a job went, or after a rescan."""
+    if handler not in _CHAIN_OR_JOB_GONE:
+        _CHAIN_OR_JOB_GONE.append(handler)
+
+
+def remove_handlers() -> None:
+    """Forgets every handler, for tests."""
+    _POINT_REGISTERED.clear()
+    _CHAIN_OR_JOB_GONE.clear()
+
+
+def point_registered(task: dict[str, Any], point: dict[str, Any]) -> None:
+    for handler in list(_POINT_REGISTERED):
+        try:
+            handler(task, point)
+        except Exception:
+            logger.exception("A handler of the registration of restore point %s failed", point.get("id"))
+
+
+def protection_changed(inventory_id: str) -> None:
+    for handler in list(_CHAIN_OR_JOB_GONE):
+        try:
+            handler(inventory_id)
+        except Exception:
+            logger.exception("A handler of a change of what inventory %s protects failed", inventory_id)

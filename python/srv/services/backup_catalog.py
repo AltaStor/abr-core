@@ -40,7 +40,7 @@ from python.srv.core.storage_tool import (
     with_smb_type,
 )
 from python.srv.core.utils import utc_now
-from python.srv.services import point_details, session_lock, session_manifests
+from python.srv.services import catalog_events, point_details, session_lock, session_manifests
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import (
     chain_retention,
@@ -462,6 +462,7 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
         normalized_record["segment_id"] = normalized_record["id"]
     persist_backup(normalized_record)
     session_lock.request_lock_pass_for(normalized_record)
+    catalog_events.point_registered(task, normalized_record)
     if generation.get("starts_new_generation") and generation.get("expires_at"):
         try:
             report = object_lock.extend_segment_object_lock(
@@ -832,6 +833,45 @@ def stranded_backup_snapshots(
         if snapshot is None or snapshot[0] != vm_name:
             continue
         pending.append((task_id, snapshot[1]))
+    return pending
+
+
+def _task_backup_reference(task: dict[str, Any]) -> tuple[str, str] | None:
+    result = task.get("result") if isinstance(task.get("result"), dict) else {}
+    reference = result.get("backup_reference") if isinstance(result.get("backup_reference"), dict) else {}
+    vm_id, reference_id = str(reference.get("vm_id") or "").strip(), str(reference.get("id") or "").strip()
+    return (vm_id, reference_id) if vm_id and reference_id else None
+
+
+def forget_task_backup_reference(task_id: str) -> None:
+    """The reference point a session made is in the catalog with its restore point, or gone: the session lets go."""
+    record = TASKS.get(task_id)
+    if not isinstance(record, dict):
+        return
+    result = record.get("result")
+    if not isinstance(result, dict) or "backup_reference" not in result:
+        return
+    trimmed = {key: value for key, value in result.items() if key != "backup_reference"}
+    persist_task({**record, "result": trimmed, "updated_at": utc_now()})
+
+
+def stranded_backup_references(hypervisor_id: str, vm_id: str, exclude_task_id: str = "") -> list[tuple[str, str]]:
+    """The reference points that ended sessions made on a VM and that no restore point records."""
+    pending: list[tuple[str, str]] = []
+    for record in catalog_records(TASKS):
+        task_id = str(record.get("id") or "")
+        if not task_id or task_id == exclude_task_id or str(record.get("status") or "") in _ACTIVE_TASK_STATES:
+            continue
+        if str(record.get("hypervisor_id") or "") != hypervisor_id:
+            continue
+        reference = _task_backup_reference(record)
+        if reference is None or reference[0].lower() != vm_id.lower():
+            continue
+        if _task_output_is_registered(task_id):
+            # The restore point records it; only the session's note of it was left behind.
+            forget_task_backup_reference(task_id)
+            continue
+        pending.append((task_id, reference[1]))
     return pending
 
 

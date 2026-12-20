@@ -269,6 +269,17 @@ def _last_known_guest_os(hypervisor_id: str, vm_id: str) -> str:
     return str(payload.get("guest_os") or "")
 
 
+def _known_vm_counts(hypervisor_id: str) -> dict[str, int]:
+    """How many VMs each node had at the inventory's last scan, by node name in lower case."""
+    counts: dict[str, int] = {}
+    for (resource_type, _external_id), resource in RESOURCES_BY_HV.get(hypervisor_id, {}).items():
+        payload = resource.get("payload") if isinstance(resource, dict) else None
+        if resource_type == "virtual_machine" and isinstance(payload, dict) and payload.get("host_name"):
+            node = str(payload["host_name"]).lower()
+            counts[node] = counts.get(node, 0) + 1
+    return counts
+
+
 def build_hyperv_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
     metadata = hv.get("metadata", {})
     credentials = metadata.get("credentials", {})
@@ -280,7 +291,7 @@ def build_hyperv_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
         raise ValueError("Saved Hyper-V registration is missing host or credentials")
 
     from ..plugins.hyperv import HyperVNode
-    from ..plugins.hyperv.hyperv import node_options, protocol_recorder
+    from ..plugins.hyperv.hyperv import node_options, protocol_recorder, record_kerberos_names
 
     started = time.monotonic()
     discovery_logger.info("Hyper-V discovery of inventory %s (%s) started", hv.get("name"), host)
@@ -292,9 +303,18 @@ def build_hyperv_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
             on_protocol_detected=protocol_recorder(str(hv.get("id") or "")),
             **node_options(metadata),
         ) as node:
+            node.known_vm_counts = _known_vm_counts(str(hv.get("id") or ""))
             inventory = node.get_inventory()
             hosts = node.list_hosts()
             cluster_name = node.cluster_name
+            try:
+                record_kerberos_names(str(hv.get("id") or ""), node.learn_kerberos_names())
+            except Exception as exc:
+                discovery_logger.warning(
+                    "Hyper-V inventory %s: could not learn what Kerberos needs, so what is known stays: %s",
+                    hv.get("name"),
+                    exc,
+                )
     except Exception as exc:
         discovery_logger.warning(
             "Hyper-V discovery of inventory %s (%s) failed after %.1fs: %s",

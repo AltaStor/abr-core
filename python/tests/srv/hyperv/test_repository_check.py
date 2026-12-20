@@ -44,6 +44,12 @@ class FakeNode:
     def ensure_disk_tool(self, node):
         return r"C:\Program Files\AltaStor\abr-vhdx-tool.exe"
 
+    def take_host_notices(self, node):
+        return list(getattr(self, "host_notices", []))
+
+    def disk_volumes(self, vm_id):
+        return []
+
     def run_disk_tool(self, node, args, *, env=None, on_progress=None, should_cancel=None, timeout=None):
         self.calls.append(("run_disk_tool", node, list(args), dict(env or {})))
         return self.info_run

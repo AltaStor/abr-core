@@ -39,6 +39,7 @@ from ...core.storage_tool import (
     RETENTION_TILL_OPTION,
     chain_read_args,
     disk_tool_storage_args,
+    extract_s3_config,
     is_s3_repository,
 )
 
@@ -48,6 +49,8 @@ HOST_ARCHITECTURE = "x64"
 DEFAULT_REMOTE_TOOL_PATH = r"C:\Program Files\AltaStor\abr-vhdx-tool.exe"
 DEFAULT_REMOTE_WORK_DIR = r"C:\ProgramData\AltaStor\abr-hyperv"
 
+EC2_METADATA_DISABLED = "AWS_EC2_METADATA_DISABLED"
+
 HYPERV_REPOSITORY_MESSAGE = (
     "Hyper-V disks are written and read by abr-vhdx-tool on the Hyper-V host, which reaches S3 "
     "and SMB repositories only, not a folder of the appliance. Use an S3 repository, or an SMB "
@@ -55,6 +58,7 @@ HYPERV_REPOSITORY_MESSAGE = (
 )
 
 _PROGRESS_LINE = re.compile(r"^\s*(\d{1,3})%\s*$")
+_ALLOCATION_LINE = re.compile(r"^Allocating '.*': (\d{1,3})% done$")
 # What the tool says when it cannot take an incremental against the given RCT
 # id (vhdx_disk.cpp, collectChanges). It refuses before anything is written,
 # so the run can start over as a full backup.
@@ -103,6 +107,13 @@ def file_sha256(path: Path) -> str:
 
 _tool_mentions: dict[tuple[str, int, int, str], bool] = {}
 _RESTORES_CHAINS_TEXT = "restore takes either --name or --source-names"
+_STDIN_ACCESS_KEY_TEXT = "source-access-key="
+_BLOCK_SIZE_TEXT = "--block-size BYTES"
+_FIXED_DISK_TEXT = "Create the target as a fixed disk"
+
+# The block sizes a VHDX can have: a power of two in this range.
+VHDX_MIN_BLOCK_SIZE = 1 << 20
+VHDX_MAX_BLOCK_SIZE = 256 << 20
 
 
 def _local_tool_mentions(text: str) -> bool:
@@ -131,6 +142,43 @@ def supports_retention_till() -> bool:
 
 def restores_chains() -> bool:
     return _local_tool_mentions(_RESTORES_CHAINS_TEXT)
+
+
+def takes_access_keys_on_stdin() -> bool:
+    """Whether the tool this server deploys reads the S3 access keys from its standard input."""
+    return _local_tool_mentions(_STDIN_ACCESS_KEY_TEXT)
+
+
+def takes_block_size() -> bool:
+    """Whether the tool this server deploys gives a disk it creates a block size."""
+    return _local_tool_mentions(_BLOCK_SIZE_TEXT)
+
+
+def creates_fixed_disks() -> bool:
+    """Whether the tool this server deploys can create its restore target as a fixed disk."""
+    return _local_tool_mentions(_FIXED_DISK_TEXT)
+
+
+def vhdx_block_size(value: Any) -> int:
+    """The block size to give a new VHDX: the source disk's when a VHDX can have it, else 0 for the default."""
+    try:
+        size = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    valid = VHDX_MIN_BLOCK_SIZE <= size <= VHDX_MAX_BLOCK_SIZE and size & (size - 1) == 0
+    return size if valid else 0
+
+
+def created_disk_layout(provisioning: str, block_size: Any) -> tuple[list[str], bool]:
+    """How the tool lays out a disk that a restore creates: its options, and whether the disk needs converting after.
+
+    A fixed disk is created as one when the tool can do that. With an older tool it is restored as a dynamic disk
+    and converted on the host. A dynamic disk gets the block size of its source, so that it takes no more room.
+    """
+    if provisioning == "fixed":
+        return (["--fixed"], False) if creates_fixed_disks() else ([], True)
+    size = vhdx_block_size(block_size) if takes_block_size() else 0
+    return (["--block-size", str(size)] if size else []), False
 
 
 def chain_read_invocation(repository: dict[str, Any]) -> list[str]:
@@ -284,12 +332,31 @@ def storage_invocation(
     ensure_hyperv_repository(repository)
     if not is_s3_repository(repository):
         return _share_invocation(repository, abr_path=abr_path, create_folder=create_folder)
-    return disk_tool_storage_args(repository, abr_path=abr_path, create_folder=create_folder), {}
+    return disk_tool_storage_args(repository, abr_path=abr_path, create_folder=create_folder), _s3_environment(repository)
+
+
+def _s3_environment(repository: dict[str, Any]) -> dict[str, str]:
+    """What the tool's S3 client needs set on a host.
+
+    The client asks the EC2 instance metadata service for a region and credentials when it starts.
+    A Hyper-V host has no such service, and the connection attempt takes 21 s to give up, in every run of the tool.
+    A repository with keys of its own needs nothing from that service, so the question is switched off.
+    """
+    config = extract_s3_config(repository)
+    if config.get("access_key") and config.get("secret_key"):
+        return {EC2_METADATA_DISABLED: "true"}
+    return {}
 
 
 def progress_percent(line: str) -> int | None:
     match = _PROGRESS_LINE.match(line)
     return int(match.group(1)) if match else None
+
+
+def allocation_percent(line: str) -> int | None:
+    """How far Windows is with filling a new fixed disk with zeros, from the line the tool prints meanwhile."""
+    match = _ALLOCATION_LINE.match(line.strip())
+    return min(100, int(match.group(1))) if match else None
 
 
 def parse_result(lines: Iterable[str]) -> dict[str, Any] | None:

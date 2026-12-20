@@ -9,7 +9,9 @@ import unittest
 from unittest.mock import patch
 
 from python.srv.plugins.hyperv import hyperv, vhdx_tool
-from python.srv.plugins.hyperv.hyperv import HyperVNode
+from python.srv.plugins.hyperv.hyperv import HyperVError, HyperVNode
+
+SCRIPTS = pathlib.Path(vhdx_tool.__file__).resolve().parent / "scripts"
 
 
 class _Client:
@@ -21,21 +23,38 @@ class _Client:
 
 
 class _Host:
-    def __init__(self, folders: dict[str, dict[str, str]] | None = None) -> None:
+    def __init__(self, folders: dict[str, dict[str, str]] | None = None, **work_folder: list[str]) -> None:
         self.folders = folders or {}
+        self.work_folder = work_folder
         self.calls: list[tuple[str, dict, bool]] = []
+        self.libraries: list[tuple[str, ...]] = []
 
-    def run_script(self, name, args, node=None, *, depth=6, inline=False):
+    def run_script(self, name, args, node=None, *, depth=6, inline=False, libraries=()):
         self.calls.append((name, args, inline))
+        self.libraries.append(tuple(libraries))
         if name == "bundle_check.ps1":
+            checked = {key: self.work_folder.get(key, []) for key in ("unsafe", "repaired", "removed")}
+            if checked["unsafe"]:
+                return [checked]
             present = self.folders.get(args["folder"], {})
-            mismatched = [f["name"] for f in args["expected"] if present.get(f["name"]) != f["sha256"]]
-            return [{"exists": args["folder"] in self.folders, "complete": not mismatched, "mismatched": mismatched}]
+            expected = {f["name"]: f["sha256"] for f in args["expected"]}
+            mismatched = [name for name, digest in expected.items() if present.get(name) != digest]
+            unexpected = [name for name in present if name not in expected]
+            return [
+                {
+                    **checked,
+                    "exists": args["folder"] in self.folders,
+                    "complete": not mismatched and not unexpected,
+                    "mismatched": mismatched,
+                    "unexpected": unexpected,
+                    "foreign": [],
+                }
+            ]
         if name == "stage_bundle.ps1":
             return [{"staging": args["staging"], "written": len(args["files"])}]
         if name == "finalize_bundle.ps1":
             self.folders[args["folder"]] = {f["name"]: f["sha256"] for f in args["expected"]}
-            return [{"status": "deployed", "folder": args["folder"]}]
+            return [{"status": "deployed", "folder": args["folder"], "removed": self.work_folder.get("unused", [])}]
         if name == "tool_info.ps1":
             return [{"exists": True, "sha256": "x", "version": "1.0"}]
         return []
@@ -128,6 +147,82 @@ class HostBundleTests(unittest.TestCase):
         self.assertEqual(host.names(), ["bundle_check.ps1", "stage_bundle.ps1", "finalize_bundle.ps1"])
         self.assertEqual(len(client.copied), 1)
 
+    def test_the_work_folder_is_checked_with_the_bundle_by_scripts_sent_whole(self) -> None:
+        host = _Host()
+        node, _client = self._node(host)
+
+        node.ensure_host_bundle("hv01")
+
+        self.assertEqual(host.calls[0][1]["work_folder"], r"C:\work")
+        self.assertEqual(set(host.libraries), {("work_folder.ps1",)})
+        self.assertTrue(all(inline for _name, _args, inline in host.calls))
+
+    def test_a_work_folder_another_account_can_replace_is_refused_before_anything_is_uploaded_or_run(self) -> None:
+        host = _Host(unsafe=[r"C:\work is a link or a junction, not a folder"])
+        node, client = self._node(host)
+
+        with self.assertRaises(HyperVError) as raised:
+            node.ensure_disk_tool("hv01")
+
+        self.assertIn(r"C:\work, cannot be trusted: C:\work is a link or a junction, not a folder", str(raised.exception))
+        self.assertIn("ALTASTOR_HYPERV_WORK_DIR", str(raised.exception))
+        self.assertEqual(host.names(), ["bundle_check.ps1"])
+        self.assertEqual(client.copied, [])
+        self.assertIsNone(node._bundle_folder("hv01"))
+
+    def test_a_work_folder_that_had_to_be_closed_is_told_once(self) -> None:
+        host = _Host(
+            repaired=[r"C:\work was open to other accounts (it inherited its permissions) and is closed now"],
+            removed=[r"C:\work\x\VERSION.dll"],
+        )
+        node, _client = self._node(host)
+
+        with self.assertLogs(hyperv.logger, level="WARNING"):
+            node.ensure_host_bundle("hv01")
+
+        notices = node.take_host_notices("hv01")
+        self.assertEqual(len(notices), 2)
+        self.assertIn(r"Hyper-V node hv01: C:\work was open to other accounts", notices[0])
+        self.assertIn(r"removed 1 file(s) and folder(s) that other accounts had put", notices[1])
+        self.assertIn(r"C:\work\x\VERSION.dll", notices[1])
+        self.assertEqual(node.take_host_notices("hv01"), [])
+
+    def test_a_bundle_that_holds_a_file_of_no_bundle_is_replaced_and_told(self) -> None:
+        bundle = vhdx_tool.host_bundle(self.scripts)
+        folder = bundle.folder(r"C:\work")
+        files = {name: digest for name, _path, digest in bundle.files}
+        host = _Host({folder: {**files, "VERSION.dll": "0" * 64}})
+        node, client = self._node(host)
+
+        with self.assertLogs(hyperv.logger, level="WARNING"):
+            node.ensure_host_bundle("hv01")
+
+        self.assertEqual(host.names(), ["bundle_check.ps1", "stage_bundle.ps1", "finalize_bundle.ps1"])
+        self.assertEqual(len(client.copied), 1)
+        self.assertEqual(host.folders[folder], files)
+        (notice,) = node.take_host_notices("hv01")
+        self.assertIn("held files that do not belong to it (VERSION.dll); it is replaced with a fresh copy", notice)
+
+    def test_a_new_bundle_asks_the_host_to_drop_the_folders_not_used_for_the_set_days(self) -> None:
+        host = _Host(unused=["a" * 64, "b" * 64])
+        node, _client = self._node(host)
+
+        with self.assertLogs(hyperv.logger, level="INFO") as logs:
+            node.ensure_host_bundle("hv01")
+
+        self.assertEqual(host.calls[2][1]["keep_days"], 30)
+        removal = [line for line in logs.output if "removed 2 folder(s) of other builds" in line]
+        self.assertTrue(removal and "not used for 30 days" in removal[0])
+
+    def test_the_days_an_unused_folder_stays_are_a_setting_and_zero_keeps_all(self) -> None:
+        host = _Host()
+        node, _client = self._node(host)
+
+        with patch.dict("os.environ", {"ALTASTOR_HYPERV_BUNDLE_KEEP_DAYS": "0"}):
+            node.ensure_host_bundle("hv01")
+
+        self.assertEqual(host.calls[2][1]["keep_days"], 0)
+
     def test_another_version_goes_to_its_own_folder_and_leaves_the_first_alone(self) -> None:
         host = _Host()
         node, _client = self._node(host)
@@ -192,6 +287,59 @@ class ScriptSourceTests(unittest.TestCase):
         node = HyperVNode("hv.local", "CORP\\svc", "secret")
         node._bundles["hv01"] = r"C:\work\abc"
         self.assertNotIn("ReadAllText", self._sent(node, inline=True))
+
+    def test_a_library_is_sent_between_the_common_functions_and_the_script(self) -> None:
+        node = HyperVNode("hv.local", "CORP\\svc", "secret")
+        sent = self._sent(node, inline=True, libraries=("work_folder.ps1",))
+        parts = ("function Get-AbrVm", "function Protect-AbrWorkFolder", "Get-FileHash -LiteralPath $path")
+        common, library, script = (sent.index(text) for text in parts)
+        self.assertLess(common, library)
+        self.assertLess(library, script)
+
+
+class WorkFolderScriptTests(unittest.TestCase):
+    def _script(self, name: str) -> str:
+        return (SCRIPTS / name).read_text(encoding="utf-8")
+
+    def test_the_work_folder_is_left_to_system_and_the_administrators_with_inheritance_off(self) -> None:
+        library = self._script("work_folder.ps1")
+        self.assertIn("$sealed.SetAccessRuleProtection($true, $false)", library)
+        self.assertIn("foreach ($sid in $AbrSystemSid, $AbrAdministratorsSid)", library)
+        self.assertIn("$sealed.SetOwner((New-Object Security.Principal.SecurityIdentifier $AbrAdministratorsSid))", library)
+
+    def test_the_bundle_check_closes_the_work_folder_before_it_looks_at_the_bundle(self) -> None:
+        check = self._script("bundle_check.ps1")
+        self.assertLess(check.index("Protect-AbrWorkFolder"), check.index("Get-AbrBundleState"))
+        self.assertLess(check.index("if ($work.unsafe.Count)"), check.index("Get-AbrBundleState"))
+
+    def test_no_bundle_script_removes_a_folder_in_a_way_that_follows_links(self) -> None:
+        for name in ("work_folder.ps1", "bundle_check.ps1", "stage_bundle.ps1", "finalize_bundle.ps1"):
+            with self.subTest(name=name):
+                script = self._script(name)
+                self.assertNotIn("-Recurse", script)
+                self.assertNotIn("Remove-Item", script)
+
+    def test_a_staged_bundle_is_checked_as_strictly_as_one_in_place(self) -> None:
+        finalize = self._script("finalize_bundle.ps1")
+        self.assertIn("Test-AbrBundleComplete (Get-AbrBundleState $Dir @($AbrArgs.expected))", finalize)
+
+    def test_a_bundle_in_use_is_marked_and_a_new_one_drops_the_long_unused(self) -> None:
+        names = ("bundle_check.ps1", "finalize_bundle.ps1", "work_folder.ps1")
+        check, finalize, library = (self._script(name) for name in names)
+        self.assertIn("if ($complete) { Set-AbrBundleUsed $folder }", check)
+        self.assertLess(finalize.index("Set-AbrBundleUsed $folder"), finalize.index("Remove-AbrUnusedBundles"))
+        self.assertIn("[int]$AbrArgs.keep_days", finalize)
+        # A folder is renamed before it is removed, which fails while a file in it is open.
+        unused = library[library.index("function Remove-AbrUnusedBundles"):]
+        renamed = unused.index("[IO.Directory]::Move($entry.FullName, $doomed)")
+        self.assertLess(renamed, unused.index("Remove-AbrTree $doomed"))
+        self.assertIn("$Days -le 0", unused)
+        self.assertIn("Name='abr-vhdx-tool.exe'", unused)
+
+    def test_the_scripts_stay_ascii_for_windows_powershell(self) -> None:
+        for path in sorted(SCRIPTS.glob("*.ps1")):
+            with self.subTest(name=path.name):
+                path.read_bytes().decode("ascii")
 
 
 if __name__ == "__main__":

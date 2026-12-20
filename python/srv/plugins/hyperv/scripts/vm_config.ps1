@@ -58,6 +58,8 @@ $adapters = @(Get-VMNetworkAdapter -VM $vm | ForEach-Object {
         legacy = [bool]$_.IsLegacy
         vlan_mode = if ($vlan) { [string]$vlan.OperationMode } else { '' }
         vlan_id = if ($vlan) { [int]$vlan.AccessVlanId } else { 0 }
+        vlan = Get-AbrVlan $_
+        settings = Get-AbrAdapterSettings $_
     }
 })
 

@@ -40,8 +40,8 @@ class DiskPlacementTests(unittest.TestCase):
 
 
 
-def planned(datastore: str, needed: int = 10, written: int = 4, provisioning: str = "dynamic") -> dict:
-    return {"datastore": datastore, "needed_bytes": needed, "written_bytes": written, "provisioning": provisioning}
+def planned(datastore: str, needed: int = 10, written: int = 4, converted: bool = False) -> dict:
+    return {"datastore": datastore, "needed_bytes": needed, "written_bytes": written, "converted": converted}
 
 
 class VmConfigurationVolumeTests(unittest.TestCase):
@@ -56,9 +56,17 @@ class VmConfigurationVolumeTests(unittest.TestCase):
         self.assertEqual(hyperv_restore.vm_config_datastore("", []), "")
 
     def test_the_configuration_volume_is_checked_even_when_every_disk_goes_elsewhere(self) -> None:
-        needs = hyperv_restore.storage_needs([planned("C:"), planned("C:", provisioning="fixed")], "Z:")
+        needs = hyperv_restore.storage_needs([planned("C:"), planned("C:", converted=True)], "Z:")
 
         self.assertEqual(needs, {"C:": 10 + 10 + 4, "Z:": 0})
+
+    def test_only_a_disk_that_is_converted_needs_room_for_two_files(self) -> None:
+        fixed_directly = planned("D:", needed=100, written=30)
+        fixed_by_conversion = planned("E:", needed=100, written=30, converted=True)
+
+        needs = hyperv_restore.storage_needs([fixed_directly, fixed_by_conversion], "")
+
+        self.assertEqual(needs, {"D:": 100, "E:": 130})
 
     def test_a_configuration_volume_that_also_takes_disks_is_counted_once(self) -> None:
         self.assertEqual(hyperv_restore.storage_needs([planned("D:")], "d:"), {"D:": 10})
@@ -90,6 +98,7 @@ class InPlaceAdapterRestoreTests(unittest.TestCase):
                 "mac": "00155D0A0B0C",
                 "dynamic_mac": False,
                 "legacy": False,
+                "settings": {"mac_spoofing": "On"},
             },
             {"label": "nic2", "network": "Isolated", "vlan_mode": "Access", "vlan_id": 9, "mac": "000000000000", "dynamic_mac": True},
         ]
@@ -125,8 +134,8 @@ class InPlaceAdapterRestoreTests(unittest.TestCase):
                         {
                             "label": "Network Adapter",
                             "switch": "Management",
-                            "vlan_mode": "Untagged",
-                            "vlan_id": 0,
+                            "vlan": {"mode": "Untagged"},
+                            "settings": {"mac_spoofing": "On"},
                             "adapter_id": "F48CCA05-161D-499E-8C8A-ACC26AB3D0E3",
                             "mac": "00155D0A0B0C",
                             "dynamic_mac": False,
@@ -135,8 +144,8 @@ class InPlaceAdapterRestoreTests(unittest.TestCase):
                         {
                             "label": "nic2",
                             "switch": "Isolated",
-                            "vlan_mode": "Access",
-                            "vlan_id": 9,
+                            "vlan": {"mode": "Access", "id": 9},
+                            "settings": {},
                             "adapter_id": "",
                             "mac": "000000000000",
                             "dynamic_mac": True,
@@ -150,8 +159,8 @@ class InPlaceAdapterRestoreTests(unittest.TestCase):
     def test_removed_recreated_and_reconnected_adapters_are_each_logged(self) -> None:
         rows = [
             {"label": "Network Adapter", "status": "removed", "previous": "vs-b", "switch": ""},
-            {"label": "Network Adapter", "status": "created", "previous": "", "switch": "Management", "vlan_changed": False},
-            {"label": "nic2", "status": "reconnected", "previous": "", "switch": "Isolated", "vlan_changed": True, "previous_vlan": "VLAN 5"},
+            {"label": "Network Adapter", "status": "created", "previous": "", "switch": "Management", "previous_vlan": {}},
+            {"label": "nic2", "status": "reconnected", "previous": "", "switch": "Isolated", "previous_vlan": {"mode": "Access", "id": 5}},
         ]
 
         _, notes, warnings = self._run(rows=rows)

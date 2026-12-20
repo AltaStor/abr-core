@@ -29,7 +29,7 @@ from python.srv.core.storage_tool import (
     is_s3_repository,
 )
 from python.srv.core.utils import utc_now
-from python.srv.services import audit_service, clock_guard, deleted_backups
+from python.srv.services import audit_service, catalog_events, clock_guard, deleted_backups
 from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.engine import (
     backup_tree,
@@ -750,6 +750,8 @@ def delete_backup_chain(
 
     kept_points = len(retained_points) + len(refused_points) + len(kept_for_chain)
     pending_points = retained_points + refused_points + kept_for_chain
+    # A Hyper-V VM may still hold the reference point of the newest backup that went with the chain.
+    catalog_events.protection_changed(str(points[0].get("inventory_id") or ""))
     delete_after = _mark_for_deletion(pending_points) if retained_points or refused_points else None
     _emit(100, f"Deleted {total_points - kept_points} of {total_points} restore point(s)")
     immutable_points = len(retained_points)

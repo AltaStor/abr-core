@@ -2,6 +2,7 @@
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 
 import base64
+import copy
 import functools
 import ipaddress
 import json
@@ -22,9 +23,14 @@ from ...core.credential_encryption import StoredCredentialUnreadable, is_encrypt
 from ...core.mongo_db_wrapper import HYPERVISORS, JOBS, catalog_records, update_hypervisor_fields
 from ...core.server_defaults import env_int
 from ...core.share_accounts import hosts_account, missing_hosts_account
-from ...core.storage_tool import mask_secret_values, redact_disk_tool_command, split_disk_tool_secrets
+from ...core.storage_tool import (
+    STDIN_KEYS_FLAG,
+    mask_secret_values,
+    redact_disk_tool_command,
+    split_disk_tool_secrets,
+)
 from ..hypervisor import Hypervisor, ProgressCallback, guest_ip_address
-from . import vhdx_tool
+from . import kerberos, vhdx_tool
 
 logger = logging.getLogger(__name__)
 
@@ -32,25 +38,38 @@ HTTPS_PORT = 5986
 HTTP_PORT = 5985
 TOOL_SECRET_PARAMETERS = {
     "key": "Key",
+    "access-key": "AccessKey",
     "secret-key": "SecretKey",
     "source-key": "SourceKey",
+    "source-access-key": "SourceAccessKey",
     "source-secret-key": "SourceSecretKey",
 }
+# The S3 access keys are no secret by themselves, but they are half of the credentials.
+# A host's process auditing records command lines, so they reach the tool on its standard input too.
+TOOL_ACCESS_KEY_OPTIONS = {"--access-key": "access-key", "--source-access-key": "source-access-key"}
 WINRM_PORTS = {"https": HTTPS_PORT, "http": HTTP_PORT}
 DEFAULT_WINRM_PROTOCOL = "https"
 PROBE_TIMEOUT_SECONDS = 5
 OPERATION_TIMEOUT_SECONDS = 120
 READ_TIMEOUT_SECONDS = 180
 NODE_SNAPSHOT_TIMEOUT_SECONDS = 90
+# Each VM a node had at the inventory's last scan gives its listing this much more time.
+NODE_SNAPSHOT_SECONDS_PER_VM = 2
 RECONNECT_PAUSE_SECONDS = 10
 CONNECTION_ERRORS = (requests.ConnectionError, requests.Timeout)
 SCRIPT_DIR = Path(__file__).resolve().parent / "scripts"
-_LOGGED_CONNECTIONS: set[tuple[str, int, str, str]] = set()
+WORK_FOLDER_LIBRARY = "work_folder.ps1"
+# The functions a script calls besides those of common.ps1, by the script's name.
+SCRIPT_LIBRARIES = {
+    name: ("adapter_settings.ps1",) for name in ("vm_config.ps1", "create_vm.ps1", "restore_adapters.ps1")
+}
+NOTICE_NAMES_SHOWN = 5
+_LOGGED_CONNECTIONS: set[tuple[str, int, str, str, str]] = set()
 _LOGGED_CONNECTIONS_LOCK = threading.Lock()
 
 
-def connection_log_level(host: str, port: int, protocol: str, user: str) -> int:
-    key = (str(host).lower(), int(port), str(protocol).lower(), str(user).lower())
+def connection_log_level(host: str, port: int, protocol: str, user: str, signed_in_with: str = "") -> int:
+    key = (str(host).lower(), int(port), str(protocol).lower(), str(user).lower(), signed_in_with)
     with _LOGGED_CONNECTIONS_LOCK:
         if key in _LOGGED_CONNECTIONS:
             return logging.DEBUG
@@ -201,9 +220,92 @@ def _certificate_reason(exc: BaseException) -> str:
     return match.group(1).strip().rstrip(".") if match else "certificate verify failed"
 
 
+def first_line(exc: BaseException | None) -> str:
+    text = str(exc or "").strip()
+    return text.splitlines()[0] if text else type(exc).__name__
+
+
 def _answers_without_tls(exc: BaseException) -> bool:
     text = str(exc).lower()
     return "wrong_version_number" in text or "wrong version number" in text or "record layer failure" in text
+
+
+def _named(items: List[str]) -> str:
+    shown = ", ".join(items[:NOTICE_NAMES_SHOWN])
+    return shown if len(items) <= NOTICE_NAMES_SHOWN else f"{shown} and {len(items) - NOTICE_NAMES_SHOWN} more"
+
+
+def unsafe_work_folder_message(node: str, work_folder: str, reasons: List[str]) -> str:
+    return (
+        f"The folder for AltaStor's files on Hyper-V node {node}, {work_folder}, cannot be trusted: {'; '.join(reasons)}. "
+        "The tool and the scripts in it run as the inventory account, so nothing is run from it. Leave that folder and "
+        "the folders above it to the administrators of the node alone, or set ALTASTOR_HYPERV_WORK_DIR on this server "
+        "to a folder that only they can change"
+    )
+
+
+def work_folder_notices(node: str, folder: str, state: Dict[str, Any]) -> List[str]:
+    """What the check of a node's work folder changed or found, in words for a session."""
+    notices = [f"Hyper-V node {node}: {item}" for item in state.get("repaired") or []]
+    removed = [str(item) for item in state.get("removed") or []]
+    if removed:
+        notices.append(
+            f"Hyper-V node {node}: removed {len(removed)} file(s) and folder(s) that other accounts had put into the "
+            f"folder for AltaStor's files ({_named(removed)})"
+        )
+    unexpected = [str(item) for item in state.get("unexpected") or []]
+    foreign = [str(item) for item in state.get("foreign") or []]
+    if unexpected or foreign:
+        found = []
+        if unexpected:
+            found.append(f"files that do not belong to it ({_named(unexpected)})")
+        if foreign:
+            found.append(f"files of another owner ({_named(foreign)})")
+        notices.append(f"Hyper-V node {node}: {folder} held {' and '.join(found)}; it is replaced with a fresh copy")
+    return notices
+
+
+def _bundle_difference(state: Dict[str, Any]) -> str:
+    if state.get("unexpected") or state.get("foreign"):
+        return "it holds files that are not this appliance's"
+    return "some differ there"
+
+
+def recorded_mac(adapter: Dict[str, Any]) -> str:
+    """The MAC address a backup recorded for an adapter, as twelve hex digits; empty when it has none.
+
+    An adapter with a dynamic address that never ran has only zeros.
+    """
+    mac = re.sub(r"[^0-9A-Fa-f]", "", str(adapter.get("mac") or "")).upper()
+    return mac if len(mac) == 12 and mac != "000000000000" else ""
+
+
+def recorded_vlan(adapter: Dict[str, Any]) -> Dict[str, Any]:
+    """The VLAN a backup recorded for an adapter; empty when it did not record enough to set it."""
+    vlan = adapter.get("vlan")
+    if isinstance(vlan, dict) and vlan.get("mode"):
+        return dict(vlan)
+    # Older restore points name the mode, and the VLAN of an access adapter alone.
+    mode = str(adapter.get("vlan_mode") or "")
+    if mode == "Access":
+        return {"mode": mode, "id": int(adapter.get("vlan_id") or 0)}
+    return {"mode": mode} if mode == "Untagged" else {}
+
+
+def vlan_text(vlan: Dict[str, Any]) -> str:
+    mode = str(vlan.get("mode") or "")
+    if mode == "Access":
+        return f"VLAN {vlan.get('id')}"
+    if mode == "Trunk":
+        return f"a trunk of VLANs {vlan.get('allowed') or 'none'} with native VLAN {vlan.get('native_id')}"
+    if mode in ("Isolated", "Community", "Promiscuous"):
+        return f"private VLAN {vlan.get('primary_id')} ({mode.lower()}, secondary {vlan.get('secondary') or 'none'})"
+    return "untagged"
+
+
+def recorded_adapter_settings(adapter: Dict[str, Any]) -> Dict[str, Any]:
+    settings = adapter.get("settings")
+    return dict(settings) if isinstance(settings, dict) else {}
 
 
 def tool_location(args: List[str]) -> str:
@@ -212,6 +314,25 @@ def tool_location(args: List[str]) -> str:
             position = args.index(flag) + 1
             return str(args[position]) if position < len(args) else ""
     return ""
+
+
+def split_access_keys(command: List[str]) -> Tuple[List[str], List[Tuple[str, str]]]:
+    """Take the S3 access keys out of a tool command, for a tool that reads them from its standard input."""
+    argv: List[str] = []
+    keys: List[Tuple[str, str]] = []
+    index = 0
+    while index < len(command):
+        name = TOOL_ACCESS_KEY_OPTIONS.get(command[index])
+        value = str(command[index + 1]) if name and index + 1 < len(command) else ""
+        if not value or "\n" in value or "\r" in value:
+            argv.append(command[index])
+            index += 1
+            continue
+        keys.append((name, value))
+        index += 2
+    if keys and STDIN_KEYS_FLAG not in argv:
+        argv.append(STDIN_KEYS_FLAG)
+    return argv, keys
 
 
 def _stop_pipeline(shell: Any, node: str) -> None:
@@ -231,6 +352,10 @@ def reconnect_seconds() -> int:
     return env_int("ALTASTOR_HYPERV_RECONNECT_SECONDS")
 
 
+def bundle_keep_days() -> int:
+    return env_int("ALTASTOR_HYPERV_BUNDLE_KEEP_DAYS", minimum=0)
+
+
 def winrm_protocol(value: Any) -> str | None:
     protocol = str(value or "").strip().lower()
     if not protocol:
@@ -248,6 +373,7 @@ def node_options(metadata: dict[str, Any]) -> dict[str, Any]:
         "port": int(port) if port and explicit else None,
         "verify_ssl": bool(metadata.get("verify_ssl", False)),
         "protocol": protocol,
+        "kerberos_names": dict(metadata.get("kerberos") or {}),
     }
 
 
@@ -280,6 +406,18 @@ def record_detected_protocol(hypervisor_id: str, protocol: str) -> None:
     log_detected_protocol(str(current.get("name") or hypervisor_id), protocol)
 
 
+def record_kerberos_names(hypervisor_id: str, names: dict[str, Any]) -> None:
+    """Keep with an inventory what its hosts said Kerberos needs; an answer that changes nothing is not written."""
+    current = HYPERVISORS.get(hypervisor_id)
+    if not isinstance(current, dict):
+        return
+    metadata = current.get("metadata") if isinstance(current.get("metadata"), dict) else {}
+    if dict(metadata.get("kerberos") or {}) == names:
+        return
+    update_hypervisor_fields(hypervisor_id, {"metadata": {**metadata, "kerberos": names}})
+    kerberos.forget_failures()
+
+
 def log_detected_protocol(name: str, protocol: str) -> None:
     if protocol == "http":
         logger.warning(
@@ -301,6 +439,7 @@ class HyperVNode(Hypervisor):
         verify_ssl: bool = False,
         protocol: str | None = None,
         on_protocol_detected: Callable[[str], None] | None = None,
+        kerberos_names: Dict[str, Any] | None = None,
     ) -> None:
         self.host = str(host or "").strip()
         self.user = str(user or "")
@@ -309,12 +448,15 @@ class HyperVNode(Hypervisor):
         self.verify_ssl = bool(verify_ssl)
         self.protocol = winrm_protocol(protocol)
         self._on_protocol_detected = on_protocol_detected
+        # What Kerberos needs to know of the hosts and the account, as the last scan learned it (kerberos.py).
+        self.kerberos_names: Dict[str, Any] = dict(kerberos_names or {})
         self._client: Any = None
         self._clients: Dict[str, Any] = {}
         self._resolved_port: int | None = None
         self._cluster_name: str | None = None
         self._nodes: List[str] = []
         self._node_addresses: Dict[str, List[str]] = {}
+        self._node_dns_names: Dict[str, str] = {}
         self._owners: Dict[str, str] = {}
         self._snapshots: Dict[str, Dict[str, Any]] = {}
         self._shared_stores: List[Dict[str, Any]] = []
@@ -323,7 +465,10 @@ class HyperVNode(Hypervisor):
         self._vm_states: Dict[str, Dict[str, Any]] = {}
         self._tool_paths: Dict[str, str] = {}
         self._bundles: Dict[str, str] = {}
+        self._host_notices: Dict[str, List[str]] = {}
         self._lock = threading.Lock()
+        # How many VMs each node had at the inventory's last scan, by node name in lower case.
+        self.known_vm_counts: Dict[str, int] = {}
 
     def connect(self) -> None:
         if self._client is not None:
@@ -341,11 +486,35 @@ class HyperVNode(Hypervisor):
         with self._lock:
             self._bundles.clear()
             self._tool_paths.clear()
+            self._host_notices.clear()
         self._snapshots.clear()
         self._vm_nodes.clear()
         self._vm_states.clear()
         self._nodes = []
         self._client = None
+
+    def lane(self) -> "HyperVNode":
+        """A connection beside this one, for a tool run at the same time as others.
+
+        The messages of a connection are sealed with sequence numbers of its own, so runs at once cannot share a client.
+        The lane shares what this connection learned of the cluster, its nodes, the tools and the work folders.
+        """
+        other = copy.copy(self)
+        other._client = None
+        other._clients = {}
+        other.connect()
+        return other
+
+    def release(self) -> None:
+        """Close the WinRM clients of a lane and keep what it learned, which other connections share."""
+        clients = {id(client): client for client in [self._client, *self._clients.values()] if client is not None}
+        self._clients = {}
+        self._client = None
+        for client in clients.values():
+            try:
+                client.close()
+            except Exception as exc:
+                logger.debug("Could not close a WinRM client: %s", exc)
 
     @property
     def cluster_name(self) -> str | None:
@@ -393,23 +562,24 @@ class HyperVNode(Hypervisor):
         missing = [node for node in self._nodes if node.lower() not in self._snapshots]
         if not missing:
             return
+        limit = self._snapshot_limit(missing)
         pool = ThreadPoolExecutor(max_workers=len(missing))
         futures = {pool.submit(self._node_snapshot, node): node for node in missing}
-        done, pending = wait(futures, timeout=NODE_SNAPSHOT_TIMEOUT_SECONDS)
+        done, pending = wait(futures, timeout=limit)
         pool.shutdown(wait=False, cancel_futures=True)
         for future in done:
             future.result()
         if pending and len(pending) == len(self._nodes):
             raise HyperVError(
-                f"No Hyper-V node of {self.host} listed its VMs within {NODE_SNAPSHOT_TIMEOUT_SECONDS}s "
+                f"No Hyper-V node of {self.host} listed its VMs within {limit:g}s "
                 f"({', '.join(sorted(futures[future] for future in pending))})"
             )
         for future in pending:
             node = futures[future]
             logger.warning(
-                "Hyper-V node %s did not list its VMs within %ds; treating it as unavailable for now",
+                "Hyper-V node %s did not list its VMs within %gs; treating it as unavailable for now",
                 node,
-                NODE_SNAPSHOT_TIMEOUT_SECONDS,
+                limit,
             )
             with self._lock:
                 self._snapshots.setdefault(
@@ -421,6 +591,11 @@ class HyperVNode(Hypervisor):
                         "network_adapters": [],
                     },
                 )
+
+    def _snapshot_limit(self, nodes: List[str]) -> float:
+        """How long the nodes may take to list their VMs: longer for a node that had more VMs at the last scan."""
+        most = max((int(self.known_vm_counts.get(node.lower()) or 0) for node in nodes), default=0)
+        return NODE_SNAPSHOT_TIMEOUT_SECONDS + NODE_SNAPSHOT_SECONDS_PER_VM * most
 
     def get_all_vms(self) -> List[Dict[str, Any]]:
         return self.get_inventory()["virtual_machines"]
@@ -573,7 +748,8 @@ class HyperVNode(Hypervisor):
     def _candidate_ports(self) -> List[int]:
         return [port for port, _ in self._candidates()]
 
-    def _build_client(self, host: str, port: int, protocol: str) -> Any:
+    def _build_client(self, host: str, port: int, protocol: str, *, principal: str = "", dns_name: str = "") -> Any:
+        """A WinRM client that signs in with Kerberos as principal to the host of that DNS name, else with NTLM."""
         if is_encrypted(self.password):
             raise StoredCredentialUnreadable(unreadable_credential_message(f"for Hyper-V host {self.host}"))
         try:
@@ -581,17 +757,61 @@ class HyperVNode(Hypervisor):
         except ModuleNotFoundError as exc:
             raise HyperVError("Hyper-V support requires pypsrp to be installed") from exc
 
+        sign_in = {"auth": "kerberos", "negotiate_hostname_override": dns_name} if principal else {"auth": "ntlm"}
         return Client(
             host,
-            username=self.user,
+            username=principal or self.user,
             password=self.password,
             port=port,
             ssl=protocol == "https",
             cert_validation=self.verify_ssl,
-            auth="ntlm",
             operation_timeout=OPERATION_TIMEOUT_SECONDS,
             read_timeout=READ_TIMEOUT_SECONDS,
+            **sign_in,
         )
+
+    def _sign_in(self, host: str, port: int, protocol: str) -> Tuple[Any, str]:
+        """A client that has signed in to a host, and with what: Kerberos when it can, else NTLM."""
+        client = self._sign_in_with_kerberos(host, port, protocol)
+        if client is not None:
+            return client, "Kerberos"
+        client = self._build_client(host, port, protocol)
+        client.execute_ps("$env:COMPUTERNAME")
+        return client, "NTLM"
+
+    def _sign_in_with_kerberos(self, host: str, port: int, protocol: str) -> Any:
+        principal = kerberos.principal_of(self.user, self.kerberos_names)
+        names = kerberos.host_names(host, self.kerberos_names) if principal else []
+        if not names or not kerberos.is_worth_trying(principal, host) or not kerberos.available():
+            return None
+
+        kerberos.prepare(self.kerberos_names)
+        failure: BaseException | None = None
+        for name in names:
+            client = self._build_client(host, port, protocol, principal=principal, dns_name=name)
+            try:
+                client.execute_ps("$env:COMPUTERNAME")
+                kerberos.keep_signed_in(client)
+                return client
+            except Exception as exc:
+                if not kerberos.is_sign_in_failure(exc):
+                    raise
+                refused = kerberos.refused_account(exc)
+                if refused:
+                    raise HyperVAuthError(host, self.user, refused) from exc
+                failure = exc
+                if not kerberos.is_another_host(exc):
+                    break
+
+        kerberos.remember_failure(principal, host, failure)
+        logger.warning(
+            "Could not sign in to Hyper-V host %s with Kerberos as %s, so NTLM is used for the next %d minutes: %s",
+            host,
+            principal,
+            kerberos.RETRY_AFTER_SECONDS // 60,
+            kerberos.failure_reason(failure),
+        )
+        return None
 
     def _open(self, host: str) -> Any:
         candidates = self._candidates()
@@ -608,35 +828,39 @@ class HyperVNode(Hypervisor):
 
         last_error: str = ""
         for port, protocol in reachable:
-            client = self._build_client(host, port, protocol)
             try:
-                client.execute_ps("$env:COMPUTERNAME")
+                client, signed_in_with = self._sign_in(host, port, protocol)
+            except HyperVAuthError as exc:
+                logger.warning("%s", exc)
+                raise
+            except StoredCredentialUnreadable:
+                raise
             except Exception as exc:
-                first_line = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+                reason = first_line(exc)
                 if _is_auth_failure(exc):
                     logger.warning(
                         "Hyper-V host %s rejected the credentials of %s on WinRM port %d: %s",
                         host,
                         self.user,
                         port,
-                        first_line,
+                        reason,
                     )
-                    raise HyperVAuthError(host, self.user, first_line) from exc
+                    raise HyperVAuthError(host, self.user, reason) from exc
                 if _is_permission_failure(exc):
                     logger.warning(
                         "Hyper-V host %s authenticated %s on WinRM port %d but refused the access it needs: %s",
                         host,
                         self.user,
                         port,
-                        first_line,
+                        reason,
                     )
-                    raise HyperVPermissionError(host, self.user, first_line) from exc
+                    raise HyperVPermissionError(host, self.user, reason) from exc
                 if configured == "https" and _is_certificate_failure(exc):
                     logger.warning(
                         "Hyper-V host %s offered a TLS certificate on WinRM port %d that was not trusted: %s",
                         host,
                         port,
-                        first_line,
+                        reason,
                     )
                     raise HyperVCertificateError(host, port, _certificate_reason(exc)) from exc
 
@@ -649,12 +873,13 @@ class HyperVNode(Hypervisor):
 
             self._resolved_port = port
             logger.log(
-                connection_log_level(host, port, protocol, self.user),
-                "Connected to Hyper-V host %s over WinRM port %d (%s) as %s",
+                connection_log_level(host, port, protocol, self.user, signed_in_with),
+                "Connected to Hyper-V host %s over WinRM port %d (%s) as %s with %s",
                 host,
                 port,
                 protocol.upper(),
                 self.user,
+                signed_in_with,
             )
             if not configured:
                 self.protocol = protocol
@@ -739,6 +964,9 @@ class HyperVNode(Hypervisor):
                 for row in nodes
                 if row.get("name")
             }
+            self._node_dns_names = {
+                address: str(row.get("fqdn") or "") for row in nodes for address in self._node_candidates(row)
+            }
             logger.info(
                 "Hyper-V host %s belongs to cluster %s with nodes %s",
                 self.host,
@@ -751,6 +979,16 @@ class HyperVNode(Hypervisor):
         self._nodes = [str(raw.get("computer") or "").strip() or self.host]
         self._node_addresses = {self._nodes[0].lower(): [self.host]}
         logger.info("Hyper-V host %s is standalone (node %s)", self.host, self._nodes[0])
+
+    def learn_kerberos_names(self) -> Dict[str, Any]:
+        """Ask the host what Kerberos needs to sign in to it and to the other nodes; empty for a local account."""
+        self._ensure_cluster()
+        rows = self._run_json(load_script("domain.ps1"))
+        answer = rows[0] if rows else {}
+        own_name = str(answer.get("host") or "")
+        names = {own_name: own_name, **self._node_dns_names, self.host: own_name}
+        self.kerberos_names = kerberos.learned_names(self.user, answer, names)
+        return self.kerberos_names
 
     def _node_candidates(self, row: Dict[str, Any]) -> List[str]:
         raw = row.get("addresses")
@@ -813,13 +1051,15 @@ class HyperVNode(Hypervisor):
         *,
         depth: int = 6,
         inline: bool = False,
+        libraries: Tuple[str, ...] = (),
     ) -> List[Dict[str, Any]]:
         payload = json.dumps(args, ensure_ascii=True)
         folder = None if inline else self._bundle_folder(node)
+        parts = ("common.ps1", *SCRIPT_LIBRARIES.get(name, ()), *libraries, name)
         if folder:
-            body = f". {_bundle_script_block(folder, 'common.ps1')}\n. {_bundle_script_block(folder, name)}"
+            body = "\n".join(f". {_bundle_script_block(folder, part)}" for part in parts)
         else:
-            body = load_script("common.ps1") + "\n" + load_script(name)
+            body = "\n".join(load_script(part) for part in parts)
         script = f"$AbrArgs = {_ps_quote(payload)} | ConvertFrom-Json\n& {{\n{body}\n}}"
         return self._run_json(script, node, depth=depth)
 
@@ -1033,6 +1273,21 @@ class HyperVNode(Hypervisor):
             disk["current_datastore_path"] = disk.pop("checkpoint_path")
         return disks
 
+    def disk_volumes(self, vm_name: str) -> List[Dict[str, Any]]:
+        """Each hard disk of a VM with the volume its file lies on and the room that volume has."""
+        return [
+            {
+                "slot": str(row.get("slot") or ""),
+                "path": str(row.get("path") or ""),
+                "size": int(row.get("size") or 0),
+                "volume": str(row.get("volume") or ""),
+                "known": bool(row.get("known")),
+                "free": int(row.get("free") or 0),
+                "capacity": int(row.get("capacity") or 0),
+            }
+            for row in self._run_vm_script(vm_name, "disk_volumes.ps1", {})
+        ]
+
     def get_vm_restore_metadata(self, vm_name: str) -> Dict[str, Any]:
         rows = self._run_vm_script(vm_name, "vm_config.ps1", {})
         if not rows:
@@ -1072,16 +1327,23 @@ class HyperVNode(Hypervisor):
     def remove_reference_point(self, vm_name: str, reference_point_id: str) -> bool:
         """Remove a reference point an earlier backup left; one already gone is
         not an error. Returns whether one was removed."""
-        rows = self._run_vm_script(
-            vm_name, "remove_reference_point.ps1", {"reference_point_id": str(reference_point_id)}
-        )
-        removed = bool((rows[0] if rows else {}).get("removed"))
-        logger.info(
-            "Reference point %s of VM %s %s",
-            reference_point_id,
-            vm_name,
-            "removed" if removed else "was already gone",
-        )
+        return bool(self.remove_reference_points(vm_name, [reference_point_id]).get(str(reference_point_id)))
+
+    def remove_reference_points(self, vm_name: str, reference_point_ids: List[str]) -> Dict[str, bool]:
+        """Remove reference points of a VM in one call; one already gone is not an error.
+        Returns, for each, whether it was removed."""
+        wanted = [str(item) for item in reference_point_ids if str(item or "")]
+        if not wanted:
+            return {}
+        rows = self._run_vm_script(vm_name, "remove_reference_point.ps1", {"reference_point_ids": wanted})
+        removed = {str(row.get("id") or ""): bool(row.get("removed")) for row in rows}
+        for reference in wanted:
+            logger.info(
+                "Reference point %s of VM %s %s",
+                reference,
+                vm_name,
+                "removed" if removed.get(reference) else "was already gone",
+            )
         return removed
 
     # -- abr-vhdx-tool ------------------------------------------------------
@@ -1099,9 +1361,22 @@ class HyperVNode(Hypervisor):
         if known:
             return known
         bundle = vhdx_tool.host_bundle(SCRIPT_DIR)
-        folder = bundle.folder(vhdx_tool.remote_work_dir())
+        work_folder = vhdx_tool.remote_work_dir()
+        folder = bundle.folder(work_folder)
         expected = [{"name": name, "sha256": digest} for name, _path, digest in bundle.files]
-        state = (self._run_script("bundle_check.ps1", {"folder": folder, "expected": expected}, node, inline=True) or [{}])[0]
+        state = (
+            self._run_bundle_script(
+                "bundle_check.ps1", {"work_folder": work_folder, "folder": folder, "expected": expected}, node
+            )
+            or [{}]
+        )[0]
+        unsafe = [str(item) for item in state.get("unsafe") or []]
+        if unsafe:
+            raise HyperVError(unsafe_work_folder_message(node or self.host, work_folder, unsafe))
+        for notice in work_folder_notices(node or self.host, folder, state):
+            logger.warning("%s", notice)
+            with self._lock:
+                self._host_notices.setdefault(key, []).append(notice)
         if state.get("complete"):
             logger.info("Hyper-V node %s already holds this appliance's files in %s", node, folder)
         else:
@@ -1109,6 +1384,15 @@ class HyperVNode(Hypervisor):
         with self._lock:
             self._bundles[key] = folder
         return folder
+
+    def _run_bundle_script(self, name: str, args: Dict[str, Any], node: str | None) -> List[Dict[str, Any]]:
+        """Run one of the scripts that put the bundle on a node; they are sent whole, since nothing there is trusted yet."""
+        return self._run_script(name, args, node, inline=True, libraries=(WORK_FOLDER_LIBRARY,))
+
+    def take_host_notices(self, node: str) -> List[str]:
+        """What had to be put right in the work folder of a node, told once to the session that met it."""
+        with self._lock:
+            return self._host_notices.pop(str(node or self.host).lower(), [])
 
     def _deploy_bundle(
         self,
@@ -1128,17 +1412,19 @@ class HyperVNode(Hypervisor):
             "Uploading this appliance's files to %s on Hyper-V node %s (%s)",
             folder,
             node,
-            "some differ there" if state.get("exists") else "it is not there",
+            _bundle_difference(state) if state.get("exists") else "it is not there",
         )
         started = time.monotonic()
-        self._run_script("stage_bundle.ps1", {"staging": staging, "files": texts}, node, inline=True)
+        self._run_bundle_script("stage_bundle.ps1", {"staging": staging, "files": texts}, node)
         client = self._client_for(node) if node else self._client
         for name, path, _digest in bundle.files:
             if not name.startswith("scripts\\"):
                 client.copy(str(path), f"{staging}\\{name}")
         result = (
-            self._run_script(
-                "finalize_bundle.ps1", {"staging": staging, "folder": folder, "expected": expected}, node, inline=True
+            self._run_bundle_script(
+                "finalize_bundle.ps1",
+                {"staging": staging, "folder": folder, "expected": expected, "keep_days": bundle_keep_days()},
+                node,
             )
             or [{}]
         )[0]
@@ -1149,6 +1435,16 @@ class HyperVNode(Hypervisor):
             "was put in place by another run meanwhile" if result.get("status") == "present" else "uploaded",
             time.monotonic() - started,
         )
+        removed = [str(item) for item in result.get("removed") or []]
+        if removed:
+            logger.info(
+                "Hyper-V node %s: removed %d folder(s) of other builds under %s that were not used for %d days (%s)",
+                node,
+                len(removed),
+                vhdx_tool.remote_work_dir(),
+                bundle_keep_days(),
+                _named(removed),
+            )
 
     def ensure_disk_tool(self, node: str) -> str:
         """The path of abr-vhdx-tool.exe on a node: the copy in this
@@ -1183,9 +1479,11 @@ class HyperVNode(Hypervisor):
         should_cancel: Any = None,
         timeout: float | None = None,
         on_notice: Any = None,
+        on_allocation: Any = None,
     ) -> Dict[str, Any]:
         """Run abr-vhdx-tool on a node and wait for it, relaying its
-        ``NN%`` lines to ``on_progress``.
+        ``NN%`` lines to ``on_progress`` and how far a fixed disk is with
+        its creation to ``on_allocation``.
 
         Returns ``exit_code``, the ``--json`` ``result`` and the other
         ``lines`` it printed. A stop request or a timeout stops the run and
@@ -1211,11 +1509,18 @@ class HyperVNode(Hypervisor):
         if env.get("ABR_SMB_SHARE") and not env.get("ABR_SMB_USER"):
             # The inventory's account is never lent to a repository's share: it may be a domain administrator.
             raise HyperVError(f"No account is given to open the repository share {env['ABR_SMB_SHARE']} with")
-        secure = {TOOL_SECRET_PARAMETERS[name]: value for name, value in secrets}
+        access_keys: List[Tuple[str, str]] = []
+        if vhdx_tool.takes_access_keys_on_stdin():
+            tool_args, access_keys = split_access_keys(tool_args)
+        secure = {TOOL_SECRET_PARAMETERS[name]: value for name, value in [*secrets, *access_keys]}
         if env.get("ABR_SMB_SHARE") and share_password:
             secure["SharePassword"] = share_password
         started = time.monotonic()
-        output = _ToolOutput(on_progress, [value for _, value in secrets] + ([share_password] if share_password else []))
+        output = _ToolOutput(
+            on_progress,
+            [value for _, value in secrets] + ([share_password] if share_password else []),
+            on_allocation=on_allocation,
+        )
         window = reconnect_seconds()
         pool = RunspacePool(client.wsman)
         pool.open()
@@ -1393,16 +1698,19 @@ class HyperVNode(Hypervisor):
 
         ``datastore_name`` is the folder the VM's configuration goes under,
         ``config_metadata`` the backup's ``vm_config`` with each network
-        adapter's ``target_switch`` filled in (empty leaves it unconnected).
+        adapter's ``target_switch`` filled in (empty leaves it unconnected),
+        and ``keep_mac_addresses`` to give each adapter its recorded MAC address.
         ``disk_layout`` only decides how many SCSI controllers to add; the
         disks are attached afterwards with attach_existing_disk.
         """
         node = self.resolve_node(host_name)
-        scsi_needed = 0
-        for disk in disk_layout or []:
-            if str(disk.get("controller_type") or "").upper() == "SCSI":
-                scsi_needed = max(scsi_needed, int(disk.get("controller_number") or 0) + 1)
         config = config_metadata
+        dvd_drives = config.get("dvd_drives")
+        scsi_needed = 0
+        for drive in [*(disk_layout or []), *(dvd_drives if isinstance(dvd_drives, list) else [])]:
+            if isinstance(drive, dict) and str(drive.get("controller_type") or "").upper() == "SCSI":
+                scsi_needed = max(scsi_needed, int(drive.get("controller_number") or 0) + 1)
+        keep_mac = bool(config.get("keep_mac_addresses"))
         args = {
             "name": vm_name,
             "path": datastore_name,
@@ -1418,15 +1726,34 @@ class HyperVNode(Hypervisor):
             "tpm_enabled": bool(config.get("tpm_enabled")),
             "notes": str(config.get("notes") or ""),
             "scsi_controllers": max(scsi_needed, len(config.get("scsi_controllers") or [])),
+            "version": str(config.get("version") or ""),
             "network_adapters": [
                 {
                     "name": str(adapter.get("label") or "Network Adapter"),
                     "switch": str(adapter.get("target_switch") or ""),
-                    "vlan_id": int(adapter.get("vlan_id") or 0) if str(adapter.get("vlan_mode") or "") == "Access" else 0,
+                    "vlan": recorded_vlan(adapter),
+                    "settings": recorded_adapter_settings(adapter),
+                    "legacy": bool(adapter.get("legacy")),
+                    "mac": recorded_mac(adapter) if keep_mac else "",
                 }
                 for adapter in config.get("network_adapters") or []
-                if isinstance(adapter, dict) and not adapter.get("legacy")
+                if isinstance(adapter, dict)
             ],
+            # None leaves the drives a new VM comes with; a backup from before they were recorded has none.
+            "dvd_drives": (
+                [
+                    {
+                        "slot": str(drive.get("slot") or ""),
+                        "controller_number": int(drive.get("controller_number") or 0),
+                        "controller_location": int(drive.get("controller_location") or 0),
+                        "path": str(drive.get("path") or ""),
+                    }
+                    for drive in dvd_drives
+                    if isinstance(drive, dict)
+                ]
+                if isinstance(dvd_drives, list)
+                else None
+            ),
         }
         rows = self._run_script("create_vm.ps1", args, node)
         created = dict(rows[0]) if rows else {}
@@ -1435,7 +1762,20 @@ class HyperVNode(Hypervisor):
             raise HyperVError(f"Hyper-V did not report the VM {vm_name} it was asked to create on {node}")
         self._vm_nodes[vm_id] = node
         logger.info("Created VM %s (%s) on %s under %s", vm_name, vm_id, node, datastore_name)
-        return {"vm_id": vm_id, "name": vm_name, "node": node, "path": str(created.get("path") or "")}
+        return {
+            "vm_id": vm_id,
+            "name": vm_name,
+            "node": node,
+            "path": str(created.get("path") or ""),
+            "version": str(created.get("version") or ""),
+            "version_kept": bool(created.get("version_kept")),
+            "missing_media": [
+                {"slot": str(item.get("slot") or ""), "path": str(item.get("path") or "")}
+                for item in created.get("missing_media") or []
+                if isinstance(item, dict)
+            ],
+            "adapters": [dict(item) for item in created.get("adapters") or [] if isinstance(item, dict)],
+        }
 
     def attach_existing_disk(
         self,
@@ -1461,6 +1801,11 @@ class HyperVNode(Hypervisor):
         attached = dict(rows[0]) if rows else {}
         logger.info("Attached %s to VM %s at %s", datastore_path, vm_name, disk_label)
         return attached
+
+    def add_cluster_role(self, vm_name: str) -> Dict[str, Any]:
+        """Make a VM highly available in the cluster of its node; returns the cluster group and its owner."""
+        rows = self._run_vm_script(vm_name, "add_cluster_role.ps1", {})
+        return dict(rows[0]) if rows else {}
 
     def set_boot_disk(self, vm_name: str, slot: str, boot_order: List[Dict[str, Any]] | None = None) -> None:
         self._run_vm_script(vm_name, "set_boot.ps1", {"slot": slot, "boot_order": boot_order or []})
@@ -1550,8 +1895,9 @@ class _ToolOutput:
     """Sorts what abr-vhdx-tool prints: ``NN%`` progress lines, the exit code
     the runner script appends, and everything else."""
 
-    def __init__(self, on_progress: Any = None, secrets: List[str] | None = None) -> None:
+    def __init__(self, on_progress: Any = None, secrets: List[str] | None = None, *, on_allocation: Any = None) -> None:
         self.on_progress = on_progress
+        self.on_allocation = on_allocation
         self.lines: List[str] = []
         self.exit_code: int | None = None
         self._secrets = [secret for secret in secrets or [] if secret]
@@ -1571,6 +1917,9 @@ class _ToolOutput:
                 if self.on_progress is not None:
                     self.on_progress(percent)
                 continue
+            allocated = vhdx_tool.allocation_percent(line)
+            if allocated is not None and self.on_allocation is not None:
+                self.on_allocation(allocated)
             self.lines.append(line)
 
 

@@ -33,7 +33,7 @@ from python.srv.plugins.vcenter.host_cluster import (
     EsxHostInClusterError,
     bypass_warning,
 )
-from python.srv.services import vsphere_access
+from python.srv.services import catalog_events, vsphere_access
 from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.engine import (
     common,
@@ -801,6 +801,8 @@ def rescan_inventory(record_id: str) -> dict[str, Any]:
             "status_checked_at": discovered_at,
         },
     )
+    # A rescan is when the reference points that no job needs any more are looked for, on a Hyper-V inventory.
+    catalog_events.protection_changed(record_id)
     return {
         "id": record_id,
         "name": updated.get("name"),

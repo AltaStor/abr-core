@@ -229,6 +229,9 @@ class FakeHyperVNode:
     def list_hosts(self) -> list:
         return self.hosts
 
+    def learn_kerberos_names(self) -> dict:
+        return {}
+
 
 class HyperVDiscoveryTests(unittest.TestCase):
     def _build(self, node: FakeHyperVNode | None = None, record: dict | None = None) -> list[dict]:

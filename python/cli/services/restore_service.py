@@ -80,6 +80,10 @@ class RestoreService:
                 raise ValueError("--in-place restore requires --force to authorize overwriting the source VM")
             if disconnect_nics:
                 raise ValueError("--disconnect-nics is for a restore as a new VM, not for --in-place")
+            if getattr(args, "cluster_role", None) is not None:
+                raise ValueError(
+                    "--cluster-role and --no-cluster-role are for a restore as a new VM, not for --in-place"
+                )
             conflicting = [
                 flag
                 for flag, value in (
@@ -141,6 +145,7 @@ class RestoreService:
             "power_on": bool(getattr(args, "power_on", False)),
             "preserve_mac_addresses": True if getattr(args, "preserve_mac", False) else None,
             "connect_nics": False if disconnect_nics else None,
+            "cluster_role": getattr(args, "cluster_role", None),
             "encryption_key": str(
                 resolve_secret(getattr(args, "encryption_key", None), env_var=ENCRYPTION_KEY_ENV_VAR, prompt="Encryption key")
                 or ""

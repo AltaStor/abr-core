@@ -68,6 +68,14 @@ That script creates `.venv`, installs Python requirements from
 `tools/mongodb/`. It finishes by reporting where it found the disk tool, or
 that it found none.
 
+To sign in to Hyper-V hosts with Kerberos, add the modules it needs; they are
+compiled against the Kerberos library. Without them NTLM is used:
+
+```bash
+sudo apt install gcc python3-dev libkrb5-dev
+.venv/bin/python -m pip install 'pyspnego[kerberos]'
+```
+
 If the virtual environment already exists, this quick verification is enough:
 
 ```bash

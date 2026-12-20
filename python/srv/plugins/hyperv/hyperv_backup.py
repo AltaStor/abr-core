@@ -31,6 +31,7 @@ import errno
 import logging
 import re
 import shutil
+import functools
 import time
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, NamedTuple
@@ -59,7 +60,6 @@ from ..vcenter.vcenter_backup import (
     _compression_ratio,
     _discard_task_backups,
     _disk_timeout_seconds,
-    _disk_tool_progress_reporter,
     _emit_progress,
     _record_backup_snapshot,
     _resolve_backup_storage_layout,
@@ -74,7 +74,7 @@ from ..vcenter.vcenter_backup import (
     _sanitize_name,
     _stop_message,
 )
-from . import vhdx_tool
+from . import disk_lanes, vhdx_tool
 from .hyperv import (
     QUIESCABLE_STATES,
     HyperVError,
@@ -390,10 +390,6 @@ def lost_host_message(lost: HyperVUnreachableError, vm_name: str) -> str:
     return f"Cannot reach Hyper-V host {lost.host} over WinRM{over} while backing up {vm_name}: {detail}"
 
 
-class _ChangeTrackingLost(Exception):
-    """abr-vhdx-tool refused an incremental: RCT no longer knows the id."""
-
-
 def _emit(progress_callback: ProgressCallback, stage: str, progress: int, message: str, **extra: object) -> None:
     _emit_progress(progress_callback, stage, progress, message, worker_mode=WORKER_MODE, **extra)
 
@@ -500,6 +496,7 @@ def open_node(connection: dict[str, Any]) -> HyperVNode:
         verify_ssl=connection["verify_ssl"],
         protocol=connection.get("protocol"),
         on_protocol_detected=protocol_recorder(str(connection.get("hypervisor_id") or "")),
+        kerberos_names=connection.get("kerberos_names"),
     )
 
 
@@ -535,6 +532,70 @@ def _remove_stranded_checkpoints(
             )
             continue
         forget_task_backup_snapshot(task_id)
+
+
+def checkpoint_room(
+    disks: list[dict[str, Any]], vm_name: str, node: str, floor: int, percent: int
+) -> tuple[str | None, list[str]]:
+    """Whether the volumes of a running VM's disks have room for a backup: why it cannot start, and warnings.
+
+    While a backup holds its recovery checkpoint the guest writes to new files beside the disks, and they are merged
+    back at the end. A volume that fills in that time stops every VM on it.
+    A volume that does not tell its free space is not checked.
+    """
+    volumes: dict[str, dict[str, Any]] = {}
+    for disk in disks:
+        if not disk.get("known") or not disk.get("volume"):
+            continue
+        entry = volumes.setdefault(
+            str(disk["volume"]).lower(), {"volume": disk["volume"], "free": disk["free"], "size": 0, "slots": []}
+        )
+        entry["free"] = min(int(entry["free"]), int(disk["free"]))
+        entry["size"] += int(disk.get("size") or 0)
+        entry["slots"].append(str(disk.get("slot") or ""))
+    refusals: list[str] = []
+    warnings: list[str] = []
+    for entry in volumes.values():
+        size, free = int(entry["size"]), int(entry["free"])
+        if size <= 0:
+            continue
+        where = f"Volume {entry['volume']} on {node}, which holds disk(s) {', '.join(entry['slots'])} of {vm_name},"
+        if free < min(floor, size):
+            refusals.append(
+                f"{where} has only {_gib(free)} free: too little for what the guest writes there while the backup "
+                "holds its checkpoint"
+            )
+        elif free * 100 < size * percent:
+            warnings.append(
+                f"{where} has {_gib(free)} free, less than {percent}% of the size of those disks ({_gib(size)}). The "
+                "guest writes to new files there while the backup holds its checkpoint: if the volume fills, the VMs "
+                "on it stop"
+            )
+    if refusals:
+        return "; ".join(refusals) + ". Free room on the volume, or move the VM's disks, and run the backup again", warnings
+    return None, warnings
+
+
+def _check_checkpoint_room(
+    node: HyperVNode, vm_id: str, vm_name: str, source_node: str, warnings: list[str], progress_callback: ProgressCallback
+) -> None:
+    try:
+        disks = node.disk_volumes(vm_id)
+    except HyperVError as exc:
+        logger.warning("Could not read the free space of the volumes of VM %s on %s: %s", vm_name, source_node, exc)
+        return
+    refusal, low = checkpoint_room(
+        disks,
+        vm_name,
+        source_node,
+        env_int("ALTASTOR_HYPERV_CHECKPOINT_MIN_FREE_MIB", minimum=0) << 20,
+        env_int("ALTASTOR_HYPERV_CHECKPOINT_WARN_PERCENT", minimum=0),
+    )
+    if refusal:
+        raise HyperVBackupError(refusal)
+    for message in low:
+        _warn(progress_callback, "prepare", 13, message, code="checkpoint_room_low", vm_name=vm_name)
+        warnings.append(message)
 
 
 def _requested(disks: list[dict[str, Any]], requested_disks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -709,6 +770,7 @@ def run_hyperv_backup(
     )
 
     checkpoint_id: str | None = None
+    new_reference = ""
     written_backup_names: list[str] = []
     stop_requested_after_completion = False
     disk_outputs: list[dict[str, Any]] = []
@@ -729,7 +791,11 @@ def run_hyperv_backup(
                 f"VM {vm_name} is {state.get('state')} on {source_node} (configuration version {state.get('version')})",
             )
             _remove_stranded_checkpoints(node, task, vm_id, progress_callback)
+            _remove_stranded_references(node, task, vm_id, progress_callback)
             tool_path = node.ensure_disk_tool(source_node)
+            for notice in node.take_host_notices(source_node):
+                _warn(progress_callback, "prepare", 10, notice, code="host_work_folder", vm_name=vm_name)
+                warnings.append(notice)
             _emit(progress_callback, "prepare", 10, f"abr-vhdx-tool is ready on {source_node} at {tool_path}")
             _check_repository_access(
                 node,
@@ -742,6 +808,10 @@ def run_hyperv_backup(
                 repository,
                 session=task_root,
             )
+
+            # Only a running guest writes while the checkpoint is held.
+            if str(state.get("state") or "") in QUIESCABLE_STATES:
+                _check_checkpoint_room(node, vm_id, vm_name, source_node, warnings, progress_callback)
 
             # A checkpoint can only be application consistent when there is
             # a running guest to quiesce.
@@ -814,20 +884,41 @@ def run_hyperv_backup(
                     _fall_back_to_full("no_previous_backup", f"No earlier backup of {vm_name} to chain onto; taking a full backup")
                 else:
                     change_ids, without, resized = _change_ids(disks, previous)
+                    # Only the disks without a position start over; the others go on incrementally.
+                    # A session in which every disk starts over is a full backup.
+                    every_disk = len(without) + len(resized) == len(disks)
+                    outcome = (
+                        "taking a full backup"
+                        if every_disk
+                        else "backing these up in full and the other disks incrementally"
+                    )
+                    reasons = []
                     if resized:
-                        _fall_back_to_full(
-                            "disk_size_changed",
-                            f"Disk(s) {', '.join(f'{slot} ({_gib(before)} -> {_gib(after)})' for slot, before, after in resized)} "
-                            f"of {vm_name} changed size since the previous backup, and an incremental cannot carry a "
-                            "size change; taking a full backup"
+                        sizes = ", ".join(
+                            f"{slot} ({_gib(before)} -> {_gib(after)})" for slot, before, after in resized
                         )
-                    elif without:
-                        _fall_back_to_full(
-                            "change_tracking_missing",
-                            f"Disk(s) {', '.join(without)} of {vm_name} have no change tracking position from the "
-                            "previous backup (a disk added since, a VHD disk, or a VM of configuration version "
-                            "below 8.0); taking a full backup"
+                        reasons.append(
+                            (
+                                "disk_size_changed",
+                                f"Disk(s) {sizes} of {vm_name} changed size since the previous backup, and an "
+                                f"incremental cannot carry a size change; {outcome}",
+                            )
                         )
+                    if without:
+                        reasons.append(
+                            (
+                                "change_tracking_missing",
+                                f"Disk(s) {', '.join(without)} of {vm_name} have no change tracking position from the "
+                                "previous backup (a disk added since, a VHD disk, or a VM of configuration version "
+                                f"below 8.0); {outcome}",
+                            )
+                        )
+                    for code, message in reasons:
+                        if every_disk:
+                            _fall_back_to_full(code, message)
+                        else:
+                            _warn(progress_callback, "prepare", 22, message, code=code, vm_name=vm_name)
+                            warnings.append(message)
             _emit(
                 progress_callback,
                 "prepare",
@@ -837,38 +928,30 @@ def run_hyperv_backup(
             )
 
             # ---- transfer ---------------------------------------------------
-            while True:
-                try:
-                    disk_outputs = _back_up_disks(
-                        node,
-                        source_node,
-                        disks,
-                        task_id=task_id,
-                        vm_name=vm_name,
-                        incremental=incremental,
-                        change_ids=change_ids,
-                        storage_args=storage_args,
-                        storage_env=storage_env,
-                        repository=repository,
-                        abr_path=str(abr_path),
-                        repository_label=repository_label,
-                        compression_level=compression_level,
-                        encryption_key=encryption_key,
-                        tool_timeout_seconds=tool_timeout_seconds,
-                        written_backup_names=written_backup_names,
-                        progress_callback=progress_callback,
-                    )
-                    break
-                except _ChangeTrackingLost as exc:
-                    _discard_task_backups(repository, abr_path, written_backup_names, task_root)
-                    written_backup_names.clear()
-                    _make_task_root(repository, task_root)
-                    change_ids = {}
-                    _fall_back_to_full(
-                        "change_tracking_reset",
-                        f"Resilient change tracking of {vm_name} no longer knows the previous backup's position "
-                        f"({exc}); taking a full backup instead"
-                    )
+            disk_outputs = _back_up_disks(
+                node,
+                source_node,
+                disks,
+                task_id=task_id,
+                vm_name=vm_name,
+                incremental=incremental,
+                change_ids=change_ids,
+                storage_args=storage_args,
+                storage_env=storage_env,
+                repository=repository,
+                abr_path=str(abr_path),
+                repository_label=repository_label,
+                compression_level=compression_level,
+                encryption_key=encryption_key,
+                tool_timeout_seconds=tool_timeout_seconds,
+                written_backup_names=written_backup_names,
+                progress_callback=progress_callback,
+                warnings=warnings,
+            )
+            if incremental and all(disk.get("store_mode") == "full" for disk in disk_outputs):
+                # Every disk started over, so the session holds a full backup of the VM.
+                incremental = False
+                resolved_backup_type, resolved_backup_reason = "ActiveFull", "IncrementalFallbackToFull"
 
             total_read_bytes = sum(int(disk.get("logical_bytes") or 0) for disk in disk_outputs)
             total_transferred_bytes = sum(int(disk.get("stored_bytes") or 0) for disk in disk_outputs)
@@ -901,16 +984,11 @@ def run_hyperv_backup(
                     disk["change_id"] = ""
             checkpoint_id = None
             _record_backup_snapshot(progress_callback, vm_id, None)
-
-            previous_reference = str((previous or {}).get("reference_point_id") or "")
-            same_job = str((previous or {}).get("job_id") or "") == str(task.get("job_id") or "")
-            if reference_point_id and previous_reference and previous_reference != reference_point_id and same_job:
-                try:
-                    node.remove_reference_point(vm_id, previous_reference)
-                except HyperVError as exc:
-                    message = f"Could not remove the previous reference point {previous_reference} of {vm_name}: {exc}"
-                    _warn(progress_callback, "finalize", 90, message, code="reference_point_left", vm_name=vm_name)
-                    warnings.append(message)
+            # The new reference point is the session's until its restore point is in the catalog: a session that
+            # fails from here on removes it, and one the server lost is cleaned up by the next backup of the VM.
+            # The reference points of the job's earlier backups go once the new restore point is registered.
+            new_reference = reference_point_id
+            _record_backup_reference(progress_callback, vm_id, reference_point_id or None)
 
             # ---- manifest ---------------------------------------------------
             excluded_disks = [
@@ -1073,10 +1151,12 @@ def run_hyperv_backup(
         }
     except ProcessCancelled as exc:
         logger.info("Hyper-V backup session %s of VM %s stopped; discarding what it had written.", task_id, vm_name)
+        _drop_new_reference(connection, vm_id, vm_name, new_reference, progress_callback)
         message = _stopped(progress_callback, repository, abr_path, written_backup_names, task_root, destination_root)
         raise TaskStopRequested(message) from exc
     except TaskStopRequested:
         logger.info("Hyper-V backup session %s of VM %s stopped; discarding what it had written.", task_id, vm_name)
+        _drop_new_reference(connection, vm_id, vm_name, new_reference, progress_callback)
         message = _stopped(progress_callback, repository, abr_path, written_backup_names, task_root, destination_root)
         raise TaskStopRequested(message) from None
     except Exception as exc:
@@ -1088,6 +1168,7 @@ def run_hyperv_backup(
             time.time() - start_time,
             exc,
         )
+        _drop_new_reference(connection, vm_id, vm_name, new_reference, progress_callback)
         _stranded, reason = _discard_session(repository, abr_path, written_backup_names, task_root, destination_root)
         if reason:
             _record_left_data(progress_callback, repository, task_root, reason, warn=True)
@@ -1243,69 +1324,78 @@ def _back_up_disks(
     tool_timeout_seconds: int,
     written_backup_names: list[str],
     progress_callback: ProgressCallback,
+    warnings: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Back every disk up with abr-vhdx-tool on the VM's node; raises
-    _ChangeTrackingLost when an incremental cannot be taken."""
-    outputs: list[dict[str, Any]] = []
-    total_read = 0
-    total_stored = 0
-    for index, disk in enumerate(disks, start=1):
+    """Back the disks up with abr-vhdx-tool on the VM's node, ALTASTOR_HYPERV_PARALLEL_DISKS at a time.
+
+    A disk whose position resilient change tracking no longer knows is backed up in full, by itself.
+    The tool refuses such an incremental before it writes anything, so the disk starts over at once.
+    When a disk fails, the disks still running are stopped.
+    """
+    meter = disk_lanes.DisksProgress(functools.partial(_emit, progress_callback), base=25, span=60, count=len(disks))
+    lanes = disk_lanes.parallel_disks(len(disks))
+    if lanes > 1:
+        _emit(progress_callback, "transfer", 25, f"Backing up {lanes} of the {len(disks)} disks of {vm_name} at a time")
+
+    def back_up(connection: HyperVNode, item: tuple[int, dict[str, Any]], halted: Callable[[], bool]) -> dict[str, Any]:
+        index, disk = item
         disk_started = time.time()
         slot = disk["slot"]
         backup_name = _backup_name(index, disk)
-        progress = min(25 + int((index - 1) * 60 / len(disks)), 85)
-        span = max(2, min(25 + int(index * 60 / len(disks)), 85) - progress)
         change_id = change_ids.get(slot, "") if incremental else ""
-        args = [
-            "backup",
-            "--json",
-            "--name",
-            backup_name,
-            *storage_args,
-            *disk_tool_immutability_args(repository, takes_retention_till=vhdx_tool.supports_retention_till),
-            "--compression",
-            str(compression_level),
-            "--vhdx",
-            disk["checkpoint_path"],
-        ]
-        if change_id:
-            args.extend(["--type", "incremental", "--change-id", change_id])
-        if encryption_key:
-            args.extend(["--key", encryption_key])
+
+        def command(change_id: str) -> list[str]:
+            args = [
+                "backup",
+                "--json",
+                "--name",
+                backup_name,
+                *storage_args,
+                *disk_tool_immutability_args(repository, takes_retention_till=vhdx_tool.supports_retention_till),
+                "--compression",
+                str(compression_level),
+                "--vhdx",
+                disk["checkpoint_path"],
+            ]
+            if change_id:
+                args.extend(["--type", "incremental", "--change-id", change_id])
+            if encryption_key:
+                args.extend(["--key", encryption_key])
+            return args
+
+        def reporter(change_id: str) -> Callable[[int, int], None]:
+            # An incremental reads only what changed, so its percentage tells no bytes.
+            size = 0 if change_id else int(disk["capacity_bytes"] or 0)
+            return meter.reporter(index, f"Backing up disk {index}/{len(disks)}", disk_bytes=size)
+
+        def notice(message: str, code: str) -> None:
+            _warn(progress_callback, "transfer", meter.position, message, code=code, vm_name=vm_name)
+
+        args = command(change_id)
         kind = f"incremental since {change_id}" if change_id else "full"
         _emit(
             progress_callback,
             "transfer",
-            progress,
+            meter.position,
             f"Backing up disk {index}/{len(disks)} ({slot}, {disk['checkpoint_path']}) on {source_node}: {kind}, "
             f"as {backup_name} in {repository_label}",
             current_disk=disk["checkpoint_path"],
-            processed_bytes=total_read,
+            processed_bytes=meter.read_bytes,
         )
-        report = _disk_tool_progress_reporter(
-            progress_callback,
-            base_progress=progress,
-            progress_span=span,
-            message_prefix=f"Backing up disk {index}/{len(disks)}",
-            base_read_bytes=total_read,
-            disk_total_bytes=0 if change_id else int(disk["capacity_bytes"] or 0),
-            worker_mode=WORKER_MODE,
-        )
+        report = reporter(change_id)
         written_backup_names.append(backup_name)
         attempts = env_int("ALTASTOR_HYPERV_STORAGE_ATTEMPTS")
         attempt = 1
         while True:
             free_before = _repository_free_bytes(repository, abr_path)
-            run = node.run_disk_tool(
+            run = connection.run_disk_tool(
                 source_node,
                 args,
                 env=storage_env,
                 on_progress=lambda percent: report(percent, 0),
-                should_cancel=lambda: cancel_requested(task_id),
+                should_cancel=lambda: halted() or cancel_requested(task_id),
                 timeout=_disk_timeout_seconds(tool_timeout_seconds, disk["capacity_gb"]),
-                on_notice=lambda message, progress=progress: _warn(
-                    progress_callback, "transfer", progress, message, code="disk_tool_notice", vm_name=vm_name
-                ),
+                on_notice=lambda message: notice(message, "disk_tool_notice"),
             )
             result = run.get("result") or {}
             if run.get("exit_code") == 0 and result.get("status") in (None, "ok"):
@@ -1319,7 +1409,17 @@ def _back_up_disks(
                 )
             detail = vhdx_tool.failure_message(result, lines, run.get("exit_code"))
             if change_id and vhdx_tool.change_tracking_lost(result, lines, run.get("exit_code")):
-                raise _ChangeTrackingLost(detail)
+                message = (
+                    f"Resilient change tracking of {vm_name} no longer knows the previous backup's position of disk "
+                    f"{slot} ({detail}); backing that disk up in full"
+                )
+                notice(message, "change_tracking_reset")
+                if warnings is not None:
+                    warnings.append(message)
+                change_id = ""
+                args = command(change_id)
+                report = reporter(change_id)
+                continue
             needed = None if change_id else int(disk.get("allocated_bytes") or 0) or None
             no_room = out_of_space_detail(repository, detail, free_before, needed, abr_path)
             if no_room:
@@ -1332,7 +1432,7 @@ def _back_up_disks(
                 "%s lost %s while writing disk %s of %s (attempt %d of %d): %s",
                 source_node, storage.what, slot, vm_name, attempt, attempts, detail,
             )
-            reason = _storage_opens(node, source_node, storage_args, storage_env, task_id)
+            reason = _storage_opens(connection, source_node, storage_args, storage_env, task_id)
             if not reason and filled_before_failing(detail, free_before):
                 raise HyperVBackupError(
                     f"Backing up disk {slot} of {vm_name} failed: "
@@ -1342,14 +1442,14 @@ def _back_up_disks(
                 )
             lost = f"{source_node} lost {storage.what} while writing disk {slot} of {vm_name}"
             waited = _wait_for_storage(
-                node,
+                connection,
                 source_node,
                 storage_args,
                 storage_env,
                 task_id,
                 lost,
                 storage,
-                lambda message, progress=progress: _warn(progress_callback, "transfer", progress, message, code="storage_lost", vm_name=vm_name),
+                lambda message: notice(message, "storage_lost"),
                 reason,
             )
             if waited is None:
@@ -1365,67 +1465,135 @@ def _back_up_disks(
             _remove_partial_disk(repository, abr_path, backup_name)
             attempt += 1
             again = f"it {storage.back} again after {waited} s" if waited else f"it {storage.comes_back} again"
-            _warn(
-                progress_callback,
-                "transfer",
-                progress,
+            notice(
                 f"{lost}; {again}, so the disk is backed up again from the start (attempt {attempt} of {attempts})",
-                code="disk_retried",
-                vm_name=vm_name,
+                "disk_retried",
             )
         logical = int(result.get("raw_data_size") or 0)
         stored = int(result.get("stored_data_size") or 0)
-        total_read += logical
-        total_stored += stored
+        position = meter.done(index, logical, stored)
         rct_id = str(result.get("rct_id") or "")
-        outputs.append(
-            {
-                "index": index,
-                "disk_label": slot,
-                "slot": slot,
-                "controller_type": disk["controller_type"],
-                "controller_number": disk["controller_number"],
-                "controller_location": disk["controller_location"],
-                "datastore_path": disk["datastore_path"],
-                "checkpoint_path": disk["checkpoint_path"],
-                "chain_paths": disk["chain_paths"],
-                "uuid": disk["uuid"] or None,
-                "capacity_bytes": disk["capacity_bytes"],
-                "capacity_gb": disk["capacity_gb"],
-                "allocated_bytes": int(disk.get("allocated_bytes") or 0),
-                "logical_sector_size": int(result.get("sector_size") or disk["logical_sector_size"]),
-                "physical_sector_size": int(result.get("physical_sector_size") or disk["physical_sector_size"]),
-                "block_size": disk["block_size"],
-                "vhd_format": disk["vhd_format"],
-                "vhd_type": disk["vhd_type"],
-                "source_disk_type_code": disk["source_disk_type_code"],
-                "source_disk_type_name": disk["source_disk_type_name"],
-                "source_disk_eager_zeroed": disk["source_disk_eager_zeroed"],
-                "change_id": rct_id,
-                "previous_change_id": change_id,
-                "store_mode": "incremental" if change_id else "full",
-                "logical_bytes": logical,
-                "stored_bytes": stored,
-                "compression_ratio": _compression_ratio(logical, stored),
-                "destination_path": "",
-                "parent_path": "",
-                "storage_mode": _storage_mode(repository),
-                "repository_type": _storage_mode(repository),
-                "repository_id": str(repository.get("id") or ""),
-                "abr_path": abr_path,
-                "abr_backup_name": backup_name,
-            }
-        )
+        output = {
+            "index": index,
+            "disk_label": slot,
+            "slot": slot,
+            "controller_type": disk["controller_type"],
+            "controller_number": disk["controller_number"],
+            "controller_location": disk["controller_location"],
+            "datastore_path": disk["datastore_path"],
+            "checkpoint_path": disk["checkpoint_path"],
+            "chain_paths": disk["chain_paths"],
+            "uuid": disk["uuid"] or None,
+            "capacity_bytes": disk["capacity_bytes"],
+            "capacity_gb": disk["capacity_gb"],
+            "allocated_bytes": int(disk.get("allocated_bytes") or 0),
+            "logical_sector_size": int(result.get("sector_size") or disk["logical_sector_size"]),
+            "physical_sector_size": int(result.get("physical_sector_size") or disk["physical_sector_size"]),
+            "block_size": disk["block_size"],
+            "vhd_format": disk["vhd_format"],
+            "vhd_type": disk["vhd_type"],
+            "source_disk_type_code": disk["source_disk_type_code"],
+            "source_disk_type_name": disk["source_disk_type_name"],
+            "source_disk_eager_zeroed": disk["source_disk_eager_zeroed"],
+            "change_id": rct_id,
+            "previous_change_id": change_id,
+            "store_mode": "incremental" if change_id else "full",
+            "logical_bytes": logical,
+            "stored_bytes": stored,
+            "compression_ratio": _compression_ratio(logical, stored),
+            "destination_path": "",
+            "parent_path": "",
+            "storage_mode": _storage_mode(repository),
+            "repository_type": _storage_mode(repository),
+            "repository_id": str(repository.get("id") or ""),
+            "abr_path": abr_path,
+            "abr_backup_name": backup_name,
+        }
         _emit(
             progress_callback,
             "transfer",
-            progress + span,
+            position,
             f"Disk {index}/{len(disks)} ({slot}) backed up: {_gib(logical)} read, {_gib(stored)} stored in "
             f"{time.time() - disk_started:.1f}s" + (f"; RCT id {rct_id}" if rct_id else "; no change tracking"),
-            processed_bytes=total_read,
-            transferred_bytes=total_stored,
+            processed_bytes=meter.read_bytes,
+            transferred_bytes=meter.sent_bytes,
         )
-    return outputs
+        return output
+
+    return disk_lanes.run_in_lanes(node, list(enumerate(disks, start=1)), back_up, lanes=lanes)
+
+
+def _record_backup_reference(progress_callback: ProgressCallback, vm_id: str, reference_point_id: str | None) -> None:
+    """Keeps the reference point a session made with the session, until its restore point is registered."""
+    if progress_callback is None:
+        return
+    reference = {"vm_id": vm_id, "id": reference_point_id} if reference_point_id else None
+    try:
+        progress_callback({"updated_at": utc_now(), "log_entry": False, "backup_reference": reference})
+    except TaskStopRequested:
+        pass
+
+
+def _drop_new_reference(
+    connection: dict[str, Any], vm_id: str, vm_name: str, reference_point_id: str, progress_callback: ProgressCallback
+) -> None:
+    """Removes the reference point of a session that ends without a restore point, so the VM keeps the one that the
+    job's last registered backup relies on as its newest; the next backup of the VM tries again when this fails."""
+    if not reference_point_id:
+        return
+    try:
+        with open_node(connection) as node:
+            node.remove_reference_point(vm_id, reference_point_id)
+    except Exception as exc:
+        logger.warning(
+            "Reference point %s of VM %s, made by a session that ended without a restore point, could not be "
+            "removed (%s); the next backup of the VM removes it",
+            reference_point_id,
+            vm_name,
+            exc,
+        )
+        return
+    _record_backup_reference(progress_callback, vm_id, None)
+    try:
+        message = f"Removed reference point {reference_point_id} of {vm_name}: this session keeps no restore point"
+        _emit(progress_callback, "cleanup", 96, message)
+    except TaskStopRequested:
+        pass
+
+
+def _remove_stranded_references(
+    node: HyperVNode, task: dict[str, Any], vm_id: str, progress_callback: ProgressCallback
+) -> None:
+    """Removes the reference points that earlier sessions made on the VM and that no restore point records."""
+    from ...services.backup_catalog import forget_task_backup_reference, stranded_backup_references
+
+    try:
+        pending = stranded_backup_references(
+            str(task.get("hypervisor_id") or ""), vm_id, exclude_task_id=str(task.get("id") or "")
+        )
+    except Exception:
+        logger.exception("Could not look up reference points left by interrupted backups of VM %s", vm_id)
+        return
+    for task_id, reference_point_id in pending:
+        _emit(
+            progress_callback,
+            "snapshot",
+            12,
+            f"Removing reference point {reference_point_id} of session {task_id}, which keeps no restore point",
+        )
+        try:
+            node.remove_reference_point(vm_id, reference_point_id)
+        except Exception as exc:
+            _warn(
+                progress_callback,
+                "snapshot",
+                12,
+                f"Could not remove reference point {reference_point_id} of session {task_id}: {exc}",
+                code="reference_point_left",
+                vm_name=_task_vm_name(task),
+            )
+            continue
+        forget_task_backup_reference(task_id)
 
 
 def _cleanup_checkpoint(
