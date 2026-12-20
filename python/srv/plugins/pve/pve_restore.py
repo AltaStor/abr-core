@@ -1157,7 +1157,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
     left_out: set[str] = set()
     original_config: dict[str, Any] | None = None
     try:
-        with PveNode.from_record(hypervisor) as cluster:
+        with PveNode.from_record(hypervisor, reload=lambda: _current_record(hypervisor)) as cluster:
             if unrecorded:
                 resumed = _find_unrecorded(cluster, earlier_run, task_id, emit)
             if resumed is not None:
@@ -1579,7 +1579,9 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
             point_id,
             time.time() - start_time,
         )
-        left = _undo(hypervisor, node, target_vmid, created)
+        left = _lost_task(hypervisor, run_state, node, target_vmid, created) or _undo(
+            hypervisor, node, target_vmid, created
+        )
         message = str(exc)
         if left:
             message += f". {left}"
@@ -1588,12 +1590,42 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
         raise
 
 
+def _current_record(hypervisor: dict[str, Any]) -> dict[str, Any]:
+    """The inventory's record as the catalog holds it now, with the API token a setup may have replaced meanwhile."""
+    return HYPERVISORS.get(str(hypervisor.get("id") or "")) or hypervisor
+
+
+def _lost_task(hypervisor: dict[str, Any], run_state: dict[str, Any], node: str, vmid: str, created: bool) -> str:
+    """For a session that lost its restore task, what PVE says of the task now: why its VM is left alone while the
+    task may run or after it restored the VM, or nothing for a task that failed, whose new VM may go."""
+    upid = str(run_state.get("upid") or "")
+    if not upid or "restore_ok" in run_state:
+        return ""
+    advice = "remove the VM if the restore fails" if created else "check the VM once it ends"
+    try:
+        with PveNode.from_record(_current_record(hypervisor)) as again:
+            status = again.api.task_status(upid)
+    except Exception as exc:  # noqa: BLE001  (the VM stays whatever went wrong asking)
+        return (
+            f"Restore task {upid} on node {node} may still run, and PVE could not tell ({exc}): VM {vmid} is left "
+            f"as it is; check the task, and {advice}"
+        )
+    if status.get("status") == "running":
+        return f"Restore task {upid} still runs on node {node}: VM {vmid} is left to it; check the task, and {advice}"
+    if task_succeeded(status):
+        return (
+            f"Restore task {upid} on node {node} ended OK after this session lost it: VM {vmid} is restored, but "
+            "AltaStor did not check it"
+        )
+    return ""
+
+
 def _undo(hypervisor: dict[str, Any], node: str, vmid: str, created: bool) -> str:
     """Removes the VM a restore created and did not finish, over a connection of its own."""
     if not created or not node or not vmid:
         return ""
     try:
-        with PveNode.from_record(hypervisor) as again:
+        with PveNode.from_record(_current_record(hypervisor)) as again:
             return _destroy_vm(again, node, vmid) or f"VM {vmid} the restore had created was removed"
     except Exception as exc:
         return f"VM {vmid} the restore created on node {node} could not be removed ({exc}); remove it by hand"

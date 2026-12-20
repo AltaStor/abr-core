@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -20,7 +21,7 @@ from python.srv.core.task_executor import TaskStopRequested
 from python.srv.plugins.pve import pve_backup
 from python.srv.plugins.pve.node_helper import NodeHelperError, NodeHelperUnsupported
 from python.srv.plugins.pve.pve import PveAccess
-from python.srv.plugins.pve.pve_api import PveApiError
+from python.srv.plugins.pve.pve_api import PveApiError, PveTaskLost
 from python.srv.plugins.pve.pve_backup import (
     PveBackupError,
     TaskLog,
@@ -36,6 +37,7 @@ from python.srv.plugins.pve.pve_backup import (
     node_repository,
     run_pve_backup,
     session_kind,
+    unseen_runs,
 )
 from python.srv.services import backup_catalog
 from python.tests.srv.pve.fake_helper import FakeHelper
@@ -571,6 +573,109 @@ class ResultTests(unittest.TestCase):
             self.assertEqual(last_vzdump_task("inv-1", "9002", "now"), "lost")
 
 
+class UnseenRunTests(unittest.TestCase):
+    """vzdump runs that may have moved a VM's bitmaps on since the run its chain rests on."""
+
+    class Api:
+        def __init__(self, listed: list[dict], statuses: dict | None = None) -> None:
+            self.listed = listed
+            self.statuses = statuses or {}
+            self.asked: list[tuple[str, dict]] = []
+
+        def tasks(self, node, **filters):
+            self.asked.append((node, filters))
+            return [dict(entry) for entry in self.listed if entry["node"] == node]
+
+        def task_status(self, upid):
+            status = self.statuses[upid]
+            if isinstance(status, Exception):
+                raise status
+            return status
+
+    @staticmethod
+    def upid(start: int, user: str = "abr@pve!altastor-inv1") -> str:
+        return f"UPID:node1:{start:08X}:00000001:{0x6B000000 + start:08X}:vzdump:9002:{user}:"
+
+    def listed(self, start: int, status: str | None, user: str = "abr@pve!altastor-inv1") -> dict:
+        entry = {"upid": self.upid(start, user), "node": "node1", "status": status or "RUNNING"}
+        if status:
+            entry["endtime"] = 0x6B000000 + start + 60
+        return entry
+
+    def unseen(self, api, *runs: tuple[str, dict]) -> list[str]:
+        records = [
+            {"id": task_id, "hypervisor_id": "inv-1", "result": {"pve_run": {"vmid": "9002", "node": "node1", **run}}}
+            for task_id, run in runs
+        ]
+        with patch.object(pve_backup, "catalog_records", return_value=records):
+            return unseen_runs(api, "inv-1", "9002", "task-0", "task-now", "node1")
+
+    def chained(self) -> tuple[str, dict]:
+        return ("task-0", {"upid": self.upid(0), "vzdump_ok": True})
+
+    def test_a_lost_run_that_ended_ok_or_still_runs_is_named_and_one_that_failed_is_not(self):
+        api = self.Api([self.listed(0, "OK"), self.listed(1, "OK"), self.listed(2, None), self.listed(3, "job errors")])
+        found = self.unseen(
+            api,
+            self.chained(),
+            ("task-1", {"upid": self.upid(1), "outcome": "unknown"}),
+            ("task-2", {"upid": self.upid(2)}),
+            ("task-3", {"upid": self.upid(3)}),
+        )
+        self.assertEqual(found, [f"{self.upid(1)} (ended OK)", f"{self.upid(2)} (still runs)"])
+        self.assertEqual(
+            api.asked,
+            [("node1", {"vmid": "9002", "typefilter": "vzdump", "since": 0x6B000000, "source": "all", "limit": 500})],
+        )
+
+    def test_a_lost_run_pve_no_longer_lists_is_asked_for_by_its_id(self):
+        api = self.Api(
+            [self.listed(0, "OK")],
+            {
+                self.upid(1): PveApiError("GET /nodes/node1/tasks/x/status: no such task", status=500),
+                self.upid(2): {"status": "stopped", "exitstatus": "OK"},
+                self.upid(3): {"status": "stopped", "exitstatus": "job errors"},
+            },
+        )
+        found = self.unseen(
+            api,
+            self.chained(),
+            ("task-1", {"upid": self.upid(1)}),
+            ("task-2", {"upid": self.upid(2)}),
+            ("task-3", {"upid": self.upid(3)}),
+        )
+        self.assertEqual(
+            found,
+            [
+                f"{self.upid(1)} (PVE no longer tells how it ended: GET /nodes/node1/tasks/x/status: no such task)",
+                f"{self.upid(2)} (ended OK)",
+            ],
+        )
+
+    def test_a_successful_run_of_an_altastor_token_the_server_never_recorded_is_named(self):
+        api = self.Api(
+            [
+                self.listed(0, "OK"),
+                self.listed(5, "OK", user="abr@pve!altastor-other"),
+                self.listed(6, "OK", user="root@pam"),
+                self.listed(8, "OK"),
+            ]
+        )
+        found = self.unseen(api, self.chained(), ("task-8", {"upid": self.upid(8), "vzdump_ok": True}))
+        other = self.upid(5, "abr@pve!altastor-other")
+        self.assertEqual(found, [f"{other} (ended OK, a run this server did not start)"])
+
+    def test_runs_before_the_chains_own_run_and_of_the_session_itself_are_not_counted(self):
+        api = self.Api([self.listed(0, "OK"), self.listed(9, None)])
+        older = ("task-old", {"upid": self.upid(0).replace(":6B000000:", ":6AFFFF00:")})
+        self.assertEqual(self.unseen(api, self.chained(), older, ("task-now", {"upid": self.upid(9)})), [])
+
+    def test_a_chain_whose_own_run_was_not_recorded_has_nothing_to_compare_with(self):
+        api = self.Api([self.listed(1, "OK")])
+        self.assertEqual(self.unseen(api, ("task-1", {"upid": self.upid(1)})), [])
+        self.assertEqual(api.asked, [])
+
+
 RESULT_FILE = "/run/abr/backup-9002.result.json"
 
 
@@ -640,6 +745,8 @@ class FakeApi:
                 for _ in range(self.cluster.stop_polls):
                     if stop():
                         break
+        if self.cluster.lost is not None:
+            raise self.cluster.lost
         return self.cluster.status
 
     def stop_task_once(self, upid):
@@ -730,6 +837,7 @@ class FakeCluster:
         self.stop_during_task = False
         self.stopped_by_task = None
         self.stop_polls = 1
+        self.lost: Exception | None = None
         self.killed: list[str] = []
         self.state = "running"
         self.firewall = "fw-1"
@@ -1125,6 +1233,103 @@ class SessionTests(unittest.TestCase):
             self.run_session(cluster, {"resolved_backup_type": "Incremental"})
         run = cluster.shell_.written["/run/abr/backup-9002.json"]
         self.assertEqual({disk["bitmap"] for disk in run["disks"].values()}, {"new"})
+
+    def all_new(self) -> FakeCluster:
+        self.previous = {"task_id": "task-0", "disks": [{"drive": "scsi0", "capacity_bytes": 5 << 30}]}
+        return FakeCluster(
+            _result(
+                {
+                    "scsi0": ("new", "new", "full"),
+                    "efidisk0": ("new", "new", "full"),
+                    "tpmstate0": ("new", "new", "full"),
+                }
+            )
+        )
+
+    def test_runs_the_server_did_not_see_end_make_every_disk_new_and_are_named(self):
+        cluster = self.all_new()
+        lost = f"{UPID} (ended OK)"
+        with patch.object(pve_backup, "unseen_runs", lambda *args: [lost]):
+            outcome = self.run_session(cluster, {"resolved_backup_type": "Incremental"})
+        run = cluster.shell_.written["/run/abr/backup-9002.json"]
+        self.assertEqual({disk["bitmap"] for disk in run["disks"].values()}, {"new"})
+        self.assertIn(
+            f"The dirty bitmaps of VM web may have moved on with vzdump runs this server did not see end: {lost}. So "
+            "every disk is backed up in full",
+            outcome["warnings"],
+        )
+
+    def test_runs_that_cannot_be_checked_make_every_disk_new_and_say_why(self):
+        cluster = self.all_new()
+
+        def refused(*args):
+            raise PveApiError("GET /nodes/node1/tasks: Service Unavailable", status=503)
+
+        with patch.object(pve_backup, "unseen_runs", refused):
+            outcome = self.run_session(cluster, {"resolved_backup_type": "Incremental"})
+        run = cluster.shell_.written["/run/abr/backup-9002.json"]
+        self.assertEqual({disk["bitmap"] for disk in run["disks"].values()}, {"new"})
+        self.assertTrue(
+            any("could not be checked against the vzdump runs of the VM since this chain's last one" in warning
+                for warning in outcome["warnings"])
+        )
+
+    def test_without_unseen_runs_an_incremental_keeps_its_bitmaps(self):
+        self.previous = {"task_id": "task-0", "disks": [{"drive": "scsi0", "capacity_bytes": 5 << 30}]}
+        cluster = FakeCluster(
+            _result(
+                {
+                    "scsi0": ("use", "reuse", "incremental"),
+                    "efidisk0": ("new", "new", "full"),
+                    "tpmstate0": ("new", "new", "full"),
+                }
+            )
+        )
+        with patch.object(pve_backup, "unseen_runs", lambda *args: []):
+            self.run_session(cluster, {"resolved_backup_type": "Incremental"})
+        run = cluster.shell_.written["/run/abr/backup-9002.json"]
+        self.assertEqual(run["disks"]["drive-scsi0"]["bitmap"], "use")
+
+    def test_a_vzdump_run_of_the_vm_that_still_runs_is_named_and_its_run_file_left_alone(self):
+        cluster = FakeCluster(_result({"scsi0": ("new", "new", "full")}))
+        other = UPID.replace("0004B3A2", "0004B3A1")
+        cluster.tasks = [{"upid": other, "status": "RUNNING"}]
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "ERROR"):
+            pattern = f"vzdump task {re.escape(other)} of VM web \\(9002\\) still runs on node node1"
+            with self.assertRaisesRegex(PveBackupError, pattern):
+                self.run_session(cluster)
+        self.assertEqual(cluster.api.started, [])
+        self.assertEqual(cluster.shell_.written, {})
+        self.assertIn({"vmid": "9002", "typefilter": "vzdump", "source": "active"}, cluster.task_queries)
+
+    def test_a_session_that_lost_its_task_asks_the_provider_to_end_it_and_records_its_end_unknown(self):
+        cluster = FakeCluster(_result({"scsi0": ("new", "new", "full")}))
+        cluster.lost = PveTaskLost(
+            f"Lost the PVE API while following task {UPID} for 900s: GET /nodes/node1/tasks: Connection refused",
+            upid=UPID,
+            status=595,
+        )
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "ERROR"):
+            with self.assertRaises(PveBackupError) as raised:
+                self.run_session(cluster)
+        self.assertIn(
+            f"vzdump task {UPID} may still run on node node1: the provider was asked to end it; the next backup of the "
+            "VM checks how it ended before it uses the dirty bitmaps",
+            str(raised.exception),
+        )
+        self.assertEqual(cluster.shell_.stops, [("backup-9002", "task-1")])
+        runs = [entry["pve_run"] for entry in self.progress if "pve_run" in entry]
+        self.assertEqual((runs[-1]["upid"], runs[-1]["outcome"]), (UPID, "unknown"))
+        self.assertNotIn("vzdump_ok", runs[-1])
+        self.assertEqual(len(self.discarded), 1)
+
+    def test_a_session_that_lost_its_task_and_cannot_reach_the_provider_says_so(self):
+        cluster = FakeCluster(_result({"scsi0": ("new", "new", "full")}))
+        cluster.shell_.stop_error = NodeHelperError("ssh: connection refused")
+        cluster.lost = PveTaskLost(f"Lost the PVE API while following task {UPID} for 900s", upid=UPID)
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING"):
+            with self.assertRaisesRegex(PveBackupError, "the provider could not be asked to end it"):
+                self.run_session(cluster)
 
     def test_a_failed_vzdump_run_says_why_and_discards_the_session(self):
         cluster = FakeCluster(

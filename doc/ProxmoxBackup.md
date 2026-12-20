@@ -243,6 +243,10 @@ one disk can be backed up in full within an incremental session:
   and the next backup is an incremental;
 - a backup whose vzdump run succeeded but which was not registered, for example because its result file was lost,
   moved the bitmaps on: the next backup is a full;
+- a vzdump run whose end the backup server did not see, because its session lost the task (see below), may have moved
+  the bitmaps on: the next backup of the VM asks PVE how it ended, and one that ended OK, still runs or is gone from the
+  node's task history makes that backup a full, with a warning that names the run. So does a successful vzdump run of
+  the VM by an AltaStor token that this server did not start, such as another backup server's;
 - a disk added or resized since the previous backup starts a new bitmap.
 
 Each disk's chain starts at its own newest full backup, so a synthetic full merges each disk from there, and a restore
@@ -278,6 +282,17 @@ last resort, by `kill -9` or by a stop from the PVE web interface, leaves the VM
 access and fleecing images, and a guest it froze may stay frozen; the node helper repairs that before the session ends
 (needs abr-pve-backup 1.0.14), the session log says what it did, and the session names what stays with the command
 that clears it.
+
+**Following a task.** The backup server follows a backup's or a restore's PVE task through any node of the cluster.
+When no node answers, or one answers with an error that says nothing about the task, it tries again, through the next
+node, for up to 15 minutes: a node that cannot reach the task's node answers 595 or 596, a pveproxy that restarts 5xx,
+and the token that `abr inventory edit --password` replaces 401 until the setup has stored the new one, which the
+session then takes. Past that the session fails while the task may still run. A backup asks the provider to end its
+run and records the run's end as unknown, which the next backup of the VM checks before it uses the bitmaps. A restore
+asks PVE how its task stands: it leaves the VM to a task that still runs or ended OK and names the task, and removes a
+new VM only when its task failed. A backup does not start while an AltaStor vzdump run of the same VM still runs on its
+node, since that run's files have the names its own would get: it fails and names the task, and the job's retries back
+the VM up later.
 
 ## What a backup takes
 

@@ -35,7 +35,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from ...core.credential_encryption import decrypt_secret, is_encrypted
 from ...core.s3_diagnosis import CONNECTIVITY, CREDENTIALS, describe_s3_failure, without_create_hint
@@ -93,6 +93,7 @@ from ..vcenter.vcenter_backup import (
 )
 from .pve import PveError, PveNode, guest_config_smbios_uuid, restore_metadata, smbios_uuid, vm_disks
 from .pve_api import PveApiError, Upid, task_error, task_killed, task_succeeded
+from .setup import USER as PVE_USER
 from .setup import PveSetupError, ensure_package, package_path
 from .node_helper import NodeHelperUnsupported, SecretsOffer
 from .ssh import NodeShell, SshError
@@ -334,6 +335,96 @@ def last_vzdump_task(hypervisor_id: str, vmid: str, exclude_task_id: str) -> str
         if newest is None or finished > newest[0]:
             newest = (finished, str(record.get("id") or ""))
     return newest[1] if newest else None
+
+
+def _pve_run(record: Mapping[str, Any]) -> dict[str, Any]:
+    result = record.get("result") if isinstance(record.get("result"), dict) else {}
+    return result.get("pve_run") if isinstance(result.get("pve_run"), dict) else {}
+
+
+def _listed_end(entry: Mapping[str, Any]) -> str:
+    """How a task of a node's task list stands, when that may have moved a VM's bitmaps on."""
+    status = str(entry.get("status") or "")
+    if status == "RUNNING" or not entry.get("endtime"):
+        return "still runs"
+    return "ended OK" if status == "OK" or status.startswith("WARNINGS") else ""
+
+
+def unseen_runs(api: Any, hypervisor_id: str, vmid: str, chained: str, exclude_task_id: str, node: str) -> list[str]:
+    """vzdump runs of the VM since the run its chain rests on that may have moved its bitmaps on unknown to this server.
+
+    These are the runs it recorded without seeing them end, as when following the task failed, that ended OK, still
+    run, or are no longer in PVE's history; and successful runs of an AltaStor token that it never recorded. Each is
+    named by its UPID and how it stands. A chain whose own run was not recorded has nothing to compare with.
+    """
+    chained_run: dict[str, Any] = {}
+    runs: dict[str, dict[str, Any]] = {}
+    own: set[str] = set()
+    for record in catalog_records(TASKS):
+        run = _pve_run(record)
+        if str(record.get("hypervisor_id") or "") != hypervisor_id or str(run.get("vmid") or "") != vmid:
+            continue
+        if str(record.get("id") or "") == chained:
+            chained_run = run
+        elif str(record.get("id") or "") == exclude_task_id:
+            own.add(str(run.get("upid") or ""))
+        elif run.get("upid"):
+            runs[str(run["upid"])] = run
+    try:
+        since = Upid.parse(str(chained_run.get("upid") or "")).starttime
+    except ValueError:
+        return []
+
+    def after_chain(upid: str) -> bool:
+        try:
+            return upid != chained_run.get("upid") and upid not in own and Upid.parse(upid).starttime >= since
+        except ValueError:
+            return False
+
+    found: dict[str, str] = {}
+    listed: set[str] = set()
+    for name in dict.fromkeys(item for item in (node, str(chained_run.get("node") or "")) if item):
+        for entry in api.tasks(name, vmid=vmid, typefilter="vzdump", since=since, source="all", limit=500):
+            upid = str(entry.get("upid") or "")
+            listed.add(upid)
+            run = runs.get(upid)
+            if not after_chain(upid) or (run is not None and "vzdump_ok" in run):
+                continue
+            if run is None and not Upid.parse(upid).user.startswith(f"{PVE_USER}!"):
+                continue
+            how = _listed_end(entry)
+            if how:
+                found[upid] = how if run is not None else f"{how}, a run this server did not start"
+    for upid, run in runs.items():
+        if "vzdump_ok" in run or upid in listed or not after_chain(upid):
+            continue
+        try:
+            status = api.task_status(upid)
+        except PveApiError as exc:
+            found[upid] = f"PVE no longer tells how it ended: {exc}"
+            continue
+        if status.get("status") == "running":
+            found[upid] = "still runs"
+        elif task_succeeded(status):
+            found[upid] = "ended OK"
+    return [f"{upid} ({how})" for upid, how in found.items()]
+
+
+def running_vzdump(api: Any, node: str, vmid: str) -> str:
+    """An AltaStor vzdump task of the VM that runs on the node: one a session lost, or another backup server's. Its run
+    file has the name a new run's would get."""
+    for entry in api.tasks(node, vmid=vmid, typefilter="vzdump", source="active"):
+        try:
+            upid = Upid.parse(str(entry.get("upid") or ""))
+        except ValueError:
+            continue
+        if (
+            str(entry.get("status") or "") == "RUNNING"
+            and (upid.type, upid.id) == ("vzdump", vmid)
+            and upid.user.startswith(f"{PVE_USER}!")
+        ):
+            return upid.text
+    return ""
 
 
 def disk_bitmaps(disks: list[dict[str, Any]], previous: dict[str, Any] | None, incremental: bool) -> dict[str, str]:
@@ -999,6 +1090,12 @@ class TaskStop:
             return self._kill(f"the provider had not ended the backup {int(waited)} s after it was asked to")
         return False
 
+    def ask_provider(self) -> bool:
+        """Asks the provider to end the backup at its next step, once; answers whether it could be asked."""
+        if not self.provider_asked:
+            self.provider_asked = self._ask_provider()
+        return self.provider_asked
+
     def _ask_provider(self) -> bool:
         try:
             self.shell.helper.stop_run(run_base(self.vmid), self.run_id)
@@ -1017,6 +1114,20 @@ class TaskStop:
         self.api.stop_task_once(self.upid)
         self.killed = True
         return True
+
+
+def _lost_run(run_state: dict[str, Any], task_stop: TaskStop, progress_callback: ProgressCallback) -> str:
+    """Following the vzdump task failed while it may still run. The provider is asked to end it at its next step, and
+    the run is recorded with its end unknown: the next backup of the VM asks PVE how it ended before it uses the
+    bitmaps, which a run that ended well moved on. Answers what to say about it."""
+    run_state.update({"outcome": "unknown", "lost_at": utc_now()})
+    _record_run(progress_callback, run_state)
+    asked = task_stop.ask_provider()
+    return (
+        f"vzdump task {run_state['upid']} may still run on node {run_state['node']}: "
+        + ("the provider was asked to end it" if asked else "the provider could not be asked to end it")
+        + "; the next backup of the VM checks how it ended before it uses the dirty bitmaps"
+    )
 
 
 def clean_backup(shell: NodeShell, node: str, vmid: str, freeze: bool, emit: Callable[..., None]) -> str:
@@ -1303,7 +1414,8 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
         return stop["requested"] or cancel_requested(task_id)
 
     try:
-        with PveNode.from_record(hypervisor) as cluster:
+        hypervisor_id = str(hypervisor.get("id") or "")
+        with PveNode.from_record(hypervisor, reload=lambda: HYPERVISORS.get(hypervisor_id)) as cluster:
             if unrecorded:
                 resumed = _find_unrecorded(cluster, earlier_run, vmid, task_id, emit)
                 if resumed is None:
@@ -1426,9 +1538,13 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                             {**run_state, **({"quiesce": dict(quiesce)} if known else {}), "log_lines": log.lines},
                         )
 
-                status = cluster.api.wait_task(
-                    upid, on_log=on_line, on_poll=log.tick, should_stop=stopped, stop=task_stop, log_start=log_start
-                )
+                try:
+                    status = cluster.api.wait_task(
+                        upid, on_log=on_line, on_poll=log.tick, should_stop=stopped, stop=task_stop, log_start=log_start
+                    )
+                except Exception:
+                    left_on_node = _lost_run(run_state, task_stop, progress_callback)
+                    raise
                 run_state.update(
                     {"finished_at": utc_now(), "vzdump_ok": task_succeeded(status), "log_lines": log.lines}
                 )
@@ -1981,6 +2097,14 @@ def _start(
         f"{version}",
     )
 
+    other = running_vzdump(cluster.api, node, vmid)
+    if other:
+        raise PveBackupError(
+            f"vzdump task {other} of VM {vm_name} ({vmid}) still runs on node {node}: a run a session of this server "
+            "lost, or another backup server's. Its run files have the names this backup's would get, so back the VM "
+            "up again once it has ended"
+        )
+
     # PVE keeps no dirty bitmap for a VM that is not running: vzdump runs it only for the backup.
     running = str(located.get("status") or "") != "stopped"
     if incremental and previous is not None and running:
@@ -1997,6 +2121,24 @@ def _start(
                 "every disk is backed up in full",
                 log_level="warn",
             )
+        elif chained:
+            try:
+                unseen = unseen_runs(cluster.api, str(task.get("hypervisor_id") or ""), vmid, chained, task_id, node)
+                why = (
+                    f"may have moved on with vzdump runs this server did not see end: {'; '.join(unseen)}"
+                    if unseen
+                    else ""
+                )
+            except PveApiError as exc:
+                why = f"could not be checked against the vzdump runs of the VM since this chain's last one: {exc}"
+            if why:
+                incremental = False
+                emit(
+                    "prepare",
+                    11,
+                    f"The dirty bitmaps of VM {vm_name} {why}. So every disk is backed up in full",
+                    log_level="warn",
+                )
     elif incremental and previous is None:
         emit("prepare", 11, f"No earlier backup of {vm_name} to chain onto; taking a full backup")
     bitmaps = disk_bitmaps(disks, previous if incremental else None, incremental and running)

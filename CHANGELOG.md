@@ -367,6 +367,22 @@ All notable changes to this project are documented in this file.
   of `abr auth login`. The check was also skipped when its connection failed. The key is now checked on every connection
   that carries a request, through a proxy too, before anything is sent over it. The requests of a command share one
   connection.
+- Proxmox VE: a backup or restore session ended at the first error answer of the API while its PVE task ran on: a
+  node that could not reach the task's node (595, 596), a pveproxy that restarted (5xx), or the token that
+  `abr inventory edit --password` had just replaced (401). Following a task now tries again through the next node for
+  up to 15 minutes, up from 5 for an unreachable API alone, and a session takes the inventory's new token from the
+  catalog as soon as the setup has stored it.
+- Proxmox VE: a backup whose session lost its vzdump task left a gap in the chain that nothing reported. The task ran
+  on, its run moved the VM's dirty bitmaps on, and the next backup registered an incremental that missed every change
+  between the previous restore point and that run. A session that loses its task now asks the provider to end the run
+  and records the run's end as unknown. Before a backup uses the bitmaps, it asks PVE about every run of the VM since
+  the chain's own whose end it did not see: one that ended OK, still runs or is gone from the node's task history, and
+  a successful run of an AltaStor token that the server did not start, make every disk full, with a warning that names
+  the run. A backup no longer starts while an AltaStor vzdump run of the VM still runs on its node, whose run files it
+  would overwrite: it fails and names the task.
+- Proxmox VE: a restore whose session lost its task removed, or tried to remove, the VM that the task went on to
+  restore. It now asks PVE how the task stands, and leaves the VM to a task that still runs or ended OK, naming the
+  task; a new VM is removed only when its task failed.
 - `abr repo rebuild --all` ended at the first repository it could not read, with that repository's error alone,
   and the repositories after it were neither rebuilt nor named. It now goes on through every repository, names each
   one it could not rebuild with its error, and ends with a non-zero exit code.

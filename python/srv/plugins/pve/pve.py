@@ -21,7 +21,7 @@ import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping
+from typing import Any, Callable, Dict, List, Mapping
 from urllib.parse import quote
 
 from ..hypervisor import Hypervisor, ProgressCallback
@@ -486,9 +486,17 @@ def guest_config_identity_uid(text: Any) -> str:
 class PveNode(Hypervisor):
     PLATFORM = PLATFORM
 
-    def __init__(self, access: PveAccess, api: PveApi | None = None) -> None:
+    def __init__(
+        self,
+        access: PveAccess,
+        api: PveApi | None = None,
+        reload: Callable[[], Mapping[str, Any] | None] | None = None,
+    ) -> None:
+        """reload answers the inventory's record as the catalog holds it now, so that a session takes the API token
+        that a setup put in place while it ran."""
         self.access = access
         self._api: PveApi | None = api
+        self._reload = reload
         self._shells: dict[str, NodeShell] = {}
         self._lock = threading.Lock()
         self._status: list[dict[str, Any]] | None = None
@@ -496,8 +504,10 @@ class PveNode(Hypervisor):
         self._agent_refused = False
 
     @classmethod
-    def from_record(cls, record: Mapping[str, Any]) -> "PveNode":
-        return cls(access_from_record(record))
+    def from_record(
+        cls, record: Mapping[str, Any], reload: Callable[[], Mapping[str, Any] | None] | None = None
+    ) -> "PveNode":
+        return cls(access_from_record(record), reload=reload)
 
     # ---- connections ------------------------------------------------------------------------------------------------
 
@@ -509,7 +519,17 @@ class PveNode(Hypervisor):
                 token_id=self.access.token_id,
                 token_secret=self.access.token_secret,
                 trusted_certificates=self.access.certificates,
+                token_source=self._current_token if self._reload is not None else None,
             )
+
+    def _current_token(self) -> tuple[str, str] | None:
+        """The inventory's API token as the catalog holds it now."""
+        record = self._reload() if self._reload is not None else None
+        if not record:
+            return None
+        access = access_from_record(record)
+        self.access.token_id, self.access.token_secret = access.token_id, access.token_secret
+        return access.token_id, access.token_secret
 
     def disconnect(self) -> None:
         with self._lock:
