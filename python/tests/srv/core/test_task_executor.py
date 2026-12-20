@@ -7592,7 +7592,7 @@ class TaskExecutorTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "failed")
         self.assertIn(
-            "disk type must be one of: original, thin-provisioned, or thick-provisioned",
+            "disk type must be one of: original, thin-provisioned, thick-provisioned, or eager-zeroed",
             result["result"]["message"],
         )
         self.assertEqual(FakeVCenterNode.created_vms, [])

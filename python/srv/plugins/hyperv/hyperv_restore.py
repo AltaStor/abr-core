@@ -87,7 +87,7 @@ ProgressCallback = Callable[[dict[str, object]], None] | None
 # The steps, in percent, in which a session is told how far the creation of a fixed disk is.
 ALLOCATION_REPORT_STEP = 25
 _THIN_REQUESTS = {"thin", "dynamic", "thin-provisioned", "thin_provisioned"}
-_THICK_REQUESTS = {"thick", "fixed", "thick_eager", "thick_lazy", "eagerzeroedthick", "lazyzeroedthick"}
+_THICK_REQUESTS = {"thick", "fixed", "thick_eager", "eager-zeroed", "thick_lazy", "eagerzeroedthick", "lazyzeroedthick"}
 
 
 class HyperVRestoreError(RuntimeError):

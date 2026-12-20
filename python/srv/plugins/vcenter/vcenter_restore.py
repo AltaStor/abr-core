@@ -62,6 +62,7 @@ from .vcenter_backup import (
 )
 from .vcenter_disk_types import (
     DISK_PLACEMENT_FIELDS,
+    EAGER_ZEROED_REQUESTS,
     VddkDiskType,
     describe_disk_placement,
     disk_type_name_from_code,
@@ -798,12 +799,8 @@ def _resolve_source_disk_type_code(disk_entry: dict[str, Any], field_name: str) 
     return _normalize_restore_disk_type(source_code, field_name)  # type: ignore[return-value]
 
 
-def _resolve_requested_disk_type(
-    *,
-    parameters: dict[str, Any],
-    disk_entry: dict[str, Any],
-    disk_index: int | None = None,
-) -> tuple[str | int, int]:
+def _requested_disk_type(parameters: dict[str, Any], disk_index: int | None) -> Any:
+    """The disk type asked for this disk, or for all; None keeps the source's."""
     has_global_choice = "disk_type" in parameters and parameters.get("disk_type") not in (None, "")
     requested = parameters.get("disk_type") if has_global_choice else None
     disk_types = parameters.get("disk_types")
@@ -811,7 +808,16 @@ def _resolve_requested_disk_type(
         override = disk_types.get(str(disk_index))
         if override is not None:
             requested = override
+    return requested
 
+
+def _resolve_requested_disk_type(
+    *,
+    parameters: dict[str, Any],
+    disk_entry: dict[str, Any],
+    disk_index: int | None = None,
+) -> tuple[str | int, int]:
+    requested = _requested_disk_type(parameters, disk_index)
     if requested is None:
         return "original", _resolve_source_disk_type_code(disk_entry, "default disk type")
 
@@ -833,11 +839,10 @@ def _resolve_disk_provisioning(
         disk_index=disk_index,
     )
     thin = resolved_code == VddkDiskType.VMFS_THIN
-    eager_zeroed = (
-        not thin
-        and requested == "original"
-        and bool(disk_entry.get("source_disk_eager_zeroed"))
-    )
+    if requested == "original":
+        eager_zeroed = not thin and bool(disk_entry.get("source_disk_eager_zeroed"))
+    else:
+        eager_zeroed = str(_requested_disk_type(parameters, disk_index)).strip().lower() in EAGER_ZEROED_REQUESTS
     return {
         "requested": requested,
         "code": resolved_code,

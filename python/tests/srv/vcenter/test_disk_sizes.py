@@ -58,6 +58,27 @@ class VSphereDiskSizeTests(unittest.TestCase):
 
         self.assertEqual(manager.CreateVirtualDisk_Task.call_args.kwargs["spec"].capacityKb, 256 * 1024)
 
+    def test_every_provisioning_the_api_names_is_taken(self) -> None:
+        eager_source = {"source_disk_type_code": 5, "source_disk_eager_zeroed": True}
+        for requested, thin, eager in (
+            ("thin", True, False),
+            ("thick", False, False),
+            ("eager-zeroed", False, True),
+            ("original", False, True),
+            (None, False, True),
+        ):
+            found = vcenter_restore._resolve_disk_provisioning(
+                parameters={"disk_type": requested}, disk_entry=eager_source, disk_index=1
+            )
+            self.assertEqual((found["thin_provisioned"], found["eager_zeroed"]), (thin, eager), requested)
+
+        one_disk = {"disk_type": "thin", "disk_types": {"2": "eager-zeroed"}}
+        found = [
+            vcenter_restore._resolve_disk_provisioning(parameters=one_disk, disk_entry={"source_disk_type_code": 5}, disk_index=index)
+            for index in (1, 2)
+        ]
+        self.assertEqual([disk["eager_zeroed"] for disk in found], [False, True])
+
     def test_a_restore_of_an_older_record_takes_the_size_of_its_backup(self) -> None:
         layers = [
             {"abr_path": "/repo/full", "abr_backup_name": "disk", "source": "/repo/full/disk"},

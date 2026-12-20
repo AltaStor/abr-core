@@ -140,6 +140,31 @@ class RestoreCommands:
                 "restore points that record them). Off by default: the source VM may still be on the same network"
             ),
         )
+        start.add_argument(
+            "--disk-provisioning",
+            dest="disk_provisioning",
+            choices=("thin", "thick", "eager-zeroed"),
+            help=(
+                "How the restored disks are provisioned; without it each disk is as its source was. VMware takes all "
+                "three. Hyper-V makes thin disks dynamic and thick ones fixed. On Proxmox VE the storage decides"
+            ),
+        )
+        firmware = start.add_mutually_exclusive_group()
+        firmware.add_argument(
+            "--preserve-firmware",
+            dest="preserve_firmware",
+            action="store_const",
+            const=True,
+            default=None,
+            help="VMware: keep the source VM's firmware, BIOS or EFI; the default when the restore point records it",
+        )
+        firmware.add_argument(
+            "--no-preserve-firmware",
+            dest="preserve_firmware",
+            action="store_const",
+            const=False,
+            help="VMware: let the target decide the firmware. Refused for a VM with EFI, which would not boot",
+        )
         cluster = start.add_mutually_exclusive_group()
         cluster.add_argument(
             "--cluster-role",

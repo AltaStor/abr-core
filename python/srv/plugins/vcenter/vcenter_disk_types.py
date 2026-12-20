@@ -43,8 +43,12 @@ VDDK_DISK_TYPE_ALIASES: dict[str, int] = {
     "vmfs_flat": VddkDiskType.VMFS_FLAT,
 }
 
+# Thick disks that are zeroed when they are made, not block by block when they are first written
+EAGER_ZEROED_REQUESTS = frozenset({"eager-zeroed", "eager_zeroed", "eagerzeroedthick"})
+VDDK_DISK_TYPE_ALIASES.update(dict.fromkeys(EAGER_ZEROED_REQUESTS, VddkDiskType.VMFS_FLAT))
+
 RESTORE_DISK_TYPE_CODES = {VddkDiskType.VMFS_FLAT, VddkDiskType.VMFS_THIN}
-RESTORE_DISK_TYPE_HELP = "original, thin-provisioned, or thick-provisioned"
+RESTORE_DISK_TYPE_HELP = "original, thin-provisioned, thick-provisioned, or eager-zeroed"
 DISK_PLACEMENT_FIELDS = ("controller_type", "controller_bus", "unit_number")
 DISK_CONTROLLER_DISPLAY_NAMES = {
     "paravirtual": "PVSCSI",

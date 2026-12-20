@@ -14,7 +14,7 @@ from python.cli.cli_context import CliContext
 from python.cli.cli_output_renderer import CliOutputRenderer
 from python.cli.commands.restore_commands import RestoreCommands
 from python.cli.exit_codes import INVALID_STATE
-from python.cli.parsing.parser_builder import AltaStorParserBuilder
+from python.cli.parsing.parser_builder import AltaStorParserBuilder, build_parser
 from python.cli.services.restore_service import RestoreService
 
 
@@ -468,6 +468,20 @@ class RestoreStartInPlaceTests(unittest.TestCase):
 
         payload = self.service.build_start_payload(self._args(in_place=True, force=True))
         self.assertNotIn("preserve_mac_addresses", payload)
+
+    def test_disk_provisioning_and_firmware_are_sent_only_when_given(self) -> None:
+        def sent(*options: str) -> dict[str, object]:
+            args = build_parser().parse_args(
+                ["restore", "start", "--restore-point", "rp-1", "--in-place", "--force", *options]
+            )
+            payload = self.service.build_start_payload(args)
+            return {key: value for key, value in payload.items() if key in ("disk_provisioning", "preserve_firmware")}
+
+        self.assertEqual(sent(), {})
+        for kind in ("thin", "thick", "eager-zeroed"):
+            self.assertEqual(sent("--disk-provisioning", kind), {"disk_provisioning": kind})
+        self.assertEqual(sent("--preserve-firmware"), {"preserve_firmware": True})
+        self.assertEqual(sent("--no-preserve-firmware"), {"preserve_firmware": False})
 
 
 class RestoreCommandTests(unittest.TestCase):
