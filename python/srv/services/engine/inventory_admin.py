@@ -645,18 +645,27 @@ def _vm_reassignment_message(entry: dict[str, Any]) -> str:
 
 def _reconcile_jobs_after_vm_identity_change(
     inventory_id: str,
-    previous_vm_ids_by_name: dict[str, str],
+    previous_vm_names: dict[str, str],
     discovered_items: list[dict[str, Any]],
 ) -> None:
-    discovered_vms = [entry for entry in discovered_items if str(entry.get("resource_type") or "") == "virtual_machine"]
-    present_ids = {str(entry.get("external_id") or "") for entry in discovered_vms}
+    """Move the jobs of a VM that is gone to the VM that took its name since the last scan, as after a restore.
+
+    A VM that had the name before is another VM and not its successor, so a job never goes over to it.
+    previous_vm_names holds the names of the last scan by VM ID."""
+    present = {
+        str(entry.get("external_id") or ""): str(entry.get("name") or "")
+        for entry in discovered_items
+        if str(entry.get("resource_type") or "") == "virtual_machine"
+    }
+    gone: dict[str, list[str]] = {}
+    for vm_id, name in previous_vm_names.items():
+        if vm_id and name and vm_id not in present:
+            gone.setdefault(name, []).append(vm_id)
     replaced: dict[str, tuple[str, str]] = {}
-    for entry in discovered_vms:
-        name = str(entry.get("name") or "")
-        new_id = str(entry.get("external_id") or "")
-        old_id = previous_vm_ids_by_name.get(name)
-        if name and old_id and new_id and old_id != new_id and old_id not in present_ids:
-            replaced[old_id] = (new_id, name)
+    for name, old_ids in gone.items():
+        successors = [vm_id for vm_id, now in present.items() if vm_id and now == name and previous_vm_names.get(vm_id) != name]
+        if len(old_ids) == len(successors) == 1:
+            replaced[old_ids[0]] = (successors[0], name)
     if not replaced:
         return
     reassigned_at = utc_now()
@@ -735,8 +744,8 @@ def note_vm_reassignment(task: dict[str, Any]) -> dict[str, Any]:
 def rescan_inventory(record_id: str) -> dict[str, Any]:
     record = inventory_records._inventory_record_for_update(record_id)
     provider = InventoryProviderRegistry.resolve(record)
-    previous_vm_ids_by_name = {
-        str(resource.get("name") or ""): str(resource.get("external_id") or "")
+    previous_vm_names = {
+        str(resource.get("external_id") or ""): str(resource.get("name") or "")
         for resource in RESOURCES_BY_HV.get(record_id, {}).values()
         if resource.get("resource_type") == "virtual_machine" and resource.get("name")
     }
@@ -780,7 +789,7 @@ def rescan_inventory(record_id: str) -> dict[str, Any]:
         elif resource_type == "cluster":
             counts["cluster_count"] += 1
     replace_resources_for_hypervisor(record_id, items)
-    _reconcile_jobs_after_vm_identity_change(record_id, previous_vm_ids_by_name, items)
+    _reconcile_jobs_after_vm_identity_change(record_id, previous_vm_names, items)
     updated = dict(record)
     updated.update(counts)
     updated["status"] = "available"

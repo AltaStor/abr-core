@@ -95,6 +95,40 @@ class RescanKeepsJobsOnTheirVmTests(_RescanCase):
         self.assertIn("moved this job from VM vm-old", move["message"])
         self.assertIn("to VM vm-new", move["message"])
 
+    def test_a_job_whose_vm_is_gone_does_not_move_to_a_vm_that_had_the_same_name_before(self) -> None:
+        self._seen(_vm("vm-old", "app"), _vm("vm-namesake", "app"))
+        self._job("job-app", "vm-old")
+        self._job("job-namesake", "vm-namesake")
+
+        self._rescan(_vm("vm-namesake", "app"))
+
+        self.assertEqual((JOBS["job-app"]["vm_ids"], JOBS["job-namesake"]["vm_ids"]), (["vm-old"], ["vm-namesake"]))
+        self.assertEqual(JOBS["job-app"].get("vm_reassignments") or [], [])
+
+    def test_the_job_moves_to_the_successor_and_not_to_the_older_namesake(self) -> None:
+        self._seen(_vm("vm-old", "app"), _vm("vm-namesake", "app"))
+        self._job("job-app", "vm-old")
+
+        self._rescan(_vm("vm-namesake", "app"), _vm("vm-new", "app"))
+
+        self.assertEqual(JOBS["job-app"]["vm_ids"], ["vm-new"])
+
+    def test_a_job_moves_to_a_known_vm_that_was_renamed_to_take_the_place(self) -> None:
+        self._seen(_vm("vm-old", "app"), _vm("vm-next", "app-next"))
+        self._job("job-app", "vm-old")
+
+        self._rescan(_vm("vm-next", "app"))
+
+        self.assertEqual(JOBS["job-app"]["vm_ids"], ["vm-next"])
+
+    def test_two_possible_successors_leave_the_job_as_it_was(self) -> None:
+        self._seen(_vm("vm-old", "app"))
+        self._job("job-app", "vm-old")
+
+        self._rescan(_vm("vm-new-1", "app"), _vm("vm-new-2", "app"))
+
+        self.assertEqual(JOBS["job-app"]["vm_ids"], ["vm-old"])
+
     def test_a_vm_gone_without_a_successor_leaves_the_job_as_it_was(self) -> None:
         self._seen(_vm("vm-old", "app"))
         self._job("job-app", "vm-old")
