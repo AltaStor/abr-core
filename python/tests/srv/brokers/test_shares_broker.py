@@ -17,7 +17,7 @@ from unittest.mock import patch
 from python.srv.brokers import shares_broker
 from python.srv.brokers.broker_core import FAILED, INVALID_REQUEST, REFUSED, BrokerError
 from python.srv.services import posix_acl
-from python.tests.srv.brokers.fake_samba import SMB_CONF_TEXT, current_user, make_system
+from python.tests.srv.brokers.fake_samba import SMB_CONF_TEXT, current_user, make_system, open_above
 
 SHARE = "abr-k3j9x2qa$"
 OTHER_SHARE = "abr-z7w4c1vb$"
@@ -721,9 +721,10 @@ class CloseSharesTests(_BrokerCase):
         if group_writes:
             for item, mode in ((session.parent, 0o770), (session, 0o770), (session / "disk0.abrd", 0o660)):
                 os.chmod(item, mode)
-        passage = posix_acl.grant_passage(self.folder, USER)
+        with open_above(self.system.root):
+            passage = posix_acl.grant_passage(self.folder, USER)
         posix_acl.protect_tree(self.folder, USER)
-        self.assertTrue(passage)
+        self.assertEqual(passage, [str(self.system.root)])
         return uid, session
 
     def entries(self, uid: int, *paths: Path) -> list[str]:

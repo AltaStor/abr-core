@@ -37,7 +37,7 @@ from python.srv.services import (
 )
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import repository_admin, repository_records
-from python.tests.srv.brokers.fake_samba import SMB_CONF_TEXT, current_user, make_system
+from python.tests.srv.brokers.fake_samba import SMB_CONF_TEXT, current_user, make_system, open_above
 from python.tests.srv.rbac.rbac_case import RbacApiCase
 
 SHARE_NAME = r"^abr-[a-z0-9]{8}\$$"
@@ -436,10 +436,12 @@ class RestoreTests(_SharesCase):
             patch.object(posix_acl, "account_id", return_value=4242),
             patch.object(posix_acl, "access_acl", return_value=entry),
             patch.object(posix_acl, "release_tree", side_effect=posix_acl.PosixAclError("Input/output error")),
+            patch.object(posix_acl, "revoke_passage") as revoke,
             self.assertLogs("python.srv", level=logging.WARNING) as logs,
         ):
             outcome = repository_shares.restore_shares()
 
+        revoke.assert_called_once()
         self.assertEqual(outcome["restored"], ["Local-Repo-1"])
         self.assertIn("The ACL entries of abr-smb-other001 on", "\n".join(logs.output))
         self.assertIn("could not all be removed: Input/output error", "\n".join(logs.output))
@@ -671,6 +673,9 @@ class ProtectTests(_SharesCase):
         if not self.keeps_acls():
             self.skipTest("the file system of the temporary folder does not keep POSIX ACLs")
         self.uid = pwd.getpwnam("nobody").pw_uid
+        parents = open_above(self.root)
+        parents.start()
+        self.addCleanup(parents.stop)
         account = patch.object(posix_acl, "account_id", return_value=self.uid)
         account.start()
         self.addCleanup(account.stop)
@@ -787,6 +792,8 @@ class ProtectTests(_SharesCase):
     def test_removing_a_protected_share_takes_the_entries_off_before_the_account(self) -> None:
         self.protect()
         passage = self.stored()["metadata"]["share_passage"]
+        self.assertEqual(passage, [str(self.root)])
+        self.assertIsNotNone(self.share_entry(self.root))
 
         self.unshare()
 

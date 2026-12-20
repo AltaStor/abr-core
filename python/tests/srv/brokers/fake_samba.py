@@ -5,13 +5,17 @@ from __future__ import annotations
 
 import os
 import pwd
+import stat
 import subprocess
 import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from python.srv.brokers import shares_broker
+from python.srv.services import posix_acl
 
 SMB_CONF_TEXT = "[global]\n   workgroup = WORKGROUP\n   server role = standalone server\n\n[printers]\n   comment = All Printers\n"
 PARAMETERS = {"server role": "ROLE_STANDALONE", "config backend": "file", "passdb backend": "tdbsam"}
@@ -138,6 +142,20 @@ class FakeSystem:
 
 def current_user() -> str:
     return pwd.getpwuid(os.getuid()).pw_name
+
+
+def open_above(top: Path):
+    """A patch that shows the folders above a test's own folder as open to every account.
+
+    The share account is given passage through each closed folder above a repository.
+    The temporary folder may lie below a closed one, whose mode and ACL entries are not the test's to change."""
+    above = {*top.parents, *top.resolve().parents}
+
+    def shown(path, *args, **kwargs):
+        status = os.stat(path, *args, **kwargs)
+        return os.stat_result((status.st_mode | stat.S_IXOTH, *status[1:])) if Path(path) in above else status
+
+    return patch.object(posix_acl, "os", SimpleNamespace(**{**vars(os), "stat": shown}))
 
 
 def make_system() -> tuple[FakeSystem, tempfile.TemporaryDirectory]:
