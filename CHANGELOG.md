@@ -416,6 +416,10 @@ All notable changes to this project are documented in this file.
 - Proxmox VE: a restore whose session lost its task removed, or tried to remove, the VM that the task went on to
   restore. It now asks PVE how the task stands, and leaves the VM to a task that still runs or ended OK, naming the
   task; a new VM is removed only when its task failed.
+- A weekday option of abr job create and abr job edit (--days, --active-full-days, --synthetic-full-days,
+  --verify-days) given no weekday, such as "" or ",", was refused naming "--weekdays", an option the CLI does not have.
+  The refusal now names only the option given and lists the weekdays: "argument --days: must include at least one
+  weekday (Mon, Tue, Wed, Thu, Fri, Sat, Sun)".
 - abr repo add refused a folder the server cannot write into ("Path is not readable and writable"), so after a
   catalog loss the sessions on a share mounted read-only could not be rebuilt without making the share writable. A
   folder that holds backup sessions is now added read-only, with a warning that nothing can be written into it: it can
