@@ -652,6 +652,16 @@ class UnseenRunTests(unittest.TestCase):
             ],
         )
 
+    def test_on_its_own_storage_a_run_of_another_server_is_not_counted(self):
+        api = self.Api([self.listed(0, "OK"), self.listed(5, "OK", user="abr@pve!altastor-other"), self.listed(6, "OK")])
+        records = [("task-0", {"upid": self.upid(0), "vzdump_ok": True})]
+        with patch.object(pve_backup, "catalog_records", return_value=[
+            {"id": task_id, "hypervisor_id": "inv-1", "result": {"pve_run": {"vmid": "9002", "node": "node1", **run}}}
+            for task_id, run in records
+        ]):
+            found = unseen_runs(api, "inv-1", "9002", "task-0", "task-now", "node1", "abr@pve!altastor-inv1")
+        self.assertEqual(found, [f"{self.upid(6)} (ended OK, a run this server did not start)"])
+
     def test_a_successful_run_of_an_altastor_token_the_server_never_recorded_is_named(self):
         api = self.Api(
             [
@@ -1334,6 +1344,84 @@ class SessionTests(unittest.TestCase):
         )
         self.assertEqual(pve_backup.lock_holders(api, "node1", UPID), [f"{job} of root@pam"])
         self.assertEqual(api.asked, [("node1", {"typefilter": "vzdump", "source": "active"})])
+
+    @staticmethod
+    def full_result() -> dict:
+        return _result(
+            {"scsi0": ("new", "new", "full"), "efidisk0": ("new", "new", "full"), "tpmstate0": ("new", "new", "full")}
+        )
+
+    def test_an_inventory_on_the_shared_storage_moves_to_its_own_and_names_its_run_files_after_it(self):
+        cluster = FakeCluster(self.full_result())
+        cluster.shell_.own_storages = True
+        cluster.result["storage"] = "abr-inv1"
+        original = cluster.api.start_task
+
+        def start_task(path, **params):
+            upid = original(path, **params)
+            # The provider names its result file after its storage.
+            cluster.shell_.files["/run/abr/backup-9002-abr-inv1.result.json"] = cluster.shell_.files.pop(RESULT_FILE)
+            return upid
+
+        cluster.api.start_task = start_task
+        outcome = self.run_session(cluster)
+        self.assertEqual(cluster.shell_.storages_added, ["abr-inv1"])
+        self.assertEqual(HYPERVISORS["inv-1"]["metadata"]["pve"]["storage"], "abr-inv1")
+        run = cluster.shell_.written["/run/abr/backup-9002-abr-inv1.json"]
+        self.assertEqual(run["storage"], "abr-inv1")
+        self.assertEqual(cluster.api.started[0][1]["storage"], "abr-inv1")
+        self.assertIn("/run/abr/backup-9002-abr-inv1.result.json", cluster.shell_.removed)
+        runs = [entry["pve_run"] for entry in self.progress if "pve_run" in entry]
+        self.assertEqual(runs[-1]["storage"], "abr-inv1")
+        self.assertTrue(any("now backs up to its own storage abr-inv1, not the shared abr" in entry.get("message", "")
+                            for entry in self.progress))
+        self.assertEqual(outcome["resolved_backup_type"], "ActiveFull")
+        self.assertEqual(outcome["pve"]["storage"], "abr-inv1")
+
+    def test_the_first_backup_to_its_own_storage_is_a_full_that_says_why(self):
+        self.previous = {"task_id": "task-0", "pve": {"task_id": "task-0", "storage": "abr"},
+                         "disks": [{"drive": "scsi0", "capacity_bytes": 5 << 30}]}
+        cluster = FakeCluster(self.full_result())
+        cluster.access.storage = "abr-inv1"
+        cluster.result["storage"] = "abr-inv1"
+        original = cluster.api.start_task
+
+        def start_task(path, **params):
+            upid = original(path, **params)
+            cluster.shell_.files["/run/abr/backup-9002-abr-inv1.result.json"] = cluster.shell_.files.pop(RESULT_FILE)
+            return upid
+
+        cluster.api.start_task = start_task
+        outcome = self.run_session(cluster, {"resolved_backup_type": "Incremental"})
+        run = cluster.shell_.written["/run/abr/backup-9002-abr-inv1.json"]
+        self.assertEqual({disk["bitmap"] for disk in run["disks"].values()}, {"new"})
+        self.assertTrue(any(
+            "The previous backup of web went to the storage abr, and PVE keeps a VM's dirty bitmaps per storage: "
+            "this first backup to abr-inv1 is a full" in entry.get("message", "") for entry in self.progress))
+        self.assertFalse(any("no longer had the dirty bitmap" in warning for warning in outcome["warnings"]))
+
+    def test_a_point_of_an_earlier_version_counts_as_one_on_the_shared_storage(self):
+        self.previous = {"task_id": "task-0", "pve": {"task_id": "task-0"},
+                         "disks": [{"drive": "scsi0", "capacity_bytes": 5 << 30}]}
+        cluster = FakeCluster(_result({"scsi0": ("use", "reuse", "incremental"), "efidisk0": ("new", "new", "full"),
+                                       "tpmstate0": ("new", "new", "full")}))
+        with patch.object(pve_backup, "unseen_runs", lambda *args: []):
+            outcome = self.run_session(cluster, {"resolved_backup_type": "Incremental"})
+        run = cluster.shell_.written["/run/abr/backup-9002.json"]
+        self.assertEqual(run["disks"]["drive-scsi0"]["bitmap"], "use")
+        self.assertEqual(outcome["pve"]["storage"], "abr")
+
+    def test_an_older_helper_leaves_the_inventory_on_the_shared_storage(self):
+        cluster = FakeCluster(self.full_result())
+        self.run_session(cluster)
+        self.assertIn("/run/abr/backup-9002.json", cluster.shell_.written)
+        self.assertNotIn("metadata", HYPERVISORS["inv-1"])
+
+    def test_on_its_own_storage_only_the_servers_own_runs_count(self):
+        other = UPID.replace("altastor-inv1", "altastor-other")
+        api = UnseenRunTests.Api([{"node": "node1", "upid": other, "status": "RUNNING"}])
+        self.assertEqual(pve_backup.running_vzdump(api, "node1", "9002"), other)
+        self.assertEqual(pve_backup.running_vzdump(api, "node1", "9002", "abr@pve!altastor-inv1"), "")
 
     def test_a_session_that_lost_its_task_asks_the_provider_to_end_it_and_records_its_end_unknown(self):
         cluster = FakeCluster(_result({"scsi0": ("new", "new", "full")}))

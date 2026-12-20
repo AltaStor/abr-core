@@ -329,7 +329,7 @@ def release(record: Mapping[str, Any]) -> list[str]:
                 private_key=access.ssh_key,
                 host_keys=[str(key) for key in node.get("host_keys") or []],
             ) as shell:
-                removed = tear_down(shell, inventory_id)
+                removed = tear_down(shell, inventory_id, access.storage)
         except (SshError, PveSetupError) as exc:
             failures.append(f"{node.get('name')}: {exc}")
             continue
@@ -338,6 +338,7 @@ def release(record: Mapping[str, Any]) -> list[str]:
     warning = (
         f"Could not remove AltaStor's API token and SSH key from the Proxmox VE cluster ({'; '.join(failures)}). "
         f"Remove the token abr@pve!{token_name(inventory_id)} and the root SSH key marked {inventory_id} by hand"
+        + (f", and the storage with pvesm remove {access.storage}" if access.storage != "abr" else "")
     )
     logger.warning("%s", warning)
     return [warning]

@@ -17,8 +17,18 @@ The backup server never touches the disks. It starts each backup and restore as 
 an API token of its own, and hands the provider what the task needs in a run file it writes to `/run/abr` on the node
 through AltaStor's node helper over SSH: the repository and the backups to write or read. The secrets never go into a
 file: the helper keeps them in memory and hands them once to the task, see [The node helper](#the-node-helper). The
-provider runs only tasks the backup server started: a backup or restore on the `abr` storage started from the PVE
+provider runs only tasks the backup server started: a backup or restore on AltaStor's storage started from the PVE
 web interface, a PVE backup job or the shell is refused.
+
+**A storage per backup server.** Each backup server has a storage of its own in PVE, `abr-<id>`, after the 12 characters
+its inventory's API token is named after, which the setup adds. PVE keeps a VM's dirty bitmaps per storage, so several
+backup servers can back up the same VMs, each with incrementals of its own, and the run files of a server on the nodes
+carry its storage's name. Servers of earlier versions shared one storage, `abr`, and took each other's vzdump runs for
+their own, so their incrementals missed changes. Such a server moves to a storage of its own at its next backup or
+restore of the cluster, through the node helper of abr-pve-backup 1.0.24, and says so in the session; the first backup
+of each VM after that is a full (`IncrementalFallbackToFull`), and its session says that the previous backup went to the
+shared storage. The shared `abr` stays for the servers not yet upgraded; once none uses it, `pvesm remove abr` on a node
+removes it.
 The backup server keeps the catalog, the manifests and the keys, merges chains, applies retention and verifies, as for
 the other platforms.
 
@@ -174,13 +184,13 @@ remove by hand in `warnings`, and the CLI prints each as a "Warning:" line on st
 
 ## Removing AltaStor from a cluster
 
-1. `abr inventory remove --name <inventory>` takes this backup server's API token and SSH key back. The inventories of
-   other backup servers keep theirs.
+1. `abr inventory remove --name <inventory>` takes this backup server's storage, API token and SSH key back. The
+   inventories of other backup servers keep theirs.
 2. `apt-get remove abr-pve-backup` on every node, or `apt-get purge`, which also removes the logs in `/var/log/abr`.
-   The package's removal takes the "abr" storage out of `/etc/pve/storage.cfg` with the last node that has the package.
-   A node that still has the package keeps the storage for the cluster, as does a node that does not answer, and the
-   removal names them; `pvesm remove abr` removes it by hand. While the storage stays, PVE on a node without the
-   package warns `unsupported type 'abr'` on every command.
+   The package's removal takes the storages of type abr, the shared "abr" and each server's own, out of
+   `/etc/pve/storage.cfg` with the last node that has the package. A node that still has the package keeps them for the
+   cluster, as does a node that does not answer, and the removal names them; `pvesm remove <name>` removes one by hand.
+   While one stays, PVE on a node without the package warns `unsupported type 'abr'` on every command.
 3. Once no backup server uses the cluster, as root on a node: `pveum user delete abr@pve`, `pveum role delete
    AltaStorBackup`, and `rm -f /etc/pve/priv/abr-node-helper /etc/pve/priv/abr-node-helper.previous`.
 
@@ -523,7 +533,7 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | `S3 bucket ... is not accessible at endpoint ...: curlCode: 28` | The network between that node and the S3 endpoint: the node gave up after several attempts to connect |
 | `mounting //server/share failed` | The share's account and password, and that every node reaches the share on TCP 445 |
 | `mounting //server/share failed: mount error(13): Permission denied. The cause: the file server refuses the host account ...` | The host account's password was changed on the file server: give the repository the current one with `abr repo edit --name <repo> --host-password` |
-| `unsupported type 'abr'` in the output of `pvesm` or `pvesh` on a node | The node has no abr-pve-backup package while the cluster has the abr storage: a backup on that node installs the package, or remove the package from every node, which removes the storage with the last of them |
+| `unsupported type 'abr'` in the output of `pvesm` or `pvesh` on a node | The node has no abr-pve-backup package while the cluster has a storage of type abr: a backup on that node installs the package, or remove the package from every node, which removes the storage with the last of them |
 | `storage 'abr' does not exist` | The cluster has no abr storage, as after abr-pve-backup was removed from every node: set it up again with `abr inventory edit --password` |
 | `does not have the abr-pve-backup package, and this appliance has none` | Put the package on the appliance (`ALTASTOR_PVE_PACKAGE_PATH`), or install it on the node |
 | `apt could not install abr-pve-backup ..., since the node could not reach its package repositories` | The node's network to its Debian repositories, or the proxy apt is set to use there: the message names each download that failed and apt's reason, such as `Unable to connect` or `Could not resolve` |

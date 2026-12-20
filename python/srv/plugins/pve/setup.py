@@ -11,8 +11,9 @@ The admin gives the address of one node and its root password. abr-core logs in 
    (see node_helper.py);
 3. pins what the cluster tells about itself over that connection: every node's SSH host keys and the certificates of
    the REST API, the cluster's root CA and any certificate a node has in place of the one the CA issued;
-4. installs the abr-pve-backup package on every node with SSH, the new key and the helper, then adds the "abr"
-   storage, in this order, since a node without the package complains about an unknown storage type on every command;
+4. installs the abr-pve-backup package on every node with SSH, the new key and the helper, then adds the storage of
+   this server, abr-<id> (see storage_name), in this order, since a node without the package complains about an
+   unknown storage type on every command;
 5. creates the PVE user abr@pve with its own role, granted on /, and an API token for this inventory;
 6. checks the token through the API.
 
@@ -43,6 +44,7 @@ from .node_helper import (
     AptError,
     NodeHelperError,
     NodeHelperMissing,
+    NodeHelperUnsupported,
     helper_from_package,
     helper_version,
     version_key,
@@ -67,7 +69,9 @@ HANDSHAKE_RETRY_PAUSE_SECONDS = 5.0
 
 USER = "abr@pve"
 ROLE = "AltaStorBackup"
-STORAGE = "abr"
+# The storage that backup servers of earlier versions share. Each server now has one of its own (storage_name), since
+# PVE keeps a VM's dirty bitmaps per storage: servers that shared one took each other's vzdump runs for their own.
+SHARED_STORAGE = "abr"
 PACKAGE = "abr-pve-backup"
 SUPPORTED_MAJOR_VERSION = 9
 # What backups, restores, the inventory and the checks around them need, found the smallest set on PVE 9: restores
@@ -127,6 +131,12 @@ def _say(progress: Progress | None, message: str) -> None:
 def token_name(inventory_id: str) -> str:
     """The API token of one inventory; another inventory or server keeps its own token on the same user."""
     return "altastor-" + re.sub(r"[^A-Za-z0-9]", "", str(inventory_id))[:12]
+
+
+def storage_name(inventory_id: str) -> str:
+    """The storage of one inventory's backup server, abr-<the 12 characters its API token is named after>: PVE keeps the
+    VMs' dirty bitmaps per storage, and the run files on the nodes carry its name."""
+    return "abr-" + token_name(inventory_id).removeprefix("altastor-").lower()
 
 
 def key_comment(inventory_id: str) -> str:
@@ -438,36 +448,32 @@ def _ensure_access(shell: NodeShell, inventory_id: str, inventory_name: str, mad
     return f"{USER}!{name}", secret
 
 
-def _ensure_storage(shell: NodeShell, made: _Made) -> list[str]:
-    """The "abr" storage, for backups only and on every node; returns what changed."""
+def _ensure_storage(shell: NodeShell, made: _Made, name: str) -> list[str]:
+    """This server's storage of type abr, for backups only and on every node; returns what changed."""
     storages = {
         str(item.get("storage")): item
         for item in _json(shell, ["pvesh", "get", "/storage", "--output-format", "json"]) or []
     }
-    existing = storages.get(STORAGE)
+    existing = storages.get(name)
     if existing is None:
-        shell.run(["pvesm", "add", "abr", STORAGE, "--content", "backup", "--prune-backups", "keep-all=1"])
-        made.storage = True
-        return [f"added the {STORAGE} storage"]
+        shell.run(["pvesm", "add", "abr", name, "--content", "backup", "--prune-backups", "keep-all=1"])
+        made.storage = name
+        return [f"added the {name} storage"]
     if str(existing.get("type")) != "abr":
         raise PveSetupError(
-            f"This cluster has a storage named {STORAGE} of type {existing.get('type')}. AltaStor needs that name for "
-            "its own storage; rename or remove the other one"
+            f"This cluster has a storage named {name} of type {existing.get('type')}. AltaStor needs that name for "
+            "this server's storage; rename or remove the other one"
         )
-    command = ["pvesm", "set", STORAGE]
+    command = ["pvesm", "set", name]
     changes = []
     if str(existing.get("content") or "") != "backup":
         command += ["--content", "backup"]
-        changes.append(f"the {STORAGE} storage holds backups only")
+        changes.append(f"the {name} storage holds backups only")
     removed = [option for option in ("nodes", "disable") if existing.get(option) not in (None, "", 0, "0")]
     if removed:
         command += ["--delete", ",".join(removed)]
         changes += [
-            (
-                f"the {STORAGE} storage is available on every node"
-                if option == "nodes"
-                else f"the {STORAGE} storage is enabled"
-            )
+            (f"the {name} storage is available on every node" if option == "nodes" else f"the {name} storage is enabled")
             for option in removed
         ]
     if changes:
@@ -644,7 +650,8 @@ class _Made:
     key: bool = False
     # The nodes that had no package before, with their pinned host keys.
     packages: list[dict[str, Any]] = field(default_factory=list)
-    storage: bool = False
+    # The name of the storage it added.
+    storage: str = ""
     role: bool = False
     user: bool = False
     token: bool = False
@@ -681,7 +688,7 @@ def _take_back(first: NodeShell, inventory_id: str, made: _Made) -> str:
     for done, what, command in (
         (made.user, f"the PVE user {USER}", ["pveum", "user", "delete", USER]),
         (made.role, f"the role {ROLE}", ["pveum", "role", "delete", ROLE]),
-        (made.storage, f"the {STORAGE} storage", ["pvesm", "remove", STORAGE]),
+        (bool(made.storage), f"the {made.storage} storage", ["pvesm", "remove", made.storage]),
     ):
         if done:
             undo(what, f"remove it with: {' '.join(command)}", lambda command=command: first.run(command))
@@ -838,7 +845,8 @@ def _set_up(
                 versions[node["name"]] = ensure_package(shell, node["name"], package, progress, warnings.append)
         except SshError as exc:
             raise PveSetupError(f"Node {node['name']} at {node['address']}: {exc}", node=node["name"]) from exc
-    for change in _ensure_storage(first, made):
+    storage = storage_name(inventory_id)
+    for change in _ensure_storage(first, made, storage):
         _say(progress, f"Changed: {change}")
 
     addresses = [address] + [node["address"] for node in nodes if node["address"] and node["address"] != address]
@@ -849,7 +857,7 @@ def _set_up(
         with PveApi(
             addresses, port=api_port, token_id=token_id, token_secret=token_secret, trusted_certificates=certificates
         ) as api:
-            api.get(f"/nodes/{nodes[0]['name']}/storage/{STORAGE}/status")
+            api.get(f"/nodes/{nodes[0]['name']}/storage/{storage}/status")
     except PveApiError as exc:
         raise PveSetupError(f"The new API token does not work: {exc}") from exc
     return {
@@ -862,7 +870,7 @@ def _set_up(
                 {"name": node["name"], "address": node["address"], "host_keys": node["host_keys"]} for node in nodes
             ],
             "certificates": certificates,
-            "storage": STORAGE,
+            "storage": storage,
             "package_versions": versions,
             "set_up_at": utc_now(),
         },
@@ -887,10 +895,17 @@ def restrict_key(shell: NodeShell, *, ssh_key: str, source: str, inventory_id: s
     return True
 
 
-def tear_down(shell: NodeShell, inventory_id: str) -> list[str]:
-    """Removes what one inventory alone used, through the node helper: its API token and its SSH key. The user, the
-    role, the package, the helper and the storage stay for other inventories and servers; returns what was removed."""
+def tear_down(shell: NodeShell, inventory_id: str, storage: str = SHARED_STORAGE) -> list[str]:
+    """Removes what one inventory alone used, through the node helper: its storage, its API token and its SSH key. The
+    user, the role, the package, the helper and the shared storage stay for other inventories and servers; returns
+    what was removed."""
     removed = []
+    if storage != SHARED_STORAGE:
+        try:
+            if shell.helper.remove_storage(storage):
+                removed.append(f"storage {storage}")
+        except NodeHelperUnsupported:
+            logger.warning("The node helper on %s is too old to remove the storage %s", shell.address, storage)
     if shell.helper.remove_token(inventory_id):
         removed.append(f"API token {USER}!{token_name(inventory_id)}")
     # The key is removed last: the connection that removes it uses it.

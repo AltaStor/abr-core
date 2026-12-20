@@ -376,6 +376,13 @@ All notable changes to this project are documented in this file.
   of `abr auth login`. The check was also skipped when its connection failed. The key is now checked on every connection
   that carries a request, through a proxy too, before anything is sent over it. The requests of a command share one
   connection.
+- Proxmox VE: several backup servers that backed up the same VMs of a cluster shared one storage, `abr`, and with it
+  each VM's dirty bitmaps and run files on the nodes: each server took the other's vzdump runs for its own, and its
+  incrementals missed the changes those runs had moved the bitmaps past. Each server now has a storage of its own,
+  `abr-<id>`, which a setup adds, and a server set up before moves to at its next backup or restore of the cluster
+  (abr-pve-backup 1.0.24); its run files carry the storage's name, and removing the inventory removes the storage. The
+  first backup of each VM on the new storage is a full, and its session says why. The shared `abr` stays for servers not
+  yet upgraded.
 - Proxmox VE: a backup that waited more than an hour for the node's vzdump lock, held for example by a nightly PVE
   backup job to Proxmox Backup Server, failed with "run file ... expired", which did not say that another backup held
   the node, and raising `ALTASTOR_PVE_RUN_FILE_MINUTES` did not help, since the node helper kept the secrets for an

@@ -415,6 +415,26 @@ class NodeHelper:
             raise self.failure("collect-config", result)
         return result.error_text
 
+    def ensure_storage(self, name: str) -> bool:
+        """Adds a backup server's own storage of type abr when the cluster lacks it; answers whether it added it."""
+        return bool(self._storage_answer("ensure-storage", name).get("added"))
+
+    def remove_storage(self, name: str) -> bool:
+        """Removes a backup server's own storage; answers whether the cluster had it."""
+        return bool(self._storage_answer("remove-storage", name).get("removed"))
+
+    def _storage_answer(self, command: str, name: str) -> dict[str, Any]:
+        result = self.call(command, name, check=False)
+        if result.status == 2 and f"unknown command {command}" in result.error_text:
+            raise NodeHelperUnsupported(f"The node helper on {self.address} is too old to {command.split('-')[0]} a storage")
+        if result.status != 0:
+            raise self.failure(command, result)
+        try:
+            answer = json.loads(result.text or "null")
+        except ValueError as exc:
+            raise NodeHelperError(f"The node helper on {self.address} answered {command} with {result.text[:200]!r}") from exc
+        return answer if isinstance(answer, dict) else {}
+
     def remove_token(self, inventory_id: str) -> bool:
         return bool(self.answer("remove-token", inventory_id).get("removed"))
 

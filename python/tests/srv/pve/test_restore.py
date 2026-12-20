@@ -880,6 +880,28 @@ class SessionTests(unittest.TestCase):
     def removals(self, cluster: FakeCluster) -> list[str]:
         return [path for path, _params in cluster.api.started if path.startswith("DELETE")]
 
+    def test_a_restore_on_its_own_storage_reads_its_archive_and_run_files_by_its_name(self):
+        cluster = FakeCluster()
+        cluster.shell_.own_storages = True
+        cluster.result["storage"] = "abr-inv1"
+        original = cluster.api.start_task
+
+        def start_task(path, method="POST", **params):
+            upid = original(path, method, **params)
+            if path.endswith("/qemu"):
+                # The provider names its result file after its storage.
+                for name in [name for name in cluster.shell_.files if name.startswith("/run/abr/restore-9002-")]:
+                    cluster.shell_.files[name.replace(".result.json", "-abr-inv1.result.json")] = cluster.shell_.files.pop(name)
+            return upid
+
+        cluster.api.start_task = start_task
+        self.run_session(cluster)
+        self.assertEqual(cluster.shell_.storages_added, ["abr-inv1"])
+        created = [params for path, params in cluster.api.started if path.endswith("/qemu")]
+        self.assertTrue(created[0]["archive"].startswith("abr-inv1:backup/9002/qemu-"))
+        written = [name for name in cluster.shell_.written if name.startswith("/run/abr/restore-9002-")]
+        self.assertTrue(written and all(name.endswith("-abr-inv1.json") for name in written))
+
     def test_a_restore_that_lost_its_running_task_leaves_the_vm_to_it_and_names_the_task(self):
         cluster, message = self.lost_restore({"status": "running"})
         self.assertIn(
