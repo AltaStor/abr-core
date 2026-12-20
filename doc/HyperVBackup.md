@@ -467,5 +467,5 @@ Lock validation. Credentials and encryption keys are never written to either.
 | `Application-consistent checkpoint ... failed` | The guest's *Backup (volume shadow copy)* integration service or VSS writers |
 | `no longer knows the previous backup's position` | Expected after a disk was moved or replaced; that disk was backed up in full and the others incrementally |
 | `Virtual switch(es) ... do not exist on` | Map the adapters to switches the target host has; in place, recreate the switch the VM was connected to, or restore out of place |
-| `did not list its VMs within 90s` (server log) | That node's Hyper-V management service or cluster storage; the node is shown as unavailable and the rest of the cluster goes on |
+| `did not list its VMs within` (server log) | That node's Hyper-V management service or cluster storage; the node is shown as unavailable and the rest of the cluster goes on. A node may take 90 s, and 2 s more for each VM it had at the inventory's last scan |
 | `has N checkpoint(s); replacing its disks would break` | Delete the VM's checkpoints, or restore out of place |

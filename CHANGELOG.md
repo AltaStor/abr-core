@@ -234,6 +234,11 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Hyper-V: an inventory scan reads the guest OS, checkpoints, network adapters, processor count and startup memory of
+  the VMs of a node with one CIM query each, where Hyper-V's cmdlets took about a third of a second for each VM or
+  adapter; a node with 22 VMs is scanned in about a third less time. Disk drives are still read with the cmdlets, since
+  jobs choose disks by their slots. A node may take 90 s and 2 s more for each VM it had at the inventory's last scan
+  before it is shown as unavailable; until now every node had 90 s.
 - Hyper-V: backups no longer wait for each other through `MAX_CONCURRENT_BACKUPS` (1), which was set for the backups
   this server reads itself: a Hyper-V backup's data mover runs on the host. Two backups run at a time on each node
   (`ALTASTOR_HYPERV_BACKUPS_PER_HOST`), counted by the node that owns the VM at the inventory's last scan, and together

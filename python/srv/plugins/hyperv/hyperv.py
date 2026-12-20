@@ -53,6 +53,8 @@ PROBE_TIMEOUT_SECONDS = 5
 OPERATION_TIMEOUT_SECONDS = 120
 READ_TIMEOUT_SECONDS = 180
 NODE_SNAPSHOT_TIMEOUT_SECONDS = 90
+# Each VM a node had at the inventory's last scan gives its listing this much more time.
+NODE_SNAPSHOT_SECONDS_PER_VM = 2
 RECONNECT_PAUSE_SECONDS = 10
 CONNECTION_ERRORS = (requests.ConnectionError, requests.Timeout)
 SCRIPT_DIR = Path(__file__).resolve().parent / "scripts"
@@ -411,6 +413,8 @@ class HyperVNode(Hypervisor):
         self._bundles: Dict[str, str] = {}
         self._host_notices: Dict[str, List[str]] = {}
         self._lock = threading.Lock()
+        # How many VMs each node had at the inventory's last scan, by node name in lower case.
+        self.known_vm_counts: Dict[str, int] = {}
 
     def connect(self) -> None:
         if self._client is not None:
@@ -504,23 +508,24 @@ class HyperVNode(Hypervisor):
         missing = [node for node in self._nodes if node.lower() not in self._snapshots]
         if not missing:
             return
+        limit = self._snapshot_limit(missing)
         pool = ThreadPoolExecutor(max_workers=len(missing))
         futures = {pool.submit(self._node_snapshot, node): node for node in missing}
-        done, pending = wait(futures, timeout=NODE_SNAPSHOT_TIMEOUT_SECONDS)
+        done, pending = wait(futures, timeout=limit)
         pool.shutdown(wait=False, cancel_futures=True)
         for future in done:
             future.result()
         if pending and len(pending) == len(self._nodes):
             raise HyperVError(
-                f"No Hyper-V node of {self.host} listed its VMs within {NODE_SNAPSHOT_TIMEOUT_SECONDS}s "
+                f"No Hyper-V node of {self.host} listed its VMs within {limit:g}s "
                 f"({', '.join(sorted(futures[future] for future in pending))})"
             )
         for future in pending:
             node = futures[future]
             logger.warning(
-                "Hyper-V node %s did not list its VMs within %ds; treating it as unavailable for now",
+                "Hyper-V node %s did not list its VMs within %gs; treating it as unavailable for now",
                 node,
-                NODE_SNAPSHOT_TIMEOUT_SECONDS,
+                limit,
             )
             with self._lock:
                 self._snapshots.setdefault(
@@ -532,6 +537,11 @@ class HyperVNode(Hypervisor):
                         "network_adapters": [],
                     },
                 )
+
+    def _snapshot_limit(self, nodes: List[str]) -> float:
+        """How long the nodes may take to list their VMs: longer for a node that had more VMs at the last scan."""
+        most = max((int(self.known_vm_counts.get(node.lower()) or 0) for node in nodes), default=0)
+        return NODE_SNAPSHOT_TIMEOUT_SECONDS + NODE_SNAPSHOT_SECONDS_PER_VM * most
 
     def get_all_vms(self) -> List[Dict[str, Any]]:
         return self.get_inventory()["virtual_machines"]
