@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
+"""Hyper-V backups run on their hosts, so the task pool counts them per host instead of against MAX_CONCURRENT_BACKUPS."""
+
+from __future__ import annotations
+
+import unittest
+from concurrent.futures import Future
+from unittest.mock import patch
+
+from python.srv.core import task_pool as tp_mod
+
+INVENTORIES = {
+    "hv": {"id": "hv", "kind": "hyper-v"},
+    "vc": {"id": "vc", "kind": "vcenter"},
+}
+VMS = {
+    "hv": {
+        ("virtual_machine", f"vm-{node}{number}"): {"payload": {"host_name": f"NODE-{node.upper()}"}}
+        for node in "ab"
+        for number in range(1, 5)
+    }
+}
+
+
+def _backup(task_id: str, vm: str, inventory: str = "hv") -> dict:
+    return {"id": task_id, "task_type": "backup", "hypervisor_id": inventory, "resource_external_id": vm}
+
+
+class BackupsPerHostTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(patch.dict(tp_mod.HYPERVISORS, INVENTORIES, clear=True))
+        self.enterContext(patch.dict(tp_mod.RESOURCES_BY_HV, VMS, clear=True))
+        self.enterContext(patch.dict("os.environ", {"ALTASTOR_HYPERV_BACKUPS_PER_HOST": "2"}))
+
+    def _dispatch(self, queued: list[dict], *, workers: int = 4, running: list[dict] | None = None) -> list[str]:
+        by_id = {task["id"]: task for task in queued}
+        self.enterContext(patch.object(tp_mod, "load_queued_tasks", lambda limit=None: list(queued)))
+        self.enterContext(patch.object(tp_mod, "claim_task", lambda task_id: {**by_id[task_id], "status": "running"}))
+        self.enterContext(patch.object(tp_mod, "_refresh_backup_decision", lambda task: task))
+        pool = tp_mod.TaskProcessPool(worker_count=workers, max_concurrent_backups=1)
+        dispatched: list[str] = []
+
+        def submit(task: dict) -> None:
+            # The bookkeeping of a real dispatch, without a worker.
+            future: Future = Future()
+            pool._futures[future] = (task["id"], task["task_type"], tp_mod.vm_key_for_task(task))
+            host_key = tp_mod.host_key_for_task(task)
+            if host_key is not None:
+                pool._backup_hosts[future] = host_key
+            dispatched.append(task["id"])
+
+        pool._submit_claimed_task = submit  # type: ignore[method-assign]
+        for task in running or []:
+            submit(task)
+        dispatched.clear()
+        pool._dispatch_available_work()
+        return dispatched
+
+    def test_two_backups_run_on_one_host_while_the_server_runs_one_backup_at_a_time(self) -> None:
+        queued = [_backup("b1", "vm-a1"), _backup("b2", "vm-a2"), _backup("b3", "vm-a3")]
+
+        self.assertEqual(self._dispatch(queued), ["b1", "b2"])
+
+    def test_a_backup_on_another_host_runs_while_the_first_host_is_full(self) -> None:
+        running = [_backup("b1", "vm-a1"), _backup("b2", "vm-a2")]
+
+        self.assertEqual(self._dispatch([_backup("b3", "vm-a3"), _backup("b4", "vm-b1")], running=running), ["b4"])
+
+    def test_hyperv_backups_do_not_hold_a_backup_that_runs_through_the_server(self) -> None:
+        running = [_backup("b1", "vm-a1"), _backup("b2", "vm-b1")]
+        queued = [_backup("v1", "vm-1", inventory="vc"), _backup("v2", "vm-2", inventory="vc")]
+
+        self.assertEqual(self._dispatch(queued, running=running), ["v1"])
+
+    def test_backups_on_hosts_leave_a_worker_for_restores(self) -> None:
+        queued = [
+            _backup("b1", "vm-a1"),
+            _backup("b2", "vm-a2"),
+            _backup("b3", "vm-b1"),
+            _backup("b4", "vm-b2"),
+            {"id": "r1", "task_type": "restore"},
+        ]
+
+        self.assertEqual(self._dispatch(queued), ["b1", "b2", "b3", "r1"])
+
+    def test_a_single_worker_still_runs_a_backup_on_a_host(self) -> None:
+        self.assertEqual(self._dispatch([_backup("b1", "vm-a1"), _backup("b2", "vm-a2")], workers=1), ["b1"])
+
+    def test_a_vm_the_scan_placed_on_no_node_counts_with_its_inventory(self) -> None:
+        self.assertEqual(tp_mod.host_key_for_task(_backup("b1", "vm-new")), ("hv", ""))
+        self.assertEqual(tp_mod.host_key_for_task(_backup("b2", "vm-a1")), ("hv", "node-a"))
+        self.assertIsNone(tp_mod.host_key_for_task(_backup("v1", "vm-1", inventory="vc")))
+
+    def test_the_setting_sets_how_many_run_on_one_host(self) -> None:
+        queued = [_backup("b1", "vm-a1"), _backup("b2", "vm-a2"), _backup("b3", "vm-a3")]
+
+        with patch.dict("os.environ", {"ALTASTOR_HYPERV_BACKUPS_PER_HOST": "1"}):
+            self.assertEqual(self._dispatch(queued), ["b1"])
+
+    def test_a_finished_backup_frees_its_place_on_the_host(self) -> None:
+        pool = tp_mod.TaskProcessPool(worker_count=4, max_concurrent_backups=1)
+        future: Future = Future()
+        pool._futures[future] = ("b1", "backup", ("hv", "vm-a1"))
+        pool._backup_hosts[future] = ("hv", "node-a")
+        future.set_result({"status": "completed"})
+
+        with patch.object(tp_mod, "TASKS", {}), patch.object(pool, "_finish_task"):
+            pool._complete_task(future)
+
+        self.assertEqual(pool._capacity_snapshot()[3], {})
+
+
+if __name__ == "__main__":
+    unittest.main()

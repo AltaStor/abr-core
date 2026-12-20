@@ -160,6 +160,13 @@ It mirrors the VMware backup step for step:
 | abr-vmdk-tool reads the snapshot disk through VDDK, CBT says what changed | abr-vhdx-tool on the host reads the checkpoint's disk, RCT says what changed |
 | Remove the snapshot | Turn the checkpoint into a reference point |
 
+The work is done on the hosts and the server only follows it, so Hyper-V
+backups do not count against `MAX_CONCURRENT_BACKUPS`. Up to
+`ALTASTOR_HYPERV_BACKUPS_PER_HOST` of them (2 by default) run at a time on each
+node, counted by the node that owned the VM at the inventory's last scan, and
+together they leave one of the `BACKUP_WORKER_COUNT` workers free for restores
+and other tasks. Two backups of the same VM never run at once.
+
 1. Any recovery checkpoint an interrupted backup of the same VM left behind is
    removed first. The same cleanup runs when the server starts.
 2. abr-vhdx-tool on the node that owns the VM checks that it can reach the

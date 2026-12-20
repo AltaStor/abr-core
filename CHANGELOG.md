@@ -234,6 +234,11 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Hyper-V: backups no longer wait for each other through `MAX_CONCURRENT_BACKUPS` (1), which was set for the backups
+  this server reads itself: a Hyper-V backup's data mover runs on the host. Two backups run at a time on each node
+  (`ALTASTOR_HYPERV_BACKUPS_PER_HOST`), counted by the node that owns the VM at the inventory's last scan, and together
+  they leave one of the `BACKUP_WORKER_COUNT` workers free for restores and other tasks. A job of many VMs on several
+  hosts so runs several VMs at once instead of one after the other.
 - Hyper-V: a backup and a restore run two disks of a VM at a time, each with its own abr-vhdx-tool on the node and its
   own WinRM connection; until now one disk ran after the other. `ALTASTOR_HYPERV_PARALLEL_DISKS` sets how many, 1
   runs them one after the other. The session's progress is the mean of the disks', and a disk that fails stops the
