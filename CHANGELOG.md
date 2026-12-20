@@ -234,6 +234,11 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Hyper-V: a backup records the trunk and private VLAN settings of a VM's network adapters, and their MAC address
+  spoofing, DHCP and router guard, port mirroring, priority tagging, teaming, device naming, bandwidth and other limits,
+  queue and SR-IOV weights and cluster monitoring. Restores as a new VM and in place set them back and name them in the
+  session; one the host refuses is a warning. Until now only an access VLAN was recorded, so a firewall or router VM
+  came back untagged and without MAC address spoofing. Restore points taken before do not have these settings.
 - Hyper-V: a domain account signs in to the hosts with Kerberos; until now every connection used NTLM, which an account
   in Protected Users may not use and which domains are switching off. Each scan of an inventory asks a host for the
   account's domain, its domain controllers and the DNS names of the nodes, so the server needs no setup, also outside

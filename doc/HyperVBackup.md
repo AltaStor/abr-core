@@ -323,9 +323,19 @@ removed instead, and the next backup is a full one.
 
 Per VM (`vm_config` in the manifest): generation, configuration version,
 processor count, startup/dynamic memory, firmware (BIOS/UEFI, Secure Boot and
-its template, boot order), TPM, network adapters (switch, MAC, VLAN), the
+its template, boot order), TPM, network adapters (switch, MAC, VLAN with its
+trunk or private settings, and the settings below), the
 controller slot of every hard disk and DVD drive, automatic start/stop actions
 and notes; the reference point the backup left.
+
+Of each network adapter also: MAC address spoofing, DHCP guard, router
+advertisement guard, port mirroring, IEEE priority tagging, NIC teaming in the
+guest, device naming, the limits of broadcasts and of dynamic IP addresses, the
+bandwidth limits, the weights of virtual machine queues and SR-IOV, the IPsec
+offload limit and whether the cluster watches its network. A restore as a new
+VM and one in place set back those that differ. A setting the host refuses, for
+example SR-IOV on a switch without it, is a warning. Access control lists and
+isolation by virtual subnet are not recorded.
 
 Per disk: controller slot, the base disk path and identifier, virtual size,
 logical and physical sector size, block size, VHDX type, the RCT id, and where
@@ -438,9 +448,9 @@ what it changed:
 - the boot order, when the VM booted from one of the restored disks (generation
   2) or always (generation 1);
 - the network adapters: an adapter of the backup that the VM no longer has is
-  created again with its name, switch, access VLAN and, if it had one, its
+  created again with its name, switch, VLAN, settings and, if it had one, its
   static MAC address; an adapter added after the backup is removed; one moved to
-  another switch or VLAN goes back. Adapters are matched by the id the backup
+  another switch or VLAN, or with other settings, goes back. Adapters are matched by the id the backup
   recorded; when that adapter is gone, one that already has its name, switch,
   VLAN and static MAC address is kept as it is (an adapter an earlier in-place
   restore recreated, for one). Restore points taken before the id was recorded

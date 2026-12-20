@@ -64,7 +64,10 @@ from .hyperv import (
     HyperVUnreachableError,
     _slot_sort_key,
     reconnect_seconds,
+    recorded_adapter_settings,
     recorded_mac,
+    recorded_vlan,
+    vlan_text,
 )
 from .hyperv_backup import (
     WORKER_MODE,
@@ -1310,6 +1313,30 @@ def _complete_new_vm(
         )
     for media in created.get("missing_media") or []:
         warn(f"The DVD drive {media['slot']} of {vm_name} is empty: {node_name} has no {media['path']}")
+    for adapter in created.get("adapters") or []:
+        _report_adapter_settings(adapter, vm_name, warnings, progress_callback, 86)
+
+
+def _report_adapter_settings(
+    row: dict[str, Any], vm_name: str, warnings: list[str], progress_callback: ProgressCallback, progress: int
+) -> None:
+    """Says which settings of a network adapter were set back, and warns of those the host refused."""
+    label = row.get("label") or "network adapter"
+    changed = [item for item in row.get("changed") or [] if isinstance(item, dict)]
+    if changed:
+        _emit(
+            progress_callback,
+            "configure",
+            progress,
+            f"Network adapter {label} of {vm_name} set to the backup's " + ", ".join(map(_setting_change, changed)),
+        )
+    for item in row.get("failed") or []:
+        message = (
+            f"Network adapter {label} of {vm_name} does not have the backup's {item.get('setting')} "
+            f"({item.get('after')}): {item.get('reason')}"
+        )
+        _warn(progress_callback, "configure", progress, message)
+        warnings.append(message)
 
 
 def _restore_adapters(
@@ -1332,8 +1359,8 @@ def _restore_adapters(
         {
             "label": str(adapter.get("label") or ""),
             "switch": str(adapter.get("network") or ""),
-            "vlan_mode": str(adapter.get("vlan_mode") or ""),
-            "vlan_id": int(adapter.get("vlan_id") or 0),
+            "vlan": recorded_vlan(adapter),
+            "settings": recorded_adapter_settings(adapter),
             "adapter_id": str(adapter.get("adapter_id") or ""),
             "mac": str(adapter.get("mac") or ""),
             # With the MAC addresses kept, an adapter the restore adds gets the recorded one as a static address.
@@ -1386,18 +1413,18 @@ def _restore_adapters(
                 f"Network adapter {label} of {vm_name} reconnected from {row.get('previous') or 'no switch'} "
                 f"to {row.get('switch') or 'no switch'}, as in the backup",
             )
-        if row.get("vlan_changed"):
-            wanted_vlan = next((item for item in wanted if item["label"] == row.get("label")), {})
-            vlan_text = (
-                f"VLAN {wanted_vlan.get('vlan_id')}" if wanted_vlan.get("vlan_mode") == "Access" else "untagged"
-            )
+        previous_vlan = row.get("previous_vlan")
+        # An adapter whose VLAN did not change has none here, which PowerShell writes as an empty object.
+        if isinstance(previous_vlan, dict) and previous_vlan.get("mode"):
+            now = next((item["vlan"] for item in wanted if item["label"] == row.get("label")), {})
             _emit(
                 progress_callback,
                 "configure",
                 92,
-                f"Network adapter {label} of {vm_name} set back from {row.get('previous_vlan') or 'its VLAN'} "
-                f"to {vlan_text}, as in the backup",
+                f"Network adapter {label} of {vm_name} set back from {vlan_text(previous_vlan)} "
+                f"to {vlan_text(now)}, as in the backup",
             )
+        _report_adapter_settings(row, vm_name, warnings, progress_callback, 92)
 
 
 def _first_boot_entry(config: dict[str, Any]) -> dict[str, Any]:

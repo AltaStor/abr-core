@@ -8,7 +8,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from python.srv.plugins.hyperv import hyperv_restore
-from python.srv.plugins.hyperv.hyperv import HyperVError, HyperVNode, recorded_mac
+from python.srv.plugins.hyperv.hyperv import (
+    SCRIPT_LIBRARIES,
+    HyperVError,
+    HyperVNode,
+    recorded_mac,
+    recorded_vlan,
+    vlan_text,
+)
 
 SCRIPTS = Path(hyperv_restore.__file__).resolve().parent / "scripts"
 CONFIG = {
@@ -90,6 +97,60 @@ class CreateVmShellTests(unittest.TestCase):
 
         self.assertEqual((result["version"], result["version_kept"]), ("12.0", False))
         self.assertEqual(result["missing_media"], missing)
+
+
+class AdapterSettingsTests(unittest.TestCase):
+    TRUNK = {"mode": "Trunk", "native_id": 5, "allowed": "5,10-12"}
+    SETTINGS = {"mac_spoofing": "On", "maximum_bandwidth": "100000000"}
+
+    def test_the_vlan_and_the_settings_of_an_adapter_go_to_the_host(self) -> None:
+        adapter = {"label": "nic", "vlan_mode": "Trunk", "vlan_id": 0, "vlan": self.TRUNK, "settings": self.SETTINGS}
+        node = _Node()
+
+        node.create_vm_shell(
+            vm_name="restored", host_name="HV-01", datastore_name=r"C:\VMs", config_metadata={"network_adapters": [adapter]}
+        )
+
+        [sent] = node.sent[0][1]["network_adapters"]
+        self.assertEqual((sent["vlan"], sent["settings"]), (self.TRUNK, self.SETTINGS))
+
+    def test_older_restore_points_give_back_what_they_recorded(self) -> None:
+        self.assertEqual(recorded_vlan({"vlan_mode": "Access", "vlan_id": 42}), {"mode": "Access", "id": 42})
+        self.assertEqual(recorded_vlan({"vlan_mode": "Untagged", "vlan_id": 0}), {"mode": "Untagged"})
+        # The VLANs of a trunk or private adapter were not recorded, so there is nothing to set.
+        for mode in ("Trunk", "Private", ""):
+            self.assertEqual(recorded_vlan({"vlan_mode": mode, "vlan_id": 0}), {})
+
+    def test_a_vlan_is_told_in_words(self) -> None:
+        private = {"mode": "Isolated", "primary_id": 10, "secondary": "20"}
+
+        self.assertEqual(vlan_text({"mode": "Access", "id": 42}), "VLAN 42")
+        self.assertEqual(vlan_text(self.TRUNK), "a trunk of VLANs 5,10-12 with native VLAN 5")
+        self.assertEqual(vlan_text(private), "private VLAN 10 (isolated, secondary 20)")
+        self.assertEqual(vlan_text({"mode": "Untagged"}), "untagged")
+
+    def test_the_session_tells_what_was_set_and_warns_of_what_the_host_refused(self) -> None:
+        row = {
+            "label": "nic",
+            "changed": [{"setting": "MAC address spoofing", "before": "Off", "after": "On"}],
+            "failed": [{"setting": "SR-IOV weight", "after": "50", "reason": "not supported by the switch"}],
+        }
+        warnings: list[str] = []
+        with patch.object(hyperv_restore, "_emit") as emit, patch.object(hyperv_restore, "_warn"):
+            hyperv_restore._report_adapter_settings(row, "vm", warnings, None, 86)
+
+        self.assertEqual(
+            emit.call_args.args[3], "Network adapter nic of vm set to the backup's MAC address spoofing (Off -> On)"
+        )
+        self.assertEqual(
+            warnings, ["Network adapter nic of vm does not have the backup's SR-IOV weight (50): not supported by the switch"]
+        )
+
+    def test_the_scripts_that_read_or_set_adapters_get_the_functions_for_it(self) -> None:
+        for name in ("vm_config.ps1", "create_vm.ps1", "restore_adapters.ps1"):
+            with self.subTest(name):
+                self.assertEqual(SCRIPT_LIBRARIES[name], ("adapter_settings.ps1",))
+                self.assertRegex((SCRIPTS / name).read_text(encoding="utf-8"), r"[GS]et-AbrAdapterSettings")
 
 
 class RecordedMacTests(unittest.TestCase):

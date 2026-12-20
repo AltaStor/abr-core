@@ -22,10 +22,7 @@ function Test-AbrSameAdapter($adapter, $item) {
     if ([string]$adapter.Name -ne [string]$item.label -or [string]$adapter.SwitchName -ne [string]$item.switch) { return $false }
     $mac = Get-AbrMac $item.mac
     if (-not $item.dynamic_mac -and $mac -and $mac -ne '000000000000' -and (Get-AbrMac $adapter.MacAddress) -ne $mac) { return $false }
-    $vlan = Get-VMNetworkAdapterVlan -VMNetworkAdapter $adapter -ErrorAction SilentlyContinue
-    if ([string]$item.vlan_mode -eq 'Access') { return $vlan.OperationMode -eq 'Access' -and [int]$vlan.AccessVlanId -eq [int]$item.vlan_id }
-    if ([string]$item.vlan_mode -eq 'Untagged') { return [string]$vlan.OperationMode -ne 'Access' }
-    return $true
+    return -not $item.vlan.mode -or (Test-AbrSameVlan (Get-AbrVlan $adapter) $item.vlan)
 }
 for ($i = 0; $i -lt $wanted.Count; $i++) {
     if (-not $wanted[$i].adapter_id -or $found.ContainsKey($i)) { continue }
@@ -54,7 +51,7 @@ for ($i = 0; $i -lt $wanted.Count; $i++) {
 foreach ($extra in @(Get-AbrFree)) {
     $row = [pscustomobject]@{
         label = [string]$extra.Name; status = 'removed'; previous = [string]$extra.SwitchName; switch = ''
-        mac = [string]$extra.MacAddress; vlan_changed = $false; previous_vlan = ''
+        mac = [string]$extra.MacAddress; previous_vlan = $null; changed = @(); failed = @()
     }
     Remove-VMNetworkAdapter -VMNetworkAdapter $extra -ErrorAction Stop
     $row
@@ -83,23 +80,18 @@ for ($i = 0; $i -lt $wanted.Count; $i++) {
             $status = 'reconnected'
         }
     }
-    $vlan = Get-VMNetworkAdapterVlan -VMNetworkAdapter $adapter -ErrorAction SilentlyContinue
-    $previousVlan = if ($vlan.OperationMode -eq 'Access') { "VLAN $($vlan.AccessVlanId)" } else { [string]$vlan.OperationMode }
-    $vlanChanged = $false
-    if ([string]$item.vlan_mode -eq 'Access' -and ($vlan.OperationMode -ne 'Access' -or [int]$vlan.AccessVlanId -ne [int]$item.vlan_id)) {
-        Set-VMNetworkAdapterVlan -VMNetworkAdapter $adapter -Access -VlanId ([int]$item.vlan_id) -ErrorAction Stop
-        $vlanChanged = $status -ne 'created'
-    } elseif ([string]$item.vlan_mode -eq 'Untagged' -and $vlan.OperationMode -ne 'Untagged') {
-        Set-VMNetworkAdapterVlan -VMNetworkAdapter $adapter -Untagged -ErrorAction Stop
-        $vlanChanged = $status -ne 'created'
-    }
+    $previousVlan = $null
+    if ($item.vlan.mode) { $previousVlan = Set-AbrVlan $adapter $item.vlan }
+    $result = Set-AbrAdapterSettings $adapter $item.settings
     [pscustomobject]@{
         label = $label
         status = $status
         previous = $previous
         switch = $switch
         mac = $(if ($status -eq 'created') { [string]$adapter.MacAddress } else { '' })
-        vlan_changed = $vlanChanged
-        previous_vlan = $previousVlan
+        # A new adapter had no VLAN of its own to go back from.
+        previous_vlan = $(if ($status -ne 'created') { $previousVlan })
+        changed = $result.changed
+        failed = $result.failed
     }
 }

@@ -19,6 +19,7 @@ if ($version -and (@(Get-VMHostSupportedVersion | ForEach-Object { [string]$_.Ve
 }
 $vm = New-VM @create
 $missingMedia = @()
+$adapterResults = @()
 try {
     Set-VMProcessor -VM $vm -Count ([int64]$AbrArgs.num_cpu)
     if ($AbrArgs.dynamic_memory) {
@@ -52,9 +53,9 @@ try {
         if ($adapter.legacy -and [int]$AbrArgs.generation -eq 1) { $add.IsLegacy = $true }
         if ($adapter.mac) { $add.StaticMacAddress = [string]$adapter.mac }
         $nic = Add-VMNetworkAdapter @add
-        if ([int]$adapter.vlan_id -gt 0) {
-            Set-VMNetworkAdapterVlan -VMNetworkAdapter $nic -Access -VlanId ([int]$adapter.vlan_id)
-        }
+        if ($adapter.vlan.mode) { $null = Set-AbrVlan $nic $adapter.vlan }
+        $result = Set-AbrAdapterSettings $nic $adapter.settings
+        $adapterResults += [pscustomobject]@{ label = $adapter.name; changed = $result.changed; failed = $result.failed }
     }
 
     # The DVD drives of the backup, in their slots. A new generation 1 VM comes with one of its own,
@@ -97,5 +98,6 @@ try {
     version = [string]$vm.Version
     version_kept = $versionKept
     missing_media = @($missingMedia)
+    adapters = @($adapterResults)
     tpm_enabled = $tpm
 }

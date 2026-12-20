@@ -98,6 +98,7 @@ class InPlaceAdapterRestoreTests(unittest.TestCase):
                 "mac": "00155D0A0B0C",
                 "dynamic_mac": False,
                 "legacy": False,
+                "settings": {"mac_spoofing": "On"},
             },
             {"label": "nic2", "network": "Isolated", "vlan_mode": "Access", "vlan_id": 9, "mac": "000000000000", "dynamic_mac": True},
         ]
@@ -133,8 +134,8 @@ class InPlaceAdapterRestoreTests(unittest.TestCase):
                         {
                             "label": "Network Adapter",
                             "switch": "Management",
-                            "vlan_mode": "Untagged",
-                            "vlan_id": 0,
+                            "vlan": {"mode": "Untagged"},
+                            "settings": {"mac_spoofing": "On"},
                             "adapter_id": "F48CCA05-161D-499E-8C8A-ACC26AB3D0E3",
                             "mac": "00155D0A0B0C",
                             "dynamic_mac": False,
@@ -143,8 +144,8 @@ class InPlaceAdapterRestoreTests(unittest.TestCase):
                         {
                             "label": "nic2",
                             "switch": "Isolated",
-                            "vlan_mode": "Access",
-                            "vlan_id": 9,
+                            "vlan": {"mode": "Access", "id": 9},
+                            "settings": {},
                             "adapter_id": "",
                             "mac": "000000000000",
                             "dynamic_mac": True,
@@ -158,8 +159,8 @@ class InPlaceAdapterRestoreTests(unittest.TestCase):
     def test_removed_recreated_and_reconnected_adapters_are_each_logged(self) -> None:
         rows = [
             {"label": "Network Adapter", "status": "removed", "previous": "vs-b", "switch": ""},
-            {"label": "Network Adapter", "status": "created", "previous": "", "switch": "Management", "vlan_changed": False},
-            {"label": "nic2", "status": "reconnected", "previous": "", "switch": "Isolated", "vlan_changed": True, "previous_vlan": "VLAN 5"},
+            {"label": "Network Adapter", "status": "created", "previous": "", "switch": "Management", "previous_vlan": {}},
+            {"label": "nic2", "status": "reconnected", "previous": "", "switch": "Isolated", "previous_vlan": {"mode": "Access", "id": 5}},
         ]
 
         _, notes, warnings = self._run(rows=rows)

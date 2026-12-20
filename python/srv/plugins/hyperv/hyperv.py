@@ -59,6 +59,10 @@ RECONNECT_PAUSE_SECONDS = 10
 CONNECTION_ERRORS = (requests.ConnectionError, requests.Timeout)
 SCRIPT_DIR = Path(__file__).resolve().parent / "scripts"
 WORK_FOLDER_LIBRARY = "work_folder.ps1"
+# The functions a script calls besides those of common.ps1, by the script's name.
+SCRIPT_LIBRARIES = {
+    name: ("adapter_settings.ps1",) for name in ("vm_config.ps1", "create_vm.ps1", "restore_adapters.ps1")
+}
 NOTICE_NAMES_SHOWN = 5
 _LOGGED_CONNECTIONS: set[tuple[str, int, str, str, str]] = set()
 _LOGGED_CONNECTIONS_LOCK = threading.Lock()
@@ -274,6 +278,34 @@ def recorded_mac(adapter: Dict[str, Any]) -> str:
     """
     mac = re.sub(r"[^0-9A-Fa-f]", "", str(adapter.get("mac") or "")).upper()
     return mac if len(mac) == 12 and mac != "000000000000" else ""
+
+
+def recorded_vlan(adapter: Dict[str, Any]) -> Dict[str, Any]:
+    """The VLAN a backup recorded for an adapter; empty when it did not record enough to set it."""
+    vlan = adapter.get("vlan")
+    if isinstance(vlan, dict) and vlan.get("mode"):
+        return dict(vlan)
+    # Older restore points name the mode, and the VLAN of an access adapter alone.
+    mode = str(adapter.get("vlan_mode") or "")
+    if mode == "Access":
+        return {"mode": mode, "id": int(adapter.get("vlan_id") or 0)}
+    return {"mode": mode} if mode == "Untagged" else {}
+
+
+def vlan_text(vlan: Dict[str, Any]) -> str:
+    mode = str(vlan.get("mode") or "")
+    if mode == "Access":
+        return f"VLAN {vlan.get('id')}"
+    if mode == "Trunk":
+        return f"a trunk of VLANs {vlan.get('allowed') or 'none'} with native VLAN {vlan.get('native_id')}"
+    if mode in ("Isolated", "Community", "Promiscuous"):
+        return f"private VLAN {vlan.get('primary_id')} ({mode.lower()}, secondary {vlan.get('secondary') or 'none'})"
+    return "untagged"
+
+
+def recorded_adapter_settings(adapter: Dict[str, Any]) -> Dict[str, Any]:
+    settings = adapter.get("settings")
+    return dict(settings) if isinstance(settings, dict) else {}
 
 
 def tool_location(args: List[str]) -> str:
@@ -1023,7 +1055,7 @@ class HyperVNode(Hypervisor):
     ) -> List[Dict[str, Any]]:
         payload = json.dumps(args, ensure_ascii=True)
         folder = None if inline else self._bundle_folder(node)
-        parts = ("common.ps1", *libraries, name)
+        parts = ("common.ps1", *SCRIPT_LIBRARIES.get(name, ()), *libraries, name)
         if folder:
             body = "\n".join(f". {_bundle_script_block(folder, part)}" for part in parts)
         else:
@@ -1699,7 +1731,8 @@ class HyperVNode(Hypervisor):
                 {
                     "name": str(adapter.get("label") or "Network Adapter"),
                     "switch": str(adapter.get("target_switch") or ""),
-                    "vlan_id": int(adapter.get("vlan_id") or 0) if str(adapter.get("vlan_mode") or "") == "Access" else 0,
+                    "vlan": recorded_vlan(adapter),
+                    "settings": recorded_adapter_settings(adapter),
                     "legacy": bool(adapter.get("legacy")),
                     "mac": recorded_mac(adapter) if keep_mac else "",
                 }
@@ -1741,6 +1774,7 @@ class HyperVNode(Hypervisor):
                 for item in created.get("missing_media") or []
                 if isinstance(item, dict)
             ],
+            "adapters": [dict(item) for item in created.get("adapters") or [] if isinstance(item, dict)],
         }
 
     def attach_existing_disk(
