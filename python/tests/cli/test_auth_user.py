@@ -151,7 +151,7 @@ class ResolveTokenTests(_IsolatedConfigDirCase):
 
 
 class ApiClientAuthHeaderTests(unittest.TestCase):
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_no_bearer_header_is_sent_without_a_token(self, request_mock) -> None:
         # X-Client-Type is always sent (see auth_service.login's web/cli
         # ceiling exemption) -- only the Authorization header is conditional.
@@ -159,7 +159,7 @@ class ApiClientAuthHeaderTests(unittest.TestCase):
         AltaStorApiClient(base_url="http://example.test").get("api/v1/repositories")
         self.assertEqual(request_mock.call_args.kwargs["headers"], {"X-Client-Type": "cli", "X-ABR-API-Version": "1.0"})
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_bearer_header_is_sent_with_a_token(self, request_mock) -> None:
         request_mock.return_value = _FakeResponse({"ok": True})
         AltaStorApiClient(base_url="http://example.test", token="tok-123").get("api/v1/repositories")
@@ -170,7 +170,7 @@ class ApiClientAuthHeaderTests(unittest.TestCase):
 
 
 class AuthCommandsTests(_IsolatedConfigDirCase):
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_login_stores_token_and_prints_confirmation(self, request_mock) -> None:
         request_mock.return_value = _FakeResponse(
             {"token": "tok-abc", "expires_at": "2099-01-01T00:00:00+00:00", "user": {"id": "u1", "name": "admin"}}
@@ -184,7 +184,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
         self.assertEqual(request_mock.call_args.kwargs["json"], {"name": "admin", "password": "Sup3rSecretPW"})
         self.assertEqual(token_store.load_token("http://example.test"), "tok-abc")
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_login_warns_when_password_policy_is_exempt(self, request_mock) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -203,7 +203,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
         self.assertIn("WARNING", err.getvalue())
         self.assertIn("does not meet the minimum security policy", err.getvalue())
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_login_falls_back_to_username_env_var(self, request_mock) -> None:
         request_mock.return_value = _FakeResponse(
             {"token": "tok-abc", "expires_at": "2099-01-01T00:00:00+00:00", "user": {"id": "u1", "name": "admin"}}
@@ -214,7 +214,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
                 AuthCommands().login(args)
         self.assertEqual(request_mock.call_args.kwargs["json"]["name"], "admin")
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     @patch("getpass.getpass", side_effect=EOFError)
     def test_login_without_a_terminal_or_the_password_variable_is_a_usage_error(self, _getpass, request_mock) -> None:
         os.environ.pop(PASSWORD_ENV_VAR, None)
@@ -227,7 +227,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
         self.assertEqual(str(raised.exception), "No password provided; set ABR_PASSWORD or run interactively")
         request_mock.assert_not_called()
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     @patch("builtins.input", side_effect=EOFError)
     def test_login_without_a_terminal_or_a_user_name_is_a_usage_error(self, _input, request_mock) -> None:
         os.environ.pop(USERNAME_ENV_VAR, None)
@@ -258,7 +258,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
         self.assertNotIn("Traceback", err.getvalue())
         self.assertNotIn("EOFError", out.getvalue() + err.getvalue())
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_print_token_flag_writes_only_the_token_to_stdout(self, request_mock) -> None:
         request_mock.return_value = _FakeResponse(
             {"token": "tok-abc", "expires_at": "2099-01-01T00:00:00+00:00", "user": {"id": "u1", "name": "admin"}}
@@ -273,7 +273,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
         self.assertEqual(out.getvalue(), "tok-abc\n")
         self.assertEqual(err.getvalue(), "")
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_print_token_leaves_the_cached_session_of_another_account_alone(self, request_mock) -> None:
         token_store.save_token("http://example.test", "tok-admin", "2099-01-01T00:00:00+00:00")
         request_mock.return_value = _FakeResponse(
@@ -284,7 +284,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
 
         self.assertEqual(token_store.load_token("http://example.test"), "tok-admin")
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_print_token_without_a_cached_session_caches_none(self, request_mock) -> None:
         request_mock.return_value = _FakeResponse(
             {"token": "tok-abc", "expires_at": "2099-01-01T00:00:00+00:00", "user": {"id": "u1", "name": "admin"}}
@@ -294,7 +294,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
 
         self.assertIsNone(token_store.load_token("http://example.test"))
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_print_token_still_warns_about_a_bootstrap_password_on_stderr_only(self, request_mock) -> None:
         request_mock.return_value = _FakeResponse(
             {"token": "tok-abc", "expires_at": "2099-01-01T00:00:00+00:00", "user": {"id": "u1", "name": "admin", "passwordPolicyExempt": True}}
@@ -306,7 +306,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
         self.assertEqual(out.getvalue(), "tok-abc\n")
         self.assertIn("default/bootstrap password", err.getvalue())
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_a_plain_login_still_caches_the_session_and_says_who_is_signed_in(self, request_mock) -> None:
         token_store.save_token("http://example.test", "tok-admin", "2099-01-01T00:00:00+00:00")
         request_mock.return_value = _FakeResponse(
@@ -319,7 +319,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
         self.assertEqual(token_store.load_token("http://example.test"), "tok-auditor")
         self.assertIn("Logged in as auditor (auditor)", out.getvalue())
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_logout_calls_api_and_clears_stored_token(self, request_mock) -> None:
         token_store.save_token("http://example.test", "tok-abc", "2099-01-01T00:00:00+00:00")
         request_mock.return_value = _FakeResponse({"status": "ok"})
@@ -339,7 +339,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
         )
         self.assertIsNone(token_store.load_token("http://example.test"))
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_logout_without_a_stored_token_skips_the_network_call(self, request_mock) -> None:
         with redirect_stdout(io.StringIO()):
             exit_code = AuthCommands().logout(_args())
@@ -347,7 +347,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
         request_mock.assert_not_called()
 
     @patch("getpass.getpass")
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_change_password_prompts_for_current_and_new_password(self, request_mock, getpass_mock) -> None:
         getpass_mock.side_effect = ["CurrentPassw0rd", "NewPassw0rd1", "NewPassw0rd1"]
         request_mock.return_value = _FakeResponse({"id": "u1", "name": "admin"})
@@ -365,7 +365,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
         self.assertEqual(getpass_mock.call_count, 3)
 
     @patch("getpass.getpass")
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_change_password_current_password_falls_back_to_env_var(self, request_mock, getpass_mock) -> None:
         getpass_mock.side_effect = ["NewPassw0rd1", "NewPassw0rd1"]
         request_mock.return_value = _FakeResponse({"id": "u1", "name": "admin"})
@@ -378,7 +378,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
         self.assertEqual(getpass_mock.call_count, 2)
 
     @patch("getpass.getpass")
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_change_password_reprompts_on_mismatched_confirmation(self, request_mock, getpass_mock) -> None:
         getpass_mock.side_effect = ["CurrentPassw0rd", "first-new-pw", "second-new-pw", "match-pw", "match-pw"]
         request_mock.return_value = _FakeResponse({"id": "u1", "name": "admin"})
@@ -390,7 +390,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
         self.assertIn("didn't match", err.getvalue())
 
     @patch("getpass.getpass")
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_change_password_reprompts_on_too_short_new_password(self, request_mock, getpass_mock) -> None:
         getpass_mock.side_effect = ["CurrentPassw0rd", "short", "longenoughpw", "longenoughpw"]
         request_mock.return_value = _FakeResponse({"id": "u1", "name": "admin"})
@@ -402,7 +402,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
         self.assertIn("at least 8 characters", err.getvalue())
 
     @patch("getpass.getpass")
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_change_password_propagates_wrong_current_password_error(self, request_mock, getpass_mock) -> None:
         import requests
 
@@ -422,7 +422,7 @@ class AuthCommandsTests(_IsolatedConfigDirCase):
 
 class UserCommandsTests(_IsolatedConfigDirCase):
     @patch("getpass.getpass")
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_add_prompts_for_and_confirms_password(self, request_mock, getpass_mock) -> None:
         getpass_mock.side_effect = ["Passw0rd!", "Passw0rd!"]
         request_mock.return_value = _FakeResponse({"id": "u2", "name": "alice", "fullName": "Alice"})
@@ -440,13 +440,13 @@ class UserCommandsTests(_IsolatedConfigDirCase):
     @patch("getpass.getpass")
     def test_add_reprompts_on_password_mismatch(self, getpass_mock) -> None:
         getpass_mock.side_effect = ["first-pass", "second-pass", "match-pass", "match-pass"]
-        with patch("python.cli.api.client.requests.request") as request_mock:
+        with patch("python.cli.api.client.requests.Session.request") as request_mock:
             request_mock.return_value = _FakeResponse({"id": "u2", "name": "alice", "fullName": ""})
             with redirect_stdout(io.StringIO()):
                 UserCommands().add(_args(name="alice", full_name="", role="auditor"))
         self.assertEqual(request_mock.call_args.kwargs["json"]["password"], "match-pass")
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_delete_resolves_by_name_then_deletes(self, request_mock) -> None:
         request_mock.side_effect = [
             _FakeResponse({"items": [{"id": "u2", "name": "alice"}]}),
@@ -458,7 +458,7 @@ class UserCommandsTests(_IsolatedConfigDirCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(request_mock.call_args_list[1].args, ("DELETE", "http://example.test/api/v1/users/u2"))
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_list_prints_users(self, request_mock) -> None:
         request_mock.return_value = _FakeResponse(
             {"items": [{"id": "u1", "name": "admin", "fullName": "", "created_at": "2026-01-01T00:00:00+00:00"}]}
@@ -484,7 +484,7 @@ class CliUnauthorizedExitCodeTests(_IsolatedConfigDirCase):
         error = requests.RequestException("401 Client Error")
         error.response = response
 
-        with patch("python.cli.api.client.requests.request", side_effect=error):
+        with patch("python.cli.api.client.requests.Session.request", side_effect=error):
             buffer = io.StringIO()
             with redirect_stdout(buffer):
                 with self.assertRaises(SystemExit) as exc:

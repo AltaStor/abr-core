@@ -21,7 +21,7 @@ def _response(status_code: int, payload: dict[str, object]) -> requests.Response
 
 
 class HttpStatusToExitCodeTests(unittest.TestCase):
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_a_503_from_the_server_maps_to_the_invalid_state_exit_code(
         self, request_mock: object
     ) -> None:
@@ -53,7 +53,7 @@ class HttpStatusToExitCodeTests(unittest.TestCase):
 
         self.assertEqual(ctx.exception.code, 4)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_a_409_from_the_server_still_maps_to_the_same_exit_code(
         self, request_mock: object
     ) -> None:

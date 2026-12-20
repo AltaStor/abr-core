@@ -471,7 +471,7 @@ class RestoreStartInPlaceTests(unittest.TestCase):
 
 
 class RestoreCommandTests(unittest.TestCase):
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_restore_list_text_output_contains_restore_point_fields(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -515,7 +515,7 @@ class RestoreCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_restore_list_json_output_is_valid_json(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -553,7 +553,7 @@ class RestoreCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_restore_start_posts_expected_request_and_prints_target_details(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -617,7 +617,7 @@ class RestoreCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_restore_start_json_output_matches_expected_schema(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -711,7 +711,7 @@ class RestoreStartWaitTests(unittest.TestCase):
         base.update(overrides)
         return SimpleNamespace(**base)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_start_without_wait_returns_the_start_response_unchanged(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse({"restore_session_id": "sess-1", "status": "started"})
 
@@ -724,7 +724,7 @@ class RestoreStartWaitTests(unittest.TestCase):
         watch_mock.assert_not_called()
         self.assertEqual(json.loads(stream.getvalue())["status"], "started")
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_start_with_wait_follows_the_restore_session_id_to_completion(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse({"restore_session_id": "sess-1", "status": "started"})
 
@@ -738,7 +738,7 @@ class RestoreStartWaitTests(unittest.TestCase):
         self.assertEqual(watch_mock.call_args.args[1], "sess-1")
         self.assertEqual(json.loads(stream.getvalue())["state"], "completed")
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_start_with_wait_returns_non_zero_when_the_restore_session_fails(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse({"restore_session_id": "sess-1", "status": "started"})
 

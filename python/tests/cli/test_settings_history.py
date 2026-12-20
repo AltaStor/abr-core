@@ -56,7 +56,7 @@ class _Cli(unittest.TestCase):
             dry = bool(kwargs.get("params"))
             return _response(200, {**VIEW, "dry_run": dry, "to_remove": self.to_remove})
 
-        self.enterContext(patch("python.cli.api.client.requests.request", side_effect=request))
+        self.enterContext(patch("python.cli.api.client.requests.Session.request", side_effect=request))
 
     def run_cli(self, *argv: str, tty: bool = False, answer: str = "") -> tuple[int, str, str, list[str]]:
         out, err = io.StringIO(), io.StringIO()

@@ -37,7 +37,7 @@ class CliApiCase(RbacApiCase):
         env = patch.dict(os.environ, {token_store.CONFIG_DIR_ENV_VAR: config_dir.name})
         env.start()
         self.addCleanup(env.stop)
-        bridge = patch("python.cli.api.client.requests.request", side_effect=self._forward)
+        bridge = patch("python.cli.api.client.requests.Session.request", side_effect=self._forward)
         bridge.start()
         self.addCleanup(bridge.stop)
 

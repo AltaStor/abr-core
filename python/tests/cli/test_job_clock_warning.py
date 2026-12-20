@@ -59,7 +59,7 @@ class JobClockWarningCliTests(unittest.TestCase):
             return _FakeResponse(AHEAD if url.endswith("/job-1") else SANE)
 
         stdout, stderr = io.StringIO(), io.StringIO()
-        with patch("python.cli.api.client.requests.request", side_effect=fake_request), redirect_stdout(
+        with patch("python.cli.api.client.requests.Session.request", side_effect=fake_request), redirect_stdout(
             stdout
         ), redirect_stderr(stderr):
             self.assertEqual(args.handler(args), 0)

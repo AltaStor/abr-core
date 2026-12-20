@@ -23,7 +23,6 @@ from python.cli import tls_trust
 from python.cli.errors import CliStructuredError
 from python.cli.token_store import CONFIG_DIR_ENV_VAR
 
-URL = "https://127.0.0.1:8443"
 KEY = "127.0.0.1:8443"
 
 
@@ -107,7 +106,7 @@ class _CorporateServer:
         self.thread.join(timeout=5)
 
 
-class EnsureTrustedTests(unittest.TestCase):
+class CheckServerKeyTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -115,45 +114,41 @@ class EnsureTrustedTests(unittest.TestCase):
         environment = patch.dict("os.environ", {CONFIG_DIR_ENV_VAR: tmp.name})
         environment.start()
         self.addCleanup(environment.stop)
+        fingerprints = patch.object(tls_trust, "_spki_fingerprint", side_effect=lambda certificate: certificate.decode())
+        fingerprints.start()
+        self.addCleanup(fingerprints.stop)
 
     def _pins(self) -> dict[str, str]:
         return json.loads(self.store.read_text(encoding="utf-8"))
 
-    def _presenting(self, fingerprint: str, verified: str | None = None):
-        fetched = patch.object(tls_trust, "_fetch_fingerprint", return_value=fingerprint)
-        checked = patch.object(tls_trust, "_ca_verified_fingerprint", return_value=verified)
-        return fetched, checked
-
-    def _ensure(self, fingerprint: str, verified: str | None = None) -> None:
-        fetched, checked = self._presenting(fingerprint, verified)
-        with fetched, checked:
-            tls_trust.ensure_trusted(URL)
+    def _check(self, fingerprint: str, verified: str | None = None):
+        """Checks a connection that presented this key, while a trusted CA vouches for the verified one."""
+        with patch.object(tls_trust, "_ca_verified_fingerprint", return_value=verified) as ca_check:
+            tls_trust.check_server_key("127.0.0.1", 8443, fingerprint.encode())
+        return ca_check
 
     def test_the_first_connection_pins_the_key(self) -> None:
-        self._ensure("aa")
+        self._check("aa")
 
         self.assertEqual(self._pins(), {KEY: "aa"})
 
     def test_the_same_key_is_accepted_without_a_ca_check(self) -> None:
-        self._ensure("aa")
-        fetched, checked = self._presenting("aa")
-        with fetched, checked as ca_check:
-            tls_trust.ensure_trusted(URL)
+        self._check("aa")
 
-        ca_check.assert_not_called()
+        self._check("aa").assert_not_called()
 
     def test_a_new_key_on_a_certificate_a_trusted_ca_issued_replaces_the_pin(self) -> None:
-        self._ensure("aa")
+        self._check("aa")
 
-        self._ensure("bb", verified="bb")
+        self._check("bb", verified="bb")
 
         self.assertEqual(self._pins(), {KEY: "bb"})
 
     def test_a_new_key_no_trusted_ca_vouches_for_is_refused(self) -> None:
-        self._ensure("aa")
+        self._check("aa")
 
         with self.assertRaises(CliStructuredError) as caught:
-            self._ensure("bb", verified=None)
+            self._check("bb", verified=None)
 
         self.assertEqual(caught.exception.code, "tls_server_key_changed")
         self.assertIn("SSL_CERT_FILE", caught.exception.message)
@@ -161,12 +156,27 @@ class EnsureTrustedTests(unittest.TestCase):
         self.assertEqual(self._pins(), {KEY: "aa"})
 
     def test_a_verified_connection_that_shows_another_key_is_refused(self) -> None:
-        self._ensure("aa")
+        self._check("aa")
 
         with self.assertRaises(CliStructuredError):
-            self._ensure("bb", verified="cc")
+            self._check("bb", verified="cc")
 
         self.assertEqual(self._pins(), {KEY: "aa"})
+
+    def test_a_connection_without_a_certificate_is_refused(self) -> None:
+        with self.assertRaises(CliStructuredError) as caught:
+            tls_trust.check_server_key("127.0.0.1", 8443, None)
+
+        self.assertEqual(caught.exception.code, "tls_server_key_unknown")
+        self.assertFalse(self.store.exists())
+
+    def test_a_key_that_cannot_be_stored_is_refused(self) -> None:
+        with patch.object(tls_trust, "_save_all", side_effect=PermissionError("read-only")):
+            with self.assertRaises(CliStructuredError) as caught:
+                self._check("aa")
+
+        self.assertEqual(caught.exception.code, "tls_trust_store_failed")
+        self.assertIn("read-only", caught.exception.message)
 
 
 class CaVerifiedFingerprintTests(unittest.TestCase):
@@ -181,7 +191,6 @@ class CaVerifiedFingerprintTests(unittest.TestCase):
             fingerprint = tls_trust._ca_verified_fingerprint("127.0.0.1", self.server.port)
 
         self.assertEqual(fingerprint, self.server.fingerprint)
-        self.assertEqual(tls_trust._fetch_fingerprint("127.0.0.1", self.server.port), self.server.fingerprint)
 
     def test_a_certificate_from_an_unknown_ca_is_not_verified(self) -> None:
         with (

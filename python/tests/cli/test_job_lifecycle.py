@@ -538,7 +538,7 @@ class JobPayloadBuilderTests(unittest.TestCase):
             ]
         )
 
-        with patch("python.cli.api.client.requests.request") as request, self.assertRaises(ValueError) as ctx:
+        with patch("python.cli.api.client.requests.Session.request") as request, self.assertRaises(ValueError) as ctx:
             JobService(None).create_backup_job_payload(args)
 
         self.assertIn("Monthly schedules do not accept --synthetic-full-days", str(ctx.exception))
@@ -1692,7 +1692,7 @@ class JobEngineLifecycleTests(unittest.TestCase):
 
 
 class JobCommandJsonOutputTests(unittest.TestCase):
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_json_output_works_for_create_list_info_start_and_delete(self, request_mock: object) -> None:
         request_mock.side_effect = [
             _FakeResponse(
@@ -1823,7 +1823,7 @@ class JobCommandJsonOutputTests(unittest.TestCase):
 
 
 class JobStartWaitTests(unittest.TestCase):
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_start_without_wait_returns_the_start_response_unchanged(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {"id": "sess-1", "state": "queued", "resolved_backup_type": "ActiveFull", "resolved_backup_reason": "ForceFull"}
@@ -1839,7 +1839,7 @@ class JobStartWaitTests(unittest.TestCase):
         watch_mock.assert_not_called()
         self.assertEqual(json.loads(stream.getvalue())["state"], "queued")
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_start_with_wait_follows_the_new_session_to_completion(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -1861,7 +1861,7 @@ class JobStartWaitTests(unittest.TestCase):
         self.assertEqual(watch_mock.call_args.args[1], "sess-1")
         self.assertEqual(json.loads(stream.getvalue())["state"], "completed")
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_start_with_wait_does_not_guess_which_session_to_follow_for_a_multi_vm_job(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -1884,7 +1884,7 @@ class JobStartWaitTests(unittest.TestCase):
         self.assertIn("sess-1", stream_err.getvalue())
         self.assertIn("sess-2", stream_err.getvalue())
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_start_with_wait_returns_non_zero_when_the_followed_session_fails(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -1908,7 +1908,7 @@ class JobStartWaitTests(unittest.TestCase):
         self.assertEqual(exit_code, INVALID_STATE)
 
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_start_with_wait_follows_the_sessions_of_one_vm_in_order(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -1931,7 +1931,7 @@ class JobStartWaitTests(unittest.TestCase):
         self.assertEqual([call.args[1] for call in watch_mock.call_args_list], ["sess-inc", "sess-synth"])
         self.assertEqual([item["state"] for item in json.loads(stream.getvalue())["items"]], ["completed", "completed"])
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_start_with_wait_stops_at_the_first_failed_session_of_one_vm(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
