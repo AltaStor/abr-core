@@ -285,6 +285,19 @@ class ConfigBackupJobTests(_Catalog):
         self.assertIn("No space left", finished["result"]["warnings"][0])
         self.assertTrue((self.root / "r1" / "abr-config-backup.abrm").is_file())
 
+    def test_a_restore_on_a_new_server_records_the_session_that_wrote_the_backup_as_completed(self) -> None:
+        job = self.create()
+        started = job_start.start_job_record(job["id"])
+        task = TASKS[started["session_ids"][0]] if "session_ids" in started else next(iter(TASKS.values()))
+        run_task(dict(task), progress_callback=None)
+        TASKS.clear()
+
+        restored = catalog_snapshots.import_catalog_snapshot({"password": PASSWORD, "repo": "Main"})
+
+        self.assertEqual((restored["sessions_ended"], restored["sessions_kept"]), ([task["id"]], []))
+        self.assertEqual(TASKS[task["id"]]["status"], "completed")
+        self.assertIn("wrote the configuration backup that was imported", TASKS[task["id"]]["result"]["message"])
+
     def test_a_run_that_narrowed_a_repository_folder_says_so_in_its_warnings(self) -> None:
         job = self.create()
         (self.root / "r2").chmod(0o755)

@@ -1527,7 +1527,7 @@ abr system import --file /tmp/test.adrx
 abr system import --repo "SMB-Main"
 abr system import --repo "SMB-Main" --previous
 
-With --repo or --repo-id it imports the repository's current configuration backup, or with --previous the one before it. On a server whose catalog was lost, add the repository first (abr repo add); after the import its record gives way to the restored record of the same location, unless restore points or jobs already use it. The import also gives the server the server ID of the catalog it restores. API: POST /api/v1/system/catalog-restore with {"password", "repo", "which"}.
+With --repo or --repo-id it imports the repository's current configuration backup, or with --previous the one before it. On a server whose catalog was lost, add the repository first (abr repo add); after the import its record gives way to the restored record of the same location, unless restore points or jobs already use it. The import also gives the server the server ID of the catalog it restores. A session the archive holds as queued, running or stopping, as one does when the export was taken during a backup, never comes back as running: when this server has the session it is left as the server has it, and otherwise it is recorded as ended, with a message that says so: failed, canceled when it had not started, stopped when it was being stopped, and completed when it is the config-backup session that wrote the configuration backup being imported. The import names both kinds of session. A session it recorded as ended is not retried, and nothing it wrote is removed; deleting its chain later removes what it left. API: POST /api/v1/system/catalog-restore with {"password", "repo", "which"}.
 
 abr system config-backups 
 

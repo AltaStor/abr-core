@@ -234,7 +234,7 @@ def _chain_leftover_sessions(job_id: str, vm_id: str, repository: dict[str, Any]
         ):
             continue
         if is_s3_repository(repository):
-            if result.get("failure_kind") != "interrupted":
+            if result.get("failure_kind") not in {"interrupted", "ended_by_import"}:
                 continue
         else:
             location = _interrupted_task_output_location(task)

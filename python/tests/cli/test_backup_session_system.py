@@ -840,6 +840,30 @@ class SystemCommandTests(unittest.TestCase):
                 self.assertEqual("log in again" in stream.getvalue(), expected)
 
     @patch("python.cli.api.client.requests.Session.request")
+    def test_import_names_the_sessions_it_kept_and_the_ones_it_recorded_as_ended(self, request_mock: object) -> None:
+        archive_bytes = encrypt_payload({"manifest": {"format_version": 1}}, "TestPassword123", iterations=1000)
+        request_mock.return_value = _FakeResponse(
+            {"restored": {"tasks": 1}, "sessions_kept": ["s-1"], "sessions_ended": ["s-2", "s-3"]}
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            archive_path = Path(tmpdir) / "export.enc"
+            archive_path.write_bytes(archive_bytes)
+            args = SimpleNamespace(
+                base_url="http://example.test", output="table", log_level="info", file=str(archive_path)
+            )
+            with patch.dict(os.environ, {PASSWORD_ENV_VAR: "TestPassword123"}):
+                stream = io.StringIO()
+                with redirect_stdout(stream):
+                    exit_code = self._command().import_(args)
+
+        self.assertEqual(exit_code, 0)
+        out = stream.getvalue()
+        self.assertIn("1 session(s) the export holds as queued, running or stopping are left as this server", out)
+        self.assertIn("has them: s-1", out)
+        self.assertIn("2 session(s) the export holds as queued, running or stopping are not on this server and", out)
+        self.assertIn("were recorded as ended: s-2, s-3", out)
+
+    @patch("python.cli.api.client.requests.Session.request")
     def test_import_writes_recovered_configuration_sidecar_file(self, request_mock: object) -> None:
         archive_bytes = encrypt_payload({"manifest": {"format_version": 1}}, "TestPassword123", iterations=1000)
         request_mock.return_value = _FakeResponse(

@@ -1182,13 +1182,19 @@ class ChainDeleteLeftoverTests(SweepTestCase):
             "id": "point-s3", "job_id": "job-1", "vm_id": "vm-1", "repository_id": "repo-s3", "execution_type": "ActiveFull",
             "status": "available", "created_at": "2026-10-26T09:00:00+00:00", "artifact": {"disks": []},
         }
-        for task_id, result in (("task-crashed", {"failure_kind": "interrupted"}), ("task-failed", {"failure_kind": "runtime"})):
+        for task_id, result in (
+            ("task-crashed", {"failure_kind": "interrupted"}),
+            ("task-imported", {"failure_kind": "ended_by_import"}),
+            ("task-failed", {"failure_kind": "runtime"}),
+        ):
             TASKS[task_id] = dict(_task(task_id, "failed", repository_id="repo-s3"), result=result)
 
         with patch("python.srv.services.backup_catalog.discard_unregistered_output") as discard:
             chain_deletion.delete_backup_chain("backup::job-1::vm-1::repo-s3")
 
-        self.assertEqual([call.args[0]["id"] for call in discard.call_args_list], ["task-crashed"])
+        self.assertEqual(
+            sorted(call.args[0]["id"] for call in discard.call_args_list), ["task-crashed", "task-imported"]
+        )
 
 
 class InterruptedInPlaceRestoreTests(SweepTestCase):

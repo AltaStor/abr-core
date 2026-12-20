@@ -24,7 +24,7 @@ LOGGER = logging.getLogger(__name__)
 DEFAULT_RETRY_COUNT = 3
 DEFAULT_RETRY_INTERVAL_MINUTES = 10
 REFUSED = "refused"
-NOT_RETRIED_FAILURES = frozenset({"validation", REFUSED})
+NOT_RETRIED_FAILURES = frozenset({"validation", REFUSED, "ended_by_import"})
 # A sign-in the hypervisor refused, or a password the server can no longer read, fails every attempt the same way until
 # someone changes it, and retrying a wrong password can lock the account (ABR-705).
 _REFUSED_SIGN_IN = frozenset({"InvalidLogin", "HyperVAuthError", "PveAuthError", "StoredCredentialUnreadable"})

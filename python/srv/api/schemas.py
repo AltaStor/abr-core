@@ -2680,6 +2680,8 @@ class CatalogRestoreResult(_LenientModel):
     manifest: CatalogManifestDTO | DocObject = None
     restored: DocObject = None
     replaced_users: DocStrArray = None
+    sessions_kept: DocStrArray = Field(default=None, description="Sessions the archive holds as queued, running or stopping that this server has: left as the server has them")
+    sessions_ended: DocStrArray = Field(default=None, description="Sessions the archive holds as queued, running or stopping that this server does not have: recorded as ended (failed, canceled, stopped, or completed for the config-backup session that wrote the archive)")
     configuration: DocObject = None
     config_backup: DocObject = Field(default=None, description="With a repository: the copy that was restored, its time, server and counts")
 

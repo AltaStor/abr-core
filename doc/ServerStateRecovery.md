@@ -437,6 +437,12 @@ Prompts for the password from step 1.
 - An export that cannot be imported whole (two different users of the same
   name, or a credential key this server cannot use) is refused before anything
   is written.
+- A session that ran or waited when the export was taken never comes back as
+  running. One this server has is left as it is; any other is recorded as
+  ended: failed, canceled when it had not started, stopped when it was being
+  stopped, and completed when it is the config-backup session that wrote the
+  configuration backup being imported. It is not retried, and what it wrote
+  stays in its repository until its chain is deleted.
 
 - Recovered server configuration (if any) is written to a file next to the
   export (`<export>-default.env`, readable only by its owner; when that name is

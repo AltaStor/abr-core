@@ -540,6 +540,11 @@ All notable changes to this project are documented in this file.
 - The restore guide of an inventory backup named every guest of a node or cluster, in the node's facts and again in
   the ABR step, some 3,700 lines for 5,000 guests. It names the first 20 and counts the rest, the ABR step lists their
   files with `abr inventory-backup files`, and the guide's data still holds every guest.
+- `abr system import` of an export taken while a backup ran wrote that backup's session back as running, though it
+  had completed since; it stayed running, `abr session stop` did not end it, and the next restart marked it failed
+  with partial output discarded. A session the archive holds as queued, running or stopping is now left as this server
+  has it, or, when the server does not have it, recorded as ended with a message that says why, and not retried; the
+  config-backup session that wrote the imported configuration backup is recorded as completed. The import names both.
 - An inventory-backup job's `--keep` counted every backup of the inventory in the repository, so a job that keeps 1
   removed the backups another job of the same inventory had stored there. A backup's name now ends in the job that
   made it, `-job-<job ID>`, and a job keeps the newest it made itself; a backup that no job storing there made, such as

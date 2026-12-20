@@ -116,6 +116,7 @@ class RetryDecisionTests(unittest.TestCase):
             "a stopped session": _failed("b", "job-1", status="stopped"),
             "a refusal before it ran": _failed("c", "job-1", result={"failure_kind": "validation", "finished_at": FINISHED.isoformat()}),
             "a refused sign-in or repository": _failed("h", "job-1", result={"failure_kind": "refused", "finished_at": FINISHED.isoformat()}),
+            "one an import ended": _failed("i", "job-1", result={"failure_kind": "ended_by_import", "finished_at": FINISHED.isoformat()}),
             "one already retried": _failed("d", "job-1", retried_by="e"),
             "a copy job session": _failed("f", "job-1", parameters={"copy_job": True}),
             "a session of a job that is gone": _failed("g", "job-gone"),
