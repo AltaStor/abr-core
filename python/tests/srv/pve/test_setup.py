@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import socket
 import tempfile
@@ -880,6 +881,23 @@ class ApiPortTests(unittest.TestCase):
             setup._api_problem("fd00::5", 8006)
 
         self.assertEqual(get.call_args.args[0], "https://[fd00::5]:8006/api2/json/version")
+
+
+class HelperFromPackageTests(unittest.TestCase):
+    def test_the_helper_is_taken_out_of_a_package_file_once_until_the_file_changes(self):
+        from python.srv.plugins.pve import node_helper
+
+        package = Path(self.enterContext(tempfile.TemporaryDirectory())) / "abr-pve-backup_0.2.0_amd64.deb"
+        make_package(package, "0.2.0")
+        with patch.object(node_helper, "_helper_in", wraps=node_helper._helper_in) as reads:
+            first = helper_from_package(package)
+            self.assertEqual(helper_from_package(package), first)
+            self.assertEqual(reads.call_count, 1)
+            make_package(package, "0.2.1")
+            later = package.stat().st_mtime_ns + 1_000_000_000
+            os.utime(package, ns=(later, later))
+            self.assertEqual(helper_version(helper_from_package(package)), "0.2.1")
+            self.assertEqual(reads.call_count, 2)
 
 
 class HelperMismatchTests(unittest.TestCase):

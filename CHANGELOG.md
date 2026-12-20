@@ -234,6 +234,8 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Proxmox VE: the backup server takes the node helper out of the abr-pve-backup package once per package file, not
+  for every backup and restore, which took about 0.1 s each.
 - Proxmox VE backups run side by side, one at a time on each node, since Proxmox VE allows one VM backup at a time on a
   node, and no longer count against `MAX_CONCURRENT_BACKUPS`: vzdump and the data mover run on the VM's node, and the
   backup server only follows them. The task pool counts them by the node that held the VM at the inventory's last scan,
