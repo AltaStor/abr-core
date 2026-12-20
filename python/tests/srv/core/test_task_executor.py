@@ -5909,6 +5909,16 @@ class TaskExecutorTests(unittest.TestCase):
         )
         self.assertEqual(FakeVCenterNode.powered_on_vms, ["demo-vm-restored"])
 
+    def test_a_point_without_data_for_a_disk_is_refused_before_anything_is_created(self) -> None:
+        with patch("python.srv.plugins.vcenter.vcenter_restore._resolve_abr_restore_layers", return_value=[]):
+            vm_result = self._run_new_vm_restore("task-no-layers")
+            disk_result = self._run_stopped_disk_restore(lambda command, **kwargs: FakeCompletedProcess(returncode=0))
+
+        for result in (vm_result, disk_result):
+            self.assertEqual(result["status"], "failed")
+            self.assertIn("No .abr restore layers resolved for disk", result["result"]["message"])
+        self.assertEqual((FakeVCenterNode.created_vms, FakeVCenterNode.created_managed_disks), ([], []))
+
     def test_a_stop_after_the_last_disk_keeps_the_vm_and_does_not_start_it(self) -> None:
         TASKS["task-late-restore-stop"] = {"id": "task-late-restore-stop"}
         self.addCleanup(TASKS.clear)

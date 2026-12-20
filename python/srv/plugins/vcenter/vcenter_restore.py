@@ -1289,6 +1289,8 @@ def run_vcenter_restore(
                     disk_index=index,
                     repository=repository,
                 )
+                if not layers:
+                    raise VCenterBackupError(f"No .abr restore layers resolved for disk index {index}")
                 _fill_exact_capacity(disk, layers, repository)
                 disk_provisioning.append(
                     _resolve_disk_provisioning(
@@ -1414,11 +1416,6 @@ def run_vcenter_restore(
                             )
                         else:
                             disk_read_bytes = layers_bytes(abr_layers, "stored_bytes", int(disk_capacity_gb * 1024**3))
-                    elif legacy_backup_path is not None:  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
-                        try:
-                            disk_read_bytes = legacy_backup_path.stat().st_size  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
-                        except OSError:
-                            disk_read_bytes = int(disk_capacity_gb * 1024**3)
 
                     source_datastore_path = str(disk.get("datastore_path") or "")
                     disk_datastore_name = _disk_target_datastore_name(disk, datastore_map, target_datastore_name, disk_targets, index)
@@ -1841,6 +1838,8 @@ def run_vcenter_restore(
             disk_index=int(manifest_disk_entry.get("index") or 1),
             repository=repository,
         )
+        if not abr_layers:
+            raise VCenterBackupError(f"No .abr restore layers resolved for disk {original_datastore_path}")
         _fill_exact_capacity(manifest_disk_entry, abr_layers, repository)
         source_manifest_path = str(Path(str(manifest_path_value)).expanduser().resolve()) if manifest_path_value else ""
     else:
@@ -1947,11 +1946,6 @@ def run_vcenter_restore(
                     )
                 else:
                     read_bytes = layers_bytes(abr_layers, "stored_bytes", int(capacity_gb * 1024**3))
-            elif backup_path is not None:  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
-                try:
-                    read_bytes = backup_path.stat().st_size  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
-                except OSError:
-                    read_bytes = sent_bytes
             else:
                 read_bytes = sent_bytes
 

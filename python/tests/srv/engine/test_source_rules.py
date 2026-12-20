@@ -24,7 +24,7 @@ ENGINE_STATE = {
 FOREIGN_MODULE_WRITES = {
     ("python/srv/backup_server.py", "python.srv.services.engine.inventory_admin", "AUTO_DISCOVER_ON_INVENTORY_ADD"): 2,
 }
-SILENCED_UNDEFINED_NAMES = {"python/srv/plugins/vcenter/vcenter_restore.py": 4}
+SILENCED_UNDEFINED_NAMES: dict[str, int] = {}
 STATE_FACTORIES = {"Lock", "RLock", "Event", "Condition", "Semaphore", "BoundedSemaphore", "set", "dict", "list", "defaultdict", "OrderedDict", "deque", "WeakValueDictionary", "WeakSet"}
 
 
