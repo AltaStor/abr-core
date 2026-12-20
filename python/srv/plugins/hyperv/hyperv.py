@@ -31,6 +31,7 @@ from ...core.storage_tool import (
 )
 from ..hypervisor import Hypervisor, ProgressCallback, guest_ip_address
 from . import kerberos, vhdx_tool
+from .winrm_session import keep_signed_in
 
 logger = logging.getLogger(__name__)
 
@@ -777,6 +778,7 @@ class HyperVNode(Hypervisor):
             return client, "Kerberos"
         client = self._build_client(host, port, protocol)
         client.execute_ps("$env:COMPUTERNAME")
+        keep_signed_in(client)
         return client, "NTLM"
 
     def _sign_in_with_kerberos(self, host: str, port: int, protocol: str) -> Any:
@@ -791,7 +793,7 @@ class HyperVNode(Hypervisor):
             client = self._build_client(host, port, protocol, principal=principal, dns_name=name)
             try:
                 client.execute_ps("$env:COMPUTERNAME")
-                kerberos.keep_signed_in(client)
+                keep_signed_in(client, kerberos.SIGN_IN_AGAIN_SECONDS)
                 return client
             except Exception as exc:
                 if not kerberos.is_sign_in_failure(exc):

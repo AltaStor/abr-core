@@ -10,9 +10,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
-
-import requests
+from unittest.mock import ANY, call, patch
 
 from python.srv.core.mongo_db_wrapper import HYPERVISORS
 from python.srv.plugins import build_hypervisor_plugin
@@ -70,7 +68,7 @@ class _SignInTestCase(unittest.TestCase):
         self.kerberos_errors: dict[str, Exception] = {}
         self.ntlm_error: Exception | None = None
         self.prepared = self._patch(kerberos, "prepare")
-        self.kept = self._patch(kerberos, "keep_signed_in")
+        self.kept = self._patch(hyperv, "keep_signed_in")
         self.available = self._patch(kerberos, "available", return_value=True)
         self._patch(hyperv, "_port_is_open", return_value=True)
         self._patch(HyperVNode, "_build_client", side_effect=self._build)
@@ -96,7 +94,7 @@ class SignInTests(_SignInTestCase):
         self.assertEqual(self.tries, [(PRINCIPAL, "hv-a.corp.test")])
         self.assertIn("with Kerberos", logs.output[-1])
         self.prepared.assert_called_once_with(LEARNED)
-        self.kept.assert_called_once()
+        self.kept.assert_called_once_with(ANY, kerberos.SIGN_IN_AGAIN_SECONDS)
 
     def test_the_first_connection_and_a_local_account_use_ntlm(self) -> None:
         self._connect(learned=None)
@@ -105,6 +103,7 @@ class SignInTests(_SignInTestCase):
         )
 
         self.assertEqual(self.tries, [("NTLM", "")] * 2)
+        self.assertEqual(self.kept.call_args_list, [call(ANY)] * 2)
 
     def test_names_learned_for_another_account_are_not_used_for_this_one(self) -> None:
         self._connect(user="CORP\\other")
@@ -190,80 +189,6 @@ class FallbackTests(_SignInTestCase):
             self._connect()
 
         self.assertEqual(self.tries, [(PRINCIPAL, "hv-a.corp.test")])
-
-
-class _Session:
-    def __init__(self, name: str) -> None:
-        self.name = name
-        self.closed = False
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class _Transport:
-    """A WinRM transport that signs in when it has no session, as pypsrp's does."""
-
-    endpoint = "http://192.0.2.81:5985/wsman"
-
-    def __init__(self, sign_in_error: Exception | None = None) -> None:
-        self.session: _Session | None = _Session("first")
-        self.encryption: object | None = "sealed by first"
-        self.sign_in_error = sign_in_error
-        self.sent: list[tuple[str, bytes]] = []
-
-    def send(self, message: bytes, **options: Any) -> bytes:
-        if self.session is None:
-            if self.sign_in_error:
-                raise self.sign_in_error
-            self.session, self.encryption = _Session("second"), "sealed by second"
-        self.sent.append((self.session.name, message))
-        return b"answer"
-
-
-class LongRunTests(unittest.TestCase):
-    def setUp(self) -> None:
-        patcher = patch.object(kerberos.time, "monotonic", side_effect=lambda: self.now)
-        self.now = 1000.0
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def _keep(self, transport: _Transport) -> _Transport:
-        kerberos.keep_signed_in(SimpleNamespace(wsman=SimpleNamespace(transport=transport)))
-        return transport
-
-    def test_a_client_signs_in_again_after_a_while_and_then_not_for_every_message(self) -> None:
-        transport = self._keep(_Transport())
-        first = transport.session
-
-        self.assertEqual(transport.send(b"one"), b"answer")
-        self.now += kerberos.SIGN_IN_AGAIN_SECONDS
-        self.assertEqual(transport.send(b"two"), b"answer")
-        transport.send(b"three")
-
-        self.assertEqual(transport.sent, [("first", b"one"), ("second", b"two"), ("second", b"three")])
-        self.assertTrue(first.closed)
-
-    def test_without_a_new_ticket_the_sign_in_at_hand_is_used_on(self) -> None:
-        transport = self._keep(_Transport(Krb5Error(NO_CONTROLLER_ANSWERS)))
-
-        self.now += kerberos.SIGN_IN_AGAIN_SECONDS
-        with self.assertLogs(kerberos.logger, level="WARNING") as logs:
-            self.assertEqual(transport.send(b"one"), b"answer")
-        transport.send(b"two")
-
-        self.assertEqual(transport.sent, [("first", b"one"), ("first", b"two")])
-        self.assertEqual(transport.encryption, "sealed by first")
-        self.assertEqual(len(logs.output), 1)
-
-    def test_a_lost_connection_is_left_to_the_caller(self) -> None:
-        transport = self._keep(_Transport(requests.ConnectionError("reset by peer")))
-
-        self.now += kerberos.SIGN_IN_AGAIN_SECONDS
-        with self.assertRaises(requests.ConnectionError):
-            transport.send(b"one")
-
-        self.assertEqual(transport.sent, [])
 
 
 class LearnedNamesTests(unittest.TestCase):

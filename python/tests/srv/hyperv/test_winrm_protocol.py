@@ -50,6 +50,7 @@ class _Host:
         self._patches = [
             patch.object(hyperv, "_port_is_open", side_effect=lambda host, port, timeout=None: port in self.open_ports),
             patch.object(HyperVNode, "_build_client", side_effect=self._build),
+            patch.object(hyperv, "keep_signed_in"),
         ]
         for item in self._patches:
             item.start()

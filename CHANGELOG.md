@@ -303,6 +303,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Hyper-V: a backup or restore no longer fails with `Bad HTTP response returned from the server. Code: 400` when one of
+  its disks is done more than two minutes before another. Windows closes a WinRM connection that is idle for that long,
+  and the next command on it, such as turning the checkpoint into a reference point, could not be read by the host. The
+  server now signs in again and sends the command once more. Only inventories over HTTP were affected, with Kerberos and
+  NTLM alike, since backups and restores run two disks at a time.
 - `abr repo rebuild --all` ended at the first repository it could not read, with that repository's error alone,
   and the repositories after it were neither rebuilt nor named. It now goes on through every repository, names each
   one it could not rebuild with its error, and ends with a non-zero exit code.
