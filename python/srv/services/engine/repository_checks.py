@@ -140,6 +140,20 @@ def _reject_insecure_local_repository_path(path: Path, *, mounted_by_server: boo
     )
 
 
+def _refuse_server_state_folder(path: Path) -> None:
+    found = repository_records.server_state_folder(path)
+    if found is None:
+        return
+    reason, folder = found
+    raise api_error(
+        422,
+        "repository_path_in_server_state",
+        f"{reason}; a repository is never placed there. Choose a folder of its own, which may lie inside it",
+        path=str(path),
+        state_folder=str(folder),
+    )
+
+
 def _stat_operator_path(path: Path) -> tuple[bool, bool, str | None]:
     try:
         if not path.exists():

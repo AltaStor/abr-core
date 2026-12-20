@@ -416,6 +416,13 @@ All notable changes to this project are documented in this file.
 - Proxmox VE: a restore whose session lost its task removed, or tried to remove, the VM that the task went on to
   restore. It now asks PVE how the task stands, and leaves the VM to a task that still runs or ended OK, naming the
   task; a new VM is removed only when its task failed.
+- The shares broker shared the server's own state folder, /var/lib/altastor-backup with its credentials key and
+  catalog identity, when asked, read-write as the service user, and repo add refused a local repository there only
+  because the Initial Repo lies inside it. The broker now refuses the state folder, the service user's home folder and
+  every folder above them, whoever owns them; a folder inside, such as the Initial Repo's, is shared as before. repo add,
+  and repo edit when it moves a repository, refuse the same folders whatever other repositories exist (422
+  repository_path_in_server_state). A share made there before is not closed by itself: abr repo share check and abr
+  repo verify name it, and abr repo share del removes it.
 - abr backup verify of a restore point whose data object (.abrd) was gone from an S3 repository reported every data
   range as corrupt, each behind an S3 read error, and never named the object. It now reports one error: the data
   object, with its key and bucket, is missing, or cannot be read with what S3 answered. The point is still marked

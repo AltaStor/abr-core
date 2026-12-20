@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import pwd
 import re
 import shutil
 import stat
@@ -11,7 +12,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from python.srv.core.credential_encryption import KEY_FILE_ENV, KEY_FILE_NAME
 from python.srv.core.mongo_db_wrapper import REPOSITORIES, catalog_records
+from python.srv.core.server_defaults import shipped_default
 from python.srv.core.storage_tool import (
     IMMUTABILITY_MODES,
     IMMUTABILITY_RETENTION_SCOPES,
@@ -26,6 +29,7 @@ from python.srv.core.storage_tool import (
     normalize_s3_prefix,
     sanitize_s3_config,
 )
+from python.srv.core.tls_bootstrap import _dev_tls_dir
 from python.srv.core.utils import utc_now
 from python.srv.services import session_lock
 from python.srv.services.api_errors import ApiError, api_error
@@ -74,6 +78,43 @@ S3_EDIT_FIELDS = (
 
 _S3_BUCKET_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 _IPV4_ADDRESS = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+
+def _server_account_home() -> str | None:
+    try:
+        return pwd.getpwuid(os.geteuid()).pw_dir or None
+    except KeyError:
+        return None
+
+
+def _credential_key_files() -> list[Path]:
+    files = [_dev_tls_dir() / KEY_FILE_NAME]
+    for value in (os.environ.get(KEY_FILE_ENV), shipped_default(KEY_FILE_ENV)):
+        if value and value.strip():
+            files.append(Path(value.strip()).expanduser())
+    return files
+
+
+def server_state_folder(path: str | Path) -> tuple[str, Path] | None:
+    state = "the server's state folder, with its credentials key and catalog identity"
+    folders = [(key_file.parent, state) for key_file in _credential_key_files()]
+    home = _server_account_home()
+    if home:
+        folders.append((Path(home), "the home folder of the server's account"))
+    try:
+        candidate = Path(path).expanduser().resolve()
+    except OSError:
+        return None
+    for folder, what in folders:
+        try:
+            folder = folder.resolve()
+        except OSError:
+            continue
+        if candidate == folder:
+            return f"{path} is {what}", folder
+        if candidate in folder.parents:
+            return f"{path} holds {folder}, {what}", folder
+    return None
 
 
 def is_initial_repository_metadata(metadata: dict[str, Any]) -> bool:

@@ -53,6 +53,7 @@ class FakeSystem:
             smb_conf=self.smb_conf,
             shares_conf=self.shares_conf,
             lock_file=self.root / "run" / "lock" / "shares.lock",
+            server_conf=self.root / "etc" / "altastor-backup" / "server.conf",
             run=self.run,
             which=lambda tool: None if tool in self.missing else f"/usr/bin/{tool}",
             chown=lambda path, uid, gid: self.owners.append((path, uid, gid)),

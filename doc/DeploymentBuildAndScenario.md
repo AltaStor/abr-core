@@ -332,7 +332,12 @@ line back into `smb.conf` when it was lost while shares remain; the server
 asks for it at its start), and checks every argument itself: the share and
 account names (`abr-xxxxxxxx$`, `abr-smb-xxxxxxxx`), the password, and a folder
 given without symbolic links that belongs to the service user and has no `%`
-in its path (Samba reads `%U`, `%m` and the like as macros there). It keeps the
+in its path (Samba reads `%U`, `%m` and the like as macros there). Whoever owns
+them, it refuses the server's state folder and every folder above it:
+`/var/lib/altastor-backup`, each folder given with `--state-folder`, the folder
+of `ABR_CREDENTIAL_KEY_FILE` in a `server.conf` only root may write, and the
+service user's home folder; a folder inside one, such as the Initial Repo's,
+is shared. It keeps the
 shares in `/etc/altastor-backup/samba-shares.conf` (root:altastor-backup,
 0640) and adds one `include` line for it to `smb.conf`, which it removes with
 the last share and otherwise leaves as it was, owner and mode included. It

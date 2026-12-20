@@ -211,6 +211,12 @@ def samba_serving_problem(record: dict[str, Any]) -> str | None:
             "macro, so the share serves another folder. Remove the share with abr repo share del and move the repository "
             "to a folder whose name has no %"
         )
+    state = repository_records.server_state_folder(folder) if folder else None
+    if state is not None:
+        return (
+            f"Samba serves {folder} through {network_path(record)}, but {state[0]}, which is never shared. Remove the share "
+            "with abr repo share del and move the repository to a folder of its own"
+        )
     problem = include_problem()
     if problem is None:
         configured = _read_configured_shares()

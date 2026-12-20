@@ -128,6 +128,7 @@ def create_repository_record(
             raise api_error(422, "invalid_repository", f"Path is not accessible: {local_path} ({access_error})", path=path)
         common._ensure(exists, 422, "invalid_repository", f"Path does not exist: {local_path}", path=path)
         common._ensure(is_dir, 422, "invalid_repository", f"Path is not a directory: {local_path}", path=path)
+        repository_checks._refuse_server_state_folder(local_path)
         repository_checks._reject_insecure_local_repository_path(local_path, mounted_by_server=bool((metadata_flags or {}).get("managed_mount")))
         if repo_type == "smb":
             repository_checks._ensure_smb_repository_share(server, share, username, password)
@@ -300,6 +301,7 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
             changed = True
         repository_checks._ensure_appliance_folder(repo_type, str(updated.get("path") or "").strip())
         if local_path is not None and local_path != original_path:
+            repository_checks._refuse_server_state_folder(Path(local_path))
             repository_checks._reject_insecure_local_repository_path(Path(local_path))
         if repo_type == "smb":
             if payload.get("address") is not None and payload.get("server") is None and payload.get("share") is None:
