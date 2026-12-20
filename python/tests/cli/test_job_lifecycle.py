@@ -16,7 +16,7 @@ from python.cli.cli_context import CliContext
 from python.cli.cli_output_renderer import CliOutputRenderer
 from python.cli.commands.job_commands import JobCommands
 from python.cli.errors import CliStructuredError
-from python.cli.exit_codes import INVALID_STATE
+from python.cli.exit_codes import INVALID_STATE, VALIDATION_FAILED
 from python.cli.parsing.parser_builder import AltaStorParserBuilder
 from python.cli.services.job_service import JobService
 from python.srv.core.job_scheduler import JobScheduler
@@ -1861,28 +1861,39 @@ class JobStartWaitTests(unittest.TestCase):
         self.assertEqual(watch_mock.call_args.args[1], "sess-1")
         self.assertEqual(json.loads(stream.getvalue())["state"], "completed")
 
-    @patch("python.cli.api.client.requests.Session.request")
-    def test_start_with_wait_does_not_guess_which_session_to_follow_for_a_multi_vm_job(self, request_mock: object) -> None:
-        request_mock.return_value = _FakeResponse(
-            {
-                "job": {"id": "job-1", "name": "Multi-VM job"},
-                "items": [
-                    {"id": "sess-1", "state": "queued"},
-                    {"id": "sess-2", "state": "queued"},
-                ],
-            }
-        )
-        args = SimpleNamespace(base_url="http://example.test", output="table", name=None, id="job-1", full=False, wait=True)
+    def _start_and_wait(self, ends: dict[str, dict[str, str]]) -> tuple[int, list[str]]:
+        """Starts a job with the sessions inc and copy of VM 1 and one each of VMs 2 and 3, which end as given or
+        complete. Returns the exit code and the sessions that were followed."""
+        sessions = [("vm1-inc", "vm-1"), ("vm1-copy", "vm-1"), ("vm2", "vm-2"), ("vm3", "vm-3")]
+        started = {"job": {"id": "job-1"}, "items": [{"id": key, "vm_id": vm, "state": "queued"} for key, vm in sessions]}
+        args = SimpleNamespace(base_url="http://example.test", output="json", name=None, id="job-1", full=False, wait=True)
+        shown = io.StringIO()
+        with (
+            patch("python.cli.api.client.requests.Session.request", return_value=_FakeResponse(started)),
+            patch("python.cli.commands.job_commands.watch_session") as watch,
+            redirect_stdout(shown),
+            redirect_stderr(io.StringIO()),
+        ):
+            watch.side_effect = lambda client, key: {"id": key, "state": "completed", **ends.get(key, {})}
+            exit_code = JobCommands().start(args)
+        followed = [call.args[1] for call in watch.call_args_list]
+        self.assertEqual([item["id"] for item in json.loads(shown.getvalue())["items"]], followed)
+        return exit_code, followed
 
-        with patch("python.cli.commands.job_commands.watch_session") as watch_mock:
-            stream_err = io.StringIO()
-            with redirect_stdout(io.StringIO()), redirect_stderr(stream_err):
-                exit_code = JobCommands().start(args)
+    def test_start_with_wait_follows_every_vm_of_the_job(self) -> None:
+        self.assertEqual(self._start_and_wait({}), (0, ["vm1-inc", "vm1-copy", "vm2", "vm3"]))
 
-        self.assertEqual(exit_code, 0)
-        watch_mock.assert_not_called()
-        self.assertIn("sess-1", stream_err.getvalue())
-        self.assertIn("sess-2", stream_err.getvalue())
+    def test_start_with_wait_goes_on_with_the_other_vms_after_one_failed(self) -> None:
+        exit_code, followed = self._start_and_wait({"vm1-inc": {"state": "failed"}})
+
+        # What builds on the failed session of VM 1 never runs
+        self.assertEqual((exit_code, followed), (INVALID_STATE, ["vm1-inc", "vm2", "vm3"]))
+
+    def test_start_with_wait_returns_the_worst_result(self) -> None:
+        refused = {"state": "failed", "failure_kind": "validation"}
+
+        self.assertEqual(self._start_and_wait({"vm3": refused})[0], VALIDATION_FAILED)
+        self.assertEqual(self._start_and_wait({"vm2": {"state": "stopped"}, "vm3": refused})[0], INVALID_STATE)
 
     @patch("python.cli.api.client.requests.Session.request")
     def test_start_with_wait_returns_non_zero_when_the_followed_session_fails(self, request_mock: object) -> None:
