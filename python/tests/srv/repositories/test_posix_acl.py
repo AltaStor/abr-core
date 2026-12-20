@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 from python.srv.services import posix_acl
 from python.srv.services.posix_acl import EXECUTE, MASK, READ, RWX, RX, USER, WRITE, PosixAclError, ProbeFailed
+from python.tests.srv.brokers.fake_samba import open_above
 
 SHARE = "nobody"
 OTHER_UID = pwd.getpwnam("daemon").pw_uid
@@ -236,20 +237,36 @@ class RepositoryFolderTests(_AclCase):
 
 
 class PassageTests(_AclCase):
-    def closed(self) -> list[Path]:
-        return [parent for parent in self.root.parents if not os.stat(parent).st_mode & stat.S_IXOTH]
-
     def test_the_share_account_may_pass_through_the_folders_above_that_others_may_not(self) -> None:
-        closed = self.closed()
+        middle, opened = self.base / "middle", self.base / "middle" / "open"
+        root = opened / "repository"
+        root.mkdir(parents=True)
+        os.chmod(middle, 0o750)
+        os.chmod(opened, 0o755)
 
-        granted = posix_acl.grant_passage(self.root, SHARE)
+        with open_above(self.base):
+            granted = posix_acl.grant_passage(root, SHARE)
 
-        self.assertEqual(granted, [str(parent) for parent in closed])
-        for parent in closed:
+        self.assertEqual(granted, [str(middle), str(self.base)])
+        for parent in (middle, self.base):
             self.assertEqual(self.share_rights(parent), EXECUTE)
+        self.assertIsNone(posix_acl.access_acl(opened).get(USER, _uid()))
         posix_acl.revoke_passage(granted, SHARE)
-        for parent in closed:
+        for parent in (middle, self.base):
             self.assertIsNone(posix_acl.access_acl(parent).get(USER, _uid()))
+
+    def test_giving_and_taking_passage_keeps_the_entries_of_other_accounts(self) -> None:
+        theirs = posix_acl.Acl.of_mode(0o750).setting(USER, EXECUTE, OTHER_UID).setting(MASK, RX)
+        posix_acl._write(self.base, posix_acl.ACCESS, theirs)
+
+        with open_above(self.base):
+            granted = posix_acl.grant_passage(self.root, SHARE)
+        given = posix_acl.access_acl(self.base)
+        posix_acl.revoke_passage(granted, SHARE)
+
+        self.assertEqual((given.get(USER, OTHER_UID).perm, given.get(USER, _uid()).perm), (EXECUTE, EXECUTE))
+        self.assertEqual(posix_acl.access_acl(self.base), theirs)
+        self.assertEqual(_mode(self.base), 0o750)
 
     def test_a_folder_of_another_owner_that_others_may_not_pass_is_refused_with_the_command(self) -> None:
         closed = self.base

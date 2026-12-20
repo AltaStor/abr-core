@@ -73,6 +73,7 @@ from ...services.backup_mode import (
     resolve_job_backup_mode,
 )
 from .vcenter_disk_types import DISK_PLACEMENT_FIELDS
+from .vcenter_identity import recorded_identity
 
 logger = logging.getLogger(__name__)
 
@@ -435,10 +436,21 @@ def _take_backup_snapshot(
     return snapshot_name, {"consistency": "crash_consistent", "consistency_reason": reason}
 
 
+def stop_check_for(task_id: str) -> Callable[[], None]:
+    """What a VCenterNode asks while it waits for vCenter on behalf of this session."""
+
+    def check() -> None:
+        if cancel_requested(task_id):
+            raise TaskStopRequested("Session stop requested")
+
+    return check
+
+
 def _record_backup_snapshot(
     progress_callback: ProgressCallback,
     vm_name: str,
     snapshot_name: str | None,
+    vm_moref: str = "",
 ) -> None:
     if progress_callback is None:
         return
@@ -446,7 +458,7 @@ def _record_backup_snapshot(
         "updated_at": utc_now(),
         "log_entry": False,
         "backup_snapshot": (
-            {"vm_name": vm_name, "name": snapshot_name} if snapshot_name else None
+            {"vm_name": vm_name, "name": snapshot_name, **({"vm_moref": vm_moref} if vm_moref else {})} if snapshot_name else None
         ),
     }
     try:
@@ -581,6 +593,7 @@ def _remove_stranded_backup_snapshots(
     node: Any,
     task: dict[str, Any],
     vm_name: str,
+    vm_moref: str,
     progress_callback: ProgressCallback,
 ) -> None:
     from ...services.backup_catalog import forget_task_backup_snapshot, stranded_backup_snapshots
@@ -590,6 +603,7 @@ def _remove_stranded_backup_snapshots(
             str(task.get("hypervisor_id") or ""),
             vm_name,
             exclude_task_id=str(task.get("id") or ""),
+            vm_moref=vm_moref,
         )
     except Exception:
         logger.exception("Could not look up snapshots left by interrupted backups of VM %s", vm_name)
@@ -1225,29 +1239,6 @@ def _format_vm_spec(vm_moref: str | None, service_type: str) -> str | None:
     return None
 
 
-def _hostagent_vm_retry_specs(vm_moref: str | None) -> list[str]:
-    """VM spellings worth retrying on an ESXi host.
-
-    abr-vmdk-tool refuses --host without --vm, so there is no "omit the VM
-    entirely" variant to fall back on.
-    """
-    if not vm_moref:
-        return []
-    candidates = [
-        vm_moref,
-        f"moref={vm_moref}",
-        f"moRef={vm_moref}",
-    ]
-    unique: list[str] = []
-    seen: set[str] = set()
-    for candidate in candidates:
-        if candidate in seen:
-            continue
-        seen.add(candidate)
-        unique.append(candidate)
-    return unique
-
-
 def _load_manifest(manifest_path: Path) -> dict[str, Any]:
     try:
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1460,8 +1451,12 @@ def _run_watched_disk_tool(
     disk_label: str,
     datastore_path: str,
     progress_callback: ProgressCallback,
+    activity: str = "backing up",
+    run: str = "backup",
+    runner: Callable[..., Any] | None = None,
     **kwargs: Any,
 ):
+    """Runs the data mover and gives up on it when no data moves for BACKUPSERVER_DATA_PATH_STALL_SECONDS."""
     limit = env_int("BACKUPSERVER_DATA_PATH_STALL_SECONDS")
     host_text = f"ESXi host {data_host}" if data_host else "the ESXi host"
 
@@ -1472,7 +1467,8 @@ def _run_watched_disk_tool(
             {
                 "stage": "transfer",
                 "message": (
-                    f"No data from {host_text} for {int(idle_seconds)}s while backing up {disk_label}; "
+                    f"No data {'from' if run == 'backup' else 'to'} {host_text} for {int(idle_seconds)}s while "
+                    f"{activity} {disk_label}; "
                     f"waiting up to {limit}s for the connection to come back"
                 ),
                 "updated_at": utc_now(),
@@ -1481,16 +1477,22 @@ def _run_watched_disk_tool(
         )
 
     try:
-        return run_disk_tool_process(run_capped, command, stall_seconds=limit, on_stall=on_stall, **kwargs)
+        return run_disk_tool_process(runner or run_capped, command, stall_seconds=limit, on_stall=on_stall, **kwargs)
     except DataPathStalled as exc:
         logger.error(
-            "Data path to %s lost while backing up %s (%s): no data for %ds; stopped the data mover. %s",
+            "Data path to %s lost while %s %s (%s): no data for %ds; stopped the data mover. %s",
             host_text,
+            activity,
             disk_label,
             datastore_path,
             int(exc.idle_seconds),
             (exc.stderr or exc.stdout or "").strip() if isinstance(exc.stderr or exc.stdout, str) else "",
         )
+        if run != "backup":
+            raise VCenterBackupError(
+                f"No data moved for {int(exc.idle_seconds)}s while {activity} {disk_label} ({datastore_path}), so the "
+                f"{run} was stopped. Check the network between the backup server and {host_text}, and the repository"
+            ) from exc
         raise VCenterBackupError(
             f"Lost the connection to {host_text} while backing up {disk_label} ({datastore_path}): no data "
             f"reached the backup server for {int(exc.idle_seconds)}s, so the backup was stopped. Check the "
@@ -1796,6 +1798,7 @@ def run_vcenter_backup(
     hypervisor = _get_hypervisor(task)
     vm_resource, vm_name, requested_disks = _resolve_backup_target(task)
     vm_id = str(vm_resource.get("external_id", ""))
+    vm_identity = recorded_identity(vm_resource)
     logger.info(
         "Starting vCenter backup task %s for VM %s (hypervisor=%s)",
         task.get("id"),
@@ -1951,9 +1954,12 @@ def run_vcenter_backup(
     task_id = str(task.get("id") or "")
     written_backup_names: list[str] = []
     stop_requested_after_completion = False
+    snapshot_unfinished = False
+    outcome: dict[str, Any] = {}
     access_lock_moref: str | None = None
     watch_since: Any = None
     watch_moref = ""
+    session_moref = ""
 
     try:
         # The data mover carries the disk over its own VDDK connection, so this
@@ -1962,6 +1968,7 @@ def run_vcenter_backup(
         # below failing with "The session is not authenticated". Keep it warm
         # for as long as we hold the node.
         with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl) as node, node.session_keepalive():
+            node.stop_check = stop_check_for(task_id)
             service_type = node.get_service_type()
             is_virtual_center = service_type == "VirtualCenter"
             if vsphere_transport == SOAP and not is_virtual_center and not query_changed_areas_only:
@@ -1996,6 +2003,10 @@ def run_vcenter_backup(
                         "backed up through its managing vCenter; re-register the "
                         "vCenter and retarget this job."
                     )
+            try:
+                session_moref = node.use_vm(vm_name, **vm_identity)
+            except ValueError as exc:
+                raise VCenterBackupError(str(exc)) from exc
             # A VM whose ESXi host has dropped its connection to vCenter can't
             # take a snapshot -- vCenter rejects it with a raw
             # vim.fault.HostNotConnected before a task even starts. Check this
@@ -2016,7 +2027,7 @@ def run_vcenter_backup(
             # "Nonmatching change UUID" (vim.fault.FileFault). Ensuring CBT on the
             # full anchors the chain on a valid CBT baseline so incrementals chain
             # correctly.
-            _remove_stranded_backup_snapshots(node, task, vm_name, progress_callback)
+            _remove_stranded_backup_snapshots(node, task, vm_name, session_moref, progress_callback)
             _emit_progress(
                 progress_callback,
                 "cbt",
@@ -2037,16 +2048,20 @@ def run_vcenter_backup(
             except Exception:
                 logger.debug("Could not read the vCenter time at the start of backup %s", task.get("id"), exc_info=True)
             planned_snapshot = node.new_backup_snapshot_name()
-            _record_backup_snapshot(progress_callback, vm_name, planned_snapshot)
+            _record_backup_snapshot(progress_callback, vm_name, planned_snapshot, session_moref)
             try:
                 snapshot_name, snapshot_consistency = _take_backup_snapshot(
                     node, task, vm_name, progress_callback, planned_snapshot
                 )
+            except TaskStopRequested:
+                # vCenter may still be making the snapshot: the cleanup waits for it and removes it
+                snapshot_name, snapshot_unfinished = planned_snapshot, True
+                raise
             except Exception:
                 _record_backup_snapshot(progress_callback, vm_name, None)
                 raise
             if snapshot_name != planned_snapshot:
-                _record_backup_snapshot(progress_callback, vm_name, snapshot_name)
+                _record_backup_snapshot(progress_callback, vm_name, snapshot_name, session_moref)
             backup_params = node.get_backup_parameters(vm_name, snapshot_name)
             vm_moref = str(backup_params.get("vm_moref") or "")
             watch_moref = vm_moref
@@ -2905,7 +2920,6 @@ def run_vcenter_backup(
                             "query_changed_areas_only": query_changed_areas_only,
                             "changed_area_count": len(changed_areas),
                             "changed_bytes": changed_bytes,
-                            "changed_areas": changed_areas,
                         }
                     )
                     if repository_type != "s3":
@@ -3167,119 +3181,6 @@ def run_vcenter_backup(
                         and not is_virtual_center
                         and bool(_DIRECT_HOST_ACCESS_REFUSED.search(tool_output))
                     )
-                    if completed.returncode != 0 and not is_virtual_center and not direct_host_refused:
-                        hostagent_retry_variants = []
-                        for variant_vm_moref in _hostagent_vm_retry_specs(vm_moref):
-                            hostagent_retry_variants.append(
-                                (f"with_vm_moref_only[{variant_vm_moref}]", variant_vm_moref, None)
-                            )
-                            hostagent_retry_variants.append(
-                                (
-                                    f"with_vm_and_snapshot_moref[{variant_vm_moref}]",
-                                    variant_vm_moref,
-                                    snapshot_moref,
-                                )
-                            )
-                        attempted_signatures = {
-                            (
-                                formatted_vm_moref,
-                                snapshot_moref,
-                                transfer_datastore_path,
-                            )
-                        }
-                        for variant_name, variant_vm_moref, variant_snapshot_moref in hostagent_retry_variants:
-                            signature = (
-                                variant_vm_moref,
-                                variant_snapshot_moref,
-                                transfer_datastore_path,
-                            )
-                            if signature in attempted_signatures:
-                                continue
-                            attempted_signatures.add(signature)
-                            if repository_abr_path is None:
-                                raise VCenterBackupError("Repository context is missing for HostAgent retry")
-                            retry_command = _build_backup_command(
-                                tool_path=tool_path,
-                                backup_name=disk_backup_name,
-                                repository=repository,
-                                abr_path=repository_abr_path,
-                                datastore_path=transfer_datastore_path,
-                                host=host,
-                                port=port,
-                                username=username,
-                                password=password,
-                                thumbprint=thumbprint,
-                                vm_moref=variant_vm_moref,
-                                snapshot_moref=variant_snapshot_moref,
-                                transport_mode=None,
-                                compression_level=compression_level,
-                                encryption_key=encryption_key,
-                                api=vsphere_transport,
-                            )
-                            logger.info(
-                                "HostAgent retry command parameters for task %s variant=%s: datastore_path=%s transfer_datastore_path=%s service_type=%s snapshot_moref=%s raw_vm_moref=%s host=%s port=%s tool_path=%s abr_backup_name=%s",
-                                task.get("id"),
-                                variant_name,
-                                datastore_path,
-                                transfer_datastore_path,
-                                service_type,
-                                variant_snapshot_moref,
-                                variant_vm_moref,
-                                host,
-                                port,
-                                tool_path,
-                                disk_backup_name,
-                            )
-                            logger.info(
-                                "HostAgent retry command preview for task %s variant=%s: %s",
-                                task.get("id"),
-                                variant_name,
-                                _redact_command_for_logging(retry_command),
-                            )
-                            retry_completed = _run_watched_disk_tool(
-                                retry_command,
-                                env=tool_env,
-                                data_host=data_host,
-                                disk_label=f"disk {index}/{len(disks)}",
-                                datastore_path=datastore_path,
-                                progress_callback=progress_callback,
-                                check=False,
-                                capture_output=True,
-                                text=True,
-                                should_cancel=lambda: cancel_requested(task_id),
-                                timeout=disk_timeout_seconds,
-                                on_progress=_disk_tool_progress_reporter(
-                                    progress_callback,
-                                    base_progress=progress,
-                                    progress_span=progress_span,
-                                    message_prefix=f"Backing up disk {index}/{len(disks)}",
-                                    base_read_bytes=base_read_bytes,
-                                    disk_total_bytes=disk_data_bytes,
-                                    measure_transferred=measure_transferred,
-                                ),
-                            )
-                            retry_output = "\n".join(
-                                part.strip()
-                                for part in (retry_completed.stdout or "", retry_completed.stderr or "")
-                                if part and part.strip()
-                            )
-                            logger.debug(
-                                "HostAgent retry exit=%s for disk %d variant=%s, stdout=%s stderr=%s",
-                                retry_completed.returncode,
-                                index,
-                                variant_name,
-                                retry_completed.stdout,
-                                retry_completed.stderr,
-                            )
-                            if retry_completed.returncode == 0:
-                                completed = retry_completed
-                                tool_output = retry_output
-                                break
-                            tool_output = "\n".join(
-                                value
-                                for value in (tool_output, f"[{variant_name}] {retry_output}")
-                                if value.strip()
-                            )
                     if completed.returncode != 0:
                         failure = _disk_tool_failure(
                             completed,
@@ -3528,17 +3429,31 @@ def run_vcenter_backup(
                     "keeping the backup instead of discarding it.",
                     task.get("id"),
                 )
-            node.remove_snapshot(vm_name, snapshot_name)
-            logger.info(
-                "Backup snapshot %s removed for VM %s",
-                snapshot_name,
-                vm_name,
-            )
-            snapshot_name = None
-            _record_backup_snapshot(progress_callback, vm_name, None)
-            _release_access_lock(node, task, progress_callback, vm_name, access_lock_moref, _endpoint_name(service_type))
-            access_lock_moref = None
-            _consolidate_disks(node, task, progress_callback, vm_name)
+            # The backup is stored with its manifest. What is left only tidies up the VM, so its failure must not reach
+            # the handlers below, which discard the backup.
+            node.stop_check = None
+            try:
+                node.remove_snapshot(vm_name, snapshot_name)
+            except Exception as exc:
+                logger.warning(
+                    "Backup task %s is complete, but its snapshot %s of VM %s could not be removed: %s. "
+                    "Trying once more with a new session.",
+                    task.get("id"),
+                    snapshot_name,
+                    vm_name,
+                    exc,
+                )
+            else:
+                logger.info(
+                    "Backup snapshot %s removed for VM %s",
+                    snapshot_name,
+                    vm_name,
+                )
+                snapshot_name = None
+                _record_backup_snapshot(progress_callback, vm_name, None)
+                _release_access_lock(node, task, progress_callback, vm_name, access_lock_moref, _endpoint_name(service_type))
+                access_lock_moref = None
+                _consolidate_disks(node, task, progress_callback, vm_name)
 
         if not stop_requested_after_completion and cancel_requested(task_id):
             stop_requested_after_completion = True
@@ -3555,7 +3470,7 @@ def run_vcenter_backup(
             len(disk_outputs),
             total_duration
         )
-        return {
+        outcome = {
             "operation": "backup",
             "worker_mode": "vcenter-abr-vmdk-tool",
             "hypervisor_kind": "vcenter",
@@ -3577,7 +3492,7 @@ def run_vcenter_backup(
             "cbt_enabled": cbt_enabled,
             "consistency": snapshot_consistency["consistency"],
             "consistency_reason": snapshot_consistency["consistency_reason"],
-            "snapshot_removed": True,
+            "snapshot_removed": snapshot_name is None,
             "stop_requested_after_completion": stop_requested_after_completion,
             "backup_root": str(task_root),
             "point_id": manifest_payload.get("point_id"),
@@ -3609,6 +3524,7 @@ def run_vcenter_backup(
             "compression_ratio": backup_compression_ratio,
             "finished_at": utc_now(),
         }
+        return outcome
     except ProcessCancelled as exc:
         logger.info(
             "Backup task %s stopped; discarding the backup data it had written.", task.get("id")
@@ -3662,7 +3578,11 @@ def run_vcenter_backup(
                 except TaskStopRequested:
                     pass
                 with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl) as node:
+                    node.use_vm(vm_name, **{**vm_identity, "moref": session_moref})
+                    if snapshot_unfinished:
+                        node.wait_for_snapshot_creation(vm_name)
                     node.remove_snapshot(vm_name, snapshot_name)
+                    outcome["snapshot_removed"] = True
                     _consolidate_disks(node, task, progress_callback, vm_name)
                 logger.info(
                     "Backup snapshot %s removed for VM %s",

@@ -26,7 +26,7 @@ class PasswordWithoutTerminalTests(_IsolatedConfigDirCase):
     def setUp(self) -> None:
         super().setUp()
         self.enterContext(patch("getpass.getpass", side_effect=_no_terminal))
-        self.request = self.enterContext(patch("python.cli.api.client.requests.request"))
+        self.request = self.enterContext(patch("python.cli.api.client.requests.Session.request"))
         environ = dict(os.environ)
         environ.pop(PASSWORD_ENV_VAR, None)
         self.enterContext(patch.dict(os.environ, environ, clear=True))

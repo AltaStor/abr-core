@@ -530,8 +530,8 @@ class JobCommands:
             "--wait",
             action="store_true",
             help=(
-                "Follow the started session's real progress on stderr until it finishes, then "
-                "show its final state. Exits non-zero if the session does not complete "
+                "Follow the real progress of the started sessions on stderr until they finish, one VM after the "
+                "other, then show their final state. Exits non-zero if any session does not complete "
                 "successfully (failed, stopped, or canceled)."
             ),
         )
@@ -1317,33 +1317,29 @@ class JobCommands:
                 deps.context.print_output(watched)
                 if not session_watch_succeeded(watched):
                     return _session_failure_exit_code(watched)
-            elif self._one_vm(sessions):
-                return self._watch_in_order(deps, result, sessions)
             else:
-                print(
-                    "Job started " + str(len(sessions)) + " sessions; "
-                    "--wait only follows one at a time. Not watching -- use "
-                    "`abr session info --id <id> --watch` for each of: "
-                    + ", ".join(str(session.get("id")) for session in sessions),
-                    file=sys.stderr,
-                )
-                deps.context.print_output(result, self._start_columns())
+                return self._watch_all(deps, result, sessions)
         else:
             deps.context.print_output(result, self._start_columns())
         return 0
 
-    @staticmethod
-    def _one_vm(sessions: list[dict[str, Any]]) -> bool:
-        vm_ids = {str(session.get("vm_id") or "") for session in sessions}
-        return len(vm_ids) == 1 and "" not in vm_ids
-
-    def _watch_in_order(self, deps: CommandDependencies, result: dict[str, Any], sessions: list[dict[str, Any]]) -> int:
+    def _watch_all(self, deps: CommandDependencies, result: dict[str, Any], sessions: list[dict[str, Any]]) -> int:
+        """Follows the sessions of every VM to their end. A VM's sessions build on each other, so after one that failed
+        the rest of that VM's are not waited for."""
         watched: list[dict[str, Any]] = []
-        for session in sessions:
+        failed_vms: set[str] = set()
+        codes: set[int] = set()
+        for number, session in enumerate(sessions, start=1):
+            vm_id = str(session.get("vm_id") or session["id"])
+            if vm_id in failed_vms:
+                continue
+            name = session.get("vm_name") or session.get("vm_id")
+            print(f"Session {number}/{len(sessions)}: {session['id']}" + (f" ({name})" if name else ""), file=sys.stderr)
             current = watch_session(deps.context.api_client, str(session["id"]))
             watched.append(current)
             if not session_watch_succeeded(current):
-                deps.context.print_output({**result, "items": watched}, self._start_columns())
-                return _session_failure_exit_code(current)
+                failed_vms.add(vm_id)
+                codes.add(_session_failure_exit_code(current))
         deps.context.print_output({**result, "items": watched}, self._start_columns())
-        return 0
+        # A run that failed under way is worse than one that was refused
+        return INVALID_STATE if INVALID_STATE in codes else max(codes, default=0)

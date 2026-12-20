@@ -71,7 +71,7 @@ class SystemClockCliTests(unittest.TestCase):
             return _FakeResponse(payload)
 
         stdout, stderr = io.StringIO(), io.StringIO()
-        with patch("python.cli.api.client.requests.request", side_effect=fake_request), redirect_stdout(
+        with patch("python.cli.api.client.requests.Session.request", side_effect=fake_request), redirect_stdout(
             stdout
         ), redirect_stderr(stderr):
             code = args.handler(args)

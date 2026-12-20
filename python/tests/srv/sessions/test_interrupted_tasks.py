@@ -52,6 +52,10 @@ class FakeNode:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         return None
 
+    def use_vm(self, vm_name: str, *, moref: str) -> str:
+        self.calls.append(("use", moref))
+        return moref
+
     def wait_for_snapshot_creation(self, vm_name: str) -> None:
         self.calls.append(("wait", vm_name))
         if self.raise_on_wait is not None:
@@ -291,6 +295,18 @@ class InterruptedBackupSnapshotTests(SweepTestCase):
         self.assertEqual(TASKS["task-s1"]["result"]["failure_kind"], "interrupted")
         self.assertNotIn("backup_snapshot", TASKS["task-s1"]["result"])
         self.assertEqual(_removed_names(remove_mock), ["01-disk.vmdk", "manifest"])
+
+    @patch("python.srv.services.backup_catalog.remove_disk_tool_backup")
+    @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value={"01-disk.vmdk"})
+    def test_the_snapshot_is_removed_from_the_vm_the_session_noted_and_not_from_its_namesake(self, list_mock, remove_mock) -> None:
+        TASKS["task-s9"] = self._running_with_snapshot("task-s9")
+        TASKS["task-s9"]["result"]["backup_snapshot"]["vm_moref"] = "vm-42"
+        self._output_dir("task-s9")
+
+        backup_catalog.fail_interrupted_tasks()
+
+        self.assertEqual(self.node.calls, [("use", "vm-42"), ("wait", "web01"), ("remove", "web01")])
+        self.assertNotIn("backup_snapshot", TASKS["task-s9"]["result"])
 
     @patch("python.srv.services.backup_catalog.remove_disk_tool_backup")
     @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value={"01-disk.vmdk"})

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -14,12 +15,17 @@ import urllib3
 
 from ..errors import CliStructuredError
 from ..exit_codes import GENERAL_ERROR
+from .pinned_session import pinned_session
 
 logger = logging.getLogger(__name__)
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 API_VERSION_HEADER = "X-ABR-API-Version"
+
+# The server closes a connection that was idle for 5 s. One idle for less is used again; a longer pause, such as a
+# password prompt, gets a new one, so that no request meets a connection that is just being closed.
+_REUSE_CONNECTION_SECONDS = 3.0
 
 
 def _load_apiver(path: Path) -> tuple[int, int]:
@@ -49,6 +55,15 @@ class AltaStorApiClient:
         self.verify = verify
         self.command = command
         self._version_checked = False
+        self._session = pinned_session()
+        self._last_answer = 0.0
+
+    def _send(self, method: str, url: str, **kwargs: Any) -> requests.Response:
+        if time.monotonic() - self._last_answer > _REUSE_CONNECTION_SECONDS:
+            self._session.close()
+        response = self._session.request(method, url, **kwargs)
+        self._last_answer = time.monotonic()
+        return response
 
     def _check_api_version(self, response: requests.Response) -> None:
         if self._version_checked:
@@ -117,7 +132,7 @@ class AltaStorApiClient:
             "verify": self.verify,
         }
 
-        response = requests.request(
+        response = self._send(
             method,
             f"{self.base_url}/{path.lstrip('/')}",
             **request_kwargs,
@@ -132,7 +147,8 @@ class AltaStorApiClient:
     def stream(self, path: str, *, timeout: int | None = None) -> Iterator[requests.Response]:
         """GETs path and yields the response before its body is read, for a download to read as it arrives. An
         error answer raises as any other request's does."""
-        response = requests.get(
+        response = self._send(
+            "GET",
             f"{self.base_url}/{path.lstrip('/')}",
             headers=self._headers(),
             timeout=timeout or self.timeout,
@@ -153,7 +169,7 @@ class AltaStorApiClient:
     def post_stream(self, path: str, *, json: Any = None, timeout: int | None = None) -> Iterator[requests.Response]:
         """POSTs json to path and yields the response before its body is read, for a download that the request's body
         describes, such as one that needs a password. An error answer raises as any other request's does."""
-        response = requests.request(
+        response = self._send(
             "POST",
             f"{self.base_url}/{path.lstrip('/')}",
             json=json,

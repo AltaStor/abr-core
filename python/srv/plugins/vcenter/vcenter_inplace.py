@@ -19,6 +19,7 @@ from .vcenter import (
     _SCSI_CONTROLLER_CLASS_BY_NAME,
     _disk_controller_type_name,
     _normalize_vm_firmware,
+    disk_task_seconds,
 )
 from .vcenter_backup import VCenterBackupError
 from .vcenter_disk_types import describe_disk_placement, disk_controller_display_name
@@ -494,9 +495,9 @@ def drop_guard(node: Any, plan: dict[str, Any], *, revert: bool) -> bool:
     if guard is None:
         return False
     if revert:
-        node._wait_for_task(guard.snapshot.RevertToSnapshot_Task())
+        node._wait_for_task(guard.snapshot.RevertToSnapshot_Task(), limit_seconds=disk_task_seconds())
         guard = _guard(_vm(node, plan["vm_id"], plan["name"]), plan)
-    node._wait_for_task(guard.snapshot.RemoveSnapshot_Task(removeChildren=False, consolidate=True))
+    node._wait_for_task(guard.snapshot.RemoveSnapshot_Task(removeChildren=False, consolidate=True), limit_seconds=disk_task_seconds())
     return True
 
 

@@ -477,7 +477,7 @@ class ReplicationJobSettingsTests(unittest.TestCase):
 
         inventory_admin._reconcile_jobs_after_vm_identity_change(
             self.target_inventory["id"],
-            {"sql-01": "vm-1"},
+            {"vm-1": "sql-01"},
             [{"resource_type": "virtual_machine", "external_id": "vm-77", "name": "sql-01"}],
         )
 

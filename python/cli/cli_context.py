@@ -10,7 +10,6 @@ from typing import Any
 from . import token_store
 from .api.client import AltaStorApiClient
 from .cli_output_renderer import CliOutputRenderer
-from .tls_trust import ensure_trusted
 
 TOKEN_ENV_VAR = "ABR_TOKEN"
 
@@ -29,7 +28,6 @@ class CliContext:
     @classmethod
     def from_args(cls, args: Any) -> "CliContext":
         base_url = str(args.base_url)
-        ensure_trusted(base_url)
         return cls(
             base_url=base_url,
             output=str(getattr(args, "output", "table")),

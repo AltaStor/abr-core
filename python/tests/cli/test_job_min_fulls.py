@@ -57,7 +57,7 @@ class RetentionMinFullsFlagTests(unittest.TestCase):
     def _retention_stderr(self, result: dict) -> tuple[str, str]:
         args = self._parse("job", "retention", "--id", "job-1")
         stdout, stderr = io.StringIO(), io.StringIO()
-        with patch("python.cli.api.client.requests.request", return_value=_FakeResponse(result)), redirect_stdout(
+        with patch("python.cli.api.client.requests.Session.request", return_value=_FakeResponse(result)), redirect_stdout(
             stdout
         ), redirect_stderr(stderr):
             self.assertEqual(args.handler(args), 0)
@@ -101,7 +101,7 @@ class RetentionMinFullsFlagTests(unittest.TestCase):
             argv = ["job", "retention", "--id", "job-1", *(["--dry-run"] if dry_run else [])]
             args = self._parse(*argv)
             stderr = io.StringIO()
-            with patch("python.cli.api.client.requests.request", return_value=_FakeResponse(result)), redirect_stdout(
+            with patch("python.cli.api.client.requests.Session.request", return_value=_FakeResponse(result)), redirect_stdout(
                 io.StringIO()
             ), redirect_stderr(stderr):
                 codes[dry_run] = (args.handler(args), stderr.getvalue())
@@ -114,7 +114,7 @@ class RetentionMinFullsFlagTests(unittest.TestCase):
     def _retention_run(self, result: dict, *extra: str) -> tuple[int, str, object]:
         args = self._parse("job", "retention", "--id", "job-1", *extra)
         stderr = io.StringIO()
-        with patch("python.cli.api.client.requests.request", return_value=_FakeResponse(result)) as request, redirect_stdout(
+        with patch("python.cli.api.client.requests.Session.request", return_value=_FakeResponse(result)) as request, redirect_stdout(
             io.StringIO()
         ), redirect_stderr(stderr):
             code = args.handler(args)
@@ -168,7 +168,7 @@ class JobSaveWaitsForDiscoveryTests(unittest.TestCase):
     def _requests(self, *argv: str) -> list:
         args = self._parse(*argv)
         job = {"id": "job-1", "name": "nightly", "job_type": "backup", "items": []}
-        with patch("python.cli.api.client.requests.request", return_value=_FakeResponse(job)) as request, redirect_stdout(
+        with patch("python.cli.api.client.requests.Session.request", return_value=_FakeResponse(job)) as request, redirect_stdout(
             io.StringIO()
         ), redirect_stderr(io.StringIO()):
             self.assertEqual(args.handler(args), 0)

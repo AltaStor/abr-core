@@ -158,7 +158,7 @@ class TransportErrorExitTests(unittest.TestCase):
         response._content = json.dumps({"error": {"code": code, "message": "The VDDK transport is not available"}}).encode()
         response.headers["Content-Type"] = "application/json"
         with (
-            patch("python.cli.api.client.requests.request", return_value=response),
+            patch("python.cli.api.client.requests.Session.request", return_value=response),
             patch("sys.stderr", new_callable=io.StringIO),
             self.assertRaises(SystemExit) as caught,
         ):

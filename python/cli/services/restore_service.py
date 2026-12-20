@@ -144,6 +144,8 @@ class RestoreService:
             "repo_id": repo_id,
             "power_on": bool(getattr(args, "power_on", False)),
             "preserve_mac_addresses": True if getattr(args, "preserve_mac", False) else None,
+            "disk_provisioning": getattr(args, "disk_provisioning", None),
+            "preserve_firmware": getattr(args, "preserve_firmware", None),
             "connect_nics": False if disconnect_nics else None,
             "cluster_role": getattr(args, "cluster_role", None),
             "encryption_key": str(

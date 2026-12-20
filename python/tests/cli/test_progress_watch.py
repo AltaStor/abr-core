@@ -9,7 +9,10 @@ import types
 import unittest
 from unittest.mock import MagicMock, patch
 
-from python.cli.errors import CommandStopped
+import requests
+
+from python.cli.errors import CliStructuredError, CommandStopped
+from python.cli.exit_codes import WATCH_LOST
 from python.cli.progress_watch import run_with_elapsed_indicator, session_watch_succeeded, watch_session
 
 
@@ -112,6 +115,58 @@ class WatchSessionTests(unittest.TestCase):
             "Stopped following session sess-9, which still runs on the server; abr session stop --id sess-9 stops it.",
         )
         self.assertTrue(stream.getvalue().endswith("40%\n"))
+
+
+class LostPollTests(unittest.TestCase):
+    RUNNING = {"state": "running", "progress": 40, "message": "Backing up disk 1/1: 40%"}
+    DONE = {"state": "completed", "progress": 100, "logs": []}
+
+    def setUp(self) -> None:
+        self.now = 0.0
+        clock = patch("python.cli.progress_watch.time")
+        self.time = clock.start()
+        self.addCleanup(clock.stop)
+        self.time.monotonic.side_effect = lambda: self.now
+        self.time.sleep.side_effect = self._pass_time
+
+    def _pass_time(self, seconds: float) -> None:
+        self.now += seconds
+
+    def _watch(self, answers: object) -> tuple[dict, str]:
+        api_client = MagicMock()
+        api_client.get.side_effect = answers
+        stream = _FakeStream(tty=False)
+        return watch_session(api_client, "sess-1", stream=stream), stream.getvalue()
+
+    @staticmethod
+    def _http_error(status: int) -> requests.HTTPError:
+        response = requests.Response()
+        response.status_code = status
+        return requests.HTTPError(str(status), response=response)
+
+    def test_lost_polls_do_not_end_the_watch(self) -> None:
+        lost = [requests.ConnectionError("reset"), requests.ReadTimeout("slow"), self._http_error(503)]
+
+        session, printed = self._watch([self.RUNNING, *lost, self.RUNNING, requests.ConnectionError("reset"), self.DONE])
+
+        self.assertEqual(session["state"], "completed")
+        self.assertEqual(printed.count("The server does not answer; trying again."), 2)
+
+    def test_a_server_that_stays_away_ends_the_watch_with_its_own_exit_code(self) -> None:
+        with self.assertRaises(CliStructuredError) as lost:
+            self._watch(requests.ConnectionError("refused"))
+
+        self.assertEqual((lost.exception.code, lost.exception.exit_code), ("session_watch_lost", WATCH_LOST))
+        self.assertIn("abr session info --id sess-1 --watch", lost.exception.message)
+        self.assertGreaterEqual(self.now, 120)
+        self.assertLess(self.now, 150)
+
+    def test_an_answer_that_says_no_is_not_asked_for_again(self) -> None:
+        for status in (401, 404, 500):
+            with self.assertRaises(requests.HTTPError):
+                self._watch([self._http_error(status), self.DONE])
+
+        self.time.sleep.assert_not_called()
 
 
 class SessionWatchSucceededTests(unittest.TestCase):

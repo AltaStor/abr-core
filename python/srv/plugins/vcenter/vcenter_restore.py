@@ -28,7 +28,6 @@ from ...core.storage_tool import (
     is_s3_repository,
     read_storage_backup_info,
     redact_disk_tool_command,
-    run_disk_tool_process,
 )
 from ...core.subprocess_util import ProcessCancelled, run_capped
 from ...core.task_executor import TaskStopRequested, cancel_requested
@@ -56,17 +55,21 @@ from .vcenter_backup import (
     _get_hypervisor,
     _get_resource,
     _get_vm_resource,
+    _run_watched_disk_tool,
     _sanitize_name,
     _unexpected_data_mover_end,
+    stop_check_for,
 )
 from .vcenter_disk_types import (
     DISK_PLACEMENT_FIELDS,
+    EAGER_ZEROED_REQUESTS,
     VddkDiskType,
     describe_disk_placement,
     disk_type_name_from_code,
     normalize_disk_type_selection,
 )
 from .vcenter_hardware import nic_model_label
+from .vcenter_identity import recorded_identity
 
 _PLACEHOLDER_DISK_UUIDS = {"n/a", "none", "null", "unknown"}
 
@@ -369,17 +372,16 @@ def _build_disk_layout(
 
 
 def _disk_capacity_gb(disk_entry: dict[str, Any]) -> float:
-    """The size a disk is created with, at least 1 GB."""
+    """The size a disk is created with: the backup's own, since the data mover refuses a disk of any other size."""
     exact = exact_capacity_bytes(disk_entry)
     if exact:
         # Disks are sized in KiB, so a size between two is rounded up
-        return max((exact + 1023) // 1024 / (1024 * 1024), 1.0)
-    capacity_value = disk_entry.get("capacity_gb")
+        return (exact + 1023) // 1024 / (1024 * 1024)
     try:
-        capacity_gb = float(capacity_value) if capacity_value not in (None, "") else 1.0
+        capacity_gb = float(disk_entry.get("capacity_gb") or 0)
     except (TypeError, ValueError):
-        capacity_gb = 1.0
-    return max(capacity_gb, 1.0)
+        capacity_gb = 0.0
+    return capacity_gb if capacity_gb > 0 else 1.0
 
 
 def _fill_exact_capacity(disk: dict[str, Any], layers: list[dict[str, Any]], repository: dict[str, Any] | None) -> None:
@@ -775,7 +777,7 @@ def _restore_failure(target: Any, source: Any, completed: Any) -> str:
 
 def _run_restore_layer(command: list[str], **kwargs: Any):
     try:
-        return run_disk_tool_process(run_capped, command, **kwargs)
+        return _run_watched_disk_tool(command, **{"activity": "restoring", "run": "restore", "runner": run_capped, **kwargs})
     except ProcessCancelled as exc:
         raise TaskStopRequested("Session stop requested") from exc
 
@@ -798,12 +800,8 @@ def _resolve_source_disk_type_code(disk_entry: dict[str, Any], field_name: str) 
     return _normalize_restore_disk_type(source_code, field_name)  # type: ignore[return-value]
 
 
-def _resolve_requested_disk_type(
-    *,
-    parameters: dict[str, Any],
-    disk_entry: dict[str, Any],
-    disk_index: int | None = None,
-) -> tuple[str | int, int]:
+def _requested_disk_type(parameters: dict[str, Any], disk_index: int | None) -> Any:
+    """The disk type asked for this disk, or for all; None keeps the source's."""
     has_global_choice = "disk_type" in parameters and parameters.get("disk_type") not in (None, "")
     requested = parameters.get("disk_type") if has_global_choice else None
     disk_types = parameters.get("disk_types")
@@ -811,7 +809,16 @@ def _resolve_requested_disk_type(
         override = disk_types.get(str(disk_index))
         if override is not None:
             requested = override
+    return requested
 
+
+def _resolve_requested_disk_type(
+    *,
+    parameters: dict[str, Any],
+    disk_entry: dict[str, Any],
+    disk_index: int | None = None,
+) -> tuple[str | int, int]:
+    requested = _requested_disk_type(parameters, disk_index)
     if requested is None:
         return "original", _resolve_source_disk_type_code(disk_entry, "default disk type")
 
@@ -833,11 +840,10 @@ def _resolve_disk_provisioning(
         disk_index=disk_index,
     )
     thin = resolved_code == VddkDiskType.VMFS_THIN
-    eager_zeroed = (
-        not thin
-        and requested == "original"
-        and bool(disk_entry.get("source_disk_eager_zeroed"))
-    )
+    if requested == "original":
+        eager_zeroed = not thin and bool(disk_entry.get("source_disk_eager_zeroed"))
+    else:
+        eager_zeroed = str(_requested_disk_type(parameters, disk_index)).strip().lower() in EAGER_ZEROED_REQUESTS
     return {
         "requested": requested,
         "code": resolved_code,
@@ -953,7 +959,21 @@ def _report_boot_order(progress_callback: ProgressCallback, report: list[dict[st
     )
     for message in messages:
         logger.info("%s", message)
-        _emit_progress(progress_callback, "finalize", 84, message, worker_mode="vcenter-abr-vmdk-tool")
+        _note_after_swap(progress_callback, "finalize", 84, message, worker_mode="vcenter-abr-vmdk-tool")
+
+
+def _warn_restored_vm(
+    progress_callback: ProgressCallback, task: dict[str, Any], vm_name: str, code: str, message: str
+) -> None:
+    logger.warning("%s (task %s)", message, task.get("id"))
+    _note_after_swap(
+        progress_callback,
+        "finalize",
+        92,
+        message,
+        worker_mode="vcenter-abr-vmdk-tool",
+        warning={"code": code, "message": message, "vm_name": vm_name},
+    )
 
 
 def _report_network_adapters(
@@ -1221,6 +1241,7 @@ def run_vcenter_restore(
             in_place_disks: list[dict[str, Any]] = []
             kept_disks: list[dict[str, Any]] = []
             swapping = False
+            vm_complete = False
             swap_plan: dict[str, Any] = {}
             if is_in_place:
                 _recover_earlier_in_place(node, task, progress_callback)
@@ -1274,6 +1295,8 @@ def run_vcenter_restore(
                     disk_index=index,
                     repository=repository,
                 )
+                if not layers:
+                    raise VCenterBackupError(f"No .abr restore layers resolved for disk index {index}")
                 _fill_exact_capacity(disk, layers, repository)
                 disk_provisioning.append(
                     _resolve_disk_provisioning(
@@ -1320,6 +1343,9 @@ def run_vcenter_restore(
                 if getattr(exc, "created_vm_name", None):
                     _remove_vm_left_by_failed_creation(node, exc, progress_callback)
                 raise
+            # A stop request from here on also ends the waits for vCenter. Before, it would leave behind a VM whose
+            # creation vCenter goes on with.
+            node.stop_check = stop_check_for(task_id)
             soap_cluster = node.compute_resource_name(target_host_name) if over_soap else None
             thick_kept_thin: list[int] = []
             try:
@@ -1399,11 +1425,6 @@ def run_vcenter_restore(
                             )
                         else:
                             disk_read_bytes = layers_bytes(abr_layers, "stored_bytes", int(disk_capacity_gb * 1024**3))
-                    elif legacy_backup_path is not None:  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
-                        try:
-                            disk_read_bytes = legacy_backup_path.stat().st_size  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
-                        except OSError:
-                            disk_read_bytes = int(disk_capacity_gb * 1024**3)
 
                     source_datastore_path = str(disk.get("datastore_path") or "")
                     disk_datastore_name = _disk_target_datastore_name(disk, datastore_map, target_datastore_name, disk_targets, index)
@@ -1528,6 +1549,10 @@ def run_vcenter_restore(
                             )
                             completed = _run_restore_layer(
                                 command,
+                                data_host=target_host_name,
+                                disk_label=f"disk {index}/{len(disk_entries)}",
+                                datastore_path=restore_target,
+                                progress_callback=progress_callback,
                                 env=tool_env,
                                 check=False,
                                 capture_output=True,
@@ -1593,13 +1618,19 @@ def run_vcenter_restore(
                         }
                     )
 
+                # Every disk of a new VM is written, so nothing below may destroy it: what still fails is a warning, and a
+                # stop request leaves the VM as it is
+                vm_complete = not is_in_place
+                node.stop_check = None
+                note = _note_after_swap if vm_complete else _emit_progress
+
                 if thick_kept_thin:
                     message = (
                         f"Over the vSphere SOAP API restored disks are thin: disk(s) {', '.join(str(i) for i in thick_kept_thin)} "
                         "asked for thick provisioning and stay thin"
                     )
                     logger.warning("%s (task %s)", message, task.get("id"))
-                    _emit_progress(
+                    note(
                         progress_callback,
                         "transfer",
                         80,
@@ -1609,13 +1640,23 @@ def run_vcenter_restore(
                     )
                 source_boot_order = vm_config.get("boot_order")
                 if isinstance(source_boot_order, list) and source_boot_order and not is_in_place:
-                    boot_order_report = node.apply_boot_order(
-                        create_vm_name,
-                        source_boot_order,
-                        network_adapters=created_vm.get("network_adapters"),
-                        vm_moref=str(created_vm.get("vm_moref") or ""),
-                    )
-                    _report_boot_order(progress_callback, boot_order_report)
+                    try:
+                        boot_order_report = node.apply_boot_order(
+                            create_vm_name,
+                            source_boot_order,
+                            network_adapters=created_vm.get("network_adapters"),
+                            vm_moref=str(created_vm.get("vm_moref") or ""),
+                        )
+                    except Exception as exc:
+                        _warn_restored_vm(
+                            progress_callback,
+                            task,
+                            target_vm_name,
+                            "boot_order_not_restored",
+                            f"{target_vm_name} is restored but its boot order could not be set: {exc}",
+                        )
+                    else:
+                        _report_boot_order(progress_callback, boot_order_report)
 
                 if is_in_place:
                     swap_plan = {
@@ -1661,8 +1702,17 @@ def run_vcenter_restore(
                         logger.warning("Failed to schedule post-restore inventory rescan for hypervisor %s", task.get("hypervisor_id"), exc_info=True)
 
                 power_state: dict[str, Any] | None = None
-                if bool(parameters.get("power_on")):
-                    _emit_progress(
+                if vm_complete and cancel_requested(task_id):
+                    _warn_restored_vm(
+                        progress_callback,
+                        task,
+                        target_vm_name,
+                        "stopped_after_completion",
+                        f"Stop requested after every disk of {target_vm_name} was written: the VM was kept"
+                        + (" and not powered on" if parameters.get("power_on") else ""),
+                    )
+                elif bool(parameters.get("power_on")):
+                    note(
                         progress_callback,
                         "finalize",
                         90,
@@ -1670,14 +1720,28 @@ def run_vcenter_restore(
                         worker_mode="vcenter-abr-vmdk-tool",
                         target_vm_name=target_vm_name,
                     )
-                    power_state = node.power_on_vm(
-                        target_vm_name,
-                        vm_moref=original["vm_id"] if is_in_place else str(created_vm.get("vm_moref") or ""),
-                    )
+                    try:
+                        power_state = node.power_on_vm(
+                            target_vm_name,
+                            vm_moref=original["vm_id"] if is_in_place else str(created_vm.get("vm_moref") or ""),
+                        )
+                    except Exception as exc:
+                        if not vm_complete:
+                            raise
+                        _warn_restored_vm(
+                            progress_callback,
+                            task,
+                            target_vm_name,
+                            "power_on_failed",
+                            f"{target_vm_name} is restored but did not start: {exc}",
+                        )
             except Exception as exc:
+                node.stop_check = None
                 if is_in_place and swapping:
                     if swap_plan.get("undone"):
                         _note_after_swap(progress_callback, "finalize", 86, "", swap_plan={}, staging_vm_id="", log_entry=False)
+                    raise
+                if vm_complete:
                     raise
                 outcome = "stopped" if isinstance(exc, TaskStopRequested) else "failed"
                 created_moref = str(created_vm.get("vm_moref") or "")
@@ -1789,6 +1853,8 @@ def run_vcenter_restore(
             disk_index=int(manifest_disk_entry.get("index") or 1),
             repository=repository,
         )
+        if not abr_layers:
+            raise VCenterBackupError(f"No .abr restore layers resolved for disk {original_datastore_path}")
         _fill_exact_capacity(manifest_disk_entry, abr_layers, repository)
         source_manifest_path = str(Path(str(manifest_path_value)).expanduser().resolve()) if manifest_path_value else ""
     else:
@@ -1839,10 +1905,13 @@ def run_vcenter_restore(
         disk_start_time = time.time()
         service_type = node.get_service_type()
         is_virtual_center = service_type == "VirtualCenter"
+        try:
+            vm_moref = node.use_vm(vm_name, **recorded_identity(vm_resource))
+        except ValueError as exc:
+            raise VCenterBackupError(str(exc)) from exc
         vm = node._get_vm(vm_name)
-        if not vm:
-            raise VCenterBackupError(f"VM '{vm_name}' not found on {host}.")
-        vm_moref = vm._moId
+        vm_host_name = str(getattr(getattr(getattr(vm, "runtime", None), "host", None), "name", "") or "")
+        node.stop_check = stop_check_for(str(task.get("id") or ""))
         thumbprint = node.get_thumbprint()
         logger.debug("Found VM %s with MoRef %s", vm_name, vm_moref)
 
@@ -1855,7 +1924,7 @@ def run_vcenter_restore(
                     f"VM {vm_name} is running: over the vSphere SOAP API a disk is restored into a powered-off VM only. "
                     "Power it off, restore the disk unattached, or use the VDDK transport"
                 )
-            soap_cluster = node.compute_resource_name(str(getattr(vm.runtime.host, "name", "") or ""))
+            soap_cluster = node.compute_resource_name(vm_host_name)
         else:
             node.create_managed_disk(
                 datastore_name=restore_target_datastore_name,
@@ -1895,11 +1964,6 @@ def run_vcenter_restore(
                     )
                 else:
                     read_bytes = layers_bytes(abr_layers, "stored_bytes", int(capacity_gb * 1024**3))
-            elif backup_path is not None:  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
-                try:
-                    read_bytes = backup_path.stat().st_size  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
-                except OSError:
-                    read_bytes = sent_bytes
             else:
                 read_bytes = sent_bytes
 
@@ -1966,6 +2030,10 @@ def run_vcenter_restore(
                     )
                     completed = _run_restore_layer(
                         command,
+                        data_host=vm_host_name,
+                        disk_label="the disk",
+                        datastore_path=restored_datastore_path,
+                        progress_callback=progress_callback,
                         env=tool_env,
                         check=False,
                         capture_output=True,

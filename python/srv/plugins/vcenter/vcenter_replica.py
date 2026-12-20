@@ -18,6 +18,7 @@ from .vcenter import (
     _fault_message,
     _nic_network_name,
     _normalize_vm_firmware,
+    disk_task_seconds,
 )
 from .vcenter_backup import (
     _default_tool_path,
@@ -203,7 +204,7 @@ def _snapshot(vm: Any, name: str) -> Any:
 def create_snapshot(node: VCenterNode, state: dict[str, Any], name: str, timeout_seconds: int) -> dict[str, Any]:
     vm = _vm(node, state)
     if _snapshot(vm, name) is None:
-        node._wait_for_task(vm.CreateSnapshot_Task(name=name, description="AltaStor replica update", memory=False, quiesce=False))
+        node._wait_for_task(vm.CreateSnapshot_Task(name=name, description="AltaStor replica update", memory=False, quiesce=False), limit_seconds=timeout_seconds)
     created = find_replica(node, state["vm_id"])
     if created is None or _snapshot(_vm(node, state), name) is None:
         raise VCenterReplicaError(f"The snapshot {name} of {state['name']} was not created")
@@ -217,7 +218,7 @@ def _remove(node: VCenterNode, state: dict[str, Any], name: str) -> None:
     if snapshot is None:
         return
     try:
-        node._wait_for_task(snapshot.RemoveSnapshot_Task(removeChildren=False))
+        node._wait_for_task(snapshot.RemoveSnapshot_Task(removeChildren=False), limit_seconds=disk_task_seconds())
     except vim.fault.NotAuthenticated:
         raise
     except Exception:
@@ -231,7 +232,7 @@ def revert_snapshot(node: VCenterNode, state: dict[str, Any], name: str, timeout
     snapshot = _snapshot(_vm(node, state), name)
     if snapshot is None:
         return
-    node._wait_for_task(snapshot.RevertToSnapshot_Task())
+    node._wait_for_task(snapshot.RevertToSnapshot_Task(), limit_seconds=disk_task_seconds())
     _remove(node, state, name)
 
 
@@ -240,12 +241,12 @@ def remove_snapshot(node: VCenterNode, state: dict[str, Any], name: str, timeout
     _remove(node, state, name)
     vm = _vm(node, state)
     if getattr(vm.runtime, "consolidationNeeded", False):
-        node._wait_for_task(vm.ConsolidateVMDisks_Task())
+        node._wait_for_task(vm.ConsolidateVMDisks_Task(), limit_seconds=disk_task_seconds())
 
 
 @_reauthenticated
 def consolidate(node: VCenterNode, state: dict[str, Any], timeout_seconds: int) -> None:
-    node._wait_for_task(_vm(node, state).ConsolidateVMDisks_Task())
+    node._wait_for_task(_vm(node, state).ConsolidateVMDisks_Task(), limit_seconds=disk_task_seconds())
 
 
 @_reauthenticated
@@ -306,6 +307,7 @@ def write_increments(
     should_cancel: Any,
     timeout_seconds: float | None,
     tool_env: dict[str, str] | None = None,
+    progress_callback: Any = None,
 ) -> dict[str, Any]:
     """Write each layer into the replica's disk; ``tool_env`` is the replication session's abr-vmdk-tool environment."""
     tool_path = Path(_default_tool_path()).expanduser()
@@ -331,6 +333,13 @@ def write_increments(
         )
         completed = _run_restore_layer(
             command,
+            data_host=state.get("host"),
+            disk_label=f"disk {disk['slot']} of {state['name']}",
+            datastore_path=disk["path"],
+            progress_callback=progress_callback,
+            activity="updating",
+            run="update",
+            timeout=timeout_seconds,
             env=tool_env,
             check=False,
             capture_output=True,

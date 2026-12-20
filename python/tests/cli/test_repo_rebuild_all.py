@@ -68,7 +68,7 @@ class RebuildAllTests(unittest.TestCase):
             )
         }
         self.posted: list[tuple[str, dict]] = []
-        bridge = patch("python.cli.api.client.requests.request", side_effect=self._serve)
+        bridge = patch("python.cli.api.client.requests.Session.request", side_effect=self._serve)
         bridge.start()
         self.addCleanup(bridge.stop)
 

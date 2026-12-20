@@ -800,6 +800,12 @@ def _task_backup_snapshot(task: dict[str, Any]) -> tuple[str, str] | None:
     return vm_name, snapshot_name
 
 
+def _task_snapshot_moref(task: dict[str, Any]) -> str:
+    result = task.get("result") if isinstance(task.get("result"), dict) else {}
+    snapshot = result.get("backup_snapshot") if isinstance(result.get("backup_snapshot"), dict) else {}
+    return str(snapshot.get("vm_moref") or "").strip()
+
+
 def forget_task_backup_snapshot(task_id: str) -> None:
     record = TASKS.get(task_id)
     if not isinstance(record, dict):
@@ -819,7 +825,10 @@ def stranded_backup_snapshots(
     hypervisor_id: str,
     vm_name: str,
     exclude_task_id: str = "",
+    vm_moref: str = "",
 ) -> list[tuple[str, str]]:
+    """The snapshots that ended sessions left on a VM. Where a session noted the VM's MoRef, that decides and not the name,
+    which another VM may have."""
     pending: list[tuple[str, str]] = []
     for record in catalog_records(TASKS):
         task_id = str(record.get("id") or "")
@@ -830,7 +839,10 @@ def stranded_backup_snapshots(
         if str(record.get("hypervisor_id") or "") != hypervisor_id:
             continue
         snapshot = _task_backup_snapshot(record)
-        if snapshot is None or snapshot[0] != vm_name:
+        if snapshot is None:
+            continue
+        noted = _task_snapshot_moref(record)
+        if (noted != vm_moref) if noted and vm_moref else (snapshot[0] != vm_name):
             continue
         pending.append((task_id, snapshot[1]))
     return pending
@@ -1075,6 +1087,9 @@ def _remove_interrupted_task_snapshot(task: dict[str, Any]) -> None:
 
     try:
         with build_hypervisor_plugin(hypervisor) as node:
+            vm_moref, use_vm = _task_snapshot_moref(task), getattr(node, "use_vm", None)
+            if vm_moref and callable(use_vm):
+                use_vm(vm_name, moref=vm_moref)
             wait_for_creation = getattr(node, "wait_for_snapshot_creation", None)
             if callable(wait_for_creation):
                 wait_for_creation(vm_name)

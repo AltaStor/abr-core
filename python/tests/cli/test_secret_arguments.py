@@ -184,7 +184,7 @@ class SecretCommandTests(unittest.TestCase):
             return _FakeResponse({"id": "x", "name": "x"})
 
         with patch.dict("os.environ", environ, clear=True), patch(
-            "python.cli.api.client.requests.request", side_effect=fake_request
+            "python.cli.api.client.requests.Session.request", side_effect=fake_request
         ), patch("getpass.getpass", side_effect=prompt or AssertionError("unexpected prompt")), redirect_stdout(io.StringIO()):
             self.assertEqual(args.handler(args), 0)
         return sent[-1]
@@ -365,7 +365,7 @@ class EncryptionKeyTests(unittest.TestCase):
             return _FakeResponse({"status": "queued"})
 
         with patch.dict("os.environ", {}, clear=True), patch(
-            "python.cli.api.client.requests.request", side_effect=fake_request
+            "python.cli.api.client.requests.Session.request", side_effect=fake_request
         ), patch("getpass.getpass", return_value="typed"), redirect_stdout(io.StringIO()):
             args.handler(args)
         self.assertEqual(sent[0], {"encryption_key": "typed"})

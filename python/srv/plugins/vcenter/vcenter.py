@@ -42,6 +42,7 @@ from .vcenter_hardware import (
     plan_nic_model,
     tpm_obstacle,
 )
+from .vcenter_identity import FoundVm, inventory_ids
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,8 @@ _T = TypeVar("_T")
 ACCESS_LOCK_METHOD = "RelocateVM_Task"
 ACCESS_LOCK_SOURCE = "abr-vmdk-tool"
 CONSOLIDATION_RETRY_SECONDS = 5
+TASK_POLL_SECONDS = 2
+STOPPED_TASK_GRACE_SECONDS = 20
 
 
 def _keepalive_interval_seconds() -> int:
@@ -62,6 +65,19 @@ def _connect_seconds() -> int:
 
 def _unanswered_seconds() -> int:
     return env_int("BACKUPSERVER_VSPHERE_UNANSWERED_SECONDS")
+
+
+def disk_task_seconds() -> int:
+    """How long vCenter may take for a task that moves or erases disk data, which grows with the disks."""
+    return env_int("BACKUPSERVER_VSPHERE_DISK_TASK_SECONDS")
+
+
+def _format_limit(seconds: float) -> str:
+    return f"{seconds / 3600:g} h" if seconds >= 3600 else f"{seconds:g} s"
+
+
+def _task_name(task: Any) -> str:
+    return str(getattr(task.info, "descriptionId", None) or getattr(task.info, "name", None) or "without a name")
 
 
 def _give_up_when_unanswered(sock: Any, seconds: float) -> None:
@@ -92,6 +108,25 @@ def _bound_waits(stub: Any, connect_seconds: float, unanswered_seconds: float) -
             _give_up_when_unanswered(connection.sock, unanswered_seconds)
     stub.schemeArgs.pop("timeout", None)
     stub.scheme = _bounded_scheme(stub.scheme, connect_seconds, unanswered_seconds)
+
+
+def _thumbprint_of(certificate: bytes | None) -> str:
+    digest = hashlib.sha1(certificate).hexdigest().upper() if certificate else ""
+    return ":".join(digest[i : i + 2] for i in range(0, len(digest), 2))
+
+
+def _session_thumbprint(stub: Any) -> str:
+    """The thumbprint of the certificate on the connection a session was opened over, which pyVmomi keeps in its pool."""
+    for connection, _used in list(getattr(stub, "pool", None) or []):
+        read_certificate = getattr(getattr(connection, "sock", None), "getpeercert", None)
+        try:
+            certificate = read_certificate(binary_form=True) if read_certificate else None
+        except (OSError, ValueError):
+            # The server has closed this connection since
+            continue
+        if certificate:
+            return _thumbprint_of(certificate)
+    return ""
 
 
 def _retry_on_expired_session(method: Callable[..., _T]) -> Callable[..., _T]:
@@ -149,10 +184,22 @@ def _is_virtual_disk_device(device: Any) -> bool:
     return isinstance(device, vim.vm.device.VirtualDisk) or type(device).__name__.endswith("Disk")
 
 
-def _is_scsi_controller_device(device: Any) -> bool:
+def _is_disk_controller_device(device: Any) -> bool:
     return isinstance(device, vim.vm.device.VirtualSCSIController) or (
         hasattr(device, "key") and hasattr(device, "busNumber")
     )
+
+
+def _vmx_controller_prefix(controller: Any) -> str:
+    """How the keys of a VMX file name the bus of a controller, as in sata0:1.ctkEnabled."""
+    for cls, prefix in (
+        (vim.vm.device.VirtualSATAController, "sata"),
+        (vim.vm.device.VirtualNVMEController, "nvme"),
+        (vim.vm.device.VirtualIDEController, "ide"),
+    ):
+        if isinstance(controller, cls):
+            return prefix
+    return "scsi"
 
 
 _SCSI_CONTROLLER_TYPE_NAMES: dict[type, str] = {
@@ -419,6 +466,16 @@ class _FetchedVm:
         ]
 
 
+def _found_vm(obj: Any, props: dict[str, Any]) -> FoundVm:
+    config = getattr(props.get("summary"), "config", None)
+    return FoundVm(
+        moref=str(getattr(obj, "_moId", "") or ""),
+        bios_uuid=str(getattr(config, "uuid", "") or ""),
+        instance_uuid=str(getattr(config, "instanceUuid", "") or ""),
+        name=str(props.get("name") or ""),
+    )
+
+
 def _nic_network_name(vm: Any, device: Any) -> str | None:
     """Name of the network a NIC is on, as a restore will look it up.
 
@@ -513,7 +570,14 @@ class VCenterNode(Hypervisor):
         # Guards the connection itself (re-login / reconnect), so the keepalive
         # thread below can never swap self.si out from under a caller.
         self._session_lock = threading.RLock()
+        # Asked while this node waits for a vCenter task; it raises when the session was told to stop
+        self.stop_check: Callable[[], None] | None = None
+        self._thumbprint = ""
         self._carried_alarms: dict[str, list[Any]] = {}
+        # The VM this session means by a name, as (name, MoRef)
+        self._session_vm: tuple[str, str] | None = None
+        # The VM records of the last scan by ID, which an inventory scan keeps to
+        self.known_vms: dict[str, dict[str, Any]] = {}
 
     def _retrieve_properties(self, object_types: Any, paths: list[str], root: Any = None) -> list[tuple]:
         types = list(object_types) if isinstance(object_types, (list, tuple)) else [object_types]
@@ -578,7 +642,7 @@ class VCenterNode(Hypervisor):
     def connect(self) -> None:
         if is_encrypted(self.password):
             raise StoredCredentialUnreadable(unreadable_credential_message(f"for vCenter {self.host}"))
-        context = ssl.create_default_context() if self.verify_ssl else ssl._create_unverified_context()
+        context = self._ssl_context()
         connect_seconds = _connect_seconds()
         try:
             socket.create_connection((self.host, int(self.port)), timeout=connect_seconds).close()
@@ -586,6 +650,7 @@ class VCenterNode(Hypervisor):
             raise TimeoutError(f"{self.host}:{self.port} did not answer within {connect_seconds}s") from exc
         si = SmartConnect(host=self.host, port=self.port, user=self.user, pwd=self.password, sslContext=context)
         try:
+            self._thumbprint = _session_thumbprint(si._stub)
             _bound_waits(si._stub, connect_seconds, _unanswered_seconds())
         except Exception:
             Disconnect(si)
@@ -701,27 +766,26 @@ class VCenterNode(Hypervisor):
         return run_vcenter_restore(task, progress_callback=progress_callback)
 
     def get_thumbprint(self) -> str:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(5)
-        
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        
-        try:
-            with socket.create_connection((self.host, self.port)) as sock:
-                with context.wrap_socket(sock, server_hostname=self.host) as ssock:
-                    der_cert = ssock.getpeercert(binary_form=True)
-                    
-                    if not der_cert:
-                        return ""
-                    
-                    thumb_sha1 = hashlib.sha1(der_cert).hexdigest()
-                    return ":".join(thumb_sha1[i:i+2] for i in range(0, len(thumb_sha1), 2)).upper()
-                    
-        except Exception as e:
-            logger.error(f"Unable to get certificate from {self.host}: {e}")
-            return ""
+        """The SHA-1 thumbprint of the certificate this session logged in over, which the data mover then insists on.
+
+        The data mover logs in with the same account, so it must not trust a certificate this session has not. Empty
+        when it cannot be told; the data mover then checks the certificate against the CA certificates itself.
+        """
+        if not self._thumbprint:
+            try:
+                self._thumbprint = _thumbprint_of(self._presented_certificate())
+            except Exception as exc:
+                logger.error("Unable to get the certificate of %s: %s", self.host, exc)
+        return self._thumbprint
+
+    def _ssl_context(self) -> ssl.SSLContext:
+        return ssl.create_default_context() if self.verify_ssl else ssl._create_unverified_context()
+
+    def _presented_certificate(self) -> bytes | None:
+        """Reads the certificate on a connection of its own, checked as the session's is."""
+        with socket.create_connection((self.host, int(self.port)), timeout=_connect_seconds()) as connection:
+            with self._ssl_context().wrap_socket(connection, server_hostname=self.host) as tls:
+                return tls.getpeercert(binary_form=True)
 
     def get_service_type(self) -> str:
         if self.si is None:
@@ -764,22 +828,119 @@ class VCenterNode(Hypervisor):
             "snapshot_moref": ss_moref,
         }
 
-    def _wait_for_task(self, task: Any) -> Any:
+    def _wait_for_task(self, task: Any, *, limit_seconds: float | None = None) -> Any:
+        """Waits until vCenter has ended a task and returns its result, for at most limit_seconds.
+
+        On a stop request (stop_check) vCenter is asked to cancel the task and gets a moment to end it. A task that
+        succeeds all the same is returned as any other, so that the caller knows of what it made and can undo it.
+        """
+        limit = limit_seconds if limit_seconds is not None else env_int("BACKUPSERVER_VSPHERE_TASK_SECONDS")
         pending = (vim.TaskInfo.State.queued, vim.TaskInfo.State.running)
+        deadline = time.monotonic() + limit
+        stopped: Exception | None = None
         while task.info.state in pending:
-            time.sleep(2)
+            now = time.monotonic()
+            if stopped is None and self.stop_check is not None:
+                try:
+                    self.stop_check()
+                except Exception as exc:
+                    stopped = exc
+                    deadline = min(deadline, now + STOPPED_TASK_GRACE_SECONDS)
+                    self._cancel_task(task)
+            if now >= deadline:
+                name = _task_name(task)
+                if stopped is not None:
+                    logger.warning("Stopped waiting for the vCenter task %s, which goes on in vCenter", name)
+                    raise stopped
+                raise RuntimeError(
+                    f"vCenter did not finish its task {name} within {_format_limit(limit)}, so the wait for it ended; "
+                    "it may still be running there"
+                )
+            time.sleep(TASK_POLL_SECONDS)
 
         if task.info.state == vim.TaskInfo.State.success:
             return task.info.result
+        if stopped is not None:
+            raise stopped
 
         raise RuntimeError(f"vCenter task failed: {_fault_message(task.info.error)}")
 
+    @staticmethod
+    def _cancel_task(task: Any) -> None:
+        if not getattr(task.info, "cancelable", False):
+            return
+        try:
+            task.CancelTask()
+        except Exception as exc:
+            logger.info("vCenter did not take back its task %s: %s", _task_name(task), _fault_message(exc))
+
+    @contextmanager
+    def _uninterrupted(self) -> Iterator[None]:
+        """Keeps stop requests from ending the wait for a task in the middle of steps that belong together."""
+        check, self.stop_check = self.stop_check, None
+        try:
+            yield
+        finally:
+            self.stop_check = check
+
     @_retry_on_expired_session
     def _get_vm(self, vm_name: str) -> Optional[Any]:
+        if self._session_vm is not None and self._session_vm[0] == vm_name:
+            return self._vm_object(self._session_vm[1])
         for vm, name in self._named_objects(vim.VirtualMachine):
             if name == vm_name:
                 return vm
         return None
+
+    def _vm_object(self, moref: str) -> Optional[Any]:
+        vm = vim.VirtualMachine(moref, self.si._stub)
+        try:
+            vm.name
+        except vmodl.fault.ManagedObjectNotFound:
+            return None
+        return vm
+
+    @_retry_on_expired_session
+    def use_vm(self, vm_name: str, *, moref: str = "", instance_uuid: str = "", bios_uuid: str = "") -> str:
+        """Settle which VM this session means by a name, and return its MoRef. Every later call with the name uses it.
+
+        The VM is found by its MoRef, or by its instance UUID when it was registered again since the last scan.
+        Only a record from before these were kept is looked up by its BIOS UUID, or else by the name."""
+        vm = self._vm_object(moref) if moref else None
+        if vm is not None and instance_uuid:
+            reported = str(getattr(getattr(vm.summary, "config", None), "instanceUuid", "") or "")
+            if reported and reported.lower() != instance_uuid.lower():
+                vm = None
+        if vm is None and instance_uuid:
+            vm = self.si.RetrieveContent().searchIndex.FindByUuid(
+                datacenter=None, uuid=instance_uuid, vmSearch=True, instanceUuid=True
+            )
+        if vm is None and (moref or instance_uuid):
+            raise ValueError(
+                f"VM '{vm_name}' is not on {self.host} any more: no VM there has its "
+                f"{f'instance UUID {instance_uuid}' if instance_uuid else f'ID {moref}'}. If another VM has taken its place, "
+                "run inventory rescan and choose that VM"
+            )
+        if vm is None:
+            vm = self._vm_of_old_record(vm_name, bios_uuid)
+        self._session_vm = (vm_name, str(vm._moId))
+        return self._session_vm[1]
+
+    def _vm_of_old_record(self, vm_name: str, bios_uuid: str) -> Any:
+        index = self.si.RetrieveContent().searchIndex
+        found = list(index.FindAllByUuid(datacenter=None, uuid=bios_uuid, vmSearch=True, instanceUuid=False) or []) if bios_uuid else []
+        if len(found) != 1:
+            named = [vm for vm, name in self._named_objects(vim.VirtualMachine) if name == vm_name]
+            ids = {str(vm._moId) for vm in found}
+            found = [vm for vm in named if str(vm._moId) in ids] if ids else named
+        if not found:
+            raise ValueError(f"VM '{vm_name}' not found on {self.host}.")
+        if len(found) > 1:
+            raise ValueError(
+                f"{len(found)} VMs on {self.host} are named '{vm_name}', and the inventory does not tell yet which one is meant. "
+                "Run inventory rescan and try again"
+            )
+        return found[0]
 
     def _get_vm_by_moref(self, vm_moref: str) -> Optional[Any]:
         if not vm_moref:
@@ -1097,22 +1258,23 @@ class VCenterNode(Hypervisor):
         caller afterwards regenerates fresh, valid .ctk files under a new
         CBT generation.
         """
-        logger.info("Disabling CBT for VM '%s' to clear corrupted tracker state.", vm_name)
-        disable_task = vm.ReconfigVM_Task(spec=vim.vm.ConfigSpec(changeTrackingEnabled=False))
-        self._wait_for_task(disable_task)
+        with self._uninterrupted():
+            logger.info("Disabling CBT for VM '%s' to clear corrupted tracker state.", vm_name)
+            disable_task = vm.ReconfigVM_Task(spec=vim.vm.ConfigSpec(changeTrackingEnabled=False))
+            self._wait_for_task(disable_task)
 
-        flush_name = f"CBTReset_{int(time.time())}"
-        flush_task = vm.CreateSnapshot_Task(
-            name=flush_name,
-            description="Temporary snapshot to reset Change Block Tracking.",
-            memory=False,
-            quiesce=False,
-        )
-        self._wait_for_task(flush_task)
-        self.remove_snapshot(vm_name, flush_name)
+            flush_name = f"CBTReset_{int(time.time())}"
+            flush_task = vm.CreateSnapshot_Task(
+                name=flush_name,
+                description="Temporary snapshot to reset Change Block Tracking.",
+                memory=False,
+                quiesce=False,
+            )
+            self._wait_for_task(flush_task)
+            self.remove_snapshot(vm_name, flush_name)
 
-        logger.info("Re-enabling CBT for VM '%s' after reset.", vm_name)
-        self.ensure_cbt_enabled(vm_name)
+            logger.info("Re-enabling CBT for VM '%s' after reset.", vm_name)
+            self.ensure_cbt_enabled(vm_name)
 
     def ensure_cbt_enabled(self, vm_name: str) -> bool:
         vm = self._get_vm(vm_name)
@@ -1125,7 +1287,7 @@ class VCenterNode(Hypervisor):
 
         controllers_by_key: dict[int, Any] = {}
         for device in getattr(getattr(config, "hardware", None), "device", []) or []:
-            if _is_scsi_controller_device(device):
+            if _is_disk_controller_device(device):
                 controllers_by_key[int(device.key)] = device
 
         extra_config_values = {
@@ -1144,7 +1306,7 @@ class VCenterNode(Hypervisor):
             unit_number = getattr(device, "unitNumber", None)
             if bus_number is None or unit_number is None:
                 continue
-            key = f"scsi{int(bus_number)}:{int(unit_number)}.ctkEnabled"
+            key = f"{_vmx_controller_prefix(controller)}{int(bus_number)}:{int(unit_number)}.ctkEnabled"
             if _is_truthy_vmware_flag(extra_config_values.get(key)):
                 continue
             missing_disk_keys.append(key)
@@ -1876,14 +2038,7 @@ class VCenterNode(Hypervisor):
         return VmCreationFailed(message, vm_name=vm_name, host_name=host_name, annotation=annotation)
 
     def _vm_holding_access_lock(self, vm_name: str, vm_moref: str | None) -> Optional[Any]:
-        if vm_moref:
-            vm = vim.VirtualMachine(vm_moref, self.si._stub)
-            try:
-                vm.name
-            except vmodl.fault.ManagedObjectNotFound:
-                return None
-            return vm
-        return self._get_vm(vm_name)
+        return self._vm_object(vm_moref) if vm_moref else self._get_vm(vm_name)
 
     def _enable_methods(self, entity: Any, methods: List[str]) -> None:
         stub = self.si._stub
@@ -1960,7 +2115,7 @@ class VCenterNode(Hypervisor):
             return
 
         task = target.snapshot.RemoveSnapshot_Task(removeChildren=False)
-        self._wait_for_task(task)
+        self._wait_for_task(task, limit_seconds=disk_task_seconds())
         logger.info("Snapshot '%s' removed from VM '%s'.", snapshot_name, vm_name)
 
     @_retry_on_expired_session
@@ -1972,7 +2127,7 @@ class VCenterNode(Hypervisor):
         deadline = time.monotonic() + env_int("BACKUPSERVER_CONSOLIDATION_SETTLE_SECONDS")
         while True:
             try:
-                self._wait_for_task(vm.ConsolidateVMDisks_Task())
+                self._wait_for_task(vm.ConsolidateVMDisks_Task(), limit_seconds=disk_task_seconds())
             except Exception as exc:
                 if time.monotonic() >= deadline:
                     raise
@@ -2137,14 +2292,14 @@ class VCenterNode(Hypervisor):
         spec = vim.VirtualDiskManager.FileBackedVirtualDiskSpec()
         spec.adapterType = "lsiLogic"
         spec.diskType = hostagent_disk_type_from_code(disk_type_code, eager_zeroed=eager_zeroed)
-        spec.capacityKb = int(max(capacity_gb, 1.0) * 1024 * 1024)
+        spec.capacityKb = int(capacity_gb * 1024 * 1024)
 
         task = self.si.RetrieveContent().virtualDiskManager.CreateVirtualDisk_Task(
             name=disk_path,
             datacenter=datacenter,
             spec=spec,
         )
-        self._wait_for_task(task)
+        self._wait_for_task(task, limit_seconds=disk_task_seconds())
         logger.info("Created managed disk '%s'.", disk_path)
         return {
             "datastore_path": disk_path,
@@ -2192,7 +2347,7 @@ class VCenterNode(Hypervisor):
             name=disk_path,
             datacenter=datacenter,
         )
-        self._wait_for_task(task)
+        self._wait_for_task(task, limit_seconds=disk_task_seconds())
         logger.info("Deleted managed disk '%s'.", disk_path)
 
     def _vm_matches_orphan_cleanup_fallback(self, vm: Any, error: Exception) -> bool:
@@ -2269,7 +2424,7 @@ class VCenterNode(Hypervisor):
 
         try:
             task = vm.Destroy_Task()
-            self._wait_for_task(task)
+            self._wait_for_task(task, limit_seconds=disk_task_seconds())
             logger.info(
                 "Destroyed VM '%s' (moRef=%s) on %s via %s.",
                 resolved_name,
@@ -2705,11 +2860,16 @@ class VCenterNode(Hypervisor):
                     host_names[key] = None
             return host_names[key]
 
-        fetched = self._retrieve_properties(vim.VirtualMachine, ["name", "summary", "config", "network", "guest.net"])
-        for obj, props in fetched:
-            vm_display_name = props.get("name")
-            if not isinstance(vm_display_name, str) or vm_display_name.startswith("vCLS-"):
-                continue
+        fetched = [
+            (obj, props)
+            for obj, props in self._retrieve_properties(
+                vim.VirtualMachine, ["name", "summary", "config", "network", "guest.net"]
+            )
+            if isinstance(props.get("name"), str) and not props["name"].startswith("vCLS-")
+        ]
+        identities = [_found_vm(obj, props) for obj, props in fetched]
+        for (obj, props), identity, vm_uuid in zip(fetched, identities, inventory_ids(identities, self.known_vms), strict=True):
+            vm_display_name = props["name"]
             vm = _FetchedVm(obj, props, networks)
             try:
                 summary = vm.summary
@@ -2720,11 +2880,12 @@ class VCenterNode(Hypervisor):
                     )
 
                 runtime = summary.runtime
-                vm_uuid = config.uuid
                 firmware = _normalize_vm_firmware(vm.config.firmware)
 
                 vm_entry = {
                     "vm_id": vm_uuid,
+                    "instance_uuid": identity.instance_uuid or None,
+                    "moref": identity.moref or None,
                     "name": config.name,
                     "power_state": str(runtime.powerState),
                     "num_cpu": config.numCpu,

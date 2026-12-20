@@ -140,10 +140,12 @@ def _find_inventory_resource(
 ) -> dict[str, Any] | None:
     external_selector = str(external_id or "").strip()
     name_selector = str(name or "").strip().lower()
-    for resource in _inventory_resources_by_type(inventory_id, resource_type):
-        if external_selector and str(resource.get("external_id") or "") == external_selector:
+    resources = _inventory_resources_by_type(inventory_id, resource_type)
+    for resource in resources if external_selector else []:
+        if str(resource.get("external_id") or "") == external_selector:
             return resource
-        if name_selector and str(resource.get("name") or "").strip().lower() == name_selector:
+    for resource in resources if name_selector else []:
+        if str(resource.get("name") or "").strip().lower() == name_selector:
             return resource
     return None
 

@@ -89,7 +89,7 @@ class BackupSessionSystemParserTests(unittest.TestCase):
 
 
 class BackupCommandTests(unittest.TestCase):
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_list_filters_by_repo_and_prints_table(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -123,7 +123,7 @@ class BackupCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_list_shows_points_waiting_for_deletion_and_until_when(self, request_mock: object) -> None:
         pending = {"restore_point_count": 3, "requested_at": "2026-10-29T10:54:00+00:00", "delete_after": "2026-10-30T10:52:00+00:00"}
         request_mock.return_value = _FakeResponse(
@@ -148,7 +148,7 @@ class BackupCommandTests(unittest.TestCase):
         self.assertIn("available", lines["backup-3"])
         self.assertNotIn("deleting", lines["backup-3"])
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_list_without_repo_sends_no_params(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse({"items": []})
         args = SimpleNamespace(base_url="http://example.test", output="json", log_level="info", repo=None)
@@ -166,7 +166,7 @@ class BackupCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_info_fetches_backup_by_id(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse({"id": "backup-1", "status": "available"})
         args = SimpleNamespace(base_url="http://example.test", output="json", log_level="info", id="backup-1")
@@ -187,7 +187,7 @@ class BackupCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_info_table_output_shows_a_restore_points_table_with_size_and_encryption(
         self, request_mock: object
     ) -> None:
@@ -225,7 +225,7 @@ class BackupCommandTests(unittest.TestCase):
         self.assertIn("True", output)
         self.assertNotIn("1073741824", output)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_info_table_output_with_no_restore_points_prints_only_the_summary(
         self, request_mock: object
     ) -> None:
@@ -239,7 +239,7 @@ class BackupCommandTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertNotIn("SIZE", stream.getvalue())
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_delete_removes_backup_by_id_and_keeps_the_extended_timeout(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {"id": "backup-1", "deleted": True, "restore_point_count": 1, "artifacts_removed": 3}
@@ -262,7 +262,7 @@ class BackupCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_verify_starts_a_session_and_keeps_the_extended_timeout(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -303,7 +303,7 @@ class BackupCommandTests(unittest.TestCase):
 
         with patch("python.cli.commands.backup_commands.watch_session") as watch_mock:
             watch_mock.return_value = {"id": "sess-1", "state": "completed", "progress": 100, "verify": report}
-            with patch("python.cli.api.client.requests.request") as request_mock:
+            with patch("python.cli.api.client.requests.Session.request") as request_mock:
                 request_mock.return_value = _FakeResponse(
                     {"id": "backup-1", "session_id": "sess-1", "state": "running", "result": "running"}
                 )
@@ -327,7 +327,7 @@ class BackupCommandTests(unittest.TestCase):
 
         with patch("python.cli.commands.backup_commands.watch_session") as watch_mock:
             watch_mock.return_value = {"id": "sess-1", "state": "failed", "progress": 100, "verify": report}
-            with patch("python.cli.api.client.requests.request") as request_mock:
+            with patch("python.cli.api.client.requests.Session.request") as request_mock:
                 request_mock.return_value = _FakeResponse({"id": "backup-1", "session_id": "sess-1"})
                 with redirect_stdout(io.StringIO()) as out:
                     exit_code = BackupCommands().verify(args)
@@ -340,7 +340,7 @@ class BackupCommandTests(unittest.TestCase):
 
         with patch("python.cli.commands.backup_commands.watch_session") as watch_mock:
             watch_mock.return_value = {"id": "sess-1", "state": "stopped", "progress": 42}
-            with patch("python.cli.api.client.requests.request") as request_mock:
+            with patch("python.cli.api.client.requests.Session.request") as request_mock:
                 request_mock.return_value = _FakeResponse({"id": "backup-1", "session_id": "sess-1"})
                 with redirect_stdout(io.StringIO()) as out:
                     exit_code = BackupCommands().verify(args)
@@ -348,7 +348,7 @@ class BackupCommandTests(unittest.TestCase):
         self.assertEqual(exit_code, INVALID_STATE)
         self.assertEqual(json.loads(out.getvalue())["state"], "stopped")
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_verify_reports_an_invalid_chain_as_a_non_zero_exit(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -368,7 +368,7 @@ class BackupCommandTests(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue())["result"], "invalid")
         self.assertEqual(exit_code, INVALID_STATE)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_verify_reports_a_warning_result_as_a_non_zero_exit_too(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -387,7 +387,7 @@ class BackupCommandTests(unittest.TestCase):
 
         self.assertEqual(exit_code, INVALID_STATE)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_import_posts_path_and_repository_selector(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {"id": "backup-2", "name": "imported", "status": "available", "restore_point_count": 1}
@@ -417,7 +417,7 @@ class BackupCommandTests(unittest.TestCase):
 
 
 class SessionCommandTests(unittest.TestCase):
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_list_filters_by_job_and_prints_table(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -453,7 +453,7 @@ class SessionCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_list_without_job_sends_no_params(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse({"items": []})
         args = SimpleNamespace(base_url="http://example.test", output="json", log_level="info", job=None)
@@ -471,7 +471,7 @@ class SessionCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_info_fetches_session_by_id(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse({"id": "sess-1", "state": "completed"})
         args = SimpleNamespace(base_url="http://example.test", output="json", log_level="info", id="sess-1")
@@ -528,7 +528,7 @@ class SessionCommandTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 0)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_log_fetches_session_log(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse({"id": "sess-1", "logs": [{"level": "info", "message": "Started"}]})
         args = SimpleNamespace(base_url="http://example.test", output="json", log_level="info", id="sess-1")
@@ -549,7 +549,7 @@ class SessionCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_stop_posts_force_flag(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse({"id": "sess-1", "state": "stopping", "message": "Stop requested"})
         args = SimpleNamespace(base_url="http://example.test", output="json", log_level="info", id="sess-1", force=True)
@@ -568,7 +568,7 @@ class SessionCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_stop_without_force_sends_false(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse({"id": "sess-1", "state": "stopping", "message": "Stop requested"})
         args = SimpleNamespace(base_url="http://example.test", output="json", log_level="info", id="sess-1", force=False)
@@ -603,7 +603,7 @@ class EmptyIdSelectorTests(unittest.TestCase):
             )),
         ]
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_an_empty_id_is_refused_before_any_request(self, request_mock) -> None:
         for label, noun, run in self._cases():
             for value in ("", "   ", "\t"):
@@ -634,7 +634,7 @@ class EmptyIdSelectorTests(unittest.TestCase):
                 self.assertNotIn("api/v1", message)
                 self.assertNotIn("http", message)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_a_non_empty_id_still_reaches_the_endpoint(self, request_mock) -> None:
         request_mock.return_value = _FakeResponse({})
         expected = {
@@ -659,7 +659,7 @@ class SystemCommandTests(unittest.TestCase):
             default_base_url="http://127.0.0.1:8000",
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_version_fetches_and_prints_product_info(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {"product": "AltaStor Backup & Replication", "version": "4.1.0", "cli_binary": "abr"}
@@ -682,7 +682,7 @@ class SystemCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_health_prints_status_and_components(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse({"status": "ok", "components": {"api": "ok"}})
         args = SimpleNamespace(base_url="http://example.test", output="table", log_level="info")
@@ -703,7 +703,7 @@ class SystemCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_health_prints_a_degraded_catalog_and_exits_non_zero(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -722,7 +722,7 @@ class SystemCommandTests(unittest.TestCase):
         self.assertIn("unavailable", output)
         self.assertEqual(exit_code, INVALID_STATE)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_health_json_output_carries_the_whole_body(self, request_mock: object) -> None:
         payload = {
             "status": "degraded",
@@ -739,7 +739,7 @@ class SystemCommandTests(unittest.TestCase):
         self.assertEqual(json.loads(stream.getvalue()), payload)
         self.assertEqual(exit_code, INVALID_STATE)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_export_writes_server_provided_archive_using_env_password(self, request_mock: object) -> None:
         manifest = {"counts": {"repositories": 1}, "configuration_keys": ["ALTASTOR_BACKUP_PORT"]}
         archive_bytes = encrypt_payload(
@@ -778,7 +778,7 @@ class SystemCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_import_sends_archive_and_password_and_posts_catalog_restore(self, request_mock: object) -> None:
         archive_bytes = encrypt_payload(
             {"manifest": {"format_version": 1}, "catalog": {"repositories": {}}},
@@ -815,7 +815,7 @@ class SystemCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_import_says_which_users_were_replaced_and_that_they_must_log_in_again(self, request_mock: object) -> None:
         archive_bytes = encrypt_payload({"manifest": {"format_version": 1}}, "TestPassword123", iterations=1000)
 
@@ -839,7 +839,7 @@ class SystemCommandTests(unittest.TestCase):
                 self.assertEqual("User(s) admin on this server were replaced" in stream.getvalue(), expected)
                 self.assertEqual("log in again" in stream.getvalue(), expected)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_import_writes_recovered_configuration_sidecar_file(self, request_mock: object) -> None:
         archive_bytes = encrypt_payload({"manifest": {"format_version": 1}}, "TestPassword123", iterations=1000)
         request_mock.return_value = _FakeResponse(
@@ -869,7 +869,7 @@ class SystemCommandTests(unittest.TestCase):
             self.assertNotIn("/etc/default/altastor-backup-server", output)
             self.assertEqual(stat.S_IMODE(recovered_path.stat().st_mode), 0o600)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_import_keeps_an_existing_sidecar_file_and_writes_beside_it(self, request_mock: object) -> None:
         archive_bytes = encrypt_payload({"manifest": {"format_version": 1}}, "TestPassword123", iterations=1000)
         request_mock.return_value = _FakeResponse(
@@ -922,7 +922,7 @@ class SystemCommandTests(unittest.TestCase):
             error.response = response
 
             with patch.dict(os.environ, {PASSWORD_ENV_VAR: "WrongPassword"}), patch(
-                "python.cli.api.client.requests.request", side_effect=error
+                "python.cli.api.client.requests.Session.request", side_effect=error
             ) as request_mock:
                 with self.assertRaises(requests.RequestException):
                     self._command().import_(args)
@@ -938,7 +938,7 @@ class SystemCommandTests(unittest.TestCase):
         )
 
         with patch.dict(os.environ, {PASSWORD_ENV_VAR: "AnyPassword"}), patch(
-            "python.cli.api.client.requests.request"
+            "python.cli.api.client.requests.Session.request"
         ) as request_mock:
             stream_err = io.StringIO()
             with redirect_stdout(io.StringIO()), redirect_stderr(stream_err):
@@ -972,7 +972,7 @@ class SystemCommandTests(unittest.TestCase):
         self.assertEqual(ctx.exception.exit_code, INVALID_USAGE)
         self.assertIn(PASSWORD_ENV_VAR, ctx.exception.message)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_get_support_bundle_writes_archive_to_explicit_file(self, request_mock: object) -> None:
         archive_bytes = b"PK\x03\x04fake-zip-bytes"
         manifest = {"files": ["manifest.json", "system-info.json"], "warnings": []}
@@ -1008,7 +1008,7 @@ class SystemCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_get_support_bundle_uses_timestamped_default_filename_when_file_omitted(self, request_mock: object) -> None:
         archive_bytes = b"PK\x03\x04fake-zip-bytes"
         request_mock.return_value = _FakeResponse(
@@ -1039,7 +1039,7 @@ class SystemCommandTests(unittest.TestCase):
             finally:
                 os.chdir(cwd)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_get_support_bundle_prints_manifest_warnings_to_stderr(self, request_mock: object) -> None:
         request_mock.return_value = _FakeResponse(
             {
@@ -1067,7 +1067,7 @@ class SupportBundleWriteFailureEndToEndTests(unittest.TestCase):
     @unittest.skipIf(
         hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions"
     )
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_an_unwritable_path_prints_one_error_line_and_no_traceback(
         self, request_mock: object
     ) -> None:

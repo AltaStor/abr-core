@@ -147,6 +147,7 @@ def build_vcenter_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
 
     try:
         with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl) as node:
+            node.known_vms = _known_vms(str(hv.get("id") or ""))
             inventory = node.get_inventory()
             hosts = node.list_hosts()
     except Exception as exc:
@@ -220,6 +221,9 @@ def build_vcenter_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
                     "cluster_name": cluster_by_host.get(str(vm.get("host") or "")),
                     "cluster_external_id": cluster_by_host.get(str(vm.get("host") or "")),
                     "connection_state": vm.get("connection_state"),
+                    # What finds this very VM again: names and BIOS UUIDs repeat.
+                    "instance_uuid": vm.get("instance_uuid"),
+                    "moref": vm.get("moref"),
                 },
             }
         )
@@ -259,6 +263,20 @@ def build_vcenter_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
         )
 
     return resources
+
+
+def _known_vms(hypervisor_id: str) -> dict[str, dict[str, Any]]:
+    """The VM records of the inventory's last scan by ID, with the name, instance UUID and MoRef each had."""
+    known: dict[str, dict[str, Any]] = {}
+    for (resource_type, external_id), resource in list(RESOURCES_BY_HV.get(hypervisor_id, {}).items()):
+        if resource_type == "virtual_machine" and isinstance(resource, dict):
+            payload = resource.get("payload") if isinstance(resource.get("payload"), dict) else {}
+            known[str(external_id)] = {
+                "name": resource.get("name"),
+                "instance_uuid": payload.get("instance_uuid"),
+                "moref": payload.get("moref"),
+            }
+    return known
 
 
 def _last_known_guest_os(hypervisor_id: str, vm_id: str) -> str:

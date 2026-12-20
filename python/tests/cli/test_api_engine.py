@@ -197,7 +197,7 @@ class AbrV41CliTests(unittest.TestCase):
 
 
 class AbrV41RepositoryCommandTests(unittest.TestCase):
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_repo_add_command_posts_description_and_remote_address_parts(self, request_mock: object) -> None:
         request_mock.return_value = _FakeCliResponse(
             {
@@ -245,7 +245,7 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
             verify=False,
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_repo_add_command_posts_s3_payload_with_validation(self, request_mock: object) -> None:
         request_mock.return_value = _FakeCliResponse(
             {
@@ -340,7 +340,7 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "valid --endpoint-url"):
             RepositoryCommands().create(args)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_repo_edit_command_updates_description_and_remote_address(self, request_mock: object) -> None:
         request_mock.side_effect = [
             _FakeCliResponse({"items": [{"id": "repo-1", "name": "Archive"}]}),
@@ -385,7 +385,7 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
             },
         )
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_repo_edit_command_renames_repository_selected_by_id(self, request_mock: object) -> None:
         request_mock.side_effect = [
             _FakeCliResponse({"id": "repo-1", "name": "Old", "type": "local", "path": "/mnt/backup"}),
@@ -435,20 +435,20 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
         self.repository_commands = repository_commands
         return request_mock.call_args_list[1].kwargs
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_repo_edit_waits_for_the_lock_probe_when_new_keys_reach_an_immutable_repository(self, request_mock: object) -> None:
         sent = self._edit_s3_repository(request_mock, "governance", "--access-key", "AKIAROTATED")
 
         self.assertEqual(sent["json"], {"s3": {"access_key": "AKIAROTATED"}})
         self.assertEqual(sent["timeout"], self.repository_commands.IMMUTABILITY_VALIDATION_TIMEOUT_SECONDS)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_repo_edit_waits_for_the_storage_check_when_new_keys_reach_a_repository_without_a_lock(self, request_mock: object) -> None:
         sent = self._edit_s3_repository(request_mock, "none", "--access-key", "AKIAROTATED")
 
         self.assertEqual(sent["timeout"], self.repository_commands.STORAGE_VALIDATION_TIMEOUT_SECONDS)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_repo_edit_of_the_description_alone_keeps_the_usual_timeout(self, request_mock: object) -> None:
         sent = self._edit_s3_repository(request_mock, "governance", "--description", "Offsite copy")
 
@@ -473,7 +473,7 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
         self.repository_commands = repository_commands
         return request_mock.call_args.kwargs
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_repo_add_with_a_host_account_waits_for_the_share_probe(self, request_mock: object) -> None:
         sent = self._send_smb_repository(
             request_mock, "add", "--name", "NAS", "--type", "smb", "--address", "//nas/share",
@@ -483,14 +483,14 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
         self.assertEqual(sent["json"]["host_username"], "CORP\\hosts")
         self.assertEqual(sent["timeout"], self.repository_commands.STORAGE_VALIDATION_TIMEOUT_SECONDS)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_repo_edit_of_an_smb_account_waits_for_the_share_probe(self, request_mock: object) -> None:
         for flags in (["--host-user", "CORP\\hosts"], ["--host-password"], ["--password"], ["--no-host-user"]):
             with self.subTest(flags=flags):
                 sent = self._send_smb_repository(request_mock, "edit", "--id", "repo-1", *flags)
                 self.assertEqual(sent["timeout"], self.repository_commands.STORAGE_VALIDATION_TIMEOUT_SECONDS)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_repo_edit_of_an_smb_description_keeps_the_usual_timeout(self, request_mock: object) -> None:
         sent = self._send_smb_repository(request_mock, "edit", "--id", "repo-1", "--description", "Offsite")
 
@@ -512,7 +512,7 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
         )
         return request_mock.call_args.kwargs, err.getvalue()
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_repo_share_protect_on_waits_for_the_share_check(self, request_mock: object) -> None:
         from python.cli.commands import repository_commands
 
@@ -522,14 +522,14 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
         self.assertEqual(sent["timeout"], repository_commands.STORAGE_VALIDATION_TIMEOUT_SECONDS)
         self.assertIn("is protected", said)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_repo_share_protect_off_prints_the_warning(self, request_mock: object) -> None:
         sent, said = self._protect_share(request_mock, "off", {"protected": False, "warnings": ["no longer protected"]})
 
         self.assertEqual(sent["json"], {"protected": False})
         self.assertIn("Warning: no longer protected", said)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_repo_verify_posts_and_prints_result(self, request_mock: object) -> None:
         request_mock.return_value = _FakeCliResponse(
             {"id": "repo-1", "name": "Archive", "status": "available", "message": "Verified"}
@@ -562,7 +562,7 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
         indicator_mock.assert_called_once()
         self.assertEqual(indicator_mock.call_args.kwargs.get("label"), "Verifying repository")
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_repo_verify_reports_a_failed_check_as_a_non_zero_exit(self, request_mock: object) -> None:
         request_mock.return_value = _FakeCliResponse(
             {

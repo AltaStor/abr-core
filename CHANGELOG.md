@@ -308,6 +308,65 @@ All notable changes to this project are documented in this file.
   and the next command on it, such as turning the checkpoint into a reference point, could not be read by the host. The
   server now signs in again and sends the command once more. Only inventories over HTTP were affected, with Kerberos and
   NTLM alike, since backups and restores run two disks at a time.
+- vSphere: a backup found its VM by name and took the first match, while vCenter allows one name in several folders
+  and datacenters, so a job could snapshot and read another VM of the same name. VMs that share a BIOS UUID, as a
+  clone or an imported OVF may with its source, had one inventory record between them, and only one of them could be
+  chosen. The inventory now also keeps the instance UUID and the MoRef of each VM, and a backup, its clean-up and a
+  disk restore find the VM by them. A VM whose BIOS UUID another VM holds is listed with its instance UUID as ID. All
+  other VMs keep their ID, so jobs and restore points go on as they are. A VM that is gone fails its backup with that
+  reason, also when another VM has taken its name. Run an inventory rescan after the upgrade: until then a VM is found
+  by its BIOS UUID.
+- A snapshot that an interrupted vSphere backup had left could be forgotten when another VM of the same name was
+  backed up next. The session now notes whose snapshot it is.
+- After an inventory rescan, a job whose VM was gone went over to any VM with the same name, also to one that had
+  stood beside it all along and may have a job of its own. It now moves only to the one VM that took the name since
+  the last scan, as a VM that was restored or renamed. Otherwise the job keeps its VM, and its sessions fail and say
+  that the VM is gone.
+- `abr restore start` takes `--disk-provisioning thin|thick|eager-zeroed` and `--no-preserve-firmware`, which only the
+  API had. The server refused the `eager-zeroed` its API describes once the restore ran; it now creates eager-zeroed
+  thick disks on VMware.
+- `abr job start --wait` of a job with several VMs did not wait and exited with 0, so a script took the job for done. It
+  now follows the sessions of every VM to their end and exits with the code of the worst one.
+- CLI: one poll the server did not answer ended `--wait` and `session info --watch` with an error, although the session
+  ran on. A watch now tries again for two minutes, with growing pauses, and then says that the session may still be
+  running and how to follow it again, with the new exit code 8.
+- A vSphere backup on an ESXi host registered directly ran abr-vmdk-tool up to five more times for a disk that failed,
+  whatever the failure was, each time with the whole time budget of the disk. Half of these runs left out the snapshot,
+  so that they would have read the disk while the VM went on writing to it. The disk now fails at once with its cause.
+- vSphere: the certificate thumbprint that tells abr-vmdk-tool which vCenter or ESXi host to trust was read on a
+  connection that checked nothing, so whoever intercepted that one connection could receive the vCenter password from
+  the data mover, also with certificate checking on. It is now the certificate of the connection the session itself
+  logged in over. A host that accepted the connection and stayed silent held the session; the timeout now applies.
+- A vSphere restore or replica update whose ESXi host stopped answering held its session until someone stopped it. Both
+  now give up like a backup, when no data moved for `BACKUPSERVER_DATA_PATH_STALL_SECONDS` (180), and say which disk and
+  host it was. The watch also counts what the data mover sends and receives over the network: before, a healthy backup
+  over the vSphere SOAP API into an S3 repository could be taken for a stalled one and stopped.
+- A vSphere session waited for a vCenter task without an end, and saw a stop request only after it. It now waits for at
+  most `BACKUPSERVER_VSPHERE_TASK_SECONDS` (1 hour), or `BACKUPSERVER_VSPHERE_DISK_TASK_SECONDS` (24 hours) for tasks
+  that move or erase disk data, and fails with the task's name. On a stop request vCenter is asked to cancel the task
+  and the session ends within seconds. Only for a backup snapshot that vCenter goes on creating it waits longer, up to
+  `BACKUPSERVER_SNAPSHOT_CREATION_WAIT_SECONDS` (10 minutes), to remove it.
+- vSphere: change tracking was asked for with a SCSI key in the VMX file (`scsi0:1.ctkEnabled`) also for disks on SATA,
+  NVMe and IDE controllers. Each key now names the controller the disk is on, such as `sata0:1.ctkEnabled`.
+- vSphere: a disk smaller than 1 GiB was restored into a disk of 1 GiB, which abr-vmdk-tool refuses over the VDDK
+  because its size is not that of the backup. It now gets its own size.
+- A vSphere restore from a point without stored data for a disk failed with a Python error, for a new VM after it was
+  created. It now says that no restore layers were found for the disk, before anything is created.
+- vSphere incrementals recorded every changed area of a disk in the manifest, the catalog and the session, where
+  nothing read it. A fragmented disk of about 400,000 changed areas made a catalog document as large as MongoDB takes
+  (16 MiB), and its backup failed after the transfer. Only the number of areas and their bytes are recorded now.
+- A vSphere restore to a new VM destroyed the finished VM when it could not be powered on, as when HA admission control
+  refused it, or when its boot order could not be set. Once the last disk is written the VM is now kept: the restore
+  completes with the warning `power_on_failed` or `boot_order_not_restored`. A stop request that comes later keeps the
+  VM too and does not power it on (`stopped_after_completion`).
+- A vSphere backup whose data and manifest were stored was deleted when the first removal of its snapshot failed, as
+  when another task held the VM for a moment. The restore point is now kept: the removal is tried once more, and a
+  snapshot that stays is the session warning `snapshot_left` and removed by the next backup of the VM.
+- CLI: the server's pinned key was checked on a connection of its own, and the requests went out on others that checked
+  nothing, so whoever intercepted the traffic could let the check through and receive the session token or the password
+  of `abr auth login`. The check was also skipped when its connection failed. The key is now checked on every connection
+  that carries a request, through a proxy too, before anything is sent over it. The requests of a command share one
+  connection.
 - `abr repo rebuild --all` ended at the first repository it could not read, with that repository's error alone,
   and the repositories after it were neither rebuilt nor named. It now goes on through every repository, names each
   one it could not rebuild with its error, and ends with a non-zero exit code.

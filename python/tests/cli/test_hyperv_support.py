@@ -64,7 +64,7 @@ HYPERV_CONTEXT = {
 
 
 class InventoryRescanTests(unittest.TestCase):
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_a_rescan_waits_for_a_slow_cluster_instead_of_the_default_thirty_seconds(self, request_mock) -> None:
         request_mock.side_effect = [
             _FakeResponse({"items": [{"id": "inv-1", "name": "HyperV-test"}]}),
@@ -105,7 +105,7 @@ class RestoreContextTests(unittest.TestCase):
         self.assertEqual(rows[4]["free"], "900.0 MB")
         self.assertEqual(rows[4]["capacity"], "1.0 GB")
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_the_table_prints_the_mappings_and_then_the_targets(self, request_mock) -> None:
         request_mock.return_value = _FakeResponse(HYPERV_CONTEXT)
         stdout = io.StringIO()
@@ -116,7 +116,7 @@ class RestoreContextTests(unittest.TestCase):
         self.assertIn("unavailable", text)
         self.assertIn("900.0 MB", text)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_json_output_is_the_unchanged_context(self, request_mock) -> None:
         request_mock.return_value = _FakeResponse(HYPERV_CONTEXT)
         stdout = io.StringIO()
@@ -127,7 +127,7 @@ class RestoreContextTests(unittest.TestCase):
 
 
 class SessionOutputTests(unittest.TestCase):
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_the_session_log_is_one_line_per_entry_in_a_table(self, request_mock) -> None:
         request_mock.return_value = _FakeResponse({
             "id": "sess-1",
@@ -145,7 +145,7 @@ class SessionOutputTests(unittest.TestCase):
         self.assertTrue(any("error" in line and "Storage location E:" in line for line in lines))
         self.assertNotIn('"component"', stdout.getvalue())
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_the_session_list_names_the_vm(self, request_mock) -> None:
         request_mock.return_value = _FakeResponse({"items": [
             {"id": "sess-1", "state": "completed", "type": "restore", "vm_name": "et-test-hvc-r3", "job": None},
@@ -159,7 +159,7 @@ class SessionOutputTests(unittest.TestCase):
 
 
 class BackupInfoTests(unittest.TestCase):
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_each_restore_point_shows_its_gfs_marks_and_object_lock_date(self, request_mock) -> None:
         request_mock.return_value = _FakeResponse({
             "id": "backup-1",
@@ -183,7 +183,7 @@ class BackupInfoTests(unittest.TestCase):
         self.assertIn("2026-11-05T23:00:00+00:00", point_line)
         self.assertNotIn("SESSION LOCK", text)
 
-    @patch("python.cli.api.client.requests.request")
+    @patch("python.cli.api.client.requests.Session.request")
     def test_session_lock_states_show_before_the_recycle_bin(self, request_mock) -> None:
         request_mock.return_value = _FakeResponse({
             "id": "backup-1",

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import pathlib
+import socket
+import ssl
 import sys
 import threading
 import time
@@ -11,13 +13,15 @@ import types
 import unittest
 from datetime import datetime, timezone
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 try:
     from python.srv.plugins.vcenter.vcenter import (
         VCenterNode,
         VmCreationFailed,
         _normalize_disk_uuid,
+        _session_thumbprint,
+        disk_task_seconds,
         vm_name_being_created,
     )
 except ModuleNotFoundError:
@@ -29,6 +33,8 @@ except ModuleNotFoundError:
         VCenterNode,
         VmCreationFailed,
         _normalize_disk_uuid,
+        _session_thumbprint,
+        disk_task_seconds,
         vm_name_being_created,
     )
 
@@ -330,6 +336,157 @@ class VCenterNodeHostConnectionTests(unittest.TestCase):
         node.ensure_vm_host_connected("demo-vm")
 
 
+class _Connection:
+    """A connection of pyVmomi's pool, over which the server presented this certificate."""
+
+    def __init__(self, certificate: bytes) -> None:
+        self.sock = types.SimpleNamespace(
+            getpeercert=lambda binary_form: certificate, settimeout=lambda value: None, setsockopt=lambda *args: None
+        )
+
+
+class VCenterNodeThumbprintTests(unittest.TestCase):
+    MODULE = "python.srv.plugins.vcenter.vcenter"
+    SESSION = "AA:F4:C6:1D:DC:C5:E8:A2:DA:BE:DE:0F:3B:48:2C:D9:AE:A9:43:4D"  # SHA-1 of b"hello"
+
+    def _silent_peer(self) -> int:
+        """Accepts connections and never answers the TLS handshake."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        return listener.getsockname()[1]
+
+    def test_the_data_mover_gets_the_certificate_of_the_connection_the_session_logged_in_over(self) -> None:
+        stub = types.SimpleNamespace(pool=[(_Connection(b"hello"), 0)])
+        node = VCenterNode("vc.local", "administrator", "secret")
+        with patch(f"{self.MODULE}.SmartConnect", return_value=types.SimpleNamespace(_stub=stub)), patch(
+            f"{self.MODULE}.socket.create_connection"
+        ) as dialled:
+            node.connect()
+            dialled.reset_mock()
+
+            self.assertEqual(node.get_thumbprint(), self.SESSION)
+
+        # A connection of its own could reach someone else than the session did
+        dialled.assert_not_called()
+
+    def test_a_closed_connection_in_the_pool_does_not_fail_the_login(self) -> None:
+        closed = types.SimpleNamespace(sock=types.SimpleNamespace(getpeercert=MagicMock(side_effect=ValueError("closed"))))
+
+        self.assertEqual(_session_thumbprint(types.SimpleNamespace(pool=[(closed, 0)])), "")
+        self.assertEqual(
+            _session_thumbprint(types.SimpleNamespace(pool=[(closed, 0), (_Connection(b"hello"), 0)])), self.SESSION
+        )
+
+    def test_a_peer_that_stays_silent_ends_the_question_after_the_timeout(self) -> None:
+        node = VCenterNode("127.0.0.1", "administrator", "secret", port=self._silent_peer())
+        started = time.monotonic()
+
+        with patch(f"{self.MODULE}._connect_seconds", return_value=0.5), self.assertLogs(self.MODULE, "ERROR"):
+            self.assertEqual(node.get_thumbprint(), "")
+
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_certificate_read_on_its_own_connection_is_checked_as_the_sessions_is(self) -> None:
+        for verify_ssl in (True, False):
+            node = VCenterNode("vc.local", "administrator", "secret", verify_ssl=verify_ssl)
+            self.assertEqual(node._ssl_context().verify_mode, ssl.CERT_REQUIRED if verify_ssl else ssl.CERT_NONE)
+            self.assertEqual(node._ssl_context().check_hostname, verify_ssl)
+
+
+class _EndlessTask:
+    """A vCenter task that runs until it is cancelled, or on after that when it cannot be."""
+
+    def __init__(self, *, cancelable: bool = True, after_cancel: str = "error") -> None:
+        self.info = types.SimpleNamespace(
+            state=vim.TaskInfo.State.running,
+            descriptionId="VirtualMachine.reconfigure",
+            cancelable=cancelable,
+            error=types.SimpleNamespace(localizedMessage="The task was canceled by a user.", msg=""),
+            result="made",
+        )
+        self.after_cancel = after_cancel
+        self.cancelled = 0
+
+    def CancelTask(self) -> None:
+        self.cancelled += 1
+        self.info.state = self.after_cancel
+
+
+class _StopRequested(RuntimeError):
+    pass
+
+
+class VCenterNodeTaskLimitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.node = VCenterNode("vc.local", "administrator", "secret")
+        self.now = 1000.0
+        clock = patch("python.srv.plugins.vcenter.vcenter.time")
+        self.time = clock.start()
+        self.addCleanup(clock.stop)
+        self.time.monotonic.side_effect = lambda: self.now
+        self.time.sleep.side_effect = self._pass_time
+
+    def _pass_time(self, seconds: float) -> None:
+        self.now += seconds
+        self.assertLess(self.now, 1000 + 100 * 3600, "the wait did not end")
+
+    def _stop_after(self, seconds: float) -> None:
+        def check() -> None:
+            if self.now >= 1000 + seconds:
+                raise _StopRequested("Session stop requested")
+
+        self.node.stop_check = check
+
+    def test_a_task_that_never_ends_fails_by_name_at_the_limit(self) -> None:
+        with self.assertRaises(RuntimeError) as caught:
+            self.node._wait_for_task(_EndlessTask())
+
+        self.assertIn("VirtualMachine.reconfigure within 1 h", str(caught.exception))
+        self.assertAlmostEqual(self.now, 1000 + 3600, delta=2)
+
+    def test_a_task_that_moves_disk_data_gets_the_longer_limit(self) -> None:
+        with self.assertRaises(RuntimeError) as caught:
+            self.node._wait_for_task(_EndlessTask(), limit_seconds=disk_task_seconds())
+
+        self.assertIn("within 24 h", str(caught.exception))
+
+    def test_a_stop_cancels_the_task_and_ends_the_wait_within_seconds(self) -> None:
+        task = _EndlessTask()
+        self._stop_after(10)
+
+        with self.assertRaises(_StopRequested):
+            self.node._wait_for_task(task)
+
+        self.assertEqual(task.cancelled, 1)
+        self.assertLess(self.now, 1000 + 15)
+
+    def test_a_stop_does_not_wait_long_for_a_task_that_cannot_be_cancelled(self) -> None:
+        task = _EndlessTask(cancelable=False)
+        self._stop_after(10)
+
+        with self.assertRaises(_StopRequested):
+            self.node._wait_for_task(task)
+
+        self.assertEqual(task.cancelled, 0)
+        self.assertLess(self.now, 1000 + 35)
+
+    def test_a_task_that_succeeds_after_the_stop_is_returned_so_that_it_can_be_undone(self) -> None:
+        self._stop_after(10)
+
+        self.assertEqual(self.node._wait_for_task(_EndlessTask(after_cancel="success")), "made")
+
+    def test_steps_that_belong_together_are_not_interrupted(self) -> None:
+        task = _EndlessTask()
+        self._stop_after(0)
+        self.time.sleep.side_effect = lambda seconds: setattr(task.info, "state", "success")
+
+        with self.node._uninterrupted():
+            self.assertEqual(self.node._wait_for_task(task), "made")
+
+        self.assertEqual(task.cancelled, 0)
+        self.assertIsNotNone(self.node.stop_check)
+
+
 class VCenterNodeWaitForTaskTests(unittest.TestCase):
     def test_wait_for_task_prefers_localized_message(self) -> None:
         node = VCenterNode("vc.local", "administrator", "secret")
@@ -368,7 +525,7 @@ class VCenterNodeDestroyVmTests(unittest.TestCase):
         node.get_service_type = lambda: "VirtualCenter"  # type: ignore[method-assign]
         node._get_vm_by_moref = lambda vm_moref: fake_vm if vm_moref == "vm-101" else None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: (_ for _ in ()).throw(  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: (_ for _ in ()).throw(  # type: ignore[method-assign]
             RuntimeError("vCenter task failed: File not found")
         )
 
@@ -395,7 +552,7 @@ class VCenterNodeDestroyByMorefTests(unittest.TestCase):
         node.get_service_type = lambda: "VirtualCenter"  # type: ignore[method-assign]
         node._get_vm_by_moref = lambda vm_moref: None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: lookups.append(vm_name) or stranger  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: None  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: None  # type: ignore[method-assign]
 
         node.destroy_vm("existing-vm", vm_moref="vm-restore-001")
 
@@ -409,7 +566,7 @@ class VCenterNodeDestroyByMorefTests(unittest.TestCase):
         node.get_service_type = lambda: "VirtualCenter"  # type: ignore[method-assign]
         node._get_vm_by_moref = lambda vm_moref: None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: original if vm_name == "demo-vm" else None  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: None  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: None  # type: ignore[method-assign]
 
         node.destroy_vm("demo-vm")
 
@@ -422,7 +579,7 @@ class VCenterNodePowerOffVmTests(unittest.TestCase):
         fake_vm = _FakeVm(name="demo-vm", moid="vm-101", power_state="poweredOn")
         node._get_vm_by_moref = lambda vm_moref: fake_vm if vm_moref == "vm-101" else None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: None  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: None  # type: ignore[method-assign]
 
         result = node.power_off_vm("demo-vm", vm_moref="vm-101")
 
@@ -455,7 +612,7 @@ class VCenterNodeRenameVmTests(unittest.TestCase):
         fake_vm = _FakeVm(name="demo-vm-restoring-abc123", moid="vm-101")
         node._get_vm_by_moref = lambda vm_moref: fake_vm if vm_moref == "vm-101" else None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: None  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: None  # type: ignore[method-assign]
 
         result = node.rename_vm("demo-vm-restoring-abc123", "demo-vm", vm_moref="vm-101")
 
@@ -483,7 +640,7 @@ class VCenterNodeCbtTests(unittest.TestCase):
         )
 
         node._get_vm = lambda vm_name: fake_vm if vm_name == "demo-vm" else None  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: None  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: None  # type: ignore[method-assign]
 
         changed = node.ensure_cbt_enabled("demo-vm")
 
@@ -494,6 +651,30 @@ class VCenterNodeCbtTests(unittest.TestCase):
         keys = [getattr(item, "key", None) for item in (spec.extraConfig or [])]
         self.assertIn("ctkEnabled", keys)
         self.assertIn("scsi0:0.ctkEnabled", keys)
+
+    def test_each_change_tracking_key_names_the_controller_its_disk_is_on(self) -> None:
+        node = VCenterNode("vc.local", "administrator", "secret")
+        fake_vm = _FakeCbtVm(change_tracking_enabled=False, extra_config=[])
+        devices = fake_vm.config.hardware.device
+        devices.clear()
+        for key, controller, unit in (
+            (1000, vim.vm.device.ParaVirtualSCSIController(busNumber=0, sharedBus="noSharing"), 0),
+            (15000, vim.vm.device.VirtualAHCIController(busNumber=0), 1),
+            (31000, vim.vm.device.VirtualNVMEController(busNumber=1), 2),
+            (200, vim.vm.device.VirtualIDEController(busNumber=0), 1),
+        ):
+            controller.key = key
+            devices.extend([controller, _FakeDisk(key, unit)])
+        node._get_vm = lambda vm_name: fake_vm  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: None  # type: ignore[method-assign]
+
+        node.ensure_cbt_enabled("demo-vm")
+
+        keys = [option.key for option in fake_vm.reconfig_specs[0].extraConfig]
+        self.assertEqual(
+            keys,
+            ["ctkEnabled", "scsi0:0.ctkEnabled", "sata0:1.ctkEnabled", "nvme1:2.ctkEnabled", "ide0:1.ctkEnabled"],
+        )
 
     def test_ensure_cbt_enabled_is_noop_when_global_and_disk_flags_exist(self) -> None:
         node = VCenterNode("vc.local", "administrator", "secret")
@@ -506,7 +687,7 @@ class VCenterNodeCbtTests(unittest.TestCase):
         )
 
         node._get_vm = lambda vm_name: fake_vm if vm_name == "demo-vm" else None  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: None  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: None  # type: ignore[method-assign]
 
         changed = node.ensure_cbt_enabled("demo-vm")
 
@@ -561,7 +742,7 @@ class VCenterNodeCbtResetTests(unittest.TestCase):
         # snapshot both succeed.
         first_attempt = {"done": False}
 
-        def fake_wait_for_task(task: object) -> object:
+        def fake_wait_for_task(task: object, **_limits: object) -> object:
             if isinstance(task, _FakeSnapshotTask) and task.name.startswith("FullBackup_") and not first_attempt["done"]:
                 first_attempt["done"] = True
                 raise RuntimeError(_CBT_CORRUPTION_ERROR)
@@ -588,7 +769,7 @@ class VCenterNodeCbtResetTests(unittest.TestCase):
         node.remove_snapshot = lambda vm_name, snapshot_name: None  # type: ignore[method-assign]
         node.ensure_cbt_enabled = lambda vm_name: False  # type: ignore[method-assign]
 
-        def fake_wait_for_task(task: object) -> object:
+        def fake_wait_for_task(task: object, **_limits: object) -> object:
             if isinstance(task, _FakeSnapshotTask) and task.name.startswith("FullBackup_"):
                 raise RuntimeError(_CBT_CORRUPTION_ERROR)
             return None
@@ -624,7 +805,7 @@ class VCenterNodeSnapshotNameTests(unittest.TestCase):
         node.ensure_cbt_enabled = lambda vm_name: False  # type: ignore[method-assign]
         failed = {"done": False}
 
-        def fake_wait_for_task(task: object) -> object:
+        def fake_wait_for_task(task: object, **_limits: object) -> object:
             if isinstance(task, _FakeSnapshotTask) and task.name == "FullBackup_42" and not failed["done"]:
                 failed["done"] = True
                 raise RuntimeError(_CBT_CORRUPTION_ERROR)
@@ -639,7 +820,7 @@ class VCenterNodeSnapshotNameTests(unittest.TestCase):
         node = VCenterNode("vc.local", "administrator", "secret")
         fake_vm = _FakeSnapshotVm()
         node._get_vm = lambda vm_name: fake_vm  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: None  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: None  # type: ignore[method-assign]
 
         with patch("python.srv.plugins.vcenter.vcenter.time.time", return_value=1794386036.7):
             self.assertEqual(node.create_backup_snapshot("demo-vm"), "FullBackup_1794386036")
@@ -730,7 +911,7 @@ class VCenterNodeQuiesceTests(unittest.TestCase):
         node = VCenterNode("vc.local", "administrator", "secret")
         node._get_vm = lambda vm_name: vm if vm_name == "demo-vm" else None  # type: ignore[method-assign]
 
-        def wait(task: object) -> None:
+        def wait(task: object, **_limits) -> None:
             if fails and task.info.error is not None:
                 raise RuntimeError(_QUIESCE_FAULT_TEXT)
 
@@ -929,7 +1110,7 @@ class VCenterNodeFirmwareTests(unittest.TestCase):
         node._get_host = lambda host_name: host if host_name == "esx-01.local" else None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
         node._get_datacenter = lambda obj: datacenter  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: created_vm  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: created_vm  # type: ignore[method-assign]
 
         result = node.create_vm_shell(
             vm_name="demo-vm-restored",
@@ -971,7 +1152,7 @@ class VCenterNodeFirmwareTests(unittest.TestCase):
         node._get_host = lambda host_name: host  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
         node._get_datacenter = lambda obj: datacenter  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: created_vm  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: created_vm  # type: ignore[method-assign]
         return node, vm_folder, searched
 
     def _create(self, node: VCenterNode, disks: list[dict]) -> dict:
@@ -1015,7 +1196,7 @@ class VCenterNodeFirmwareTests(unittest.TestCase):
         node._get_host = lambda host_name: host if host_name == "esx-01.local" else None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
         node._get_datacenter = lambda obj: datacenter  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: created_vm  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: created_vm  # type: ignore[method-assign]
 
         result = node.create_vm_shell(
             vm_name="demo-vm-restored",
@@ -1043,7 +1224,7 @@ class VCenterNodeFirmwareTests(unittest.TestCase):
         node._get_host = lambda host_name: host if host_name == "esx-01.local" else None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
         node._get_datacenter = lambda obj: datacenter  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: created_vm  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: created_vm  # type: ignore[method-assign]
         node.destroy_vm = lambda vm_name, vm_moref=None: removed.append(  # type: ignore[method-assign]
             {"vm_name": vm_name, "vm_moref": vm_moref}
         )
@@ -1073,7 +1254,7 @@ class VCenterNodeFirmwareTests(unittest.TestCase):
         node._get_host = lambda host_name: host if host_name == "esx-01.local" else None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
         node._get_datacenter = lambda obj: datacenter  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: created_vm  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: created_vm  # type: ignore[method-assign]
         return node, vm_folder
 
     def _create_shell(self, node: VCenterNode, vm_name: str = "demo-vm-restored") -> dict[str, object]:
@@ -1132,7 +1313,7 @@ class VCenterNodeFirmwareTests(unittest.TestCase):
         node._get_host = lambda host_name: host if host_name == "esx-01.local" else None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
         node._get_datacenter = lambda obj: datacenter  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: created_vm  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: created_vm  # type: ignore[method-assign]
 
         result = node.create_vm_shell(
             vm_name="demo-vm-restored",
@@ -1160,7 +1341,7 @@ class VCenterNodeFirmwareTests(unittest.TestCase):
         node._get_host = lambda host_name: host if host_name == "esx-01.local" else None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
         node._get_datacenter = lambda obj: datacenter  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: created_vm  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: created_vm  # type: ignore[method-assign]
 
         result = node.create_vm_shell(
             vm_name="demo-vm-restored",
@@ -1187,7 +1368,7 @@ class VCenterNodeFirmwareTests(unittest.TestCase):
         node._get_host = lambda host_name: host if host_name == "esx-01.local" else None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
         node._get_datacenter = lambda obj: datacenter  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: created_vm  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: created_vm  # type: ignore[method-assign]
 
         result = node.create_vm_shell(
             vm_name="demo-vm-restored",
@@ -1215,7 +1396,7 @@ class VCenterNodeFirmwareTests(unittest.TestCase):
         node._get_host = lambda host_name: host if host_name == "esx-01.local" else None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
         node._get_datacenter = lambda obj: datacenter  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: created_vm  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: created_vm  # type: ignore[method-assign]
 
         result = node.create_vm_shell(
             vm_name="demo-vm-restored",
@@ -1242,7 +1423,7 @@ class VCenterNodeFirmwareTests(unittest.TestCase):
         node._get_host = lambda host_name: host if host_name == "esx-01.local" else None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
         node._get_datacenter = lambda obj: datacenter  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: created_vm  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: created_vm  # type: ignore[method-assign]
 
         result = node.create_vm_shell(
             vm_name="demo-vm-restored",
@@ -1876,7 +2057,7 @@ class VCenterNodeNetworkAdapterTests(unittest.TestCase):
         node._get_host = lambda host_name: host if host_name == "esx-01.local" else None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
         node._get_datacenter = lambda obj: datacenter  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: created_vm  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: created_vm  # type: ignore[method-assign]
         node._find_network = lambda datacenter, host, name: vim.Network("network-7") if name == "Prod" else None  # type: ignore[method-assign]
 
         with self.assertLogs("python.srv.plugins.vcenter.vcenter", level="WARNING"):
@@ -2144,7 +2325,7 @@ class RestoredDiskProvisioningTests(unittest.TestCase):
         node._get_host = lambda host_name: host if host_name == "esx-01.local" else None  # type: ignore[method-assign]
         node._get_vm = lambda vm_name: None  # type: ignore[method-assign]
         node._get_datacenter = lambda obj: datacenter  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: created_vm  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: created_vm  # type: ignore[method-assign]
 
         node.create_vm_shell(
             vm_name="demo-vm-restored",
@@ -2209,7 +2390,7 @@ class RestoredDiskProvisioningTests(unittest.TestCase):
 
         vm.ReconfigVM_Task = _reconfig  # type: ignore[attr-defined]
         node._get_vm = lambda vm_name: vm if vm_name == "demo-vm-restored" else None  # type: ignore[method-assign]
-        node._wait_for_task = lambda task: None  # type: ignore[method-assign]
+        node._wait_for_task = lambda task, **_limits: None  # type: ignore[method-assign]
 
         node.attach_existing_disk("demo-vm-restored", "[ds-01] demo-vm-restored/00-disk.vmdk", **kwargs)  # type: ignore[arg-type]
         return specs[0].deviceChange[0].device
@@ -2440,7 +2621,7 @@ class VCenterNodeConsolidationTests(unittest.TestCase):
         node = VCenterNode("vc.local", "administrator", "secret")
         pending = list(failures or [])
 
-        def wait(task: object) -> None:
+        def wait(task: object, **_limits) -> None:
             if pending:
                 raise pending.pop(0)
             vm.runtime.consolidationNeeded = vm.consolidate_calls < vm._clears_after

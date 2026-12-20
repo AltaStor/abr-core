@@ -10,7 +10,6 @@ import os
 import socket
 import ssl
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
@@ -54,13 +53,6 @@ def _presented_certificate(context: ssl.SSLContext, host: str, port: int, timeou
             return tls_sock.getpeercert(binary_form=True)
 
 
-def _fetch_fingerprint(host: str, port: int, timeout: float = 5.0) -> str:
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
-    return _spki_fingerprint(_presented_certificate(context, host, port, timeout))
-
-
 def _ca_verified_fingerprint(host: str, port: int, timeout: float = 5.0) -> str | None:
     try:
         return _spki_fingerprint(_presented_certificate(ssl.create_default_context(), host, port, timeout))
@@ -77,49 +69,55 @@ def _spki_fingerprint(der_cert: bytes) -> str:
     return hashlib.sha256(spki).hexdigest()
 
 
-def ensure_trusted(base_url: str) -> None:
-    parts = urlsplit(base_url)
-    if parts.scheme != "https" or not parts.hostname:
-        return
-
-    host = parts.hostname
-    port = parts.port or 443
+def check_server_key(host: str, port: int, der_cert: bytes | None) -> None:
+    """Compares the key of the certificate a connection to host:port presented with the one trusted for it, and
+    raises before anything is sent over that connection when they differ. The first key seen is trusted from then on."""
     key = f"{host}:{port}"
-
-    try:
-        fingerprint = _fetch_fingerprint(host, port)
-    except OSError:
-        return
-
-    known = _load_all()
-    stored = known.get(key)
-    if stored is None:
-        known[key] = fingerprint
-        _save_all(known)
-        return
-    
-    if stored != fingerprint:
-        if _ca_verified_fingerprint(host, port) == fingerprint:
-            logger.info(
-                "%s now presents a certificate that a CA this machine trusts issued for %s; trusting its new key.",
-                key,
-                host,
-            )
-            known[key] = fingerprint
-            _save_all(known)
-            return
+    if not der_cert:
         raise CliStructuredError(
-            code="tls_server_key_changed",
-            message=(
-                f"The public key presented by {key} does not match the one trusted on a previous "
-                f"connection. A routine certificate renewal alone would not cause this (the same key "
-                f"is reused across renewals, see python/srv/core/tls_bootstrap.py) -- this means the "
-                f"server's private key itself changed, which could be a legitimate key rotation, or "
-                f"traffic to it being intercepted. Refusing to connect.\n"
-                f"If the server now uses a certificate issued by your organisation's CA, add that CA to this "
-                f"machine's trusted certificates (or point SSL_CERT_FILE at it) and the CLI accepts the new "
-                f"certificate. Otherwise, if this change is expected, remove the \"{key}\" entry from "
-                f"{_trust_store_path()} to trust the new key."
-            ),
+            code="tls_server_key_unknown",
+            message=f"{key} presented no certificate, so its key cannot be checked. Refusing to connect.",
             exit_code=GENERAL_ERROR,
         )
+
+    fingerprint = _spki_fingerprint(der_cert)
+    known = _load_all()
+    stored = known.get(key)
+    if stored == fingerprint:
+        return
+
+    if stored is not None:
+        # The connection proved that the server holds this key, so a CA that vouches for the key on another
+        # connection vouches for this one as well.
+        if _ca_verified_fingerprint(host, port) != fingerprint:
+            raise CliStructuredError(
+                code="tls_server_key_changed",
+                message=(
+                    f"The public key presented by {key} does not match the one trusted on a previous "
+                    f"connection. A routine certificate renewal alone would not cause this (the same key "
+                    f"is reused across renewals, see python/srv/core/tls_bootstrap.py) -- this means the "
+                    f"server's private key itself changed, which could be a legitimate key rotation, or "
+                    f"traffic to it being intercepted. Refusing to connect.\n"
+                    f"If the server now uses a certificate issued by your organisation's CA, add that CA to this "
+                    f"machine's trusted certificates (or point SSL_CERT_FILE at it) and the CLI accepts the new "
+                    f"certificate. Otherwise, if this change is expected, remove the \"{key}\" entry from "
+                    f"{_trust_store_path()} to trust the new key."
+                ),
+                exit_code=GENERAL_ERROR,
+            )
+        logger.info(
+            "%s now presents a certificate that a CA this machine trusts issued for %s; trusting its new key.",
+            key,
+            host,
+        )
+
+    known[key] = fingerprint
+    try:
+        _save_all(known)
+    except OSError as exc:
+        # Raised as the CLI's own error: in the middle of a connection an OSError would pass for a lost one
+        raise CliStructuredError(
+            code="tls_trust_store_failed",
+            message=f"The public key of {key} could not be stored in {_trust_store_path()}: {exc}. Refusing to connect.",
+            exit_code=GENERAL_ERROR,
+        ) from exc
