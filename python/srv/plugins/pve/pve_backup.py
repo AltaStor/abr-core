@@ -35,11 +35,19 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from ...core.credential_encryption import decrypt_secret, is_encrypted
 from ...core.s3_diagnosis import CONNECTIVITY, CREDENTIALS, describe_s3_failure, without_create_hint
-from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV, TASKS, catalog_records
+from ...core.mongo_db_wrapper import (
+    BACKUPS,
+    HYPERVISORS,
+    REPOSITORIES,
+    RESOURCES_BY_HV,
+    TASKS,
+    catalog_records,
+    update_hypervisor_fields,
+)
 from ...core.server_defaults import env_int
 from ...core.share_accounts import hosts_account, missing_hosts_account
 from ...core.storage_tool import (
@@ -93,7 +101,9 @@ from ..vcenter.vcenter_backup import (
 )
 from .pve import PveError, PveNode, guest_config_smbios_uuid, restore_metadata, smbios_uuid, vm_disks
 from .pve_api import PveApiError, Upid, task_error, task_killed, task_succeeded
-from .setup import PveSetupError, ensure_package, package_path
+from .setup import SHARED_STORAGE
+from .setup import USER as PVE_USER
+from .setup import PveSetupError, ensure_package, package_path, storage_name
 from .node_helper import NodeHelperUnsupported, SecretsOffer
 from .ssh import NodeShell, SshError
 
@@ -146,13 +156,48 @@ def backup_name(key: str) -> str:
     return key
 
 
-def run_base(vmid: str) -> str:
-    """The name of a backup's run on its node: its files are <base>.json, .result.json and .log in /run/abr."""
-    return f"backup-{vmid}"
+def run_base(vmid: str, storage: str = SHARED_STORAGE) -> str:
+    """The name of a backup's run on its node: its files are <base>.json, .result.json and .stop in /run/abr. A server's
+    own storage adds its name, so that the runs of two servers never meet."""
+    return f"backup-{vmid}" if storage == SHARED_STORAGE else f"backup-{vmid}-{storage}"
 
 
-def run_file_path(vmid: str, suffix: str = "json") -> str:
-    return f"{RUN_FOLDER}/{run_base(vmid)}.{suffix}"
+def run_file_path(vmid: str, suffix: str = "json", storage: str = SHARED_STORAGE) -> str:
+    return f"{RUN_FOLDER}/{run_base(vmid, storage)}.{suffix}"
+
+
+_OWN_STORAGE_LOCKS: dict[str, threading.Lock] = {}
+_OWN_STORAGE_GUARD = threading.Lock()
+
+
+def own_storage(cluster: Any, shell: NodeShell, hypervisor_id: str) -> str:
+    """Moves an inventory that uses the shared storage to a storage of its own, through the node helper, and has the
+    catalog name it from then on; answers what to say about it, or nothing when there was nothing to do. A helper too
+    old to add it leaves the inventory on the shared storage."""
+    if cluster.access.storage != SHARED_STORAGE:
+        return ""
+    with _OWN_STORAGE_GUARD:
+        lock = _OWN_STORAGE_LOCKS.setdefault(hypervisor_id, threading.Lock())
+    with lock:
+        record = HYPERVISORS.get(hypervisor_id) or {}
+        metadata = dict(record.get("metadata") or {})
+        pve = dict(metadata.get("pve") or {})
+        name = str(pve.get("storage") or SHARED_STORAGE)
+        if name == SHARED_STORAGE:
+            name = storage_name(hypervisor_id)
+            try:
+                shell.helper.ensure_storage(name)
+            except NodeHelperUnsupported:
+                logger.info("The node helper on %s cannot add a storage; the shared one serves on", shell.address)
+                return ""
+            pve["storage"] = name
+            metadata["pve"] = pve
+            update_hypervisor_fields(hypervisor_id, {"metadata": metadata})
+        cluster.access.storage = name
+    return (
+        f"This server now backs up to its own storage {name}, not the shared {SHARED_STORAGE}: PVE keeps a VM's dirty "
+        "bitmaps per storage, so the first backup of each VM to it is a full"
+    )
 
 
 # ---- the repository as a node reaches it ---------------------------------------------------------------------------
@@ -334,6 +379,100 @@ def last_vzdump_task(hypervisor_id: str, vmid: str, exclude_task_id: str) -> str
         if newest is None or finished > newest[0]:
             newest = (finished, str(record.get("id") or ""))
     return newest[1] if newest else None
+
+
+def _pve_run(record: Mapping[str, Any]) -> dict[str, Any]:
+    result = record.get("result") if isinstance(record.get("result"), dict) else {}
+    return result.get("pve_run") if isinstance(result.get("pve_run"), dict) else {}
+
+
+def _listed_end(entry: Mapping[str, Any]) -> str:
+    """How a task of a node's task list stands, when that may have moved a VM's bitmaps on."""
+    status = str(entry.get("status") or "")
+    if status == "RUNNING" or not entry.get("endtime"):
+        return "still runs"
+    return "ended OK" if status == "OK" or status.startswith("WARNINGS") else ""
+
+
+def unseen_runs(
+    api: Any, hypervisor_id: str, vmid: str, chained: str, exclude_task_id: str, node: str, token_user: str = ""
+) -> list[str]:
+    """vzdump runs of the VM since the run its chain rests on that may have moved its bitmaps on unknown to this server.
+
+    These are the runs it recorded without seeing them end, as when following the task failed, that ended OK, still
+    run, or are no longer in PVE's history; and successful runs of an AltaStor token that it never recorded, of
+    token_user alone when given, as for a server whose storage, and so whose bitmaps, are its own. Each is named by its
+    UPID and how it stands. A chain whose own run was not recorded has nothing to compare with.
+    """
+    chained_run: dict[str, Any] = {}
+    runs: dict[str, dict[str, Any]] = {}
+    own: set[str] = set()
+    for record in catalog_records(TASKS):
+        run = _pve_run(record)
+        if str(record.get("hypervisor_id") or "") != hypervisor_id or str(run.get("vmid") or "") != vmid:
+            continue
+        if str(record.get("id") or "") == chained:
+            chained_run = run
+        elif str(record.get("id") or "") == exclude_task_id:
+            own.add(str(run.get("upid") or ""))
+        elif run.get("upid"):
+            runs[str(run["upid"])] = run
+    try:
+        since = Upid.parse(str(chained_run.get("upid") or "")).starttime
+    except ValueError:
+        return []
+
+    def after_chain(upid: str) -> bool:
+        try:
+            return upid != chained_run.get("upid") and upid not in own and Upid.parse(upid).starttime >= since
+        except ValueError:
+            return False
+
+    found: dict[str, str] = {}
+    listed: set[str] = set()
+    for name in dict.fromkeys(item for item in (node, str(chained_run.get("node") or "")) if item):
+        for entry in api.tasks(name, vmid=vmid, typefilter="vzdump", since=since, source="all", limit=500):
+            upid = str(entry.get("upid") or "")
+            listed.add(upid)
+            run = runs.get(upid)
+            if not after_chain(upid) or (run is not None and "vzdump_ok" in run):
+                continue
+            user = Upid.parse(upid).user
+            if run is None and (user != token_user if token_user else not user.startswith(f"{PVE_USER}!")):
+                continue
+            how = _listed_end(entry)
+            if how:
+                found[upid] = how if run is not None else f"{how}, a run this server did not start"
+    for upid, run in runs.items():
+        if "vzdump_ok" in run or upid in listed or not after_chain(upid):
+            continue
+        try:
+            status = api.task_status(upid)
+        except PveApiError as exc:
+            found[upid] = f"PVE no longer tells how it ended: {exc}"
+            continue
+        if status.get("status") == "running":
+            found[upid] = "still runs"
+        elif task_succeeded(status):
+            found[upid] = "ended OK"
+    return [f"{upid} ({how})" for upid, how in found.items()]
+
+
+def running_vzdump(api: Any, node: str, vmid: str, token_user: str = "") -> str:
+    """An AltaStor vzdump task of the VM that runs on the node, of token_user alone when given: one a session lost, or
+    on the shared storage another backup server's. Its run files have the names a new run's would get."""
+    for entry in api.tasks(node, vmid=vmid, typefilter="vzdump", source="active"):
+        try:
+            upid = Upid.parse(str(entry.get("upid") or ""))
+        except ValueError:
+            continue
+        if (
+            str(entry.get("status") or "") == "RUNNING"
+            and (upid.type, upid.id) == ("vzdump", vmid)
+            and (upid.user == token_user if token_user else upid.user.startswith(f"{PVE_USER}!"))
+        ):
+            return upid.text
+    return ""
 
 
 def disk_bitmaps(disks: list[dict[str, Any]], previous: dict[str, Any] | None, incremental: bool) -> dict[str, str]:
@@ -926,6 +1065,10 @@ PROVIDER_STOP_SECONDS = 300.0
 FREEZE_STOP_SECONDS = 3900.0
 
 _GLOBAL_LOCK_WAIT = "trying to get global lock - waiting"
+# What vzdump says when it waited for its lock per node until lockwait ran out.
+_LOCK_TIMEOUT = "can't acquire lock '/var/run/vzdump.lock'"
+# vzdump gives up waiting for its lock this long before the run file expires.
+LOCK_WAIT_MARGIN_MINUTES = 5
 _STARTED_ON_VM = "Starting Backup of VM"
 
 
@@ -953,8 +1096,10 @@ class TaskStop:
         emit: Callable[..., None],
         progress: Callable[[], int] = lambda: 50,
         clock: Callable[[], float] = time.monotonic,
+        storage: str = SHARED_STORAGE,
     ) -> None:
         self.api = api
+        self.storage = storage
         self.shell = shell
         self.upid = upid
         self.vmid = vmid
@@ -999,9 +1144,15 @@ class TaskStop:
             return self._kill(f"the provider had not ended the backup {int(waited)} s after it was asked to")
         return False
 
+    def ask_provider(self) -> bool:
+        """Asks the provider to end the backup at its next step, once; answers whether it could be asked."""
+        if not self.provider_asked:
+            self.provider_asked = self._ask_provider()
+        return self.provider_asked
+
     def _ask_provider(self) -> bool:
         try:
-            self.shell.helper.stop_run(run_base(self.vmid), self.run_id)
+            self.shell.helper.stop_run(run_base(self.vmid, self.storage), self.run_id)
         except (SshError, OSError) as exc:
             logger.warning("Could not ask the provider on %s to stop run %s: %s", self.shell.address, self.run_id, exc)
             return False
@@ -1019,12 +1170,28 @@ class TaskStop:
         return True
 
 
-def clean_backup(shell: NodeShell, node: str, vmid: str, freeze: bool, emit: Callable[..., None]) -> str:
+def _lost_run(run_state: dict[str, Any], task_stop: TaskStop, progress_callback: ProgressCallback) -> str:
+    """Following the vzdump task failed while it may still run. The provider is asked to end it at its next step, and
+    the run is recorded with its end unknown: the next backup of the VM asks PVE how it ended before it uses the
+    bitmaps, which a run that ended well moved on. Answers what to say about it."""
+    run_state.update({"outcome": "unknown", "lost_at": utc_now()})
+    _record_run(progress_callback, run_state)
+    asked = task_stop.ask_provider()
+    return (
+        f"vzdump task {run_state['upid']} may still run on node {run_state['node']}: "
+        + ("the provider was asked to end it" if asked else "the provider could not be asked to end it")
+        + "; the next backup of the VM checks how it ended before it uses the dirty bitmaps"
+    )
+
+
+def clean_backup(
+    shell: NodeShell, node: str, vmid: str, freeze: bool, emit: Callable[..., None], storage: str = SHARED_STORAGE
+) -> str:
     """Has the node helper repair what a vzdump task that ended without its clean-up left on its VM: the lock backup,
     the snapshot access and fleecing images, a VM started for the backup, and with freeze the guest's frozen file
     systems. Returns what is still left, with the commands that clear it, or an empty text."""
     try:
-        answer = shell.helper.clean_backup(run_base(vmid), freeze=freeze)
+        answer = shell.helper.clean_backup(run_base(vmid, storage), freeze=freeze)
     except (SshError, OSError) as exc:
         logger.warning("Could not repair what the vzdump task left on VM %s on %s: %s", vmid, shell.address, exc)
         return (
@@ -1039,15 +1206,15 @@ def clean_backup(shell: NodeShell, node: str, vmid: str, freeze: bool, emit: Cal
     return f"On node {node}, what the vzdump task left on VM {vmid} stays: " + "; ".join(left) if left else ""
 
 
-def _remove_run_files(shell: NodeShell, vmid: str) -> None:
+def _remove_run_files(shell: NodeShell, vmid: str, storage: str = SHARED_STORAGE) -> None:
     try:
-        shell.helper.remove_run(run_base(vmid))
+        shell.helper.remove_run(run_base(vmid, storage))
     except (SshError, OSError) as exc:
-        logger.warning("Could not remove the run files of %s on %s: %s", run_base(vmid), shell.address, exc)
+        logger.warning("Could not remove the run files of %s on %s: %s", run_base(vmid, storage), shell.address, exc)
 
 
-def _read_result(shell: NodeShell, vmid: str, run_id: str) -> dict[str, Any] | None:
-    data = shell.helper.get_result(f"{run_base(vmid)}.result.json")
+def _read_result(shell: NodeShell, vmid: str, run_id: str, storage: str = SHARED_STORAGE) -> dict[str, Any] | None:
+    data = shell.helper.get_result(f"{run_base(vmid, storage)}.result.json")
     if not data:
         return None
     try:
@@ -1155,6 +1322,36 @@ def _repeats(line: str, reason: str) -> bool:
     device, _, said = line.partition(": ")
     named = _FAILED_DRIVES.search(reason)
     return bool(said) and named is not None and named.group(1).split() == [device] and said in reason
+
+
+def lock_wait_minutes() -> int:
+    """How long vzdump waits for another backup that holds the node's lock: the run file's life less a margin, so that
+    a long wait ends with vzdump's own timeout, which says why, before the provider refuses the expired run file."""
+    life = env_int("ALTASTOR_PVE_RUN_FILE_MINUTES")
+    return max(1, life - min(LOCK_WAIT_MARGIN_MINUTES, life // 2))
+
+
+def lock_holders(api: Any, node: str, upid: str) -> list[str]:
+    """The other vzdump tasks that run on the node, one of which holds its lock, each by its UPID and user."""
+    holders = []
+    for entry in api.tasks(node, typefilter="vzdump", source="active"):
+        other = str(entry.get("upid") or "")
+        if not other or other == upid or str(entry.get("status") or "") != "RUNNING":
+            continue
+        try:
+            holders.append(f"{other} of {Upid.parse(other).user}")
+        except ValueError:
+            holders.append(other)
+    return holders
+
+
+def lock_timeout_message(vmid: str, node: str, holders: list[str]) -> str:
+    held = f"vzdump task {', '.join(holders)}" if holders else "another backup"
+    return (
+        f"vzdump of VM {vmid} on node {node} waited {lock_wait_minutes()} minutes for the node's backup lock, which "
+        f"{held} held, and gave up: Proxmox VE allows one VM backup at a time on a node. Back the VM up again once "
+        "that backup has ended; the job's retries do so"
+    )
 
 
 def _failure(vmid: str, node: str, status: dict[str, Any], result: dict[str, Any] | None, errors: list[str]) -> str:
@@ -1303,7 +1500,8 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
         return stop["requested"] or cancel_requested(task_id)
 
     try:
-        with PveNode.from_record(hypervisor) as cluster:
+        hypervisor_id = str(hypervisor.get("id") or "")
+        with PveNode.from_record(hypervisor, reload=lambda: HYPERVISORS.get(hypervisor_id)) as cluster:
             if unrecorded:
                 resumed = _find_unrecorded(cluster, earlier_run, vmid, task_id, emit)
                 if resumed is None:
@@ -1357,7 +1555,9 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                 secrets["key"] = encryption_key
             shell = cluster.shell(node)
             lock = _node_lock(str(hypervisor.get("id")), node)
-            waiting = f"Waiting for another backup on node {node} to end: vzdump runs one at a time on a node"
+            waiting = (
+                f"Waiting for another backup on node {node} to end: Proxmox VE allows one VM backup at a time on a node"
+            )
             if not _acquire_node(lock, stopped, lambda: emit("prepare", 8, waiting)):
                 raise TaskStopRequested("Session stop requested")
             try:
@@ -1383,15 +1583,19 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                         progress_callback=progress_callback,
                     )
                     log_start = 0
+                    run_storage = cluster.access.storage
                 else:
                     upid, run_id = str(resumed["upid"]), str(resumed.get("run_id") or task_id)
                     log_start = int(resumed.get("log_lines") or 0)
+                    # A run abr-core recorded before servers had storages of their own ran on the shared one.
+                    run_storage = str(resumed.get("storage") or SHARED_STORAGE)
                     emit("prepare", 15, f"Following vzdump task {upid} on node {node} again after the server restarted")
                 run_state: dict[str, Any] = {
                     "upid": upid,
                     "node": node,
                     "vmid": vmid,
                     "run_id": run_id,
+                    "storage": run_storage,
                     "started_at": str((resumed or {}).get("started_at") or utc_now()),
                     "power_state": str((resumed or {}).get("power_state") or located.get("status") or ""),
                 }
@@ -1409,7 +1613,7 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                 quiesce: dict[str, Any] = dict((resumed or {}).get("quiesce") or {})
                 if known:
                     run_state["quiesce"] = quiesce
-                task_stop = TaskStop(cluster.api, shell, upid, vmid, run_id, emit, log.progress)
+                task_stop = TaskStop(cluster.api, shell, upid, vmid, run_id, emit, log.progress, storage=run_storage)
                 # A task followed again after a restart has started on the VM: its early lines are behind.
                 task_stop.started = log_start > 0
 
@@ -1426,9 +1630,13 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                             {**run_state, **({"quiesce": dict(quiesce)} if known else {}), "log_lines": log.lines},
                         )
 
-                status = cluster.api.wait_task(
-                    upid, on_log=on_line, on_poll=log.tick, should_stop=stopped, stop=task_stop, log_start=log_start
-                )
+                try:
+                    status = cluster.api.wait_task(
+                        upid, on_log=on_line, on_poll=log.tick, should_stop=stopped, stop=task_stop, log_start=log_start
+                    )
+                except Exception:
+                    left_on_node = _lost_run(run_state, task_stop, progress_callback)
+                    raise
                 run_state.update(
                     {"finished_at": utc_now(), "vzdump_ok": task_succeeded(status), "log_lines": log.lines}
                 )
@@ -1437,7 +1645,7 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                 # task that never started on the VM did not lock it: a lock there is another backup's.
                 if (task_stop.killed or task_killed(status)) and task_stop.started:
                     froze = quiesce.get("freeze") == "issued" or not known
-                    left_on_node = clean_backup(shell, node, vmid, froze, emit)
+                    left_on_node = clean_backup(shell, node, vmid, froze, emit, run_storage)
             finally:
                 if offer is not None:
                     offer.close()
@@ -1445,7 +1653,7 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
             # The result file stays on the node until the session is registered or discarded: a server that stops
             # in between reads it again when it follows the task once more.
             try:
-                result = _read_result(shell, vmid, run_id)
+                result = _read_result(shell, vmid, run_id, run_storage)
                 for warning in [] if stopped() else disks_stopped_by_another(result):
                     emit(
                         "transfer",
@@ -1486,9 +1694,10 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                     quiesce=dict(run_state["quiesce"]) if isinstance(run_state.get("quiesce"), dict) else None,
                     power_state=str(run_state.get("power_state") or ""),
                     share=str((run_repository.get("smb") or {}).get("share") or ""),
+                    storage=run_storage,
                 )
             finally:
-                _remove_run_files(shell, vmid)
+                _remove_run_files(shell, vmid, run_storage)
 
         if errors and not stopped():
             emit(
@@ -1578,6 +1787,7 @@ def _register(
     quiesce: dict[str, Any] | None = None,
     power_state: str = "",
     share: str = "",
+    storage: str = SHARED_STORAGE,
 ) -> dict[str, Any]:
     """Writes the manifest of a run that succeeded and returns what the session result reports of it.
 
@@ -1587,6 +1797,13 @@ def _register(
         if stopped():
             raise TaskStopRequested("Session stop requested")
         message = _failure(vmid, node, status, result, errors)
+        if _LOCK_TIMEOUT in message:
+            try:
+                holders = lock_holders(cluster.api, node, upid)
+            except PveApiError as exc:
+                logger.warning("Could not list the vzdump tasks of node %s: %s", node, exc)
+                holders = []
+            raise PveBackupError(lock_timeout_message(vmid, node, holders))
         message = lost_share_message(node, share, message) or lost_s3_message(node, repository, message) or message
         # In lock mode a refused share often shows only as a mount or write error: find the cause as the host.
         problem = session_lock.host_access_problem(repository, task_root)
@@ -1639,6 +1856,7 @@ def _register(
         "task_id": str(task.get("id") or ""),
         "upid": upid,
         "node": node,
+        "storage": storage,
         "archive": result.get("archive"),
         "provider_version": result.get("provider_version"),
         "config_digest": str(config.get("digest") or ""),
@@ -1981,6 +2199,18 @@ def _start(
         f"{version}",
     )
 
+    moved = own_storage(cluster, shell, str(task.get("hypervisor_id") or ""))
+    if moved:
+        emit("prepare", 10, moved)
+    own_user = "" if cluster.access.storage == SHARED_STORAGE else cluster.access.token_id
+    other = running_vzdump(cluster.api, node, vmid, own_user)
+    if other:
+        raise PveBackupError(
+            f"vzdump task {other} of VM {vm_name} ({vmid}) still runs on node {node}: a run a session of this server "
+            "lost, or another backup server's. Its run files have the names this backup's would get, so back the VM "
+            "up again once it has ended"
+        )
+
     # PVE keeps no dirty bitmap for a VM that is not running: vzdump runs it only for the backup.
     running = str(located.get("status") or "") != "stopped"
     if incremental and previous is not None and running:
@@ -1988,7 +2218,17 @@ def _start(
         previous_pve = previous.get("pve") if isinstance(previous.get("pve"), dict) else {}
         chained = str(previous_pve.get("task_id") or previous.get("task_id") or "")
         last = last_vzdump_task(str(task.get("hypervisor_id") or ""), vmid, task_id)
-        if chained and last and last != chained:
+        # A point made before servers had storages of their own went to the shared one.
+        chained_storage = str(previous_pve.get("storage") or SHARED_STORAGE)
+        if chained and chained_storage != cluster.access.storage:
+            incremental = False
+            emit(
+                "prepare",
+                11,
+                f"The previous backup of {vm_name} went to the storage {chained_storage}, and PVE keeps a VM's dirty "
+                f"bitmaps per storage: this first backup to {cluster.access.storage} is a full",
+            )
+        elif chained and last and last != chained:
             incremental = False
             emit(
                 "prepare",
@@ -1997,6 +2237,26 @@ def _start(
                 "every disk is backed up in full",
                 log_level="warn",
             )
+        elif chained:
+            try:
+                unseen = unseen_runs(
+                    cluster.api, str(task.get("hypervisor_id") or ""), vmid, chained, task_id, node, own_user
+                )
+                why = (
+                    f"may have moved on with vzdump runs this server did not see end: {'; '.join(unseen)}"
+                    if unseen
+                    else ""
+                )
+            except PveApiError as exc:
+                why = f"could not be checked against the vzdump runs of the VM since this chain's last one: {exc}"
+            if why:
+                incremental = False
+                emit(
+                    "prepare",
+                    11,
+                    f"The dirty bitmaps of VM {vm_name} {why}. So every disk is backed up in full",
+                    log_level="warn",
+                )
     elif incremental and previous is None:
         emit("prepare", 11, f"No earlier backup of {vm_name} to chain onto; taking a full backup")
     bitmaps = disk_bitmaps(disks, previous if incremental else None, incremental and running)
@@ -2057,8 +2317,8 @@ def _start(
     offered = run.pop("secrets", None) or {}
     if not offered:
         run["secrets"] = {}
-    base = run_base(vmid)
-    _remove_run_files(shell, vmid)
+    base = run_base(vmid, cluster.access.storage)
+    _remove_run_files(shell, vmid, cluster.access.storage)
     shell.helper.put_run(f"{base}.json", json.dumps(run, indent=2))
     offer = shell.helper.offer_secrets(base, offered) if offered else None
     _record_run(
@@ -2068,6 +2328,7 @@ def _start(
             "node": node,
             "vmid": vmid,
             "run_id": task_id,
+            "storage": cluster.access.storage,
             "prepared_at": time.time(),
             "power_state": str(located.get("status") or ""),
         },
@@ -2080,6 +2341,7 @@ def _start(
             mode="snapshot",
             remove=False,
             fleecing=f"enabled=1,storage={fleecing}",
+            lockwait=lock_wait_minutes(),
             **{"notification-mode": "legacy-sendmail"},
         )
     except BaseException:

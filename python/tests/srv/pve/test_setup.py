@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import socket
 import tempfile
@@ -144,14 +145,14 @@ class FakeCluster:
             text = ""
         elif words[:3] == ["pvesh", "get", "/storage"]:
             text = json.dumps([{"storage": name, **options} for name, options in self.storages.items()])
-        elif words[:3] == ["pvesm", "remove", "abr"]:
-            self.storages.pop("abr")
+        elif words[:2] == ["pvesm", "remove"]:
+            self.storages.pop(words[2])
             text = ""
         elif words[:2] == ["pvesm", "add"]:
             self.storages[words[3]] = {"type": words[2], "content": words[5], "prune-backups": words[7]}
             text = ""
-        elif words[:3] == ["pvesm", "set", "abr"]:
-            options = self.storages["abr"]
+        elif words[:2] == ["pvesm", "set"]:
+            options = self.storages[words[2]]
             for flag, value in zip(words[3::2], words[4::2]):
                 if flag == "--content":
                     options["content"] = value
@@ -227,6 +228,12 @@ class FakeCluster:
                 },
                 "host_keys": key_line(self.node.host_keys[0]) + " root@node1\n",
             }
+        elif command == "ensure-storage":
+            added = arguments[0] not in self.storages
+            self.storages.setdefault(arguments[0], {"type": "abr", "content": "backup", "prune-backups": "keep-all=1"})
+            answer = {"storage": arguments[0], "added": added}
+        elif command == "remove-storage":
+            answer = {"removed": self.storages.pop(arguments[0], None) is not None}
         elif command == "remove-token":
             name = token_name(arguments[0])
             answer = {"removed": self.tokens.pop(name, None) is not None}
@@ -306,8 +313,9 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(self.cluster.acl, [("/", "abr@pve", "AltaStorBackup")])
         self.assertEqual(self.cluster.installed, "0.2.0")
         self.assertEqual(
-            self.cluster.storages["abr"], {"type": "abr", "content": "backup", "prune-backups": "keep-all=1"}
+            self.cluster.storages, {"abr-inv12345678": {"type": "abr", "content": "backup", "prune-backups": "keep-all=1"}}
         )
+        self.assertEqual(pve["storage"], "abr-inv12345678")
         self.assertEqual(pve["package_versions"], {"node1": "0.2.0", "node2": "0.2.0"})
         self.assertEqual([node["host_keys"] for node in pve["nodes"]], [[key_line(self.node.host_keys[0])]] * 2)
         self.assertEqual(len(pve["certificates"]), 1)
@@ -315,7 +323,7 @@ class SetupTests(unittest.TestCase):
             FakeApi.calls,
             [
                 ("/version", "abr@pve!altastor-inv12345678", "-"),
-                ("/nodes/node1/storage/abr/status", "abr@pve!altastor-inv12345678", "secret-1"),
+                ("/nodes/node1/storage/abr-inv12345678/status", "abr@pve!altastor-inv12345678", "secret-1"),
             ],
         )
         self.assertEqual(list((self.root / "var/tmp").iterdir()), [])
@@ -328,15 +336,15 @@ class SetupTests(unittest.TestCase):
 
     def test_setting_up_again_keeps_the_key_and_pins_and_replaces_the_token(self):
         first, _ = self.set_up()
-        self.cluster.storages["abr"]["nodes"] = "node1"
+        self.cluster.storages["abr-inv12345678"]["nodes"] = "node1"
         again, messages = self.set_up(previous=first["pve"])
         self.assertEqual(again["pve"]["ssh_key"], first["pve"]["ssh_key"])
         self.assertEqual(again["token"], "secret-2")
         self.assertEqual(list(self.cluster.tokens), ["altastor-inv12345678"])
         self.assertEqual(self.cluster.authorized_keys().count("altastor-inventory:inv-1234-5678"), 1)
         self.assertEqual(self.cluster.acl, [("/", "abr@pve", "AltaStorBackup")] * 2)
-        self.assertNotIn("nodes", self.cluster.storages["abr"])
-        self.assertIn("Changed: the abr storage is available on every node", messages)
+        self.assertNotIn("nodes", self.cluster.storages["abr-inv12345678"])
+        self.assertIn("Changed: the abr-inv12345678 storage is available on every node", messages)
         self.assertFalse([message for message in messages if message.startswith("Installing")])
 
     def test_an_older_pve_is_refused_before_anything_changes(self):
@@ -618,10 +626,20 @@ class SetupTests(unittest.TestCase):
 
         self.assertEqual(self.cluster.tokens, tokens)
 
-    def test_a_storage_of_another_type_named_abr_is_refused(self):
-        self.cluster.storages["abr"] = {"type": "dir", "content": "backup"}
-        with self.assertRaisesRegex(PveSetupError, "has a storage named abr of type dir"):
+    def test_a_storage_of_another_type_with_the_servers_name_is_refused(self):
+        self.cluster.storages["abr-inv12345678"] = {"type": "dir", "content": "backup"}
+        with self.assertRaisesRegex(PveSetupError, "has a storage named abr-inv12345678 of type dir"):
             self.set_up()
+
+    def test_a_setup_leaves_the_shared_storage_of_earlier_servers_as_it_is(self):
+        self.cluster.storages["abr"] = {"type": "abr", "content": "backup", "nodes": "node1"}
+        result, _ = self.set_up()
+        self.assertEqual(self.cluster.storages["abr"], {"type": "abr", "content": "backup", "nodes": "node1"})
+        self.assertEqual(result["pve"]["storage"], "abr-inv12345678")
+
+    def test_each_server_has_a_storage_named_after_its_inventory(self):
+        self.assertEqual(setup.storage_name("inv-1234-5678"), "abr-inv12345678")
+        self.assertEqual(setup.storage_name("6C108B86-6283-408d"), "abr-6c108b866283")
 
     def test_a_node_with_the_package_and_no_package_here_is_enough(self):
         self.cluster.installed = "0.3.0"
@@ -647,10 +665,12 @@ class SetupTests(unittest.TestCase):
             private_key=result["pve"]["ssh_key"],
             host_keys=result["pve"]["nodes"][0]["host_keys"],
         ) as shell:
-            removed = tear_down(shell, "inv-1234-5678")
+            removed = tear_down(shell, "inv-1234-5678", result["pve"]["storage"])
         self.assertEqual(
-            removed, ["API token abr@pve!altastor-inv12345678", "SSH key in /etc/pve/priv/authorized_keys"]
+            removed,
+            ["storage abr-inv12345678", "API token abr@pve!altastor-inv12345678", "SSH key in /etc/pve/priv/authorized_keys"],
         )
+        self.assertEqual(self.cluster.storages, {})
         self.assertEqual(list(self.cluster.tokens), ["altastor-other"])
         self.assertEqual(self.cluster.authorized_keys(), ROOT_KEYS)
 
@@ -880,6 +900,23 @@ class ApiPortTests(unittest.TestCase):
             setup._api_problem("fd00::5", 8006)
 
         self.assertEqual(get.call_args.args[0], "https://[fd00::5]:8006/api2/json/version")
+
+
+class HelperFromPackageTests(unittest.TestCase):
+    def test_the_helper_is_taken_out_of_a_package_file_once_until_the_file_changes(self):
+        from python.srv.plugins.pve import node_helper
+
+        package = Path(self.enterContext(tempfile.TemporaryDirectory())) / "abr-pve-backup_0.2.0_amd64.deb"
+        make_package(package, "0.2.0")
+        with patch.object(node_helper, "_helper_in", wraps=node_helper._helper_in) as reads:
+            first = helper_from_package(package)
+            self.assertEqual(helper_from_package(package), first)
+            self.assertEqual(reads.call_count, 1)
+            make_package(package, "0.2.1")
+            later = package.stat().st_mtime_ns + 1_000_000_000
+            os.utime(package, ns=(later, later))
+            self.assertEqual(helper_version(helper_from_package(package)), "0.2.1")
+            self.assertEqual(reads.call_count, 2)
 
 
 class HelperMismatchTests(unittest.TestCase):

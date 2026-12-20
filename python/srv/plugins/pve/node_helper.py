@@ -22,6 +22,7 @@ import json
 import lzma
 import re
 import tarfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -118,7 +119,27 @@ def apt_failure(text: str) -> AptError | None:
     return AptError(kind, "; ".join(cause[:_APT_CAUSE_LINES]) + (f"; and {more} more like these" if more > 0 else ""))
 
 
+# The helper of the package file last asked for, by the file's path, modification time and size.
+_FROM_PACKAGE: dict[tuple[str, int, int], bytes] = {}
+_FROM_PACKAGE_LOCK = threading.Lock()
+
+
 def helper_from_package(package: Path) -> bytes:
+    """The helper inside an abr-pve-backup package, taken out once per package file: every backup and restore asks
+    for it, and its xz archive takes about 0.1 s to unpack."""
+    stat = package.stat()
+    key = (str(package.resolve()), stat.st_mtime_ns, stat.st_size)
+    with _FROM_PACKAGE_LOCK:
+        if key in _FROM_PACKAGE:
+            return _FROM_PACKAGE[key]
+    text = _helper_in(package)
+    with _FROM_PACKAGE_LOCK:
+        _FROM_PACKAGE.clear()
+        _FROM_PACKAGE[key] = text
+    return text
+
+
+def _helper_in(package: Path) -> bytes:
     """The helper inside an abr-pve-backup package: a Debian package is an ar archive whose data.tar.xz holds it."""
     data = package.read_bytes()
     if not data.startswith(b"!<arch>\n"):
@@ -393,6 +414,26 @@ class NodeHelper:
         if result.status != 0:
             raise self.failure("collect-config", result)
         return result.error_text
+
+    def ensure_storage(self, name: str) -> bool:
+        """Adds a backup server's own storage of type abr when the cluster lacks it; answers whether it added it."""
+        return bool(self._storage_answer("ensure-storage", name).get("added"))
+
+    def remove_storage(self, name: str) -> bool:
+        """Removes a backup server's own storage; answers whether the cluster had it."""
+        return bool(self._storage_answer("remove-storage", name).get("removed"))
+
+    def _storage_answer(self, command: str, name: str) -> dict[str, Any]:
+        result = self.call(command, name, check=False)
+        if result.status == 2 and f"unknown command {command}" in result.error_text:
+            raise NodeHelperUnsupported(f"The node helper on {self.address} is too old to {command.split('-')[0]} a storage")
+        if result.status != 0:
+            raise self.failure(command, result)
+        try:
+            answer = json.loads(result.text or "null")
+        except ValueError as exc:
+            raise NodeHelperError(f"The node helper on {self.address} answered {command} with {result.text[:200]!r}") from exc
+        return answer if isinstance(answer, dict) else {}
 
     def remove_token(self, inventory_id: str) -> bool:
         return bool(self.answer("remove-token", inventory_id).get("removed"))

@@ -81,12 +81,13 @@ from .pve_backup import (
     drive_device,
     find_started_task,
     node_repository,
+    own_storage,
     repository_access_cause,
     repository_name,
     repository_problem,
     s3_refusal,
 )
-from .setup import PveSetupError, ensure_package, package_path
+from .setup import SHARED_STORAGE, PveSetupError, ensure_package, package_path
 from .ssh import NodeShell, SshError
 
 logger = logging.getLogger(__name__)
@@ -122,14 +123,14 @@ def archive_name(vmid: str, ctime: int) -> str:
     return f"backup/{vmid}/qemu-{ctime}"
 
 
-def run_base(vmid: str, ctime: int) -> str:
+def run_base(vmid: str, ctime: int, storage: str = SHARED_STORAGE) -> str:
     """The name of a restore's run on its node, after the restore point: its files are <base>.json and .result.json in
-    /run/abr."""
-    return f"restore-{vmid}-{ctime}"
+    /run/abr. A server's own storage adds its name, so that the runs of two servers never meet."""
+    return f"restore-{vmid}-{ctime}" if storage == SHARED_STORAGE else f"restore-{vmid}-{ctime}-{storage}"
 
 
-def run_file_path(vmid: str, ctime: int, suffix: str = "json") -> str:
-    return f"{RUN_FOLDER}/{run_base(vmid, ctime)}.{suffix}"
+def run_file_path(vmid: str, ctime: int, suffix: str = "json", storage: str = SHARED_STORAGE) -> str:
+    return f"{RUN_FOLDER}/{run_base(vmid, ctime, storage)}.{suffix}"
 
 
 def point_ctime(point: Mapping[str, Any]) -> int:
@@ -529,16 +530,20 @@ def _record_run(progress_callback: ProgressCallback, run: dict[str, Any]) -> Non
         pass
 
 
-def _remove_run_files(shell: NodeShell, vmid: str, ctime: int) -> None:
+def _remove_run_files(shell: NodeShell, vmid: str, ctime: int, storage: str = SHARED_STORAGE) -> None:
     try:
-        shell.helper.remove_run(run_base(vmid, ctime))
+        shell.helper.remove_run(run_base(vmid, ctime, storage))
     except (SshError, OSError) as exc:
-        logger.warning("Could not remove the run files of %s on %s: %s", run_base(vmid, ctime), shell.address, exc)
+        logger.warning(
+            "Could not remove the run files of %s on %s: %s", run_base(vmid, ctime, storage), shell.address, exc
+        )
 
 
-def _read_result(shell: NodeShell, vmid: str, ctime: int, run_id: str) -> dict[str, Any] | None:
+def _read_result(
+    shell: NodeShell, vmid: str, ctime: int, run_id: str, storage: str = SHARED_STORAGE
+) -> dict[str, Any] | None:
     try:
-        data = shell.helper.get_result(f"{run_base(vmid, ctime)}.result.json")
+        data = shell.helper.get_result(f"{run_base(vmid, ctime, storage)}.result.json")
     except (SshError, OSError) as exc:
         logger.warning("Could not read the result file of the restore on %s: %s", shell.address, exc)
         return None
@@ -1157,7 +1162,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
     left_out: set[str] = set()
     original_config: dict[str, Any] | None = None
     try:
-        with PveNode.from_record(hypervisor) as cluster:
+        with PveNode.from_record(hypervisor, reload=lambda: _current_record(hypervisor)) as cluster:
             if unrecorded:
                 resumed = _find_unrecorded(cluster, earlier_run, task_id, emit)
             if resumed is not None:
@@ -1310,6 +1315,9 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         ),
                     )
                     emit("prepare", 11, f"Node {node} has abr-pve-backup {version}")
+                    moved = own_storage(cluster, shell, str(hypervisor.get("id") or ""))
+                    if moved:
+                        emit("prepare", 11, moved)
                     _check_nbd_devices(shell, node)
                     run_repository, secrets = node_repository(repository, common_path, node_address)
                     problem = repository_problem(
@@ -1374,9 +1382,11 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         offered = run.pop("secrets", None) or {}
                         if not offered:
                             run["secrets"] = {}
-                        _remove_run_files(shell, source_vmid, ctime)
-                        shell.helper.put_run(f"{run_base(source_vmid, ctime)}.json", json.dumps(run, indent=2))
-                        offer = shell.helper.offer_secrets(run_base(source_vmid, ctime), offered) if offered else None
+                        run_storage = cluster.access.storage
+                        base = run_base(source_vmid, ctime, run_storage)
+                        _remove_run_files(shell, source_vmid, ctime, run_storage)
+                        shell.helper.put_run(f"{base}.json", json.dumps(run, indent=2))
+                        offer = shell.helper.offer_secrets(base, offered) if offered else None
                         options = {"force": 1} if mode == "in_place" else {"unique": 1}
                         _record_run(
                             progress_callback,
@@ -1388,6 +1398,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                                 "created_vm": mode == "new_vm",
                                 "ctime": ctime,
                                 "run_id": task_id,
+                                "storage": run_storage,
                                 "storages": storages,
                                 "prepared_at": time.time(),
                                 **({"original_config": original_config} if original_config else {}),
@@ -1404,7 +1415,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                             if offer is not None:
                                 offer.close()
                                 offer = None
-                            _remove_run_files(shell, source_vmid, ctime)
+                            _remove_run_files(shell, source_vmid, ctime, run_storage)
                             if not isinstance(exc, PveApiError):
                                 raise
                             # Another VM took the ID between the question and the start.
@@ -1421,6 +1432,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         "created_vm": created,
                         "ctime": ctime,
                         "run_id": task_id,
+                        "storage": run_storage,
                         "storages": storages,
                         "started_at": utc_now(),
                         **({"original_config": original_config} if original_config else {}),
@@ -1447,11 +1459,13 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                     {"finished_at": utc_now(), "restore_ok": task_succeeded(status), "log_lines": log.lines}
                 )
                 _record_run(progress_callback, run_state)
-                result = _read_result(shell, source_vmid, ctime, str(run_state.get("run_id") or task_id))
+                # A run abr-core recorded before servers had storages of their own ran on the shared one.
+                run_storage = str(run_state.get("storage") or SHARED_STORAGE)
+                result = _read_result(shell, source_vmid, ctime, str(run_state.get("run_id") or task_id), run_storage)
                 # Before the run files go: the helper finds the run's VM by them.
                 if not task_succeeded(status):
-                    left_on_node = clean_restore(shell, node, run_base(source_vmid, ctime), result, emit)
-                _remove_run_files(shell, source_vmid, ctime)
+                    left_on_node = clean_restore(shell, node, run_base(source_vmid, ctime, run_storage), result, emit)
+                _remove_run_files(shell, source_vmid, ctime, run_storage)
             finally:
                 if offer is not None:
                     offer.close()
@@ -1579,7 +1593,9 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
             point_id,
             time.time() - start_time,
         )
-        left = _undo(hypervisor, node, target_vmid, created)
+        left = _lost_task(hypervisor, run_state, node, target_vmid, created) or _undo(
+            hypervisor, node, target_vmid, created
+        )
         message = str(exc)
         if left:
             message += f". {left}"
@@ -1588,12 +1604,42 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
         raise
 
 
+def _current_record(hypervisor: dict[str, Any]) -> dict[str, Any]:
+    """The inventory's record as the catalog holds it now, with the API token a setup may have replaced meanwhile."""
+    return HYPERVISORS.get(str(hypervisor.get("id") or "")) or hypervisor
+
+
+def _lost_task(hypervisor: dict[str, Any], run_state: dict[str, Any], node: str, vmid: str, created: bool) -> str:
+    """For a session that lost its restore task, what PVE says of the task now: why its VM is left alone while the
+    task may run or after it restored the VM, or nothing for a task that failed, whose new VM may go."""
+    upid = str(run_state.get("upid") or "")
+    if not upid or "restore_ok" in run_state:
+        return ""
+    advice = "remove the VM if the restore fails" if created else "check the VM once it ends"
+    try:
+        with PveNode.from_record(_current_record(hypervisor)) as again:
+            status = again.api.task_status(upid)
+    except Exception as exc:  # noqa: BLE001  (the VM stays whatever went wrong asking)
+        return (
+            f"Restore task {upid} on node {node} may still run, and PVE could not tell ({exc}): VM {vmid} is left "
+            f"as it is; check the task, and {advice}"
+        )
+    if status.get("status") == "running":
+        return f"Restore task {upid} still runs on node {node}: VM {vmid} is left to it; check the task, and {advice}"
+    if task_succeeded(status):
+        return (
+            f"Restore task {upid} on node {node} ended OK after this session lost it: VM {vmid} is restored, but "
+            "AltaStor did not check it"
+        )
+    return ""
+
+
 def _undo(hypervisor: dict[str, Any], node: str, vmid: str, created: bool) -> str:
     """Removes the VM a restore created and did not finish, over a connection of its own."""
     if not created or not node or not vmid:
         return ""
     try:
-        with PveNode.from_record(hypervisor) as again:
+        with PveNode.from_record(_current_record(hypervisor)) as again:
             return _destroy_vm(again, node, vmid) or f"VM {vmid} the restore had created was removed"
     except Exception as exc:
         return f"VM {vmid} the restore created on node {node} could not be removed ({exc}); remove it by hand"

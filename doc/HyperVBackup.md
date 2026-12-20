@@ -200,7 +200,9 @@ backups do not count against `MAX_CONCURRENT_BACKUPS`. Up to
 `ALTASTOR_HYPERV_BACKUPS_PER_HOST` of them (2 by default) run at a time on each
 node, counted by the node that owned the VM at the inventory's last scan, and
 together they leave one of the `BACKUP_WORKER_COUNT` workers free for restores
-and other tasks. Two backups of the same VM never run at once.
+and other tasks. Two backups of the same VM never run at once. A backup copy
+counts against `MAX_CONCURRENT_BACKUPS`, since its data moves through the
+server.
 
 1. Any recovery checkpoint an interrupted backup of the same VM left behind is
    removed first. The same cleanup runs when the server starts.

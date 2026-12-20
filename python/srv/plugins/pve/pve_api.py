@@ -13,7 +13,9 @@ client checks the certificate against the system's CAs and the host name, as for
 
 Backups and restores run as PVE tasks. A task starts at once and returns its UPID; the client follows its status and
 log until it ends, and stops it on request. The task runs in a pvedaemon worker on the node and does not depend on the
-connection, so a lost connection only pauses following it.
+connection, so a lost connection only pauses following it. So does an answer that says nothing about the task: a node
+that cannot reach the task's node answers 595 or 596 for it, a pveproxy that restarts answers 5xx, and a token that a
+setup replaces answers 401 until the client takes the new one from its token source.
 
 PVE stops a task with SIGTERM to its process group and SIGKILL 5 s later. A task that takes longer to clean up, or that
 takes the SIGTERM for a failed step and goes on, ends killed, with the status "unexpected status" and its clean-up
@@ -37,8 +39,12 @@ DEFAULT_PORT = 8006
 CONNECT_TIMEOUT_SECONDS = 10.0
 READ_TIMEOUT_SECONDS = 60.0
 TASK_POLL_SECONDS = 2.0
-# A task outlives a node's pveproxy restart or a network break; following it waits this long for the API to come back.
-TASK_UNREACHABLE_GRACE_SECONDS = 300.0
+# A task outlives a node's pveproxy restart, a network break between nodes or its token being replaced; following it
+# waits this long for the API to answer about it again.
+TASK_UNREACHABLE_GRACE_SECONDS = 900.0
+# Answers that say nothing about a task, besides those of 500 on: a token being replaced, its permissions being set
+# again, a timeout or a busy API.
+PASSING_STATUSES = frozenset({401, 403, 408, 429})
 LOG_PAGE_LINES = 500
 
 
@@ -59,6 +65,14 @@ class PveCertificateError(PveApiError):
 
 class PveAuthError(PveApiError):
     pass
+
+
+class PveTaskLost(PveUnreachableError):
+    """Following a task gave up while the task may still run on its node."""
+
+    def __init__(self, message: str, *, upid: str, status: int | None = None, path: str = "") -> None:
+        super().__init__(message, status=status, path=path)
+        self.upid = upid
 
 
 class PvePermissionError(PveApiError):
@@ -147,6 +161,16 @@ def _form(params: Mapping[str, Any] | None) -> dict[str, str]:
     return form
 
 
+def passing_error(exc: PveApiError) -> bool:
+    """Whether an error of the API says nothing about a task that runs on: no node answered, or the answer came from a
+    proxy, a pveproxy that restarts, or a token or its permissions being set up again."""
+    if isinstance(exc, PveUnreachableError):
+        return True
+    if isinstance(exc, PveCertificateError) or exc.status is None:
+        return False
+    return exc.status in PASSING_STATUSES or exc.status >= 500
+
+
 def _is_certificate_failure(exc: BaseException) -> bool:
     cursor: BaseException | None = exc
     seen: list[BaseException] = []
@@ -169,12 +193,16 @@ class PveApi:
         trusted_certificates: Sequence[str] | None = None,
         read_timeout: float = READ_TIMEOUT_SECONDS,
         transport: httpx.BaseTransport | None = None,
+        token_source: Callable[[], tuple[str, str] | None] | None = None,
     ) -> None:
+        """token_source answers the token the inventory holds now, as (token ID, secret); a request the API refuses
+        with 401 is sent once more when it answers another token than the one refused."""
         self.addresses = [addresses] if isinstance(addresses, str) else [str(item) for item in addresses if item]
         if not self.addresses:
             raise ValueError("the PVE API needs at least one node address")
         self.port = int(port)
         self._authorization = f"PVEAPIToken={token_id}={token_secret}"
+        self._token_source = token_source
         self._current = 0
         timeout = httpx.Timeout(read_timeout, connect=CONNECT_TIMEOUT_SECONDS)
         if transport is not None:
@@ -202,6 +230,33 @@ class PveApi:
     def request(self, method: str, path: str, params: Mapping[str, Any] | None = None) -> Any:
         """Calls the API and returns the whole JSON answer, whose "data" holds the result."""
         form = _form(params)
+        try:
+            return self._request(method, path, form)
+        except PveAuthError:
+            # PVE did nothing with a refused request: it can be sent again with the token a setup has put in place.
+            if not self._take_new_token():
+                raise
+            logger.info("PVE API: the token was replaced; sending %s %s again with the new one", method, path)
+            return self._request(method, path, form)
+
+    def _take_new_token(self) -> bool:
+        """Takes the token the source answers now, when it is not the one in use."""
+        if self._token_source is None:
+            return False
+        try:
+            token = self._token_source()
+        except Exception as exc:  # noqa: BLE001  (the refusal stands when the token cannot be read again)
+            logger.warning("PVE API: could not read the inventory's API token again: %s", exc)
+            return False
+        if not token:
+            return False
+        authorization = f"PVEAPIToken={token[0]}={token[1]}"
+        if authorization == self._authorization:
+            return False
+        self._authorization = authorization
+        return True
+
+    def _request(self, method: str, path: str, form: dict[str, str]) -> Any:
         order = list(range(self._current, len(self.addresses))) + list(range(self._current))
         failures: list[tuple[str, BaseException]] = []
         for index in order:
@@ -350,6 +405,10 @@ class PveApi:
         should_stop answers true the task is stopped, and followed on until it has ended: by stop when given, which is
         called after each look at the task until it answers that it is done, or else by stop_task, once. log_start
         skips the lines a caller has already seen, as when abr-core takes up a task again after a restart.
+
+        Errors that say nothing about the task (see passing_error) pause following for up to unreachable_grace
+        seconds; an answer of the API itself sends the next look through the next node. Past the grace it ends with
+        PveTaskLost, while the task may still run.
         """
         stopping = False
         stop_done = False
@@ -360,15 +419,23 @@ class PveApi:
                 status = self.task_status(upid)
                 lines = self.task_log(upid, seen)
                 unreachable_since = None
-            except PveUnreachableError as exc:
+            except PveApiError as exc:
+                if not passing_error(exc):
+                    raise
                 now = clock()
                 unreachable_since = now if unreachable_since is None else unreachable_since
                 if now - unreachable_since >= unreachable_grace:
-                    raise PveUnreachableError(
+                    raise PveTaskLost(
                         f"Lost the PVE API while following task {upid} for {int(now - unreachable_since)}s: {exc}",
+                        upid=upid,
+                        status=exc.status,
                         path=exc.path,
                     ) from exc
-                logger.warning("PVE task %s: the API cannot be reached, trying again: %s", upid, exc)
+                if isinstance(exc, PveUnreachableError):
+                    logger.warning("PVE task %s: the API cannot be reached, trying again: %s", upid, exc)
+                else:
+                    logger.warning("PVE task %s: the API answered %s, trying again: %s", upid, exc.status, exc)
+                    self._current = (self._current + 1) % len(self.addresses)
                 sleep(poll_seconds)
                 continue
             seen += len(lines)

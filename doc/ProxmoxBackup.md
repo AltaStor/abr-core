@@ -17,8 +17,18 @@ The backup server never touches the disks. It starts each backup and restore as 
 an API token of its own, and hands the provider what the task needs in a run file it writes to `/run/abr` on the node
 through AltaStor's node helper over SSH: the repository and the backups to write or read. The secrets never go into a
 file: the helper keeps them in memory and hands them once to the task, see [The node helper](#the-node-helper). The
-provider runs only tasks the backup server started: a backup or restore on the `abr` storage started from the PVE
+provider runs only tasks the backup server started: a backup or restore on AltaStor's storage started from the PVE
 web interface, a PVE backup job or the shell is refused.
+
+**A storage per backup server.** Each backup server has a storage of its own in PVE, `abr-<id>`, after the 12 characters
+its inventory's API token is named after, which the setup adds. PVE keeps a VM's dirty bitmaps per storage, so several
+backup servers can back up the same VMs, each with incrementals of its own, and the run files of a server on the nodes
+carry its storage's name. Servers of earlier versions shared one storage, `abr`, and took each other's vzdump runs for
+their own, so their incrementals missed changes. Such a server moves to a storage of its own at its next backup or
+restore of the cluster, through the node helper of abr-pve-backup 1.0.24, and says so in the session; the first backup
+of each VM after that is a full (`IncrementalFallbackToFull`), and its session says that the previous backup went to the
+shared storage. The shared `abr` stays for the servers not yet upgraded; once none uses it, `pvesm remove abr` on a node
+removes it.
 The backup server keeps the catalog, the manifests and the keys, merges chains, applies retention and verifies, as for
 the other platforms.
 
@@ -174,13 +184,13 @@ remove by hand in `warnings`, and the CLI prints each as a "Warning:" line on st
 
 ## Removing AltaStor from a cluster
 
-1. `abr inventory remove --name <inventory>` takes this backup server's API token and SSH key back. The inventories of
-   other backup servers keep theirs.
+1. `abr inventory remove --name <inventory>` takes this backup server's storage, API token and SSH key back. The
+   inventories of other backup servers keep theirs.
 2. `apt-get remove abr-pve-backup` on every node, or `apt-get purge`, which also removes the logs in `/var/log/abr`.
-   The package's removal takes the "abr" storage out of `/etc/pve/storage.cfg` with the last node that has the package.
-   A node that still has the package keeps the storage for the cluster, as does a node that does not answer, and the
-   removal names them; `pvesm remove abr` removes it by hand. While the storage stays, PVE on a node without the
-   package warns `unsupported type 'abr'` on every command.
+   The package's removal takes the storages of type abr, the shared "abr" and each server's own, out of
+   `/etc/pve/storage.cfg` with the last node that has the package. A node that still has the package keeps them for the
+   cluster, as does a node that does not answer, and the removal names them; `pvesm remove <name>` removes one by hand.
+   While one stays, PVE on a node without the package warns `unsupported type 'abr'` on every command.
 3. Once no backup server uses the cluster, as root on a node: `pveum user delete abr@pve`, `pveum role delete
    AltaStorBackup`, and `rm -f /etc/pve/priv/abr-node-helper /etc/pve/priv/abr-node-helper.previous`.
 
@@ -224,6 +234,12 @@ each other. The task runs in PVE and does not depend on the backup server. Its U
 session the server lost by a restart follows the same task again when the server is back, and registers its backup. This
 holds for a task that still waits for the node's lock too: the node helper keeps the run's secrets for it meanwhile.
 
+A backup waits for the node's lock at most `ALTASTOR_PVE_RUN_FILE_MINUTES` less 5 minutes, 55 minutes by default. A
+PVE backup job, for example a nightly one to Proxmox Backup Server, holds the lock for all its VMs on the node, and so
+does a backup of another backup server. Past that time vzdump gives up, before its run file expires, and the session
+fails and names the vzdump task that held the lock; the job's retries back the VM up later. ABR backups and PVE backup
+jobs of the same nodes are best scheduled apart.
+
 A backup is of the whole VM, with the disks [What a backup takes](#what-a-backup-takes) lists; disk-level backups are
 refused.
 
@@ -243,6 +259,10 @@ one disk can be backed up in full within an incremental session:
   and the next backup is an incremental;
 - a backup whose vzdump run succeeded but which was not registered, for example because its result file was lost,
   moved the bitmaps on: the next backup is a full;
+- a vzdump run whose end the backup server did not see, because its session lost the task (see below), may have moved
+  the bitmaps on: the next backup of the VM asks PVE how it ended, and one that ended OK, still runs or is gone from the
+  node's task history makes that backup a full, with a warning that names the run. So does a successful vzdump run of
+  the VM by an AltaStor token that this server did not start, such as another backup server's;
 - a disk added or resized since the previous backup starts a new bitmap.
 
 Each disk's chain starts at its own newest full backup, so a synthetic full merges each disk from there, and a restore
@@ -267,6 +287,13 @@ limit the disks are read one at a time, each at the whole limit, and the session
 disk at a time"); a VM's EFI disk and TPM state do not take a share of it. 0 removes the limit, and the disks are read up
 to `ALTASTOR_PVE_PARALLEL_DISKS` at a time again.
 
+**Backups at once.** A backup runs vzdump and the data mover on the VM's node, and the backup server only follows it, so
+Proxmox VE backups do not count against `MAX_CONCURRENT_BACKUPS`. Proxmox VE allows one VM backup at a time on a node,
+so one runs at a time on each node, counted by the node that held the VM at the inventory's last scan; the backups of a
+job whose VMs are spread over several nodes run side by side. Together with Hyper-V backups they leave one of the
+`BACKUP_WORKER_COUNT` workers free for restores and other tasks. Two backups of the same VM never run at once, and a
+backup copy counts against `MAX_CONCURRENT_BACKUPS`, since its data moves through the backup server.
+
 A stop from AltaStor goes to the provider, which fails the backup at its next step: at once while it reads the disks,
 and right after the thaw when the guest agent freezes the guest. vzdump's own error path then thaws the guest, removes
 the snapshot access and the fleecing images, and unlocks the VM, and the session ends stopped. A stop of the PVE task
@@ -278,6 +305,17 @@ last resort, by `kill -9` or by a stop from the PVE web interface, leaves the VM
 access and fleecing images, and a guest it froze may stay frozen; the node helper repairs that before the session ends
 (needs abr-pve-backup 1.0.14), the session log says what it did, and the session names what stays with the command
 that clears it.
+
+**Following a task.** The backup server follows a backup's or a restore's PVE task through any node of the cluster.
+When no node answers, or one answers with an error that says nothing about the task, it tries again, through the next
+node, for up to 15 minutes: a node that cannot reach the task's node answers 595 or 596, a pveproxy that restarts 5xx,
+and the token that `abr inventory edit --password` replaces 401 until the setup has stored the new one, which the
+session then takes. Past that the session fails while the task may still run. A backup asks the provider to end its
+run and records the run's end as unknown, which the next backup of the VM checks before it uses the bitmaps. A restore
+asks PVE how its task stands: it leaves the VM to a task that still runs or ended OK and names the task, and removes a
+new VM only when its task failed. A backup does not start while an AltaStor vzdump run of the same VM still runs on its
+node, since that run's files have the names its own would get: it fails and names the task, and the job's retries back
+the VM up later.
 
 ## What a backup takes
 
@@ -495,7 +533,7 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | `S3 bucket ... is not accessible at endpoint ...: curlCode: 28` | The network between that node and the S3 endpoint: the node gave up after several attempts to connect |
 | `mounting //server/share failed` | The share's account and password, and that every node reaches the share on TCP 445 |
 | `mounting //server/share failed: mount error(13): Permission denied. The cause: the file server refuses the host account ...` | The host account's password was changed on the file server: give the repository the current one with `abr repo edit --name <repo> --host-password` |
-| `unsupported type 'abr'` in the output of `pvesm` or `pvesh` on a node | The node has no abr-pve-backup package while the cluster has the abr storage: a backup on that node installs the package, or remove the package from every node, which removes the storage with the last of them |
+| `unsupported type 'abr'` in the output of `pvesm` or `pvesh` on a node | The node has no abr-pve-backup package while the cluster has a storage of type abr: a backup on that node installs the package, or remove the package from every node, which removes the storage with the last of them |
 | `storage 'abr' does not exist` | The cluster has no abr storage, as after abr-pve-backup was removed from every node: set it up again with `abr inventory edit --password` |
 | `does not have the abr-pve-backup package, and this appliance has none` | Put the package on the appliance (`ALTASTOR_PVE_PACKAGE_PATH`), or install it on the node |
 | `apt could not install abr-pve-backup ..., since the node could not reach its package repositories` | The node's network to its Debian repositories, or the proxy apt is set to use there: the message names each download that failed and apt's reason, such as `Unable to connect` or `Could not resolve` |

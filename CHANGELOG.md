@@ -234,6 +234,15 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Proxmox VE: the backup server takes the node helper out of the abr-pve-backup package once per package file, not
+  for every backup and restore, which took about 0.1 s each.
+- Proxmox VE backups run side by side, one at a time on each node, since Proxmox VE allows one VM backup at a time on a
+  node, and no longer count against `MAX_CONCURRENT_BACKUPS`: vzdump and the data mover run on the VM's node, and the
+  backup server only follows them. The task pool counts them by the node that held the VM at the inventory's last scan,
+  as it counts Hyper-V backups per host, so the backups of a job whose VMs are spread over several nodes take about a
+  node's share of the time.
+  A backup copy of a Hyper-V or Proxmox VE chain counts against `MAX_CONCURRENT_BACKUPS`, since its data moves
+  through the backup server; a Hyper-V copy used to take a place on the host instead.
 - Hyper-V: a backup records the trunk and private VLAN settings of a VM's network adapters, and their MAC address
   spoofing, DHCP and router guard, port mirroring, priority tagging, teaming, device naming, bandwidth and other limits,
   queue and SR-IOV weights and cluster monitoring. Restores as a new VM and in place set them back and name them in the
@@ -367,6 +376,35 @@ All notable changes to this project are documented in this file.
   of `abr auth login`. The check was also skipped when its connection failed. The key is now checked on every connection
   that carries a request, through a proxy too, before anything is sent over it. The requests of a command share one
   connection.
+- Proxmox VE: several backup servers that backed up the same VMs of a cluster shared one storage, `abr`, and with it
+  each VM's dirty bitmaps and run files on the nodes: each server took the other's vzdump runs for its own, and its
+  incrementals missed the changes those runs had moved the bitmaps past. Each server now has a storage of its own,
+  `abr-<id>`, which a setup adds, and a server set up before moves to at its next backup or restore of the cluster
+  (abr-pve-backup 1.0.24); its run files carry the storage's name, and removing the inventory removes the storage. The
+  first backup of each VM on the new storage is a full, and its session says why. The shared `abr` stays for servers not
+  yet upgraded.
+- Proxmox VE: a backup that waited more than an hour for the node's vzdump lock, held for example by a nightly PVE
+  backup job to Proxmox Backup Server, failed with "run file ... expired", which did not say that another backup held
+  the node, and raising `ALTASTOR_PVE_RUN_FILE_MINUTES` did not help, since the node helper kept the secrets for an
+  hour at most. vzdump now waits for the lock up to the run file's life less 5 minutes, and the session then names
+  the vzdump task that held it. The node helper keeps the secrets as long as the run file is valid (abr-pve-backup
+  1.0.24).
+- Proxmox VE: a backup or restore session ended at the first error answer of the API while its PVE task ran on: a
+  node that could not reach the task's node (595, 596), a pveproxy that restarted (5xx), or the token that
+  `abr inventory edit --password` had just replaced (401). Following a task now tries again through the next node for
+  up to 15 minutes, up from 5 for an unreachable API alone, and a session takes the inventory's new token from the
+  catalog as soon as the setup has stored it.
+- Proxmox VE: a backup whose session lost its vzdump task left a gap in the chain that nothing reported. The task ran
+  on, its run moved the VM's dirty bitmaps on, and the next backup registered an incremental that missed every change
+  between the previous restore point and that run. A session that loses its task now asks the provider to end the run
+  and records the run's end as unknown. Before a backup uses the bitmaps, it asks PVE about every run of the VM since
+  the chain's own whose end it did not see: one that ended OK, still runs or is gone from the node's task history, and
+  a successful run of an AltaStor token that the server did not start, make every disk full, with a warning that names
+  the run. A backup no longer starts while an AltaStor vzdump run of the VM still runs on its node, whose run files it
+  would overwrite: it fails and names the task.
+- Proxmox VE: a restore whose session lost its task removed, or tried to remove, the VM that the task went on to
+  restore. It now asks PVE how the task stands, and leaves the VM to a task that still runs or ended OK, naming the
+  task; a new VM is removed only when its task failed.
 - `abr repo rebuild --all` ended at the first repository it could not read, with that repository's error alone,
   and the repositories after it were neither rebuilt nor named. It now goes on through every repository, names each
   one it could not rebuild with its error, and ends with a non-zero exit code.

@@ -29,7 +29,7 @@ from python.srv.plugins.pve.pve import (
     restore_metadata,
     vm_name_problem,
 )
-from python.srv.plugins.pve.pve_api import PveApiError
+from python.srv.plugins.pve.pve_api import PveApiError, PveTaskLost
 from python.srv.plugins.pve.pve_restore import (
     PveRestoreError,
     RestoreLog,
@@ -589,7 +589,14 @@ class FakeApi:
             on_log(line)
         if self.cluster.stop_during_task:
             self.cluster.stopped_by_task = should_stop()
+        if self.cluster.lost is not None:
+            raise self.cluster.lost
         return self.cluster.status
+
+    def task_status(self, upid):
+        if isinstance(self.cluster.task_now, Exception):
+            raise self.cluster.task_now
+        return dict(self.cluster.task_now)
 
 
 class FakeCluster:
@@ -626,6 +633,8 @@ class FakeCluster:
         self.located = {"vmid": 9002, "node": NODE, "name": "web", "status": "running"}
         self.stop_during_task = False
         self.stopped_by_task = None
+        self.lost: Exception | None = None
+        self.task_now: dict | Exception = {"status": "running"}
         self.other_tasks: list[str] = []
         self.destroyed: list[tuple] = []
         self.pve_tasks: list[dict] = []
@@ -853,6 +862,77 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(
             cluster.api.started[-1], (f"DELETE /nodes/{NODE}/qemu/120", {"purge": 1, "destroy-unreferenced-disks": 1})
         )
+
+    def lost_restore(self, now: dict | Exception) -> tuple[FakeCluster, str]:
+        """A restore whose following gave up while PVE says this of its task."""
+        cluster = FakeCluster()
+        cluster.lost = PveTaskLost(
+            f"Lost the PVE API while following task {UPID} for 900s: GET /nodes/node1/tasks: Connection refused",
+            upid=UPID,
+            status=595,
+        )
+        cluster.task_now = now
+        with self.assertLogs("python.srv.plugins.pve.pve_restore", "ERROR"):
+            with self.assertRaises(PveRestoreError) as caught:
+                self.run_session(cluster)
+        return cluster, str(caught.exception)
+
+    def removals(self, cluster: FakeCluster) -> list[str]:
+        return [path for path, _params in cluster.api.started if path.startswith("DELETE")]
+
+    def test_a_restore_on_its_own_storage_reads_its_archive_and_run_files_by_its_name(self):
+        cluster = FakeCluster()
+        cluster.shell_.own_storages = True
+        cluster.result["storage"] = "abr-inv1"
+        original = cluster.api.start_task
+
+        def start_task(path, method="POST", **params):
+            upid = original(path, method, **params)
+            if path.endswith("/qemu"):
+                # The provider names its result file after its storage.
+                for name in [name for name in cluster.shell_.files if name.startswith("/run/abr/restore-9002-")]:
+                    cluster.shell_.files[name.replace(".result.json", "-abr-inv1.result.json")] = cluster.shell_.files.pop(name)
+            return upid
+
+        cluster.api.start_task = start_task
+        self.run_session(cluster)
+        self.assertEqual(cluster.shell_.storages_added, ["abr-inv1"])
+        created = [params for path, params in cluster.api.started if path.endswith("/qemu")]
+        self.assertTrue(created[0]["archive"].startswith("abr-inv1:backup/9002/qemu-"))
+        written = [name for name in cluster.shell_.written if name.startswith("/run/abr/restore-9002-")]
+        self.assertTrue(written and all(name.endswith("-abr-inv1.json") for name in written))
+
+    def test_a_restore_that_lost_its_running_task_leaves_the_vm_to_it_and_names_the_task(self):
+        cluster, message = self.lost_restore({"status": "running"})
+        self.assertIn(
+            f"Restore task {UPID} still runs on node {NODE}: VM 120 is left to it; check the task, and remove the VM "
+            "if the restore fails",
+            message,
+        )
+        self.assertEqual(self.removals(cluster), [])
+
+    def test_a_restore_whose_lost_task_ended_well_keeps_the_vm(self):
+        cluster, message = self.lost_restore({"status": "stopped", "exitstatus": "OK"})
+        self.assertIn(
+            f"Restore task {UPID} on node {NODE} ended OK after this session lost it: VM 120 is restored, but AltaStor "
+            "did not check it",
+            message,
+        )
+        self.assertEqual(self.removals(cluster), [])
+
+    def test_a_restore_whose_lost_task_failed_removes_the_vm_as_before(self):
+        cluster, message = self.lost_restore({"status": "stopped", "exitstatus": "copy failed"})
+        self.assertIn("VM 120 the restore had created was removed", message)
+        self.assertEqual(self.removals(cluster), [f"DELETE /nodes/{NODE}/qemu/120"])
+
+    def test_a_restore_whose_lost_task_pve_cannot_tell_about_leaves_the_vm(self):
+        cluster, message = self.lost_restore(PveApiError("GET /nodes/node1/tasks: Service Unavailable", status=503))
+        self.assertIn(
+            f"Restore task {UPID} on node {NODE} may still run, and PVE could not tell (GET /nodes/node1/tasks: "
+            "Service Unavailable): VM 120 is left as it is; check the task, and remove the VM if the restore fails",
+            message,
+        )
+        self.assertEqual(self.removals(cluster), [])
 
     def _copy_failure(self) -> FakeCluster:
         cluster = FakeCluster({"status": "stopped", "exitstatus": "copy failed: command '/usr/bin/qemu-img convert -p -n -f raw -O raw -- /dev/nbd0 zeroinit:/dev/zvol/x' failed: exit code 1"})

@@ -25,6 +25,7 @@ from python.srv.plugins.pve.pve_api import (
     PveAuthError,
     PveCertificateError,
     PvePermissionError,
+    PveTaskLost,
     PveUnreachableError,
     Upid,
     task_error,
@@ -129,6 +130,31 @@ class RequestTests(unittest.TestCase):
             self.assertEqual(client.address, "pve3")
         self.assertEqual([request.url.host for request in fake.requests], ["pve2", "pve3"])
 
+    def test_a_request_refused_for_its_token_is_sent_again_with_the_one_the_inventory_holds_now(self):
+        def version(request):
+            if request.headers["Authorization"] != "PVEAPIToken=abr@pve!abr=new-secret":
+                return failure(401, "invalid token value!")
+            return {"data": {"release": "9.3"}}
+
+        fake = FakePve({("GET", "/version"): version})
+        source = lambda: ("abr@pve!abr", "new-secret")  # noqa: E731
+        with PveApi("pve1", transport=httpx.MockTransport(fake), token_source=source, **TOKEN) as client:
+            with self.assertLogs("python.srv.plugins.pve.pve_api", "INFO"):
+                self.assertEqual(client.get("/version"), {"release": "9.3"})
+            self.assertEqual(client.get("/version"), {"release": "9.3"})
+        self.assertEqual(
+            [request.headers["Authorization"].split("=")[-1] for request in fake.requests],
+            ["5e3c-secret", "new-secret", "new-secret"],
+        )
+
+    def test_a_token_the_inventory_still_holds_is_refused_as_before(self):
+        fake = FakePve({("GET", "/version"): failure(401, "invalid token value!")})
+        source = lambda: ("abr@pve!abr", "5e3c-secret")  # noqa: E731
+        with PveApi("pve1", transport=httpx.MockTransport(fake), token_source=source, **TOKEN) as client:
+            with self.assertRaises(PveAuthError):
+                client.get("/version")
+        self.assertEqual(len(fake.requests), 1)
+
     def test_no_node_answering_is_an_unreachable_cluster(self):
         fake = FakePve(down={"pve1", "pve2"})
         with api(fake, ["pve1", "pve2"]) as client, self.assertRaisesRegex(
@@ -179,6 +205,8 @@ class TaskTests(unittest.TestCase):
             state = steps[index][0]
             if isinstance(state, Exception):
                 raise state
+            if isinstance(state, httpx.Response):
+                return state
             return {"data": {"status": "running"} if state == "running" else {"status": "stopped", "exitstatus": state}}
 
         def log(request):
@@ -274,6 +302,82 @@ class TaskTests(unittest.TestCase):
         with self.assertLogs("python.srv.plugins.pve.pve_api", "WARNING"):
             with self.assertRaisesRegex(PveUnreachableError, "Lost the PVE API while following task .* for 300s"):
                 self.follow([("running", ["a"])] + [(lost, [])] * 10, clock=lambda: next(clock), unreachable_grace=300)
+
+    def test_answers_that_say_nothing_about_the_task_do_not_end_following(self):
+        answers = [
+            failure(595, "Connection refused"),
+            failure(596, "Broken pipe"),
+            failure(500, "Internal Server Error"),
+            failure(503, "Service Unavailable"),
+            failure(401, "invalid token value!"),
+            failure(403, "Permission check failed"),
+        ]
+        clock = iter(range(0, 1000, 10))
+        with self.assertLogs("python.srv.plugins.pve.pve_api", "WARNING") as logs:
+            final, seen, _stops, _sleeps = self.follow(
+                [("running", ["a"])] + [(answer, []) for answer in answers] + [("OK", ["a", "TASK OK"])],
+                clock=lambda: next(clock),
+            )
+        self.assertEqual((final["exitstatus"], seen), ("OK", ["a", "TASK OK"]))
+        self.assertEqual(len(logs.records), len(answers))
+        self.assertIn("the API answered 595, trying again", logs.output[0])
+
+    def test_an_answer_of_the_api_sends_the_next_look_through_the_next_node(self):
+        fake = FakePve()
+        answers = iter([failure(595, "Connection refused"), {"data": {"status": "stopped", "exitstatus": "OK"}}])
+        fake.routes[("GET", "/nodes/node1/tasks/" + UPID + "/status")] = lambda request: next(answers)
+        fake.routes[("GET", "/nodes/node1/tasks/" + UPID + "/log")] = self.log_route(["TASK OK"])
+        with api(fake, ["pve1", "pve2"]) as client, self.assertLogs("python.srv.plugins.pve.pve_api", "WARNING"):
+            client.wait_task(UPID, sleep=lambda seconds: None)
+        self.assertEqual([request.url.host for request in fake.requests], ["pve1", "pve2", "pve2"])
+
+    def test_answers_past_the_grace_end_following_and_name_the_task(self):
+        clock = iter(range(0, 10000, 100))
+        with self.assertLogs("python.srv.plugins.pve.pve_api", "WARNING"):
+            with self.assertRaises(PveTaskLost) as lost:
+                self.follow(
+                    [("running", ["a"])] + [(failure(595, "Connection refused"), [])] * 20, clock=lambda: next(clock)
+                )
+        self.assertEqual((lost.exception.upid, lost.exception.status), (UPID, 595))
+        self.assertIn(f"Lost the PVE API while following task {UPID} for 900s", str(lost.exception))
+
+    def test_an_answer_about_the_request_itself_ends_following_at_once(self):
+        with self.assertRaisesRegex(PveApiError, "Parameter verification failed") as raised:
+            self.follow([("running", ["a"]), (failure(400, "Parameter verification failed."), [])])
+        self.assertNotIsInstance(raised.exception, PveTaskLost)
+
+    def test_following_goes_on_with_the_token_a_setup_put_in_place(self):
+        """The setup replaces the token at the second look and the catalog has the new one from the fourth on."""
+        looks = {"count": 0}
+
+        def valid(request) -> bool:
+            secret = "5e3c-secret" if looks["count"] < 2 else "new-secret"
+            return request.headers["Authorization"] == f"PVEAPIToken=abr@pve!abr={secret}"
+
+        def status(request):
+            looks["count"] += 1
+            if not valid(request):
+                return failure(401, "invalid token value!")
+            return {"data": {"status": "running"} if looks["count"] < 6 else {"status": "stopped", "exitstatus": "OK"}}
+
+        def log(request):
+            return self.log_route(["TASK OK"])(request) if valid(request) else failure(401, "invalid token value!")
+
+        def source():
+            return ("abr@pve!abr", "new-secret" if looks["count"] >= 4 else "5e3c-secret")
+
+        fake = FakePve()
+        fake.routes.update(
+            {
+                ("GET", "/nodes/node1/tasks/" + UPID + "/status"): status,
+                ("GET", "/nodes/node1/tasks/" + UPID + "/log"): log,
+            }
+        )
+        with PveApi("pve1", transport=httpx.MockTransport(fake), token_source=source, **TOKEN) as client:
+            with self.assertLogs("python.srv.plugins.pve.pve_api", "INFO") as logs:
+                final = client.wait_task(UPID, sleep=lambda seconds: None, clock=lambda: 0.0)
+        self.assertEqual(final, {"status": "stopped", "exitstatus": "OK"})
+        self.assertTrue(any("the token was replaced" in line for line in logs.output))
 
 
 def _name(common_name: str) -> x509.Name:
