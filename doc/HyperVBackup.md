@@ -238,15 +238,22 @@ it turns into a full during the run (`IncrementalFallbackToFull`). A chain an
 older server started in a folder named after the VM continues there until its
 next planned full.
 
-An incremental becomes a full backup, with a warning in the session and the
-reason `IncrementalFallbackToFull`, when:
+An incremental backs up in full only the disks that need it, each with a
+warning in the session, and goes on incrementally with the others:
 
-- a disk has no RCT id from the previous backup (a disk added since, a VHD disk,
-  a VM of configuration version below 8.0);
-- RCT no longer knows the previous id (a disk that was moved, compacted, merged
-  by hand or replaced). The tool refuses such an incremental before writing
-  anything; whatever this run had already written is discarded and the run
-  starts over as a full.
+- a disk with no RCT id from the previous backup, such as a disk added since or
+  a VHD disk (`change_tracking_missing`);
+- a disk that changed size since the previous backup (`disk_size_changed`);
+- a disk whose previous id RCT no longer knows, such as a disk that was moved,
+  compacted, merged by hand or replaced (`change_tracking_reset`). The tool
+  refuses such an incremental before writing anything, so that disk starts over
+  at once and the disks already written are kept.
+
+Such a restore point holds full backups of some disks and incrementals of the
+others, as on VMware and Proxmox VE: a restore and a synthetic full start each
+disk's chain at its own newest full backup. When every disk starts over, as for
+a VM of configuration version below 8.0, the session is a full backup with the
+reason `IncrementalFallbackToFull`.
 
 Whatever happens, the checkpoint does not outlive the run, and a failed or
 stopped run leaves no disk image in the repository: a stop ends abr-vhdx-tool
@@ -447,7 +454,7 @@ Lock validation. Credentials and encryption keys are never written to either.
 | `is in the OffCritical state` | The host lost the VM's storage or configuration |
 | `is busy (MergingDisks)` | A checkpoint merge from an earlier operation is still running; retry later |
 | `Application-consistent checkpoint ... failed` | The guest's *Backup (volume shadow copy)* integration service or VSS writers |
-| `no longer knows the previous backup's position` | Expected after a disk was moved or replaced; the run took a full backup |
+| `no longer knows the previous backup's position` | Expected after a disk was moved or replaced; that disk was backed up in full and the others incrementally |
 | `Virtual switch(es) ... do not exist on` | Map the adapters to switches the target host has; in place, recreate the switch the VM was connected to, or restore out of place |
 | `did not list its VMs within 90s` (server log) | That node's Hyper-V management service or cluster storage; the node is shown as unavailable and the rest of the cluster goes on |
 | `has N checkpoint(s); replacing its disks would break` | Delete the VM's checkpoints, or restore out of place |

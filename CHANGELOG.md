@@ -317,6 +317,11 @@ All notable changes to this project are documented in this file.
   rescan and when the server starts. The first start records the reference points that the existing restore points
   name, so the ones earlier versions left are removed too. Reference points that another server or product made are
   never touched.
+- Hyper-V: one disk that could not be backed up incrementally turned the whole incremental into a full backup of the
+  VM: a disk added since the previous backup, a VHD disk, a disk that changed size, or one whose position resilient
+  change tracking lost. In the last case the run also discarded what it had written and started over. Now only that
+  disk is backed up in full, with a warning, and the other disks go on incrementally; a session in which every disk
+  starts over is still a full backup (`IncrementalFallbackToFull`).
 - Hyper-V restore as a new VM onto a cluster node: the restored VM is made highly available, with a cluster role of its
   own, when the source VM was and its configuration and disks are on a Cluster Shared Volume or a share. Before, a
   restored VM was never added to the cluster. `abr restore start --cluster-role` asks for the role whatever the source
@@ -333,10 +338,10 @@ All notable changes to this project are documented in this file.
   with 1 MiB blocks so took more room on the host than before, and more than the restore's room check had counted. The
   restored disk now gets the block size the backup recorded (abr-vhdx-tool `restore --block-size`).
 - Hyper-V restore: a disk asked for as fixed was restored as a dynamic disk and converted with `Convert-VHD`, which
-  wrote the data twice, needed room for both files, showed no progress and could not be stopped. It is now created as a fixed
-  VHDX and restored into (`restore --fixed`), the room check counts one file, and the session log says how far Windows
-  is with filling the new disk with zeros. Both need abr-disk-tools with these options; with an older tool a restore
-  works as before.
+  wrote the data twice, needed room for both files, showed no progress and could not be stopped. It is now created as
+  a fixed VHDX and restored into (`restore --fixed`), the room check counts one file, and the session log says how far
+  Windows is with filling the new disk with zeros. Both need abr-disk-tools with these options; with an older tool a
+  restore works as before.
 - Hyper-V: a backup took its recovery checkpoint without looking at the free space of the volumes that hold the VM's
   disks. A running VM writes beside its disks while the checkpoint is held, and a volume that fills stops every VM on
   it. The backup of a running VM now reads the free space of those volumes first: below

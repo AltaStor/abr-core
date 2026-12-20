@@ -390,10 +390,6 @@ def lost_host_message(lost: HyperVUnreachableError, vm_name: str) -> str:
     return f"Cannot reach Hyper-V host {lost.host} over WinRM{over} while backing up {vm_name}: {detail}"
 
 
-class _ChangeTrackingLost(Exception):
-    """abr-vhdx-tool refused an incremental: RCT no longer knows the id."""
-
-
 def _emit(progress_callback: ProgressCallback, stage: str, progress: int, message: str, **extra: object) -> None:
     _emit_progress(progress_callback, stage, progress, message, worker_mode=WORKER_MODE, **extra)
 
@@ -887,20 +883,41 @@ def run_hyperv_backup(
                     _fall_back_to_full("no_previous_backup", f"No earlier backup of {vm_name} to chain onto; taking a full backup")
                 else:
                     change_ids, without, resized = _change_ids(disks, previous)
+                    # Only the disks without a position start over; the others go on incrementally.
+                    # A session in which every disk starts over is a full backup.
+                    every_disk = len(without) + len(resized) == len(disks)
+                    outcome = (
+                        "taking a full backup"
+                        if every_disk
+                        else "backing these up in full and the other disks incrementally"
+                    )
+                    reasons = []
                     if resized:
-                        _fall_back_to_full(
-                            "disk_size_changed",
-                            f"Disk(s) {', '.join(f'{slot} ({_gib(before)} -> {_gib(after)})' for slot, before, after in resized)} "
-                            f"of {vm_name} changed size since the previous backup, and an incremental cannot carry a "
-                            "size change; taking a full backup"
+                        sizes = ", ".join(
+                            f"{slot} ({_gib(before)} -> {_gib(after)})" for slot, before, after in resized
                         )
-                    elif without:
-                        _fall_back_to_full(
-                            "change_tracking_missing",
-                            f"Disk(s) {', '.join(without)} of {vm_name} have no change tracking position from the "
-                            "previous backup (a disk added since, a VHD disk, or a VM of configuration version "
-                            "below 8.0); taking a full backup"
+                        reasons.append(
+                            (
+                                "disk_size_changed",
+                                f"Disk(s) {sizes} of {vm_name} changed size since the previous backup, and an "
+                                f"incremental cannot carry a size change; {outcome}",
+                            )
                         )
+                    if without:
+                        reasons.append(
+                            (
+                                "change_tracking_missing",
+                                f"Disk(s) {', '.join(without)} of {vm_name} have no change tracking position from the "
+                                "previous backup (a disk added since, a VHD disk, or a VM of configuration version "
+                                f"below 8.0); {outcome}",
+                            )
+                        )
+                    for code, message in reasons:
+                        if every_disk:
+                            _fall_back_to_full(code, message)
+                        else:
+                            _warn(progress_callback, "prepare", 22, message, code=code, vm_name=vm_name)
+                            warnings.append(message)
             _emit(
                 progress_callback,
                 "prepare",
@@ -910,38 +927,30 @@ def run_hyperv_backup(
             )
 
             # ---- transfer ---------------------------------------------------
-            while True:
-                try:
-                    disk_outputs = _back_up_disks(
-                        node,
-                        source_node,
-                        disks,
-                        task_id=task_id,
-                        vm_name=vm_name,
-                        incremental=incremental,
-                        change_ids=change_ids,
-                        storage_args=storage_args,
-                        storage_env=storage_env,
-                        repository=repository,
-                        abr_path=str(abr_path),
-                        repository_label=repository_label,
-                        compression_level=compression_level,
-                        encryption_key=encryption_key,
-                        tool_timeout_seconds=tool_timeout_seconds,
-                        written_backup_names=written_backup_names,
-                        progress_callback=progress_callback,
-                    )
-                    break
-                except _ChangeTrackingLost as exc:
-                    _discard_task_backups(repository, abr_path, written_backup_names, task_root)
-                    written_backup_names.clear()
-                    _make_task_root(repository, task_root)
-                    change_ids = {}
-                    _fall_back_to_full(
-                        "change_tracking_reset",
-                        f"Resilient change tracking of {vm_name} no longer knows the previous backup's position "
-                        f"({exc}); taking a full backup instead"
-                    )
+            disk_outputs = _back_up_disks(
+                node,
+                source_node,
+                disks,
+                task_id=task_id,
+                vm_name=vm_name,
+                incremental=incremental,
+                change_ids=change_ids,
+                storage_args=storage_args,
+                storage_env=storage_env,
+                repository=repository,
+                abr_path=str(abr_path),
+                repository_label=repository_label,
+                compression_level=compression_level,
+                encryption_key=encryption_key,
+                tool_timeout_seconds=tool_timeout_seconds,
+                written_backup_names=written_backup_names,
+                progress_callback=progress_callback,
+                warnings=warnings,
+            )
+            if incremental and all(disk.get("store_mode") == "full" for disk in disk_outputs):
+                # Every disk started over, so the session holds a full backup of the VM.
+                incremental = False
+                resolved_backup_type, resolved_backup_reason = "ActiveFull", "IncrementalFallbackToFull"
 
             total_read_bytes = sum(int(disk.get("logical_bytes") or 0) for disk in disk_outputs)
             total_transferred_bytes = sum(int(disk.get("stored_bytes") or 0) for disk in disk_outputs)
@@ -1314,9 +1323,13 @@ def _back_up_disks(
     tool_timeout_seconds: int,
     written_backup_names: list[str],
     progress_callback: ProgressCallback,
+    warnings: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Back every disk up with abr-vhdx-tool on the VM's node; raises
-    _ChangeTrackingLost when an incremental cannot be taken."""
+    """Back every disk up with abr-vhdx-tool on the VM's node.
+
+    A disk whose position resilient change tracking no longer knows is backed up in full, by itself.
+    The tool refuses such an incremental before it writes anything, so the disk starts over at once.
+    """
     outputs: list[dict[str, Any]] = []
     total_read = 0
     total_stored = 0
@@ -1327,22 +1340,27 @@ def _back_up_disks(
         progress = min(25 + int((index - 1) * 60 / len(disks)), 85)
         span = max(2, min(25 + int(index * 60 / len(disks)), 85) - progress)
         change_id = change_ids.get(slot, "") if incremental else ""
-        args = [
-            "backup",
-            "--json",
-            "--name",
-            backup_name,
-            *storage_args,
-            *disk_tool_immutability_args(repository, takes_retention_till=vhdx_tool.supports_retention_till),
-            "--compression",
-            str(compression_level),
-            "--vhdx",
-            disk["checkpoint_path"],
-        ]
-        if change_id:
-            args.extend(["--type", "incremental", "--change-id", change_id])
-        if encryption_key:
-            args.extend(["--key", encryption_key])
+
+        def command(change_id: str) -> list[str]:
+            args = [
+                "backup",
+                "--json",
+                "--name",
+                backup_name,
+                *storage_args,
+                *disk_tool_immutability_args(repository, takes_retention_till=vhdx_tool.supports_retention_till),
+                "--compression",
+                str(compression_level),
+                "--vhdx",
+                disk["checkpoint_path"],
+            ]
+            if change_id:
+                args.extend(["--type", "incremental", "--change-id", change_id])
+            if encryption_key:
+                args.extend(["--key", encryption_key])
+            return args
+
+        args = command(change_id)
         kind = f"incremental since {change_id}" if change_id else "full"
         _emit(
             progress_callback,
@@ -1390,7 +1408,25 @@ def _back_up_disks(
                 )
             detail = vhdx_tool.failure_message(result, lines, run.get("exit_code"))
             if change_id and vhdx_tool.change_tracking_lost(result, lines, run.get("exit_code")):
-                raise _ChangeTrackingLost(detail)
+                message = (
+                    f"Resilient change tracking of {vm_name} no longer knows the previous backup's position of disk "
+                    f"{slot} ({detail}); backing that disk up in full"
+                )
+                _warn(progress_callback, "transfer", progress, message, code="change_tracking_reset", vm_name=vm_name)
+                if warnings is not None:
+                    warnings.append(message)
+                change_id = ""
+                args = command(change_id)
+                report = _disk_tool_progress_reporter(
+                    progress_callback,
+                    base_progress=progress,
+                    progress_span=span,
+                    message_prefix=f"Backing up disk {index}/{len(disks)}",
+                    base_read_bytes=total_read,
+                    disk_total_bytes=int(disk["capacity_bytes"] or 0),
+                    worker_mode=WORKER_MODE,
+                )
+                continue
             needed = None if change_id else int(disk.get("allocated_bytes") or 0) or None
             no_room = out_of_space_detail(repository, detail, free_before, needed, abr_path)
             if no_room:

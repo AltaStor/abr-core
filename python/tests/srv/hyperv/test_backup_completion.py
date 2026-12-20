@@ -76,6 +76,7 @@ class BackupRun:
         refused: Exception | None = None,
         updates: list | None = None,
         node: FakeNode | None = None,
+        disk_outputs: list[dict] | None = None,
     ):
         node = node or FakeNode()
         task = {"id": "task-2", "job_id": "job-1", "hypervisor_id": "inv-1", "parameters": parameters}
@@ -84,7 +85,16 @@ class BackupRun:
         destination_root, task_root = tmp / "repo", tmp / "repo" / "et-vm" / "task-2"
         task_root.mkdir(parents=True)
         (task_root / "01-disk.vhdx").write_bytes(b"data")
-        outputs = [{"index": 1, "slot": "SCSI 0:0", "change_id": "rct-2", "previous_change_id": "rct-1" if previous else "", "logical_bytes": 4, "stored_bytes": 4}]
+        outputs = disk_outputs or [
+            {
+                "index": 1,
+                "slot": "SCSI 0:0",
+                "change_id": "rct-2",
+                "previous_change_id": "rct-1" if previous else "",
+                "logical_bytes": 4,
+                "stored_bytes": 4,
+            }
+        ]
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch.object(hyperv_backup, "_get_hypervisor", return_value={"name": "HyperV-test"}))
             stack.enter_context(patch.object(hyperv_backup, "connection_settings", return_value={"host": "hv.example.test"}))
@@ -113,7 +123,7 @@ class BackupRun:
             stack.enter_context(patch.object(hyperv_backup, "encryption_changed_since_last_backup", return_value=False))
             stack.enter_context(patch.object(hyperv_backup, "_remove_stranded_checkpoints"))
             stack.enter_context(patch.object(hyperv_backup, "_check_repository_access"))
-            stack.enter_context(patch.object(hyperv_backup, "_back_up_disks", return_value=outputs))
+            self.back_up = stack.enter_context(patch.object(hyperv_backup, "_back_up_disks", return_value=outputs))
             self.save_metadata = stack.enter_context(patch("python.srv.services.session_manifests.save_metadata", side_effect=refused))
             stack.enter_context(patch("python.srv.services.session_manifests.apply_repository_immutability"))
             stack.enter_context(patch.object(hyperv_backup, "cancel_requested", return_value=False))
@@ -246,6 +256,46 @@ class HyperVBackupCompletionTests(BackupRun, unittest.TestCase):
         self.assertIn("The repository 'repo' ran out of space", str(error))
         self.assertNotIn("Errno", str(error))
         discard.assert_called_once()
+
+
+class TwoDiskNode(FakeNode):
+    """A VM with a disk the previous backup had and one added since."""
+
+    def checkpoint_disks(self, vm_id, checkpoint_id):
+        added = {**_disk("SCSI 0:1"), "uuid": "added-uuid", "datastore_path": r"C:\VMs\et-vm\added.vhdx"}
+        return [_disk(), added]
+
+
+class PerDiskFullTests(BackupRun, unittest.TestCase):
+    PREVIOUS = {"job_id": "job-1", "disks": [{"index": 1, "uuid": "disk-uuid", "change_id": "rct-1"}]}
+    INCREMENTAL = {"resolved_backup_type": "Incremental", "parent_point_id": "point-1", "parent_task_id": "task-1"}
+
+    def test_only_the_disk_without_a_position_is_backed_up_in_full(self) -> None:
+        result, *_ = self._run(self.INCREMENTAL, self.PREVIOUS, node=TwoDiskNode())
+
+        self.assertEqual((result["resolved_backup_type"], result["parent_point_id"]), ("Incremental", "point-1"))
+        self.assertEqual(self.back_up.call_args.kwargs["change_ids"], {"SCSI 0:0": "rct-1"})
+        self.assertTrue(self.back_up.call_args.kwargs["incremental"])
+        self.assertIn("Disk(s) SCSI 0:1 of et-vm have no change tracking position", result["warnings"][0])
+        self.assertIn("backing these up in full and the other disks incrementally", result["warnings"][0])
+
+    def test_a_vm_none_of_whose_disks_has_a_position_gets_a_full_backup(self) -> None:
+        previous = {"job_id": "job-1", "disks": [{"index": 9, "uuid": "gone-uuid", "change_id": "rct-1"}]}
+
+        result, *_ = self._run(self.INCREMENTAL, previous, node=FakeNode())
+
+        resolved = (result["resolved_backup_type"], result["resolved_backup_reason"])
+        self.assertEqual(resolved, ("ActiveFull", "IncrementalFallbackToFull"))
+        self.assertIn("taking a full backup", result["warnings"][0])
+
+    def test_a_session_whose_disks_all_started_over_is_a_full_backup(self) -> None:
+        disk = {"index": 1, "slot": "SCSI 0:0", "change_id": "rct-2", "store_mode": "full"}
+        outputs = [{**disk, "logical_bytes": 4, "stored_bytes": 4}]
+
+        result, *_ = self._run(self.INCREMENTAL, self.PREVIOUS, disk_outputs=outputs)
+
+        self.assertEqual((result["resolved_backup_type"], result["parent_point_id"]), ("ActiveFull", None))
+        self.assertIsNone(self._saved_manifest()["parent_point_id"])
 
 
 def _recorded_references(progress: list) -> list:
@@ -533,6 +583,30 @@ NEW_TOOL_WRITE_ERRORS = (
     "writing '\\\\files\\abr-x$\\vm\\run/01-disk.vhdx.abrd' failed when it was closed: Input/output error",
     "failed to create file '\\\\files\\abr-x$\\vm\\run/01-disk.vhdx.abri': No such file or directory",
 )
+
+
+class _CommandNode(_ScriptedNode):
+    def run_disk_tool(self, node, args, **kwargs):
+        self.commands = [*getattr(self, "commands", []), list(args)]
+        return super().run_disk_tool(node, args, **kwargs)
+
+
+class ChangeTrackingResetTests(_LossCase):
+    LOST = {
+        "exit_code": 1,
+        "result": {"status": "error", "error": "failed to query what changed on 'disk.avhdx' since change id 'rct-1'"},
+        "lines": [],
+    }
+
+    def test_a_disk_whose_position_was_lost_starts_over_by_itself(self) -> None:
+        node = _CommandNode([self.LOST, OPENS])
+
+        outputs = self._run(node, incremental=True)
+
+        self.assertEqual(outputs[0]["store_mode"], "full")
+        self.assertIn("--change-id", node.commands[0])
+        self.assertNotIn("--change-id", node.commands[1])
+        self.assertTrue(any("backing that disk up in full" in notice for notice in self.notices))
 
 
 class NewToolTextTests(_LossCase):
