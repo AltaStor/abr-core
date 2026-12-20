@@ -308,6 +308,9 @@ All notable changes to this project are documented in this file.
   and the next command on it, such as turning the checkpoint into a reference point, could not be read by the host. The
   server now signs in again and sends the command once more. Only inventories over HTTP were affected, with Kerberos and
   NTLM alike, since backups and restores run two disks at a time.
+- vSphere incrementals recorded every changed area of a disk in the manifest, the catalog and the session, where
+  nothing read it. A fragmented disk of about 400,000 changed areas made a catalog document as large as MongoDB takes
+  (16 MiB), and its backup failed after the transfer. Only the number of areas and their bytes are recorded now.
 - A vSphere restore to a new VM destroyed the finished VM when it could not be powered on, as when HA admission control
   refused it, or when its boot order could not be set. Once the last disk is written the VM is now kept: the restore
   completes with the warning `power_on_failed` or `boot_order_not_restored`. A stop request that comes later keeps the

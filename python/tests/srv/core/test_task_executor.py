@@ -3355,6 +3355,11 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual([disk["store_mode"] for disk in payload["disks"]], ["incremental", "incremental"])
         self.assertEqual([c[c.index("--change-id") + 1] for c in commands], ["disk1-change-001", "disk2-change-001"])
         self.assertEqual([q["disk_key"] for q in FakeVCenterNode.changed_area_queries], [2000, 16000])
+        for disk in payload["disks"]:
+            # The list itself can outgrow a catalog document, and nothing reads it
+            self.assertNotIn("changed_areas", disk)
+            self.assertGreater(disk["changed_area_count"], 0)
+            self.assertGreater(disk["changed_bytes"], 0)
 
     def test_an_incremental_the_tool_cannot_store_is_retaken_as_a_full_of_every_disk(self) -> None:
         result, commands, remove = self._two_disk_incremental(fail_tool_for="02-demo-vm_1.vmdk")
@@ -3952,7 +3957,7 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertTrue(payload["query_changed_areas_only"])
         self.assertEqual(payload["disks"][0]["previous_change_id"], "parent-change-001")
         self.assertEqual(payload["disks"][0]["changed_area_count"], 2)
-        self.assertEqual(payload["disks"][0]["changed_areas"][0], {"offset": 0, "length": 4096})
+        self.assertEqual(payload["disks"][0]["changed_bytes"], 8192)
         self.assertEqual(payload["disks"][0]["destination_path"], "")
         self.assertEqual(recorded_commands, [])
 

@@ -2906,7 +2906,6 @@ def run_vcenter_backup(
                             "query_changed_areas_only": query_changed_areas_only,
                             "changed_area_count": len(changed_areas),
                             "changed_bytes": changed_bytes,
-                            "changed_areas": changed_areas,
                         }
                     )
                     if repository_type != "s3":
