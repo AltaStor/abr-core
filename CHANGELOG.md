@@ -416,6 +416,11 @@ All notable changes to this project are documented in this file.
 - Proxmox VE: a restore whose session lost its task removed, or tried to remove, the VM that the task went on to
   restore. It now asks PVE how the task stands, and leaves the VM to a task that still runs or ended OK, naming the
   task; a new VM is removed only when its task failed.
+- abr backup verify of a restore point whose data object (.abrd) was gone from an S3 repository reported every data
+  range as corrupt, each behind an S3 read error, and never named the object. It now reports one error: the data
+  object, with its key and bucket, is missing, or cannot be read with what S3 answered. The point is still marked
+  corrupt. A Proxmox VE restore that stops on such an object says it cannot be read, not that it fails its CRC32C
+  check.
 - GFS counted its weeks, months and years in UTC, so on an appliance east of UTC a full made after local midnight on
   a Monday, on the 1st or on 1 January was put in the period before, and the full the period was meant to keep was
   marked a day later. They are now counted in the time zone of the job's schedule, or the appliance's own zone for a

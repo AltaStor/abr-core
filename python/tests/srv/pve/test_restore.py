@@ -956,6 +956,17 @@ class SessionTests(unittest.TestCase):
         self.assertIn("VM 120 the restore had created was removed", message)
         verified.assert_called_once()
 
+    def test_a_copy_that_failed_on_a_missing_data_object_names_it_without_a_checksum(self):
+        cluster = self._copy_failure()
+        missing = "The data object 'site/job/103/task/scsi0.abrd' is missing from bucket 'bucket-a': S3 answers that the key does not exist"
+        unread = pve_restore.DiskToolCorruptBackup(missing, corrupt_ranges=8, data_ranges=8, unread_object=True)
+        with patch.object(pve_restore, "verify_disk_tool_backup", side_effect=unread), self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster)
+        message = str(caught.exception)
+        self.assertIn("failed: the backup data cannot be read: backup", message)
+        self.assertIn(missing, message)
+        self.assertNotIn("CRC32C", message)
+
     def test_a_copy_that_failed_on_intact_data_keeps_pves_reason(self):
         cluster = self._copy_failure()
         with patch.object(pve_restore, "verify_disk_tool_backup") as verified, self.assertRaises(PveRestoreError) as caught:

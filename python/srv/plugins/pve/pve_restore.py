@@ -643,6 +643,12 @@ def damaged_layer(
             except DiskToolCorruptBackup as exc:
                 chain_id = str((BACKUPS.get(layer["point_id"]) or {}).get("chain_id") or "")
                 check = condense_disk_tool_message(exc)
+                if exc.unread_object:
+                    return (
+                        f"the backup data cannot be read: backup {layer['abr_backup_name']} of disk {drive}, in restore point "
+                        f"{layer['point_id']}: {check}"
+                        + (f". Run abr backup verify --id {chain_id} to mark the damaged restore points" if chain_id else "")
+                    ), False
                 return (
                     f"the backup data is damaged: backup {layer['abr_backup_name']} of disk {drive}, in restore point "
                     f"{layer['point_id']}, fails its CRC32C check ({exc.corrupt_ranges} of {exc.data_ranges} data ranges"
