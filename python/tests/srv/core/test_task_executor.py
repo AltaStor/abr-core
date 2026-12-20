@@ -3451,12 +3451,16 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertIn("backups through a direct ESXi connection (esxi.local) are not supported yet", message)
         self.assertNotIn("prepare the virtual machine", message)
 
-    def test_other_disk_failures_on_an_esxi_host_are_still_retried(self) -> None:
-        result, backups = self._run_direct_esxi_full_backup("Error: failed to open disk: Unknown error")
+    def test_a_disk_that_fails_on_an_esxi_host_is_not_read_again_with_another_vm_spelling(self) -> None:
+        for failure in ("failed to open disk: Unspecified failure", "failed to save data range: No space left on device"):
+            with self.subTest(failure=failure):
+                result, backups = self._run_direct_esxi_full_backup(f"Error: {failure}")
 
-        self.assertEqual(result["status"], "failed")
-        self.assertGreater(len(backups), 1)
-        self.assertNotIn("direct ESXi connection", result["result"]["message"])
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(len(backups), 1)
+                self.assertIn("moref=vm-123", backups[0])
+                self.assertIn("--snapshot", backups[0])
+                self.assertNotIn("direct ESXi connection", result["result"]["message"])
 
     def test_vcenter_incremental_backup_without_parent_manifest_falls_back_to_full(self) -> None:
         HYPERVISORS["hv-esxi"] = {

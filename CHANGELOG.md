@@ -308,6 +308,9 @@ All notable changes to this project are documented in this file.
   and the next command on it, such as turning the checkpoint into a reference point, could not be read by the host. The
   server now signs in again and sends the command once more. Only inventories over HTTP were affected, with Kerberos and
   NTLM alike, since backups and restores run two disks at a time.
+- A vSphere backup on an ESXi host registered directly ran abr-vmdk-tool up to five more times for a disk that failed,
+  whatever the failure was, each time with the whole time budget of the disk. Half of these runs left out the snapshot,
+  so that they would have read the disk while the VM went on writing to it. The disk now fails at once with its cause.
 - vSphere: the certificate thumbprint that tells abr-vmdk-tool which vCenter or ESXi host to trust was read on a
   connection that checked nothing, so whoever intercepted that one connection could receive the vCenter password from
   the data mover, also with certificate checking on. It is now the certificate of the connection the session itself
