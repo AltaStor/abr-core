@@ -291,7 +291,7 @@ def build_hyperv_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
         raise ValueError("Saved Hyper-V registration is missing host or credentials")
 
     from ..plugins.hyperv import HyperVNode
-    from ..plugins.hyperv.hyperv import node_options, protocol_recorder
+    from ..plugins.hyperv.hyperv import node_options, protocol_recorder, record_kerberos_names
 
     started = time.monotonic()
     discovery_logger.info("Hyper-V discovery of inventory %s (%s) started", hv.get("name"), host)
@@ -307,6 +307,14 @@ def build_hyperv_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
             inventory = node.get_inventory()
             hosts = node.list_hosts()
             cluster_name = node.cluster_name
+            try:
+                record_kerberos_names(str(hv.get("id") or ""), node.learn_kerberos_names())
+            except Exception as exc:
+                discovery_logger.warning(
+                    "Hyper-V inventory %s: could not learn what Kerberos needs, so what is known stays: %s",
+                    hv.get("name"),
+                    exc,
+                )
     except Exception as exc:
         discovery_logger.warning(
             "Hyper-V discovery of inventory %s (%s) failed after %.1fs: %s",

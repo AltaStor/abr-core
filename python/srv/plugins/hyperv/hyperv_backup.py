@@ -496,6 +496,7 @@ def open_node(connection: dict[str, Any]) -> HyperVNode:
         verify_ssl=connection["verify_ssl"],
         protocol=connection.get("protocol"),
         on_protocol_detected=protocol_recorder(str(connection.get("hypervisor_id") or "")),
+        kerberos_names=connection.get("kerberos_names"),
     )
 
 

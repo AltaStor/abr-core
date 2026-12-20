@@ -30,7 +30,7 @@ from ...core.storage_tool import (
     split_disk_tool_secrets,
 )
 from ..hypervisor import Hypervisor, ProgressCallback, guest_ip_address
-from . import vhdx_tool
+from . import kerberos, vhdx_tool
 
 logger = logging.getLogger(__name__)
 
@@ -60,12 +60,12 @@ CONNECTION_ERRORS = (requests.ConnectionError, requests.Timeout)
 SCRIPT_DIR = Path(__file__).resolve().parent / "scripts"
 WORK_FOLDER_LIBRARY = "work_folder.ps1"
 NOTICE_NAMES_SHOWN = 5
-_LOGGED_CONNECTIONS: set[tuple[str, int, str, str]] = set()
+_LOGGED_CONNECTIONS: set[tuple[str, int, str, str, str]] = set()
 _LOGGED_CONNECTIONS_LOCK = threading.Lock()
 
 
-def connection_log_level(host: str, port: int, protocol: str, user: str) -> int:
-    key = (str(host).lower(), int(port), str(protocol).lower(), str(user).lower())
+def connection_log_level(host: str, port: int, protocol: str, user: str, signed_in_with: str = "") -> int:
+    key = (str(host).lower(), int(port), str(protocol).lower(), str(user).lower(), signed_in_with)
     with _LOGGED_CONNECTIONS_LOCK:
         if key in _LOGGED_CONNECTIONS:
             return logging.DEBUG
@@ -216,6 +216,11 @@ def _certificate_reason(exc: BaseException) -> str:
     return match.group(1).strip().rstrip(".") if match else "certificate verify failed"
 
 
+def first_line(exc: BaseException | None) -> str:
+    text = str(exc or "").strip()
+    return text.splitlines()[0] if text else type(exc).__name__
+
+
 def _answers_without_tls(exc: BaseException) -> bool:
     text = str(exc).lower()
     return "wrong_version_number" in text or "wrong version number" in text or "record layer failure" in text
@@ -336,6 +341,7 @@ def node_options(metadata: dict[str, Any]) -> dict[str, Any]:
         "port": int(port) if port and explicit else None,
         "verify_ssl": bool(metadata.get("verify_ssl", False)),
         "protocol": protocol,
+        "kerberos_names": dict(metadata.get("kerberos") or {}),
     }
 
 
@@ -368,6 +374,18 @@ def record_detected_protocol(hypervisor_id: str, protocol: str) -> None:
     log_detected_protocol(str(current.get("name") or hypervisor_id), protocol)
 
 
+def record_kerberos_names(hypervisor_id: str, names: dict[str, Any]) -> None:
+    """Keep with an inventory what its hosts said Kerberos needs; an answer that changes nothing is not written."""
+    current = HYPERVISORS.get(hypervisor_id)
+    if not isinstance(current, dict):
+        return
+    metadata = current.get("metadata") if isinstance(current.get("metadata"), dict) else {}
+    if dict(metadata.get("kerberos") or {}) == names:
+        return
+    update_hypervisor_fields(hypervisor_id, {"metadata": {**metadata, "kerberos": names}})
+    kerberos.forget_failures()
+
+
 def log_detected_protocol(name: str, protocol: str) -> None:
     if protocol == "http":
         logger.warning(
@@ -389,6 +407,7 @@ class HyperVNode(Hypervisor):
         verify_ssl: bool = False,
         protocol: str | None = None,
         on_protocol_detected: Callable[[str], None] | None = None,
+        kerberos_names: Dict[str, Any] | None = None,
     ) -> None:
         self.host = str(host or "").strip()
         self.user = str(user or "")
@@ -397,12 +416,15 @@ class HyperVNode(Hypervisor):
         self.verify_ssl = bool(verify_ssl)
         self.protocol = winrm_protocol(protocol)
         self._on_protocol_detected = on_protocol_detected
+        # What Kerberos needs to know of the hosts and the account, as the last scan learned it (kerberos.py).
+        self.kerberos_names: Dict[str, Any] = dict(kerberos_names or {})
         self._client: Any = None
         self._clients: Dict[str, Any] = {}
         self._resolved_port: int | None = None
         self._cluster_name: str | None = None
         self._nodes: List[str] = []
         self._node_addresses: Dict[str, List[str]] = {}
+        self._node_dns_names: Dict[str, str] = {}
         self._owners: Dict[str, str] = {}
         self._snapshots: Dict[str, Dict[str, Any]] = {}
         self._shared_stores: List[Dict[str, Any]] = []
@@ -442,7 +464,7 @@ class HyperVNode(Hypervisor):
     def lane(self) -> "HyperVNode":
         """A connection beside this one, for a tool run at the same time as others.
 
-        NTLM seals the messages of a connection with its own sequence numbers, so runs at once cannot share a client.
+        The messages of a connection are sealed with sequence numbers of its own, so runs at once cannot share a client.
         The lane shares what this connection learned of the cluster, its nodes, the tools and the work folders.
         """
         other = copy.copy(self)
@@ -694,7 +716,8 @@ class HyperVNode(Hypervisor):
     def _candidate_ports(self) -> List[int]:
         return [port for port, _ in self._candidates()]
 
-    def _build_client(self, host: str, port: int, protocol: str) -> Any:
+    def _build_client(self, host: str, port: int, protocol: str, *, principal: str = "", dns_name: str = "") -> Any:
+        """A WinRM client that signs in with Kerberos as principal to the host of that DNS name, else with NTLM."""
         if is_encrypted(self.password):
             raise StoredCredentialUnreadable(unreadable_credential_message(f"for Hyper-V host {self.host}"))
         try:
@@ -702,17 +725,61 @@ class HyperVNode(Hypervisor):
         except ModuleNotFoundError as exc:
             raise HyperVError("Hyper-V support requires pypsrp to be installed") from exc
 
+        sign_in = {"auth": "kerberos", "negotiate_hostname_override": dns_name} if principal else {"auth": "ntlm"}
         return Client(
             host,
-            username=self.user,
+            username=principal or self.user,
             password=self.password,
             port=port,
             ssl=protocol == "https",
             cert_validation=self.verify_ssl,
-            auth="ntlm",
             operation_timeout=OPERATION_TIMEOUT_SECONDS,
             read_timeout=READ_TIMEOUT_SECONDS,
+            **sign_in,
         )
+
+    def _sign_in(self, host: str, port: int, protocol: str) -> Tuple[Any, str]:
+        """A client that has signed in to a host, and with what: Kerberos when it can, else NTLM."""
+        client = self._sign_in_with_kerberos(host, port, protocol)
+        if client is not None:
+            return client, "Kerberos"
+        client = self._build_client(host, port, protocol)
+        client.execute_ps("$env:COMPUTERNAME")
+        return client, "NTLM"
+
+    def _sign_in_with_kerberos(self, host: str, port: int, protocol: str) -> Any:
+        principal = kerberos.principal_of(self.user, self.kerberos_names)
+        names = kerberos.host_names(host, self.kerberos_names) if principal else []
+        if not names or not kerberos.is_worth_trying(principal, host) or not kerberos.available():
+            return None
+
+        kerberos.prepare(self.kerberos_names)
+        failure: BaseException | None = None
+        for name in names:
+            client = self._build_client(host, port, protocol, principal=principal, dns_name=name)
+            try:
+                client.execute_ps("$env:COMPUTERNAME")
+                kerberos.keep_signed_in(client)
+                return client
+            except Exception as exc:
+                if not kerberos.is_sign_in_failure(exc):
+                    raise
+                refused = kerberos.refused_account(exc)
+                if refused:
+                    raise HyperVAuthError(host, self.user, refused) from exc
+                failure = exc
+                if not kerberos.is_another_host(exc):
+                    break
+
+        kerberos.remember_failure(principal, host, failure)
+        logger.warning(
+            "Could not sign in to Hyper-V host %s with Kerberos as %s, so NTLM is used for the next %d minutes: %s",
+            host,
+            principal,
+            kerberos.RETRY_AFTER_SECONDS // 60,
+            kerberos.failure_reason(failure),
+        )
+        return None
 
     def _open(self, host: str) -> Any:
         candidates = self._candidates()
@@ -729,35 +796,39 @@ class HyperVNode(Hypervisor):
 
         last_error: str = ""
         for port, protocol in reachable:
-            client = self._build_client(host, port, protocol)
             try:
-                client.execute_ps("$env:COMPUTERNAME")
+                client, signed_in_with = self._sign_in(host, port, protocol)
+            except HyperVAuthError as exc:
+                logger.warning("%s", exc)
+                raise
+            except StoredCredentialUnreadable:
+                raise
             except Exception as exc:
-                first_line = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+                reason = first_line(exc)
                 if _is_auth_failure(exc):
                     logger.warning(
                         "Hyper-V host %s rejected the credentials of %s on WinRM port %d: %s",
                         host,
                         self.user,
                         port,
-                        first_line,
+                        reason,
                     )
-                    raise HyperVAuthError(host, self.user, first_line) from exc
+                    raise HyperVAuthError(host, self.user, reason) from exc
                 if _is_permission_failure(exc):
                     logger.warning(
                         "Hyper-V host %s authenticated %s on WinRM port %d but refused the access it needs: %s",
                         host,
                         self.user,
                         port,
-                        first_line,
+                        reason,
                     )
-                    raise HyperVPermissionError(host, self.user, first_line) from exc
+                    raise HyperVPermissionError(host, self.user, reason) from exc
                 if configured == "https" and _is_certificate_failure(exc):
                     logger.warning(
                         "Hyper-V host %s offered a TLS certificate on WinRM port %d that was not trusted: %s",
                         host,
                         port,
-                        first_line,
+                        reason,
                     )
                     raise HyperVCertificateError(host, port, _certificate_reason(exc)) from exc
 
@@ -770,12 +841,13 @@ class HyperVNode(Hypervisor):
 
             self._resolved_port = port
             logger.log(
-                connection_log_level(host, port, protocol, self.user),
-                "Connected to Hyper-V host %s over WinRM port %d (%s) as %s",
+                connection_log_level(host, port, protocol, self.user, signed_in_with),
+                "Connected to Hyper-V host %s over WinRM port %d (%s) as %s with %s",
                 host,
                 port,
                 protocol.upper(),
                 self.user,
+                signed_in_with,
             )
             if not configured:
                 self.protocol = protocol
@@ -860,6 +932,9 @@ class HyperVNode(Hypervisor):
                 for row in nodes
                 if row.get("name")
             }
+            self._node_dns_names = {
+                address: str(row.get("fqdn") or "") for row in nodes for address in self._node_candidates(row)
+            }
             logger.info(
                 "Hyper-V host %s belongs to cluster %s with nodes %s",
                 self.host,
@@ -872,6 +947,16 @@ class HyperVNode(Hypervisor):
         self._nodes = [str(raw.get("computer") or "").strip() or self.host]
         self._node_addresses = {self._nodes[0].lower(): [self.host]}
         logger.info("Hyper-V host %s is standalone (node %s)", self.host, self._nodes[0])
+
+    def learn_kerberos_names(self) -> Dict[str, Any]:
+        """Ask the host what Kerberos needs to sign in to it and to the other nodes; empty for a local account."""
+        self._ensure_cluster()
+        rows = self._run_json(load_script("domain.ps1"))
+        answer = rows[0] if rows else {}
+        own_name = str(answer.get("host") or "")
+        names = {own_name: own_name, **self._node_dns_names, self.host: own_name}
+        self.kerberos_names = kerberos.learned_names(self.user, answer, names)
+        return self.kerberos_names
 
     def _node_candidates(self, row: Dict[str, Any]) -> List[str]:
         raw = row.get("addresses")

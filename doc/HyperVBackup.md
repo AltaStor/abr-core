@@ -86,6 +86,41 @@ New-Item -Path WSMan:\localhost\Listener -Transport HTTPS -Address * -Certificat
 New-NetFirewallRule -DisplayName 'WinRM HTTPS' -Direction Inbound -Protocol TCP -LocalPort 5986 -Action Allow
 ```
 
+### Signing in: Kerberos first, then NTLM
+
+A domain account signs in to the hosts with Kerberos, and with NTLM where
+Kerberos cannot be used. Nothing has to be set for it: the server may be
+outside the domain, use another DNS and know the hosts by their addresses.
+Every scan of the inventory asks a host for the DNS name of the account's
+domain, the domain controllers nearest to the host and the DNS names of all
+nodes, and keeps them with the inventory. The next connections use them. The
+server log says which one was used: `Connected to Hyper-V host ... with
+Kerberos`.
+
+NTLM is used
+
+- for a local account of the hosts, which no domain knows;
+- for the first connection of an inventory, and after its username changed,
+  until a scan has asked a host. Where NTLM is switched off or the account is
+  in *Protected Users*, register the inventory with the host's DNS name and
+  the account as `user@domain` with the DNS name of its domain
+  (`backup@corp.example.com`), on a server whose DNS or `/etc/krb5.conf` knows
+  the domain: the first connection then uses Kerberos too;
+- when Kerberos fails, for example because no domain controller answers the
+  server on port 88 (TCP and UDP) or the clocks differ by more than five
+  minutes. The server log gives the reason, and Kerberos is tried again after
+  10 minutes. A wrong or expired password and a locked account are not tried a
+  second time with NTLM, so they count as one bad attempt.
+
+The server writes the domain controllers into `krb5-hyperv.conf` in the folder
+of its credentials key. `/etc/krb5.conf`, or the file `KRB5_CONFIG` names,
+comes first, so settings made there win. A backup may take longer than a
+ticket lasts, so a run signs in again every five minutes; when no domain
+controller answers at that moment, the sign-in it has stays in use.
+
+Kerberos needs the Python modules `gssapi` and `krb5` on the server. Without
+them it uses NTLM alone and says so once in its log.
+
 ### A shared local repository
 
 The quickest repository for Hyper-V is a local one: the server shares every
@@ -460,6 +495,8 @@ Lock validation. Credentials and encryption keys are never written to either.
 | `did not answer WinRM over HTTPS on port ...` | No HTTPS listener on that port of the host: set one up, or set the inventory to HTTP (`abr inventory edit --protocol http`) |
 | `the port answers without TLS` | The port is an HTTP listener: give the HTTPS listener's port, or set the inventory to HTTP |
 | `The TLS certificate of Hyper-V host ... was not trusted` | Give the host a certificate the server trusts, or accept it with `--insecure` (*Skip TLS verification*) |
+| `Could not sign in to Hyper-V host ... with Kerberos` (server log) | The reason that follows: the server reaches no domain controller on port 88, its clock is off, or the domain does not know the host's name. NTLM is used meanwhile |
+| `rejected the credentials for ...: the password is wrong` | The domain refused the account (also `has expired`, `is disabled or locked out`): set the password with `abr inventory edit --password` |
 | `abr-vhdx-tool is not installed on ...` | Install the `altastor-backup-vhdx-tools` package on the appliance, set `ALTASTOR_VHDX_TOOL_PATH`, or install the tool on the host at `ALTASTOR_HYPERV_TOOL_PATH` |
 | `needs an elevated (administrator) process` | The registered account is not a local administrator of that node |
 | `is in the OffCritical state` | The host lost the VM's storage or configuration |

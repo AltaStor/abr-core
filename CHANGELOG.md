@@ -234,6 +234,13 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Hyper-V: a domain account signs in to the hosts with Kerberos; until now every connection used NTLM, which an account
+  in Protected Users may not use and which domains are switching off. Each scan of an inventory asks a host for the
+  account's domain, its domain controllers and the DNS names of the nodes, so the server needs no setup, also outside
+  the domain. NTLM remains for local accounts, for the first connection and when Kerberos fails, with the reason in the
+  server log. A wrong password is not tried a second time with NTLM. A run that outlives its ticket signs in again and
+  goes on. Needs the Python modules `gssapi` and `krb5`; without them the server uses NTLM as before.
+  [doc/HyperVBackup.md](doc/HyperVBackup.md) describes it.
 - Hyper-V: an inventory scan reads the guest OS, checkpoints, network adapters, processor count and startup memory of
   the VMs of a node with one CIM query each, where Hyper-V's cmdlets took about a third of a second for each VM or
   adapter; a node with 22 VMs is scanned in about a third less time. Disk drives are still read with the cmdlets, since

@@ -3,8 +3,8 @@
 
 """Disks of one VM backed up or restored at the same time.
 
-Each disk that runs beside another one has a WinRM connection of its own: NTLM seals the messages of a connection
-with its own sequence numbers, so two tool runs cannot share a client.
+Each disk that runs beside another one has a WinRM connection of its own: the messages of a connection are sealed
+with sequence numbers of its own, so two tool runs cannot share a client.
 """
 
 from __future__ import annotations
