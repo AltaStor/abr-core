@@ -308,6 +308,10 @@ All notable changes to this project are documented in this file.
   and the next command on it, such as turning the checkpoint into a reference point, could not be read by the host. The
   server now signs in again and sends the command once more. Only inventories over HTTP were affected, with Kerberos and
   NTLM alike, since backups and restores run two disks at a time.
+- vSphere: the certificate thumbprint that tells abr-vmdk-tool which vCenter or ESXi host to trust was read on a
+  connection that checked nothing, so whoever intercepted that one connection could receive the vCenter password from
+  the data mover, also with certificate checking on. It is now the certificate of the connection the session itself
+  logged in over. A host that accepted the connection and stayed silent held the session; the timeout now applies.
 - A vSphere restore or replica update whose ESXi host stopped answering held its session until someone stopped it. Both
   now give up like a backup, when no data moved for `BACKUPSERVER_DATA_PATH_STALL_SECONDS` (180), and say which disk and
   host it was. The watch also counts what the data mover sends and receives over the network: before, a healthy backup

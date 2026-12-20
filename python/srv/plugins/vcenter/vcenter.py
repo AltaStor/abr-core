@@ -109,6 +109,25 @@ def _bound_waits(stub: Any, connect_seconds: float, unanswered_seconds: float) -
     stub.scheme = _bounded_scheme(stub.scheme, connect_seconds, unanswered_seconds)
 
 
+def _thumbprint_of(certificate: bytes | None) -> str:
+    digest = hashlib.sha1(certificate).hexdigest().upper() if certificate else ""
+    return ":".join(digest[i : i + 2] for i in range(0, len(digest), 2))
+
+
+def _session_thumbprint(stub: Any) -> str:
+    """The thumbprint of the certificate on the connection a session was opened over, which pyVmomi keeps in its pool."""
+    for connection, _used in list(getattr(stub, "pool", None) or []):
+        read_certificate = getattr(getattr(connection, "sock", None), "getpeercert", None)
+        try:
+            certificate = read_certificate(binary_form=True) if read_certificate else None
+        except (OSError, ValueError):
+            # The server has closed this connection since
+            continue
+        if certificate:
+            return _thumbprint_of(certificate)
+    return ""
+
+
 def _retry_on_expired_session(method: Callable[..., _T]) -> Callable[..., _T]:
     """Re-login and retry once when vCenter has expired our API session.
 
@@ -542,6 +561,7 @@ class VCenterNode(Hypervisor):
         self._session_lock = threading.RLock()
         # Asked while this node waits for a vCenter task; it raises when the session was told to stop
         self.stop_check: Callable[[], None] | None = None
+        self._thumbprint = ""
         self._carried_alarms: dict[str, list[Any]] = {}
 
     def _retrieve_properties(self, object_types: Any, paths: list[str], root: Any = None) -> list[tuple]:
@@ -607,7 +627,7 @@ class VCenterNode(Hypervisor):
     def connect(self) -> None:
         if is_encrypted(self.password):
             raise StoredCredentialUnreadable(unreadable_credential_message(f"for vCenter {self.host}"))
-        context = ssl.create_default_context() if self.verify_ssl else ssl._create_unverified_context()
+        context = self._ssl_context()
         connect_seconds = _connect_seconds()
         try:
             socket.create_connection((self.host, int(self.port)), timeout=connect_seconds).close()
@@ -615,6 +635,7 @@ class VCenterNode(Hypervisor):
             raise TimeoutError(f"{self.host}:{self.port} did not answer within {connect_seconds}s") from exc
         si = SmartConnect(host=self.host, port=self.port, user=self.user, pwd=self.password, sslContext=context)
         try:
+            self._thumbprint = _session_thumbprint(si._stub)
             _bound_waits(si._stub, connect_seconds, _unanswered_seconds())
         except Exception:
             Disconnect(si)
@@ -730,27 +751,26 @@ class VCenterNode(Hypervisor):
         return run_vcenter_restore(task, progress_callback=progress_callback)
 
     def get_thumbprint(self) -> str:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(5)
-        
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        
-        try:
-            with socket.create_connection((self.host, self.port)) as sock:
-                with context.wrap_socket(sock, server_hostname=self.host) as ssock:
-                    der_cert = ssock.getpeercert(binary_form=True)
-                    
-                    if not der_cert:
-                        return ""
-                    
-                    thumb_sha1 = hashlib.sha1(der_cert).hexdigest()
-                    return ":".join(thumb_sha1[i:i+2] for i in range(0, len(thumb_sha1), 2)).upper()
-                    
-        except Exception as e:
-            logger.error(f"Unable to get certificate from {self.host}: {e}")
-            return ""
+        """The SHA-1 thumbprint of the certificate this session logged in over, which the data mover then insists on.
+
+        The data mover logs in with the same account, so it must not trust a certificate this session has not. Empty
+        when it cannot be told; the data mover then checks the certificate against the CA certificates itself.
+        """
+        if not self._thumbprint:
+            try:
+                self._thumbprint = _thumbprint_of(self._presented_certificate())
+            except Exception as exc:
+                logger.error("Unable to get the certificate of %s: %s", self.host, exc)
+        return self._thumbprint
+
+    def _ssl_context(self) -> ssl.SSLContext:
+        return ssl.create_default_context() if self.verify_ssl else ssl._create_unverified_context()
+
+    def _presented_certificate(self) -> bytes | None:
+        """Reads the certificate on a connection of its own, checked as the session's is."""
+        with socket.create_connection((self.host, int(self.port)), timeout=_connect_seconds()) as connection:
+            with self._ssl_context().wrap_socket(connection, server_hostname=self.host) as tls:
+                return tls.getpeercert(binary_form=True)
 
     def get_service_type(self) -> str:
         if self.si is None:

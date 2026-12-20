@@ -60,6 +60,7 @@ class ConnectionBoundsTests(unittest.TestCase):
 
     def test_the_login_keeps_its_own_pace_and_the_connections_after_it_wait_on_acknowledgements_only(self) -> None:
         pooled = MagicMock()
+        pooled.sock.getpeercert.return_value = b"certificate"
         stub = types.SimpleNamespace(scheme=http.client.HTTPSConnection, schemeArgs={"timeout": 20, "context": "ctx"}, pool=[(pooled, 0.0)])
         node = vcenter.VCenterNode("esx.local", "root", "secret")
 

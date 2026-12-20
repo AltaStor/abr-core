@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import pathlib
+import socket
+import ssl
 import sys
 import threading
 import time
@@ -11,13 +13,14 @@ import types
 import unittest
 from datetime import datetime, timezone
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 try:
     from python.srv.plugins.vcenter.vcenter import (
         VCenterNode,
         VmCreationFailed,
         _normalize_disk_uuid,
+        _session_thumbprint,
         disk_task_seconds,
         vm_name_being_created,
     )
@@ -30,6 +33,7 @@ except ModuleNotFoundError:
         VCenterNode,
         VmCreationFailed,
         _normalize_disk_uuid,
+        _session_thumbprint,
         disk_task_seconds,
         vm_name_being_created,
     )
@@ -330,6 +334,63 @@ class VCenterNodeHostConnectionTests(unittest.TestCase):
         node._get_vm = lambda vm_name: fake_vm if vm_name == "demo-vm" else None  # type: ignore[method-assign]
 
         node.ensure_vm_host_connected("demo-vm")
+
+
+class _Connection:
+    """A connection of pyVmomi's pool, over which the server presented this certificate."""
+
+    def __init__(self, certificate: bytes) -> None:
+        self.sock = types.SimpleNamespace(
+            getpeercert=lambda binary_form: certificate, settimeout=lambda value: None, setsockopt=lambda *args: None
+        )
+
+
+class VCenterNodeThumbprintTests(unittest.TestCase):
+    MODULE = "python.srv.plugins.vcenter.vcenter"
+    SESSION = "AA:F4:C6:1D:DC:C5:E8:A2:DA:BE:DE:0F:3B:48:2C:D9:AE:A9:43:4D"  # SHA-1 of b"hello"
+
+    def _silent_peer(self) -> int:
+        """Accepts connections and never answers the TLS handshake."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        return listener.getsockname()[1]
+
+    def test_the_data_mover_gets_the_certificate_of_the_connection_the_session_logged_in_over(self) -> None:
+        stub = types.SimpleNamespace(pool=[(_Connection(b"hello"), 0)])
+        node = VCenterNode("vc.local", "administrator", "secret")
+        with patch(f"{self.MODULE}.SmartConnect", return_value=types.SimpleNamespace(_stub=stub)), patch(
+            f"{self.MODULE}.socket.create_connection"
+        ) as dialled:
+            node.connect()
+            dialled.reset_mock()
+
+            self.assertEqual(node.get_thumbprint(), self.SESSION)
+
+        # A connection of its own could reach someone else than the session did
+        dialled.assert_not_called()
+
+    def test_a_closed_connection_in_the_pool_does_not_fail_the_login(self) -> None:
+        closed = types.SimpleNamespace(sock=types.SimpleNamespace(getpeercert=MagicMock(side_effect=ValueError("closed"))))
+
+        self.assertEqual(_session_thumbprint(types.SimpleNamespace(pool=[(closed, 0)])), "")
+        self.assertEqual(
+            _session_thumbprint(types.SimpleNamespace(pool=[(closed, 0), (_Connection(b"hello"), 0)])), self.SESSION
+        )
+
+    def test_a_peer_that_stays_silent_ends_the_question_after_the_timeout(self) -> None:
+        node = VCenterNode("127.0.0.1", "administrator", "secret", port=self._silent_peer())
+        started = time.monotonic()
+
+        with patch(f"{self.MODULE}._connect_seconds", return_value=0.5), self.assertLogs(self.MODULE, "ERROR"):
+            self.assertEqual(node.get_thumbprint(), "")
+
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_certificate_read_on_its_own_connection_is_checked_as_the_sessions_is(self) -> None:
+        for verify_ssl in (True, False):
+            node = VCenterNode("vc.local", "administrator", "secret", verify_ssl=verify_ssl)
+            self.assertEqual(node._ssl_context().verify_mode, ssl.CERT_REQUIRED if verify_ssl else ssl.CERT_NONE)
+            self.assertEqual(node._ssl_context().check_hostname, verify_ssl)
 
 
 class _EndlessTask:
