@@ -424,13 +424,15 @@ def _folders_above(
         ) from exc
 
 
-def host_access_problem(repository: dict[str, Any] | None, session: Path) -> str | None:
+def host_access_problem(repository: dict[str, Any] | None, session: Path, *, writes: bool = True) -> str | None:
     """Why the hosts could not write into an open session, found by writing into it as the host account from this
     server: a password the file server refuses, a share the account may not open, a session that is not open, or a
     share permission that only lets it read. None outside lock mode and when the write works from here."""
     if not in_lock_mode(repository):
         return None
     if _is_own_share(repository):
+        if not writes:
+            return None
         account = _share_account(repository)
         try:
             opened = posix_acl.is_open(session, account)
@@ -445,8 +447,8 @@ def host_access_problem(repository: dict[str, Any] | None, session: Path) -> str
     try:
         access = smb_acl.ShareAccess.of(repository, account=host_name, password=password)
         with smb_acl.Smbcacls(access) as as_host:
-            refusal = smb_acl.write_probe(as_host, session)
-        if refusal is None:
+            refusal = smb_acl.write_probe(as_host, session) if writes else smb_acl.read_probe(as_host, session)
+        if refusal is None or refusal.status in smb_acl.UNREACHABLE:
             return None
         if refusal.stage == "logon":
             return (
@@ -458,9 +460,11 @@ def host_access_problem(repository: dict[str, Any] | None, session: Path) -> str
                 f"the host account {host_name} may not open the share {access.unc} ({refusal.status}): give it share "
                 "permission Change"
             )
+        if not writes:
+            return None
         with _acl(repository) as acl:
             opened = smb_acl.is_open(acl.read(session), _account_sid(acl, repository, "host"))
-    except (smb_acl.SmbAclError, SessionLockError) as exc:
+    except (smb_acl.SmbAclError, SessionLockError, OSError) as exc:
         LOGGER.warning("Could not find out why the hosts cannot write into %s: %s", session, exc)
         return None
     if not opened:

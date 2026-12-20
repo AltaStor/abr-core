@@ -277,6 +277,13 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `abr repo rebuild --all` ended at the first repository it could not read, with that repository's error alone,
+  and the repositories after it were neither rebuilt nor named. It now goes on through every repository, names each
+  one it could not rebuild with its error, and ends with a non-zero exit code.
+- A Proxmox VE restore whose node lost the repository while PVE copied a disk failed with only qemu-img's exit code.
+  The session now says the node lost the repository during the copy, with the node's reason and the share, or the
+  bucket with its endpoint or region, and says that the backup data is whole when the check on the appliance found it
+  so.
 - An inventory-backup job's retention in an S3 repository with Object Lock took every refused delete for a hold and
   kept the backup without a word, also when the access key may not delete objects. A backup now counts as held while
   it is within the hold the repository's lock gave it, or when the storage names the hold; any other refusal is a
@@ -294,6 +301,25 @@ All notable changes to this project are documented in this file.
 - The restore guide of an inventory backup named every guest of a node or cluster, in the node's facts and again in
   the ABR step, some 3,700 lines for 5,000 guests. It names the first 20 and counts the rest, the ABR step lists their
   files with `abr inventory-backup files`, and the guide's data still holds every guest.
+- `abr repo add` took the repository ID from the marker in `.abr-catalog`, which the repository's own S3 key can
+  rewrite even under Object Lock, over the ID the manifests of its sessions name; the marker's ID is now taken only
+  when a manifest names it too or none names any, and the recovery guide says what Object Lock holds in
+  `.abr-catalog` and what a rebuild takes from it.
+- A manifest `abr repo verify` or `abr repo rescan` saved into its repository stayed `manifest_pending` in the
+  catalog database, so after a restart of the server its restore point and repository showed it as missing again.
+- A vSphere or Hyper-V backup, a synthetic full or a backup copy whose manifest the repository did not take completed
+  with no warning, though its restore point was marked `manifest_pending`; the session now warns `manifest_pending`
+  with the repository's reason and the VM, as a Proxmox VE backup did.
+- A restore request with `connect_nics: null` left the restored VM's network adapters disconnected, although the API
+  says null connects them; it now connects them, as when the field is left out. A vSphere in-place restore with
+  `connect_nics: false` no longer leaves the VM's adapters disconnected: as on Hyper-V and Proxmox VE, an in-place
+  restore puts them back as the restore point records them.
+- `abr repo info` and `abr repo list` of an SMB repository the server mounts itself waited for each mount attempt the
+  server made while the SMB server did not answer, up to 90 s, and the CLI timed out after 30 s. They now answer at
+  once with the last reason and that an attempt to mount it is in progress.
+- A Proxmox VE backup or restore whose node cannot open an SMB repository with a host account names the cause after
+  the node's mount error, as Hyper-V does: a host account password the file server refuses, with `abr repo edit
+  --host-password`, or a share the account may not open.
 - The live bytes read of a Proxmox VE full backup (`processed_bytes`) counted each disk's capacity while it was read
   and dropped to the bytes vzdump read when the disk ended, so it went back at every disk and a rate computed from it
   went negative. A disk being read in full now counts against the data its storage says the volume holds (the
@@ -309,6 +335,10 @@ All notable changes to this project are documented in this file.
   `package_missing`) and apt's cause (`details.apt`: `lock`, `repositories`, `outdated`, `missing` or `other`), and no
   service or port. The message is unchanged. A node that cannot be reached, refuses a key or has a closed port is still
   `inventory_unreachable`.
+- User passwords were stored as a plain SHA-256 of the name and the password, without a salt, so a copy of the catalog
+  let anyone test guesses at the speed of a plain hash. They are now stored as PBKDF2-HMAC-SHA256 with 600,000
+  iterations and a random salt per user; a password stored the old way still signs in and is stored the new way at
+  that sign-in. An older version cannot check the new hashes.
 - A Proxmox VE node helper in `/etc/pve` of another build than the abr-pve-backup package on the node, as a newer one
   that another appliance put there and that stays, was used by backups and restores without any notice. A backup or a
   restore now warns of it in its session before the run (code `helper_mismatch`), with the helper's version and the

@@ -351,6 +351,18 @@ class SmbcaclsTests(unittest.TestCase):
             command = run.call_args.args[0][-1]
             self.assertRegex(command, r'^put "[^"]+/probe" "altastor\\web\\task-1\\abr-write-probe-[0-9a-f]{8}"; del ')
 
+    def test_the_read_probe_lists_the_folder_and_says_where_the_account_was_stopped(self) -> None:
+        for output, code, expected in (
+            ("", 0, None),
+            (PROBE_LOGON, 1, smb_acl.ProbeRefusal("logon", "NT_STATUS_LOGON_FAILURE")),
+            (PROBE_SHARE, 1, smb_acl.ProbeRefusal("share", "NT_STATUS_ACCESS_DENIED")),
+        ):
+            with self.subTest(expected=expected), patch.object(
+                smb_acl.subprocess, "run", return_value=subprocess.CompletedProcess([], code, "", output)
+            ) as run, Smbcacls(self.access, timeout=5) as acl:
+                self.assertEqual(smb_acl.read_probe(acl, self.session), expected)
+            self.assertEqual(run.call_args.args[0][-1], 'ls "altastor\\web\\task-1\\*"')
+
     def test_an_unmapped_name_is_refused_with_the_servers_status(self) -> None:
         with patch.object(
             smb_acl.subprocess,

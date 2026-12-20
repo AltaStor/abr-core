@@ -261,6 +261,13 @@ the server refuses the request either way.
 - Users from before roles existed become enabled Administrators when the
   server starts, which is what they could do before, and so do such users in an
   imported catalog.
+- Passwords are stored as PBKDF2-HMAC-SHA256 with 600,000 iterations and a
+  random 16-byte salt per user (`pbkdf2_sha256$600000$<salt>$<hash>` in the
+  user's `passwd`), so a copy of the catalog does not give them away at the
+  speed of a plain hash. A user whose password an earlier version stored as a
+  plain SHA-256 signs in with it as before, and the server stores it the new
+  way at that sign-in (after the second factor, when one is on); nobody has to
+  reset a password.
 
 ## The audit log
 

@@ -3488,13 +3488,6 @@ def run_vcenter_backup(
             manifest_state = session_manifests.write_session_manifest(
                 repository, repository_abr_path, manifest_payload, written_backup_names, tool_path=tool_path
             )
-            if manifest_state.get("manifest_pending"):
-                logger.warning(
-                    "The repository did not take the manifest of session %s (%s); the catalog keeps it until repo "
-                    "verify or repo rescan saves it",
-                    task.get("id"),
-                    manifest_state.get("manifest_error"),
-                )
             try:
                 make_durable(task_root, up_to=destination_root)
             except OSError as exc:
@@ -3502,6 +3495,21 @@ def run_vcenter_backup(
                     f"The backup of {vm_name} was written but could not be flushed to stable storage in "
                     f"{task_root}: {exc}. It is not kept, so a crash cannot leave a restore point with empty files."
                 ) from exc
+            pending = session_manifests.pending_warning(manifest_state)
+            if pending:
+                logger.warning("Backup session %s: %s", task.get("id"), pending["message"])
+                try:
+                    _emit_progress(
+                        progress_callback,
+                        "finalize",
+                        91,
+                        pending["message"],
+                        worker_mode="vcenter-abr-vmdk-tool",
+                        log_level="warn",
+                        warning={**pending, "vm_name": vm_name},
+                    )
+                except TaskStopRequested:
+                    stop_requested_after_completion = True
 
             try:
                 _emit_progress(

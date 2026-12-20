@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import pathlib
 import sys
 import unittest
@@ -694,19 +693,6 @@ class ChangePasswordTests(AuthApiTestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self._login(password="NewPassw0rd1").status_code, 200)
-
-
-class PasswordHashingUnitTests(unittest.TestCase):
-    def test_hash_matches_the_spec_formula(self) -> None:
-        expected = hashlib.sha256("alice,secret".encode("utf-8")).hexdigest()
-        self.assertEqual(auth_service.hash_password("alice", "secret"), expected)
-
-    def test_hash_is_utf8_stable_for_non_latin_input(self) -> None:
-        expected = hashlib.sha256("Глеб,парольок".encode("utf-8")).hexdigest()
-        self.assertEqual(auth_service.hash_password("Глеб", "парольок"), expected)
-
-    def test_different_names_with_same_password_hash_differently(self) -> None:
-        self.assertNotEqual(auth_service.hash_password("alice", "secret"), auth_service.hash_password("bob", "secret"))
 
 
 class UnicodeLoginTests(AuthApiTestCase):

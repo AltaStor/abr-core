@@ -993,6 +993,42 @@ def _report_network_adapters(
     return reported
 
 
+def _restored_adapters(vm_config: dict[str, Any], parameters: dict[str, Any], *, in_place: bool) -> list[dict[str, Any]] | None:
+    network_map = parameters.get("network_map")
+    # The target of each adapter, by its position in the manifest's
+    # network_adapters. network_map is keyed by source network NAME, so it
+    # cannot send two adapters on one source network to different targets;
+    # a per-adapter entry wins over it, and network_map covers the rest.
+    adapter_targets: dict[int, str] = {}
+    adapter_map = parameters.get("network_adapter_map")
+    for entry in adapter_map if isinstance(adapter_map, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        position = entry.get("index")
+        target_network = str(entry.get("target_network") or "").strip()
+        if isinstance(position, int) and not isinstance(position, bool) and target_network:
+            adapter_targets[position] = target_network
+    connect_nics = in_place or parameters.get("connect_nics", True) is not False
+    if not (isinstance(network_map, dict) or adapter_targets or not connect_nics):
+        return None
+    remapped_adapters: list[dict[str, Any]] = []
+    for position, adapter in enumerate(vm_config.get("network_adapters", []) or []):
+        if not isinstance(adapter, dict):
+            continue
+        adapter_copy = dict(adapter)
+        source_network = str(adapter_copy.get("network") or "")
+        if position in adapter_targets:
+            adapter_copy["network"] = adapter_targets[position]
+        elif isinstance(network_map, dict) and source_network and source_network in network_map:
+            adapter_copy["network"] = str(network_map[source_network])
+        if adapter_copy.get("network") != adapter.get("network"):
+            adapter_copy["source_network"] = source_network or None
+        if not connect_nics:
+            adapter_copy["connected"] = False
+        remapped_adapters.append(adapter_copy)
+    return remapped_adapters
+
+
 def run_vcenter_restore(
     task: dict[str, Any],
     progress_callback: ProgressCallback = None,
@@ -1119,37 +1155,9 @@ def run_vcenter_restore(
             raise VCenterBackupError("Backup manifest does not contain any disks")
 
         network_map = parameters.get("network_map")
-        # The target of each adapter, by its position in the manifest's
-        # network_adapters. network_map is keyed by source network NAME, so it
-        # cannot send two adapters on one source network to different targets;
-        # a per-adapter entry wins over it, and network_map covers the rest.
-        adapter_targets: dict[int, str] = {}
-        adapter_map = parameters.get("network_adapter_map")
-        for entry in adapter_map if isinstance(adapter_map, list) else []:
-            if not isinstance(entry, dict):
-                continue
-            position = entry.get("index")
-            target_network = str(entry.get("target_network") or "").strip()
-            if isinstance(position, int) and not isinstance(position, bool) and target_network:
-                adapter_targets[position] = target_network
-        connect_nics = bool(parameters.get("connect_nics", True))
-        if isinstance(network_map, dict) or adapter_targets or not connect_nics:
-            remapped_adapters: list[dict[str, Any]] = []
-            for position, adapter in enumerate(vm_config.get("network_adapters", []) or []):
-                if not isinstance(adapter, dict):
-                    continue
-                adapter_copy = dict(adapter)
-                source_network = str(adapter_copy.get("network") or "")
-                if position in adapter_targets:
-                    adapter_copy["network"] = adapter_targets[position]
-                elif isinstance(network_map, dict) and source_network and source_network in network_map:
-                    adapter_copy["network"] = str(network_map[source_network])
-                if adapter_copy.get("network") != adapter.get("network"):
-                    adapter_copy["source_network"] = source_network or None
-                if not connect_nics:
-                    adapter_copy["connected"] = False
-                remapped_adapters.append(adapter_copy)
-            vm_config["network_adapters"] = remapped_adapters
+        restored_adapters = _restored_adapters(vm_config, parameters, in_place=is_in_place)
+        if restored_adapters is not None:
+            vm_config["network_adapters"] = restored_adapters
 
         source_vm_name = str(manifest.get("vm_name") or resource.get("name") or "")
         logger.debug(

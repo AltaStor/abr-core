@@ -1321,7 +1321,8 @@ class TaskExecutorTests(unittest.TestCase):
 
             with patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}):
                 with patch("python.srv.plugins.vcenter.vcenter_backup.run_capped", side_effect=fake_run):
-                    result = run_task(task, progress_callback=lambda *_: None)
+                    updates: list[dict] = []
+                    result = run_task(task, progress_callback=updates.append)
             manifest_written = self.run_disk_tool_mock.call_args.args[2] == "manifest"
 
         # The repository did not take the manifest: three tries, then the point is kept with the catalog's copy and
@@ -1331,6 +1332,10 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(self.run_disk_tool_mock.call_count, 3)
         self.assertTrue(result["result"]["manifest_pending"])
         self.assertIn("bucket unreachable", result["result"]["manifest_error"])
+        warnings = [update["warning"] for update in updates if isinstance(update.get("warning"), dict)]
+        self.assertEqual([warning["code"] for warning in warnings], ["manifest_pending"])
+        self.assertIn("bucket unreachable", warnings[0]["message"])
+        self.assertEqual(warnings[0]["vm_name"], "demo-vm")
 
     def test_vcenter_backup_task_fails_cleanly_when_vm_host_is_disconnected(self) -> None:
         FakeVCenterNode.host_connected = False

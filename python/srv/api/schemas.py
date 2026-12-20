@@ -1215,7 +1215,10 @@ PRESERVE_MAC = (
     "not); false, null or omitted gives the restored VM new MAC addresses"
 )
 PRESERVE_FIRMWARE = "true keeps the source VM's firmware (BIOS or EFI); false lets the target decide; null or omitted: the restore context's default"
-CONNECT_NICS = "true, null or omitted connects the restored VM's network adapters at power-on; false leaves them disconnected"
+CONNECT_NICS = (
+    "true, null or omitted connects the restored VM's network adapters at power-on; false leaves them disconnected on a restore "
+    "as a new VM; an in-place restore puts them back as the restore point records them"
+)
 RESTORE_POINT_ID = "ID of the restore point to restore, as GET /restore/points lists it; restore_point_id and point_id are the same field"
 RESTORE_BACKUP = (
     "Backup chain ID as GET /backups lists it (backup::<job>::<vm>::<repository>); without a restore point ID the newest "

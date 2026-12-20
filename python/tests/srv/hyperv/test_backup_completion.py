@@ -59,7 +59,7 @@ class FakeNode:
 
 
 class HyperVBackupCompletionTests(unittest.TestCase):
-    def _run(self, parameters: dict, previous: dict | None, *, flush_error: OSError | None = None):
+    def _run(self, parameters: dict, previous: dict | None, *, flush_error: OSError | None = None, refused: Exception | None = None, updates: list | None = None):
         node = FakeNode()
         task = {"id": "task-2", "job_id": "job-1", "hypervisor_id": "inv-1", "parameters": parameters}
         repository = {"id": "repo-1", "name": "repo", "type": "local"}
@@ -97,7 +97,7 @@ class HyperVBackupCompletionTests(unittest.TestCase):
             stack.enter_context(patch.object(hyperv_backup, "_remove_stranded_checkpoints"))
             stack.enter_context(patch.object(hyperv_backup, "_check_repository_access"))
             stack.enter_context(patch.object(hyperv_backup, "_back_up_disks", return_value=outputs))
-            self.save_metadata = stack.enter_context(patch("python.srv.services.session_manifests.save_metadata"))
+            self.save_metadata = stack.enter_context(patch("python.srv.services.session_manifests.save_metadata", side_effect=refused))
             stack.enter_context(patch("python.srv.services.session_manifests.apply_repository_immutability"))
             stack.enter_context(patch.object(hyperv_backup, "cancel_requested", return_value=False))
             stack.enter_context(patch.object(hyperv_backup, "open_node", return_value=contextlib.nullcontext(node)))
@@ -115,7 +115,7 @@ class HyperVBackupCompletionTests(unittest.TestCase):
                 patch.object(storage_tool, "_fsync_path", side_effect=lambda path: (fsynced.append(Path(path).name), real_fsync(path)))
             )
             if flush_error is None:
-                result = hyperv_backup.run_hyperv_backup(task)
+                result = hyperv_backup.run_hyperv_backup(task, updates.append if updates is not None else None)
             else:
                 with self.assertLogs(hyperv_backup.logger, level="ERROR"):
                     with self.assertRaises(hyperv_backup.HyperVBackupError) as raised:
@@ -169,6 +169,26 @@ class HyperVBackupCompletionTests(unittest.TestCase):
         manifest = self._saved_manifest()
         self.assertEqual((result["resolved_backup_type"], result["parent_point_id"]), ("ActiveFull", None))
         self.assertIsNone(manifest["parent_point_id"])
+
+    def test_a_manifest_the_repository_does_not_take_warns_the_session(self) -> None:
+        updates: list[dict] = []
+        refused = storage_tool.StorageToolError("Failed to put the metadata in place: Is a directory")
+
+        result, *_ = self._run({}, None, refused=refused, updates=updates)
+
+        self.assertTrue(result["manifest_pending"])
+        warnings = [update["warning"] for update in updates if isinstance(update.get("warning"), dict)]
+        self.assertEqual([warning["code"] for warning in warnings], ["manifest_pending"])
+        self.assertIn("Is a directory", warnings[0]["message"])
+        self.assertEqual(warnings[0]["vm_name"], "et-vm")
+
+    def test_a_manifest_the_repository_takes_gives_no_warning(self) -> None:
+        updates: list[dict] = []
+
+        result, *_ = self._run({}, None, updates=updates)
+
+        self.assertNotIn("manifest_pending", result)
+        self.assertEqual([update["warning"] for update in updates if isinstance(update.get("warning"), dict)], [])
 
     def test_the_finished_backup_is_flushed_to_stable_storage_before_it_completes(self) -> None:
         result, task_root, destination_root, durable, discard, fsynced = self._run({"resolved_backup_type": "ActiveFull"}, None)

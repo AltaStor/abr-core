@@ -8,7 +8,14 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .exit_codes import GENERAL_ERROR, INVALID_STATE, INVALID_USAGE, NOT_FOUND
+from .exit_codes import (
+    GENERAL_ERROR,
+    INVALID_STATE,
+    INVALID_USAGE,
+    NOT_FOUND,
+    PERMISSION_DENIED,
+    UNAUTHORIZED,
+)
 
 
 @dataclass(slots=True)
@@ -71,6 +78,36 @@ def cli_error_from_parse_message(message: str) -> CliError:
         return CliError(code="invalid_argument", message=message, exit_code=INVALID_USAGE, details=details)
 
     return CliError(code="invalid_argument", message=message, exit_code=INVALID_USAGE)
+
+
+def cli_error_from_response(response: Any, fallback: str) -> CliError | None:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    error = body.get("error") if isinstance(body, dict) else None
+    detail = error if isinstance(error, dict) else body.get("detail") if isinstance(body, dict) else None
+    if not isinstance(detail, dict):
+        return None
+    status = response.status_code
+    return CliError(
+        code=str(detail.get("code") or "runtime_error"),
+        message=str(detail.get("message") or fallback),
+        exit_code=PERMISSION_DENIED
+        if status == 403
+        else UNAUTHORIZED
+        if status == 401
+        else INVALID_STATE
+        if status in {409, 503}
+        else NOT_FOUND
+        if status == 404
+        else INVALID_USAGE
+        if status in {400, 422}
+        else GENERAL_ERROR,
+        details=detail.get("details")
+        if isinstance(detail.get("details"), dict)
+        else {key: value for key, value in detail.items() if key not in {"code", "message"}},
+    )
 
 
 def cli_error_from_exception(exc: Exception) -> CliError:

@@ -412,13 +412,9 @@ def _write_synthetic_manifest(
         retention_days=retention_days,
         retention_till=retention_till,
     )
-    if state.get("manifest_pending"):
-        logger.warning(
-            "The repository did not take the manifest of session %s (%s); the catalog keeps it until repo verify or "
-            "repo rescan saves it",
-            task.get("id"),
-            state.get("manifest_error"),
-        )
+    pending = session_manifests.pending_warning(state)
+    if pending:
+        logger.warning("Session %s: %s", task.get("id"), pending["message"])
     return manifest, state
 
 
@@ -730,6 +726,19 @@ def run_synthetic_full(
             repository, destination_path, written_names, task_root, in_flight=in_flight, below=destination_root
         )
         raise
+    from python.srv.services import session_manifests
+
+    pending = session_manifests.pending_warning(manifest_state)
+    if pending and progress_callback is not None:
+        progress_callback(
+            {
+                "progress": 99,
+                "message": pending["message"],
+                "backup_root": str(task_root),
+                "log_level": "warn",
+                "warning": {**pending, "vm_name": vm_name},
+            }
+        )
     _emit(
         100,
         f"Synthetic full written to '{target_name}' from {len(points)} restore point(s): "

@@ -20,7 +20,7 @@ from python.srv.core.mongo_db_wrapper import (
 from python.srv.core.s3_diagnosis import S3Reply
 from python.srv.core.task_executor import TaskStopRequested
 from python.srv.plugins.pve import pve_restore
-from python.srv.plugins.pve.node_helper import NodeHelperError
+from python.srv.plugins.pve.node_helper import NodeHelperError, NodeHelperUnsupported
 from python.srv.plugins.pve.pve import (
     PveAccess,
     PveError,
@@ -47,7 +47,7 @@ from python.srv.plugins.pve.pve_restore import (
     run_pve_restore,
 )
 from python.srv.plugins.pve.ssh import CommandResult
-from python.srv.services import backup_catalog
+from python.srv.services import backup_catalog, session_lock
 from python.srv.services.engine import inventory_admin, restore_targets, vm_platforms
 from python.tests.srv.pve.fake_helper import FakeHelper
 
@@ -877,8 +877,10 @@ class SessionTests(unittest.TestCase):
         with patch.object(pve_restore, "verify_disk_tool_backup") as verified, self.assertRaises(PveRestoreError) as caught:
             self.run_session(cluster)
         self.assertNotIn("damaged", str(caught.exception))
+        self.assertNotIn("lost repository", str(caught.exception))
         self.assertIn("failed: copy failed: command", str(caught.exception))
         verified.assert_called()
+        self.assertEqual(len(cluster.shell_.checked), 2)
 
     def test_a_failure_that_is_not_the_copy_checks_no_data(self):
         cluster = FakeCluster({"status": "stopped", "exitstatus": "drive-scsi0: S3 bucket 'b' is not accessible"})
@@ -886,6 +888,245 @@ class SessionTests(unittest.TestCase):
         with patch.object(pve_restore, "verify_disk_tool_backup") as verified, self.assertRaises(PveRestoreError):
             self.run_session(cluster)
         verified.assert_not_called()
+        self.assertEqual(len(cluster.shell_.checked), 1)
+
+    def test_a_copy_cut_off_from_the_repository_names_the_lost_repository(self):
+        cluster = self._copy_failure()
+        cluster.shell_.unreachable = [None, "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: curlCode: 28, Timeout was reached"]
+        with patch.object(pve_restore, "verify_disk_tool_backup") as verified, self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster)
+        message = str(caught.exception)
+        self.assertIn(
+            "failed: the backup data is whole; node node1 lost repository S3 during the copy: S3 bucket 'backups' is "
+            "not accessible at endpoint http://s3.example.com:9000: curlCode: 28, Timeout was reached. PVE reported: "
+            "copy failed: command",
+            message,
+        )
+        self.assertIn("VM 120 the restore had created was removed", message)
+        self.assertEqual(len(cluster.shell_.checked), 2)
+        self.assertEqual(cluster.shell_.checked[-1][1], {"secret_key": "s3-secret"})
+        self.assertIn("PVE could not copy the backup data; checking that node node1 still reaches repository S3", self.messages())
+        verified.assert_called()
+
+    def test_an_smb_share_cut_off_during_the_copy_is_named_and_gets_only_its_password(self):
+        cluster = self._copy_failure()
+        REPOSITORIES["repo-s3"] = {"id": "repo-s3", "name": "NAS", "type": "smb", "server": "192.0.2.10", "share": "abr-repo$"}
+        smb = {"mode": "file", "folder": "pve", "path": "web", "smb": {"share": "//192.0.2.10/abr-repo$", "username": "abr"}}
+        secrets = {"smb_password": "share-secret", "encryption_key": "key-secret"}
+        cluster.shell_.unreachable = [
+            None,
+            (
+                "mounting //192.0.2.10/abr-repo$ failed: mount error(115): could not connect to 192.0.2.10; Unable to "
+                "find suitable address."
+            ),
+        ]
+        with (
+            patch.object(pve_restore, "node_repository", return_value=(smb, secrets)),
+            patch.object(pve_restore, "verify_disk_tool_backup"),
+            self.assertRaises(PveRestoreError) as caught,
+        ):
+            self.run_session(cluster)
+        self.assertIn(
+            "failed: the backup data is whole; node node1 lost repository NAS during the copy: mounting "
+            "//192.0.2.10/abr-repo$ failed: mount error(115): could not connect to 192.0.2.10; Unable to find suitable "
+            "address. PVE reported: copy failed",
+            str(caught.exception),
+        )
+        self.assertEqual(cluster.shell_.checked[-1][1], {"smb_password": "share-secret"})
+
+    def test_a_share_whose_host_account_is_refused_is_not_called_lost(self):
+        cluster = self._copy_failure()
+        REPOSITORIES["repo-s3"] = {"id": "repo-s3", "name": "NAS", "type": "smb", "server": "192.0.2.10", "share": "abr-repo$"}
+        smb = {"mode": "file", "folder": "pve", "path": "web", "smb": {"share": "//192.0.2.10/abr-repo$", "username": "abr"}}
+        cluster.shell_.unreachable = [None, "mounting //192.0.2.10/abr-repo$ failed: mount error(13): Permission denied"]
+        refused = "the file server refuses the host account abr-hosts (NT_STATUS_LOGON_FAILURE)"
+        with (
+            patch.object(pve_restore, "node_repository", return_value=(smb, {"smb_password": "share-secret"})),
+            patch.object(pve_restore, "repository_access_cause", return_value=refused) as asked,
+            patch.object(pve_restore, "verify_disk_tool_backup"),
+            self.assertRaises(PveRestoreError) as caught,
+        ):
+            self.run_session(cluster)
+        message = str(caught.exception)
+        self.assertIn(
+            "failed: the backup data is whole; node node1 cannot reach repository NAS: mounting //192.0.2.10/abr-repo$ "
+            f"failed: mount error(13): Permission denied. The cause: {refused}. PVE reported: copy failed",
+            message,
+        )
+        self.assertNotIn("lost repository", message)
+        self.assertEqual(asked.call_args.kwargs, {"writes": False})
+
+    def test_an_s3_key_refused_during_the_copy_is_named_as_at_the_start(self):
+        cluster = self._copy_failure()
+        cluster.shell_.unreachable = [
+            None,
+            (
+                "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: No response body.. Create "
+                "the bucket or enable bucket auto-creation."
+            ),
+        ]
+        self.bucket_reply = S3Reply(403, "InvalidAccessKeyId", "The Access Key Id you provided does not exist", "")
+        with patch.object(pve_restore, "verify_disk_tool_backup"), self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster)
+        message = str(caught.exception)
+        self.assertIn(
+            "failed: the backup data is whole; node node1 cannot use repository S3: The S3 server at "
+            "http://s3.example.com:9000 does not know the access key 'abr-dev'. Check the access key. If the key was "
+            'changed on the S3 server, give the repository the current one: abr repo edit --name "S3" --access-key '
+            "<key> --secret-key. PVE reported: copy failed",
+            message,
+        )
+        self.assertNotIn("lost repository", message)
+
+    def test_the_create_bucket_advice_is_left_out_of_a_lost_repository(self):
+        cluster = self._copy_failure()
+        cluster.shell_.unreachable = [
+            None,
+            (
+                "S3 bucket 'backups' is not accessible at endpoint http://s3.example.com:9000: curlCode: 28, Timeout was "
+                "reached. Create the bucket or enable bucket auto-creation."
+            ),
+        ]
+        with patch.object(pve_restore, "verify_disk_tool_backup"), self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster)
+        self.assertIn("curlCode: 28, Timeout was reached. PVE reported: copy failed", str(caught.exception))
+        self.assertNotIn("Create the bucket", str(caught.exception))
+
+    def test_a_node_that_still_reaches_data_not_checked_keeps_pves_reason_alone(self):
+        cluster = self._copy_failure()
+        with (
+            patch.object(pve_restore, "verify_disk_tool_backup", side_effect=pve_restore.StorageToolError("no access")),
+            self.assertRaises(PveRestoreError) as caught,
+        ):
+            self.run_session(cluster)
+        message = str(caught.exception)
+        self.assertIn("failed: copy failed: command", message)
+        self.assertNotIn("whole", message)
+        self.assertNotIn("lost repository", message)
+
+    def test_a_place_is_taken_as_named_only_as_a_whole_word(self):
+        self.assertTrue(pve_restore._names("S3 bucket 's3' is not accessible at endpoint http://s3.example.com", "s3"))
+        self.assertFalse(pve_restore._names("not accessible at endpoint http://s3.example.com", "s3"))
+        self.assertFalse(pve_restore._names("abr-pve-backup could not open it", "backup"))
+        self.assertFalse(pve_restore._names("anything", ""))
+
+    def test_a_lost_repository_with_data_not_checked_does_not_call_it_whole(self):
+        cluster = self._copy_failure()
+        cluster.shell_.unreachable = [None, "Timeout was reached"]
+        with (
+            patch.object(pve_restore, "verify_disk_tool_backup", side_effect=pve_restore.StorageToolError("no access")),
+            self.assertRaises(PveRestoreError) as caught,
+        ):
+            self.run_session(cluster)
+        message = str(caught.exception)
+        self.assertNotIn("whole", message)
+        self.assertIn("failed: node node1 lost repository S3 (S3 bucket backups at endpoint http://s3.example.com:9000) during the copy: Timeout was reached. PVE reported: copy failed", message)
+
+    def test_damaged_data_is_named_even_when_the_node_lost_the_repository(self):
+        cluster = self._copy_failure()
+        cluster.shell_.unreachable = [None, "Timeout was reached"]
+        damaged = pve_restore.DiskToolCorruptBackup("CRC32C mismatch for restored chunk 0!", corrupt_ranges=1, data_ranges=40)
+        with patch.object(pve_restore, "verify_disk_tool_backup", side_effect=damaged), self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster)
+        message = str(caught.exception)
+        self.assertIn("failed: the backup data is damaged: backup", message)
+        self.assertNotIn("lost repository", message)
+
+    def test_a_node_that_cannot_be_asked_keeps_pves_reason(self):
+        cluster = self._copy_failure()
+        cluster.shell_.unreachable = [None, pve_restore.SshError("connection reset")]
+        with patch.object(pve_restore, "verify_disk_tool_backup"), self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster)
+        message = str(caught.exception)
+        self.assertIn("failed: copy failed: command", message)
+        self.assertNotIn("lost repository", message)
+
+    def test_an_smb_repository_is_named_by_its_share(self):
+        place = pve_restore._repository_place({"mode": "file", "folder": "", "smb": {"share": "//192.0.2.10/abr-repo$"}})
+        self.assertEqual(place, ("share //192.0.2.10/abr-repo$", ["//192.0.2.10/abr-repo$"]))
+
+    def test_an_s3_repository_without_an_endpoint_is_named_by_its_region(self):
+        place = pve_restore._repository_place({"mode": "s3", "folder": "backups", "s3": {"region": "eu-central-1"}})
+        self.assertEqual(place[0], "S3 bucket backups in region eu-central-1")
+        self.assertEqual(pve_restore._repository_place({"mode": "s3", "folder": "backups", "s3": {}})[0], "S3 bucket backups")
+
+    def test_the_place_is_named_when_the_nodes_reason_leaves_part_of_it_out(self):
+        cluster = self._copy_failure()
+        cluster.shell_.unreachable = [None, "S3 bucket 'backups' is not accessible: Timeout was reached"]
+        with patch.object(pve_restore, "verify_disk_tool_backup"), self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster)
+        self.assertIn(
+            "lost repository S3 (S3 bucket backups at endpoint http://s3.example.com:9000) during the copy: S3 bucket "
+            "'backups' is not accessible: Timeout was reached",
+            str(caught.exception),
+        )
+
+    def test_a_node_helper_too_old_to_check_keeps_pves_reason(self):
+        cluster = self._copy_failure()
+        cluster.shell_.unreachable = [None, NodeHelperUnsupported("too old to check a repository")]
+        with patch.object(pve_restore, "verify_disk_tool_backup"), self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster)
+        self.assertIn("failed: copy failed: command", str(caught.exception))
+        self.assertNotIn("lost repository", str(caught.exception))
+
+    def test_a_repository_the_node_cannot_be_given_keeps_pves_reason(self):
+        cluster = self._copy_failure()
+        real = pve_restore.node_repository
+        calls = []
+
+        def node_repository(*args):
+            calls.append(args)
+            if len(calls) > 1:
+                raise pve_restore.PveBackupError("S3 repository S3 has no access key of its own")
+            return real(*args)
+
+        with (
+            patch.object(pve_restore, "node_repository", side_effect=node_repository),
+            patch.object(pve_restore, "verify_disk_tool_backup"),
+            self.assertRaises(PveRestoreError) as caught,
+        ):
+            self.run_session(cluster)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("failed: copy failed: command", str(caught.exception))
+        self.assertIn("VM 120 the restore had created was removed", str(caught.exception))
+
+    def test_an_in_place_copy_cut_off_from_the_repository_keeps_its_note(self):
+        cluster = FakeCluster({"status": "stopped", "exitstatus": "copy failed: command '/usr/bin/qemu-img convert -p -n -f raw -O raw -- /dev/nbd0 zeroinit:/dev/zvol/x' failed: exit code 1"})
+        cluster.state = "stopped"
+        cluster.config.update(agent="1", description="the web server", smbios1="uuid=1234", boot="order=scsi0;net0")
+        cluster.config_after_start = {"memory": "128", "meta": "rtime=1"}
+        cluster.shell_.unreachable = [None, "Timeout was reached."]
+        with patch.object(pve_restore, "verify_disk_tool_backup"), self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+        message = str(caught.exception)
+        self.assertIn("failed: the backup data is whole; node node1 lost repository S3 (S3 bucket backups at endpoint http://s3.example.com:9000) during the copy: Timeout was reached. PVE reported: copy failed", message)
+        self.assertIn("PVE had removed the drives of web (9002) and replaced its configuration", message)
+
+    def test_a_restore_followed_again_after_a_restart_names_the_lost_repository(self):
+        cluster = self._copy_failure()
+        ctime = point_ctime(BACKUPS["point-c"])
+        cluster.shell_.files[f"/run/abr/restore-9002-{ctime}.result.json"] = json.dumps(cluster.result).encode()
+        earlier = {
+            "pve_run": {
+                "kind": "restore",
+                "upid": UPID,
+                "node": NODE,
+                "target_vmid": "120",
+                "created_vm": True,
+                "ctime": ctime,
+                "run_id": "task-9",
+                "storages": {"scsi0": "local-lvm"},
+                "log_lines": 40,
+            }
+        }
+        cluster.named["web-restored"] = [{"vmid": "120", "node": NODE}]
+        cluster.shell_.unreachable = ["Timeout was reached"]
+        with patch.object(pve_restore, "verify_disk_tool_backup"), self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster, result=earlier)
+        self.assertEqual(cluster.api.followed, [{"upid": UPID, "log_start": 40}])
+        self.assertNotIn(f"/nodes/{NODE}/qemu", [path for path, _ in cluster.api.started])
+        self.assertEqual(len(cluster.shell_.checked), 1)
+        self.assertIn("the backup data is whole; node node1 lost repository S3", str(caught.exception))
 
     def test_a_check_that_cannot_run_keeps_pves_reason(self):
         cluster = self._copy_failure()
@@ -1463,6 +1704,27 @@ class SessionTests(unittest.TestCase):
 
         self.assertEqual(cluster.api.started, [])
         self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
+
+    def test_a_host_account_the_file_server_refuses_is_named_by_reading_the_chain_folder(self):
+        cluster = FakeCluster()
+        cluster.shell_.unreachable = "mounting //nas/backup failed: mount error(13): Permission denied"
+        cause = (
+            "the file server refuses the host account abr-hosts (NT_STATUS_LOGON_FAILURE): give the repository the "
+            "account's current password with abr repo edit --host-password"
+        )
+
+        with (
+            patch.object(session_lock, "host_access_problem", return_value=cause) as diagnosed,
+            self.assertRaises(PveRestoreError) as raised,
+        ):
+            self.run_session(cluster)
+
+        self.assertTrue(str(raised.exception).startswith(f"Node {NODE} cannot reach repository S3: mounting //nas/backup"))
+        self.assertTrue(str(raised.exception).endswith(f"Permission denied. The cause: {cause}"), str(raised.exception))
+        (repository, folder), options = diagnosed.call_args
+        self.assertEqual(options, {"writes": False})
+        self.assertIsInstance(folder, Path)
+        self.assertEqual(cluster.api.started, [])
 
     def test_a_new_vm_under_a_name_a_vm_of_the_cluster_has_is_refused_before_anything_is_made(self):
         cluster = FakeCluster()

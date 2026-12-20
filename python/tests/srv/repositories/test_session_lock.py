@@ -295,6 +295,46 @@ class HostAccessTests(_SessionCase):
         self.assertIsNone(session_lock.host_access_problem({"type": "s3"}, self.session))
 
 
+class HostReadTests(_SessionCase):
+    def test_a_run_that_reads_names_only_a_refused_logon_or_share_and_never_writes(self) -> None:
+        for refusal, words in (
+            (smb_acl.ProbeRefusal("logon", "NT_STATUS_LOGON_FAILURE"), "abr repo edit --host-password"),
+            (smb_acl.ProbeRefusal("share", "NT_STATUS_ACCESS_DENIED"), "may not open the share"),
+            (smb_acl.ProbeRefusal("write", "NT_STATUS_ACCESS_DENIED"), None),
+            (None, None),
+        ):
+            with self.subTest(refusal=refusal), patch.object(smb_acl, "read_probe", return_value=refusal) as read, patch.object(
+                smb_acl, "write_probe"
+            ) as written, patch.object(smb_acl.Smbcacls, "read") as acl_read:
+                problem = session_lock.host_access_problem(self.repository, self.session, writes=False)
+            if words is None:
+                self.assertIsNone(problem)
+            else:
+                self.assertIn(words, problem)
+            self.assertEqual(read.call_args.args[1], self.session)
+            written.assert_not_called()
+            acl_read.assert_not_called()
+
+
+class HostUnreachableTests(_SessionCase):
+    def test_a_file_server_this_server_cannot_reach_either_names_no_cause(self) -> None:
+        for writes in (True, False):
+            for status in ("NT_STATUS_IO_TIMEOUT", "NT_STATUS_HOST_UNREACHABLE", "NT_STATUS_CONNECTION_REFUSED"):
+                with self.subTest(writes=writes, status=status), patch.object(
+                    smb_acl, "write_probe", return_value=smb_acl.ProbeRefusal("write", status)
+                ), patch.object(smb_acl, "read_probe", return_value=smb_acl.ProbeRefusal("write", status)), patch.object(
+                    smb_acl.Smbcacls, "read"
+                ) as acl_read:
+                    self.assertIsNone(session_lock.host_access_problem(self.repository, self.session, writes=writes))
+                acl_read.assert_not_called()
+
+    def test_a_local_failure_while_finding_the_cause_keeps_the_message_as_it_was(self) -> None:
+        with patch.object(smb_acl, "write_probe", side_effect=OSError("No space left on device")), self.assertLogs(
+            session_lock.LOGGER, "WARNING"
+        ):
+            self.assertIsNone(session_lock.host_access_problem(self.repository, self.session))
+
+
 class OwnShareTests(_SessionCase):
     def setUp(self) -> None:
         super().setUp()
@@ -352,6 +392,11 @@ class OwnShareTests(_SessionCase):
         self.assertIn("is not open for the share account abr-smb-p4m8z1wt", problem)
         with patch.object(posix_acl, "is_open", return_value=True):
             self.assertIsNone(session_lock.host_access_problem(self.own, self.session))
+
+    def test_a_run_that_reads_a_share_of_this_server_asks_nothing(self) -> None:
+        with patch.object(posix_acl, "is_open") as asked:
+            self.assertIsNone(session_lock.host_access_problem(self.own, self.session, writes=False))
+        asked.assert_not_called()
 
     def test_the_repository_check_leaves_a_share_of_this_server_to_its_share_check(self) -> None:
         with patch.object(smb_acl, "probe_share") as probed:

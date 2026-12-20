@@ -193,7 +193,9 @@ class Database:
         logger.debug("Indexes verified for %d collections.", len(specs))
 
     @_retry()
-    def upsert(self, collection: str, id_field: str, document: dict[str, Any]) -> None:
+    def upsert(
+        self, collection: str, id_field: str, document: dict[str, Any], *, unset: tuple[str, ...] = ()
+    ) -> None:
         doc_id = document.get(id_field)
         if not doc_id:
             return
@@ -201,12 +203,20 @@ class Database:
         payload = copy.deepcopy(document)
         created_at = payload.pop("created_at", now)
         payload["updated_at"] = now
-        self._db[collection].update_one(
-            {id_field: doc_id},
-            {"$set": payload, "$setOnInsert": {"created_at": created_at}},
-            upsert=True,
-        )
+        update: dict[str, Any] = {"$set": payload, "$setOnInsert": {"created_at": created_at}}
+        if unset:
+            update["$unset"] = dict.fromkeys(unset, "")
+        self._db[collection].update_one({id_field: doc_id}, update, upsert=True)
         logger.debug("Upserted '%s' in '%s'.", doc_id, collection)
+
+    @_retry()
+    def update_if(
+        self, collection: str, match: dict[str, Any], fields: dict[str, Any], *, unset: tuple[str, ...] = ()
+    ) -> bool:
+        update: dict[str, Any] = {"$set": {**fields, "updated_at": _utc_now()}}
+        if unset:
+            update["$unset"] = dict.fromkeys(unset, "")
+        return self._db[collection].update_one(match, update).matched_count == 1
 
     @_retry()
     def get(self, collection: str, id_field: str, doc_id: str) -> dict[str, Any] | None:

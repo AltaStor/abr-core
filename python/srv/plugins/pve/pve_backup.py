@@ -241,6 +241,9 @@ def repository_problem(
     name: str,
     emit: Callable[..., None],
     repository: dict[str, Any] | None = None,
+    session: Path | None = None,
+    *,
+    writes: bool = True,
 ) -> str | None:
     """Has the node open the repository as its run will, before anything changes for the run, so that a repository the
     node cannot reach fails the run before vzdump freezes the guest and makes its fleecing images, and before a restore
@@ -256,7 +259,7 @@ def repository_problem(
         emit(f"{exc}; the run goes on without checking that node {node} reaches repository {name}", log_level="warn")
         return None
     if reason:
-        return unusable_repository_message(node, name, reason, repository)
+        return unusable_repository_message(node, name, reason, repository, session, writes=writes)
     emit(f"Node {node} reaches repository {name}")
     return None
 
@@ -275,12 +278,28 @@ def s3_refusal(repository: dict[str, Any] | None, reason: str) -> str | None:
     )
 
 
-def unusable_repository_message(node: str, name: str, reason: str, repository: dict[str, Any] | None) -> str:
+def unusable_repository_message(
+    node: str,
+    name: str,
+    reason: str,
+    repository: dict[str, Any] | None,
+    session: Path | None = None,
+    *,
+    writes: bool = True,
+) -> str:
     refusal = s3_refusal(repository, reason)
-    if refusal is None:
-        return f"Node {node} cannot reach repository {name}: {without_create_hint(reason)}"
-    logger.warning("Node %s could not open repository %s: %s", node, name, reason)
-    return f"Node {node} cannot use repository {name}: {refusal}"
+    if refusal is not None:
+        logger.warning("Node %s could not open repository %s: %s", node, name, reason)
+        return f"Node {node} cannot use repository {name}: {refusal}"
+    message = f"Node {node} cannot reach repository {name}: {without_create_hint(reason)}"
+    cause = repository_access_cause(repository, session, writes=writes)
+    return f"{message}. The cause: {cause}" if cause else message
+
+
+def repository_access_cause(
+    repository: dict[str, Any] | None, session: Path | None, *, writes: bool = True
+) -> str | None:
+    return session_lock.host_access_problem(repository, session, writes=writes) if session is not None else None
 
 
 def immutability_option(repository: dict[str, Any]) -> dict[str, Any] | None:
@@ -1359,6 +1378,7 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                         compression_level=compression_level,
                         repository=repository,
                         located=located,
+                        task_root=task_root,
                         emit=emit,
                         progress_callback=progress_callback,
                     )
@@ -1933,6 +1953,7 @@ def _start(
     compression_level: int,
     repository: dict[str, Any],
     located: dict[str, Any],
+    task_root: Path,
     emit: Callable[..., None],
     progress_callback: ProgressCallback,
 ) -> tuple[str, str, SecretsOffer | None]:
@@ -2011,6 +2032,7 @@ def _start(
         repository_name(repository),
         lambda message, **extra: emit("prepare", 14, message, **extra),
         repository,
+        task_root,
     )
     if problem:
         raise PveRepositoryUnusable(problem)
@@ -2153,12 +2175,6 @@ def _write_manifest(
         manifest, task=task, repository=repository, abr_path=abr_path, point_id=point_id, parent=parent
     )
     state = session_manifests.write_session_manifest(repository, abr_path, completed, written)
-    if state.get("manifest_pending"):
-        message = (
-            f"The repository did not take the manifest of this session ({state.get('manifest_error')}); the server "
-            "keeps it and saves it again with repo verify or repo rescan"
-        )
-        emit("finalize", 92, message, log_level="warn", warning={"code": "manifest_pending", "message": message})
     try:
         make_durable(task_root, up_to=destination_root)
     except OSError as exc:
@@ -2169,4 +2185,8 @@ def _write_manifest(
             f"The backup was written but could not be flushed to stable storage in {task_root}: {exc}. It is not kept, "
             "so a crash cannot leave a restore point with empty files."
         ) from exc
+    pending = session_manifests.pending_warning(state)
+    if pending:
+        vm_name = str(completed.get("vm_name") or "")
+        emit("finalize", 92, pending["message"], log_level="warn", warning={**pending, **({"vm_name": vm_name} if vm_name else {})})
     return {"point_id": point_id, "session": completed.get("session") or "", **state}

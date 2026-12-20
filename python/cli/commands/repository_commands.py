@@ -8,9 +8,11 @@ import os
 import sys
 from urllib.parse import urlparse
 
+import requests
+
 from ..compact_help_formatter import CompactHelpFormatter
-from ..errors import CliStructuredError
-from ..exit_codes import INVALID_STATE, INVALID_USAGE
+from ..errors import CliError, CliStructuredError, cli_error_from_response
+from ..exit_codes import GENERAL_ERROR, INVALID_STATE, INVALID_USAGE, NOT_FOUND
 from ..models.views import human_size
 from ..parsing.common_arguments import add_name_or_id_selector
 from ..parsing.secret_arguments import (
@@ -222,6 +224,17 @@ def _read_config_password() -> str:
             message=f"No password provided; set {CONFIG_PASSWORD_ENV_VAR} or run interactively",
             exit_code=INVALID_USAGE,
         ) from exc
+
+
+def _unparsed_error(exc: requests.HTTPError) -> CliError:
+    try:
+        body = exc.response.json()
+    except ValueError:
+        body = exc.response.text
+    code, exit_code = {404: ("not_found", NOT_FOUND), 409: ("invalid_state", INVALID_STATE)}.get(
+        exc.response.status_code, ("runtime_error", GENERAL_ERROR)
+    )
+    return CliError(code=code, message=f"Request failed: {exc}: {body}", exit_code=exit_code)
 
 
 def _print_rebuild_report(report: dict) -> None:
@@ -1152,20 +1165,45 @@ class RepositoryCommands:
         if args.adopt_server_id:
             payload["adopt_server_id"] = args.adopt_server_id
         status = 0
+        failed: list[str] = []
+        failure = 0
         for repository_id, label in repositories:
-            result = run_with_elapsed_indicator(
-                lambda: deps.context.api_client.post(
-                    f"api/v1/repositories/{repository_id}/rebuild", json=payload, timeout=REBUILD_TIMEOUT_SECONDS
-                ),
-                label=f"{'Checking' if args.dry_run else 'Rebuilding'} repository {label}",
-            )
+            try:
+                result = run_with_elapsed_indicator(
+                    lambda repository_id=repository_id: deps.context.api_client.post(
+                        f"api/v1/repositories/{repository_id}/rebuild", json=payload, timeout=REBUILD_TIMEOUT_SECONDS
+                    ),
+                    label=f"{'Checking' if args.dry_run else 'Rebuilding'} repository {label}",
+                )
+            except requests.HTTPError as exc:
+                if not args.all or exc.response is None or exc.response.status_code in {401, 403}:
+                    raise
+                error = cli_error_from_response(exc.response, str(exc)) or _unparsed_error(exc)
+                error.details = {**error.details, "repository_id": repository_id, "repository_name": label}
+                failed.append(label)
+                failure = failure or error.exit_code
+                if deps.context.output != "table":
+                    print(error.to_json(), file=sys.stderr)
+                else:
+                    print(
+                        f"Error: Repository {label} was not {'checked' if args.dry_run else 'rebuilt'}: {error.message}",
+                        file=sys.stderr,
+                    )
+                continue
             if deps.context.output != "table":
                 deps.context.print_output(result, [("repository_name", "REPOSITORY")])
                 continue
             _print_rebuild_report(result)
             if result.get("classes", {}).get("unreadable") or result.get("broken_links"):
                 status = INVALID_STATE
-        return status
+        if failed and deps.context.output == "table":
+            verb = "checked" if args.dry_run else "rebuilt"
+            print(
+                f"{verb.capitalize()} {len(repositories) - len(failed)} of {len(repositories)} repositories; "
+                f"not {verb}: {', '.join(failed)}",
+                file=sys.stderr,
+            )
+        return failure or status
 
     def cleanup(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)

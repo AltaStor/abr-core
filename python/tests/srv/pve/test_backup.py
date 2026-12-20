@@ -924,6 +924,33 @@ class SessionTests(unittest.TestCase):
         self.assertEqual((cluster.shell_.written, cluster.shell_.offered), ({}, {}))
         self.assertEqual(len(self.discarded), 1)
 
+    def test_a_host_account_the_file_server_refuses_is_named_with_the_fix_at_the_nodes_check(self):
+        cluster = self._full_cluster()
+        cluster.shell_.unreachable = "mounting //nas/backup failed: mount error(13): Permission denied"
+        cause = (
+            "the file server refuses the host account NAS\\abr-hosts (NT_STATUS_LOGON_FAILURE): give the repository the "
+            "account's current password with abr repo edit --host-password"
+        )
+        with (
+            patch.object(pve_backup.session_lock, "host_access_problem", return_value=cause) as diagnosed,
+            self.assertRaises(PveBackupError) as raised,
+        ):
+            self.run_session(cluster)
+
+        self.assertEqual(
+            str(raised.exception),
+            "Node node1 cannot reach repository S3: mounting //nas/backup failed: mount error(13): Permission denied. "
+            f"The cause: {cause}",
+        )
+        diagnosed.assert_called_once_with(S3, self.task_root, writes=True)
+        self.assertEqual(cluster.api.started, [])
+
+    def test_a_node_check_that_passes_asks_the_file_server_nothing(self):
+        with patch.object(pve_backup.session_lock, "host_access_problem") as diagnosed:
+            self.run_session(self._full_cluster())
+
+        diagnosed.assert_not_called()
+
     def test_a_key_the_s3_storage_refuses_is_named_with_the_fix_and_no_cleanup_of_what_was_never_written(self):
         cluster = self._full_cluster()
         cluster.shell_.unreachable = (
@@ -2364,6 +2391,50 @@ class ConsistencySessionTests(SessionTests):
 
         self.assertEqual((outcome["consistency"], outcome["consistency_reason"], outcome["warnings"]), (None, None, []))
         self.assertNotIn("quiesce", outcome["pve_run"])
+
+
+
+class PendingManifestTests(unittest.TestCase):
+    def write(self, refused):
+        from python.srv.core.storage_tool import StorageToolError
+        from python.srv.services import session_manifests
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        task_root = root / "job" / "9002" / "task-1"
+        task_root.mkdir(parents=True)
+        order: list[str] = []
+        updates: list[tuple] = []
+        task = {"id": "task-1", "job_id": "job-1", "parameters": {}}
+        manifest = {"vm_name": "web", "vm_external_id": "9002", "disks": []}
+        repository = {"id": "repo-1", "name": "repo", "type": "local", "path": str(root)}
+        error = StorageToolError("Failed to put the metadata in place: Is a directory") if refused else None
+        with (
+            patch.object(session_manifests, "save_metadata", side_effect=error),
+            patch.object(session_manifests, "apply_repository_immutability"),
+            patch.object(pve_backup, "make_durable", side_effect=lambda *a, **k: order.append("flushed")),
+        ):
+            state = pve_backup._write_manifest(
+                task, manifest, repository, str(task_root), task_root, root, [], None,
+                lambda *args, **kwargs: (order.append("emitted"), updates.append((args, kwargs))),
+            )
+        self.addCleanup(session_manifests.drop_manifest, state["point_id"])
+        return state, updates, order
+
+    def test_a_manifest_the_repository_does_not_take_warns_the_session_after_the_flush(self):
+        state, updates, order = self.write(refused=True)
+
+        self.assertTrue(state["manifest_pending"])
+        [(args, kwargs)] = updates
+        self.assertEqual(kwargs["warning"]["code"], "manifest_pending")
+        self.assertEqual(kwargs["warning"]["vm_name"], "web")
+        self.assertIn("Is a directory", kwargs["warning"]["message"])
+        self.assertEqual(order, ["flushed", "emitted"])
+
+    def test_a_manifest_the_repository_takes_gives_no_warning(self):
+        state, updates, _order = self.write(refused=False)
+
+        self.assertNotIn("manifest_pending", state)
+        self.assertEqual(updates, [])
 
 
 if __name__ == "__main__":

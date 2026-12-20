@@ -205,7 +205,12 @@ A repository the node cannot reach fails the session before vzdump starts, with 
 `Node pve1 cannot reach repository NAS: mounting //nas/backup failed: mount error(115): could not connect to
 192.0.2.7; Unable to find suitable address.`: the guest is not frozen, no fleecing image is made, and PVE records no
 failed backup task. The node opens an S3 bucket with the repository's keys and mounts an SMB share read-only with the
-hosts' account, without writing to either, and gives up after 90 seconds.
+hosts' account, without writing to either, and gives up after 90 seconds. For an SMB repository with a host account, the
+backup server then opens the share as the host account itself and adds what it finds as `The cause: ...`: a password
+the file server refuses (`the file server refuses the host account <account> (NT_STATUS_LOGON_FAILURE): give the
+repository the account's current password with abr repo edit --host-password`), a share the account may not open, or,
+for a backup, a session folder the account may not write into. A restore only reads the chain's folder, so it names only
+the first two.
 
 Before vzdump starts, the backup server also checks the room on the fleecing storage. PVE reserves the full size of
 the VM's disks for the fleecing images on thick LVM, and on ZFS unless the storage is sparse, so a backup needs that
@@ -358,7 +363,11 @@ unlocks the VM first, the session log says so, and the session names a device it
 `nbd-client -d` command that does. When PVE cannot copy a disk (`copy failed`, `qemu-img convert ... failed`), the
 backup server checks the backups of that restore point's chain on the appliance, as `abr backup verify` does, and when
 one fails its CRC32C check the session says the backup data is damaged, names the backup, the disk and the restore
-point, and gives PVE's own message after it.
+point, and gives PVE's own message after it. Before that check the server asks the node whether it still reaches the
+repository; when it does not, the session says the node lost the repository during the copy with the node's reason,
+names the share, or the bucket with its endpoint or region, when that reason does not, says that the backup data is
+whole when the check found it so, and gives PVE's message after it. When the S3 service refuses the key, or the file
+server the host account, the session names that as a restore start does instead.
 
 **In place** (`abr restore start --in-place --force`) restores over the VM itself, keeping its VMID, MAC addresses and
 SMBIOS uuid, with each disk on the storage the VM keeps it on now. Each storage needs free room for the VM's disks on it
@@ -485,6 +494,7 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | `Node ... cannot use repository ...: The S3 server at ... does not know the access key ...`, or `The manifest of restore point ... cannot be read from repository ...:` with the same causes (or `rejected the request signature`, `denied the access key ...`, `S3 bucket ... does not exist`, `refused the region ...`) | The S3 storage answered and refused the repository's settings, as `abr repo verify` names it: the backup or restore stopped before it wrote or changed anything. A key disabled, deleted or rotated on the storage: give the repository the current key with `abr repo edit --name <repo> --access-key <key> --secret-key` |
 | `S3 bucket ... is not accessible at endpoint ...: curlCode: 28` | The network between that node and the S3 endpoint: the node gave up after several attempts to connect |
 | `mounting //server/share failed` | The share's account and password, and that every node reaches the share on TCP 445 |
+| `mounting //server/share failed: mount error(13): Permission denied. The cause: the file server refuses the host account ...` | The host account's password was changed on the file server: give the repository the current one with `abr repo edit --name <repo> --host-password` |
 | `unsupported type 'abr'` in the output of `pvesm` or `pvesh` on a node | The node has no abr-pve-backup package while the cluster has the abr storage: a backup on that node installs the package, or remove the package from every node, which removes the storage with the last of them |
 | `storage 'abr' does not exist` | The cluster has no abr storage, as after abr-pve-backup was removed from every node: set it up again with `abr inventory edit --password` |
 | `does not have the abr-pve-backup package, and this appliance has none` | Put the package on the appliance (`ALTASTOR_PVE_PACKAGE_PATH`), or install it on the node |
@@ -517,6 +527,7 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | `would land on bridge ..., which AltaStor may not use: its Proxmox VE user ... has no SDN.Use on ...` or `Bridge ... is not in inventory ... because AltaStor may not use it` | A PVE ACL takes the bridge away from `abr@pve`: give it `SDN.Use` on that path (for example by removing the ACL entry that restricts it), then rescan the inventory, or map the adapter to another bridge |
 | `VM ... is not the VM this job backed up: its SMBIOS UUID is ...` | The job's VM was deleted and another created under its VMID; back the new VM up with a job of its own and remove it from this job |
 | `In-place recovery replaces VM ..., which is now named ...` | The VMID belongs to another VM now; restore as a new VM, or rename the VM back if it is the same one |
+| `node ... lost repository ... during the copy: ...`, after `the backup data is whole;` when the check on the appliance found it so | The node lost the repository while PVE copied a disk (network, file server or S3 service gone); the node's own reason is named, and the share, or the bucket with its endpoint or region, when that reason does not name it. Check that the node reaches the file server on TCP 445 or the S3 endpoint, then restore again |
 | `the backup data is damaged: backup ... fails its CRC32C check` | The restore point's backup data is damaged on the repository; run `abr backup verify --id <chain>` to mark the damaged points, and restore from an earlier intact point |
 | `PVE had removed the disks of ... before the restore failed` | Restore the VM again from the same restore point once the cause is fixed |
 | `start backups of this storage from AltaStor`, `AltaStor restore points are restored from AltaStor` (PVE task log) | The backup or restore was started in PVE; start it from AltaStor |
