@@ -238,7 +238,10 @@ Besides the sessions, every repository holds under `.abr-catalog`:
 - `<server ID>/jobs-<UTC time>`, the job definitions: jobs, inventories,
   repositories, and the GFS marks and recycle bin states of restore points, as
   plain JSON. They are written after backups, at most every 15 minutes, and
-  once a day; the newest 14 are kept. `abr repo show-jobs` shows them. They
+  once a day; a last write dated later than the server's clock, as after the
+  clock was set back, counts as long ago, so they are written at the next check,
+  and documents dated later than the clock are read after the others. The
+  newest 14 are kept. `abr repo show-jobs` shows them. They
   hold no key, credential or user name, but whoever can read the repository can
   read the job and VM names, the schedules and the inventory addresses.
 

@@ -203,6 +203,60 @@ class JobDefinitionsTests(_Catalog):
         self.assertEqual(len(self.definitions_files()), 3)
         self.assertTrue((self.root / ".abr-catalog" / "repository.abrm").is_file())
 
+    def test_a_last_write_ahead_of_the_clock_counts_as_long_ago(self) -> None:
+        self.catalog()
+        del REPOSITORIES["smb"], REPOSITORIES["s3"]
+        start = datetime.now(timezone.utc)
+        write = repository_catalog.write_due_job_definitions
+        self.assertEqual(write(start + timedelta(days=2)), {"repo": None})
+
+        with self.assertLogs(repository_catalog.logger, "WARNING") as logged:
+            self.assertEqual(write(start), {"repo": None})
+
+        self.assertIn("later than the server's clock", logged.output[0])
+        self.assertEqual(write(start + timedelta(minutes=30)), {})
+        TASKS["t1"] = {"id": "t1", "result": {"point_id": "p1", "finished_at": (start + timedelta(hours=1)).isoformat()}}
+        self.assertEqual(write(start + timedelta(hours=2)), {"repo": None})
+
+    def test_a_failed_write_dated_ahead_of_the_clock_is_tried_again(self) -> None:
+        self.catalog()
+        del REPOSITORIES["smb"], REPOSITORIES["s3"]
+        start = datetime.now(timezone.utc)
+        failed = {"at": (start + timedelta(days=2)).isoformat(), "error": "no room"}
+        self.state[repository_catalog.STATE_ID] = {
+            "id": repository_catalog.STATE_ID,
+            "written_at": start.isoformat(),
+            "repositories": {"repo": failed},
+        }
+
+        due = repository_catalog.due_repositories(start + timedelta(minutes=5))
+
+        self.assertEqual([repository["id"] for repository in due], ["repo"])
+
+    def test_a_backup_dated_ahead_of_the_clock_does_not_make_every_check_due(self) -> None:
+        self.catalog()
+        del REPOSITORIES["smb"], REPOSITORIES["s3"]
+        start = datetime.now(timezone.utc)
+        write = repository_catalog.write_due_job_definitions
+        TASKS["t1"] = {"id": "t1", "result": {"point_id": "p1", "finished_at": (start + timedelta(days=4)).isoformat()}}
+
+        self.assertEqual(write(start), {"repo": None})
+        self.assertEqual(write(start + timedelta(minutes=20)), {})
+        self.assertEqual(write(start + timedelta(minutes=40)), {})
+
+    def test_definitions_dated_ahead_of_the_clock_are_read_after_the_others(self) -> None:
+        self.catalog()
+        start = datetime.now(timezone.utc)
+        with patch.object(repository_catalog, "_now", lambda: start + timedelta(days=2)):
+            repository_catalog.write_job_definitions(REPOSITORIES["repo"], repository_catalog.job_definitions())
+        JOBS[JOB_DAILY]["retention_days"] = 7
+        repository_catalog.write_job_definitions(REPOSITORIES["repo"], repository_catalog.job_definitions())
+
+        newest = repository_catalog.show_job_definitions("repo")["servers"][0]["newest"]
+
+        daily = next(job for job in newest["jobs"] if job["id"] == JOB_DAILY)
+        self.assertEqual(daily["retention_days"], 7)
+
     def test_a_server_without_jobs_writes_none(self) -> None:
         self.assertEqual(repository_catalog.write_due_job_definitions(), {})
 
@@ -251,6 +305,18 @@ class RebuildWithJobDefinitionsTests(_Catalog):
         inventory = HYPERVISORS[INVENTORY]
         self.assertEqual((inventory["status"], inventory["address"]), ("placeholder", "https://pve.lab:8006"))
         self.assertTrue(report["job_definitions"]["used"])
+
+    def test_definitions_dated_ahead_of_the_clock_give_way_to_the_ones_written_since(self) -> None:
+        self.lost_catalog()
+        document = json.loads(self.definitions_files()[0].read_text())
+        next(job for job in document["jobs"] if job["id"] == JOB_DAILY)["schedule"]["time"] = "05:00"
+        ahead = datetime.now(timezone.utc) + timedelta(days=2)
+        with patch.object(repository_catalog, "_now", lambda: ahead):
+            repository_catalog.write_job_definitions(REPOSITORIES["repo"], document)
+
+        self.rebuild()
+
+        self.assertEqual(JOBS[JOB_DAILY]["schedule"]["time"], "01:00")
 
     def test_points_get_their_gfs_marks_and_the_recycle_bin_back_with_time_to_undelete(self) -> None:
         self.lost_catalog()

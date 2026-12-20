@@ -416,6 +416,11 @@ All notable changes to this project are documented in this file.
 - Proxmox VE: a restore whose session lost its task removed, or tried to remove, the VM that the task went on to
   restore. It now asks PVE how the task stands, and leaves the VM to a task that still runs or ended OK, naming the
   task; a new VM is removed only when its task failed.
+- After the server's clock was set back, the job definitions were not written into the repositories again, after
+  backups or daily, until the clock passed the time of their last write, and nothing was logged. A last write dated
+  later than the clock now counts as long ago: they are written at the next check, and the server log says why. The
+  documents written while the clock was ahead are read after the others, by abr repo show-jobs and by a rebuild, and a
+  backup that finished while the clock was ahead no longer makes them due at every check.
 - `abr repo rebuild --all` ended at the first repository it could not read, with that repository's error alone,
   and the repositories after it were neither rebuilt nor named. It now goes on through every repository, names each
   one it could not rebuild with its error, and ends with a non-zero exit code.
