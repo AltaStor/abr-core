@@ -1543,7 +1543,7 @@ CONFIG_BACKUP_TARGET = "Store the export as the configuration backup in the root
 CONFIG_BACKUP_SOURCE = "Import the configuration backup stored in the root of this repository"
 INVENTORY_BACKUP_REPOSITORIES = "The repositories the inventory backups go into, by name (case-insensitive) or ID; omitted on creation: the repositories of the inventory's backup jobs"
 INVENTORY_BACKUP_PASSWORD = "The password the inventory backups are encrypted with, at least 8 characters; kept encrypted with the server's credential key and never shown. A backup made before a change keeps the password it was made with"
-INVENTORY_BACKUP_KEEP = "How many backups of the inventory each repository keeps, 1 to 3650 (14 on creation); a backup still under Object Lock stays until its hold ends"
+INVENTORY_BACKUP_KEEP = "How many of the backups it made the job keeps in each repository, 1 to 3650 (14 on creation); a backup still under Object Lock stays until its hold ends"
 INVENTORY_BACKUP_RECOVERY_KEY = "true makes a new recovery key, which the answer shows once as new_recovery_key and which opens every backup made from then on besides the password; false stops using one. Only the key's public half is kept"
 INVENTORY_BACKUP_SECRET = "The password of the job that made the backup, or its recovery key (abrk1-...); omitted: the passwords of this server's inventory-backup jobs of the inventory are tried"
 REPLICATION_SOURCE_JOB = "The backup job whose restore points update the replica, by name (case-insensitive); or source_job_id. It must back up exactly one VM"
@@ -2694,7 +2694,7 @@ class ConfigBackupListResult(_LenientModel):
 class InventoryBackupDTO(_LenientModel):
     repository_id: DocStr = None
     repository_name: DocStr = None
-    name: DocStr = Field(default=None, description="abr-inventory-<inventory ID>-<UTC time>, the object's name in the repository's folder .abr-inventory without .abrm")
+    name: DocStr = Field(default=None, description="abr-inventory-<inventory ID>-<UTC time>-job-<job ID>, the object's name in the repository's folder .abr-inventory without .abrm")
     location: DocStr = Field(default=None, description="Where the object is: a path in a file repository, an s3:// address in an S3 one")
     inventory_id: DocStr = None
     inventory_name: DocStrOrNull = Field(default=None, description="The inventory's name when the backup was made; without the envelope, its name in the catalog")

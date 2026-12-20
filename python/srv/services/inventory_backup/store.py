@@ -2,7 +2,7 @@
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 
 """Keeping inventory backups in a repository: the object in its folder .abr-inventory, its Object Lock hold, and the
-newest N.
+newest N each job made there.
 
 The folder keeps the objects apart from the sessions and leaves the repository's own folder as it is.
 The disk tool makes it, at mode 750, when the first backup is stored, and lists it with list --metadata, which names
@@ -20,7 +20,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Collection
 
 from python.srv.core.s3_diagnosis import describe_delete_failure, tool_detail
 from python.srv.core.storage_tool import (
@@ -36,7 +36,7 @@ from python.srv.core.storage_tool import (
     save_metadata,
 )
 
-from .envelope import parse_object_name
+from .envelope import job_of_name, parse_object_name
 from .job_settings import DEFAULT_KEEP
 from .service import MadeBackup
 
@@ -118,9 +118,11 @@ def stored_names(repository: dict[str, Any], inventory_id: str | None = None) ->
     return sorted(found, key=lambda entry: (entry[2], entry[0]), reverse=True)
 
 
-def store_backup(repository: dict[str, Any], made: MadeBackup, *, keep: int = DEFAULT_KEEP) -> Stored:
+def store_backup(
+    repository: dict[str, Any], made: MadeBackup, *, keep: int = DEFAULT_KEEP, jobs: Collection[str] = ()
+) -> Stored:
     """Write the object into the repository's folder of inventory backups, hold it, and remove what falls out of the
-    newest keep.
+    newest keep that its job made there.
 
     The tool makes the folder when it is not there, so the caller makes sure that the share of an SMB repository is
     mounted, or the folder and the object would go onto the server's own disk under the mount point.
@@ -160,7 +162,7 @@ def store_backup(repository: dict[str, Any], made: MadeBackup, *, keep: int = DE
             {"mode": lock["mode"], "retention_days": lock["retention_days"], "held_until": held_until} if lock else None
         ),
     )
-    _apply_retention(repository, made, keep, stored)
+    _apply_retention(repository, made, keep, stored, set(jobs))
     logger.info(
         "Stored the inventory backup %s in %s (%d bytes)%s",
         made.name,
@@ -171,7 +173,7 @@ def store_backup(repository: dict[str, Any], made: MadeBackup, *, keep: int = DE
     return stored
 
 
-def _apply_retention(repository: dict[str, Any], made: MadeBackup, keep: int, stored: Stored) -> None:
+def _apply_retention(repository: dict[str, Any], made: MadeBackup, keep: int, stored: Stored, jobs: set[str]) -> None:
     inventory_id = str(made.envelope.get("inventory_id") or "")
     try:
         names = [entry[0] for entry in stored_names(repository, inventory_id)]
@@ -182,9 +184,12 @@ def _apply_retention(repository: dict[str, Any], made: MadeBackup, keep: int, st
         # The listing does not show what was just written, so it cannot be trusted to say what is old
         stored.warnings.append("The new backup is not in the repository's listing, so no older backup is removed")
         return
+    own = job_of_name(made.name)
+    alone = jobs <= {own}
+    counted = [name for name in names if job_of_name(name) == own or (alone and job_of_name(name) not in jobs)]
     new_time = parse_object_name(made.name)[1]
     # Only backups made before this one are removed: after a clock that ran wrong, a later time is not an older backup
-    for name in [name for name in names[keep:] if name != made.name and parse_object_name(name)[1] < new_time]:
+    for name in [name for name in counted[keep:] if name != made.name and parse_object_name(name)[1] < new_time]:
         try:
             remove_disk_tool_backup(
                 repository, inventory_backup_folder(repository), name, timeout=REMOVE_TIMEOUT_SECONDS

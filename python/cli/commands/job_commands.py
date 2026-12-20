@@ -360,8 +360,9 @@ class JobCommands:
                 "Create an inventory-backup job.\n\n"
                 "Each run collects the configuration of the inventory's cluster through its nodes: the cluster's "
                 "database and /etc/pve, the corosync key and configuration, and each node's own files and report. It "
-                "stores the encrypted archive in the root of each repository as abr-inventory-<inventory ID>-<time>, "
-                "next to the VM backups, and keeps the newest of them (--keep, 14 by default). Without --repo or "
+                "stores the encrypted archive in the folder .abr-inventory of each repository as "
+                "abr-inventory-<inventory ID>-<time>-job-<job ID>, next to the VM backups, and keeps the newest it "
+                "made there (--keep, 14 by default). Without --repo or "
                 "--repo-id the repositories of the inventory's backup jobs are taken; without --schedule the job runs "
                 "daily at 02:00. The archive holds the cluster's keys, protected by the password: set "
                 f"{INVENTORY_BACKUP_PASSWORD_ENV_VAR} to script this, or omit it to be prompted. --recovery-key makes "
@@ -394,7 +395,7 @@ class JobCommands:
             "--keep",
             type=int,
             metavar="N",
-            help="How many backups of the inventory each repository keeps, 1-3650 (default 14)",
+            help="How many of the backups it made the job keeps in each repository, 1-3650 (default 14)",
         )
         create_inventory_backup.add_argument(
             "--recovery-key",
@@ -463,7 +464,7 @@ class JobCommands:
             "--keep",
             type=int,
             metavar="N",
-            help="Inventory-backup jobs only: how many backups each repository keeps, 1-3650",
+            help="Inventory-backup jobs only: how many of the backups it made the job keeps in each repository, 1-3650",
         )
         recovery = edit.add_mutually_exclusive_group()
         recovery.add_argument(

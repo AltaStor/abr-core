@@ -70,6 +70,8 @@ class InventoryBackupFixture:
         # One run a day, so that every run gets an object of its own
         days = (f"2026-12-{day:02d}T02:00:00Z" for day in itertools.count(10))
         self.enterContext(patch.object(job, "_object_time", side_effect=lambda: next(days)))
+        jobs = (f"cfg-{number}" for number in itertools.count(1))
+        self.enterContext(patch.object(job_create, "uuid4", side_effect=lambda: next(jobs)))
         self.loads: list[str] = []
         reading.forget_envelopes()
         self.addCleanup(reading.forget_envelopes)

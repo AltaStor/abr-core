@@ -31,7 +31,7 @@ from .base import CommandDependencies
 
 PASSWORD_ENV_VAR = "ABR_INVENTORY_BACKUP_PASSWORD"
 OPEN_TIMEOUT_SECONDS = 1800
-_NAME = re.compile(r"^abr-inventory-(?P<inventory>.+)-(?P<time>[0-9]{8}T[0-9]{6}Z)$")
+_NAME = re.compile(r"^abr-inventory-(?P<inventory>.+)-(?P<time>[0-9]{8}T[0-9]{6}Z)(?:-job-(?P<job>.+))?$")
 GUIDE_FAILURES = ("node", "cluster", "file", "database")
 SECRET_HELP = (
     "The password of the job that made the backup, or its recovery key (abrk1-...); without this flag the server "
@@ -52,7 +52,7 @@ def _api_path(item: dict[str, Any], action: str = "") -> str:
 
 
 def _add_backup_selector(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--name", help="The backup, abr-inventory-<inventory ID>-<time>, as list shows it")
+    parser.add_argument("--name", help="The backup, abr-inventory-<inventory ID>-<time>-job-<job ID>, as list shows it")
     parser.add_argument("--inventory", help="Without --name: the newest backup of this inventory, by name")
     parser.add_argument(
         "--inventory-id", dest="inventory_id", help="Without --name: the newest backup of this inventory, by ID"
@@ -167,7 +167,7 @@ class InventoryBackupCommands:
                 "it.\n\n"
                 "Examples:\n"
                 '  abr inventory-backup show --inventory "PVE-Lab"\n'
-                '  abr inventory-backup show --name abr-inventory-<id>-20261215T020000Z --repo "SMB-Main"'
+                '  abr inventory-backup show --name abr-inventory-<id>-20261215T020000Z-job-<job id> --repo "SMB-Main"'
             ),
             formatter_class=CompactHelpFormatter,
         )
@@ -183,8 +183,8 @@ class InventoryBackupCommands:
                 "a problem.\n\n"
                 "Examples:\n"
                 '  abr inventory-backup verify --inventory "PVE-Lab"\n'
-                '  abr inventory-backup verify --name abr-inventory-<id>-20261215T020000Z --repo "S3-Offsite" '
-                "--password"
+                "  abr inventory-backup verify --name abr-inventory-<id>-20261215T020000Z-job-<job id> "
+                '--repo "S3-Offsite" --password'
             ),
             formatter_class=CompactHelpFormatter,
         )
@@ -245,8 +245,8 @@ class InventoryBackupCommands:
                 "lines too, unless --no-content.\n\n"
                 "Examples:\n"
                 '  abr inventory-backup diff --inventory "PVE-Lab"\n'
-                "  abr inventory-backup diff --name abr-inventory-<id>-20261215T020000Z --with "
-                'abr-inventory-<id>-20261201T020000Z --repo "SMB-Main"'
+                "  abr inventory-backup diff --name abr-inventory-<id>-20261215T020000Z-job-<job id> --with "
+                'abr-inventory-<id>-20261201T020000Z-job-<job id> --repo "SMB-Main"'
             ),
             formatter_class=CompactHelpFormatter,
         )
@@ -310,7 +310,8 @@ class InventoryBackupCommands:
             found = _NAME.match(name)
             if not found:
                 raise _usage(
-                    f"{name} is not the name of an inventory backup, which is abr-inventory-<inventory ID>-<time>"
+                    f"{name} is not the name of an inventory backup, which is "
+                    "abr-inventory-<inventory ID>-<time>-job-<job ID>"
                 )
             params["inventory_id"] = found.group("inventory")
         elif args.inventory or args.inventory_id:

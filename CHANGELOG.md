@@ -540,6 +540,10 @@ All notable changes to this project are documented in this file.
 - The restore guide of an inventory backup named every guest of a node or cluster, in the node's facts and again in
   the ABR step, some 3,700 lines for 5,000 guests. It names the first 20 and counts the rest, the ABR step lists their
   files with `abr inventory-backup files`, and the guide's data still holds every guest.
+- An inventory-backup job's `--keep` counted every backup of the inventory in the repository, so a job that keeps 1
+  removed the backups another job of the same inventory had stored there. A backup's name now ends in the job that
+  made it, `-job-<job ID>`, and a job keeps the newest it made itself; a backup that no job storing there made, such as
+  one of a deleted job, counts for the job only while it is the only one of the inventory in that repository.
 - `abr repo add` took the repository ID from the marker in `.abr-catalog`, which the repository's own S3 key can
   rewrite even under Object Lock, over the ID the manifests of its sessions name; the marker's ID is now taken only
   when a manifest names it too or none names any, and the recovery guide says what Object Lock holds in

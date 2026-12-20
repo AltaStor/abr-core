@@ -286,7 +286,7 @@ than the manifests confirm it:
   refuse the location until `--force`.
 
 In its folder `.abr-inventory` a repository also holds the inventory backups
-of the inventory-backup jobs, `abr-inventory-<inventory ID>-<UTC time>`: the
+of the inventory-backup jobs, `abr-inventory-<inventory ID>-<UTC time>-job-<job ID>`: the
 configuration of a Proxmox VE cluster, encrypted with the job's password, with
 an envelope in front that names the inventory, the cluster and the nodes
 ([InventoryBackup.md](InventoryBackup.md)).
