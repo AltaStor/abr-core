@@ -374,6 +374,12 @@ All notable changes to this project are documented in this file.
   of `abr auth login`. The check was also skipped when its connection failed. The key is now checked on every connection
   that carries a request, through a proxy too, before anything is sent over it. The requests of a command share one
   connection.
+- Proxmox VE: a backup that waited more than an hour for the node's vzdump lock, held for example by a nightly PVE
+  backup job to Proxmox Backup Server, failed with "run file ... expired", which did not say that another backup held
+  the node, and raising `ALTASTOR_PVE_RUN_FILE_MINUTES` did not help, since the node helper kept the secrets for an
+  hour at most. vzdump now waits for the lock up to the run file's life less 5 minutes, and the session then names
+  the vzdump task that held it. The node helper keeps the secrets as long as the run file is valid (abr-pve-backup
+  1.0.24).
 - Proxmox VE: a backup or restore session ended at the first error answer of the API while its PVE task ran on: a
   node that could not reach the task's node (595, 596), a pveproxy that restarted (5xx), or the token that
   `abr inventory edit --password` had just replaced (401). Following a task now tries again through the next node for

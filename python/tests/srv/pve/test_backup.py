@@ -963,6 +963,7 @@ class SessionTests(unittest.TestCase):
                 "mode": "snapshot",
                 "remove": False,
                 "fleecing": "enabled=1,storage=local-lvm",
+                "lockwait": 55,
                 "notification-mode": "legacy-sendmail",
             },
         )
@@ -1301,6 +1302,38 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(cluster.api.started, [])
         self.assertEqual(cluster.shell_.written, {})
         self.assertIn({"vmid": "9002", "typefilter": "vzdump", "source": "active"}, cluster.task_queries)
+
+    def test_vzdump_waits_for_the_nodes_lock_less_than_the_run_file_lives(self):
+        for minutes, wait in (("60", 55), ("240", 235), ("3", 2), ("1", 1)):
+            with patch.dict("os.environ", {"ALTASTOR_PVE_RUN_FILE_MINUTES": minutes}):
+                self.assertEqual(pve_backup.lock_wait_minutes(), wait)
+
+    def test_a_backup_that_waited_too_long_for_the_nodes_lock_names_the_backup_that_held_it(self):
+        timeout = "can't acquire lock '/var/run/vzdump.lock' - got timeout"
+        cluster = FakeCluster(None, {"status": "stopped", "exitstatus": timeout})
+        cluster.log = ["INFO: trying to get global lock - waiting...", f"ERROR: {timeout}", f"TASK ERROR: {timeout}"]
+        job = "UPID:node1:0000AA01:01C9F3E0:691F0A00:vzdump::root@pam:"
+        cluster.tasks = [{"upid": job, "status": "RUNNING"}]
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "ERROR"):
+            with self.assertRaises(PveBackupError) as raised:
+                self.run_session(cluster)
+        self.assertIn(
+            f"vzdump of VM 9002 on node node1 waited 55 minutes for the node's backup lock, which vzdump task {job} of "
+            "root@pam held, and gave up: Proxmox VE allows one VM backup at a time on a node",
+            str(raised.exception),
+        )
+
+    def test_the_lock_is_held_by_the_other_running_vzdump_tasks_of_the_node(self):
+        job = "UPID:node1:0000AA01:01C9F3E0:691F0A00:vzdump::root@pam:"
+        api = UnseenRunTests.Api(
+            [
+                {"node": "node1", "upid": job, "status": "RUNNING"},
+                {"node": "node1", "upid": UPID, "status": "RUNNING"},
+                {"node": "node1", "upid": job.replace("AA01", "AA02"), "status": "OK"},
+            ]
+        )
+        self.assertEqual(pve_backup.lock_holders(api, "node1", UPID), [f"{job} of root@pam"])
+        self.assertEqual(api.asked, [("node1", {"typefilter": "vzdump", "source": "active"})])
 
     def test_a_session_that_lost_its_task_asks_the_provider_to_end_it_and_records_its_end_unknown(self):
         cluster = FakeCluster(_result({"scsi0": ("new", "new", "full")}))

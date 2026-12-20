@@ -224,6 +224,12 @@ each other. The task runs in PVE and does not depend on the backup server. Its U
 session the server lost by a restart follows the same task again when the server is back, and registers its backup. This
 holds for a task that still waits for the node's lock too: the node helper keeps the run's secrets for it meanwhile.
 
+A backup waits for the node's lock at most `ALTASTOR_PVE_RUN_FILE_MINUTES` less 5 minutes, 55 minutes by default. A
+PVE backup job, for example a nightly one to Proxmox Backup Server, holds the lock for all its VMs on the node, and so
+does a backup of another backup server. Past that time vzdump gives up, before its run file expires, and the session
+fails and names the vzdump task that held the lock; the job's retries back the VM up later. ABR backups and PVE backup
+jobs of the same nodes are best scheduled apart.
+
 A backup is of the whole VM, with the disks [What a backup takes](#what-a-backup-takes) lists; disk-level backups are
 refused.
 

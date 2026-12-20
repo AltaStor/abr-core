@@ -1017,6 +1017,10 @@ PROVIDER_STOP_SECONDS = 300.0
 FREEZE_STOP_SECONDS = 3900.0
 
 _GLOBAL_LOCK_WAIT = "trying to get global lock - waiting"
+# What vzdump says when it waited for its lock per node until lockwait ran out.
+_LOCK_TIMEOUT = "can't acquire lock '/var/run/vzdump.lock'"
+# vzdump gives up waiting for its lock this long before the run file expires.
+LOCK_WAIT_MARGIN_MINUTES = 5
 _STARTED_ON_VM = "Starting Backup of VM"
 
 
@@ -1266,6 +1270,36 @@ def _repeats(line: str, reason: str) -> bool:
     device, _, said = line.partition(": ")
     named = _FAILED_DRIVES.search(reason)
     return bool(said) and named is not None and named.group(1).split() == [device] and said in reason
+
+
+def lock_wait_minutes() -> int:
+    """How long vzdump waits for another backup that holds the node's lock: the run file's life less a margin, so that
+    a long wait ends with vzdump's own timeout, which says why, before the provider refuses the expired run file."""
+    life = env_int("ALTASTOR_PVE_RUN_FILE_MINUTES")
+    return max(1, life - min(LOCK_WAIT_MARGIN_MINUTES, life // 2))
+
+
+def lock_holders(api: Any, node: str, upid: str) -> list[str]:
+    """The other vzdump tasks that run on the node, one of which holds its lock, each by its UPID and user."""
+    holders = []
+    for entry in api.tasks(node, typefilter="vzdump", source="active"):
+        other = str(entry.get("upid") or "")
+        if not other or other == upid or str(entry.get("status") or "") != "RUNNING":
+            continue
+        try:
+            holders.append(f"{other} of {Upid.parse(other).user}")
+        except ValueError:
+            holders.append(other)
+    return holders
+
+
+def lock_timeout_message(vmid: str, node: str, holders: list[str]) -> str:
+    held = f"vzdump task {', '.join(holders)}" if holders else "another backup"
+    return (
+        f"vzdump of VM {vmid} on node {node} waited {lock_wait_minutes()} minutes for the node's backup lock, which "
+        f"{held} held, and gave up: Proxmox VE allows one VM backup at a time on a node. Back the VM up again once "
+        "that backup has ended; the job's retries do so"
+    )
 
 
 def _failure(vmid: str, node: str, status: dict[str, Any], result: dict[str, Any] | None, errors: list[str]) -> str:
@@ -1705,6 +1739,13 @@ def _register(
         if stopped():
             raise TaskStopRequested("Session stop requested")
         message = _failure(vmid, node, status, result, errors)
+        if _LOCK_TIMEOUT in message:
+            try:
+                holders = lock_holders(cluster.api, node, upid)
+            except PveApiError as exc:
+                logger.warning("Could not list the vzdump tasks of node %s: %s", node, exc)
+                holders = []
+            raise PveBackupError(lock_timeout_message(vmid, node, holders))
         message = lost_share_message(node, share, message) or lost_s3_message(node, repository, message) or message
         # In lock mode a refused share often shows only as a mount or write error: find the cause as the host.
         problem = session_lock.host_access_problem(repository, task_root)
@@ -2224,6 +2265,7 @@ def _start(
             mode="snapshot",
             remove=False,
             fleecing=f"enabled=1,storage={fleecing}",
+            lockwait=lock_wait_minutes(),
             **{"notification-mode": "legacy-sendmail"},
         )
     except BaseException:
