@@ -244,6 +244,17 @@ class CreateTests(_MountsCase):
         self.assertEqual((error.status_code, error.code), (503, "mounts_broker_unavailable"))
         self.assertIn("systemctl status altastor-backup-mounts.socket", error.message)
 
+    def test_a_busy_broker_is_named_busy_not_missing(self) -> None:
+        self.broker.refuse["mount"] = broker_client.BrokerBusy("/run/altastor-backup-mounts.sock closed every connection unread for 15 s")
+
+        error = self.refused(self.add)
+
+        self.assertEqual((error.status_code, error.code), (503, "mounts_broker_unavailable"))
+        self.assertIn("the mounts broker is busy", error.message)
+        self.assertIn("Try again in a few seconds", error.message)
+        self.assertNotIn("systemctl status", error.message)
+        self.assertEqual(REPOSITORIES, {})
+
     def test_a_later_refusal_unmounts_what_was_mounted(self) -> None:
         with patch.object(repository_checks, "_assert_repository_is_usable", side_effect=api_errors.api_error(422, "x", "probe failed")):
             self.refused(self.add)

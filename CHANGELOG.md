@@ -416,6 +416,10 @@ All notable changes to this project are documented in this file.
 - Proxmox VE: a restore whose session lost its task removed, or tried to remove, the VM that the task went on to
   restore. It now asks PVE how the task stands, and leaves the VM to a task that still runs or ended OK, naming the
   task; a new VM is removed only when its task failed.
+- A request to the shares or mounts broker that found its socket holding 4 connections was dropped by systemd and
+  failed at once as "could not be reached ... (Connection reset by peer)" or "(Broken pipe)", naming the package's
+  socket unit. The server now connects again for up to 15 s, so the request goes through once a slot is free; when
+  none is, it says the broker is busy.
 - A weekday option of abr job create and abr job edit (--days, --active-full-days, --synthetic-full-days,
   --verify-days) given no weekday, such as "" or ",", was refused naming "--weekdays", an option the CLI does not have.
   The refusal now names only the option given and lists the weekdays: "argument --days: must include at least one

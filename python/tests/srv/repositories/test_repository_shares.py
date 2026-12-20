@@ -597,6 +597,7 @@ class BrokerErrorTests(_SharesCase):
     def test_each_broker_answer_becomes_an_api_error_and_changes_nothing(self) -> None:
         cases = [
             (broker_client.BrokerUnavailable("nothing listens on /run/altastor-backup-shares.sock"), 503, "repository_share_unavailable", "altastor-backup-shares.socket"),
+            (broker_client.BrokerBusy("closed every connection unread for 15 s"), 503, "repository_share_unavailable", "the shares broker is busy"),
             (broker_client.BrokerRefused("refused", "smbd is not running"), 409, "repository_share_refused", "smbd is not running"),
             (broker_client.BrokerRefused("not_permitted", "uid 1000 may not use this broker"), 503, "repository_share_unavailable", "refused this server"),
             (broker_client.BrokerRefused("failed", "smbcontrol smbd failed"), 500, "repository_share_failed", "smbcontrol smbd failed"),
@@ -611,6 +612,16 @@ class BrokerErrorTests(_SharesCase):
                 self.assertIn("The share of Local-Repo-1 could not be created", error.message)
                 self.assertIn(text, error.message)
                 self.assert_unchanged(before)
+
+    def test_a_busy_broker_does_not_send_the_administrator_to_the_package(self) -> None:
+        self.broker.error = broker_client.BrokerBusy("/run/altastor-backup-shares.sock closed every connection unread for 15 s")
+
+        error = self.refused(self.share)
+
+        self.assertIn("Try again in a few seconds", error.message)
+        self.assertIn("journalctl -u 'altastor-backup-shares@*'", error.message)
+        self.assertNotIn("could not be reached", error.message)
+        self.assertNotIn("altastor-backup-server package", error.message)
 
     def test_the_socket_and_the_timeout_come_from_the_settings(self) -> None:
         with patch.dict("os.environ", {repository_shares.SOCKET_ENV: "/tmp/elsewhere.sock", repository_shares.TIMEOUT_ENV: "7"}), patch.object(

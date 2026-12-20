@@ -63,6 +63,7 @@ ACTIVE_STATUSES = frozenset({"queued", "pending", "running", "stopping"})
 CHECK_TIMEOUT_SECONDS = 60
 SOURCE_DEPTH = 2
 BROKER_UNIT = "altastor-backup-shares.socket"
+BROKER_INSTANCES = "altastor-backup-shares@*"
 SERVER_CACHE_SECONDS = 60
 UNROUTED_PROBE = "192.0.2.1"
 
@@ -153,6 +154,14 @@ def _name(record: dict[str, Any]) -> str:
 def _call_broker(operation: str, arguments: dict[str, str], *, what: str) -> dict[str, Any]:
     try:
         return broker_client.call(broker_socket(), operation, arguments, timeout=env_int(TIMEOUT_ENV))
+    except broker_client.BrokerBusy as exc:
+        raise api_error(
+            503,
+            "repository_share_unavailable",
+            f"{what}: the shares broker is busy: {exc}, as it does while it serves as many connections as its socket "
+            f"takes. Try again in a few seconds; if it stays so while nothing else uses it, its service does not start: "
+            f"journalctl -u '{BROKER_INSTANCES}'",
+        ) from exc
     except broker_client.BrokerUnavailable as exc:
         raise api_error(
             503,

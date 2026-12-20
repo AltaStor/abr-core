@@ -351,7 +351,12 @@ the reload, it puts the previous configuration back and removes the account it
 made. Concurrent requests wait for each other on a lock. Removing a share while
 smbd is stopped edits the configuration without a reload. The server waits
 `ABR_SHARES_BROKER_TIMEOUT_SECONDS` (60) for an answer; without the units it
-answers 503 `repository_share_unavailable` and names the socket unit.
+answers 503 `repository_share_unavailable` and names the socket unit. Both
+sockets take at most 4 connections at a time (`MaxConnections=4`) and systemd
+closes every further one unread; the server connects again for up to 15 s, so
+a request waits for a free slot, and only then answers 503
+(`repository_share_unavailable`, `mounts_broker_unavailable`) that the broker
+is busy.
 
 When the package is removed, its `prerm` closes every share before the files
 go: `cd /opt/altastor-backup && python3 -B -m python.srv.brokers.shares_broker --close-shares`,
