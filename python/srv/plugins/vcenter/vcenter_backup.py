@@ -1951,6 +1951,7 @@ def run_vcenter_backup(
     task_id = str(task.get("id") or "")
     written_backup_names: list[str] = []
     stop_requested_after_completion = False
+    outcome: dict[str, Any] = {}
     access_lock_moref: str | None = None
     watch_since: Any = None
     watch_moref = ""
@@ -3528,17 +3529,30 @@ def run_vcenter_backup(
                     "keeping the backup instead of discarding it.",
                     task.get("id"),
                 )
-            node.remove_snapshot(vm_name, snapshot_name)
-            logger.info(
-                "Backup snapshot %s removed for VM %s",
-                snapshot_name,
-                vm_name,
-            )
-            snapshot_name = None
-            _record_backup_snapshot(progress_callback, vm_name, None)
-            _release_access_lock(node, task, progress_callback, vm_name, access_lock_moref, _endpoint_name(service_type))
-            access_lock_moref = None
-            _consolidate_disks(node, task, progress_callback, vm_name)
+            # The backup is stored with its manifest. What is left only tidies up the VM, so its failure must not reach
+            # the handlers below, which discard the backup.
+            try:
+                node.remove_snapshot(vm_name, snapshot_name)
+            except Exception as exc:
+                logger.warning(
+                    "Backup task %s is complete, but its snapshot %s of VM %s could not be removed: %s. "
+                    "Trying once more with a new session.",
+                    task.get("id"),
+                    snapshot_name,
+                    vm_name,
+                    exc,
+                )
+            else:
+                logger.info(
+                    "Backup snapshot %s removed for VM %s",
+                    snapshot_name,
+                    vm_name,
+                )
+                snapshot_name = None
+                _record_backup_snapshot(progress_callback, vm_name, None)
+                _release_access_lock(node, task, progress_callback, vm_name, access_lock_moref, _endpoint_name(service_type))
+                access_lock_moref = None
+                _consolidate_disks(node, task, progress_callback, vm_name)
 
         if not stop_requested_after_completion and cancel_requested(task_id):
             stop_requested_after_completion = True
@@ -3555,7 +3569,7 @@ def run_vcenter_backup(
             len(disk_outputs),
             total_duration
         )
-        return {
+        outcome = {
             "operation": "backup",
             "worker_mode": "vcenter-abr-vmdk-tool",
             "hypervisor_kind": "vcenter",
@@ -3577,7 +3591,7 @@ def run_vcenter_backup(
             "cbt_enabled": cbt_enabled,
             "consistency": snapshot_consistency["consistency"],
             "consistency_reason": snapshot_consistency["consistency_reason"],
-            "snapshot_removed": True,
+            "snapshot_removed": snapshot_name is None,
             "stop_requested_after_completion": stop_requested_after_completion,
             "backup_root": str(task_root),
             "point_id": manifest_payload.get("point_id"),
@@ -3609,6 +3623,7 @@ def run_vcenter_backup(
             "compression_ratio": backup_compression_ratio,
             "finished_at": utc_now(),
         }
+        return outcome
     except ProcessCancelled as exc:
         logger.info(
             "Backup task %s stopped; discarding the backup data it had written.", task.get("id")
@@ -3663,6 +3678,7 @@ def run_vcenter_backup(
                     pass
                 with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl) as node:
                     node.remove_snapshot(vm_name, snapshot_name)
+                    outcome["snapshot_removed"] = True
                     _consolidate_disks(node, task, progress_callback, vm_name)
                 logger.info(
                     "Backup snapshot %s removed for VM %s",

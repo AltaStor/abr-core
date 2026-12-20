@@ -1935,6 +1935,51 @@ class TaskExecutorTests(unittest.TestCase):
         recorded = [update["backup_snapshot"] for update in updates if "backup_snapshot" in update]
         self.assertEqual(recorded, [{"vm_name": "demo-vm", "name": "demo-vm-snapshot"}])
 
+    def _run_backup_whose_snapshot_removal_fails(self, task_id: str, failures: int):
+        """Runs a backup whose first snapshot removals fail. Returns its result, progress and discarded backups."""
+        self._register_vcenter_hypervisor()
+        real_remove = FakeVCenterNode.remove_snapshot
+        attempts: list[str] = []
+        updates: list[dict[str, object]] = []
+
+        def fail_first(node, vm_name: str, snapshot_name: str) -> None:
+            attempts.append(snapshot_name)
+            if len(attempts) <= failures:
+                raise RuntimeError("vCenter task failed: Another task is already in progress.")
+            real_remove(node, vm_name, snapshot_name)
+
+        with patch.object(FakeVCenterNode, "remove_snapshot", fail_first), patch(
+            "python.srv.plugins.vcenter.vcenter_backup._discard_task_backups"
+        ) as discard:
+            result = self._run_backup(task_id, updates.append)
+        self.assertEqual(len(attempts), 2)
+        return result, updates, discard
+
+    def test_a_complete_backup_is_kept_when_the_first_removal_of_its_snapshot_fails(self) -> None:
+        FakeVCenterNode.access_lock_held = True
+
+        result, updates, discard = self._run_backup_whose_snapshot_removal_fails("task-snapshot-busy", 1)
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertTrue(result["result"]["snapshot_removed"])
+        self.assertEqual(FakeVCenterNode.snapshots_removed, ["demo-vm-snapshot"])
+        self.assertEqual(FakeVCenterNode.consolidations, ["demo-vm"])
+        self.assertFalse(FakeVCenterNode.access_lock_held)
+        self.assertEqual([update["warning"] for update in updates if update.get("warning")], [])
+        self.assertIsNone([update["backup_snapshot"] for update in updates if "backup_snapshot" in update][-1])
+        discard.assert_not_called()
+
+    def test_a_complete_backup_whose_snapshot_stays_is_kept_with_a_warning(self) -> None:
+        result, updates, discard = self._run_backup_whose_snapshot_removal_fails("task-snapshot-stays", 2)
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertFalse(result["result"]["snapshot_removed"])
+        self.assertEqual([update["warning"]["code"] for update in updates if update.get("warning")], ["snapshot_left"])
+        # The next backup of the VM finds the snapshot by this record
+        recorded = [update["backup_snapshot"] for update in updates if "backup_snapshot" in update]
+        self.assertEqual(recorded, [{"vm_name": "demo-vm", "name": "demo-vm-snapshot"}])
+        discard.assert_not_called()
+
     def test_a_backup_removes_the_snapshot_an_interrupted_backup_left_on_the_same_vm(self) -> None:
         self._register_vcenter_hypervisor()
         self.addCleanup(TASKS.clear)

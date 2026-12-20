@@ -308,6 +308,9 @@ All notable changes to this project are documented in this file.
   and the next command on it, such as turning the checkpoint into a reference point, could not be read by the host. The
   server now signs in again and sends the command once more. Only inventories over HTTP were affected, with Kerberos and
   NTLM alike, since backups and restores run two disks at a time.
+- A vSphere backup whose data and manifest were stored was deleted when the first removal of its snapshot failed, as
+  when another task held the VM for a moment. The restore point is now kept: the removal is tried once more, and a
+  snapshot that stays is the session warning `snapshot_left` and removed by the next backup of the VM.
 - CLI: the server's pinned key was checked on a connection of its own, and the requests went out on others that checked
   nothing, so whoever intercepted the traffic could let the check through and receive the session token or the password
   of `abr auth login`. The check was also skipped when its connection failed. The key is now checked on every connection
