@@ -5,11 +5,11 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from python.srv.core.storage_tool import StorageToolError
 from python.srv.plugins.vcenter import vcenter_restore
-from python.srv.plugins.vcenter.vcenter import _disk_size_bytes
+from python.srv.plugins.vcenter.vcenter import VCenterNode, _disk_size_bytes
 from python.srv.plugins.vcenter.vcenter_backup import _vm_config_changed_since_parent
 from python.srv.plugins.vcenter.vcenter_restore import _build_disk_layout, _disk_capacity_gb
 
@@ -37,6 +37,26 @@ class VSphereDiskSizeTests(unittest.TestCase):
         self.assertEqual(int(layout[0]["capacity_gb"] * 1024 * 1024), size // 1024)
         self.assertEqual(int(_disk_capacity_gb({"capacity_bytes": size + 512}) * 1024 * 1024), size // 1024 + 1)
         self.assertEqual(_disk_capacity_gb({"capacity_gb": 100.0}), 100.0)
+
+    def test_a_restore_creates_a_disk_under_1_gib_with_its_own_size(self) -> None:
+        disk = {"capacity_bytes": 256 * MIB, "capacity_gb": 0.25, "datastore_path": "[ds] vm/vm.vmdk"}
+
+        self.assertEqual(_disk_capacity_gb(disk), 0.25)
+        self.assertEqual(_build_disk_layout([disk])[0]["capacity_gb"], 0.25)
+        self.assertEqual(_disk_capacity_gb({"capacity_gb": 0.25}), 0.25)
+        for unknown in ({}, {"capacity_gb": None}, {"capacity_gb": "?"}, {"capacity_gb": 0}):
+            self.assertEqual(_disk_capacity_gb(unknown), 1.0, unknown)
+
+        node = VCenterNode("esxi.local", "root", "secret")
+        manager = MagicMock()
+        node.si = MagicMock()
+        node.si.RetrieveContent.return_value.virtualDiskManager = manager
+        with patch.object(node, "_wait_for_task"):
+            node.create_managed_disk(
+                datastore_name="ds", disk_path="[ds] vm.vmdk", capacity_gb=_disk_capacity_gb(disk), disk_type_code=1
+            )
+
+        self.assertEqual(manager.CreateVirtualDisk_Task.call_args.kwargs["spec"].capacityKb, 256 * 1024)
 
     def test_a_restore_of_an_older_record_takes_the_size_of_its_backup(self) -> None:
         layers = [

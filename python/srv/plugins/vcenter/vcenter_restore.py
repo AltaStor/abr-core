@@ -369,17 +369,16 @@ def _build_disk_layout(
 
 
 def _disk_capacity_gb(disk_entry: dict[str, Any]) -> float:
-    """The size a disk is created with, at least 1 GB."""
+    """The size a disk is created with: the backup's own, since the data mover refuses a disk of any other size."""
     exact = exact_capacity_bytes(disk_entry)
     if exact:
         # Disks are sized in KiB, so a size between two is rounded up
-        return max((exact + 1023) // 1024 / (1024 * 1024), 1.0)
-    capacity_value = disk_entry.get("capacity_gb")
+        return (exact + 1023) // 1024 / (1024 * 1024)
     try:
-        capacity_gb = float(capacity_value) if capacity_value not in (None, "") else 1.0
+        capacity_gb = float(disk_entry.get("capacity_gb") or 0)
     except (TypeError, ValueError):
-        capacity_gb = 1.0
-    return max(capacity_gb, 1.0)
+        capacity_gb = 0.0
+    return capacity_gb if capacity_gb > 0 else 1.0
 
 
 def _fill_exact_capacity(disk: dict[str, Any], layers: list[dict[str, Any]], repository: dict[str, Any] | None) -> None:

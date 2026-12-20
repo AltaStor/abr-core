@@ -308,6 +308,8 @@ All notable changes to this project are documented in this file.
   and the next command on it, such as turning the checkpoint into a reference point, could not be read by the host. The
   server now signs in again and sends the command once more. Only inventories over HTTP were affected, with Kerberos and
   NTLM alike, since backups and restores run two disks at a time.
+- vSphere: a disk smaller than 1 GiB was restored into a disk of 1 GiB, which abr-vmdk-tool refuses over the VDDK
+  because its size is not that of the backup. It now gets its own size.
 - A vSphere restore from a point without stored data for a disk failed with a Python error, for a new VM after it was
   created. It now says that no restore layers were found for the disk, before anything is created.
 - vSphere incrementals recorded every changed area of a disk in the manifest, the catalog and the session, where

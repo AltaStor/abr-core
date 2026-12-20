@@ -2137,7 +2137,7 @@ class VCenterNode(Hypervisor):
         spec = vim.VirtualDiskManager.FileBackedVirtualDiskSpec()
         spec.adapterType = "lsiLogic"
         spec.diskType = hostagent_disk_type_from_code(disk_type_code, eager_zeroed=eager_zeroed)
-        spec.capacityKb = int(max(capacity_gb, 1.0) * 1024 * 1024)
+        spec.capacityKb = int(capacity_gb * 1024 * 1024)
 
         task = self.si.RetrieveContent().virtualDiskManager.CreateVirtualDisk_Task(
             name=disk_path,
