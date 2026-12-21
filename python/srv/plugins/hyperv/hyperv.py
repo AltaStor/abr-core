@@ -167,6 +167,10 @@ BUSY_OPERATIONS = frozenset(
         "MigratingPlannedVm",
     }
 )
+# Those during which Hyper-V moves the VM or its disks. It changes no checkpoint of the VM meanwhile.
+MOVING_OPERATIONS = frozenset(
+    {"MigratingVirtualMachine", "StorageMigrationPhaseOne", "StorageMigrationPhaseTwo", "MigratingPlannedVm"}
+)
 CONSISTENCY_LEVELS = {"application": 1, "crash": 2}
 
 
@@ -1182,6 +1186,10 @@ class HyperVNode(Hypervisor):
             )
         return state
 
+    def is_moving(self, vm_name: str) -> bool:
+        """Whether Hyper-V is moving the VM to another host or its disks to another place."""
+        return bool(MOVING_OPERATIONS.intersection(self.locate_vm(vm_name).get("operational_status") or []))
+
     def ensure_cbt_enabled(self, vm_name: str) -> bool:
         """Nothing to enable: taking a recovery checkpoint turns resilient
         change tracking on for the VM's disks. Returns False ("nothing had to
@@ -1315,7 +1323,8 @@ class HyperVNode(Hypervisor):
 
     def convert_to_reference_point(self, vm_name: str, snapshot_name: str) -> Dict[str, Any]:
         """Merge a backup's recovery checkpoint back into the VM, keeping the
-        change tracking position it marked as a reference point."""
+        change tracking position it marked as a reference point. The answer's
+        disks say where the checkpoint had each disk (slot and path)."""
         rows = self._run_vm_script(vm_name, "reference_point.ps1", {"checkpoint_id": str(snapshot_name)})
         point = dict(rows[0]) if rows else {}
         logger.info(
@@ -1871,9 +1880,15 @@ class HyperVNode(Hypervisor):
         """Delete files on a node; returns the ones that could not be removed."""
         if not paths:
             return []
-        sidecars = [f"{path}{suffix}" for path in paths if path.lower().endswith((".vhdx", ".avhdx")) for suffix in (".rct", ".mrt")]
-        rows = self._run_script("remove_files.ps1", {"paths": [*paths, *sidecars]}, node)
+        rows = self._run_script("remove_files.ps1", {"paths": _with_change_tracking(paths)}, node)
         return [str(item) for item in ((rows[0] if rows else {}).get("failed") or [])]
+
+    def existing_disk_files(self, node: str, paths: List[str]) -> List[str]:
+        """Those of the disk files, and of their change tracking files, that are on a node."""
+        if not paths:
+            return []
+        rows = self._run_script("existing_files.ps1", {"paths": _with_change_tracking(paths)}, node)
+        return [str(item) for item in ((rows[0] if rows else {}).get("paths") or [])]
 
     def backup(
         self,
@@ -1926,6 +1941,12 @@ class _ToolOutput:
 
 
 _CONTROLLER_ORDER = {"ide": 0, "scsi": 1}
+
+
+def _with_change_tracking(paths: List[str]) -> List[str]:
+    """Disk files, and after them the files Hyper-V keeps their change tracking in."""
+    tracked = [path for path in paths if path.lower().endswith((".vhdx", ".avhdx"))]
+    return [*paths, *(f"{path}{suffix}" for path in tracked for suffix in (".rct", ".mrt"))]
 
 
 def _slot_sort_key(slot: str) -> tuple[int, int, int, str]:

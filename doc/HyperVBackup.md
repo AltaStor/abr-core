@@ -272,6 +272,27 @@ warning. A repository that cannot be reached again within that time, or a disk
 that fails on every attempt, fails the run, naming the host and the share or the
 S3 endpoint. An S3 storage that does not answer is reported as such, whether
 before the run or during it, and not as a missing bucket.
+**Do not move a VM's storage while its backup runs**, and start no backup during
+a move (it is refused as `is busy (StorageMigrationPhaseOne)`). Hyper-V allows
+the move, and the backup still has the right data:
+
+- A disk that is being read stays readable at its old place to the end. A disk
+  whose turn comes later, or that is started again, is read from where the
+  checkpoint has it by then. The change tracking moves with the disks, so the
+  next backup is incremental.
+- Hyper-V deletes the old file of a disk when that disk has moved, and does not
+  try again when the backup has the file open. Such `.vhdx`, `.rct` and `.mrt`
+  files stay in the old folder. The session names them in a warning
+  (`old_disk_files_left`) and leaves it to you to delete them, since another VM
+  may use a disk they are the parent of.
+- During a move Hyper-V neither turns a checkpoint into a reference point nor
+  removes it. A backup that has read its disks by then waits up to
+  `ALTASTOR_HYPERV_MOVE_WAIT_SECONDS` (3600) for the move to end, whether of the
+  storage or of the VM to another node. After that the backup is kept with a
+  warning (`checkpoint_left`), the next backup of the VM removes the checkpoint,
+  and that one is a full backup. A stop during the wait ends the run without a
+  restore point.
+
 A write that failed because the share is full is not retried: the session says
 that the repository ran out of space, with the free space when the disk
 started and the room the disk takes on the host before compression (an upper
@@ -538,6 +559,8 @@ Lock validation. Credentials and encryption keys are never written to either.
 | `is busy (MergingDisks)` | A checkpoint merge from an earlier operation is still running; retry later |
 | `Application-consistent checkpoint ... failed` | The guest's *Backup (volume shadow copy)* integration service or VSS writers |
 | `no longer knows the previous backup's position` | Expected after a disk was moved or replaced; that disk was backed up in full and the others incrementally |
+| `was moved while this backup read its disks, so Hyper-V could not delete the old files` | A warning: the backup is complete. Delete the files it names from the old folder once you are sure that no other VM uses them |
+| `waiting up to ... s for the move to end` | The VM or its storage is being moved. The backup goes on when Hyper-V has finished (`ALTASTOR_HYPERV_MOVE_WAIT_SECONDS`) |
 | `Virtual switch(es) ... do not exist on` | Map the adapters to switches the target host has; in place, recreate the switch the VM was connected to, or restore out of place |
 | `did not list its VMs within` (server log) | That node's Hyper-V management service or cluster storage; the node is shown as unavailable and the rest of the cluster goes on. A node may take 90 s, and 2 s more for each VM it had at the inventory's last scan |
 | `has N checkpoint(s); replacing its disks would break` | Delete the VM's checkpoints, or restore out of place |

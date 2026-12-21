@@ -127,6 +127,7 @@ has not. `--keep` leaves everything in place. A VM whose name does not start wit
 | control | `control-s3-lost` | The S3 storage lost for 40 s during a backup and during a restore: both wait and complete |
 | control | `control-s3-gone` | The S3 storage gone before a backup, which then takes no checkpoint, and gone for good during one: both fail and name the host and the storage |
 | control, smb | `control-smb-lost` | The SMB share lost for 90 s, longer than Windows itself bridges, during a backup and during a restore: both wait and complete |
+| control | `control-storage-move` | The storage of a VM with four disks moves while a backup reads the first two: the others are read at the new place, and the session names the old files that stay. A backup that is done before a move has ended waits for it. The backups after it are incremental |
 | control, cluster | `control-migrate` | A highly available VM that moves to the other host and back is backed up incrementally on each |
 | control, cluster | `control-migrate-during` | A VM that moves live to the other host while its backup runs: the backup completes and restores with the data of its checkpoint; nothing stays, and the next backup is incremental |
 

@@ -2,9 +2,10 @@
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 #
 # Control of runs and what goes wrong around them: a stop in each stage of a backup, the backup server killed during a
-# run, the S3 storage lost for a while and for good, and a VM that moves between the hosts.
+# run, the S3 storage lost for a while and for good, and a VM that moves between the hosts or whose storage moves.
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from cases import case
@@ -241,6 +242,96 @@ def control_smb_lost(lab):
         expect_text(restored, "lost the repository share", "restore over the loss")
         check_guest(lab, restored_vm(lab, name, host), vm.expected["1"], "restore over the loss")
         return notes_of(first, restored)
+
+
+def move_storage(lab, vm, folder):
+    """Moves all files of a VM to a folder under its own one."""
+    started = time.monotonic()
+    vm.ps("Move-VMStorage -VM $vm -DestinationStoragePath $a.target", target=f"{lab.root}\\{vm.name}\\{folder}")
+    seconds = time.monotonic() - started
+    lab.log(f"  the storage of {vm.name} moved to {folder} in {seconds:.0f} s")
+
+
+def wait_for_migration(vm, timeout=60):
+    """Waits until Hyper-V has begun to move the VM's storage."""
+    deadline = time.monotonic() + timeout
+    while not any("StorageMigration" in status for status in vm.ps("$vm.OperationalStatus | % { [string]$_ }")):
+        if time.monotonic() > deadline:
+            raise LabError(f"Hyper-V has not begun to move the storage of {vm.name} within {timeout} s")
+        time.sleep(1)
+
+
+def check_old_files(lab, vm, session, folder, label):
+    """Checks that a session names every disk file that a move left in a folder, and warns of none when there is none."""
+    left = vm.ps(
+        "Get-ChildItem -LiteralPath $a.folder -File -ErrorAction SilentlyContinue | % { $_.Name }", folder=folder
+    )
+    lab.log(f"  {label}: left in {folder}: {', '.join(left) or 'nothing'}")
+    if bool(left) != ("old_disk_files_left" in warning_codes(session)):
+        raise CheckFailed(f"{label}: {folder} keeps {left or 'nothing'}, the session warns of {warning_codes(session)}")
+    for name in left:
+        expect_text(session, name, label)
+    return left
+
+
+@case(
+    "control-storage-move",
+    "the storage of a VM with four disks moves while a backup reads the first two: the others are read at the new place, and "
+    "the session names the old files that Hyper-V could not delete; a backup that is done before a move has ended waits "
+    "for it. Both have the right data, and the backups after the first are incremental",
+    "control",
+)
+def control_storage_move(lab):
+    names = ("d1", "d2", "d3")
+    with vm_with_job(
+        lab, "storage", repository_key="s3_forwarded", disks=[{"name": name, "gib": 1} for name in names]
+    ) as vm:
+        for name in names:
+            vm.write(f"a-{name}", data_mib=128, seek_mib=1, disk=name, files=1)
+        vm.remember("1")
+        old_folder = f"{lab.root}\\{vm.name}"
+        with slow_storage(lab, 5) as storage:
+            session_id = lab.abr.start_job(vm.job)
+            lab.abr.wait_text(session_id, "Backing up disk 1/")
+            time.sleep(3)
+            move_storage(lab, vm, "moved")
+            storage.slow(None)
+            first = lab.abr.ended(vm.job, lab.abr.wait(session_id))
+        check_backup(lab, vm, first, "backup during the move", "Full")
+        if "Hyper-V has moved disk SCSI0:3 of" not in session_text(first):
+            raise LabError("the last disk had not moved when its turn came, so the case shows nothing")
+        if not check_old_files(lab, vm, first, old_folder, "backup during the move"):
+            raise LabError("Hyper-V deleted every old file, so the case shows nothing")
+        vm.expect_clean("backup during the move", reference_points=1)
+
+        vm.write("b", data_mib=24, seek_mib=200, disk="d3", files=1)
+        vm.remember("2")
+        slots = [f"SCSI0:{number}" for number in range(4)]
+        with slow_storage(lab, 1) as storage, ThreadPoolExecutor(1) as beside:
+            session_id = lab.abr.start_job(vm.job)
+            lab.abr.wait_text(session_id, "Backing up disk 4/")
+            moving = beside.submit(move_storage, lab, vm, "moved-again")
+            # The backup has seconds left once the storage is fast again, and the move over half a minute.
+            wait_for_migration(vm)
+            storage.slow(None)
+            second = lab.abr.ended(vm.job, lab.abr.wait(session_id))
+            moving.result()
+        check_backup(
+            lab, vm, second, "backup done before the move", "Incremental", disks=dict.fromkeys(slots, "incremental")
+        )
+        if "for the move to end" not in session_text(second):
+            raise LabError("the move had ended when the backup was done, so the case shows nothing")
+        check_old_files(lab, vm, second, f"{old_folder}\\moved\\Virtual Hard Disks", "backup done before the move")
+        vm.expect_clean("backup done before the move", reference_points=1)
+
+        vm.write("c")
+        vm.remember("3")
+        third = backup(lab, vm, "next backup", "Incremental", disks=dict.fromkeys(slots, "incremental"))
+        vm.expect_clean("next backup", reference_points=1)
+        vm.shutdown()
+        restore_new(lab, vm, first, vm.expected["1"], "backup during the move")
+        restore_new(lab, vm, third, vm.expected["3"], "next backup")
+        return notes_of(first, second, third)
 
 
 def move(lab, vm, kind="Live"):

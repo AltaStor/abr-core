@@ -9,6 +9,10 @@ $checkpoint = Get-AbrRecoveryCheckpoint $vm $AbrArgs.checkpoint_id
 if (-not $checkpoint) {
     throw "ABR_CHECKPOINT_NOT_FOUND: recovery checkpoint $($AbrArgs.checkpoint_id) is not on VM $($vm.Name)"
 }
+# Where the disks are at the end: a move of the VM's storage takes the checkpoint's files with it.
+$disks = @($checkpoint.HardDrives | ForEach-Object {
+    [pscustomobject]@{ slot = Get-AbrDriveSlot $_; path = [string]$_.Path }
+})
 $system = Get-WmiObject -Namespace $AbrNs -Class Msvm_ComputerSystem -Filter "Name='$($vm.Id)'"
 $before = @(Get-WmiObject -Namespace $AbrNs -Query (
     "ASSOCIATORS OF {$($system.__PATH)} WHERE ResultClass=Msvm_VirtualSystemReferencePoint") |
@@ -27,5 +31,6 @@ $created = Get-WmiObject -Namespace $AbrNs -Query (
 [pscustomobject]@{
     reference_point_id = [string]$created.InstanceID
     rct_ids = @($created.ResilientChangeTrackingIdentifiers | ForEach-Object { [string]$_ })
+    disks = $disks
     computer = $env:COMPUTERNAME
 }

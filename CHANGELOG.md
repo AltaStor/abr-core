@@ -543,6 +543,12 @@ All notable changes to this project are documented in this file.
   a fixed VHDX and restored into (`restore --fixed`), the room check counts one file, and the session log says how far
   Windows is with filling the new disk with zeros. Both need abr-disk-tools with these options; with an older tool a
   restore works as before.
+- Hyper-V: a backup failed when the VM's storage was moved while it ran (`Move-VMStorage`). A disk that waited for its
+  turn, in a VM with more than two disks, was looked for at its old path ("cannot find the file specified"), and a
+  backup that was done before the move had ended failed because Hyper-V changes no checkpoint during a move. A disk is
+  now read from where the checkpoint has it when its turn comes, and the end of the backup waits for the move, for up to
+  `ALTASTOR_HYPERV_MOVE_WAIT_SECONDS` (3600). The old files of the disks that were being read stay behind, since Hyper-V
+  cannot delete an open file. The session said nothing of them and now names them in the warning `old_disk_files_left`.
 - Hyper-V: a backup took its recovery checkpoint without looking at the free space of the volumes that hold the VM's
   disks. A running VM writes beside its disks while the checkpoint is held, and a volume that fills stops every VM on
   it. The backup of a running VM now reads the free space of those volumes first: below

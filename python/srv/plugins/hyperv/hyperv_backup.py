@@ -16,7 +16,8 @@ The flow follows run_vcenter_backup step for step, in Hyper-V terms:
    an incremental, only what resilient change tracking (RCT) reports as
    changed since the RCT id the previous backup recorded for that disk. When
    RCT can no longer tell (a disk that was moved, merged or replaced), the run
-   starts over as a full backup.
+   starts over as a full backup. A disk whose files Hyper-V moves during the
+   run is read from its new place.
 4. Turn the checkpoint into a reference point, which keeps the change tracking
    position the next incremental starts from; remove the reference point of
    the backup before; write the manifest.
@@ -74,7 +75,7 @@ from ..vcenter.vcenter_backup import (
     _sanitize_name,
     _stop_message,
 )
-from . import disk_lanes, vhdx_tool
+from . import disk_lanes, storage_move, vhdx_tool
 from .hyperv import (
     QUIESCABLE_STATES,
     HyperVError,
@@ -770,6 +771,7 @@ def run_hyperv_backup(
     )
 
     checkpoint_id: str | None = None
+    files: storage_move.CheckpointFiles | None = None
     new_reference = ""
     written_backup_names: list[str] = []
     stop_requested_after_completion = False
@@ -876,6 +878,7 @@ def run_hyperv_backup(
                     f"VM {vm_name} has no disk this backup can read"
                     + (f" ({'; '.join(d['unsupported_reason'] for d in excluded)})" if excluded else "")
                 )
+            files = storage_move.CheckpointFiles(vm_id, checkpoint_id, source_node, disks)
             vm_config = node.get_vm_restore_metadata(vm_id)
 
             change_ids: dict[str, str] = {}
@@ -947,6 +950,7 @@ def run_hyperv_backup(
                 written_backup_names=written_backup_names,
                 progress_callback=progress_callback,
                 warnings=warnings,
+                files=files,
             )
             if incremental and all(disk.get("store_mode") == "full" for disk in disk_outputs):
                 # Every disk started over, so the session holds a full backup of the VM.
@@ -958,6 +962,7 @@ def run_hyperv_backup(
 
             # ---- reference point --------------------------------------------
             reference_point_id = ""
+            checkpoint_left = False
             try:
                 _emit(
                     progress_callback,
@@ -970,20 +975,36 @@ def run_hyperv_backup(
             except TaskStopRequested:
                 stop_requested_after_completion = True
             try:
-                reference = node.convert_to_reference_point(vm_id, checkpoint_id)
+                reference = _turn_into_reference_point(node, vm_id, vm_name, checkpoint_id, task_id, progress_callback)
                 reference_point_id = str(reference.get("reference_point_id") or "")
-            except HyperVError as exc:
+                files.moved_to(reference.get("disks") or [])
+            except (HyperVError, storage_move.StillMovingError) as exc:
+                # Hyper-V refuses to remove the checkpoint too as long as it moves the VM or its storage.
+                checkpoint_left = isinstance(exc, storage_move.StillMovingError)
                 message = (
                     f"Recovery checkpoint {checkpoint_id} of {vm_name} could not be turned into a reference point "
-                    f"({exc}); it is removed instead, and the next backup of {vm_name} is a full backup"
+                    f"({exc}); "
+                    + ("the next backup of the VM removes it" if checkpoint_left else "it is removed instead")
+                    + f", and the next backup of {vm_name} is a full backup"
                 )
-                _warn(progress_callback, "finalize", 89, message, code="reference_point_failed", vm_name=vm_name)
+                code = "checkpoint_left" if checkpoint_left else "reference_point_failed"
+                _warn(progress_callback, "finalize", 89, message, code=code, vm_name=vm_name)
                 warnings.append(message)
-                node.remove_snapshot(vm_id, checkpoint_id)
+                if not checkpoint_left:
+                    files.look_again(node)
+                    node.remove_snapshot(vm_id, checkpoint_id)
                 for disk in disk_outputs:
                     disk["change_id"] = ""
             checkpoint_id = None
-            _record_backup_snapshot(progress_callback, vm_id, None)
+            if not checkpoint_left:
+                _record_backup_snapshot(progress_callback, vm_id, None)
+            old_files = _old_files_message(node, files, vm_name)
+            if old_files:
+                warnings.append(old_files)
+                try:
+                    _warn(progress_callback, "finalize", 89, old_files, code="old_disk_files_left", vm_name=vm_name)
+                except TaskStopRequested:
+                    stop_requested_after_completion = True
             # The new reference point is the session's until its restore point is in the catalog: a session that
             # fails from here on removes it, and one the server lost is cleaned up by the next backup of the VM.
             # The reference points of the job's earlier backups go once the new restore point is registered.
@@ -1122,7 +1143,7 @@ def run_hyperv_backup(
             "parent_point_id": base_point_id,
             "incremental": incremental,
             "differential": False,
-            "snapshot_removed": True,
+            "snapshot_removed": not checkpoint_left,
             "stop_requested_after_completion": stop_requested_after_completion,
             **hyperv_details,
             "backup_root": str(task_root),
@@ -1181,7 +1202,7 @@ def run_hyperv_backup(
         raise
     finally:
         if checkpoint_id:
-            _cleanup_checkpoint(connection, vm_id, vm_name, checkpoint_id, progress_callback)
+            _cleanup_checkpoint(connection, vm_id, vm_name, checkpoint_id, progress_callback, files)
 
 
 def _check_repository_access(
@@ -1326,11 +1347,13 @@ def _back_up_disks(
     written_backup_names: list[str],
     progress_callback: ProgressCallback,
     warnings: list[str] | None = None,
+    files: storage_move.CheckpointFiles | None = None,
 ) -> list[dict[str, Any]]:
     """Back the disks up with abr-vhdx-tool on the VM's node, ALTASTOR_HYPERV_PARALLEL_DISKS at a time.
 
     A disk whose position resilient change tracking no longer knows is backed up in full, by itself.
     The tool refuses such an incremental before it writes anything, so the disk starts over at once.
+    A disk that files finds in another place than before is read from there.
     When a disk fails, the disks still running are stopped.
     """
     meter = disk_lanes.DisksProgress(functools.partial(_emit, progress_callback), base=25, span=60, count=len(disks))
@@ -1372,6 +1395,19 @@ def _back_up_disks(
         def notice(message: str, code: str) -> None:
             _warn(progress_callback, "transfer", meter.position, message, code=code, vm_name=vm_name)
 
+        def has_moved() -> bool:
+            nonlocal disk
+            now = files.locate(connection, slot) if files is not None else disk
+            if now["checkpoint_path"] == disk["checkpoint_path"]:
+                return False
+            disk = now
+            message = f"Hyper-V has moved disk {slot} of {vm_name} to {disk['checkpoint_path']}; it is read from there"
+            _emit(progress_callback, "transfer", meter.position, message)
+            return True
+
+        if index > lanes:
+            # The first disks start as soon as their paths are known. The others wait, and may have moved meanwhile.
+            has_moved()
         args = command(change_id)
         kind = f"incremental since {change_id}" if change_id else "full"
         _emit(
@@ -1409,6 +1445,11 @@ def _back_up_disks(
                     )
                 )
             detail = vhdx_tool.failure_message(result, lines, run.get("exit_code"))
+            if has_moved():
+                logger.warning("Disk %s of %s starts over, since it moved before this failure: %s", slot, vm_name, detail)
+                _remove_partial_disk(repository, abr_path, backup_name)
+                args = command(change_id)
+                continue
             if change_id and vhdx_tool.change_tracking_lost(result, lines, run.get("exit_code")):
                 message = (
                     f"Resilient change tracking of {vm_name} no longer knows the previous backup's position of disk "
@@ -1464,6 +1505,8 @@ def _back_up_disks(
                     f"the disk could not be written on any of {attempts} attempts"
                 )
             _remove_partial_disk(repository, abr_path, backup_name)
+            if has_moved():
+                args = command(change_id)
             attempt += 1
             again = f"it {storage.back} again after {waited} s" if waited else f"it {storage.comes_back} again"
             notice(
@@ -1522,6 +1565,42 @@ def _back_up_disks(
         return output
 
     return disk_lanes.run_in_lanes(node, list(enumerate(disks, start=1)), back_up, lanes=lanes)
+
+
+def _turn_into_reference_point(
+    node: HyperVNode, vm_id: str, vm_name: str, checkpoint_id: str, task_id: str, progress_callback: ProgressCallback
+) -> dict[str, Any]:
+    window = env_int("ALTASTOR_HYPERV_MOVE_WAIT_SECONDS", minimum=0)
+    waiting = (
+        f"Hyper-V is moving {vm_name} or its storage and leaves its checkpoints alone meanwhile; waiting up to "
+        f"{window} s for the move to end"
+    )
+    return storage_move.change_checkpoint(
+        node,
+        vm_id,
+        lambda: node.convert_to_reference_point(vm_id, checkpoint_id),
+        window=window,
+        on_wait=lambda: _emit(progress_callback, "finalize", 88, waiting),
+        should_cancel=lambda: cancel_requested(task_id),
+    )
+
+
+def _old_files_message(node: HyperVNode, files: storage_move.CheckpointFiles, vm_name: str) -> str:
+    """Names the files that a move of the VM's storage could not delete because the backup had them open, if any."""
+    try:
+        old = files.left_behind(node)
+    except HyperVError as exc:
+        logger.warning(
+            "Could not look for old disk files of %s on %s after its storage moved: %s", vm_name, files.source_node, exc
+        )
+        return ""
+    if not old:
+        return ""
+    return (
+        f"The storage of {vm_name} was moved while this backup read its disks, so Hyper-V could not delete the old "
+        f"files, and {files.source_node} still has them in {storage_move.by_folder(old)}. {vm_name} no longer uses them; "
+        "delete them once you are sure that no other VM does"
+    )
 
 
 def _record_backup_reference(progress_callback: ProgressCallback, vm_id: str, reference_point_id: str | None) -> None:
@@ -1603,6 +1682,7 @@ def _cleanup_checkpoint(
     vm_name: str,
     checkpoint_id: str,
     progress_callback: ProgressCallback,
+    files: storage_move.CheckpointFiles | None = None,
 ) -> None:
     try:
         try:
@@ -1610,8 +1690,16 @@ def _cleanup_checkpoint(
         except TaskStopRequested:
             pass
         with open_node(connection) as node:
+            if files is not None:
+                files.look_again(node)
             node.remove_snapshot(vm_id, checkpoint_id)
-        _record_backup_snapshot(progress_callback, vm_id, None)
+            _record_backup_snapshot(progress_callback, vm_id, None)
+            old_files = _old_files_message(node, files, vm_name) if files is not None else ""
+        if old_files:
+            try:
+                _warn(progress_callback, "cleanup", 96, old_files, code="old_disk_files_left", vm_name=vm_name)
+            except TaskStopRequested:
+                pass
     except Exception as exc:
         logger.warning("Recovery checkpoint %s of VM %s could not be removed: %s", checkpoint_id, vm_name, exc)
         try:
