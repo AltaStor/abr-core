@@ -585,12 +585,19 @@ def lock_session(
     for item in items:
         descriptor = acl.read(item)
         limited = locked(descriptor, host_sid, session_folder=item == session)
+        if descriptor.owner != core_sid:
+            try:
+                acl.take_ownership(item, core_sid)
+            except SmbAclError:
+                if limited is not None:
+                    acl.write_dacl(item, limited)
+                raise
+            owned += 1
+            if limited is None:
+                limited = SecurityDescriptor(None, None, list(descriptor.dacl_flags), list(descriptor.aces))
         if limited is not None:
             acl.write_dacl(item, limited)
             changed += 1
-        if descriptor.owner != core_sid:
-            acl.take_ownership(item, core_sid)
-            owned += 1
     problems = check_locked(acl, items, host_sid, core_sid)
     if problems:
         shown = "; ".join(problems[:3]) + (f"; and {len(problems) - 3} more" if len(problems) > 3 else "")

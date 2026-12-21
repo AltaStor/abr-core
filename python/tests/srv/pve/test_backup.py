@@ -2257,6 +2257,19 @@ class LockWarningTests(SessionTests):
         self.assertIn("could not be locked against the hosts: Cannot take ownership", outcome["warnings"][0])
         self.assertEqual(outcome["session_lock"]["state"], "failed")
 
+    def test_the_session_is_closed_to_the_share_account_before_the_manifest_is_written(self):
+        order: list[str] = []
+
+        def seen(step):
+            return lambda *args, **kwargs: order.append(f"{step} after {len(self.saved_manifests)} manifest")
+
+        with patch.object(pve_backup.session_lock, "close_task_session", side_effect=seen("close")), patch.object(
+            pve_backup.session_lock, "lock_task_session", side_effect=seen("lock")
+        ):
+            self.run_session(self.cluster())
+
+        self.assertEqual(order, ["close after 0 manifest", "lock after 1 manifest"])
+
     def test_a_lock_that_works_adds_no_warning(self):
         locked = {"state": "locked", "items": 5, "seconds": 0.1, "locked_at": "now"}
         with patch.object(pve_backup.session_lock, "lock_task_session", return_value=locked):

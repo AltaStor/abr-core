@@ -56,6 +56,7 @@ def make_backup(
     recovery_public: bytes | None = None,
     progress: ProgressCallback = None,
     iterations: int = PBKDF2_ITERATIONS,
+    job_id: str | None = None,
 ) -> MadeBackup:
     """Collect the configuration of the inventory record and write the object into folder.
 
@@ -66,7 +67,7 @@ def make_backup(
     if not password:
         raise ValueError("An inventory backup needs a password")
     inventory_id, inventory_name = str(record.get("id") or ""), str(record.get("name") or "")
-    name = envelopes.object_name(inventory_id, created_at)
+    name = envelopes.object_name(inventory_id, created_at, job_id)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     work, sealed = folder / WORK_NAME, folder / SEALED_NAME
     data_key = sealing.new_data_key()

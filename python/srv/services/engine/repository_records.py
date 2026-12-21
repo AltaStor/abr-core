@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import pwd
 import re
 import shutil
 import stat
@@ -11,10 +12,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from python.srv.core.credential_encryption import KEY_FILE_ENV, KEY_FILE_NAME
 from python.srv.core.mongo_db_wrapper import REPOSITORIES, catalog_records
+from python.srv.core.server_defaults import shipped_default
 from python.srv.core.storage_tool import (
     IMMUTABILITY_MODES,
     IMMUTABILITY_RETENTION_SCOPES,
+    added_read_only,
     build_s3_location,
     extract_s3_config,
     group_may_write,
@@ -26,6 +30,7 @@ from python.srv.core.storage_tool import (
     normalize_s3_prefix,
     sanitize_s3_config,
 )
+from python.srv.core.tls_bootstrap import _dev_tls_dir
 from python.srv.core.utils import utc_now
 from python.srv.services import session_lock
 from python.srv.services.api_errors import ApiError, api_error
@@ -74,6 +79,43 @@ S3_EDIT_FIELDS = (
 
 _S3_BUCKET_NAME = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 _IPV4_ADDRESS = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+
+def _server_account_home() -> str | None:
+    try:
+        return pwd.getpwuid(os.geteuid()).pw_dir or None
+    except KeyError:
+        return None
+
+
+def _credential_key_files() -> list[Path]:
+    files = [_dev_tls_dir() / KEY_FILE_NAME]
+    for value in (os.environ.get(KEY_FILE_ENV), shipped_default(KEY_FILE_ENV)):
+        if value and value.strip():
+            files.append(Path(value.strip()).expanduser())
+    return files
+
+
+def server_state_folder(path: str | Path) -> tuple[str, Path] | None:
+    state = "the server's state folder, with its credentials key and catalog identity"
+    folders = [(key_file.parent, state) for key_file in _credential_key_files()]
+    home = _server_account_home()
+    if home:
+        folders.append((Path(home), "the home folder of the server's account"))
+    try:
+        candidate = Path(path).expanduser().resolve()
+    except OSError:
+        return None
+    for folder, what in folders:
+        try:
+            folder = folder.resolve()
+        except OSError:
+            continue
+        if candidate == folder:
+            return f"{path} is {what}", folder
+        if candidate in folder.parents:
+            return f"{path} holds {folder}, {what}", folder
+    return None
 
 
 def is_initial_repository_metadata(metadata: dict[str, Any]) -> bool:
@@ -203,7 +245,9 @@ def normalize_repository_record(record: dict[str, Any]) -> dict[str, Any]:
             permissions = _local_path_permissions(Path(path_value))
             storage["permissions"] = permissions
             warnings.extend(
-                _local_repository_permission_warnings(Path(path_value), permissions, group_write=group_may_write(item))
+                _local_repository_permission_warnings(
+                    Path(path_value), permissions, group_write=group_may_write(item), read_only=added_read_only(item)
+                )
             )
         if path_value:
             try:
@@ -564,8 +608,32 @@ def _tighten_mode_hint(path: Path) -> str:
     return f"Run: chmod {PRODUCT_STORAGE_MODE:o} {path}"
 
 
+def _mounted_read_only(path: Path) -> bool:
+    try:
+        return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+    except OSError:
+        return False
+
+
+def read_only_note(path: Path, *, refused: OSError | None = None) -> str:
+    if _mounted_read_only(path):
+        cause = "is on a file system mounted read-only"
+    elif not os.access(path, os.W_OK):
+        permissions = _local_path_permissions(path)
+        mode = f", mode {permissions['mode']} {permissions['owner']}:{permissions['group']}" if permissions else ""
+        cause = f"cannot be written by the service account ({_service_account_name()}{mode})"
+    elif refused is not None:
+        cause = f"refuses the server's writes ({refused.strerror or refused})"
+    else:
+        cause = "was added read-only, as it refused the server's writes"
+    return (
+        f"Repository path {path} {cause}: its sessions can be rebuilt, restored and browsed, but nothing can be "
+        "written into it (no backups, no manifests for older sessions, no repository marker)"
+    )
+
+
 def _local_repository_permission_warnings(
-    path: Path, permissions: dict[str, Any] | None, *, group_write: bool = False
+    path: Path, permissions: dict[str, Any] | None, *, group_write: bool = False, read_only: bool = False
 ) -> list[str]:
     if not permissions:
         return []
@@ -587,7 +655,9 @@ def _local_repository_permission_warnings(
             "abr-vmdk-tool refuses, so configuration backups, rescan and rebuild of this repository fail. "
             f"{_tighten_mode_hint(path)}"
         )
-    if not permissions["readable"] or not permissions["writable"]:
+    if permissions["readable"] and read_only:
+        warnings.append(f"{read_only_note(path)}.")
+    elif not permissions["readable"] or not permissions["writable"]:
         missing = " or ".join(
             label
             for label, granted in (("readable", permissions["readable"]), ("writable", permissions["writable"]))

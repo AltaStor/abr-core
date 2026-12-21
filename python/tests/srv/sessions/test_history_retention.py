@@ -350,6 +350,7 @@ class KeptSessionTests(_Stores):
         backup("wrong-share-mounted", "wrong-share")
         backup("failed-before-it-wrote", "local", result={"backup_root": f"{root}/job-1/vm-1/failed-before-it-wrote"})
         backup("s3-interrupted", "s3", result={"failure_kind": "interrupted"})
+        backup("s3-ended-by-import", "s3", result={"failure_kind": "ended_by_import"})
         backup("s3-failed", "s3")
         backup("repository-gone", "removed", result={"failure_kind": "interrupted"})
         for job in ("job-1", "job-2"):

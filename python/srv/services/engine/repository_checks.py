@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import socket
@@ -14,6 +15,7 @@ from uuid import uuid4
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, catalog_records
 from python.srv.core.storage_tool import (
+    added_read_only,
     extract_s3_config,
     group_may_write,
     immutability_is_enabled,
@@ -42,6 +44,7 @@ from python.srv.services.share_mount import (
 )
 
 LOGGER = logging.getLogger(__name__)
+WRITE_REFUSED = {errno.EACCES, errno.EPERM, errno.EROFS}
 
 
 def narrow_repository_folder(repository: dict[str, Any]) -> str | None:
@@ -137,6 +140,20 @@ def _reject_insecure_local_repository_path(path: Path, *, mounted_by_server: boo
         mode=permissions["mode"],
         owner=permissions["owner"],
         group=permissions["group"],
+    )
+
+
+def _refuse_server_state_folder(path: Path) -> None:
+    found = repository_records.server_state_folder(path)
+    if found is None:
+        return
+    reason, folder = found
+    raise api_error(
+        422,
+        "repository_path_in_server_state",
+        f"{reason}; a repository is never placed there. Choose a folder of its own, which may lie inside it",
+        path=str(path),
+        state_folder=str(folder),
     )
 
 
@@ -250,8 +267,23 @@ def _repository_storage_location_mismatch(repository: dict[str, Any]) -> str | N
     )
 
 
+def _write_probe(path: Path) -> OSError | None:
+    try:
+        with NamedTemporaryFile(dir=path, prefix=".abr-probe-", delete=True) as handle:
+            handle.write(b"abr probe\n")
+            handle.flush()
+    except OSError as exc:
+        return exc
+    return None
+
+
 def _verify_local_repository(
-    repository: dict[str, Any], *, whole_chains: bool = False, check_backups: bool = True, samba: bool = False
+    repository: dict[str, Any],
+    *,
+    whole_chains: bool = False,
+    check_backups: bool = True,
+    samba: bool = False,
+    read_only_ok: bool = False,
 ) -> dict[str, Any]:
     path = Path(str(repository.get("path") or ""))
     checks: list[dict[str, Any]] = []
@@ -266,13 +298,19 @@ def _verify_local_repository(
     checks.append({"name": "is_directory", "status": "ok"})
     readable = os.access(path, os.R_OK)
     writable = os.access(path, os.W_OK)
+    probe_error = _write_probe(path) if readable and writable else None
+    refused = probe_error is not None and probe_error.errno in WRITE_REFUSED
+    read_only = read_only_ok and readable and (not writable or refused)
     checks.append({"name": "readable", "status": "ok" if readable else "failed"})
-    checks.append({"name": "writable", "status": "ok" if writable else "failed"})
-    if not readable or not writable:
+    checks.append(
+        {"name": "writable", "status": "warning" if read_only else "ok" if writable else "failed"}
+        | ({"message": repository_records.read_only_note(path, refused=probe_error if refused else None)} if read_only else {})
+    )
+    if not readable or not (writable or read_only):
         return {"status": "error", "checks": checks, "message": f"Path is not readable and writable: {path}"}
     permissions = repository_records._local_path_permissions(path)
     permission_warnings = repository_records._local_repository_permission_warnings(
-        path, permissions, group_write=group_may_write(repository)
+        path, permissions, group_write=group_may_write(repository), read_only=read_only
     )
     mounted_by_server = bool((repository.get("metadata") or {}).get("managed_mount"))
     mode_problem = (None if mounted_by_server else repository_records._share_folder_mode_problem(path)) or _backup_folder_mode_problem(repository, path)
@@ -289,14 +327,13 @@ def _verify_local_repository(
             ),
         }
     )
-    try:
-        with NamedTemporaryFile(dir=path, prefix=".abr-probe-", delete=True) as handle:
-            handle.write(b"abr probe\n")
-            handle.flush()
+    if read_only:
+        checks.append({"name": "filesystem_probe", "status": "skipped", "message": "Nothing can be written into the location"})
+    elif probe_error is not None:
+        checks.append({"name": "filesystem_probe", "status": "failed", "message": str(probe_error)})
+        return {"status": "error", "checks": checks, "message": f"Filesystem probe failed: {probe_error}"}
+    else:
         checks.append({"name": "filesystem_probe", "status": "ok"})
-    except OSError as exc:
-        checks.append({"name": "filesystem_probe", "status": "failed", "message": str(exc)})
-        return {"status": "error", "checks": checks, "message": f"Filesystem probe failed: {exc}"}
     share_check = share_mount_check(repository, samba=True) if samba else share_mount_check(repository)
     if share_check is not None:
         checks.append(share_check)
@@ -337,7 +374,7 @@ def _verify_local_repository(
     message = "Repository is available"
     if permission_warnings:
         message = f"{message}. Warning: {' '.join(permission_warnings)}"
-    return {"status": "success", "checks": checks, "message": message, **manifests}
+    return {"status": "success", "checks": checks, "message": message, **manifests, **({"read_only": True} if read_only else {})}
 
 
 def _verify_remote_repository(repository: dict[str, Any]) -> dict[str, Any]:
@@ -509,7 +546,10 @@ def _test_mounted_smb_share(
 def _repository_verification_result(repository: dict[str, Any]) -> dict[str, Any]:
     repo_type = str(repository.get("type") or "")
     if is_file_repository(repository):
-        return _with_session_lock_check(_verify_local_repository(repository, whole_chains=True, samba=True), repository)
+        read_only_ok = added_read_only(repository)
+        return _with_session_lock_check(
+            _verify_local_repository(repository, whole_chains=True, samba=True, read_only_ok=read_only_ok), repository
+        )
     if repo_type == "s3":
         return _verify_s3_repository(repository, whole_chains=True)
     return _verify_remote_repository(repository)
@@ -556,13 +596,12 @@ def _verification_summary(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def _repository_registration_checks(
-    record: dict[str, Any], *, create_bucket: bool = False
+    record: dict[str, Any], *, create_bucket: bool = False, read_only_ok: bool = False
 ) -> dict[str, Any] | None:
     repo_type = str(record.get("type") or "")
     if is_file_repository(record):
-        return _with_session_lock_check(
-            _with_share_account(_verify_local_repository(record, check_backups=False), record), record
-        )
+        checked = _verify_local_repository(record, check_backups=False, read_only_ok=read_only_ok)
+        return _with_session_lock_check(_with_share_account(checked, record), record)
     if repo_type != "s3":
         return None
     config = extract_s3_config(record)
@@ -601,7 +640,7 @@ def _with_share_account(result: dict[str, Any], record: dict[str, Any]) -> dict[
 def _with_session_lock_check(result: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
     """In lock mode, the probe of the share that proves sessions can be opened and locked; a probe that fails fails
     the result, and one that passes leaves the accounts' SIDs in lock_sids for the caller to keep."""
-    if result.get("status") != "success":
+    if result.get("status") != "success" or result.get("read_only"):
         return result
     check = session_lock.check_share(record)
     if check is None:
@@ -635,10 +674,10 @@ def _assert_bucket_creation_is_sensible(record: dict[str, Any], *, create_bucket
 
 
 def _assert_repository_is_usable(
-    record: dict[str, Any], *, create_bucket: bool = False
+    record: dict[str, Any], *, create_bucket: bool = False, read_only_ok: bool = False
 ) -> dict[str, Any] | None:
     _assert_bucket_creation_is_sensible(record, create_bucket=create_bucket)
-    result = _repository_registration_checks(record, create_bucket=create_bucket)
+    result = _repository_registration_checks(record, create_bucket=create_bucket, read_only_ok=read_only_ok)
     if result is None:
         return None
     if result.get("lock_sids"):
@@ -650,4 +689,7 @@ def _assert_repository_is_usable(
             str(result.get("message") or "Repository cannot be used for backups"),
             checks=result.get("checks") or [],
         )
-    return _verification_summary(result)
+    summary = _verification_summary(result)
+    if result.get("read_only"):
+        summary.update(read_only=True, checks=result.get("checks") or [])
+    return summary

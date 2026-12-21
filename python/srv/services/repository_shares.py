@@ -63,6 +63,7 @@ ACTIVE_STATUSES = frozenset({"queued", "pending", "running", "stopping"})
 CHECK_TIMEOUT_SECONDS = 60
 SOURCE_DEPTH = 2
 BROKER_UNIT = "altastor-backup-shares.socket"
+BROKER_INSTANCES = "altastor-backup-shares@*"
 SERVER_CACHE_SECONDS = 60
 UNROUTED_PROBE = "192.0.2.1"
 
@@ -153,6 +154,14 @@ def _name(record: dict[str, Any]) -> str:
 def _call_broker(operation: str, arguments: dict[str, str], *, what: str) -> dict[str, Any]:
     try:
         return broker_client.call(broker_socket(), operation, arguments, timeout=env_int(TIMEOUT_ENV))
+    except broker_client.BrokerBusy as exc:
+        raise api_error(
+            503,
+            "repository_share_unavailable",
+            f"{what}: the shares broker is busy: {exc}, as it does while it serves as many connections as its socket "
+            f"takes. Try again in a few seconds; if it stays so while nothing else uses it, its service does not start: "
+            f"journalctl -u '{BROKER_INSTANCES}'",
+        ) from exc
     except broker_client.BrokerUnavailable as exc:
         raise api_error(
             503,
@@ -210,6 +219,12 @@ def samba_serving_problem(record: dict[str, Any]) -> str | None:
             f"Samba does not serve {folder} through {network_path(record)}: the folder name holds %, which Samba reads as a "
             "macro, so the share serves another folder. Remove the share with abr repo share del and move the repository "
             "to a folder whose name has no %"
+        )
+    state = repository_records.server_state_folder(folder) if folder else None
+    if state is not None:
+        return (
+            f"Samba serves {folder} through {network_path(record)}, but {state[0]}, which is never shared. Remove the share "
+            "with abr repo share del and move the repository to a folder of its own"
         )
     problem = include_problem()
     if problem is None:

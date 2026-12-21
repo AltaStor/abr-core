@@ -213,11 +213,11 @@ def _hold(repository: dict[str, Any], name: str, lock: dict[str, Any] | None) ->
     return str((held or {}).get("held_until") or "") or None
 
 
-def write_config_backup(repository: dict[str, Any], password: str) -> dict[str, Any]:
+def write_config_backup(repository: dict[str, Any], password: str, *, session_id: str | None = None) -> dict[str, Any]:
     """Export the catalog into the root of a repository, keeping the copy it replaces as the previous one."""
     from python.srv.services.engine import catalog_snapshots, repository_checks
 
-    manifest, archive = catalog_snapshots.catalog_snapshot_archive(password)
+    manifest, archive = catalog_snapshots.catalog_snapshot_archive(password, session_id=session_id)
     text = json.dumps(_envelope(manifest, archive, repository), indent=1)
     root = repository_root(repository)
     # The copies go into the repository's folder itself, which backups never open
@@ -506,7 +506,7 @@ def run_config_backup(task: dict[str, Any], progress_callback: ProgressCallback 
             continue
         _report(progress_callback, progress, f"Storing the configuration backup in repository {repository.get('name')}")
         try:
-            written = write_config_backup(repository, password)
+            written = write_config_backup(repository, password, session_id=str(task.get("id") or "") or None)
         except Exception as exc:  # noqa: BLE001 - one repository failing leaves the others to try
             message = f"Repository {repository.get('name')}: {getattr(exc, 'message', str(exc))}"
             warnings.append(message)

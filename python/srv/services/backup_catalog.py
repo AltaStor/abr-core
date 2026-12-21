@@ -561,12 +561,17 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
                     component="retention",
                 )
             for failure in failures:
-                _record_session_warning(
-                    task,
-                    "Retention could not remove expired restore point "
-                    f"{failure.get('point_id')}; it is kept for retry",
-                    **failure,
+                refusal = failure.pop("refusal", None)
+                message = (
+                    f"Retention could not remove expired restore point {failure.get('point_id')}: "
+                    f"{str(refusal).rstrip('.')}. Part of its data may already be gone, so it stays marked for "
+                    "deletion and cannot be restored; the server tries to delete it again every "
+                    f"{env_int('BACKUPSERVER_DELETE_RETRY_SECONDS')} s"
+                    if refusal
+                    else f"Retention could not remove expired restore point {failure.get('point_id')}; it is kept "
+                    "for retry"
                 )
+                _record_session_warning(task, message, **failure)
     return normalized_record
 
 

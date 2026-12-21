@@ -63,8 +63,9 @@ def parse_optional_weekday_csv(raw: str) -> list[str]:
 
 def parse_weekday_csv(raw: str) -> list[str]:
     values = parse_csv_values(raw)
+    valid = "Mon, Tue, Wed, Thu, Fri, Sat, Sun"
     if not values:
-        raise argparse.ArgumentTypeError("`--weekdays` must include at least one weekday")
+        raise argparse.ArgumentTypeError(f"must include at least one weekday ({valid})")
 
     normalized: list[str] = []
     invalid: list[str] = []
@@ -76,7 +77,6 @@ def parse_weekday_csv(raw: str) -> list[str]:
         normalized.append(mapped)
 
     if invalid:
-        valid = ", ".join(("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"))
         bad_values = ", ".join(invalid)
         raise argparse.ArgumentTypeError(f"Unknown weekday value(s): {bad_values}. Valid values: {valid}")
 

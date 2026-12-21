@@ -46,6 +46,17 @@ def _default_repositories(inventory_id: str) -> list[dict[str, Any]]:
     return list(found.values())
 
 
+def _jobs_by_repository(inventory_id: str) -> dict[str, set[str]]:
+    from python.srv.services.engine import job_records
+
+    found: dict[str, set[str]] = {}
+    for job in job_records.normalized_job_records():
+        if job_settings.is_inventory_backup_job(job) and str(job.get("inventory_id") or "") == inventory_id:
+            for repository_id in settings_of(job).get("repository_ids") or []:
+                found.setdefault(str(repository_id), set()).add(str(job["id"]))
+    return found
+
+
 def resolve_inventory(payload: dict[str, Any]) -> dict[str, Any]:
     """The inventory a new job is for, which must be one whose platform has inventory backups."""
     from python.srv.services.engine import inventory_records
@@ -237,6 +248,7 @@ def run_inventory_backup(task: dict[str, Any], progress_callback: ProgressCallba
                 product_version=system_info.product_version(),
                 recovery_public=recovery_public,
                 progress=collecting,
+                job_id=str(job["id"]),
             )
         except CollectionFailed as exc:
             raise RuntimeError(
@@ -246,7 +258,12 @@ def run_inventory_backup(task: dict[str, Any], progress_callback: ProgressCallba
             warnings.append(line)
             _warn(progress_callback, 60, "inventory_backup_warning", line)
         results = _store_everywhere(
-            made, repository_ids, int(settings.get("keep") or job_settings.DEFAULT_KEEP), progress_callback, warnings
+            made,
+            repository_ids,
+            int(settings.get("keep") or job_settings.DEFAULT_KEEP),
+            _jobs_by_repository(str(job.get("inventory_id") or "")),
+            progress_callback,
+            warnings,
         )
     _remember_results(str(job["id"]), results)
     stored = [entry for entry in results if entry["status"] == "ok"]
@@ -286,6 +303,7 @@ def _store_everywhere(
     made: service.MadeBackup,
     repository_ids: list[str],
     keep: int,
+    jobs: dict[str, set[str]],
     progress_callback: ProgressCallback,
     warnings: list[str],
 ) -> list[dict[str, Any]]:
@@ -311,7 +329,7 @@ def _store_everywhere(
         try:
             # The tool makes the folder of inventory backups, so an unmounted share would take it onto the server's disk
             ensure_share_mounted(repository)
-            stored = store.store_backup(repository, made, keep=keep)
+            stored = store.store_backup(repository, made, keep=keep, jobs=jobs.get(repository_id, set()))
         except Exception as exc:  # noqa: BLE001 - one repository failing leaves the others to try
             message = f"Repository {repository.get('name')}: {getattr(exc, 'message', str(exc))}"
             warnings.append(message)

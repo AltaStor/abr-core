@@ -10,8 +10,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES, TASKS
+from python.srv.core.task_executor import TaskStopRequested
 from python.srv.plugins.hyperv import hyperv_backup
 from python.srv.plugins.pve import pve_backup
+from python.srv.plugins.vcenter import vcenter_backup
 from python.srv.services import backup_catalog, posix_acl, session_lock, smb_acl
 from python.srv.services.api_errors import ApiError
 from python.srv.services.smb_acl import LockReport, SmbAclError
@@ -262,6 +264,47 @@ class LockTests(_SessionCase):
         self.assertEqual(kwargs["log_level"], "warn")
         self.assertEqual(kwargs["warning"], events[0]["warning"])
 
+    def test_a_vsphere_backup_warns_like_the_others_when_its_lock_fails(self) -> None:
+        failed = {"state": "failed", "error": "refused", "failed_at": "t"}
+        events: list[dict] = []
+        with patch.object(session_lock, "lock_task_session", return_value=failed):
+            state, stopped = vcenter_backup._lock_session(self.repository, self.session, events.append, "web")
+
+        (event,) = events
+        self.assertEqual((state, stopped), (failed, False))
+        self.assertEqual(event["log_level"], "warn")
+        self.assertEqual(event["warning"]["code"], "session_lock_failed")
+        self.assertEqual(event["warning"]["vm_name"], "web")
+        self.assertIn("could not be locked against the hosts: refused", event["message"])
+        self.assertIn("This server tries again every", event["warning"]["message"])
+
+    def test_a_vsphere_backup_says_its_session_is_locked_without_a_warning(self) -> None:
+        locked = {"state": "locked", "items": 5, "seconds": 0.1, "locked_at": "t"}
+        events: list[dict] = []
+        with patch.object(session_lock, "lock_task_session", return_value=locked):
+            state, _ = vcenter_backup._lock_session(self.repository, self.session, events.append, "web")
+
+        self.assertIs(state, locked)
+        self.assertEqual([("warning" in event, event["message"]) for event in events],
+                         [(False, "Locked the session against the hosts: 5 items in 0.1 s")])
+
+    def test_a_vsphere_backup_outside_lock_mode_locks_and_says_nothing(self) -> None:
+        events: list[dict] = []
+        with patch.object(smb_acl, "lock_session") as locked:
+            result = vcenter_backup._lock_session({"type": "s3"}, self.session, events.append, "web")
+
+        self.assertEqual((result, events), ((None, False), []))
+        locked.assert_not_called()
+
+    def test_a_stop_while_a_vsphere_lock_is_reported_keeps_its_state(self) -> None:
+        failed = {"state": "failed", "error": "refused", "failed_at": "t"}
+
+        def stop(_event: dict) -> None:
+            raise TaskStopRequested("stop")
+
+        with patch.object(session_lock, "lock_task_session", return_value=failed):
+            self.assertEqual(vcenter_backup._lock_session(self.repository, self.session, stop, "web"), (failed, True))
+
     def test_outside_lock_mode_nothing_is_locked_or_said(self) -> None:
         warnings: list[str] = []
         with patch.object(smb_acl, "lock_session") as locked:
@@ -370,6 +413,22 @@ class OwnShareTests(_SessionCase):
         locked.assert_called_once_with(self.session, "abr-smb-p4m8z1wt")
         smb_opened.assert_not_called()
         self.assertEqual((state["state"], state["items"]), ("locked", 3))
+
+    def test_only_a_protected_share_of_this_server_is_closed_before_the_manifest(self) -> None:
+        with patch.object(posix_acl, "close_session") as closed:
+            session_lock.close_task_session(self.own, self.session)
+            session_lock.close_task_session(self.repository, self.session)
+            session_lock.close_task_session({"type": "s3"}, self.session)
+            session_lock.close_task_session(None, self.session)
+
+        closed.assert_called_once_with(self.session, "abr-smb-p4m8z1wt")
+
+    def test_a_session_that_cannot_be_closed_is_logged_and_the_backup_goes_on(self) -> None:
+        refusal = posix_acl.PosixAclError("cannot change the ACL of the session")
+        with patch.object(posix_acl, "close_session", side_effect=refusal), self.assertLogs(session_lock.LOGGER, "WARNING") as logged:
+            session_lock.close_task_session(self.own, self.session)
+
+        self.assertIn("cannot change the ACL of the session", logged.output[0])
 
     def test_a_session_that_cannot_be_opened_names_the_share_account(self) -> None:
         refusal = posix_acl.PosixAclError("the file system of /srv does not keep POSIX ACLs")

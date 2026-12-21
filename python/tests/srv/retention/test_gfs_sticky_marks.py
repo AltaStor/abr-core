@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
-from python.srv.services.engine import point_records
+from python.srv.services.engine import point_records, server_time
 
 WEEKLY = {"weekly": 2, "monthly": 0, "yearly": 0, "enabled": True}
 
@@ -26,6 +27,11 @@ def weekly(points: list[dict]) -> dict[str, bool]:
 
 
 class StickyGfsMarkTests(unittest.TestCase):
+    def setUp(self) -> None:
+        zone = patch.object(server_time, "_server_timezone_name", return_value="UTC")
+        zone.start()
+        self.addCleanup(zone.stop)
+
     def test_a_second_full_of_the_week_does_not_take_the_mark_the_first_has(self) -> None:
         points = [full("first", "2026-11-21T10:00:00+00:00")]
         point_records._apply_gfs_marks(points, WEEKLY)

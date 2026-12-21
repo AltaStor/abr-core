@@ -108,6 +108,23 @@ class SessionTests(_AclCase):
         for name in ("disk0.abrd", "disk0.abri", "sub/part.bin"):
             self.assertEqual((_mode(self.session / name), self.share_rights(self.session / name)), (0o640, READ))
 
+    def test_a_session_closed_before_its_manifest_passes_the_tools_check_and_locks_the_rest_later(self) -> None:
+        posix_acl.open_session(self.session, SHARE)
+        self.write_as_samba(self.session / "disk0.abrd")
+
+        self.assertTrue(posix_acl.close_session(self.session, SHARE))
+
+        self.assertEqual((_mode(self.session), self.share_rights(self.session)), (0o2750, RX))
+        self.assertEqual(self.share_rights(self.session, default=True), RX)
+        self.assertFalse(posix_acl.is_open(self.session, SHARE))
+        (self.session / "manifest.abrm").write_bytes(b"x")
+        self.assertEqual(self.share_rights(self.session / "manifest.abrm") & WRITE, 0)
+        self.assertFalse(posix_acl.close_session(self.session, SHARE))
+        report = posix_acl.lock_session(self.session, SHARE)
+        self.assertEqual((report.items, report.changed), (3, 2))
+        for name in ("disk0.abrd", "manifest.abrm"):
+            self.assertEqual((_mode(self.session / name), self.share_rights(self.session / name)), (0o640, READ), name)
+
     def test_a_session_this_server_wrote_itself_ends_up_with_the_same_modes(self) -> None:
         for name, mode in (("disk0.abrd", 0o640), ("disk0.abri", 0o640), ("manifest.json", 0o644), ("manifest.abrm", 0o664)):
             (self.session / name).write_bytes(b"x")

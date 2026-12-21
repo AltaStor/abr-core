@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -185,8 +185,8 @@ def damaged_chain_points(job_id: str, vm_id: str, repository_id: str | None) -> 
     return damaged or [str(points[-1].get("id") or "")]
 
 
-def _point_period_key(point: dict[str, Any], *, kind: str) -> str:
-    created = server_time._parse_dt(restore_point_taken_at(point))
+def _point_period_key(point: dict[str, Any], *, kind: str, zone: tzinfo) -> str:
+    created = server_time._parse_dt(restore_point_taken_at(point)).astimezone(zone)
     if kind == "weekly":
         iso_year, iso_week, _ = created.isocalendar()
         return f"{iso_year:04d}-W{iso_week:02d}"
@@ -199,7 +199,13 @@ def _gfs_forced(point: dict[str, Any]) -> bool:
     return str(point.get("execution_reason") or "") in _GFS_FORCED_REASONS
 
 
-def _apply_gfs_marks(points: list[dict[str, Any]], gfs: dict[str, Any], *, kept_before: datetime | None = None) -> None:
+def _apply_gfs_marks(
+    points: list[dict[str, Any]],
+    gfs: dict[str, Any],
+    *,
+    kept_before: datetime | None = None,
+    zone: tzinfo | None = None,
+) -> None:
     """Mark the full backups the GFS policy keeps, one a period. A period keeps the point it marked before. Where none
     is marked, a restore point a rebuild brought back that is older than kept_before, the retention window, is
     preferred: the old catalog kept it on purpose."""
@@ -215,6 +221,7 @@ def _apply_gfs_marks(points: list[dict[str, Any]], gfs: dict[str, Any], *, kept_
             "yearly": bool(marks.get("yearly")),
         }
     full_points = [point for point in points if bool(point.get("full_backup"))]
+    period_zone = zone or server_time._load_timezone(None)
     for key in ("weekly", "monthly", "yearly"):
         # A disabled policy suspends protection (counts stay configured for a later re-enable).
         count = int(gfs.get(key) or 0) if enabled else 0
@@ -224,7 +231,7 @@ def _apply_gfs_marks(points: list[dict[str, Any]], gfs: dict[str, Any], *, kept_
             continue
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for point in full_points:
-            grouped[_point_period_key(point, kind=key)].append(point)
+            grouped[_point_period_key(point, kind=key, zone=period_zone)].append(point)
         chosen = []
         for period_key, bucket in grouped.items():
             bucket.sort(key=lambda item: (str(restore_point_taken_at(item) or ""), str(item.get("id") or "")))
@@ -235,10 +242,10 @@ def _apply_gfs_marks(points: list[dict[str, Any]], gfs: dict[str, Any], *, kept_
                     item
                     for item in reversed(candidates)
                     if item.get("recovered") and server_time._parse_dt(restore_point_taken_at(item)) < kept_before
-                ]
-            chosen.append((period_key, marked[0] if marked else candidates[-1]))
+                ][:1]
+            chosen.append((period_key, marked or candidates[-1:]))
         chosen.sort(key=lambda item: item[0], reverse=True)
-        keep_ids = {entry["id"] for _period_key, entry in chosen[:count]}
+        keep_ids = {entry["id"] for _period_key, entries in chosen[:count] for entry in entries}
         for point in full_points:
             point["gfs_marks"][key] = point["id"] in keep_ids
     for point in points:

@@ -11,8 +11,10 @@ import stat
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from python.srv.brokers import shares_broker
 from python.srv.brokers.broker_core import FAILED, INVALID_REQUEST, REFUSED, BrokerError
@@ -270,6 +272,94 @@ class AddShareRefusalTests(_BrokerCase):
         self.assertEqual(self.system.accounts, {USER: "Someone else"})
         self.assertEqual(self.system.smb_conf.read_text(), SMB_CONF_TEXT)
         self.assertFalse(self.system.shares_conf.exists())
+
+
+class ServerStateRefusalTests(_BrokerCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.state = self.system.root / "state"
+        self.state.mkdir()
+        (self.state / "credentials.key").write_text("key")
+        self.inside = self.state / "repository"
+        self.inside.mkdir()
+        self.samba = replace(self.samba, state_folders=(shares_broker.STATE_FOLDER, str(self.state)))
+
+    def assert_nothing_shared(self) -> None:
+        self.assertFalse(self.system.shares_conf.exists())
+        self.assertEqual(self.system.smb_conf.read_text(), SMB_CONF_TEXT)
+        self.assertEqual((self.system.accounts, self.system.samba_accounts), ({}, {}))
+
+    def test_the_state_folder_of_the_service_account_is_refused_with_the_reason(self) -> None:
+        error = self.refused(lambda: self.add(folder=self.state))
+
+        self.assertIn(f"{self.state} is the server's state folder, with its credentials key and catalog identity", error.message)
+        self.assertIn("it is never shared, whoever owns it", error.message)
+        self.assert_nothing_shared()
+
+    def test_every_folder_above_the_state_folder_is_refused(self) -> None:
+        for folder in (self.system.root, Path("/")):
+            with self.subTest(folder=folder):
+                error = self.refused(lambda folder=folder: self.add(folder=folder))
+
+                self.assertIn(f"{folder} holds ", error.message)
+                self.assertIn("the server's state folder", error.message)
+        self.assert_nothing_shared()
+
+    @unittest.skipIf(os.path.realpath(shares_broker.STATE_FOLDER) != shares_broker.STATE_FOLDER, "the shipped state folder is a link here")
+    def test_the_shipped_state_folder_and_the_folders_above_it_are_refused_before_their_owner_is(self) -> None:
+        samba = self.system.samba(service_user="root")
+        for folder in ("/", "/var", "/var/lib"):
+            with self.subTest(folder=folder):
+                error = self.refused(lambda folder=folder: shares_broker.add_share(samba, {"share": SHARE, "user": USER, "password": PASSWORD, "path": folder}))
+
+                self.assertIn(f"{folder} holds {shares_broker.STATE_FOLDER}, the server's state folder", error.message)
+                self.assertNotIn("belongs to", error.message)
+
+    def test_a_repository_folder_inside_the_state_folder_is_still_shared(self) -> None:
+        self.assertEqual(self.add(folder=self.inside)["path"], str(self.inside))
+        self.assertEqual(self.ours()[SHARE]["path"], str(self.inside))
+
+    def test_the_home_folder_of_the_service_account_and_the_folders_above_it_are_refused(self) -> None:
+        home = self.system.root / "home" / "service"
+        home.mkdir(parents=True)
+        account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid(), pw_dir=str(home))
+        with patch.object(shares_broker.pwd, "getpwnam", return_value=account):
+            self.assertIn(f"{home} is the home folder of {current_user()}", self.refused(lambda: self.add(folder=home)).message)
+            self.assertIn(f"{home.parent} holds {home}, the home folder", self.refused(lambda: self.add(folder=home.parent)).message)
+        self.assert_nothing_shared()
+
+    def test_a_key_file_moved_in_a_root_server_conf_moves_the_refusal_with_it(self) -> None:
+        moved = self.system.root / "moved"
+        (moved / "repository").mkdir(parents=True)
+        conf = MagicMock()
+        conf.stat.return_value = SimpleNamespace(st_uid=0, st_mode=0o100640)
+        conf.read_text.return_value = f"MONGODB_URI=mongodb://127.0.0.1\nexport ABR_CREDENTIAL_KEY_FILE=\"{moved}/credentials.key\"\n"
+        samba = replace(self.samba, server_conf=conf)
+
+        error = self.refused(lambda: shares_broker.add_share(samba, {"share": SHARE, "user": USER, "password": PASSWORD, "path": str(moved)}))
+
+        self.assertIn(f"{moved} is the server's state folder", error.message)
+        self.assertEqual(shares_broker.add_share(samba, {"share": SHARE, "user": USER, "password": PASSWORD, "path": str(moved / "repository")})["share"], SHARE)
+
+    def test_a_server_conf_that_is_not_roots_alone_is_not_read(self) -> None:
+        moved = self.system.root / "moved"
+        moved.mkdir()
+        for status in (SimpleNamespace(st_uid=os.getuid() or 1, st_mode=0o100640), SimpleNamespace(st_uid=0, st_mode=0o100662)):
+            with self.subTest(status=status):
+                conf = MagicMock()
+                conf.stat.return_value = status
+                conf.read_text.return_value = f"ABR_CREDENTIAL_KEY_FILE={moved}/credentials.key\n"
+
+                self.assertIsNone(shares_broker._configured_key_folder(conf))
+        self.assertIsNone(shares_broker._configured_key_folder(self.system.root / "missing.conf"))
+
+    def test_a_share_already_made_on_the_state_folder_is_not_moved_to_another_mode(self) -> None:
+        self.system.shares_conf.parent.mkdir(parents=True, exist_ok=True)
+        self.system.shares_conf.write_text(shares_broker.render_sections({SHARE: {"path": str(self.state), "valid users": USER}}))
+
+        error = self.refused(lambda: shares_broker.protect_share(self.samba, {"share": SHARE, "user": USER, "protected": "yes"}))
+
+        self.assertIn("is the server's state folder", error.message)
 
 
 class AddShareRollbackTests(_BrokerCase):
@@ -969,6 +1059,16 @@ class EntryPointTests(unittest.TestCase):
 
         self.assertEqual(captured["service_user"], "as")
         umask.assert_called_with(0o077)
+
+    def test_state_folders_given_on_the_command_line_are_added_to_the_shipped_one(self) -> None:
+        with patch.object(shares_broker.broker_core, "serve", return_value=0), patch.object(shares_broker.os, "umask"), patch.object(
+            shares_broker, "Samba", wraps=shares_broker.Samba
+        ) as samba:
+            shares_broker.main([])
+            shares_broker.main(["--state-folder", "/srv/abr-state", "--state-folder", "/opt/abr"])
+
+        self.assertEqual(samba.call_args_list[0].kwargs["state_folders"], (shares_broker.STATE_FOLDER,))
+        self.assertEqual(samba.call_args_list[1].kwargs["state_folders"], (shares_broker.STATE_FOLDER, "/srv/abr-state", "/opt/abr"))
 
 
 if __name__ == "__main__":

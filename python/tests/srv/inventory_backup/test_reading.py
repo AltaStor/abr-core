@@ -23,8 +23,8 @@ from python.srv.services.inventory_backup import reading
 from python.srv.services.inventory_backup.provider import looks_secret
 from python.tests.srv.inventory_backup.reading_fixture import PASSWORD, InventoryBackupFixture
 
-FIRST = "abr-inventory-pve-1-20261210T020000Z"
-SECOND = "abr-inventory-pve-1-20261211T020000Z"
+FIRST = "abr-inventory-pve-1-20261210T020000Z-job-cfg-1"
+SECOND = "abr-inventory-pve-1-20261211T020000Z-job-cfg-1"
 STORAGE_CFG = "cluster/pve/storage.cfg"
 
 

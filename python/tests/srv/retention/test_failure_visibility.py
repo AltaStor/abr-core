@@ -9,7 +9,7 @@ from unittest.mock import patch
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, TASKS
 from python.srv.services import backup_catalog
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import chain_retention, point_records, session_records
+from python.srv.services.engine import chain_retention, point_records, point_storage, session_records
 
 EXPIRED_POINT_ID = "point-expired"
 
@@ -77,7 +77,7 @@ class RetentionFailureReachesTheSessionTests(unittest.TestCase):
         TASKS.clear()
 
     @staticmethod
-    def _run(task: dict, *, deletes: bool) -> None:
+    def _run(task: dict, *, deletes: object) -> None:
         with patch(
             "python.srv.services.engine.point_storage._delete_backup_artifacts_from_point",
             return_value=deletes,
@@ -103,6 +103,19 @@ class RetentionFailureReachesTheSessionTests(unittest.TestCase):
         self.assertTrue(
             any(item.get("point_id") == EXPIRED_POINT_ID for item in session["warnings"])
         )
+
+    def test_a_point_the_storage_refused_is_named_as_marked_for_deletion(self) -> None:
+        task = _completed_backup_task()
+        refusal = point_storage.StorageRefusal("Failed to delete '/repo/s/02-disk.vmdk.abri': Operation not permitted")
+        self._run(task, deletes=refusal)
+
+        warnings = session_records.session_to_dto(task)["warnings"]
+        warning = next(item for item in warnings if item.get("point_id") == EXPIRED_POINT_ID)
+        self.assertIn(f"Retention could not remove expired restore point {EXPIRED_POINT_ID}: ", warning["message"])
+        self.assertIn("Operation not permitted", warning["message"])
+        self.assertIn("stays marked for deletion and cannot be restored", warning["message"])
+        self.assertNotIn("refusal", warning)
+        self.assertEqual(BACKUPS[EXPIRED_POINT_ID]["status"], "deleting")
 
     def test_the_session_log_carries_the_failure_too(self) -> None:
         task = _completed_backup_task()

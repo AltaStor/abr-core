@@ -17,6 +17,7 @@ from python.srv.core.mongo_db_wrapper import (
     refuse_unstorable_repository_secrets,
 )
 from python.srv.core.storage_tool import (
+    added_read_only,
     extract_s3_config,
     immutability_is_enabled,
     is_abr_repository,
@@ -128,6 +129,7 @@ def create_repository_record(
             raise api_error(422, "invalid_repository", f"Path is not accessible: {local_path} ({access_error})", path=path)
         common._ensure(exists, 422, "invalid_repository", f"Path does not exist: {local_path}", path=path)
         common._ensure(is_dir, 422, "invalid_repository", f"Path is not a directory: {local_path}", path=path)
+        repository_checks._refuse_server_state_folder(local_path)
         repository_checks._reject_insecure_local_repository_path(local_path, mounted_by_server=bool((metadata_flags or {}).get("managed_mount")))
         if repo_type == "smb":
             repository_checks._ensure_smb_repository_share(server, share, username, password)
@@ -211,17 +213,32 @@ def create_repository_record(
     bucket_was_missing = (
         repo_type == "s3" and create_bucket and not s3_probes.s3_bucket_is_reachable(s3_config)
     )
-    registration_check = repository_checks._assert_repository_is_usable(record, create_bucket=create_bucket)
+    registration_check = repository_checks._assert_repository_is_usable(record, create_bucket=create_bucket, read_only_ok=True)
+    read_only = bool((registration_check or {}).pop("read_only", False))
+    read_only_checks = (registration_check or {}).pop("checks", None)
     if registration_check is not None:
         record["last_verify"] = registration_check
     if repo_type == "s3" and immutability_is_enabled(s3_config.get("immutability")):
         object_lock._assert_immutability_is_usable(s3_config)
     found, found_warnings = repository_catalog.look_before_adding(record, force=bool(payload.get("force")))
+    if read_only:
+        common._ensure(
+            bool(found and found.get("sessions")),
+            422,
+            "repository_validation_failed",
+            f"Path is not readable and writable: {path}. A location that cannot be written is added only when it holds "
+            "backup sessions, so that they can be rebuilt, restored and browsed",
+            checks=[
+                {"name": "writable", "status": "failed"} if check.get("name") == "writable" else check
+                for check in read_only_checks or []
+            ],
+        )
+        record["metadata"]["read_only"] = True
     if found and record_id is None:
         # The location keeps the repository ID its sessions were written under
         record["id"] = repository_catalog.adoptable_repository_id(found) or record["id"]
     persist_repository(record)
-    found_warnings = [*found_warnings, *repository_catalog.mark_repository(record)]
+    found_warnings = [*found_warnings, *([] if read_only else repository_catalog.mark_repository(record))]
     created = repository_records.normalize_repository_record(record)
     if found:
         created["found"] = repository_catalog.found_report(found, record)
@@ -300,6 +317,7 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
             changed = True
         repository_checks._ensure_appliance_folder(repo_type, str(updated.get("path") or "").strip())
         if local_path is not None and local_path != original_path:
+            repository_checks._refuse_server_state_folder(Path(local_path))
             repository_checks._reject_insecure_local_repository_path(Path(local_path))
         if repo_type == "smb":
             if payload.get("address") is not None and payload.get("server") is None and payload.get("share") is None:
@@ -416,9 +434,12 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
         registration_check = None
         if repository_checks._repository_connection_identity(updated) != repository_checks._repository_connection_identity(record):
             registration_check = repository_checks._assert_repository_is_usable(
-                updated, create_bucket=bool(payload.get("create_bucket"))
+                updated, create_bucket=bool(payload.get("create_bucket")), read_only_ok=added_read_only(record)
             )
             if registration_check is not None:
+                registration_check.pop("checks", None)
+                if added_read_only(record) and not registration_check.pop("read_only", False):
+                    updated["metadata"] = {**(updated.get("metadata") or {}), "read_only": False}
                 updated["last_verify"] = registration_check
         if next_s3_config is not None and immutability_is_enabled(next_immutability):
             mode_changed = previous_immutability.get("mode") != next_immutability.get("mode")
@@ -474,12 +495,21 @@ def verify_repository(record_id: str) -> dict[str, Any]:
     stored["last_verify"] = repository_checks._verification_summary(result)
     if result.get("lock_sids"):
         stored["metadata"] = {**(stored.get("metadata") or {}), "lock_sids": result.pop("lock_sids")}
+    read_only = bool(result.pop("read_only", False))
+    writable_again = added_read_only(stored) and not read_only and result.get("status") == "success"
+    if writable_again:
+        stored["metadata"] = {**(stored.get("metadata") or {}), "read_only": False}
     persist_repository(stored)
     payload = repository_records.normalize_repository_record(stored)
     payload.update(result)
     if narrowed:
         payload["warnings"] = [narrowed, *(payload.get("warnings") or [])]
-    if not failure and result.get("status") != "error" and is_abr_repository(stored):
+    if writable_again:
+        payload["warnings"] = [
+            *(payload.get("warnings") or []),
+            f"{stored.get('path')} can be written again, so the repository takes backups again",
+        ]
+    if not failure and not read_only and result.get("status") != "error" and is_abr_repository(stored):
         problem = repository_catalog.ensure_marker(stored)
         if problem:
             payload["warnings"] = [*(payload.get("warnings") or []), f"The repository marker could not be written: {problem}"]

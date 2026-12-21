@@ -9,6 +9,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from python.cli.commands.inventory_commands import INVENTORY_SCAN_TIMEOUT_SECONDS
+from python.cli.commands.job_commands import JobCommands
 from python.cli.exit_codes import GENERAL_ERROR, INVALID_STATE
 from python.cli.parsing.parser_builder import AltaStorParserBuilder
 from python.cli.services.job_service import JobService
@@ -143,6 +144,22 @@ class RetentionMinFullsFlagTests(unittest.TestCase):
 
         self.assertEqual(code, GENERAL_ERROR)
         self.assertIn("Error: 1 expired restore point(s) could not be removed", stderr)
+
+    def test_job_retention_names_points_left_marked_for_deletion(self) -> None:
+        chain = {
+            "vm_name": "demo-vm", "repository_name": "Local", "points": 3, "removed": [], "held": [],
+            "failed": ["incr-a"], "pending_deletion": ["incr-a"], "kept_for_chain": ["full-a"], "kept_min_fulls": [],
+            "skipped_reason": None,
+        }
+        result = {"job_name": "nightly", "retention_days": 1, "gfs": {}, "summary": {"points": 3, "removed": 0, "failed": 1}, "chains": [chain]}
+
+        code, stderr, _request = self._retention_run(result)
+
+        self.assertEqual(code, GENERAL_ERROR)
+        self.assertIn("Error: the storage refused to delete 1 expired restore point(s): they stay marked for deletion", stderr)
+        self.assertNotIn("kept for the next pass", stderr)
+        rows = JobCommands._retention_rows(result)
+        self.assertEqual(rows[0]["note"], "could not remove incr-a: marked for deletion, the server tries again")
 
     def test_job_retention_succeeds_when_points_are_only_held_by_object_lock(self) -> None:
         chain = {

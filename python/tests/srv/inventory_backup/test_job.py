@@ -332,8 +332,36 @@ class RunningTest(JobTestCase):
             for _ in range(4):
                 self.run_job(created["id"])
         self.assertEqual(
-            self.stored("r1"), ["abr-inventory-pve-1-20261215T030000Z", "abr-inventory-pve-1-20261215T040000Z"]
+            self.stored("r1"),
+            [f"abr-inventory-pve-1-20261215T0{hour}0000Z-job-{created['id']}" for hour in (3, 4)],
         )
+
+    def test_a_job_never_removes_the_backups_another_job_of_the_inventory_keeps(self) -> None:
+        keeping = self.create(name="Keeps five", repos=["Main"], keep=5)
+        short = self.create(name="Keeps one", repos=["Main"], keep=1)
+        times = iter(f"2026-12-15T0{hour}:00:00Z" for hour in range(1, 6))
+        with patch.object(job, "_object_time", lambda: next(times)):
+            for _ in range(3):
+                self.run_job(keeping["id"])
+            first = self.run_job(short["id"])
+            self.run_job(short["id"])
+        self.assertEqual(first["result"]["repositories"][0]["removed"], [])
+        self.assertEqual(
+            self.stored("r1"),
+            [f"abr-inventory-pve-1-20261215T0{hour}0000Z-job-{keeping['id']}" for hour in (1, 2, 3)]
+            + [f"abr-inventory-pve-1-20261215T050000Z-job-{short['id']}"],
+        )
+
+    def test_the_backups_of_a_deleted_job_go_with_the_keep_of_the_only_job_left(self) -> None:
+        gone = self.create(name="Gone", repos=["Main"], keep=5)
+        left = self.create(name="Left", repos=["Main"], keep=1)
+        times = iter(f"2026-12-15T0{hour}:00:00Z" for hour in range(1, 6))
+        with patch.object(job, "_object_time", lambda: next(times)):
+            for _ in range(2):
+                self.run_job(gone["id"])
+            JOBS.pop(gone["id"])
+            self.run_job(left["id"])
+        self.assertEqual(self.stored("r1"), [f"abr-inventory-pve-1-20261215T030000Z-job-{left['id']}"])
 
     def test_backups_that_object_lock_holds_stay_and_the_run_says_so_without_a_warning(self) -> None:
         def refuse(repository: dict[str, Any], abr_path: str, name: str, **_: Any) -> None:

@@ -62,6 +62,10 @@ LISTING_CAPTURE_BYTES = 64 * 1024 * 1024
 # One run of the tool reads every name of a repository, so it gets far longer than a single read
 BULK_READ_TIMEOUT_SECONDS = 3600
 _ABSENT_DATA_OBJECT_EXTENSIONS = (".abrd", ".abri")
+_CORRUPT_RANGE_LINE = re.compile(r"^(?:error:\s*)?data range \d+ at offset \d+ \(\d+ bytes\) is corrupt$", re.IGNORECASE)
+_DATA_READ_FAILURE = "failed to read from data file!"
+_S3_READ_ERROR = re.compile(r"^error getting object:\s*(?P<reason>.+)$", re.IGNORECASE)
+_NO_SUCH_KEY = "the specified key does not exist."
 _RETENTION_REFUSAL = re.compile(r"^(?:error:\s*)?putObjectRetention: '(?P<key>[^']*)': (?P<code>[A-Za-z]+):", re.IGNORECASE)
 _RETENTION_SUMMARY = re.compile(r"^(?:error:\s*)?failed to update the retention of backup ", re.IGNORECASE)
 STORAGE_LAYOUT_BY_NAME = "by_name"
@@ -73,10 +77,11 @@ class StorageToolError(RuntimeError):
 
 
 class DiskToolCorruptBackup(StorageToolError):
-    def __init__(self, message: str, *, corrupt_ranges: int, data_ranges: int) -> None:
+    def __init__(self, message: str, *, corrupt_ranges: int, data_ranges: int, unread_object: bool = False) -> None:
         super().__init__(message)
         self.corrupt_ranges = corrupt_ranges
         self.data_ranges = data_ranges
+        self.unread_object = unread_object
 
 
 def _coerce_bool(value: Any, *, default: bool) -> bool:
@@ -252,6 +257,24 @@ def is_file_repository(repository: dict[str, Any] | None) -> bool:
     if not isinstance(repository, dict):
         return False
     return str(repository.get("type") or "").strip().lower() in FILE_REPOSITORY_TYPES
+
+
+def added_read_only(repository: dict[str, Any] | None) -> bool:
+    metadata = (repository or {}).get("metadata")
+    return isinstance(metadata, dict) and metadata.get("read_only") is True
+
+
+def read_only_now(repository: dict[str, Any] | None) -> bool:
+    path = str((repository or {}).get("path") or "").strip()
+    if not added_read_only(repository) or not path:
+        return False
+    if not os.access(path, os.W_OK):
+        return True
+    try:
+        with tempfile.NamedTemporaryFile(dir=path, prefix=".abr-probe-"):
+            return False
+    except OSError:
+        return True
 
 
 def keeps_group_write(repository: dict[str, Any] | None) -> bool:
@@ -1067,15 +1090,21 @@ def verify_disk_tool_backup(
         except StorageToolError:
             raise exc from None
         if document.get("intact") is False:
+            corrupt_ranges = int(document.get("corrupt_ranges") or 0)
+            data_ranges = int(document.get("data_ranges") or 0)
+            unread = _unread_data_object(repository, abr_path, backup_name, str(exc), corrupt_ranges, data_ranges)
             raise DiskToolCorruptBackup(
-                str(exc),
-                corrupt_ranges=int(document.get("corrupt_ranges") or 0),
-                data_ranges=int(document.get("data_ranges") or 0),
+                unread or str(exc),
+                corrupt_ranges=corrupt_ranges,
+                data_ranges=data_ranges,
+                unread_object=unread is not None,
             ) from exc
         if encryption_key:
             try:
                 verify_disk_tool_backup(repository, abr_path, backup_name, timeout=timeout)
             except DiskToolCorruptBackup as damaged:
+                if damaged.unread_object:
+                    raise damaged from exc
                 raise DiskToolCorruptBackup(
                     f"{damaged}\n(with the key the check stopped at: {condense_disk_tool_message(str(exc)) or exc})",
                     corrupt_ranges=damaged.corrupt_ranges,
@@ -1084,6 +1113,42 @@ def verify_disk_tool_backup(
             except StorageToolError:
                 pass
         raise
+
+
+def _unread_data_object(
+    repository: dict[str, Any],
+    abr_path: str | None,
+    backup_name: str,
+    message: str,
+    corrupt_ranges: int,
+    data_ranges: int,
+) -> str | None:
+    if not is_s3_repository(repository) or data_ranges <= 0 or corrupt_ranges != data_ranges:
+        return None
+    ranges: list[list[str]] = []
+    reasons: list[str] = []
+    for raw_line in message.splitlines():
+        line = raw_line.strip()
+        if _CORRUPT_RANGE_LINE.match(line):
+            ranges.append(reasons)
+            reasons = []
+        elif line:
+            reasons.append(line)
+    if len(ranges) < data_ranges:
+        ranges = ranges[1:]
+    if not ranges or not all(_DATA_READ_FAILURE in (line.lower() for line in lines) for lines in ranges):
+        return None
+    s3_errors = [match.group("reason").strip() for lines in ranges for match in map(_S3_READ_ERROR.match, lines) if match]
+    config = extract_s3_config(repository)
+    key = join_s3_prefix(abr_path if abr_path is not None else config.get("prefix"), f"{backup_name}.abrd")
+    bucket = str(config.get("bucket") or "").strip()
+    if any(error.lower() == _NO_SUCH_KEY for error in s3_errors):
+        return (
+            f"The data object '{key}' is missing from bucket '{bucket}': S3 answers that the key does not exist, "
+            f"so none of its {data_ranges} data ranges can be read"
+        )
+    answers = "; ".join(dict.fromkeys(s3_errors)) or "no reason given"
+    return f"The data object '{key}' in bucket '{bucket}' cannot be read: none of its {data_ranges} data ranges could be read ({answers})"
 
 
 def remove_disk_tool_backup(

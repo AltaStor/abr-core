@@ -343,6 +343,78 @@ class SystemCatalogSnapshotApiTests(unittest.TestCase):
         self.assertEqual(import_response.json()["replaced_users"], [])
         self.assertEqual(list(USERS), ["user1"])
 
+    def test_a_session_that_ended_since_the_export_stays_ended(self) -> None:
+        TASKS["run1"] = {"id": "run1", "task_type": "backup", "status": "running", "result": {"progress": 30}}
+        archive_base64 = self._export().json()["archive_base64"]
+        ended = {"id": "run1", "task_type": "backup", "status": "completed", "result": {"progress": 100}}
+        TASKS["run1"] = dict(ended)
+
+        response = self._restore(archive_base64)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(TASKS["run1"], ended)
+        self.assertEqual((response.json()["sessions_kept"], response.json()["sessions_ended"]), (["run1"], []))
+
+    def test_a_session_running_now_is_never_overwritten_by_the_export(self) -> None:
+        TASKS["run1"] = {"id": "run1", "task_type": "backup", "status": "completed"}
+        archive_base64 = self._export().json()["archive_base64"]
+        TASKS["run1"] = {"id": "run1", "task_type": "backup", "status": "running", "result": {"progress": 40}}
+
+        self._restore(archive_base64)
+
+        self.assertEqual(TASKS["run1"]["status"], "running")
+        self.assertEqual(TASKS["run1"]["result"], {"progress": 40})
+
+    def test_a_running_session_this_server_does_not_know_is_recorded_as_ended(self) -> None:
+        TASKS["run1"] = {"id": "run1", "task_type": "backup", "status": "running", "result": {"progress": 30}}
+        TASKS["wait1"] = {"id": "wait1", "task_type": "backup", "status": "queued"}
+        TASKS["stop1"] = {"id": "stop1", "task_type": "backup", "status": "stopping"}
+        archive_base64 = self._export().json()["archive_base64"]
+        TASKS.clear()
+
+        response = self._restore(archive_base64)
+
+        self.assertEqual(sorted(response.json()["sessions_ended"]), ["run1", "stop1", "wait1"])
+        self.assertEqual(
+            {task_id: TASKS[task_id]["status"] for task_id in ("run1", "wait1", "stop1")},
+            {"run1": "failed", "wait1": "canceled", "stop1": "stopped"},
+        )
+        result = TASKS["run1"]["result"]
+        self.assertEqual(result["progress"], 30)
+        self.assertTrue(result["finished_at"])
+        self.assertIn("taken while it ran", result["message"])
+        self.assertIn("nothing it wrote was removed", result["message"])
+        self.assertIn("waited to start", TASKS["wait1"]["result"]["message"])
+        self.assertEqual(TASKS["run1"]["logs"][-1]["level"], "warn")
+
+    def test_the_config_backup_session_that_wrote_the_archive_is_recorded_as_completed(self) -> None:
+        from python.srv.services.engine import catalog_snapshots
+
+        TASKS["cfg1"] = {"id": "cfg1", "task_type": "config-backup", "status": "running", "result": {"progress": 40}}
+        TASKS["run1"] = {"id": "run1", "task_type": "backup", "status": "running"}
+        manifest, archive = catalog_snapshots.catalog_snapshot_archive(PASSWORD, session_id="cfg1")
+        TASKS.clear()
+
+        response = self._restore(base64.b64encode(archive).decode("ascii"))
+
+        self.assertEqual(sorted(response.json()["sessions_ended"]), ["cfg1", "run1"])
+        self.assertEqual((TASKS["cfg1"]["status"], TASKS["run1"]["status"]), ("completed", "failed"))
+        self.assertEqual(TASKS["cfg1"]["result"]["progress"], 100)
+        self.assertEqual(TASKS["cfg1"]["result"]["finished_at"], manifest["exported_at"])
+        self.assertIn("wrote the configuration backup that was imported", TASKS["cfg1"]["result"]["message"])
+        self.assertNotIn("failure_kind", TASKS["cfg1"]["result"])
+        self.assertEqual(TASKS["run1"]["result"]["failure_kind"], "ended_by_import")
+
+    def test_ended_sessions_in_the_export_are_imported_as_they_are(self) -> None:
+        TASKS["done1"] = {"id": "done1", "task_type": "backup", "status": "completed", "result": {"progress": 100}}
+        archive_base64 = self._export().json()["archive_base64"]
+        TASKS["done1"] = {**TASKS["done1"], "description": "changed"}
+
+        response = self._restore(archive_base64)
+
+        self.assertNotIn("description", TASKS["done1"])
+        self.assertEqual((response.json()["sessions_kept"], response.json()["sessions_ended"]), ([], []))
+
     def test_export_falls_back_to_server_defaults_file_when_not_in_process_env(
         self,
     ) -> None:

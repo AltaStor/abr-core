@@ -321,5 +321,45 @@ class InPlaceKeptSettingsTests(unittest.TestCase):
         self.assertEqual(hyperv_restore._setting_change({"setting": "notes", "before": "long text", "after": ""}), "notes")
 
 
+class LoaderFileWarningTests(unittest.TestCase):
+    SHIM = "HD(1,GPT,8B6ABD5B-BEB0-4516-8911-42A6A97401F2,0x800,0x115800)/\\EFI\\debian\\shimx64.efi"
+
+    def warning(self, *order: dict) -> str | None:
+        return hyperv_restore._loader_file_warning({"generation": 2, "boot_order": list(order)}, "web-01")
+
+    def test_a_vm_that_booted_from_a_loader_file_is_warned_about_with_the_file(self) -> None:
+        message = self.warning({"boot_type": "File", "device": self.SHIM}, {"boot_type": "Drive", "device": "SCSI0:0"})
+
+        self.assertEqual(
+            message,
+            "web-01 may not boot: its source booted from the loader file \\EFI\\debian\\shimx64.efi through an entry in "
+            "its UEFI variables, which a new VM made from the backup does not get. It boots only if the guest has the "
+            "fallback loader \\EFI\\BOOT\\BOOTX64.EFI on its EFI partition; see the Hyper-V guide",
+        )
+
+    def test_the_fallback_loader_itself_needs_no_warning(self) -> None:
+        self.assertIsNone(self.warning({"boot_type": "File", "device": "HD(1,GPT,X,0x800,0x1)/\\EFI\\Boot\\bootx64.efi"}))
+
+    def test_windows_boot_manager_needs_no_warning(self) -> None:
+        self.assertIsNone(
+            self.warning({"boot_type": "File", "device": "\\HD(2,GPT,X,0x1,0x1)\\EFI\\Microsoft\\Boot\\bootmgfw.efi"})
+        )
+
+    def test_the_file_is_named_from_its_efi_folder_on(self) -> None:
+        message = self.warning({"boot_type": "File", "device": "\\HD(1,GPT,X,0x800,0x1)\\efi\\rocky\\shimx64.efi"})
+
+        self.assertIn("the loader file \\efi\\rocky\\shimx64.efi through", message)
+
+    def test_a_vm_that_booted_from_a_disk_or_the_network_needs_no_warning(self) -> None:
+        self.assertIsNone(self.warning({"boot_type": "Drive", "device": "SCSI0:0"}, {"boot_type": "File", "device": self.SHIM}))
+        self.assertIsNone(self.warning({"boot_type": "Network", "device": "Network Adapter"}))
+        self.assertIsNone(self.warning())
+
+    def test_a_file_entry_without_a_path_still_warns(self) -> None:
+        message = self.warning({"boot_type": "File", "device": ""})
+
+        self.assertIn("the loader file named in its UEFI variables", message)
+
+
 if __name__ == "__main__":
     unittest.main()

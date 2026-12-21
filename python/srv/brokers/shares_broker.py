@@ -34,6 +34,9 @@ DESCRIPTION = "Root broker that adds and removes the Samba shares of AltaStor Ba
 SMB_CONF = Path("/etc/samba/smb.conf")
 SHARES_CONF = Path("/etc/altastor-backup/samba-shares.conf")
 LOCK_FILE = Path("/run/lock/altastor-backup-shares.lock")
+SERVER_CONF = Path("/etc/altastor-backup/server.conf")
+STATE_FOLDER = "/var/lib/altastor-backup"
+KEY_FILE_SETTING = "ABR_CREDENTIAL_KEY_FILE"
 SHARES_CONF_MODE = 0o640
 FOLDER_MODE = 0o755
 ACCOUNT_COMMENT = "AltaStor Backup SMB share"
@@ -86,6 +89,8 @@ class Samba:
     smb_conf: Path = SMB_CONF
     shares_conf: Path = SHARES_CONF
     lock_file: Path = LOCK_FILE
+    server_conf: Path = SERVER_CONF
+    state_folders: tuple[str, ...] = (STATE_FOLDER,)
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run
     which: Callable[[str], str | None] = field(default=lambda tool: shutil.which(tool, path=COMMAND_PATH))
     chown: Callable[[str, int, int], None] = os.chown
@@ -166,12 +171,50 @@ def _check_folder(samba: Samba, raw: str) -> tuple[Path, str]:
             f"{raw} holds %, which Samba reads as a macro (%U the connecting account, %m the client's name and so on), "
             "so the share would serve another folder; choose a folder whose name has no %",
         )
+    _refuse_server_state(samba, raw)
 
     status = os.stat(raw)
     if status.st_uid != _service_account(samba).pw_uid:
         owner = _user_name(status.st_uid)
         raise BrokerError(REFUSED, f"{raw} belongs to {owner}, not to {samba.service_user}; only a folder of {samba.service_user} is shared")
     return Path(raw), _group_name(status.st_gid)
+
+
+def _configured_key_folder(server_conf: Path) -> str | None:
+    try:
+        status = server_conf.stat()
+        if status.st_uid != 0 or status.st_mode & 0o022:
+            return None
+        lines = server_conf.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    value = None
+    for line in lines:
+        name, sign, raw = line.strip().partition("=")
+        if sign and name.strip().removeprefix("export ").strip() == KEY_FILE_SETTING:
+            value = raw.strip().strip("\"'")
+    return os.path.dirname(value) if value and value.startswith("/") else None
+
+
+def _server_state(samba: Samba) -> list[tuple[str, str]]:
+    state = "the server's state folder, with its credentials key and catalog identity"
+    folders = [(folder, state) for folder in samba.state_folders]
+    configured = _configured_key_folder(samba.server_conf)
+    if configured:
+        folders.append((configured, state))
+    folders.append((_service_account(samba).pw_dir, f"the home folder of {samba.service_user}, the server's account"))
+    return [(os.path.realpath(folder), what) for folder, what in folders if folder and folder.startswith("/")]
+
+
+def _refuse_server_state(samba: Samba, raw: str) -> None:
+    for folder, what in _server_state(samba):
+        if raw == folder:
+            reason = f"{raw} is {what}"
+        elif Path(raw) in Path(folder).parents:
+            reason = f"{raw} holds {folder}, {what}"
+        else:
+            continue
+        raise BrokerError(REFUSED, f"{reason}; it is never shared, whoever owns it. Only a repository folder is shared, which may lie inside it")
 
 
 def _user_name(uid: int) -> str:
@@ -793,9 +836,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="as root from the command line, without the socket: close every share of AltaStor Backup and remove the abr-smb-* accounts it made",
     )
+    parser.add_argument(
+        "--state-folder",
+        action="append",
+        default=[],
+        metavar="FOLDER",
+        help=f"another folder that holds the server's own state, refused like {STATE_FOLDER} with every folder above it; may be given more than once",
+    )
     options = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
     os.umask(0o077)
-    samba = Samba(options.service_user)
+    samba = Samba(options.service_user, state_folders=(STATE_FOLDER, *options.state_folder))
     if options.close_shares:
         return close_from_command_line(samba)
     return broker_core.serve(operations(samba), service_user=options.service_user)

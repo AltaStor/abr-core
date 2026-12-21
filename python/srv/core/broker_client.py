@@ -5,12 +5,23 @@ from __future__ import annotations
 
 import json
 import socket
+import time
 from typing import Any
 
 MAX_REPLY_BYTES = 64 * 1024
+BUSY_WAIT_SECONDS = 15.0
+RETRY_PAUSES_SECONDS = (0.1, 0.2, 0.5, 1.0)
 
 
 class BrokerUnavailable(Exception):
+    pass
+
+
+class BrokerBusy(BrokerUnavailable):
+    pass
+
+
+class _Dropped(Exception):
     pass
 
 
@@ -23,6 +34,20 @@ class BrokerRefused(Exception):
 
 def call(socket_path: str, operation: str, arguments: dict[str, Any], *, timeout: float) -> dict[str, Any]:
     request = json.dumps({"operation": operation, "arguments": arguments}, separators=(",", ":")).encode() + b"\n"
+    wait = min(timeout, BUSY_WAIT_SECONDS)
+    deadline = time.monotonic() + wait
+    attempt = 0
+    while True:
+        try:
+            return _call_once(socket_path, request, timeout=timeout)
+        except _Dropped as dropped:
+            if time.monotonic() >= deadline:
+                raise BrokerBusy(f"{socket_path} closed every connection unread for {wait:g} s") from dropped.__cause__
+            time.sleep(RETRY_PAUSES_SECONDS[min(attempt, len(RETRY_PAUSES_SECONDS) - 1)])
+            attempt += 1
+
+
+def _call_once(socket_path: str, request: bytes, *, timeout: float) -> dict[str, Any]:
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             connection.settimeout(timeout)
@@ -30,6 +55,8 @@ def call(socket_path: str, operation: str, arguments: dict[str, Any], *, timeout
             connection.sendall(request)
             with connection.makefile("rb") as stream:
                 line = stream.readline(MAX_REPLY_BYTES + 1)
+    except (BrokenPipeError, ConnectionResetError) as exc:
+        raise _Dropped from exc
     except (FileNotFoundError, ConnectionRefusedError) as exc:
         raise BrokerUnavailable(f"nothing listens on {socket_path} ({exc.strerror or exc})") from exc
     except PermissionError as exc:

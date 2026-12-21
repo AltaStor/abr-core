@@ -41,6 +41,7 @@ from python.srv.core.mongo_db_wrapper import (
 from python.srv.core.storage_tool import (
     MetadataNotFound,
     StorageToolError,
+    added_read_only,
     apply_repository_immutability,
     disk_tool_lists_metadata,
     extract_s3_config,
@@ -163,12 +164,20 @@ def _no_folder(repository: dict[str, Any], folder: str) -> bool:
 
 def definitions_in_listing(metadata: Iterable[str]) -> dict[str, list[str]]:
     """The job definitions a listing of a repository's root names, newest first, by the server that wrote them."""
-    found: dict[str, list[tuple[str, str]]] = {}
+    found: dict[str, list[str]] = {}
     for name in metadata:
         match = _DEFINITIONS_NAME.match(name)
         if match:
-            found.setdefault(match["server"], []).append((match["stamp"], match["name"]))
-    return {server: [name for _stamp, name in sorted(items, reverse=True)] for server, items in found.items()}
+            found.setdefault(match["server"], []).append(match["name"])
+    now = _now()
+    return {
+        server: sorted(names, key=lambda name: _read_order(name, now), reverse=True) for server, names in found.items()
+    }
+
+
+def _read_order(name: str, now: datetime) -> tuple[bool, str]:
+    written = _stamp_time(name)
+    return written is None or written <= now, name
 
 
 def _stamp_time(name: str) -> datetime | None:
@@ -607,13 +616,13 @@ def write_job_definitions(repository: dict[str, Any], document: dict[str, Any]) 
     return name
 
 
-def _backups_finished_since(moment: datetime) -> bool:
+def _backups_finished_since(moment: datetime, now: datetime) -> bool:
     for task in catalog_records(TASKS):
         result = task.get("result") if isinstance(task.get("result"), dict) else {}
         if not result.get("point_id"):
             continue
         finished = _parse_time(task.get("finished_at") or result.get("finished_at") or task.get("updated_at"))
-        if finished and finished > moment:
+        if finished and moment < finished <= now:
             return True
     return False
 
@@ -622,7 +631,7 @@ def _abr_repositories() -> list[dict[str, Any]]:
     return [
         dict(repository)
         for repository in catalog_records(REPOSITORIES)
-        if str(repository.get("type") or "").lower() in {"local", "smb", "s3"}
+        if str(repository.get("type") or "").lower() in {"local", "smb", "s3"} and not added_read_only(repository)
     ]
 
 
@@ -639,17 +648,19 @@ def due_repositories(now: datetime | None = None) -> list[dict[str, Any]]:
     written = state.get("repositories") if isinstance(state.get("repositories"), dict) else {}
     last = _parse_time(state.get("written_at"))
     repositories = _abr_repositories()
-    if last is None or now - last >= DAILY_INTERVAL:
+    if last is None or last > now or now - last >= DAILY_INTERVAL:
         return repositories
-    if now - last >= WRITE_INTERVAL and _backups_finished_since(last):
+    if now - last >= WRITE_INTERVAL and _backups_finished_since(last, now):
         return repositories
     due = []
     for repository in repositories:
         entry = written.get(str(repository.get("id")))
         if not isinstance(entry, dict):
             due.append(repository)
-        elif entry.get("error") and now - (_parse_time(entry.get("at")) or now) >= WRITE_INTERVAL:
-            due.append(repository)
+        elif entry.get("error"):
+            tried = _parse_time(entry.get("at")) or now
+            if tried > now or now - tried >= WRITE_INTERVAL:
+                due.append(repository)
     return due
 
 
@@ -665,6 +676,13 @@ def write_due_job_definitions(now: datetime | None = None) -> dict[str, str | No
         repositories = due_repositories(now)
         if not repositories:
             return {}
+        last = _parse_time((load_system_state(STATE_ID) or {}).get("written_at"))
+        if last is not None and last > now:
+            logger.warning(
+                "The job definitions were last written at %s, later than the server's clock (%s); they are written "
+                "into every repository again",
+                last.isoformat(), now.isoformat(),
+            )
         document = job_definitions()
         results: dict[str, str | None] = {}
         for repository in repositories:
@@ -707,8 +725,11 @@ class Definitions:
 
     def __init__(self, repository: dict[str, Any], names_by_server: dict[str, list[str]]) -> None:
         self.repository = repository
+        now = _now()
         self._unread = sorted(
-            ((name, server) for server, names in names_by_server.items() for name in names), reverse=True
+            ((name, server) for server, names in names_by_server.items() for name in names),
+            key=lambda item: (*_read_order(item[0], now), item[1]),
+            reverse=True,
         )
         self.documents: list[dict[str, Any]] = []
         self.problems: list[str] = []

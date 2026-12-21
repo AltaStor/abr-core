@@ -320,6 +320,19 @@ class SystemCommands:
                 "and their sessions ended: log in again with the password they had on the exported server"
             )
 
+        sessions_kept = result.get("sessions_kept") or []
+        if sessions_kept:
+            print(
+                f"{len(sessions_kept)} session(s) the export holds as queued, running or stopping are left as this "
+                f"server has them: {', '.join(sessions_kept)}"
+            )
+        sessions_ended = result.get("sessions_ended") or []
+        if sessions_ended:
+            print(
+                f"{len(sessions_ended)} session(s) the export holds as queued, running or stopping are not on this "
+                f"server and were recorded as ended: {', '.join(sessions_ended)}"
+            )
+
         recovered_configuration_file = result.get("recovered_configuration_file")
         if recovered_configuration_file:
             print(

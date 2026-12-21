@@ -8,9 +8,11 @@ import os
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import patch
 
 from python.srv.core import broker_client
 
@@ -122,6 +124,93 @@ class BrokerClientTests(unittest.TestCase):
             self.call()
 
         self.assertEqual((caught.exception.code, caught.exception.message), ("failed", "no reason given"))
+
+
+class _Dropping:
+    def __init__(self, path: Path, drops: int | None, answer: bytes) -> None:
+        self.drops = drops
+        self.answer = answer
+        self.connections = 0
+        self.requests: list[bytes] = []
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(path))
+        self.listener.listen(8)
+        self.listener.settimeout(0.2)
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        while not self.stop.is_set():
+            try:
+                connection, _address = self.listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            self.connections += 1
+            with connection:
+                if self.drops is None or self.connections <= self.drops:
+                    continue
+                self.requests.append(connection.makefile("rb").readline())
+                connection.sendall(self.answer)
+
+    def close(self) -> None:
+        self.stop.set()
+        self.thread.join(timeout=5)
+        self.listener.close()
+
+
+class BusyBrokerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory(prefix="abr-broker-busy-")
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "broker.sock"
+
+    def broker(self, drops: int | None, answer: bytes = b'{"ok": true, "result": {"share": "abr-k3j9x2qa$"}}\n') -> _Dropping:
+        broker = _Dropping(self.path, drops, answer)
+        self.addCleanup(broker.close)
+        return broker
+
+    def call(self, timeout: float = 5) -> dict:
+        return broker_client.call(str(self.path), "add-share", {"share": "abr-k3j9x2qa$"}, timeout=timeout)
+
+    def test_connections_dropped_unread_are_tried_again_until_one_is_served(self) -> None:
+        broker = self.broker(drops=3)
+
+        self.assertEqual(self.call(), {"share": "abr-k3j9x2qa$"})
+        self.assertEqual(broker.connections, 4)
+        self.assertEqual(len(broker.requests), 1)
+
+    def test_a_broker_that_keeps_dropping_connections_is_busy_after_the_wait(self) -> None:
+        self.broker(drops=None)
+
+        with patch.object(broker_client, "BUSY_WAIT_SECONDS", 0.5), self.assertRaises(broker_client.BrokerBusy) as caught:
+            self.call()
+
+        self.assertIn(f"{self.path} closed every connection unread for 0.5 s", str(caught.exception))
+        self.assertIsInstance(caught.exception, broker_client.BrokerUnavailable)
+
+    def test_the_wait_is_never_longer_than_the_timeout(self) -> None:
+        self.broker(drops=None)
+
+        started = time.monotonic()
+        with self.assertRaises(broker_client.BrokerBusy) as caught:
+            self.call(timeout=0.3)
+
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertIn("unread for 0.3 s", str(caught.exception))
+        self.assertIsInstance(caught.exception.__cause__, (BrokenPipeError, ConnectionResetError))
+
+    def test_a_broker_that_read_the_request_and_ended_without_an_answer_is_not_asked_again(self) -> None:
+        broker = self.broker(drops=0, answer=b"")
+
+        with self.assertRaises(broker_client.BrokerUnavailable) as caught:
+            self.call()
+
+        self.assertNotIsInstance(caught.exception, broker_client.BrokerBusy)
+        self.assertIn("without a complete answer", str(caught.exception))
+        self.assertEqual(broker.connections, 1)
 
 
 if __name__ == "__main__":

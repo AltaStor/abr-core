@@ -234,6 +234,13 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Development runs on the Python libraries of the server package: `scripts/check_deps.sh` installs Debian 13's
+  `python3-*` packages the package depends on (with `python3-pypsrp` and `python3-krb5` when the AltaStor APT
+  repository is configured) and creates `.venv` with `--system-site-packages`, and `python/requirements.txt` names the
+  package's version ranges. An older `.venv`, or one in which a library from PyPI hides Debian's, is made again, not
+  while a process runs from it; the script ends with each library's version and where it comes from. The four
+  certificate fields of `GET /api/v1/system/tls-certificate` that may be null are required in the API description on
+  these versions too.
 - Proxmox VE: the backup server takes the node helper out of the abr-pve-backup package once per package file, not
   for every backup and restore, which took about 0.1 s each.
 - Proxmox VE backups run side by side, one at a time on each node, since Proxmox VE allows one VM backup at a time on a
@@ -312,12 +319,29 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Hyper-V: a generation 2 guest that boots through an entry of its UEFI variables naming a loader file, such as a
+  Debian guest from the installer (`\EFI\debian\shimx64.efi`), did not boot after a restore as a new VM or as a
+  replica when it had no fallback loader `\EFI\BOOT\BOOTX64.EFI`, and the session said nothing. The session now warns
+  and names the file; the Hyper-V guide describes the case and how to give the guest a fallback loader.
+- Job retention: when the storage refused part of an expired restore point's data (a file in a local repository the
+  server cannot delete, a disk an S3 repository refuses), the point went back to available although its other disks
+  were already gone, so it was offered for restore and the restore failed. It now stays marked for deletion, as after
+  `abr backup delete`, and the server deletes it once the storage accepts. The older points it needs stay available.
 - When a file of a restore point in a local repository could not be deleted, because of an immutable flag, missing
   permissions or a file system error, `abr backup delete` deleted the other files of the point, took it out of the
   catalog and spoke of files outside the repository's storage root. The delete now fails with the file or folder and
   the system's reason, and the point stays in the catalog marked for deletion, as with an S3 repository. The server
   tries again every `BACKUPSERVER_DELETE_RETRY_SECONDS`. In every repository, a disk that cannot be deleted now keeps
   the disks after it and the manifest, so a point that job retention could not remove is not emptied any further.
+- Locked sessions: a TrueNAS share (Samba on ZFS, NFSv4 ACLs) failed the repository check of `abr repo add
+  --host-user`. The lock wrote an item's DACL before it made the repository's account the owner, and such a file
+  server keeps an entry for the item's owner as the owner's entry: the entry that denies the host account write moved
+  to the repository's account. The lock now changes the owner first, then writes the DACL.
+- vSphere: a VM restored as a new VM lost its CD/DVD drives and their SATA controller, got the default video memory,
+  remote console limit and memory hot plug, and every adapter allowed the guest to disconnect it. A backup now records
+  the drives, the video card, the remote console limit, the latency sensitivity, CPU and memory hot plug and the
+  guest control of adapters and drives, and a restore as a new VM sets them; when vCenter refuses them the VM is created
+  with its defaults and a warning. Points made before restore as before, and the session says so.
 - Hyper-V: a backup or restore no longer fails with `Bad HTTP response returned from the server. Code: 400` when one of
   its disks is done more than two minutes before another. Windows closes a WinRM connection that is idle for that long,
   and the next command on it, such as turning the checkpoint into a reference point, could not be read by the host. The
@@ -416,6 +440,42 @@ All notable changes to this project are documented in this file.
 - Proxmox VE: a restore whose session lost its task removed, or tried to remove, the VM that the task went on to
   restore. It now asks PVE how the task stands, and leaves the VM to a task that still runs or ended OK, naming the
   task; a new VM is removed only when its task failed.
+- A request to the shares or mounts broker that found its socket holding 4 connections was dropped by systemd and
+  failed at once as "could not be reached ... (Connection reset by peer)" or "(Broken pipe)", naming the package's
+  socket unit. The server now connects again for up to 15 s, so the request goes through once a slot is free; when
+  none is, it says the broker is busy.
+- A weekday option of abr job create and abr job edit (--days, --active-full-days, --synthetic-full-days,
+  --verify-days) given no weekday, such as "" or ",", was refused naming "--weekdays", an option the CLI does not have.
+  The refusal now names only the option given and lists the weekdays: "argument --days: must include at least one
+  weekday (Mon, Tue, Wed, Thu, Fri, Sat, Sun)".
+- abr repo add refused a folder the server cannot write into ("Path is not readable and writable"), so after a
+  catalog loss the sessions on a share mounted read-only could not be rebuilt without making the share writable. A
+  folder that holds backup sessions is now added read-only, with a warning that nothing can be written into it: it can
+  be rebuilt, restored from and browsed, backups into it fail, and the server writes no manifest, marker or job
+  definitions into it until abr repo verify finds it writable again. An empty folder that cannot be written is still
+  refused.
+- The shares broker shared the server's own state folder, /var/lib/altastor-backup with its credentials key and
+  catalog identity, when asked, read-write as the service user, and repo add refused a local repository there only
+  because the Initial Repo lies inside it. The broker now refuses the state folder, the service user's home folder and
+  every folder above them, whoever owns them; a folder inside, such as the Initial Repo's, is shared as before. repo add,
+  and repo edit when it moves a repository, refuse the same folders whatever other repositories exist (422
+  repository_path_in_server_state). A share made there before is not closed by itself: abr repo share check and abr
+  repo verify name it, and abr repo share del removes it.
+- abr backup verify of a restore point whose data object (.abrd) was gone from an S3 repository reported every data
+  range as corrupt, each behind an S3 read error, and never named the object. It now reports one error: the data
+  object, with its key and bucket, is missing, or cannot be read with what S3 answered. The point is still marked
+  corrupt. A Proxmox VE restore that stops on such an object says it cannot be read, not that it fails its CRC32C
+  check.
+- GFS counted its weeks, months and years in UTC, so on an appliance east of UTC a full made after local midnight on
+  a Monday, on the 1st or on 1 January was put in the period before, and the full the period was meant to keep was
+  marked a day later. They are now counted in the time zone of the job's schedule, or the appliance's own zone for a
+  job whose schedule names none. A full that already has its mark keeps it, also when two marked fulls now fall in one
+  period; that period still counts once.
+- After the server's clock was set back, the job definitions were not written into the repositories again, after
+  backups or daily, until the clock passed the time of their last write, and nothing was logged. A last write dated
+  later than the clock now counts as long ago: they are written at the next check, and the server log says why. The
+  documents written while the clock was ahead are read after the others, by abr repo show-jobs and by a rebuild, and a
+  backup that finished while the clock was ahead no longer makes them due at every check.
 - `abr repo rebuild --all` ended at the first repository it could not read, with that repository's error alone,
   and the repositories after it were neither rebuilt nor named. It now goes on through every repository, names each
   one it could not rebuild with its error, and ends with a non-zero exit code.
@@ -504,6 +564,24 @@ All notable changes to this project are documented in this file.
 - The restore guide of an inventory backup named every guest of a node or cluster, in the node's facts and again in
   the ABR step, some 3,700 lines for 5,000 guests. It names the first 20 and counts the rest, the ABR step lists their
   files with `abr inventory-backup files`, and the guide's data still holds every guest.
+- Every Proxmox VE and Hyper-V backup into a protected share of this server ended with the warning
+  `manifest_pending`: the session folder was still 2770 for the share account when the manifest was written, and
+  the disk tool takes it only into a folder of 750 or stricter, so the session had no manifest until a repo verify
+  or rescan saved it. The server now limits the share account to Read & execute on the session folder once the
+  hosts have written the backup, and the manifest is written with the backup.
+- A vSphere backup whose session could not be locked against the hosts ended completed with no warning, while
+  Hyper-V and Proxmox VE sessions warn; the restore point alone said the lock failed. A vSphere backup now locks its
+  session once the manifest is written and ends with the warning `session_lock_failed`, naming the reason and that
+  the server tries again.
+- `abr system import` of an export taken while a backup ran wrote that backup's session back as running, though it
+  had completed since; it stayed running, `abr session stop` did not end it, and the next restart marked it failed
+  with partial output discarded. A session the archive holds as queued, running or stopping is now left as this server
+  has it, or, when the server does not have it, recorded as ended with a message that says why, and not retried; the
+  config-backup session that wrote the imported configuration backup is recorded as completed. The import names both.
+- An inventory-backup job's `--keep` counted every backup of the inventory in the repository, so a job that keeps 1
+  removed the backups another job of the same inventory had stored there. A backup's name now ends in the job that
+  made it, `-job-<job ID>`, and a job keeps the newest it made itself; a backup that no job storing there made, such as
+  one of a deleted job, counts for the job only while it is the only one of the inventory in that repository.
 - `abr repo add` took the repository ID from the marker in `.abr-catalog`, which the repository's own S3 key can
   rewrite even under Object Lock, over the ID the manifests of its sessions name; the marker's ID is now taken only
   when a manifest names it too or none names any, and the recovery guide says what Object Lock holds in

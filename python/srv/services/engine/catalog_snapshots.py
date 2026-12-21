@@ -8,6 +8,8 @@ import binascii
 from typing import Any
 
 from python.srv.core.mongo_db_wrapper import (
+    CATALOG_LOCK,
+    TASKS,
     restore_catalog,
     snapshot_catalog,
     users_replaced_by_import,
@@ -42,7 +44,7 @@ def _ensure_export_password(password: Any) -> None:
         )
 
 
-def catalog_snapshot_archive(password: Any) -> tuple[dict[str, Any], bytes]:
+def catalog_snapshot_archive(password: Any, *, session_id: str | None = None) -> tuple[dict[str, Any], bytes]:
     """The catalog and the server configuration, encrypted with the password, and what the archive holds."""
     from python.srv.services import server_identity
 
@@ -59,6 +61,8 @@ def catalog_snapshot_archive(password: Any) -> tuple[dict[str, Any], bytes]:
         "counts": {table: len(records) for table, records in catalog.items() if table != "resources"},
         "configuration_keys": sorted(configuration.keys()),
     }
+    if session_id:
+        manifest["written_by_session"] = session_id
     archive = encrypt_payload(
         {
             "manifest": manifest,
@@ -103,6 +107,66 @@ def list_catalog_snapshots(payload: dict[str, Any]) -> dict[str, Any]:
     repository = _snapshot_repository(payload if isinstance(payload, dict) else {})
     common._ensure(repository is not None, 422, "invalid_argument", "Name the repository with repo or repo_id")
     return config_backups.list_config_backups(repository)
+
+
+ENDED_BY_IMPORT = "ended_by_import"
+ENDED_BY_IMPORT_MESSAGE = (
+    "The configuration export this session was imported from was taken while it {state}, and this server has no "
+    "record of how it ended, so the import recorded it as {ended}; nothing it wrote was removed"
+)
+WROTE_THE_IMPORT_MESSAGE = (
+    "This session wrote the configuration backup that was imported, while it ran, so the import recorded it as "
+    "completed"
+)
+_OPEN_STATES = {"queued", "running", "stopping"}
+_ENDED_STATUS = {"queued": "canceled", "running": "failed", "stopping": "stopped"}
+_STATE_WORDS = {"queued": "waited to start", "running": "ran", "stopping": "was being stopped"}
+
+
+def _is_open(task: dict[str, Any]) -> bool:
+    return common._session_state(task) in _OPEN_STATES
+
+
+def _ended_by_import(task: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
+    now = utc_now()
+    result = dict(task.get("result") if isinstance(task.get("result"), dict) else {})
+    if str(task.get("id") or "") == str(manifest.get("written_by_session") or "-"):
+        status, message = "completed", WROTE_THE_IMPORT_MESSAGE
+        result.update(progress=100, finished_at=str(manifest.get("exported_at") or now))
+    else:
+        state = common._session_state(task)
+        status = _ENDED_STATUS[state]
+        message = ENDED_BY_IMPORT_MESSAGE.format(state=_STATE_WORDS[state], ended=status)
+        result.update(finished_at=now, failure_kind=ENDED_BY_IMPORT)
+    result["message"] = message
+    logs = task.get("logs") if isinstance(task.get("logs"), list) else []
+    level = "info" if status == "completed" else "warn"
+    entry = {"timestamp": now, "level": level, "component": "session", "message": message}
+    return {**task, "status": status, "result": result, "updated_at": now, "logs": [*logs, entry]}
+
+
+def _settle_tasks(catalog: dict[str, Any], manifest: dict[str, Any]) -> tuple[list[str], list[str]]:
+    tasks = catalog.get("tasks")
+    if not isinstance(tasks, dict):
+        return [], []
+    kept: list[str] = []
+    ended: list[str] = []
+    settled: dict[str, Any] = {}
+    for key, task in tasks.items():
+        if not isinstance(task, dict):
+            settled[key] = task
+            continue
+        task_id = str(task.get("id") or key)
+        current = TASKS.get(task_id)
+        if isinstance(current, dict) and (_is_open(task) or _is_open(current)):
+            kept.append(task_id)
+            continue
+        if _is_open(task):
+            task = _ended_by_import(task, manifest)
+            ended.append(task_id)
+        settled[key] = task
+    catalog["tasks"] = settled
+    return kept, ended
 
 
 def import_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
@@ -157,7 +221,9 @@ def import_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
     replaced = users_replaced_by_import(catalog)
     auth_service.ensure_import_keeps_an_administrator(catalog, replaced)
     replaced_users = sorted(str(user.get("name") or "") for user in replaced)
-    counts = restore_catalog(catalog)
+    with CATALOG_LOCK:
+        sessions_kept, sessions_ended = _settle_tasks(catalog, manifest)
+        counts = restore_catalog(catalog)
     exported_server = export_payload.get("server") if isinstance(export_payload.get("server"), dict) else None
     if exported_server:
         # The server goes on as the one the catalog belongs to, so the manifests it wrote stay its own
@@ -166,5 +232,7 @@ def import_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
         "manifest": manifest,
         "restored": counts,
         "replaced_users": replaced_users,
+        "sessions_kept": sessions_kept,
+        "sessions_ended": sessions_ended,
         "configuration": engine_system_info.configuration_without_secrets(configuration),
     }

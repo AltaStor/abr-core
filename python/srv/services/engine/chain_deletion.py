@@ -234,7 +234,7 @@ def _chain_leftover_sessions(job_id: str, vm_id: str, repository: dict[str, Any]
         ):
             continue
         if is_s3_repository(repository):
-            if result.get("failure_kind") != "interrupted":
+            if result.get("failure_kind") not in {"interrupted", "ended_by_import"}:
                 continue
         else:
             location = _interrupted_task_output_location(task)
@@ -342,16 +342,20 @@ def _unmark_for_deletion(point: dict[str, Any]) -> None:
         )
 
 
+def _refusal_cause(point: dict[str, Any], reason: str) -> str:
+    repository = REPOSITORIES.get(str(point.get("repository_id") or ""))
+    if isinstance(repository, dict) and is_s3_repository(repository):
+        return describe_delete_failure(extract_s3_config(repository), reason).message
+    return tool_detail(reason) or "the storage gave no reason"
+
+
 def _storage_refusal_message(
     backup_id: str, refusal: tuple[dict[str, Any], str], refused_points: list[str], kept_for_chain: list[str]
 ) -> str:
     point, reason = refusal
     repository = REPOSITORIES.get(str(point.get("repository_id") or ""))
     name = (repository or {}).get("name") or point.get("repository_name") or point.get("repository_id")
-    if isinstance(repository, dict) and is_s3_repository(repository):
-        cause = describe_delete_failure(extract_s3_config(repository), reason).message
-    else:
-        cause = tool_detail(reason) or "the storage gave no reason"
+    cause = _refusal_cause(point, reason)
     held = len(refused_points) + len(kept_for_chain)
     return (
         f"Repository {name} could not delete the data of {len(refused_points)} restore point(s): {cause.rstrip('.')}. "

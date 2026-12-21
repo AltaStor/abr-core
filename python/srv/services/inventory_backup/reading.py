@@ -97,7 +97,8 @@ def checked_name(name: Any) -> str:
         raise api_error(
             422,
             "invalid_argument",
-            f"{text!r} is not the name of an inventory backup, which is abr-inventory-<inventory ID>-<UTC time>",
+            f"{text!r} is not the name of an inventory backup, which is "
+            "abr-inventory-<inventory ID>-<UTC time>-job-<job ID>",
         )
     return text
 

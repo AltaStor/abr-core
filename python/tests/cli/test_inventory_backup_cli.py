@@ -23,8 +23,8 @@ from python.srv.services import rbac
 from python.tests.cli import test_rbac_cli
 from python.tests.srv.inventory_backup.reading_fixture import PASSWORD, InventoryBackupFixture
 
-FIRST = "abr-inventory-pve-1-20261210T020000Z"
-SECOND = "abr-inventory-pve-1-20261211T020000Z"
+FIRST = "abr-inventory-pve-1-20261210T020000Z-job-cfg-1"
+SECOND = "abr-inventory-pve-1-20261211T020000Z-job-cfg-1"
 
 
 class InventoryBackupCliCase(InventoryBackupFixture, test_rbac_cli.CliApiCase):
@@ -295,7 +295,8 @@ class ReadingCommandTest(InventoryBackupCliCase):
 
         self.assertEqual(code, 0, err)
         self.assertTrue(out.startswith("Restore guide: node pve-b is lost\n"), out[:200])
-        self.assertIn(f"abr inventory-backup extract --name {SECOND} --repo Main --path", out)
+        self.assertIn(f"abr inventory-backup extract --name {SECOND} --repo Main", out)
+        self.assertIn("--path nodes/pve-b --archive pve-b-config.tar.gz", out)
         self.assertIn("pvecm delnode pve-b", out)
         self.assertNotIn(PASSWORD, out + err)
 

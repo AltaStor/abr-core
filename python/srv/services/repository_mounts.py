@@ -206,6 +206,14 @@ def _password(record: dict[str, Any]) -> str:
 
 def _broker_error(record: dict[str, Any], exc: Exception, action: str) -> ApiError:
     name = record.get("name") or record.get("id")
+    if isinstance(exc, broker_client.BrokerBusy):
+        return api_error(
+            503,
+            "mounts_broker_unavailable",
+            f"The share of repository {name} could not be {action}: the mounts broker is busy ({exc}, as it does while it "
+            "serves as many connections as its socket takes). Try again in a few seconds; if it stays so while nothing "
+            "else uses it, its service does not start: journalctl -u 'altastor-backup-mounts@*'",
+        )
     if isinstance(exc, broker_client.BrokerUnavailable):
         return api_error(
             503,

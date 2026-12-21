@@ -227,6 +227,19 @@ Then complete the inventories with `abr inventory edit`, give the jobs the keys
 of encrypted chains, and the schedules and retention that no job definitions
 held, and enable them with `abr job edit --enabled`.
 
+A local or SMB repository folder that the server cannot write into, such as a
+share mounted read-only or one whose file server refuses writes to protect old
+backups, is added when it holds backup sessions, with a warning, and marked
+read-only (`metadata.read_only`): its sessions can be rebuilt, restored and
+browsed, backups into it fail, and the server writes nothing into it, neither
+`manifest.abrm` for sessions of 26.11 and earlier, nor the marker, nor the job
+definitions. `abr repo verify`, and `abr repo edit` of its connection, keep it
+available while it stays so; once the folder can be written again, `abr repo
+verify` drops the mark and writes the marker and the missing manifests. A
+folder that cannot be written and holds no sessions is refused, as before, and
+a repository added writable whose folder later turns read-only fails `abr repo
+verify`.
+
 ### What the server keeps in a repository
 
 Besides the sessions, every repository holds under `.abr-catalog`:
@@ -238,7 +251,10 @@ Besides the sessions, every repository holds under `.abr-catalog`:
 - `<server ID>/jobs-<UTC time>`, the job definitions: jobs, inventories,
   repositories, and the GFS marks and recycle bin states of restore points, as
   plain JSON. They are written after backups, at most every 15 minutes, and
-  once a day; the newest 14 are kept. `abr repo show-jobs` shows them. They
+  once a day; a last write dated later than the server's clock, as after the
+  clock was set back, counts as long ago, so they are written at the next check,
+  and documents dated later than the clock are read after the others. The
+  newest 14 are kept. `abr repo show-jobs` shows them. They
   hold no key, credential or user name, but whoever can read the repository can
   read the job and VM names, the schedules and the inventory addresses.
 
@@ -270,7 +286,7 @@ than the manifests confirm it:
   refuse the location until `--force`.
 
 In its folder `.abr-inventory` a repository also holds the inventory backups
-of the inventory-backup jobs, `abr-inventory-<inventory ID>-<UTC time>`: the
+of the inventory-backup jobs, `abr-inventory-<inventory ID>-<UTC time>-job-<job ID>`: the
 configuration of a Proxmox VE cluster, encrypted with the job's password, with
 an envelope in front that names the inventory, the cluster and the nodes
 ([InventoryBackup.md](InventoryBackup.md)).
@@ -421,6 +437,12 @@ Prompts for the password from step 1.
 - An export that cannot be imported whole (two different users of the same
   name, or a credential key this server cannot use) is refused before anything
   is written.
+- A session that ran or waited when the export was taken never comes back as
+  running. One this server has is left as it is; any other is recorded as
+  ended: failed, canceled when it had not started, stopped when it was being
+  stopped, and completed when it is the config-backup session that wrote the
+  configuration backup being imported. It is not retried, and what it wrote
+  stays in its repository until its chain is deleted.
 
 - Recovered server configuration (if any) is written to a file next to the
   export (`<export>-default.env`, readable only by its owner; when that name is

@@ -124,7 +124,7 @@ def _leaves_chain_data(
         return False
     repository, output = location
     if is_s3_repository(repository):
-        return _result(task).get("failure_kind") == "interrupted"
+        return _result(task).get("failure_kind") in {"interrupted", "ended_by_import"}
     if str(task.get("id") or "") in registered:
         return False
     if not _repository_readable(repository, readable):

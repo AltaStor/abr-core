@@ -100,15 +100,20 @@ class StoreTestCase(unittest.TestCase):
         (self.root / "abr").mkdir()
         self.folder = f"{self.root / 'abr'}/.abr-inventory"
 
-    def made(self, inventory_id: str = "inv-7", when: str = "2026-12-15T12:30:00Z") -> MadeBackup:
-        name = envelope.object_name(inventory_id, when)
+    def made(
+        self, inventory_id: str = "inv-7", when: str = "2026-12-15T12:30:00Z", job: str | None = None
+    ) -> MadeBackup:
+        name = envelope.object_name(inventory_id, when, job)
         path = self.root / f"{name}.abrm"
         path.write_text('{"format": "altastor-inventory-backup"}')
         collection = Collection(None, None, [], [], {}, False)
         return MadeBackup(path, name, {"inventory_id": inventory_id, "created_at": when}, collection)
 
-    def store_at(self, repository, hour: int, inventory_id: str = "inv-7", keep: int = 14) -> store.Stored:
-        return store.store_backup(repository, self.made(inventory_id, f"2026-12-15T{hour:02d}:30:00Z"), keep=keep)
+    def store_at(
+        self, repository, hour: int, inventory_id: str = "inv-7", keep: int = 14, job: str | None = None, jobs=()
+    ) -> store.Stored:
+        made = self.made(inventory_id, f"2026-12-15T{hour:02d}:30:00Z", job)
+        return store.store_backup(repository, made, keep=keep, jobs=jobs)
 
 
 class StoringTest(StoreTestCase):
@@ -184,6 +189,36 @@ class RetentionTest(StoreTestCase):
                 "something-else",
             ],
         )
+
+    def test_a_job_keeps_its_own_backups_and_never_counts_another_jobs(self):
+        for hour in (8, 9, 10):
+            self.store_at(self.repository, hour, keep=5, job="job-b", jobs={"job-a", "job-b"})
+        stored = self.store_at(self.repository, 11, keep=1, job="job-a", jobs={"job-a", "job-b"})
+        self.assertEqual(stored.removed, [])
+        stored = self.store_at(self.repository, 12, keep=1, job="job-a", jobs={"job-a", "job-b"})
+        self.assertEqual(stored.removed, ["abr-inventory-inv-7-20261215T113000Z-job-job-a"])
+        self.assertEqual(
+            sorted(self.storage.objects),
+            [f"abr-inventory-inv-7-20261215T{hour}3000Z-job-job-b" for hour in ("08", "09", "10")]
+            + ["abr-inventory-inv-7-20261215T123000Z-job-job-a"],
+        )
+
+    def test_a_backup_no_job_storing_there_made_counts_for_the_only_job_there(self):
+        self.storage.objects["abr-inventory-inv-7-20261215T073000Z"] = b"x"
+        self.storage.objects["abr-inventory-inv-7-20261215T083000Z-job-deleted"] = b"x"
+        stored = self.store_at(self.repository, 9, keep=1, job="job-a", jobs={"job-a"})
+        self.assertEqual(
+            sorted(stored.removed),
+            ["abr-inventory-inv-7-20261215T073000Z", "abr-inventory-inv-7-20261215T083000Z-job-deleted"],
+        )
+        self.assertEqual(list(self.storage.objects), ["abr-inventory-inv-7-20261215T093000Z-job-job-a"])
+
+    def test_a_backup_no_job_storing_there_made_stays_while_two_jobs_store_there(self):
+        self.storage.objects["abr-inventory-inv-7-20261215T073000Z"] = b"x"
+        self.storage.objects["abr-inventory-inv-7-20261215T083000Z-job-deleted"] = b"x"
+        stored = self.store_at(self.repository, 9, keep=1, job="job-a", jobs={"job-a", "job-b"})
+        self.assertEqual(stored.removed, [])
+        self.assertEqual(len(self.storage.objects), 3)
 
     def test_at_least_one_is_kept_whatever_is_asked(self):
         for hour in (8, 9):

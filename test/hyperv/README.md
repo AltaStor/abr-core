@@ -120,6 +120,7 @@ has not. `--keep` leaves everything in place. A VM whose name does not start wit
 | restore | `restore-stop` | A restore to the other host stopped midway leaves no VM, folder or tool process |
 | restore, cluster | `restore-cluster-role` | The restore of a highly available VM gets a role of its own, and none with `--no-cluster-role` |
 | restore | `restore-tpm` | The restore of a VM with a virtual TPM has a new one, and the session says so |
+| restore | `restore-loader-file` | A generation 2 guest that boots from `\EFI\debian\shimx64.efi` and has no fallback loader: its restore as a new VM boots, or the session names the file and `\EFI\BOOT\BOOTX64.EFI` |
 | control | `control-stop` | A backup stopped before its checkpoint, while it writes the disks, and while the checkpoint becomes a reference point: nothing stays, and the next backup is incremental |
 | control | `control-idle-connection` | The second disk takes over three minutes longer than the first, so Windows closes the first one's WinRM connection: the backup completes |
 | control | `control-server-killed` | The backup server killed while a backup writes the disks: once it is back it removes the checkpoint and the tool's process, and the next backup is incremental |

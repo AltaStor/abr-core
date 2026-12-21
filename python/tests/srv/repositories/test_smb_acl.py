@@ -7,6 +7,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -179,6 +180,9 @@ class _FileServer:
         self.auth_seen: list[tuple[str, int]] = []
         self.ignore_owner = False
         self.refuse: dict[str, str] = {}
+        self.owner_entries_follow_owner = False
+        self.refuse_owner: set[str] = set()
+        self.owner_entries: dict[str, list[int]] = {}
 
     def run(self, argv, **_kwargs) -> subprocess.CompletedProcess:
         self.calls.append(list(argv))
@@ -189,13 +193,21 @@ class _FileServer:
         path = argv[2]
         if path in self.refuse:
             return subprocess.CompletedProcess(argv, 0, "", f"Failed to open \\{path}: {self.refuse[path]}\n")
+        if "-C" in argv and path in self.refuse_owner:
+            return subprocess.CompletedProcess(argv, 0, "", "NT_STATUS_ACCESS_DENIED\n")
         current = SecurityDescriptor.parse(self.descriptors[path])
         if "-S" in argv:
             written = SecurityDescriptor.parse(argv[argv.index("-S") + 1])
             flags = [flag for flag in written.dacl_flags if flag != "AR"]
             current = SecurityDescriptor(current.owner, current.group, flags, written.aces)
+            self.owner_entries[path] = [
+                index for index, ace in enumerate(written.aces) if ace.sid == current.owner and not ace.inherited
+            ]
         elif "-C" in argv and not self.ignore_owner:
             current.owner = argv[argv.index("-C") + 1]
+            if self.owner_entries_follow_owner:
+                for index in self.owner_entries.get(path, []):
+                    current.aces[index] = replace(current.aces[index], sid=current.owner)
         else:
             printed = f"O:{current.owner}G:{current.group}{current.dacl_sddl()}\n"
             return subprocess.CompletedProcess(argv, 0, printed, NOISE)
@@ -275,6 +287,54 @@ class SmbcaclsTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(lock_problems(SecurityDescriptor.parse(text), HOST, CORE), [])
         self.assertEqual(report.calls, 5 + 5 + 4 + 5)
+
+    def test_a_server_whose_owner_entries_follow_the_owner_keeps_the_deny_entry_for_the_host(self) -> None:
+        fake = self.server()
+        fake.owner_entries_follow_owner = True
+
+        with Smbcacls(self.access, timeout=5) as acl:
+            report = lock_session(acl, self.session, HOST, CORE)
+
+        self.assertEqual((report.items, report.changed, report.owned), (5, 5, 4))
+        for path, text in fake.descriptors.items():
+            with self.subTest(path=path):
+                descriptor = SecurityDescriptor.parse(text)
+                self.assertEqual(lock_problems(descriptor, HOST, CORE), [])
+                self.assertFalse([ace for ace in descriptor.aces if ace.kind == "D" and ace.sid == CORE])
+
+    def test_the_owner_changes_before_the_dacl_is_written(self) -> None:
+        fake = self.server()
+
+        with Smbcacls(self.access, timeout=5) as acl:
+            lock_session(acl, self.session, HOST, CORE)
+
+        item = "altastor\\web\\task-1\\disk0.abrd"
+        steps = ["owner" if "-C" in call else "dacl" for call in fake.calls if call[2] == item and ("-C" in call or "-S" in call)]
+        self.assertEqual(steps, ["owner", "dacl"])
+
+    def test_an_item_locked_but_still_owned_by_the_host_gets_its_dacl_written_again_after_the_owner_change(self) -> None:
+        locked_by_host = f"O:{HOST}G:{GROUP}D:AI(D;;0xd0156;;;{HOST})(A;ID;0x1200a9;;;{HOST})(A;ID;FA;;;{CORE})"
+        fake = self.server(**{"altastor\\web\\task-1\\disk0.abrd": locked_by_host})
+        fake.owner_entries_follow_owner = True
+        fake.owner_entries["altastor\\web\\task-1\\disk0.abrd"] = [0]
+
+        with Smbcacls(self.access, timeout=5) as acl:
+            lock_session(acl, self.session, HOST, CORE)
+
+        descriptor = SecurityDescriptor.parse(fake.descriptors["altastor\\web\\task-1\\disk0.abrd"])
+        self.assertEqual((descriptor.owner, descriptor.aces[0].kind, descriptor.aces[0].sid), (CORE, "D", HOST))
+
+    def test_an_item_whose_owner_cannot_change_still_has_the_host_limited(self) -> None:
+        item = "altastor\\web\\task-1\\disk0.abrd"
+        fake = self.server()
+        fake.refuse_owner.add(item)
+
+        with Smbcacls(self.access, timeout=5) as acl, self.assertRaisesRegex(SmbAclError, "Cannot take ownership"):
+            lock_session(acl, self.session, HOST, CORE)
+
+        descriptor = SecurityDescriptor.parse(fake.descriptors[item])
+        self.assertEqual((descriptor.owner, descriptor.aces[0].kind, descriptor.aces[0].sid), (HOST, "D", HOST))
+        self.assertEqual(lock_problems(descriptor, HOST, None), [])
 
     def test_a_second_lock_only_reads(self) -> None:
         self.server()

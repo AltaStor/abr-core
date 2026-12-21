@@ -156,9 +156,11 @@ belongs to the service account, and POSIX ACLs decide what the share account may
   nothing, such as `/var/lib/altastor-backup` above the Initial Repo, since Samba opens the share as that account.
   Such a folder of another owner is refused with the `setfacl` command that opens it.
 - For each Hyper-V or Proxmox VE backup the server makes the session folder setgid 2770, with ACL entries that let the
-  share account write into it and into what it makes there. Once the manifest is written it limits the account to
-  Read on every item and others to nothing, which leaves folders 2750 and files 0640, as the server's own tools want
-  them. A session the server writes itself (a VMware backup, a backup copy, a synthetic full) is locked the same way.
+  share account write into it and into what it makes there. Once the hosts have written the backup, it limits the
+  account to Read & execute on the session folder, which leaves it 2750, since the disk tool takes the manifest only
+  into a folder of 750 or stricter. Once the manifest is written it limits the account to Read on every item and
+  others to nothing, which leaves folders 2750 and files 0640, as the server's own tools want them. A session the
+  server writes itself (a VMware backup, a backup copy, a synthetic full) is locked the same way.
 
 `protect on` first checks that the file system keeps POSIX ACLs, and after the move runs the share check below; a share
 that fails it is put back as it was. `protect off` moves the share back and takes every entry of the share account off
@@ -191,8 +193,10 @@ of a folder.
 
 For a repository on another server, right after the server makes the session folder it adds one ACL entry that gives
 the host account Modify on the folder and everything made in it, sending the DACL alone. Once the manifest is written,
-it walks the session, limits every entry of the host account on each item to Read & execute, takes ownership of each
-item as the repository account, and reads everything back. Each item also gets an entry, ahead of all others, that
+it walks the session, takes ownership of each item as the repository account, then limits every entry of the host
+account on it to Read & execute, and reads everything back. The owner changes first because a file server with NFSv4
+ACLs, such as Samba on ZFS in TrueNAS SCALE, keeps an entry it is given for an item's owner as the owner's entry, which
+moves to the next owner; an item whose owner changes gets its DACL written again for that reason. Each item also gets an entry, ahead of all others, that
 denies the host account every right to change it: an entry of a group the host account is in, such as Everyone or
 Authenticated Users, would otherwise give it write on the session, whenever an administrator adds it to the
 repository's folder. Entries of other accounts and groups stay as they are. The read-back refuses an item without that
@@ -203,8 +207,9 @@ there. A lock costs four calls an item and one a folder above it, 150 to 200 ms 
 Server 2025; a session holds two files a disk and the manifest files.
 
 Sessions the server writes itself (VMware backups, backup copies, synthetic fulls) are never opened for the
-hypervisors. The server wakes the background pass as soon as such a session, or one `abr backup import` takes in, is
-recorded; the pass locks it and records it as locked.
+hypervisors. A VMware backup locks its session once the manifest is written, as Hyper-V and Proxmox VE backups do.
+For a backup copy or a synthetic full, or a session `abr backup import` takes in, the server wakes the background
+pass as soon as it is recorded; the pass locks it and records it as locked.
 
 `abr backup import` registers a chain where it lies. A session whose folder is outside the repository's folder, such
 as one of another repository, is not locked: the lock would change files the repository's hosts never reach. Its

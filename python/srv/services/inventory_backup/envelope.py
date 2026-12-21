@@ -4,7 +4,7 @@
 """The object an inventory backup is stored as: an envelope in clear and the sealed archive.
 
 The object is one JSON document, like the configuration backups, kept in a repository's folder .abr-inventory as
-abr-inventory-<inventory ID>-<UTC time>.abrm.
+abr-inventory-<inventory ID>-<UTC time>-job-<job ID>.abrm; a name without the job is one made before jobs were named.
 The envelope says what the backup is without a secret: the platform and its versions, the inventory, the cluster and
 node names, the time, the parts present, counts and sizes, whether it is partial, and the key slots.
 No node addresses and no secrets are in it.
@@ -31,7 +31,8 @@ _TAIL = b'"}'
 # The head of an object that holds the envelope; an envelope is a few kilobytes
 _HEAD_LIMIT = 4 << 20
 _BLOCK = 3 << 18
-_NAME = re.compile(r"^abr-inventory-([A-Za-z0-9][A-Za-z0-9_-]{0,63})-([0-9]{8}T[0-9]{6}Z)$")
+_ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
+_NAME = re.compile(rf"^abr-inventory-({_ID})-([0-9]{{8}}T[0-9]{{6}}Z)(?:-job-({_ID}))?$")
 _TIME = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 
 
@@ -46,11 +47,11 @@ def compact_time(created_at: str) -> str:
     return created_at.replace("-", "").replace(":", "")
 
 
-def object_name(inventory_id: str, created_at: str) -> str:
+def object_name(inventory_id: str, created_at: str, job_id: str | None = None) -> str:
     """The name of an inventory's backup in a repository, without the .abrm the disk tool adds."""
-    name = f"{OBJECT_PREFIX}{inventory_id}-{compact_time(created_at)}"
+    name = f"{OBJECT_PREFIX}{inventory_id}-{compact_time(created_at)}" + (f"-job-{job_id}" if job_id else "")
     if not _NAME.match(name):
-        raise EnvelopeError(f"{inventory_id!r} cannot be part of an object name")
+        raise EnvelopeError(f"{inventory_id!r} or {job_id!r} cannot be part of an object name")
     return name
 
 
@@ -58,6 +59,11 @@ def parse_object_name(name: str) -> tuple[str, str] | None:
     """The inventory ID and the compact UTC time of an object's name, or None when it is not an inventory backup's."""
     found = _NAME.match(name.removesuffix(".abrm"))
     return (found.group(1), found.group(2)) if found else None
+
+
+def job_of_name(name: str) -> str | None:
+    found = _NAME.match(name.removesuffix(".abrm"))
+    return found.group(3) if found else None
 
 
 def make_envelope(

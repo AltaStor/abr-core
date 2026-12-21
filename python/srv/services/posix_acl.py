@@ -276,6 +276,10 @@ def open_session(session: Path, share_account: str) -> None:
         raise _failure(exc, session, "change the mode of") from exc
 
 
+def close_session(session: Path, share_account: str) -> bool:
+    return _set_read(session, True, account_id(share_account), setgid=True)
+
+
 def is_open(session: Path, share_account: str) -> bool:
     """Whether a session folder lets the share account write into it."""
     return bool(access_acl(session).rights_of(account_id(share_account)) & WRITE)

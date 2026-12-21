@@ -30,7 +30,8 @@ section 4 for how to point the server at a build of it.
 
 Required host tools:
 
-- Linux shell environment
+- Debian 13 with root rights through `sudo`: the Python libraries are Debian's
+  `python3-*` packages, the ones the `altastor-backup-server` package installs
 - `python3`, `python3-venv`, and `pip`
 - Git
 - network reachability from this machine to your ESXi or vCenter endpoint
@@ -63,26 +64,46 @@ cd /path/to/backup-server
 ./scripts/check_deps.sh
 ```
 
-That script creates `.venv`, installs Python requirements from
-`python/requirements.txt`, and prepares a local MongoDB bundle under
-`tools/mongodb/`. It finishes by reporting where it found the disk tool, or
+That script installs, with apt, the Python libraries the `altastor-backup-server`
+package depends on (`python3-fastapi`, `python3-uvicorn` with `python3-uvloop`,
+`python3-pydantic`, `python3-pymongo`, `python3-pyvmomi` and the others), and
+creates `.venv` with `--system-site-packages`, so the server and the tests run on
+the versions customers get. `python/requirements.txt` names the same version
+ranges as the package: pip keeps Debian's libraries and adds only what is
+missing. A `.venv` made without Debian's libraries, or one in which a library
+from PyPI hides Debian's, is made again; stop a server that runs from it first,
+since the script refuses while a process uses it. The script ends with each
+library's version and where it comes from, and fails when one does not come
+from Debian, for example because `pip` installed it system-wide in
+`/usr/local/lib/python3.13/dist-packages`. It also prepares a local MongoDB
+bundle under `tools/mongodb/`, and reports where it found the disk tool, or
 that it found none.
 
-To sign in to Hyper-V hosts with Kerberos, add the modules it needs; they are
-compiled against the Kerberos library. Without them NTLM is used:
+Without Debian 13 or root rights, `pip install -r python/requirements.txt` in a
+virtual environment gives close versions from PyPI, but no `uvloop` and none of
+Debian's security fixes.
+
+`python3-pypsrp` and `python3-krb5` come from the AltaStor APT repository, as
+for the server package; the script installs them when that repository is
+configured. Without it `pypsrp` comes from PyPI in the same range, and Kerberos
+sign-in to Hyper-V hosts falls back to NTLM, unless the Kerberos module is
+installed into `.venv`, which compiles it against the Kerberos library:
 
 ```bash
 sudo apt install gcc python3-dev libkrb5-dev
-.venv/bin/python -m pip install 'pyspnego[kerberos]'
+.venv/bin/python -m pip install 'krb5>=0.9.0,<0.10'
 ```
 
 If the virtual environment already exists, this quick verification is enough:
 
 ```bash
 cd /path/to/backup-server
-.venv/bin/python -m pip show fastapi pymongo pyvmomi requests uvicorn
+.venv/bin/python -m pip show fastapi uvicorn pydantic pymongo pyvmomi | grep -E '^(Name|Version|Location)'
 test -x tools/mongodb/bin/mongod
 ```
+
+Each library should be at the version of its Debian package and in
+`/usr/lib/python3/dist-packages`.
 
 ## 4. Obtain the VDDK disk tool
 
@@ -332,7 +353,12 @@ line back into `smb.conf` when it was lost while shares remain; the server
 asks for it at its start), and checks every argument itself: the share and
 account names (`abr-xxxxxxxx$`, `abr-smb-xxxxxxxx`), the password, and a folder
 given without symbolic links that belongs to the service user and has no `%`
-in its path (Samba reads `%U`, `%m` and the like as macros there). It keeps the
+in its path (Samba reads `%U`, `%m` and the like as macros there). Whoever owns
+them, it refuses the server's state folder and every folder above it:
+`/var/lib/altastor-backup`, each folder given with `--state-folder`, the folder
+of `ABR_CREDENTIAL_KEY_FILE` in a `server.conf` only root may write, and the
+service user's home folder; a folder inside one, such as the Initial Repo's,
+is shared. It keeps the
 shares in `/etc/altastor-backup/samba-shares.conf` (root:altastor-backup,
 0640) and adds one `include` line for it to `smb.conf`, which it removes with
 the last share and otherwise leaves as it was, owner and mode included. It
@@ -346,7 +372,12 @@ the reload, it puts the previous configuration back and removes the account it
 made. Concurrent requests wait for each other on a lock. Removing a share while
 smbd is stopped edits the configuration without a reload. The server waits
 `ABR_SHARES_BROKER_TIMEOUT_SECONDS` (60) for an answer; without the units it
-answers 503 `repository_share_unavailable` and names the socket unit.
+answers 503 `repository_share_unavailable` and names the socket unit. Both
+sockets take at most 4 connections at a time (`MaxConnections=4`) and systemd
+closes every further one unread; the server connects again for up to 15 s, so
+a request waits for a free slot, and only then answers 503
+(`repository_share_unavailable`, `mounts_broker_unavailable`) that the broker
+is busy.
 
 When the package is removed, its `prerm` closes every share before the files
 go: `cd /opt/altastor-backup && python3 -B -m python.srv.brokers.shares_broker --close-shares`,

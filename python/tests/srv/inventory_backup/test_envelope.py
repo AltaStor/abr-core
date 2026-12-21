@@ -56,6 +56,15 @@ class NamesTest(unittest.TestCase):
         self.assertEqual(envelope.parse_object_name(name), ("inv-7", "20261215T123000Z"))
         self.assertEqual(envelope.parse_object_name(name + ".abrm"), ("inv-7", "20261215T123000Z"))
 
+    def test_the_name_ends_in_the_job_that_made_the_backup(self):
+        name = envelope.object_name("inv-7", "2026-12-15T12:30:00Z", "4f1c-job")
+        self.assertEqual(name, "abr-inventory-inv-7-20261215T123000Z-job-4f1c-job")
+        self.assertEqual(envelope.parse_object_name(name + ".abrm"), ("inv-7", "20261215T123000Z"))
+        self.assertEqual(envelope.job_of_name(name + ".abrm"), "4f1c-job")
+        self.assertIsNone(envelope.job_of_name("abr-inventory-inv-7-20261215T123000Z"))
+        with self.assertRaises(EnvelopeError):
+            envelope.object_name("inv-7", "2026-12-15T12:30:00Z", "a/b")
+
     def test_names_of_other_objects_are_not_taken_for_ours(self):
         for name in ("abr-config-backup", "abr-config-backup-previous", "abr-inventory-", "abr-inventory-x-2026"):
             with self.subTest(name=name):

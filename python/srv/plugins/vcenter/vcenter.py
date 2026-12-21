@@ -31,6 +31,8 @@ from .vcenter_disk_types import (
 from .vcenter_hardware import (
     MAC_ADDRESS_TYPES,
     TPM_ADDED,
+    VM_SETTINGS,
+    apply_vm_settings,
     guest_nic_models,
     has_tpm,
     manual_mac_problem,
@@ -38,9 +40,12 @@ from .vcenter_hardware import (
     new_tpm_spec,
     nic_model,
     normalized_mac,
+    plan_cdrom_drives,
     plan_cores_per_socket,
     plan_nic_model,
+    recorded_vm_settings,
     tpm_obstacle,
+    video_card_spec,
 )
 from .vcenter_identity import FoundVm, inventory_ids
 
@@ -246,6 +251,8 @@ _DISK_CONTROLLER_CLASS_BY_NAME: dict[str, type] = {
     name: cls for cls, name in _DISK_CONTROLLER_TYPE_NAMES.items()
 }
 _DEFAULT_IDE_CONTROLLER_KEYS = {0: 200, 1: 201}
+_RECORDED_SETTING_KEYS = ("cdrom_drives", "video_card", "max_mks_connections", "latency_sensitivity", "cpu_hot_add", "cpu_hot_remove", "memory_hot_add")
+_SETTING_ATTRIBUTES = ("maxMksConnections", "latencySensitivity", "cpuHotAddEnabled", "cpuHotRemoveEnabled", "memoryHotAddEnabled")
 
 
 def _disk_controller_type_name(device: Any) -> str | None:
@@ -1012,7 +1019,7 @@ class VCenterNode(Hypervisor):
         nic.connectable = vim.vm.device.VirtualDevice.ConnectInfo()
         nic.connectable.startConnected = bool(adapter.get("connected", True))
         nic.connectable.connected = bool(adapter.get("connected", True))
-        nic.connectable.allowGuestControl = True
+        nic.connectable.allowGuestControl = bool(adapter.get("allow_guest_control", True))
 
         if isinstance(network_obj, vim.dvs.DistributedVirtualPortgroup):
             port_connection = vim.dvs.PortConnection()
@@ -1480,6 +1487,7 @@ class VCenterNode(Hypervisor):
                         "mac": normalized_mac(getattr(device, "macAddress", None)),
                         "address_type": address_type if address_type in MAC_ADDRESS_TYPES else None,
                         "model": nic_model(device),
+                        "allow_guest_control": bool(getattr(device.connectable, "allowGuestControl", True)),
                     }
                 )
                 continue
@@ -1515,6 +1523,7 @@ class VCenterNode(Hypervisor):
             "source_host": getattr(host, "name", None),
             "network_adapters": adapters,
             "boot_order": _boot_order_entries(config),
+            **recorded_vm_settings(config),
         }
 
     def list_hosts(self) -> list[dict[str, Any]]:
@@ -1886,6 +1895,16 @@ class VCenterNode(Hypervisor):
                 }
             )
 
+        cdrom_specs, cdrom_drives, cdrom_notes = plan_cdrom_drives(
+            config_metadata.get("cdrom_drives"),
+            dict(controller_keys) if disk_placements else {},
+            set(disk_slots) if disk_placements else set(),
+        )
+        hardware_notes.extend({"code": "cdrom_not_restored", "message": note} for note in cdrom_notes)
+        video_spec = video_card_spec(config_metadata.get("video_card"))
+        setting_changes = [*cdrom_specs, *([video_spec] if video_spec is not None else [])]
+        with_settings = bool(setting_changes) or any(key in config_metadata for key in _RECORDED_SETTING_KEYS)
+
         vm_path = f"[{datastore_name}] {folder}/{folder}.vmx"
         source_firmware = config_metadata.get("firmware")
         requested_firmware = _normalize_vm_firmware(source_firmware)
@@ -1932,7 +1951,6 @@ class VCenterNode(Hypervisor):
             if obstacle:
                 hardware_notes.append({"code": "vtpm_not_restored", "message": f"The source VM had a vTPM, the restored VM has none: {obstacle}"})
             else:
-                config_spec.deviceChange = [*device_changes, new_tpm_spec()]
                 tpm_added = True
 
         # Secure Boot only applies to EFI firmware; vCenter rejects/ignores it
@@ -1956,21 +1974,46 @@ class VCenterNode(Hypervisor):
             requested_secure_boot,
         )
 
-        try:
-            vm = self._wait_for_task(datacenter.vmFolder.CreateVM_Task(config=config_spec, pool=resource_pool, host=host))
-        except RuntimeError as exc:
-            if not tpm_added or self._get_vm(vm_name) is not None:
-                raise self._shell_failure(exc, vm_name, host_name, annotation, disk_placements, disk_controllers) from exc
-            logger.warning("vCenter did not create VM '%s' with a vTPM (%s); creating it without one", vm_name, exc)
-            config_spec.deviceChange = device_changes
-            tpm_added = False
-            hardware_notes.append(
-                {"code": "vtpm_not_restored", "message": f"The source VM had a vTPM, the restored VM has none: vCenter did not create the VM with one ({exc})"}
-            )
+        plans = [
+            (use_tpm, use_settings)
+            for use_tpm in ((True, False) if tpm_added else (False,))
+            for use_settings in ((True, False) if with_settings else (False,))
+        ]
+        refused: dict[str, Exception] = {}
+        for use_tpm, use_settings in plans:
+            config_spec.deviceChange = [
+                *device_changes,
+                *(setting_changes if use_settings else []),
+                *([new_tpm_spec()] if use_tpm else []),
+            ]
+            for attribute in _SETTING_ATTRIBUTES:
+                setattr(config_spec, attribute, None)
+            latency_notes = apply_vm_settings(config_spec, config_metadata) if use_settings else []
             try:
                 vm = self._wait_for_task(datacenter.vmFolder.CreateVM_Task(config=config_spec, pool=resource_pool, host=host))
-            except RuntimeError as retry_exc:
-                raise self._shell_failure(retry_exc, vm_name, host_name, annotation, disk_placements, disk_controllers) from retry_exc
+                break
+            except RuntimeError as exc:
+                if (use_tpm, use_settings) == plans[-1] or self._get_vm(vm_name) is not None:
+                    raise self._shell_failure(exc, vm_name, host_name, annotation, disk_placements, disk_controllers) from exc
+                if use_tpm:
+                    refused.setdefault("tpm", exc)
+                if use_settings:
+                    refused.setdefault("settings", exc)
+                logger.warning("vCenter did not create VM '%s' (%s); creating it with less of the source's hardware", vm_name, exc)
+        hardware_notes.extend({"code": "latency_sensitivity_not_kept", "message": note} for note in latency_notes)
+        if tpm_added and not use_tpm:
+            tpm_added = False
+            hardware_notes.append(
+                {"code": "vtpm_not_restored", "message": f"The source VM had a vTPM, the restored VM has none: vCenter did not create the VM with one ({refused['tpm']})"}
+            )
+        if with_settings and not use_settings:
+            cdrom_drives = []
+            hardware_notes.append(
+                {
+                    "code": "vm_settings_not_kept",
+                    "message": f"vCenter did not create the VM with the source's {VM_SETTINGS} ({refused['settings']}): the VM has vCenter's defaults for them",
+                }
+            )
         if vm is None:
             raise VmCreationFailed(
                 f"vCenter reported VM '{vm_name}' as created on {host_name} but did not return the VM",
@@ -2023,6 +2066,7 @@ class VCenterNode(Hypervisor):
             "planned_disks": planned_disks,
             "cores_per_socket": int(getattr(config_spec, "numCoresPerSocket", 0) or 0) or None,
             "tpm_added": tpm_added,
+            "cdrom_drives": cdrom_drives,
             "hardware_notes": [*hardware_notes, *([{"code": "vtpm_new", "message": TPM_ADDED}] if tpm_added else [])],
         }
 

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import os
 import pathlib
@@ -30,6 +31,7 @@ from python.cli.commands.inventory_commands import InventoryCommands
 from python.cli.commands.job_commands import JobCommands
 from python.cli.commands.repository_commands import RepositoryCommands
 from python.cli.parsing.parser_builder import build_parser
+from python.cli.services.job_service import JobService
 from python.srv.api.auth_guard import require_session
 from python.srv.backup_server import app
 from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS
@@ -352,6 +354,31 @@ class CliRedesignTests(unittest.TestCase):
         self.assertIn("Unknown weekday value", invalid_synthetic_full_days)
         self.assertIn("Unknown weekday value", invalid_active_full_days)
         self.assertIn("Unknown weekday value", invalid_edit_synthetic_full_days)
+
+    def test_a_weekday_option_without_a_weekday_names_only_itself(self) -> None:
+        parser = build_parser()
+        create = ["job", "create", "--name", "Job-SQL", "--vm", "vm-1", "--repo", "Local-Disk", "--schedule", "weekly", "--time", "02:00"]
+        cases = [
+            ("--days", [*create, "--days", ""]),
+            ("--days", ["job", "edit", "--name", "Job-SQL", "--days", ","]),
+            ("--active-full-days", [*create, "--days", "Mon", "--active-full-days", ","]),
+            ("--synthetic-full-days", [*create, "--days", "Mon", "--synthetic-full-days", " , "]),
+            ("--verify-days", ["job", "edit", "--name", "Job-SQL", "--verify-days", ","]),
+        ]
+        for option, argv in cases:
+            with self.subTest(argv=argv):
+                error = self._parse_error(parser, argv)
+
+                self.assertIn(
+                    f"argument {option}: must include at least one weekday (Mon, Tue, Wed, Thu, Fri, Sat, Sun)", error
+                )
+                self.assertNotIn("--weekdays", error)
+
+    def test_a_legacy_weekly_schedule_without_a_weekday_names_no_option(self) -> None:
+        with self.assertRaises(argparse.ArgumentTypeError) as caught:
+            JobService._legacy_schedule_payload("weekly , 03:00", enabled=None)
+
+        self.assertEqual(str(caught.exception), "must include at least one weekday (Mon, Tue, Wed, Thu, Fri, Sat, Sun)")
 
     def test_parser_accepts_job_create_copy_and_restore_commands(self) -> None:
         parser = build_parser()

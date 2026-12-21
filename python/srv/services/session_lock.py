@@ -354,6 +354,20 @@ def open_task_session(repository: dict[str, Any] | None, session: Path) -> None:
         ) from exc
 
 
+def close_task_session(repository: dict[str, Any] | None, session: Path) -> None:
+    if not in_lock_mode(repository) or not _is_own_share(repository):
+        return
+    try:
+        posix_acl.close_session(session, _share_account(repository))
+    except posix_acl.PosixAclError as exc:
+        LOGGER.warning(
+            "Could not close session %s of repository %s to the share account before its manifest: %s",
+            session,
+            repository.get("name"),
+            exc,
+        )
+
+
 def lock_task_session(
     repository: dict[str, Any] | None, session: Path, *, checked: dict[str, str] | None = None
 ) -> dict[str, Any] | None:
@@ -608,9 +622,9 @@ def request_lock_pass() -> None:
 
 def request_lock_pass_for(point: dict[str, Any] | None) -> bool:
     """Run the background pass soon for a restore point this server wrote itself into a lock-mode repository, such as
-    a VMware backup, a backup copy, a synthetic full or an import, so its session shows as locked within seconds.
-    A point that already has a lock state does not wake it: Hyper-V and Proxmox VE backups lock their own sessions,
-    and a lock that has just failed waits for the next pass."""
+    a backup copy, a synthetic full or an import, so its session shows as locked within seconds. A point that already
+    has a lock state does not wake it: VMware, Hyper-V and Proxmox VE backups lock their own sessions, and a lock that
+    has just failed waits for the next pass."""
     if not isinstance(point, dict) or isinstance(point.get("session_lock"), dict) or _point_session(point) is None:
         return False
     if not in_lock_mode(REPOSITORIES.get(str(point.get("repository_id") or ""))):

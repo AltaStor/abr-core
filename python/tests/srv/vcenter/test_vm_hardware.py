@@ -391,7 +391,13 @@ class SessionLogTests(unittest.TestCase):
         self.assertIn("the cores per socket (the VM keeps its own)", event["message"])
 
     def test_hardware_notes_are_session_warnings(self) -> None:
-        recorded = {"num_cpu": 4, "cores_per_socket": 2, "tpm_enabled": True, "network_adapters": [{"label": "a", "model": "vmxnet3", "mac": "00:50:56:01:00:01"}]}
+        recorded = {
+            "num_cpu": 4,
+            "cores_per_socket": 2,
+            "tpm_enabled": True,
+            "cdrom_drives": [],
+            "network_adapters": [{"label": "a", "model": "vmxnet3", "mac": "00:50:56:01:00:01"}],
+        }
         created = {"cores_per_socket": 2, "hardware_notes": [{"code": "vtpm_new", "message": vcenter_hardware.TPM_ADDED}]}
 
         with self.assertLogs("python.srv.plugins.vcenter.vcenter_restore", "WARNING"):
@@ -414,6 +420,193 @@ class SessionLogTests(unittest.TestCase):
         messages = [event["message"] for event in events]
         self.assertIn("Network adapter 1 restored as E1000E on network VM Network, MAC address 00:50:56:01:00:01 kept", messages)
         self.assertIn("Network adapter 2 restored on network VM Network", messages)
+
+
+def _cdrom(key: int, controller_key: int, unit: int, guest_control: bool = False) -> object:
+    return D.VirtualCdrom(
+        key=key,
+        controllerKey=controller_key,
+        unitNumber=unit,
+        deviceInfo=vim.Description(label=f"CD/DVD drive {key - 15999}", summary="Remote device"),
+        connectable=D.VirtualDevice.ConnectInfo(allowGuestControl=guest_control),
+    )
+
+
+def _settings_vm() -> object:
+    nic = _nic(D.VirtualVmxnet3, 4000, "00:50:56:01:00:01")
+    nic.connectable.allowGuestControl = False
+    devices = [
+        D.VirtualAHCIController(key=15000, busNumber=0),
+        D.VirtualIDEController(key=200, busNumber=0),
+        _cdrom(16000, 15000, 0),
+        _cdrom(16001, 200, 1, guest_control=True),
+        D.VirtualVideoCard(key=500, videoRamSizeInKB=8192, numDisplays=1, useAutoDetect=False, enable3DSupport=False, use3dRenderer="automatic", graphicsMemorySizeInKB=262144),
+        nic,
+    ]
+    vm = _source_vm(devices)
+    vm.config.maxMksConnections = -1
+    vm.config.latencySensitivity = vim.LatencySensitivity(level="normal")
+    vm.config.cpuHotAddEnabled = False
+    vm.config.cpuHotRemoveEnabled = False
+    vm.config.memoryHotAddEnabled = True
+    return vm
+
+
+def _answer_with(node: VCenterNode, answers: list[object]) -> None:
+    def wait(task: object, **_limits) -> object:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    node._wait_for_task = wait  # type: ignore[method-assign]
+
+
+SETTINGS = {
+    "cdrom_drives": [
+        {"label": "CD/DVD drive 1", "controller_type": "sata", "controller_bus": 0, "unit_number": 0, "allow_guest_control": False},
+        {"label": "CD/DVD drive 2", "controller_type": "ide", "controller_bus": 0, "unit_number": 1, "allow_guest_control": True},
+    ],
+    "video_card": {"ram_kb": 8192, "displays": 1, "auto_detect": False, "enable_3d": False, "renderer_3d": "automatic", "graphics_memory_kb": 262144},
+    "max_mks_connections": -1,
+    "latency_sensitivity": "normal",
+    "cpu_hot_add": False,
+    "cpu_hot_remove": False,
+    "memory_hot_add": True,
+}
+
+
+class VmSettingsTests(unittest.TestCase):
+    def test_the_backup_records_cd_dvd_drives_video_card_and_vm_settings(self) -> None:
+        node = VCenterNode("vc.local", "administrator", "secret")
+        node._get_vm = lambda vm_name: _settings_vm()  # type: ignore[method-assign]
+
+        metadata = node.get_vm_restore_metadata("win-01")
+
+        self.assertEqual({key: metadata[key] for key in SETTINGS}, SETTINGS)
+        self.assertFalse(metadata["network_adapters"][0]["allow_guest_control"])
+
+    def test_a_vm_without_cd_dvd_drives_or_settings_records_them_as_empty(self) -> None:
+        settings = vcenter_hardware.recorded_vm_settings(types.SimpleNamespace(hardware=types.SimpleNamespace(device=[])))
+
+        self.assertEqual(settings["cdrom_drives"], [])
+        self.assertIsNone(settings["video_card"])
+        self.assertEqual([settings[name] for name in ("max_mks_connections", "latency_sensitivity", "memory_hot_add")], [None, None, None])
+
+    def test_the_new_vm_gets_the_recorded_drives_video_card_and_settings(self) -> None:
+        node, folder, _browser = _shell_node()
+        adapter = {**_adapter("Network adapter 1", "vmxnet3"), "allow_guest_control": False}
+
+        result = _create(node, {**SETTINGS, "network_adapters": [adapter]})
+
+        config = folder.configs[0]
+        sata, ide = _devices(config, D.VirtualCdrom)
+        [controller] = _devices(config, D.VirtualAHCIController)
+        self.assertEqual((sata.controllerKey, sata.unitNumber, sata.connectable.allowGuestControl), (controller.key, 0, False))
+        self.assertEqual((ide.controllerKey, ide.unitNumber, ide.connectable.allowGuestControl), (200, 1, True))
+        self.assertFalse(sata.connectable.startConnected)
+        self.assertIsInstance(sata.backing, D.VirtualCdrom.RemotePassthroughBackingInfo)
+        [video] = _devices(config, D.VirtualVideoCard)
+        self.assertEqual((video.key, video.videoRamSizeInKB, video.graphicsMemorySizeInKB), (500, 8192, 262144))
+        self.assertEqual((config.maxMksConnections, config.latencySensitivity.level), (-1, "normal"))
+        self.assertEqual((config.cpuHotAddEnabled, config.cpuHotRemoveEnabled, config.memoryHotAddEnabled), (False, False, True))
+        self.assertFalse(_devices(config, D.VirtualEthernetCard)[0].connectable.allowGuestControl)
+        self.assertEqual(result["cdrom_drives"], [{"label": "CD/DVD drive 1", "controller": "SATA 0:0"}, {"label": "CD/DVD drive 2", "controller": "IDE 0:1"}])
+        self.assertEqual(result["hardware_notes"], [])
+
+    def test_a_drive_shares_the_controller_of_a_disk_but_not_its_slot(self) -> None:
+        keys = {("sata", 0): -101}
+        drives = [
+            {"label": "CD/DVD drive 1", "controller_type": "sata", "controller_bus": 0, "unit_number": 1},
+            {"label": "CD/DVD drive 2", "controller_type": "sata", "controller_bus": 0, "unit_number": 0},
+        ]
+
+        specs, planned, notes = vcenter_hardware.plan_cdrom_drives(drives, keys, {("sata", 0, 0)})
+
+        self.assertEqual([type(spec.device) for spec in specs], [D.VirtualCdrom])
+        self.assertEqual(specs[0].device.controllerKey, -101)
+        self.assertEqual(planned, [{"label": "CD/DVD drive 1", "controller": "SATA 0:1"}])
+        self.assertEqual(notes, ["CD/DVD drive 2 was at SATA 0:0, where the restored VM has a disk: the VM has no such drive"])
+
+    def test_a_drive_a_restore_cannot_place_is_a_note(self) -> None:
+        drives = [
+            {"label": "CD/DVD drive 1", "controller_type": "VirtualNVMEController", "controller_bus": 0, "unit_number": 0},
+            {"label": "CD/DVD drive 2", "controller_type": "ide", "controller_bus": 2, "unit_number": 0},
+            {"label": "CD/DVD drive 3", "controller_type": "sata", "controller_bus": 0, "unit_number": None},
+        ]
+
+        specs, planned, notes = vcenter_hardware.plan_cdrom_drives(drives, {}, set())
+
+        self.assertEqual((specs, planned), ([], []))
+        self.assertEqual(len(notes), 3)
+        self.assertIn("VirtualNVMEController controller, which a restore does not recreate", notes[0])
+        self.assertIn("recorded at IDE 2:0, which a VM cannot have", notes[1])
+
+    def test_a_latency_sensitivity_that_needs_reservations_is_left_at_the_default(self) -> None:
+        node, folder, _browser = _shell_node()
+
+        result = _create(node, {"latency_sensitivity": "high", "memory_hot_add": True})
+
+        self.assertIsNone(folder.configs[0].latencySensitivity)
+        self.assertTrue(folder.configs[0].memoryHotAddEnabled)
+        self.assertEqual(_codes(result), ["latency_sensitivity_not_kept"])
+        self.assertIn("latency sensitivity was high; the restored VM has the default (normal)", result["hardware_notes"][0]["message"])
+
+    def test_a_vm_vcenter_will_not_create_with_the_settings_is_created_with_its_defaults(self) -> None:
+        node, folder, _browser = _shell_node()
+        created = types.SimpleNamespace(_moId="vm-restore-001", config=types.SimpleNamespace(firmware="efi"))
+        _answer_with(node, [RuntimeError("Invalid configuration for device '5'"), created])
+
+        with self.assertLogs("python.srv.plugins.vcenter.vcenter", "WARNING"):
+            result = _create(node, SETTINGS)
+
+        first, second = folder.configs
+        self.assertIs(first, second)
+        self.assertEqual(_devices(second, D.VirtualCdrom) + _devices(second, D.VirtualVideoCard), [])
+        self.assertIsNone(second.maxMksConnections)
+        self.assertIsNone(second.memoryHotAddEnabled)
+        self.assertEqual(result["cdrom_drives"], [])
+        self.assertEqual(_codes(result), ["vm_settings_not_kept"])
+        self.assertIn("(Invalid configuration for device '5'): the VM has vCenter's defaults", result["hardware_notes"][0]["message"])
+
+    def test_the_settings_are_given_up_before_the_vtpm(self) -> None:
+        for refusals, tpm_counts, codes in (
+            (1, [1, 1], ["vm_settings_not_kept", "vtpm_new"]),
+            (2, [1, 1, 0], ["vtpm_not_restored"]),
+            (3, [1, 1, 0, 0], ["vtpm_not_restored", "vm_settings_not_kept"]),
+        ):
+            with self.subTest(refusals=refusals):
+                node, folder, _browser = _shell_node()
+                created = types.SimpleNamespace(_moId="vm-restore-001", config=types.SimpleNamespace(firmware="efi"))
+                _answer_with(node, [RuntimeError("refused")] * refusals + [created])
+                with self.assertLogs("python.srv.plugins.vcenter.vcenter", "WARNING"):
+                    result = _create(node, {**SETTINGS, "tpm_enabled": True})
+                self.assertEqual(folder.tpm_counts, tpm_counts)
+                self.assertEqual(_codes(result), codes)
+                self.assertEqual(bool(result["cdrom_drives"]), "vm_settings_not_kept" not in codes)
+
+    def test_the_last_refusal_fails_the_restore(self) -> None:
+        node, folder, _browser = _shell_node()
+        node._wait_for_task = lambda task, **_limits: (_ for _ in ()).throw(RuntimeError("busy"))  # type: ignore[method-assign]
+
+        with self.assertLogs("python.srv.plugins.vcenter.vcenter", "WARNING"), self.assertRaises(RuntimeError):
+            _create(node, SETTINGS)
+
+        self.assertEqual(len(folder.configs), 2)
+
+    def test_the_session_names_each_drive_and_what_an_older_point_lacks(self) -> None:
+        recorded = {"num_cpu": 2, "cores_per_socket": 1, "tpm_enabled": False, **SETTINGS}
+        events: list[dict[str, object]] = []
+        _report_hardware(events.append, recorded, {"cdrom_drives": [{"label": "CD/DVD drive 1", "controller": "SATA 0:0"}]})
+
+        self.assertEqual([event["message"] for event in events][-1], "CD/DVD drive 1 on SATA 0:0, empty: the backup holds no media")
+        self.assertFalse(any("does not record" in str(event["message"]) for event in events))
+
+        older = {"num_cpu": 2, "cores_per_socket": 1, "tpm_enabled": False}
+        for in_place, ending in ((False, "(the VM gets vCenter's defaults)"), (True, "(the VM keeps its own)")):
+            events = []
+            _report_hardware(events.append, older, {}, in_place=in_place)
+            self.assertIn(f"CPU and memory hot plug and the adapters' guest control {ending}", events[0]["message"])
 
 
 class _ConfigVm:
