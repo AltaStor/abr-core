@@ -250,7 +250,7 @@ class ImmutableChainDeletionTests(unittest.TestCase):
         self.assertNotIn("refused_restore_point_ids", result)
         self.assertIn("outside this repository's storage root", result["message"])
 
-    def test_a_local_repository_still_wipes_its_folder_when_the_tool_fails(self) -> None:
+    def test_a_local_repository_keeps_the_folder_of_a_point_the_tool_refuses_to_remove(self) -> None:
         self._repository(repo_type="local")
         folder = self._point("full-1", "2026-01-01T00:00:00Z", full=True)
         BACKUPS["full-1"]["artifact"]["disks"][0]["abr_path"] = str(folder)
@@ -259,10 +259,10 @@ class ImmutableChainDeletionTests(unittest.TestCase):
         with patch.object(point_storage, "remove_disk_tool_backup", side_effect=remove), patch.object(
             point_storage, "_stored_backup_is_absent", return_value=False
         ):
-            removed_everything = engine_point_storage._delete_backup_artifacts_from_point(engine_point_records.normalize_backup_point(BACKUPS["full-1"]))
+            removal = engine_point_storage._delete_backup_artifacts_from_point(engine_point_records.normalize_backup_point(BACKUPS["full-1"]))
 
-        self.assertFalse(removed_everything)
-        self.assertFalse(folder.exists())
+        self.assertIsInstance(removal, engine_point_storage.StorageRefusal)
+        self.assertTrue((folder / "manifest.json").exists())
 
 
 class PendingDeletionTests(ImmutableChainDeletionTests):

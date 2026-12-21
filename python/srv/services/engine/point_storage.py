@@ -167,8 +167,6 @@ def _delete_backup_artifacts_from_point(point: dict[str, Any]) -> bool | Storage
     paths = []
     manifest_abr_paths: set[str] = set()
     all_removed = True
-    storage_refused = False
-    refusal = ""
 
     for key in ("backup_root", "manifest_path"):
         value = artifact.get(key)
@@ -209,23 +207,19 @@ def _delete_backup_artifacts_from_point(point: dict[str, Any]) -> bool | Storage
                         abr_backup_name,
                     )
                 else:
-                    all_removed = False
-                    storage_refused = True
-                    refusal = refusal or str(exc)
                     LOGGER.warning(
-                        "Failed to delete remote backup artifact: point=%s path=%s name=%s",
+                        "Failed to delete backup artifact: point=%s path=%s name=%s",
                         point.get("id"),
                         abr_path,
                         abr_backup_name,
                         exc_info=True,
                     )
+                    # The point stays in the catalog, so its other disks and its manifest stay with it.
+                    return StorageRefusal(str(exc))
             continue
         destination_path = disk.get("destination_path")
         if isinstance(destination_path, str) and destination_path:
             paths.append(Path(destination_path))
-
-    if storage_refused and is_s3_repository(repository):
-        return StorageRefusal(refusal)
 
     for abr_path in manifest_abr_paths:
         try:
@@ -238,7 +232,10 @@ def _delete_backup_artifacts_from_point(point: dict[str, Any]) -> bool | Storage
                 exc_info=True,
             )
 
-    return _delete_local_point_paths(point, paths, storage_roots) and all_removed
+    removed = _delete_local_point_paths(point, paths, storage_roots)
+    if isinstance(removed, StorageRefusal) and not is_s3_repository(repository):
+        return removed
+    return bool(removed) and all_removed
 
 
 def _point_session_folder(point: dict[str, Any], repository: dict[str, Any] | None) -> Path | None:
@@ -277,14 +274,19 @@ def _delete_local_point_cache(point: dict[str, Any]) -> bool:
     session_folder = _point_session_folder(point, repository)
     if session_folder is not None:
         paths.append(session_folder)
-    return _delete_local_point_paths(
-        point, paths, _repository_storage_roots(repository if isinstance(repository, dict) else None)
+    return bool(
+        _delete_local_point_paths(
+            point, paths, _repository_storage_roots(repository if isinstance(repository, dict) else None)
+        )
     )
 
 
-def _delete_local_point_paths(point: dict[str, Any], paths: list[Path], storage_roots: Any) -> bool:
+def _delete_local_point_paths(point: dict[str, Any], paths: list[Path], storage_roots: Any) -> bool | StorageRefusal:
+    """Delete the files and folders of a point: a StorageRefusal when one of them could not be deleted, False when one
+    was left alone because it lies outside the repository."""
     point_repository_id = str(point.get("repository_id") or "")
     all_removed = True
+    refusal: StorageRefusal | None = None
     for candidate in sorted({path.resolve() for path in paths if path.exists()}, key=lambda item: len(str(item)), reverse=True):
         if not _path_is_within_repository(candidate, storage_roots, point_repository_id):
             all_removed = False
@@ -300,8 +302,12 @@ def _delete_local_point_paths(point: dict[str, Any], paths: list[Path], storage_
                 shutil.rmtree(candidate)
             else:
                 candidate.unlink()
-        except OSError:
-            all_removed = False
+        except FileNotFoundError:
+            # Another removal of the same point, such as the server's own retry, was faster.
+            continue
+        except OSError as exc:
+            if refusal is None:
+                refusal = StorageRefusal(f"Failed to delete '{candidate}': {exc.strerror or exc}")
             LOGGER.warning(
                 "Failed to delete backup artifact: point=%s repository_id=%s path=%s",
                 point.get("id"),
@@ -309,7 +315,7 @@ def _delete_local_point_paths(point: dict[str, Any], paths: list[Path], storage_
                 candidate,
                 exc_info=True,
             )
-    return all_removed
+    return all_removed if refusal is None else refusal
 
 
 def _stored_backup_names(repository: dict[str, Any], abr_path: str) -> set[str] | None:

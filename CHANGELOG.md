@@ -312,6 +312,12 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- When a file of a restore point in a local repository could not be deleted, because of an immutable flag, missing
+  permissions or a file system error, `abr backup delete` deleted the other files of the point, took it out of the
+  catalog and spoke of files outside the repository's storage root. The delete now fails with the file or folder and
+  the system's reason, and the point stays in the catalog marked for deletion, as with an S3 repository. The server
+  tries again every `BACKUPSERVER_DELETE_RETRY_SECONDS`. In every repository, a disk that cannot be deleted now keeps
+  the disks after it and the manifest, so a point that job retention could not remove is not emptied any further.
 - Hyper-V: a backup or restore no longer fails with `Bad HTTP response returned from the server. Code: 400` when one of
   its disks is done more than two minutes before another. Windows closes a WinRM connection that is idle for that long,
   and the next command on it, such as turning the checkpoint into a reference point, could not be read by the host. The
