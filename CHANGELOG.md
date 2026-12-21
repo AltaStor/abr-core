@@ -318,6 +318,11 @@ All notable changes to this project are documented in this file.
   the system's reason, and the point stays in the catalog marked for deletion, as with an S3 repository. The server
   tries again every `BACKUPSERVER_DELETE_RETRY_SECONDS`. In every repository, a disk that cannot be deleted now keeps
   the disks after it and the manifest, so a point that job retention could not remove is not emptied any further.
+- vSphere: a VM restored as a new VM lost its CD/DVD drives and their SATA controller, got the default video memory,
+  remote console limit and memory hot plug, and every adapter allowed the guest to disconnect it. A backup now records
+  the drives, the video card, the remote console limit, the latency sensitivity, CPU and memory hot plug and the
+  guest control of adapters and drives, and a restore as a new VM sets them; when vCenter refuses them the VM is created
+  with its defaults and a warning. Points made before restore as before, and the session says so.
 - Hyper-V: a backup or restore no longer fails with `Bad HTTP response returned from the server. Code: 400` when one of
   its disks is done more than two minutes before another. Windows closes a WinRM connection that is idle for that long,
   and the next command on it, such as turning the checkpoint into a reference point, could not be read by the host. The

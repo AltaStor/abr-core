@@ -162,3 +162,132 @@ TPM_ADDED = (
     "The VM gets a new, empty vTPM: the contents of the source VM's vTPM are not in the backup, so BitLocker asks for "
     "the recovery key at the first start, and keys sealed in the old vTPM are lost"
 )
+
+
+KEPT_LATENCY_LEVELS = ("low", "normal")
+HOT_PLUG_SETTINGS = (("cpu_hot_add", "cpuHotAddEnabled"), ("cpu_hot_remove", "cpuHotRemoveEnabled"), ("memory_hot_add", "memoryHotAddEnabled"))
+VIDEO_CARD_FIELDS = (
+    ("ram_kb", "videoRamSizeInKB"),
+    ("displays", "numDisplays"),
+    ("auto_detect", "useAutoDetect"),
+    ("enable_3d", "enable3DSupport"),
+    ("renderer_3d", "use3dRenderer"),
+    ("graphics_memory_kb", "graphicsMemorySizeInKB"),
+)
+DEFAULT_VIDEO_CARD_KEY = 500
+DEFAULT_IDE_KEYS = {0: 200, 1: 201}
+CDROM_SLOTS = {"ide": (2, 2), "sata": (4, 30)}
+VM_SETTINGS = "CD/DVD drives, video card, remote console limit, latency sensitivity and CPU and memory hot plug"
+
+
+def _cdrom_controller_type(controller: Any) -> str | None:
+    if isinstance(controller, vim.vm.device.VirtualSATAController):
+        return "sata"
+    if isinstance(controller, vim.vm.device.VirtualIDEController):
+        return "ide"
+    return type(controller).__name__.rsplit(".", 1)[-1] if controller is not None else None
+
+
+def recorded_vm_settings(config: Any) -> dict[str, Any]:
+    devices = list(getattr(getattr(config, "hardware", None), "device", None) or [])
+    by_key = {getattr(device, "key", None): device for device in devices}
+    drives = []
+    for device in devices:
+        if not isinstance(device, vim.vm.device.VirtualCdrom):
+            continue
+        controller = by_key.get(getattr(device, "controllerKey", None))
+        drives.append(
+            {
+                "label": getattr(getattr(device, "deviceInfo", None), "label", None),
+                "controller_type": _cdrom_controller_type(controller),
+                "controller_bus": getattr(controller, "busNumber", None),
+                "unit_number": getattr(device, "unitNumber", None),
+                "allow_guest_control": bool(getattr(getattr(device, "connectable", None), "allowGuestControl", True)),
+            }
+        )
+    video = next((device for device in devices if isinstance(device, vim.vm.device.VirtualVideoCard)), None)
+    latency = getattr(getattr(config, "latencySensitivity", None), "level", None)
+    settings: dict[str, Any] = {
+        "cdrom_drives": drives,
+        "video_card": {name: getattr(video, attribute, None) for name, attribute in VIDEO_CARD_FIELDS} if video else None,
+        "max_mks_connections": getattr(config, "maxMksConnections", None),
+        "latency_sensitivity": str(latency) if latency else None,
+    }
+    for name, attribute in HOT_PLUG_SETTINGS:
+        value = getattr(config, attribute, None)
+        settings[name] = bool(value) if value is not None else None
+    return settings
+
+
+def _slot_number(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def plan_cdrom_drives(
+    drives: Any, controller_keys: dict[tuple[str, int], int], taken: set[tuple[str, int, int]]
+) -> tuple[list[Any], list[dict[str, Any]], list[str]]:
+    specs: list[Any] = []
+    planned: list[dict[str, Any]] = []
+    notes: list[str] = []
+    for index, drive in enumerate(drive for drive in drives or [] if isinstance(drive, dict)):
+        label = str(drive.get("label") or f"CD/DVD drive {index + 1}")
+        kind, bus, unit = drive.get("controller_type"), drive.get("controller_bus"), drive.get("unit_number")
+        if kind not in CDROM_SLOTS:
+            notes.append(f"{label} was on a {kind or 'unknown'} controller, which a restore does not recreate for a CD/DVD drive: the VM has no such drive")
+            continue
+        buses, units = CDROM_SLOTS[kind]
+        name = "IDE" if kind == "ide" else "SATA"
+        if not (_slot_number(bus) and _slot_number(unit) and bus < buses and unit < units):
+            notes.append(f"{label} was recorded at {name} {bus}:{unit}, which a VM cannot have: the VM has no such drive")
+            continue
+        if (kind, bus, unit) in taken:
+            notes.append(f"{label} was at {name} {bus}:{unit}, where the restored VM has a disk: the VM has no such drive")
+            continue
+        if kind == "ide":
+            controller_keys.setdefault((kind, bus), DEFAULT_IDE_KEYS[bus])
+        if (kind, bus) not in controller_keys:
+            controller = vim.vm.device.VirtualAHCIController(key=-400 - bus, busNumber=bus)
+            specs.append(vim.vm.device.VirtualDeviceSpec(operation=vim.vm.device.VirtualDeviceSpec.Operation.add, device=controller))
+            controller_keys[(kind, bus)] = controller.key
+        taken.add((kind, bus, unit))
+        drive_device = vim.vm.device.VirtualCdrom(
+            key=-500 - index,
+            controllerKey=controller_keys[(kind, bus)],
+            unitNumber=unit,
+            backing=vim.vm.device.VirtualCdrom.RemotePassthroughBackingInfo(deviceName="", exclusive=False),
+            connectable=vim.vm.device.VirtualDevice.ConnectInfo(
+                startConnected=False, connected=False, allowGuestControl=bool(drive.get("allow_guest_control", True))
+            ),
+        )
+        specs.append(vim.vm.device.VirtualDeviceSpec(operation=vim.vm.device.VirtualDeviceSpec.Operation.add, device=drive_device))
+        planned.append({"label": label, "controller": f"{name} {bus}:{unit}"})
+    return specs, planned, notes
+
+
+def video_card_spec(video: Any) -> Any:
+    if not isinstance(video, dict):
+        return None
+    card = vim.vm.device.VirtualVideoCard(key=DEFAULT_VIDEO_CARD_KEY)
+    for name, attribute in VIDEO_CARD_FIELDS:
+        if video.get(name) is not None:
+            setattr(card, attribute, video[name])
+    return vim.vm.device.VirtualDeviceSpec(operation=vim.vm.device.VirtualDeviceSpec.Operation.add, device=card)
+
+
+def apply_vm_settings(spec: Any, recorded: dict[str, Any]) -> list[str]:
+    notes = []
+    mks = recorded.get("max_mks_connections")
+    if isinstance(mks, int) and not isinstance(mks, bool):
+        spec.maxMksConnections = mks
+    level = str(recorded.get("latency_sensitivity") or "")
+    if level in KEPT_LATENCY_LEVELS:
+        spec.latencySensitivity = vim.LatencySensitivity(level=level)
+    elif level:
+        notes.append(
+            f"The source VM's latency sensitivity was {level}; the restored VM has the default (normal), since a restore "
+            "sets no CPU or memory reservations, which that level needs"
+        )
+    for name, attribute in HOT_PLUG_SETTINGS:
+        if isinstance(recorded.get(name), bool):
+            setattr(spec, attribute, recorded[name])
+    return notes

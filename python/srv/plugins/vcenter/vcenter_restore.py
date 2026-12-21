@@ -906,13 +906,17 @@ UNRECORDED_HARDWARE = {
     "mac": ("the MAC addresses (the adapters get new ones)", "the MAC addresses (an added adapter gets a new one)"),
     "cores_per_socket": ("the cores per socket (the VM gets the target's default; on vSphere 8 it chooses them itself)", "the cores per socket (the VM keeps its own)"),
     "tpm_enabled": ("whether the VM had a vTPM (it is restored without one)", "whether the VM had a vTPM (the VM keeps what it has)"),
+    "cdrom_drives": (
+        "the CD/DVD drives, video card, remote console limit, latency sensitivity, CPU and memory hot plug and the adapters' guest control (the VM gets vCenter's defaults)",
+        "the CD/DVD drives, video card, remote console limit, latency sensitivity, CPU and memory hot plug and the adapters' guest control (the VM keeps its own)",
+    ),
 }
 
 
 def _unrecorded_hardware(vm_config: dict[str, Any], in_place: bool) -> list[str]:
     adapters = [adapter for adapter in vm_config.get("network_adapters") or [] if isinstance(adapter, dict)]
     missing = [key for key in ("model", "mac") if adapters and not any(key in adapter for adapter in adapters)]
-    missing += [key for key in ("cores_per_socket", "tpm_enabled") if key not in vm_config]
+    missing += [key for key in ("cores_per_socket", "tpm_enabled", "cdrom_drives") if key not in vm_config]
     return [UNRECORDED_HARDWARE[key][1 if in_place else 0] for key in missing]
 
 
@@ -930,6 +934,10 @@ def _report_hardware(
     cores = created_vm.get("cores_per_socket")
     if cores and vm_config.get("cores_per_socket"):
         message = f"{vm_config.get('num_cpu')} vCPU at {cores} cores per socket, as it was backed up"
+        logger.info("%s", message)
+        _emit_progress(progress_callback, "prepare", 5, message, worker_mode="vcenter-abr-vmdk-tool")
+    for drive in created_vm.get("cdrom_drives") or []:
+        message = f"{drive.get('label')} on {drive.get('controller')}, empty: the backup holds no media"
         logger.info("%s", message)
         _emit_progress(progress_callback, "prepare", 5, message, worker_mode="vcenter-abr-vmdk-tool")
     for note in created_vm.get("hardware_notes") or []:
