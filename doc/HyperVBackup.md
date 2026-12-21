@@ -2,6 +2,7 @@
 
 How AltaStor backs up and restores Microsoft Hyper-V virtual machines, what it
 needs from the Hyper-V side, and what to expect when something goes wrong.
+Hyper-V on Windows Server 2022 and 2025 is supported.
 
 ## The data mover runs on the host
 
@@ -12,7 +13,8 @@ options and `--json` results, and the same `.abr` repository format. It runs on
 the Hyper-V host itself, where it opens a checkpoint's disk through the Windows
 virtual disk service and reads exactly the sectors the guest sees -- VHD, VHDX
 and differencing chains alike. The backup server starts it there over WinRM,
-one disk at a time, and follows its progress.
+one run for each disk and two disks at a time by default, and follows its
+progress.
 
 At the start of each backup or restore the appliance makes sure the host holds
 its copy of the tool and of its PowerShell scripts, in a folder named by their
@@ -58,6 +60,7 @@ the appliance, each host must have the tool installed at
 
 | From | What | Why |
 | --- | --- | --- |
+| Every Hyper-V host (every node of a cluster) | Windows Server 2022 or 2025 | The supported versions. The server does not check the version, so an older host is not refused, but it is not supported |
 | Every Hyper-V host (every node of a cluster) | WinRM over HTTPS, TCP 5986 (or HTTP, TCP 5985, when the inventory is set to HTTP) | Inventory, checkpoints, VM configuration, running abr-vhdx-tool, building and changing VMs on restore |
 | The registered account | Local administrator on every node | Hyper-V WMI, and the elevated token abr-vhdx-tool needs to attach virtual disks |
 | The repository | **S3** (or S3-compatible), reachable from every host and from the backup server; or an **SMB** repository, a share every host reaches and the appliance mounts (see below) | The host writes and reads the disks; the server keeps the manifests, merges chains, applies retention and verifies. Both have to reach the same storage |
