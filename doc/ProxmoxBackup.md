@@ -324,7 +324,8 @@ its disks, and fleecing images keep what the guest overwrites meanwhile. When th
 enabled in its options, PVE freezes the guest's file systems while it takes that view, so the backup is file-system
 consistent, and application consistent where the guest's freeze hooks or VSS writers take part. PVE thaws the guest
 also after a failed freeze. Without the agent the backup is crash consistent, as after a power loss; the backup of a
-stopped VM is consistent as it is.
+stopped VM is consistent as it is. A Windows guest with SQL Server or Exchange needs a setting of the agent, see
+[SQL Server, Exchange and their own backups](#sql-server-exchange-and-their-own-backups).
 
 Only the current state of the disks is backed up: no PVE snapshots of the VM and no memory state.
 
@@ -350,6 +351,55 @@ adapter `name`, `model`, `mac`, `bridge`, `vlan` (`null` without a tag), `connec
 `name`, `media` (the ISO volume, `none` for an empty drive, `cdrom` for the node's own drive) and `storage`, and
 `unused_volumes` with `name`, `storage`, `path` and `capacity_bytes` (`null` when the token may not list the VM's
 volumes, as with an inventory set up before the role got `VM.Config.Disk`). `abr inventory list-vms --output json` prints the same.
+
+## SQL Server, Exchange and their own backups
+
+In a Windows guest the QEMU guest agent freezes the file systems through VSS: the VSS writers, those of SQL Server and
+Exchange among them, bring their files into a consistent state first, so the backup is application consistent. The agent
+also tells the writers what kind of backup it is, and by default it says a **full** one, at every backup, incremental
+ones included. That gets in the way of the backups the applications make themselves:
+
+- **SQL Server's differential backups fail.** The VM backup takes the place of SQL Server's last full backup as their
+  base, and `BACKUP DATABASE ... WITH DIFFERENTIAL` then ends with error 3035, "a current database backup does not
+  exist", until SQL Server's next full backup.
+- **SQL Server's log backups are not affected.** The VM backup does not truncate the log, and the log backups restore on
+  top of SQL Server's own last full backup as before.
+- **Exchange** truncates its transaction logs only after a full or incremental backup that is reported as successful,
+  and the agent never reports that, so do not count on VM backups to keep these logs in check.
+
+**Set the agent to copy backups** in every guest whose applications are backed up by a tool of their own. The writers
+then prepare their files in the same way, but the VM backup does not count for the applications. In the guest, as an
+administrator:
+
+```powershell
+Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\QEMU Guest Agent VSS Provider' VssOption 5 -Type DWord
+```
+
+- 5 is a copy backup and 1 a full one, which is also what the agent takes without a value or with an unknown one.
+- The agent reads the value at every freeze, so it holds from the next backup on, without a restart.
+- It needs the agent of the VirtIO ISO 0.1.262 or later.
+- **Check it after every update of the agent**: the installers of the agent up to 110.2.3 (VirtIO ISO 0.1.302) write 1
+  again.
+- It applies to every freeze by PVE, not only to AltaStor's: to the backups of PVE's own jobs, and to replications,
+  clones and snapshots without RAM of the running VM.
+- If SQL Server's differential backups already fail, make a full backup with its own tool after the change.
+
+`msdb` shows how SQL Server saw the VM backups: they have `is_snapshot` 1, and `is_copy_only` 1 once the setting works.
+
+```sql
+SELECT database_name, backup_start_date, type, is_snapshot, is_copy_only
+FROM msdb.dbo.backupset WHERE is_snapshot = 1 ORDER BY backup_start_date DESC
+```
+
+Keep the logs in check inside the guest, as you would without AltaStor: with log backups of the SQL Server databases,
+and for Exchange with full or incremental backups by a tool that supports it, such as Windows Server Backup set to *VSS
+full Backup*; or with the simple recovery model of SQL Server or the circular logging of Exchange, where losing the
+changes since the last backup is acceptable. The value 1 is no way to do it: the agent tells the writers that the backup
+is complete right after the thaw, before the disks are read, and also when the backup fails or is stopped later.
+
+AltaStor does not change the setting, since it belongs to the guest. PVE can also leave the freeze out: `freeze-fs=0` in
+the VM's guest agent options, which takes effect once the VM was stopped and started. The backups are then only crash
+consistent, and each session warns of it.
 
 ## What a restore point holds
 
