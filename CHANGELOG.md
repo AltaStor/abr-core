@@ -318,6 +318,10 @@ All notable changes to this project are documented in this file.
   the system's reason, and the point stays in the catalog marked for deletion, as with an S3 repository. The server
   tries again every `BACKUPSERVER_DELETE_RETRY_SECONDS`. In every repository, a disk that cannot be deleted now keeps
   the disks after it and the manifest, so a point that job retention could not remove is not emptied any further.
+- Locked sessions: a TrueNAS share (Samba on ZFS, NFSv4 ACLs) failed the repository check of `abr repo add
+  --host-user`. The lock wrote an item's DACL before it made the repository's account the owner, and such a file
+  server keeps an entry for the item's owner as the owner's entry: the entry that denies the host account write moved
+  to the repository's account. The lock now changes the owner first, then writes the DACL.
 - vSphere: a VM restored as a new VM lost its CD/DVD drives and their SATA controller, got the default video memory,
   remote console limit and memory hot plug, and every adapter allowed the guest to disconnect it. A backup now records
   the drives, the video card, the remote console limit, the latency sensitivity, CPU and memory hot plug and the

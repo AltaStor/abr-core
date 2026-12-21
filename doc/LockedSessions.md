@@ -193,8 +193,10 @@ of a folder.
 
 For a repository on another server, right after the server makes the session folder it adds one ACL entry that gives
 the host account Modify on the folder and everything made in it, sending the DACL alone. Once the manifest is written,
-it walks the session, limits every entry of the host account on each item to Read & execute, takes ownership of each
-item as the repository account, and reads everything back. Each item also gets an entry, ahead of all others, that
+it walks the session, takes ownership of each item as the repository account, then limits every entry of the host
+account on it to Read & execute, and reads everything back. The owner changes first because a file server with NFSv4
+ACLs, such as Samba on ZFS in TrueNAS SCALE, keeps an entry it is given for an item's owner as the owner's entry, which
+moves to the next owner; an item whose owner changes gets its DACL written again for that reason. Each item also gets an entry, ahead of all others, that
 denies the host account every right to change it: an entry of a group the host account is in, such as Everyone or
 Authenticated Users, would otherwise give it write on the session, whenever an administrator adds it to the
 repository's folder. Entries of other accounts and groups stay as they are. The read-back refuses an item without that
