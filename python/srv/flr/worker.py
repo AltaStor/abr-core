@@ -1623,12 +1623,12 @@ class Worker:
                 return
             self.closing = True
         self.cancel("closed")
-        self.commands.put(({"id": command_id, "cmd": "close", "reason": reason}, None))
         self.close_timer = threading.Timer(
             CLOSE_SECONDS, self.abort, args=("closed", f"The session did not close within {CLOSE_SECONDS} s")
         )
         self.close_timer.daemon = True
         self.close_timer.start()
+        self.commands.put(({"id": command_id, "cmd": "close", "reason": reason}, None))
 
     # Engine thread
 

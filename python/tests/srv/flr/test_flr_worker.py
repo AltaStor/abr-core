@@ -580,7 +580,9 @@ class ProtocolTests(unittest.TestCase):
         self.serving.join(5)
         self.folder.cleanup()
         self.assertEqual(self.exits, [])
-        self.assertFalse(self.loop.close_timer and self.loop.close_timer.is_alive())
+        if self.loop.close_timer is not None:
+            self.loop.close_timer.join(5)
+            self.assertFalse(self.loop.close_timer.is_alive())
 
     def test_commands_before_open_are_refused(self) -> None:
         with self.assertRaises(FlrWorkerError) as caught:

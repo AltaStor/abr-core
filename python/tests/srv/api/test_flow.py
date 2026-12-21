@@ -1257,8 +1257,8 @@ class BackupServerApiFlowTests(unittest.TestCase):
             (session_dir / "01-disk.abri").write_bytes(b"index")
             disk_path.write_bytes(b"real inner-repository backup payload")
 
-            size_before = sum(f.stat().st_size for f in inner_path.rglob("*") if f.is_file())
-            self.assertGreater(size_before, 0)
+            files_before = {f: f.read_bytes() for f in inner_path.rglob("*") if f.is_file()}
+            self.assertEqual(len(files_before), 3)
 
             imported = self.client.post(
                 "/api/v1/backups/import",
@@ -1277,10 +1277,10 @@ class BackupServerApiFlowTests(unittest.TestCase):
                 "delete must refuse to remove files that belong to a different, more specific registered repository",
             )
 
-            size_after = sum(f.stat().st_size for f in inner_path.rglob("*") if f.is_file())
+            files_after = {f: f.read_bytes() for f in files_before if f.is_file()}
             self.assertEqual(
-                size_after,
-                size_before,
+                files_after,
+                files_before,
                 "inner repository's real backup data must survive deleting the imported reference in the nested outer repository",
             )
             self.assertTrue(disk_path.exists())

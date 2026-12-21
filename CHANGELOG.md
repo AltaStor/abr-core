@@ -252,6 +252,11 @@ All notable changes to this project are documented in this file.
   while a process runs from it; the script ends with each library's version and where it comes from. The four
   certificate fields of `GET /api/v1/system/tls-certificate` that may be null are required in the API description on
   these versions too.
+- The unit tests run without `abr-vmdk-tool` and the VDDK: they point the server at a stand-in for the disk tool that
+  answers no option, so a clean checkout and one with `tools/` give the same results. `scripts/check_deps.sh` takes
+  the Python libraries from `python/requirements.txt` instead of a list of its own, and installs `python3-guestfs`
+  too. `scripts/run_tests.py --junit-xml FILE` also writes the result of every test to FILE as JUnit XML. The FLR
+  worker starts the timer of a close before it queues the close, so a close that ends at once always stops it.
 - Proxmox VE: the backup server takes the node helper out of the abr-pve-backup package once per package file, not
   for every backup and restore, which took about 0.1 s each.
 - Proxmox VE backups run side by side, one at a time on each node, since Proxmox VE allows one VM backup at a time on a

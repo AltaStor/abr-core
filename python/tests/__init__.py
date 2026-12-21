@@ -3,8 +3,37 @@
 
 """Test package for BackupServer."""
 
+import atexit
 import os
+import shutil
+import tempfile
+from pathlib import Path
 
 # No test reaches the shares broker of the machine it runs on: a machine set up for a dev server has one, and a
 # local repository a test adds would be shared through it for real. Tests of the broker's callers patch its client.
 os.environ["ABR_SHARES_BROKER_SOCKET"] = "/nonexistent/abr-tests/altastor-backup-shares.sock"
+
+
+def _disk_tool_stand_in() -> Path:
+    root = Path(tempfile.mkdtemp(prefix="abr-tests-disk-tool."))
+    atexit.register(shutil.rmtree, root, True)
+    launcher = root / "abr-vmdk-tool" / "abr-vmdk-tool.sh"
+    launcher.parent.mkdir()
+    launcher.write_text(
+        "#!/bin/sh\n"
+        ': "${ABR_VMDK_TOOL_VDDK_LIB:-}"\n'
+        'case " $* " in *" --help "*) exit 0 ;; esac\n'
+        'echo "the stand-in for abr-vmdk-tool in the unit tests runs nothing: $*" >&2\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    library = root / "vddk" / "lib64" / "libvixDiskLib.so"
+    library.parent.mkdir(parents=True)
+    library.touch()
+    return launcher
+
+
+os.environ["ALTASTOR_DISK_TOOL_PATH"] = str(_disk_tool_stand_in())
+os.environ.pop("ABR_VMDK_TOOL_VDDK_DIR", None)
+os.environ.pop("ABR_VMDK_TOOL_VDDK_LIB", None)

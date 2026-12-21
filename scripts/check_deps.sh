@@ -31,18 +31,9 @@ APT_PACKAGES=(
   tar
 )
 
-DEBIAN_PYTHON_PACKAGES=(
-  python3-cryptography
-  python3-fastapi
-  python3-httpx
-  python3-paramiko
-  python3-pydantic
-  python3-pymongo
-  python3-pyotp
-  python3-pyvmomi
-  python3-qrcode
-  python3-requests
-  python3-uvicorn
+APT_ONLY_PYTHON_PACKAGES=(
+  python3-guestfs
+  python3-krb5
 )
 
 ALTASTOR_PYTHON_PACKAGES=(
@@ -102,10 +93,30 @@ download_file() {
   exit 1
 }
 
+require_requirements_file() {
+  if [[ ! -f "${REQUIREMENTS_FILE}" ]]; then
+    echo "Missing Python dependency file: ${REQUIREMENTS_FILE}" >&2
+    exit 1
+  fi
+}
+
+requirement_names() {
+  sed -e 's/#.*//' -e 's/[[:space:]]//g' -e '/^-/d' -e 's/[<>=!~;@[].*//' "${REQUIREMENTS_FILE}" \
+    | tr '[:upper:]_' '[:lower:]-' | sed '/^$/d'
+}
+
 install_apt_dependencies() {
+  local names package debian_packages=()
+  require_requirements_file
+  names="$(requirement_names)"
+  for package in $(sed 's/^/python3-/' <<< "${names}") "${APT_ONLY_PYTHON_PACKAGES[@]}"; do
+    if [[ " ${ALTASTOR_PYTHON_PACKAGES[*]} " != *" ${package} "* ]]; then
+      debian_packages+=("${package}")
+    fi
+  done
   export DEBIAN_FRONTEND=noninteractive
   run_as_root apt-get update
-  run_as_root apt-get install -y "${APT_PACKAGES[@]}" "${DEBIAN_PYTHON_PACKAGES[@]}"
+  run_as_root apt-get install -y "${APT_PACKAGES[@]}" "${debian_packages[@]}"
   local package missing=()
   for package in "${ALTASTOR_PYTHON_PACKAGES[@]}"; do
     if [[ "$(apt-cache policy "${package}")" =~ Candidate:\ [0-9] ]]; then
@@ -172,11 +183,7 @@ replace_old_venv() {
 }
 
 install_python_dependencies() {
-  if [[ ! -f "${REQUIREMENTS_FILE}" ]]; then
-    echo "Missing Python dependency file: ${REQUIREMENTS_FILE}" >&2
-    exit 1
-  fi
-
+  require_requirements_file
   ensure_writable_directory "${VENV_DIR}" "Python virtualenv directory"
   replace_old_venv
   python3 -m venv --system-site-packages "${VENV_DIR}"
@@ -186,19 +193,17 @@ install_python_dependencies() {
 }
 
 check_python_libraries() {
-  local packaged
+  local packaged names
+  names="$(requirement_names | tr '\n' ' ')"
   packaged="$(dpkg-query -W -f='${Package} ${Status}\n' 'python3-*' 2>/dev/null | awk '$NF == "installed" {print $1}' | tr '\n' ' ')"
-  PACKAGED="${packaged}" "${VENV_DIR}/bin/python" - <<'PY'
+  PACKAGED="${packaged}" LIBRARIES="${names} starlette uvloop" "${VENV_DIR}/bin/python" - <<'PY'
 import importlib.metadata
 import os
 import sys
 from pathlib import Path
 
 debian = Path("/usr/lib/python3/dist-packages")
-names = (
-    "cryptography", "fastapi", "httpx", "paramiko", "pydantic", "pymongo", "pyotp", "pypsrp", "pyvmomi", "qrcode",
-    "requests", "starlette", "uvicorn", "uvloop",
-)
+names = sorted(set(os.environ["LIBRARIES"].split()))
 packaged = set(os.environ.get("PACKAGED", "").split())
 elsewhere = []
 for name in names:

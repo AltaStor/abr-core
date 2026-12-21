@@ -65,14 +65,18 @@ cd /path/to/backup-server
 ```
 
 That script installs, with apt, the Python libraries the `altastor-backup-server`
-package depends on (`python3-fastapi`, `python3-uvicorn` with `python3-uvloop`,
-`python3-pydantic`, `python3-pymongo`, `python3-pyvmomi` and the others), and
-creates `.venv` with `--system-site-packages`, so the server and the tests run on
-the versions customers get. `python/requirements.txt` names the same version
-ranges as the package: pip keeps Debian's libraries and adds only what is
-missing. A `.venv` made without Debian's libraries, or one in which a library
-from PyPI hides Debian's, is made again; stop a server that runs from it first,
-since the script refuses while a process uses it. The script ends with each
+package depends on: each library of `python/requirements.txt` as Debian's
+`python3-<name>` (`python3-uvicorn` brings `python3-uvloop`), and
+`python3-guestfs` and `python3-krb5`, which are not in that file, since PyPI has
+no `guestfs` and builds `krb5` from source. It creates `.venv` with
+`--system-site-packages`, so the server and the tests run on the versions
+customers get. `python/requirements.txt` names the same version ranges as the
+package: pip keeps Debian's libraries and adds only what is missing. A library
+the package gains goes into `python/requirements.txt` with its range, and the
+script takes it from there, as long as Debian names its package
+`python3-<name>`. A `.venv` made without Debian's libraries, or one in which a
+library from PyPI hides Debian's, is made again; stop a server that runs from it
+first, since the script refuses while a process uses it. The script ends with each
 library's version and where it comes from, and fails when one does not come
 from Debian, for example because `pip` installed it system-wide in
 `/usr/local/lib/python3.13/dist-packages`. It also prepares a local MongoDB
