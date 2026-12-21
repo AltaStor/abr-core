@@ -1,0 +1,41 @@
+{
+    "_comment": "Copy to lab.json, which git ignores, and adapt. Secrets come from the environment, see README.md.",
+
+    "hosts": {
+        "as-hv-test-02": "192.168.15.10",
+        "as-hv-test-01": "192.168.15.9"
+    },
+    "abr_cli": "/freedatavault/hyperv-fixes/server/abr.sh",
+    "server": {
+        "stop": "/freedatavault/hyperv-fixes/server/kill.sh",
+        "start": "/freedatavault/hyperv-fixes/server/start.sh"
+    },
+    "inventory": "HV-Lab",
+    "work_dir": "C:\\ProgramData\\abr-hvfix\\AltaStor\\abr-hyperv",
+    "repositories": {
+        "s3": "HV-E2E-S3",
+        "s3_forwarded": "HV-E2E-S3-Forwarded",
+        "smb": "HV-E2E-SMB",
+        "smb_lost": "HV-E2E-SMB-Lost"
+    },
+    "s3_forwarder": {"listen": "192.168.14.103:19000", "target": "192.168.13.132:9000"},
+
+    "lost_share": {"host": "as-hv-test-02", "address": "172.17.0.1", "gateway": "192.168.14.103"},
+
+    "volume": "C:\\ClusterStorage\\Volume2",
+    "folder": "C:\\ClusterStorage\\Volume2\\abr-e2e",
+    "switch": "Management",
+
+    "image": {
+        "url": "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2",
+        "checksums": "https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS",
+        "work": "/freedatavault/hyperv-fixes/e2e/image",
+        "file": "abr-e2e-debian13.vhdx"
+    },
+    "windows": {
+        "iso": "C:\\ClusterStorage\\Volume2\\FLR\\dl-flr-win-01\\windows_server_2022_x64_dvd.iso",
+        "file": "abr-e2e-windows.vhdx"
+    },
+    "ssh_key": "/freedatavault/hyperv-fixes/e2e/ssh_key",
+    "results": "/freedatavault/hyperv-fixes/e2e/results"
+}

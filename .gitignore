@@ -38,3 +38,7 @@ CLAUDE.md
 CLAUDE.local.md
 **/CLAUDE.md
 **/CLAUDE.local.md
+
+# The lab description and results of the Hyper-V end-to-end tests
+/test/hyperv/lab.json
+/test/hyperv/results/

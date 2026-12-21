@@ -8,6 +8,7 @@ The Python core of AltaStor Backup & Replication: the BackupServer API and the
 - `python/srv` - BackupServer API service
 - `python/cli` - `abr` command-line client
 - `python/tests` - test suite: `srv/` (server, by area: `api`, `backup`, `hyperv`, `s3`, `vcenter`, ...) and `cli/`; `manual/` holds scripts run by hand against a live server
+- `test/hyperv` - end-to-end tests on Hyper-V hosts through the server's CLI, see its `README.md`
 - `scripts` - shell scripts for the local development environment
 
 ## Quick start
