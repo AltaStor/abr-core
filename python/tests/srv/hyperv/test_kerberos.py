@@ -29,6 +29,14 @@ ANSWER = {
 }
 HOSTS = {NODE_A: "hv-a.corp.test", NODE_B: "hv-b.corp.test", CLUSTER: "hv-a.corp.test"}
 LEARNED = kerberos.learned_names(ACCOUNT, ANSWER, HOSTS)
+CLUSTER_ANSWER = {
+    "computer": "HV-A",
+    "cluster": "hv",
+    "nodes": [
+        {"name": "hv-a", "fqdn": "hv-a.corp.test", "addresses": [NODE_A]},
+        {"name": "hv-b", "fqdn": "HV-B.corp.test", "addresses": [NODE_B]},
+    ],
+}
 
 WRONG_PASSWORD = -1765328360
 UNKNOWN_ACCOUNT = -1765328378
@@ -129,6 +137,33 @@ class SignInTests(_SignInTestCase):
 
         self.assertEqual(self.tries, [("NTLM", "")])
 
+    def test_nodes_no_scan_has_learned_are_signed_in_to_by_the_names_the_cluster_gives(self) -> None:
+        node = HyperVNode("hv-a.corp.test", "backup@corp.test", "secret", protocol="https")
+        node.connect()
+        with patch.object(node, "_run_json", return_value=[CLUSTER_ANSWER]):
+            self.assertEqual(node.nodes, ["hv-a", "hv-b"])
+
+        node._client_for("hv-b")
+
+        self.assertEqual(self.tries, [(PRINCIPAL, "hv-a.corp.test"), (PRINCIPAL, "hv-b.corp.test")])
+
+
+class HostNamesTests(unittest.TestCase):
+    def test_the_names_a_cluster_gives_come_before_those_the_last_scan_learned(self) -> None:
+        told = {NODE_B: "HV-B2.corp.test", "hv-b": "HV-B2.corp.test"}
+
+        names = kerberos.host_names(NODE_B, LEARNED, told)
+
+        self.assertEqual(names, ["hv-b2.corp.test", "hv-b.corp.test", "hv-a.corp.test"])
+
+    def test_the_address_of_a_cluster_no_scan_has_learned_gets_the_names_of_its_nodes(self) -> None:
+        told = {NODE_A: "hv-a.corp.test", NODE_B: "hv-b.corp.test"}
+
+        self.assertEqual(kerberos.host_names(CLUSTER, {}, told), ["hv-a.corp.test", "hv-b.corp.test"])
+
+    def test_a_name_without_a_domain_is_no_name_for_kerberos(self) -> None:
+        self.assertEqual(kerberos.host_names(NODE_A, {}, {NODE_A: "HV-A"}), [])
+
 
 class FallbackTests(_SignInTestCase):
     def test_a_wrong_password_is_not_tried_a_second_time_with_ntlm(self) -> None:
@@ -217,16 +252,8 @@ class LearnedNamesTests(unittest.TestCase):
 
     def test_a_node_learns_the_names_of_all_nodes_and_of_the_address_it_was_registered_with(self) -> None:
         node = HyperVNode(CLUSTER, ACCOUNT, "secret")
-        cluster = {
-            "computer": "HV-A",
-            "cluster": "hv",
-            "nodes": [
-                {"name": "hv-a", "fqdn": "hv-a.corp.test", "addresses": [NODE_A]},
-                {"name": "hv-b", "fqdn": "hv-b.corp.test", "addresses": [NODE_B]},
-            ],
-        }
         node._client = object()
-        with patch.object(node, "_run_json", side_effect=[[cluster], [ANSWER]]):
+        with patch.object(node, "_run_json", side_effect=[[CLUSTER_ANSWER], [ANSWER]]):
             learned = node.learn_kerberos_names()
 
         names = {row["address"]: row["name"] for row in learned["hosts"]}

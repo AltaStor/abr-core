@@ -783,7 +783,7 @@ class HyperVNode(Hypervisor):
 
     def _sign_in_with_kerberos(self, host: str, port: int, protocol: str) -> Any:
         principal = kerberos.principal_of(self.user, self.kerberos_names)
-        names = kerberos.host_names(host, self.kerberos_names) if principal else []
+        names = kerberos.host_names(host, self.kerberos_names, self._node_dns_names) if principal else []
         if not names or not kerberos.is_worth_trying(principal, host) or not kerberos.available():
             return None
 

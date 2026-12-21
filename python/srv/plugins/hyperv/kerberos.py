@@ -5,8 +5,10 @@
 
 Kerberos needs the account's realm, a domain controller and the DNS name of the host, and the server is often outside
 the domain, does not use its DNS and knows a host by its address alone. A host knows all of it. So every scan of an
-inventory asks one (scripts/domain.ps1) and keeps the answer with the inventory, and the next connections sign in with
-Kerberos. NTLM remains for local accounts, for the first connection and for a domain that Kerberos cannot reach.
+inventory first asks the host it connects to (scripts/domain.ps1) and keeps the answer with the inventory.
+The scan's connections to the nodes and the next connections sign in with Kerberos.
+NTLM remains for local accounts, for the first connection and for a domain that Kerberos cannot reach.
+An account that may not use NTLM needs an inventory registered by a DNS name and user@domain, which need no answer.
 """
 
 from __future__ import annotations
@@ -113,17 +115,22 @@ def principal_of(account: str, learned: dict[str, Any]) -> str:
     return ""
 
 
-def host_names(address: str, learned: dict[str, Any]) -> list[str]:
+def host_names(address: str, learned: dict[str, Any], nodes: dict[str, str] | None = None) -> list[str]:
     """The DNS names the host at an address may have, the likeliest first.
 
+    nodes are the names the cluster gave for its nodes over this connection, by their addresses and names.
+    They come first, since they are newer than what the last scan learned and are there when no scan has learned any.
     The address of a cluster moves from node to node, so the names of all nodes follow the one it last had.
     """
     wanted = address.lower()
+    told = {str(key).lower(): _dns_name(name) for key, name in (nodes or {}).items()}
     rows = [row for row in learned.get("hosts") or [] if isinstance(row, dict)]
-    names = [str(row.get("name") or "") for row in rows if row.get("address") == wanted]
-    if not names and not _is_address(wanted):
+    names = [told.get(wanted, "")]
+    names += [str(row.get("name") or "") for row in rows if row.get("address") == wanted]
+    if not any(names) and not _is_address(wanted):
         names.append(_dns_name(wanted))
     names += [str(row.get("name") or "") for row in rows]
+    names += sorted(told.values())
     return [name for name in dict.fromkeys(names) if name]
 
 

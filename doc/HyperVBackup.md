@@ -91,21 +91,23 @@ New-NetFirewallRule -DisplayName 'WinRM HTTPS' -Direction Inbound -Protocol TCP 
 A domain account signs in to the hosts with Kerberos, and with NTLM where
 Kerberos cannot be used. Nothing has to be set for it: the server may be
 outside the domain, use another DNS and know the hosts by their addresses.
-Every scan of the inventory asks a host for the DNS name of the account's
-domain, the domain controllers nearest to the host and the DNS names of all
-nodes, and keeps them with the inventory. The next connections use them. The
-server log says which one was used: `Connected to Hyper-V host ... with
-Kerberos`.
+Every scan of the inventory first asks the host it is registered with for the
+DNS name of the account's domain, the domain controllers nearest to the host
+and the DNS names of all nodes, and keeps them with the inventory. The scan
+signs in to the nodes with them, and so do the next connections. The server
+log says which one was used: `Connected to Hyper-V host ... with Kerberos`.
 
 NTLM is used
 
 - for a local account of the hosts, which no domain knows;
 - for the first connection of an inventory, and after its username changed,
-  until a scan has asked a host. Where NTLM is switched off or the account is
-  in *Protected Users*, register the inventory with the host's DNS name and
-  the account as `user@domain` with the DNS name of its domain
-  (`backup@corp.example.com`), on a server whose DNS or `/etc/krb5.conf` knows
-  the domain: the first connection then uses Kerberos too;
+  until a scan has asked the host. Where NTLM is switched off or the account
+  is in *Protected Users*, register the inventory with the DNS name of a node
+  or of the cluster and the account as `user@domain` with the DNS name of its
+  domain (`backup@corp.example.com`), on a server whose DNS or
+  `/etc/krb5.conf` knows the domain: the first connection then uses Kerberos
+  too, and so does every connection to the nodes, by the names the cluster
+  gives for them;
 - when Kerberos fails, for example because no domain controller answers the
   server on port 88 (TCP and UDP) or the clocks differ by more than five
   minutes. The server log gives the reason, and Kerberos is tried again after
@@ -508,6 +510,7 @@ Lock validation. Credentials and encryption keys are never written to either.
 | `the port answers without TLS` | The port is an HTTP listener: give the HTTPS listener's port, or set the inventory to HTTP |
 | `The TLS certificate of Hyper-V host ... was not trusted` | Give the host a certificate the server trusts, or accept it with `--insecure` (*Skip TLS verification*) |
 | `Could not sign in to Hyper-V host ... with Kerberos` (server log) | The reason that follows: the server reaches no domain controller on port 88, its clock is off, or the domain does not know the host's name. NTLM is used meanwhile |
+| `rejected the credentials for ...: Failed to authenticate the user ... with ntlm` | The host refused a sign-in with NTLM: the username or the password is wrong, or the account may not use NTLM (it is in *Protected Users*, or the domain has NTLM switched off) while Kerberos could not be used for this connection. See *Signing in* above for what Kerberos needs |
 | `rejected the credentials for ...: the password is wrong` | The domain refused the account (also `has expired`, `is disabled or locked out`): set the password with `abr inventory edit --password` |
 | `abr-vhdx-tool is not installed on ...` | Install the `altastor-backup-vhdx-tools` package on the appliance, set `ALTASTOR_VHDX_TOOL_PATH`, or install the tool on the host at `ALTASTOR_HYPERV_TOOL_PATH` |
 | `needs an elevated (administrator) process` | The registered account is not a local administrator of that node |

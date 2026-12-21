@@ -322,9 +322,9 @@ def build_hyperv_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
             **node_options(metadata),
         ) as node:
             node.known_vm_counts = _known_vm_counts(str(hv.get("id") or ""))
-            inventory = node.get_inventory()
-            hosts = node.list_hosts()
             cluster_name = node.cluster_name
+            # The nodes are signed in to next, by their addresses, and Kerberos needs their names for that.
+            # An account that may not use NTLM could not scan a cluster if they were asked for afterwards.
             try:
                 record_kerberos_names(str(hv.get("id") or ""), node.learn_kerberos_names())
             except Exception as exc:
@@ -333,6 +333,8 @@ def build_hyperv_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
                     hv.get("name"),
                     exc,
                 )
+            inventory = node.get_inventory()
+            hosts = node.list_hosts()
     except Exception as exc:
         discovery_logger.warning(
             "Hyper-V discovery of inventory %s (%s) failed after %.1fs: %s",
