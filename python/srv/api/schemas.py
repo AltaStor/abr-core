@@ -32,7 +32,8 @@ DocObject = Annotated[Any, Field(json_schema_extra={"type": "object"})]
 DocArray = Annotated[Any, Field(json_schema_extra={"type": "array"})]
 DocStrArray = Annotated[Any, Field(json_schema_extra={"type": "array", "items": {"type": "string"}})]
 DocObjectArray = Annotated[Any, Field(json_schema_extra={"type": "array", "items": {"type": "object"}})]
-DocStrOrNull = Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "string"}, {"type": "null"}]})]
+STR_OR_NULL = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+DocStrOrNull = Annotated[Any, Field(json_schema_extra=STR_OR_NULL)]
 DocIntOrNull = Annotated[Any, Field(json_schema_extra={"anyOf": [{"type": "integer"}, {"type": "null"}]})]
 
 
@@ -2217,11 +2218,15 @@ class TlsCertificateDTO(_LenientModel):
     source: DocStr
     auto_renew: DocBool
     subject: DocStr
-    common_name: DocStrOrNull = Field(
+    common_name: Any = Field(
+        ...,
+        json_schema_extra=STR_OR_NULL,
         description="Subject common name, or null when the certificate carries none."
     )
     issuer: DocStr
-    issuer_common_name: DocStrOrNull = Field(
+    issuer_common_name: Any = Field(
+        ...,
+        json_schema_extra=STR_OR_NULL,
         description="Issuer common name, or null when the issuer carries none."
     )
     self_signed: DocBool
@@ -2235,14 +2240,18 @@ class TlsCertificateDTO(_LenientModel):
     days_remaining: DocInt
     expired: DocBool
     chain_length: DocInt
-    installed_at: DocStrOrNull = Field(
+    installed_at: Any = Field(
+        ...,
+        json_schema_extra=STR_OR_NULL,
         description=(
             "When an administrator installed this certificate, ISO 8601. Null for a "
             'generated certificate, which nobody installed (source "generated", and for '
             "an administrator certificate copied over the files by hand)."
         )
     )
-    installed_by: DocStrOrNull = Field(
+    installed_by: Any = Field(
+        ...,
+        json_schema_extra=STR_OR_NULL,
         description=(
             "Who installed this certificate. Null for a generated certificate, for one "
             "copied over the files by hand, and when the request carried no user."

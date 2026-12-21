@@ -234,6 +234,13 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Development runs on the Python libraries of the server package: `scripts/check_deps.sh` installs Debian 13's
+  `python3-*` packages the package depends on (with `python3-pypsrp` and `python3-krb5` when the AltaStor APT
+  repository is configured) and creates `.venv` with `--system-site-packages`, and `python/requirements.txt` names the
+  package's version ranges. An older `.venv`, or one in which a library from PyPI hides Debian's, is made again, not
+  while a process runs from it; the script ends with each library's version and where it comes from. The four
+  certificate fields of `GET /api/v1/system/tls-certificate` that may be null are required in the API description on
+  these versions too.
 - Proxmox VE: the backup server takes the node helper out of the abr-pve-backup package once per package file, not
   for every backup and restore, which took about 0.1 s each.
 - Proxmox VE backups run side by side, one at a time on each node, since Proxmox VE allows one VM backup at a time on a

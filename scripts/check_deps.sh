@@ -31,6 +31,25 @@ APT_PACKAGES=(
   tar
 )
 
+DEBIAN_PYTHON_PACKAGES=(
+  python3-cryptography
+  python3-fastapi
+  python3-httpx
+  python3-paramiko
+  python3-pydantic
+  python3-pymongo
+  python3-pyotp
+  python3-pyvmomi
+  python3-qrcode
+  python3-requests
+  python3-uvicorn
+)
+
+ALTASTOR_PYTHON_PACKAGES=(
+  python3-pypsrp
+  python3-krb5
+)
+
 run_as_root() {
   if [[ "${EUID}" -eq 0 ]]; then
     "$@"
@@ -86,7 +105,70 @@ download_file() {
 install_apt_dependencies() {
   export DEBIAN_FRONTEND=noninteractive
   run_as_root apt-get update
-  run_as_root apt-get install -y "${APT_PACKAGES[@]}"
+  run_as_root apt-get install -y "${APT_PACKAGES[@]}" "${DEBIAN_PYTHON_PACKAGES[@]}"
+  local package missing=()
+  for package in "${ALTASTOR_PYTHON_PACKAGES[@]}"; do
+    if [[ "$(apt-cache policy "${package}")" =~ Candidate:\ [0-9] ]]; then
+      run_as_root apt-get install -y "${package}"
+    else
+      missing+=("${package}")
+    fi
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    cat <<EOF
+${missing[*]}: the server package takes them from the AltaStor APT repository, which is not configured here.
+pypsrp then comes from PyPI in the same range, and Hyper-V hosts are signed in to with NTLM instead of Kerberos;
+see doc/DeploymentBuildAndScenario.md.
+EOF
+  fi
+}
+
+venv_hides_debian_packages() {
+  grep -qx 'include-system-site-packages = true' "${VENV_DIR}/pyvenv.cfg" 2>/dev/null || return 0
+  "${VENV_DIR}/bin/python" - <<'PY'
+import importlib.metadata
+import sys
+from pathlib import Path
+
+venv = Path(sys.prefix).resolve()
+places = {}
+for dist in importlib.metadata.distributions():
+    name = dist.metadata["Name"].lower().replace("_", "-")
+    where = Path(dist.locate_file("")).resolve()
+    places.setdefault(name, set()).add(where == venv or venv in where.parents)
+hidden = sorted(name for name, found in places.items() if found == {True, False} and name not in {"pip", "setuptools", "wheel"})
+if hidden:
+    print("Libraries from PyPI in the virtualenv hide those of Debian: " + ", ".join(hidden))
+    sys.exit(0)
+sys.exit(1)
+PY
+}
+
+venv_in_use() {
+  local pid program
+  for pid in $(pgrep -f 'bin/python' 2>/dev/null); do
+    program="$(tr '\0' '\n' < "/proc/${pid}/cmdline" 2>/dev/null | head -n 1)" || continue
+    [[ -n "${program}" ]] || continue
+    if [[ "${program}" != /* ]]; then
+      program="$(readlink "/proc/${pid}/cwd" 2>/dev/null)/${program}"
+    fi
+    if [[ "$(realpath -s -m "${program}")" == "${VENV_DIR}"/bin/* ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+replace_old_venv() {
+  if [[ ! -d "${VENV_DIR}" ]] || ! venv_hides_debian_packages; then
+    return
+  fi
+  if venv_in_use; then
+    echo "${VENV_DIR} has to be made again, but a process runs from it: stop the server first, then rerun this script." >&2
+    exit 1
+  fi
+  echo "Making ${VENV_DIR} again on Debian's Python packages."
+  rm -rf "${VENV_DIR}"
 }
 
 install_python_dependencies() {
@@ -96,9 +178,49 @@ install_python_dependencies() {
   fi
 
   ensure_writable_directory "${VENV_DIR}" "Python virtualenv directory"
-  python3 -m venv "${VENV_DIR}"
+  replace_old_venv
+  python3 -m venv --system-site-packages "${VENV_DIR}"
   "${VENV_DIR}/bin/python" -m pip install --upgrade pip setuptools wheel
   "${VENV_DIR}/bin/pip" install -r "${REQUIREMENTS_FILE}"
+  check_python_libraries
+}
+
+check_python_libraries() {
+  local packaged
+  packaged="$(dpkg-query -W -f='${Package} ${Status}\n' 'python3-*' 2>/dev/null | awk '$NF == "installed" {print $1}' | tr '\n' ' ')"
+  PACKAGED="${packaged}" "${VENV_DIR}/bin/python" - <<'PY'
+import importlib.metadata
+import os
+import sys
+from pathlib import Path
+
+debian = Path("/usr/lib/python3/dist-packages")
+names = (
+    "cryptography", "fastapi", "httpx", "paramiko", "pydantic", "pymongo", "pyotp", "pypsrp", "pyvmomi", "qrcode",
+    "requests", "starlette", "uvicorn", "uvloop",
+)
+packaged = set(os.environ.get("PACKAGED", "").split())
+elsewhere = []
+for name in names:
+    try:
+        dist = importlib.metadata.distribution(name)
+    except importlib.metadata.PackageNotFoundError:
+        print(f"  {name:<13} missing")
+        elsewhere.append(name)
+        continue
+    where = Path(dist.locate_file("")).resolve()
+    print(f"  {name:<13} {dist.version:<12} {where}")
+    if where != debian and f"python3-{name}" in packaged:
+        elsewhere.append(name)
+if elsewhere:
+    print(
+        "These libraries do not come from Debian's python3-* packages, so the environment differs from the server "
+        f"package: {', '.join(elsewhere)}. A library in /usr/local was installed system-wide with pip and hides "
+        "Debian's: remove it there (sudo pip uninstall --break-system-packages <name>), then rerun this script.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
 }
 
 download_mongodb() {

@@ -30,7 +30,8 @@ section 4 for how to point the server at a build of it.
 
 Required host tools:
 
-- Linux shell environment
+- Debian 13 with root rights through `sudo`: the Python libraries are Debian's
+  `python3-*` packages, the ones the `altastor-backup-server` package installs
 - `python3`, `python3-venv`, and `pip`
 - Git
 - network reachability from this machine to your ESXi or vCenter endpoint
@@ -63,26 +64,46 @@ cd /path/to/backup-server
 ./scripts/check_deps.sh
 ```
 
-That script creates `.venv`, installs Python requirements from
-`python/requirements.txt`, and prepares a local MongoDB bundle under
-`tools/mongodb/`. It finishes by reporting where it found the disk tool, or
+That script installs, with apt, the Python libraries the `altastor-backup-server`
+package depends on (`python3-fastapi`, `python3-uvicorn` with `python3-uvloop`,
+`python3-pydantic`, `python3-pymongo`, `python3-pyvmomi` and the others), and
+creates `.venv` with `--system-site-packages`, so the server and the tests run on
+the versions customers get. `python/requirements.txt` names the same version
+ranges as the package: pip keeps Debian's libraries and adds only what is
+missing. A `.venv` made without Debian's libraries, or one in which a library
+from PyPI hides Debian's, is made again; stop a server that runs from it first,
+since the script refuses while a process uses it. The script ends with each
+library's version and where it comes from, and fails when one does not come
+from Debian, for example because `pip` installed it system-wide in
+`/usr/local/lib/python3.13/dist-packages`. It also prepares a local MongoDB
+bundle under `tools/mongodb/`, and reports where it found the disk tool, or
 that it found none.
 
-To sign in to Hyper-V hosts with Kerberos, add the modules it needs; they are
-compiled against the Kerberos library. Without them NTLM is used:
+Without Debian 13 or root rights, `pip install -r python/requirements.txt` in a
+virtual environment gives close versions from PyPI, but no `uvloop` and none of
+Debian's security fixes.
+
+`python3-pypsrp` and `python3-krb5` come from the AltaStor APT repository, as
+for the server package; the script installs them when that repository is
+configured. Without it `pypsrp` comes from PyPI in the same range, and Kerberos
+sign-in to Hyper-V hosts falls back to NTLM, unless the Kerberos module is
+installed into `.venv`, which compiles it against the Kerberos library:
 
 ```bash
 sudo apt install gcc python3-dev libkrb5-dev
-.venv/bin/python -m pip install 'pyspnego[kerberos]'
+.venv/bin/python -m pip install 'krb5>=0.9.0,<0.10'
 ```
 
 If the virtual environment already exists, this quick verification is enough:
 
 ```bash
 cd /path/to/backup-server
-.venv/bin/python -m pip show fastapi pymongo pyvmomi requests uvicorn
+.venv/bin/python -m pip show fastapi uvicorn pydantic pymongo pyvmomi | grep -E '^(Name|Version|Location)'
 test -x tools/mongodb/bin/mongod
 ```
+
+Each library should be at the version of its Debian package and in
+`/usr/lib/python3/dist-packages`.
 
 ## 4. Obtain the VDDK disk tool
 
