@@ -417,6 +417,11 @@ All notable changes to this project are documented in this file.
   the settings from before, and a change could overwrite what a run had just saved, such as its next start or an added
   encryption key. Both are kept now, a job disabled or deleted meanwhile stays so, and two changes of different
   settings at the same time are both saved.
+- Hyper-V: a backup did not record the VM's integration services, so a restore as a new VM turned on a service the
+  source had turned off, such as Time Synchronization on a domain controller, and left off one it had turned on. A
+  backup now records each service, and a restore, as a new VM or in place, sets it as recorded; the session lists the
+  services it changed and warns about one it could not set. Restore points made before keep the services of the
+  target VM.
 - Hyper-V: a generation 2 guest that boots through an entry of its UEFI variables naming a loader file, such as a
   Debian guest from the installer (`\EFI\debian\shimx64.efi`), did not boot after a restore as a new VM or as a
   replica when it had no fallback loader `\EFI\BOOT\BOOTX64.EFI`, and the session said nothing. The session now warns

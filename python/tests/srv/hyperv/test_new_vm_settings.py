@@ -153,6 +153,69 @@ class AdapterSettingsTests(unittest.TestCase):
                 self.assertRegex((SCRIPTS / name).read_text(encoding="utf-8"), r"[GS]et-AbrAdapterSettings")
 
 
+SERVICES = [
+    {"id": "2497F4DE-E9FA-4204-80E4-4B75C46419C0", "name": "Time Synchronization", "enabled": False},
+    {"id": "6C09BB55-D683-4DA0-8931-C9BF705F6480", "name": "Guest Service Interface", "enabled": True},
+]
+
+
+class IntegrationServiceTests(unittest.TestCase):
+    def _hardware_args(self, config: dict) -> dict:
+        node = _Node()
+        with patch.object(node, "_run_vm_script", return_value=[{"changed": []}]) as run:
+            node.set_vm_hardware("VM-1", config)
+        vm_id, name, args = run.call_args.args
+        self.assertEqual((vm_id, name), ("VM-1", "set_hardware.ps1"))
+        return args
+
+    def test_services_the_host_did_not_set_come_back_apart_from_the_changes(self) -> None:
+        node = _Node()
+        row = {
+            "changed": [{"setting": "integration service Heartbeat", "before": "off", "after": "on"}],
+            "services_not_set": [{"name": "Guest Service Interface", "enabled": True, "error": ""}],
+        }
+        with patch.object(node, "_run_vm_script", return_value=[row]):
+            changed, not_set = node.set_vm_hardware("VM-1", {**CONFIG, "integration_services": SERVICES})
+
+        self.assertEqual(changed, row["changed"])
+        self.assertEqual(not_set, row["services_not_set"])
+
+    def test_a_host_that_answers_nothing_changed_nothing(self) -> None:
+        node = _Node()
+        with patch.object(node, "_run_vm_script", return_value=[]):
+            self.assertEqual(node.set_vm_hardware("VM-1", CONFIG), ([], []))
+
+    def test_the_recorded_services_go_to_the_host_with_the_other_settings(self) -> None:
+        args = self._hardware_args({**CONFIG, "integration_services": SERVICES})
+
+        self.assertEqual(args["integration_services"], SERVICES)
+
+    def test_a_point_that_recorded_no_services_leaves_those_of_the_vm(self) -> None:
+        self.assertIsNone(self._hardware_args(CONFIG)["integration_services"])
+
+    def test_the_backup_records_each_service_by_its_id_name_and_state(self) -> None:
+        script = (SCRIPTS / "vm_config.ps1").read_text(encoding="utf-8")
+
+        self.assertIn("integration_services = @(Get-VMIntegrationService -VM $vm", script)
+        self.assertIn("id = [string]$_.Id -replace '^.*\\\\', ''; name = [string]$_.Name; enabled = [bool]$_.Enabled", script)
+
+    def test_the_restore_turns_each_service_on_or_off_and_reports_it(self) -> None:
+        script = (SCRIPTS / "set_hardware.ps1").read_text(encoding="utf-8")
+
+        self.assertIn("$service | Enable-VMIntegrationService", script)
+        self.assertIn("$service | Disable-VMIntegrationService", script)
+        toggle = script.index("Enable-VMIntegrationService")
+        self.assertLess(script.rindex("try {", 0, toggle), toggle)
+        self.assertIn("services_not_set = $notSet", script)
+        self.assertIn('$settings["integration service $($service.Name)"]', script)
+        self.assertEqual(
+            hyperv_restore._setting_change(
+                {"setting": "integration service Time Synchronization", "before": "on", "after": "off"}
+            ),
+            "integration service Time Synchronization (on -> off)",
+        )
+
+
 class RecordedMacTests(unittest.TestCase):
     def test_an_address_in_any_spelling_becomes_twelve_hex_digits(self) -> None:
         self.assertEqual(recorded_mac({"mac": "00-15-5d-5a-0f-01"}), "00155D5A0F01")
@@ -163,8 +226,9 @@ class RecordedMacTests(unittest.TestCase):
 
 
 class _Restored:
-    def __init__(self, changed=None, error: Exception | None = None) -> None:
+    def __init__(self, changed=None, error: Exception | None = None, not_set=None) -> None:
         self.changed = changed or []
+        self.not_set = not_set or []
         self.error = error
         self.hardware: list[tuple[str, dict]] = []
 
@@ -172,7 +236,7 @@ class _Restored:
         self.hardware.append((vm_id, config))
         if self.error:
             raise self.error
-        return self.changed
+        return self.changed, self.not_set
 
 
 class CompleteNewVmTests(unittest.TestCase):
@@ -202,8 +266,30 @@ class CompleteNewVmTests(unittest.TestCase):
         notes, warnings = self._complete(_Restored(error=HyperVError("Set-VMProcessor failed")), {"vm_id": "VM-1"})
 
         self.assertEqual(len(warnings), 1)
-        self.assertIn("not all of the backup's processor, memory and start settings could be set", warnings[0])
+        self.assertIn("not all of the backup's processor, memory, start settings and integration services could be set", warnings[0])
         self.assertEqual(notes[0][0], "warn")
+
+    def test_a_service_the_host_did_not_set_is_a_warning_and_the_rest_goes_on(self) -> None:
+        not_set = [
+            {"name": "Guest Service Interface", "enabled": True, "error": ""},
+            {"name": "Time Synchronization", "enabled": False, "error": "The operation failed."},
+        ]
+        changed = [{"setting": "checkpoint type", "before": "Production", "after": "Standard"}]
+
+        notes, warnings = self._complete(
+            _Restored(changed, not_set=not_set), {"vm_id": "VM-1", "version": "9.0", "version_kept": True}
+        )
+
+        self.assertEqual(notes[0], ("info", "restored set to the backup's checkpoint type (Production -> Standard)"))
+        self.assertEqual(
+            warnings,
+            [
+                "The backup's integration service Guest Service Interface (on) is not set on restored: "
+                "HV-01 has no such service",
+                "The integration service Time Synchronization of restored could not be turned off as the backup "
+                "recorded: The operation failed. Turn it off in the VM's settings",
+            ],
+        )
 
     def test_a_host_that_cannot_create_the_backup_version_says_so(self) -> None:
         _, warnings = self._complete(_Restored(), {"vm_id": "VM-1", "version": "12.0", "version_kept": False})

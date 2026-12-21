@@ -1860,7 +1860,7 @@ class HyperVNode(Hypervisor):
     def set_boot_disk(self, vm_name: str, slot: str, boot_order: List[Dict[str, Any]] | None = None) -> None:
         self._run_vm_script(vm_name, "set_boot.ps1", {"slot": slot, "boot_order": boot_order or []})
 
-    def set_vm_hardware(self, vm_name: str, config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def set_vm_hardware(self, vm_name: str, config: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         optional = (
             "cpu_reserve",
             "cpu_limit",
@@ -1873,6 +1873,7 @@ class HyperVNode(Hypervisor):
             "automatic_start_delay",
             "automatic_stop_action",
             "checkpoint_type",
+            "integration_services",
         )
         rows = self._run_vm_script(
             vm_name,
@@ -1886,7 +1887,10 @@ class HyperVNode(Hypervisor):
                 **{key: config.get(key) for key in optional},
             },
         )
-        return [dict(item) for item in ((rows[0] if rows else {}).get("changed") or []) if isinstance(item, dict)]
+        row = rows[0] if rows else {}
+        changed = [dict(item) for item in (row.get("changed") or []) if isinstance(item, dict)]
+        not_set = [dict(item) for item in (row.get("services_not_set") or []) if isinstance(item, dict)]
+        return changed, not_set
 
     def restore_vm_adapters(self, vm_name: str, adapters: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         rows = self._run_vm_script(vm_name, "restore_adapters.ps1", {"adapters": adapters})

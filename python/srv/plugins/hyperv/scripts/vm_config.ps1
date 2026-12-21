@@ -122,4 +122,7 @@ $dvdDrives = @(Get-VMDvdDrive -VM $vm | ForEach-Object {
     network_adapters = $adapters
     hard_drives = $hardDrives
     dvd_drives = $dvdDrives
+    integration_services = @(Get-VMIntegrationService -VM $vm | ForEach-Object {
+        [pscustomobject]@{ id = [string]$_.Id -replace '^.*\\', ''; name = [string]$_.Name; enabled = [bool]$_.Enabled }
+    })
 }

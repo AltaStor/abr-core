@@ -421,8 +421,10 @@ Per VM (`vm_config` in the manifest): generation, configuration version,
 processor count, startup/dynamic memory, firmware (BIOS/UEFI, Secure Boot and
 its template, boot order), TPM, network adapters (switch, MAC, VLAN with its
 trunk or private settings, and the settings below), the
-controller slot of every hard disk and DVD drive, automatic start/stop actions
-and notes; the reference point the backup left.
+controller slot of every hard disk and DVD drive, automatic start/stop actions,
+notes, and which integration services are on (Time Synchronization, Heartbeat,
+Key-Value Pair Exchange, Shutdown, VSS, Guest Service Interface); the reference
+point the backup left.
 
 Of each network adapter also: MAC address spoofing, DHCP guard, router
 advertisement guard, port mirroring, IEEE priority tagging, NIC teaming in the
@@ -466,10 +468,11 @@ adapters and DVD drives, each adapter on the virtual switch the network mapping
 names, and boots from the disk it booted from (see below for a guest that boots
 from a loader file). It also gets what an in-place
 restore sets back (below): the processor's reserve, limit and weight, nested
-virtualization, the memory weight, the automatic start and stop actions and the
-checkpoint type; the session lists what differed from a new VM's defaults, and
-a setting that cannot be set is a warning. The configuration version is kept
-when the host can create it, else the VM gets the host's default with a
+virtualization, the memory weight, the automatic start and stop actions, the
+checkpoint type and the integration services; the session lists what differed
+from a new VM's defaults, and a setting that cannot be set is a warning. The
+configuration version is kept when the host can create it, else the VM gets the
+host's default with a
 warning: a VM of a newer version does not run on nodes of an older Windows. A
 legacy adapter of a generation 1 VM is created as one. A DVD drive gets its
 media when the host has that file, else it stays empty with a warning. With
@@ -557,6 +560,10 @@ what it changed:
 - processor count, reserve, limit and weight, and nested virtualization;
 - memory, dynamic memory with its minimum, maximum and buffer, and memory weight;
 - notes, automatic start and stop actions, and checkpoint type;
+- the integration services: each is turned on or off as the backup recorded it,
+  so a VM that keeps its own time keeps Time Synchronization off; a service the
+  host does not have or does not let change stays as it is, and the session
+  warns and names it;
 - the boot order, when the VM booted from one of the restored disks (generation
   2) or always (generation 1);
 - the network adapters: an adapter of the backup that the VM no longer has is
