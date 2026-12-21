@@ -236,6 +236,8 @@ All notable changes to this project are documented in this file.
 
 - Hyper-V is supported on Windows Server 2022 and 2025. Nothing changes in the server, which does not check the
   version of a host. [doc/HyperVBackup.md](doc/HyperVBackup.md) names the versions.
+- The Hyper-V guide says that a backup is a VSS copy backup for the applications in the guest: it does not truncate
+  the logs of SQL Server and Exchange and does not disturb their own backups. It names ways to keep the logs in check.
 - Development runs on the Python libraries of the server package: `scripts/check_deps.sh` installs Debian 13's
   `python3-*` packages the package depends on (with `python3-pypsrp` and `python3-krb5` when the AltaStor APT
   repository is configured) and creates `.venv` with `--system-site-packages`, and `python/requirements.txt` names the

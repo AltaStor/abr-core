@@ -372,6 +372,42 @@ point leaves its reference point recorded, and the next backup of the VM
 removes it. If the checkpoint cannot be turned into a reference point, it is
 removed instead, and the next backup is a full one.
 
+## SQL Server, Exchange and their logs
+
+The backup of a running Windows VM is application-consistent: Hyper-V has
+the VSS writers in the guest, those of SQL Server and Exchange among them,
+bring their files into a consistent state before the checkpoint is taken.
+The writers see it as a **copy** backup, not as a full one:
+
+- **It does not truncate logs.** Exchange deletes its transaction logs only
+  after a full or incremental backup, and SQL Server truncates the log of
+  a database in the full or bulk-logged recovery model only after a log backup.
+  With ABR backups alone these logs grow until their disk is full.
+- **It does not disturb the application's own backups.** The log chain of
+  a SQL Server database and the base of its differential backups stay as they
+  are. That base cannot be an ABR backup, so the application's own tool still
+  needs full backups of its own.
+
+Keep the logs in check inside the guest, as you would without ABR:
+
+- with the application's own backups: log backups of the SQL Server databases,
+  and for Exchange full or incremental backups by a tool that supports it, such
+  as Windows Server Backup set to *VSS full Backup*. They also cover a restore
+  to a moment between two ABR backups;
+- or with the simple recovery model of SQL Server or the circular logging of
+  Exchange, where losing the changes since the last backup is acceptable.
+
+No setting turns ABR backups into full ones for the writers, and the registry
+value `BackupType` under `HKLM\SOFTWARE\Microsoft\Virtualization\VssRequestor`
+in the guest does not either. This is on purpose: Hyper-V tells the writers
+that the backup is complete a few seconds after the freeze, before ABR has read
+the disks. After a full backup an application would delete its logs at that
+moment, while no backup holds them yet.
+
+A crash-consistent backup (`--guest-consistency crash`, a VM that is not
+running, or the fallback when the guest cannot be quiesced) does not involve
+the writers at all, so it truncates no logs either.
+
 ## What a restore point holds
 
 Per VM (`vm_config` in the manifest): generation, configuration version,
