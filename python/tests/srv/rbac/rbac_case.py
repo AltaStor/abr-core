@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from python.srv.backup_server import app
 from python.srv.core.mongo_db_wrapper import AUDIT_RECORDS, CUSTOM_ROLES, JOBS, SESSIONS, USERS
 from python.srv.services import auth_service, rbac
+from python.tests.cheap_passwords import use_cheap_passwords
 
 ADMIN_PASSWORD = "Sup3rSecretPW"
 USER_PASSWORD = "RolePassw0rd!"
@@ -38,6 +39,7 @@ def reset_catalog() -> None:
 
 class RbacApiCase(unittest.TestCase):
     def setUp(self) -> None:
+        use_cheap_passwords(self)
         reset_catalog()
         env = patch.dict("os.environ", BOOTSTRAP_ENV)
         env.start()

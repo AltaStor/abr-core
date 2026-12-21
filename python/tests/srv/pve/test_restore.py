@@ -18,6 +18,7 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
 )
 from python.srv.core.s3_diagnosis import S3Reply
+from python.srv.core.storage_tool import MetadataNotFound
 from python.srv.core.task_executor import TaskStopRequested
 from python.srv.plugins.pve import pve_restore
 from python.srv.plugins.pve.node_helper import NodeHelperError, NodeHelperUnsupported
@@ -47,7 +48,7 @@ from python.srv.plugins.pve.pve_restore import (
     run_pve_restore,
 )
 from python.srv.plugins.pve.ssh import CommandResult
-from python.srv.services import backup_catalog, session_lock
+from python.srv.services import backup_catalog, session_lock, session_manifests
 from python.srv.services.engine import inventory_admin, restore_targets, vm_platforms
 from python.tests.srv.pve.fake_helper import FakeHelper
 
@@ -713,6 +714,9 @@ class SessionTests(unittest.TestCase):
         )
         self.enterContext(patch.object(pve_restore, "package_path", lambda: None))
         self.enterContext(patch.object(pve_restore.time, "sleep", lambda seconds: None))
+        # The points keep their manifests as manifest.json files, as sessions of 26.11 did, and the repository has no
+        # manifest.abrm. The disk tool is not asked: it would wait seconds for an S3 endpoint that does not exist.
+        self.enterContext(patch.object(session_manifests, "load_metadata", side_effect=MetadataNotFound("none")))
         self.enterContext(
             patch.object(
                 inventory_admin, "schedule_inventory_discovery", lambda inventory, force: self.rescans.append(inventory)

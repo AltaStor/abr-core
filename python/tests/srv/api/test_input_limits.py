@@ -33,6 +33,11 @@ from python.srv.services.engine import (
     server_time,
 )
 from python.srv.services.engine import inventory_admin as engine_inventory_admin
+from python.tests.cheap_passwords import set_up_module
+
+
+def setUpModule() -> None:
+    set_up_module()
 
 
 class _Api(unittest.TestCase):

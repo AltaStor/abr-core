@@ -17,7 +17,13 @@ from python.srv.core.mongo_db_wrapper import SESSIONS, USERS
 from python.srv.core.tls_bootstrap import ensure_self_signed_cert
 from python.srv.services import auth_service, tls_certificate_service
 from python.srv.services.engine import system_info
+from python.tests.cheap_passwords import set_up_module
 from python.tests.srv.tls.test_certificate_service import BOOTSTRAP_ENV, _key_pem, _Pki
+
+
+def setUpModule() -> None:
+    set_up_module()
+
 
 TLS_PATH = "/api/v1/system/tls-certificate"
 
