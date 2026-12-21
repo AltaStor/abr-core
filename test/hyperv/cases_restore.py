@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 #
-# Restores: in place over a damaged VM, stopped midway in place and as a new VM, a cluster role, a virtual TPM.
+# Restores: in place over a damaged VM, stopped midway in place and as a new VM, a cluster role, a virtual TPM, a guest
+# that boots from a loader file.
 
 import time
 
 from cases import case
-from lab import CheckFailed, session_failure, session_text
-from steps import backup, check_guest, new_vm_args, notes_of, restore_new, slow_storage, vm_with_job
+from lab import CheckFailed, LabError, session_failure, session_text
+from steps import backup, check_guest, new_vm_args, notes_of, restore_new, restored_vm, slow_storage, vm_with_job
 from testvm import FILES, remove_vms
 
 
@@ -156,3 +157,54 @@ def restore_tpm(lab):
         if "virtual TPM" not in session_text(restored):
             raise CheckFailed("the restore does not say that the TPM is a new one")
         return notes_of(first, restored)
+
+
+LOADER = "\\EFI\\debian\\shimx64.efi"
+FALLBACK = "\\EFI\\BOOT\\BOOTX64.EFI"
+
+
+@case(
+    "restore-loader-file",
+    "a generation 2 guest that boots from a loader file and has no fallback loader: its restore as a new VM boots, or "
+    "the session names the file and the fallback loader",
+    "restore",
+)
+def restore_loader_file(lab):
+    with vm_with_job(lab, "loader") as vm:
+        vm.guest(
+            "set -e; test -f /boot/efi/EFI/debian/shimx64.efi; "
+            "command -v efibootmgr >/dev/null || { apt-get update -qq && apt-get install -y -qq efibootmgr; }; "
+            "part=$(findmnt -no SOURCE /boot/efi); disk=/dev/$(lsblk -no PKNAME $part); "
+            "number=$(cat /sys/class/block/$(basename $part)/partition); "
+            f"efibootmgr -q -c -d $disk -p $number -L abr-e2e -l '{LOADER}'; "
+            "mv /boot/efi/EFI/BOOT /boot/efi/EFI/BOOT.away; sync"
+        )
+        vm.disconnect()
+        vm.shutdown()
+        vm.start()
+        vm.wait_guest()
+        first = vm.ps("$entry = @((Get-VMFirmware -VM $vm).BootOrder)[0]; '{0} {1}' -f $entry.BootType, $entry.FirmwarePath")
+        if not first or not first[0].startswith("File ") or not first[0].endswith(LOADER):
+            raise LabError(f"{vm.name} does not boot from {LOADER} first: {first}")
+        vm.write("a")
+        vm.remember("1")
+        full = backup(lab, vm, "full", "Full")
+        vm.restores += 1
+        name = f"{vm.name}-r{vm.restores}"
+        restored = lab.abr.restore(full["point_id"], *new_vm_args(lab, name, vm.host.name))
+        copy = restored_vm(lab, name, vm.host.name, type(vm))
+        copy.ps("Start-VM -VM $vm")
+        try:
+            copy.wait_guest(timeout=240)
+        except LabError:
+            booted = False
+        else:
+            booted = True
+            check_guest(lab, copy, vm.expected["1"], "loader file")
+        text = session_text(restored)
+        if not booted and (LOADER not in text or FALLBACK not in text):
+            raise CheckFailed(f"{name} does not boot, and the restore does not name {LOADER} and {FALLBACK}")
+        lab.log(f"  {name} {'boots' if booted else 'does not boot, and the restore says why'}")
+        copy.disconnect()
+        remove_vms(lab, name)
+        return notes_of(full, restored) + [{"restored_vm_boots": booted}]

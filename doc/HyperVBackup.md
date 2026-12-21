@@ -371,7 +371,8 @@ host: the disks go under `<volume>\Hyper-V\<new name>\Virtual Hard Disks`
 (at the root of a Cluster Shared Volume or share), the VM gets the backup's
 generation, configuration version, processors, memory, Secure Boot settings,
 adapters and DVD drives, each adapter on the virtual switch the network mapping
-names, and boots from the disk it booted from. It also gets what an in-place
+names, and boots from the disk it booted from (see below for a guest that boots
+from a loader file). It also gets what an in-place
 restore sets back (below): the processor's reserve, limit and weight, nested
 virtualization, the memory weight, the automatic start and stop actions and the
 checkpoint type; the session lists what differed from a new VM's defaults, and
@@ -383,6 +384,21 @@ media when the host has that file, else it stays empty with a warning. With
 `--preserve-mac` each adapter gets the MAC address the backup recorded as a
 static one; without it the adapters get new ones, since the source VM may still
 be on the network.
+
+A generation 2 guest can boot through an entry in the VM's UEFI variables that
+names a loader file, for example `\EFI\debian\shimx64.efi`, which the Debian
+installer sets up. A new VM starts with empty UEFI variables, so that entry is
+not brought back and the firmware looks only for the fallback loader
+`\EFI\BOOT\BOOTX64.EFI` on the EFI partition. A guest without that file does not
+boot (Hyper-V logs event 18603, "failed to boot an operating system"), and the
+session warns about it with the name of the file the source booted from. A
+replica is created the same way and gets the same warning. Windows Boot Manager
+needs none: Windows keeps the fallback loader beside it, and Debian's cloud
+images have one too. In a Debian guest,
+`grub-install --force-extra-removable` before the backup writes it; a restored
+VM that does not boot can be started from a Debian installation medium in
+rescue mode to reinstall GRUB to the removable media path. An in-place restore
+keeps the VM's own UEFI variables.
 
 On a node of a failover cluster the new VM becomes highly available, with a
 cluster role of its own, when the source VM was and the VM's configuration and
@@ -514,6 +530,7 @@ Lock validation. Credentials and encryption keys are never written to either.
 | `rejected the credentials for ...: the password is wrong` | The domain refused the account (also `has expired`, `is disabled or locked out`): set the password with `abr inventory edit --password` |
 | `abr-vhdx-tool is not installed on ...` | Install the `altastor-backup-vhdx-tools` package on the appliance, set `ALTASTOR_VHDX_TOOL_PATH`, or install the tool on the host at `ALTASTOR_HYPERV_TOOL_PATH` |
 | `needs an elevated (administrator) process` | The registered account is not a local administrator of that node |
+| `may not boot: its source booted from the loader file` | A warning of a restore as a new VM: the guest boots only with the fallback loader `\EFI\BOOT\BOOTX64.EFI` on its EFI partition (see *Recovery*) |
 | `is in the OffCritical state` | The host lost the VM's storage or configuration |
 | `is busy (MergingDisks)` | A checkpoint merge from an earlier operation is still running; retry later |
 | `Application-consistent checkpoint ... failed` | The guest's *Backup (volume shadow copy)* integration service or VSS writers |

@@ -86,6 +86,8 @@ ProgressCallback = Callable[[dict[str, object]], None] | None
 
 # The steps, in percent, in which a session is told how far the creation of a fixed disk is.
 ALLOCATION_REPORT_STEP = 25
+FALLBACK_LOADER = "\\EFI\\BOOT\\BOOTX64.EFI"
+WINDOWS_LOADER = "\\EFI\\MICROSOFT\\BOOT\\BOOTMGFW.EFI"
 _THIN_REQUESTS = {"thin", "dynamic", "thin-provisioned", "thin_provisioned"}
 _THICK_REQUESTS = {"thick", "fixed", "thick_eager", "eager-zeroed", "thick_lazy", "eagerzeroedthick", "lazyzeroedthick"}
 
@@ -919,6 +921,10 @@ def run_hyperv_restore(
                 for item in plan:
                     node.attach_existing_disk(created_vm_id, item["path"], item["slot"])
                 node.set_boot_disk(created_vm_id, boot_slot, vm_config.get("boot_order") or [])
+                loader_warning = _loader_file_warning(vm_config, target_vm_name)
+                if loader_warning:
+                    _warn(progress_callback, "configure", 87, loader_warning)
+                    warnings.append(loader_warning)
             else:
                 _emit(
                     progress_callback,
@@ -1429,6 +1435,22 @@ def _restore_adapters(
 
 def _first_boot_entry(config: dict[str, Any]) -> dict[str, Any]:
     return next((entry for entry in config.get("boot_order") or [] if isinstance(entry, dict)), {})
+
+
+def _loader_file_warning(vm_config: dict[str, Any], vm_name: str) -> str | None:
+    first = _first_boot_entry(vm_config)
+    if first.get("boot_type") != "File":
+        return None
+    path = str(first.get("device") or "")
+    start = path.upper().find("\\EFI\\")
+    loader = path[start:] if start >= 0 else path
+    if loader.upper() in (FALLBACK_LOADER, WINDOWS_LOADER):
+        return None
+    return (
+        f"{vm_name} may not boot: its source booted from the loader file {loader or 'named in its UEFI variables'} "
+        "through an entry in its UEFI variables, which a new VM made from the backup does not get. It boots only if the "
+        f"guest has the fallback loader {FALLBACK_LOADER} on its EFI partition; see the Hyper-V guide"
+    )
 
 
 def _boot_entry_text(entry: dict[str, Any]) -> str:

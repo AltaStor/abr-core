@@ -312,6 +312,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Hyper-V: a generation 2 guest that boots through an entry of its UEFI variables naming a loader file, such as a
+  Debian guest from the installer (`\EFI\debian\shimx64.efi`), did not boot after a restore as a new VM or as a
+  replica when it had no fallback loader `\EFI\BOOT\BOOTX64.EFI`, and the session said nothing. The session now warns
+  and names the file; the Hyper-V guide describes the case and how to give the guest a fallback loader.
 - Job retention: when the storage refused part of an expired restore point's data (a file in a local repository the
   server cannot delete, a disk an S3 repository refuses), the point went back to available although its other disks
   were already gone, so it was offered for restore and the restore failed. It now stays marked for deletion, as after
