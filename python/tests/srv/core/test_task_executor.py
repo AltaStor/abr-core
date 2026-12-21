@@ -22,8 +22,9 @@ try:
     from python.srv.core.subprocess_util import DataPathStalled, ProcessCancelled
     from python.srv.core.task_executor import TaskStopRequested, run_task
     from python.srv.plugins.vcenter.vcenter_disk_types import VddkDiskType
-    # Loads the server's modules before a test puts a fake vCenter module in their place
+    # Loads the server's modules before a test puts a fake vCenter module in their place, also those run_task loads
     from python.srv.services import backup_catalog  # noqa: F401
+    from python.srv.services.engine import replica_update  # noqa: F401
     from python.srv.plugins.vcenter.vcenter_backup import (
         _accumulate_tool_sizes,
         _compression_ratio,
@@ -40,8 +41,9 @@ except ModuleNotFoundError:
     from python.srv.core.subprocess_util import DataPathStalled, ProcessCancelled
     from python.srv.core.task_executor import TaskStopRequested, run_task
     from python.srv.plugins.vcenter.vcenter_disk_types import VddkDiskType
-    # Loads the server's modules before a test puts a fake vCenter module in their place
+    # Loads the server's modules before a test puts a fake vCenter module in their place, also those run_task loads
     from python.srv.services import backup_catalog  # noqa: F401
+    from python.srv.services.engine import replica_update  # noqa: F401
     from python.srv.plugins.vcenter.vcenter_backup import (
         _accumulate_tool_sizes,
         _compression_ratio,
