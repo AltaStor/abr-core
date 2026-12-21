@@ -32,6 +32,12 @@ from python.srv.services import audit_service, auth_service, two_factor
 from python.srv.services.api_errors import ApiError
 
 from .test_auth import AuthApiTestCase
+from python.tests.cheap_passwords import set_up_module
+
+
+def setUpModule() -> None:
+    set_up_module()
+
 
 ADMIN_PASSWORD = "Sup3rSecretPW"
 OPERATOR_PASSWORD = "OperatorPass1"

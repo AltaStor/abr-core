@@ -26,6 +26,12 @@ from python.srv.backup_server import app
 from python.srv.core import mongo_db_wrapper
 from python.srv.core.mongo_db_wrapper import REPOSITORIES, SESSIONS, USERS, session_key
 from python.srv.services import auth_service
+from python.tests.cheap_passwords import set_up_module
+
+
+def setUpModule() -> None:
+    set_up_module()
+
 
 BOOTSTRAP_ENV = {
     "ABR_BOOTSTRAP_ADMIN_USER": "admin",

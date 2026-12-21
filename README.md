@@ -93,6 +93,13 @@ One area only, for example the S3 tests:
 .venv/bin/python -m unittest discover -s python/tests/srv/s3 -t . -p 'test_*.py'
 ```
 
+The same tests in a few processes at once, one folder per process, end with the failures of all of them and take a
+fraction of the time. `--jobs` sets how many folders run at once, four by default:
+
+```bash
+.venv/bin/python scripts/run_tests.py
+```
+
 The suite is self-contained: it mocks the data mover and runs without MongoDB,
 VDDK, or a vCenter or Hyper-V endpoint.
 

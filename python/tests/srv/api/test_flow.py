@@ -35,7 +35,12 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
 )
 from python.srv.services.engine import inventory_admin, point_records
+from python.tests.cheap_passwords import set_up_module
 from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
+
+
+def setUpModule() -> None:
+    set_up_module()
 
 
 class BackupServerApiFlowTests(unittest.TestCase):

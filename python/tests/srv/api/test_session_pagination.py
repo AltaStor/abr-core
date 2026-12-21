@@ -34,6 +34,12 @@ from python.srv.api.auth_guard import require_session
 from python.srv.backup_server import app
 from python.srv.core.mongo_db_wrapper import TASKS
 from python.srv.services.engine import constants, session_records
+from python.tests.cheap_passwords import set_up_module
+
+
+def setUpModule() -> None:
+    set_up_module()
+
 
 SESSION_COUNT = 25
 

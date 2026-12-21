@@ -39,6 +39,12 @@ from python.srv.core.secure_archive import (
     decrypt_payload,
     encrypt_payload,
 )
+from python.tests.cheap_passwords import set_up_module
+
+
+def setUpModule() -> None:
+    set_up_module()
+
 
 PASSWORD = "correct horse battery staple"
 

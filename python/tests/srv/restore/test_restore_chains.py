@@ -10,7 +10,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS
-from python.srv.services import restore_chains
+from python.srv.core.storage_tool import MetadataNotFound
+from python.srv.services import restore_chains, session_manifests
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import encryption_keys
 from python.srv.services.engine import encryption_keys as engine_encryption_keys
@@ -90,6 +91,9 @@ class CatalogTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.addCleanup(BACKUPS.clear)
+        # The points keep their manifests as manifest.json files, as sessions of 26.11 did, and the repository has no
+        # manifest.abrm. The disk tool is not asked: it would wait seconds for an S3 endpoint that does not exist.
+        self.enterContext(patch.object(session_manifests, "load_metadata", side_effect=MetadataNotFound("none")))
 
     def point(
         self,
