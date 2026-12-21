@@ -1219,8 +1219,12 @@ class JobCommands:
                 notes.append(f"Object Lock until {last}")
             if chain.get("kept_min_fulls"):
                 notes.append(f"{len(chain['kept_min_fulls'])} expired kept as the newest full(s)")
-            if chain.get("failed"):
-                notes.append("could not remove " + ", ".join(chain["failed"]))
+            pending = chain.get("pending_deletion") or []
+            if pending:
+                notes.append("could not remove " + ", ".join(pending) + ": marked for deletion, the server tries again")
+            others = [point_id for point_id in chain.get("failed") or [] if point_id not in pending]
+            if others:
+                notes.append("could not remove " + ", ".join(others))
             rows.append(
                 {
                     "vm": chain.get("vm_name") or chain.get("vm_id"),
@@ -1290,12 +1294,26 @@ class JobCommands:
             )
             if not dry_run:
                 return INVALID_STATE
-        if int(summary.get("failed") or 0):
-            print(
-                f"Error: {int(summary.get('failed'))} expired restore point(s) could not be removed and are kept "
-                "for the next pass; see the server log for the storage error.",
-                file=sys.stderr,
+        failed = int(summary.get("failed") or 0)
+        if failed:
+            pending = sum(
+                len(chain.get("pending_deletion") or [])
+                for chain in (result.get("chains") if isinstance(result, dict) else None) or []
+                if isinstance(chain, dict)
             )
+            if pending:
+                print(
+                    f"Error: the storage refused to delete {pending} expired restore point(s): they stay marked for "
+                    "deletion and cannot be restored, and the server deletes them once the storage allows; see the "
+                    "server log for the storage error.",
+                    file=sys.stderr,
+                )
+            if failed > pending:
+                print(
+                    f"Error: {failed - pending} expired restore point(s) could not be removed and are kept for the "
+                    "next pass; see the server log for the storage error.",
+                    file=sys.stderr,
+                )
             return GENERAL_ERROR
         return 0
 

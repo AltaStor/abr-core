@@ -2308,6 +2308,7 @@ class RetentionChainDTO(_LenientModel):
     removed: DocStrArray = None
     held: list[RetentionHoldDTO] | DocObjectArray = None
     failed: DocStrArray = None
+    pending_deletion: DocStrArray = None
     kept_for_chain: DocStrArray = None
     kept_min_fulls: DocStrArray = None
     skipped_reason: DocStrOrNull = None

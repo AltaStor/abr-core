@@ -265,6 +265,7 @@ def new_retention_report(job: dict[str, Any], vm_id: str, repository_id: str | N
         "failed": [],
         "kept_for_chain": [],
         "kept_min_fulls": [],
+        "pending_deletion": [],
         "skipped_reason": None,
         "clock_blocked": None,
     }
@@ -439,7 +440,8 @@ def apply_retention_to_chain(
                 report["removed"].append(point_id)
                 continue
             chain_deletion._mark_for_deletion([point_id])
-            if point_storage._delete_backup_artifacts_from_point(point):
+            removal = point_storage._delete_backup_artifacts_from_point(point)
+            if removal:
                 delete_backup(point["id"])
                 removed_points.append(point)
                 _RETENTION_LOCK_REPORTED.discard(point_id)
@@ -467,16 +469,19 @@ def apply_retention_to_chain(
                     vm_id,
                     repository_id,
                 )
-                failures.append(
-                    {
-                        "point_id": point_id,
-                        "job_id": str(job.get("id") or ""),
-                        "vm_id": vm_id,
-                        "repository_id": repository_id,
-                    }
-                )
+                failure = {
+                    "point_id": point_id,
+                    "job_id": str(job.get("id") or ""),
+                    "vm_id": vm_id,
+                    "repository_id": repository_id,
+                }
                 report["failed"].append(point_id)
-                chain_deletion._unmark_for_deletion(point)
+                if isinstance(removal, point_storage.StorageRefusal):
+                    failure["refusal"] = chain_deletion._refusal_cause(point, removal.reason)
+                    report["pending_deletion"].append(point_id)
+                else:
+                    chain_deletion._unmark_for_deletion(point)
+                failures.append(failure)
                 keep(point)
                 blocked = True
         for point in segment:

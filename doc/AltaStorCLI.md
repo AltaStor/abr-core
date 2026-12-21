@@ -969,7 +969,7 @@ Notes:
 • With --retention-min-fulls N the newest N full backups of each chain and their incrementals are kept whatever their age; the table's NOTE says how many expired points stayed for that reason. 
 • Every removed restore point is written to the server log with its creation date, the cutoff and the server time it was measured against. 
 • In a local or SMB repository, the VM folder and the job folder a removed restore point leaves empty go with it, up to the repository's own folder, which stays; a folder named after the VM that an older server's chain used goes once its last session is gone. 
-• The table lists each chain (VM and repository) with its points, what was (or would be) removed, what is held, and why. --output json returns the API's full report. The command exits 1 when an expired point could not be removed; it stays in the catalog for the next pass. 
+• The table lists each chain (VM and repository) with its points, what was (or would be) removed, what is held, and why. --output json returns the API's full report. The command exits 1 when an expired point could not be removed; it stays in the catalog for the next pass. When the storage refuses part of its data (see Storage that refuses the delete under abr backup delete), part of it may already be gone: the point stays marked for deletion (status deleting) and cannot be restored, the server tries again every BACKUPSERVER_DELETE_RETRY_SECONDS and removes it once the storage accepts, and the older points it needs stay available until a later pass removes them as usual. The NOTE and the JSON report (pending_deletion) name it, and so does a warning in the backup session when retention runs after a backup. 
 
 abr job delete 
 

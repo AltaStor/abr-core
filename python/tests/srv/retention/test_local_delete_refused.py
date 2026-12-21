@@ -15,7 +15,14 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
 from python.srv.core.storage_tool import StorageToolError
-from python.srv.services.engine import chain_deletion, chain_retention, point_records, point_storage
+from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    chain_deletion,
+    chain_retention,
+    point_records,
+    point_storage,
+    restore_start,
+)
 
 SESSION = "job-1/vm-1/20260101T000000"
 FILES = ["01-disk.vmdk.abrd", "01-disk.vmdk.abri", "02-disk.vmdk.abrd", "02-disk.vmdk.abri", "manifest.abrm"]
@@ -143,16 +150,103 @@ class LocalDeleteRefusedTests(unittest.TestCase):
         self.assertEqual(BACKUPS["full-1"]["status"], "deleting")
         self.assertEqual(self._files(), FILES)
 
+    def _retain(self) -> tuple[list[dict], dict]:
+        job = {"id": "job-1", "name": "job", "repository_id": "repo-1", "retention_days": 1}
+        report = chain_retention.new_retention_report(job, "vm-1", "repo-1")
+        with self.assertLogs("python.srv.services.engine", "ERROR"):
+            failures = chain_retention.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1", report=report)
+        return failures, report
+
     def test_retention_leaves_a_point_whole_when_its_index_cannot_be_deleted(self) -> None:
         self.held = {"01-disk.vmdk.abri"}
-        job = {"id": "job-1", "name": "job", "repository_id": "repo-1", "retention_days": 1}
 
-        with self.assertLogs("python.srv.services.engine", "ERROR"):
-            failures = chain_retention.apply_retention_to_chain(job, vm_id="vm-1", repository_id="repo-1")
+        failures, report = self._retain()
 
         self.assertEqual([failure["point_id"] for failure in failures], ["full-1"])
+        self.assertEqual(BACKUPS["full-1"]["status"], "deleting")
+        self.assertEqual(self._files(), FILES)
+        self.assertEqual(report["pending_deletion"], ["full-1"])
+
+    def test_retention_keeps_a_point_that_lost_part_of_its_data_marked_for_deletion(self) -> None:
+        for held, left in (
+            ("02-disk.vmdk.abri", ["02-disk.vmdk.abrd", "02-disk.vmdk.abri", "manifest.abrm"]),
+            ("01-disk.vmdk.abrd", ["01-disk.vmdk.abrd"]),
+            ("manifest.abrm", ["manifest.abrm"]),
+        ):
+            with self.subTest(held=held):
+                self.setUp()
+                self.held = {held}
+
+                failures, report = self._retain()
+
+                self.assertEqual(self._files(), left)
+                self.assertEqual(BACKUPS["full-1"]["status"], "deleting")
+                self.assertTrue(BACKUPS["full-1"]["deletion_requested_at"])
+                self.assertIn("Operation not permitted", failures[0]["refusal"])
+                self.assertEqual((report["failed"], report["pending_deletion"]), (["full-1"], ["full-1"]))
+                with self.assertRaises(ApiError) as refused:
+                    restore_start.ensure_restore_point_available(BACKUPS["full-1"])
+                self.assertEqual(refused.exception.status_code, 409)
+
+                self.held.clear()
+                self.assertEqual(chain_deletion.retry_pending_deletions(), 1)
+                self.assertNotIn("full-1", BACKUPS)
+                self.assertFalse(self.folder.exists())
+
+    def test_the_points_retention_keeps_for_a_refused_one_stay_available(self) -> None:
+        incremental_folder = self.folder.parent / "20260102T000000"
+        incremental_folder.mkdir()
+        for name in FILES:
+            (incremental_folder / name).write_text("data", encoding="utf-8")
+        BACKUPS["incr-1"] = {
+            **BACKUPS["full-1"],
+            "id": "incr-1",
+            "full_backup": False,
+            "execution_type": "Incremental",
+            "parent_point_id": "full-1",
+            "created_at": "2026-01-02T00:00:00+00:00",
+            "artifact": {
+                "backup_root": str(incremental_folder),
+                "session": "job-1/vm-1/20260102T000000",
+                "disks": [
+                    {"abr_path": str(incremental_folder), "abr_backup_name": name}
+                    for name in ("01-disk.vmdk", "02-disk.vmdk")
+                ],
+            },
+        }
+        self.held = {"02-disk.vmdk.abri"}
+
+        _failures, report = self._retain()
+
+        self.assertEqual(BACKUPS["incr-1"]["status"], "deleting")
         self.assertEqual(BACKUPS["full-1"]["status"], "available")
         self.assertEqual(self._files(), FILES)
+        self.assertEqual(report["kept_for_chain"], ["full-1"])
+        restore_start.ensure_restore_point_available(BACKUPS["full-1"])
+
+    def test_a_point_retention_could_not_remove_for_another_reason_goes_back_to_its_status(self) -> None:
+        with patch.object(point_storage, "_delete_backup_artifacts_from_point", return_value=False):
+            failures, report = self._retain()
+
+        self.assertEqual(BACKUPS["full-1"]["status"], "available")
+        self.assertNotIn("refusal", failures[0])
+        self.assertEqual((report["failed"], report["pending_deletion"]), (["full-1"], []))
+
+    def test_an_s3_repository_that_refuses_a_later_disk_keeps_the_point_marked_for_deletion(self) -> None:
+        REPOSITORIES["repo-1"] = {
+            "id": "repo-1",
+            "name": "S3",
+            "type": "s3",
+            "path": "s3://bucket/prefix",
+            "metadata": {"endpoint": "http://s3.example.test:9000", "bucket": "bucket", "region": "us-east-1"},
+        }
+        self.held = {"02-disk.vmdk.abri"}
+
+        failures, _report = self._retain()
+
+        self.assertNotIn("01-disk.vmdk.abri", self._files())
+        self.assertEqual(BACKUPS["full-1"]["status"], "deleting")
+        self.assertTrue(failures[0]["refusal"])
 
     def test_a_folder_that_another_removal_took_first_counts_as_deleted(self) -> None:
         def taken(folder) -> None:

@@ -312,6 +312,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Job retention: when the storage refused part of an expired restore point's data (a file in a local repository the
+  server cannot delete, a disk an S3 repository refuses), the point went back to available although its other disks
+  were already gone, so it was offered for restore and the restore failed. It now stays marked for deletion, as after
+  `abr backup delete`, and the server deletes it once the storage accepts. The older points it needs stay available.
 - When a file of a restore point in a local repository could not be deleted, because of an immutable flag, missing
   permissions or a file system error, `abr backup delete` deleted the other files of the point, took it out of the
   catalog and spoke of files outside the repository's storage root. The delete now fails with the file or folder and
