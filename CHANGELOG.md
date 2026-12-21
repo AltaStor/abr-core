@@ -549,6 +549,11 @@ All notable changes to this project are documented in this file.
   now read from where the checkpoint has it when its turn comes, and the end of the backup waits for the move, for up to
   `ALTASTOR_HYPERV_MOVE_WAIT_SECONDS` (3600). The old files of the disks that were being read stay behind, since Hyper-V
   cannot delete an open file. The session said nothing of them and now names them in the warning `old_disk_files_left`.
+- Hyper-V: a host with the Desktop Experience refuses a local administrator other than the built-in Administrator until
+  its registry value `LocalAccountTokenFilterPolicy` is 1, and the server reported it as wrong credentials alone. The
+  message now names the value for an account that may be a local one, and the Hyper-V guide describes it. An account
+  that gets in without administrator rights, such as a member of Remote Management Users, is now refused with that reason
+  when the inventory is added; it used to fail with "Access denied".
 - Hyper-V: a backup took its recovery checkpoint without looking at the free space of the volumes that hold the VM's
   disks. A running VM writes beside its disks while the checkpoint is held, and a volume that fills stops every VM on
   it. The backup of a running VM now reads the free space of those volumes first: below

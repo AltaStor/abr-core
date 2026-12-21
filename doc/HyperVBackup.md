@@ -62,9 +62,34 @@ the appliance, each host must have the tool installed at
 | --- | --- | --- |
 | Every Hyper-V host (every node of a cluster) | Windows Server 2022 or 2025 | The supported versions. The server does not check the version, so an older host is not refused, but it is not supported |
 | Every Hyper-V host (every node of a cluster) | WinRM over HTTPS, TCP 5986 (or HTTP, TCP 5985, when the inventory is set to HTTP) | Inventory, checkpoints, VM configuration, running abr-vhdx-tool, building and changing VMs on restore |
-| The registered account | Local administrator on every node | Hyper-V WMI, and the elevated token abr-vhdx-tool needs to attach virtual disks |
+| The registered account | Local administrator on every node, best a domain account (see *The account* below) | Hyper-V WMI, and the elevated token abr-vhdx-tool needs to attach virtual disks |
 | The repository | **S3** (or S3-compatible), reachable from every host and from the backup server; or an **SMB** repository, a share every host reaches and the appliance mounts (see below) | The host writes and reads the disks; the server keeps the manifests, merges chains, applies retention and verifies. Both have to reach the same storage |
 | The VM | Configuration version 8.0 or later for incremental backups | Resilient change tracking (RCT) starts with version 8.0; older VMs get a full backup every time |
+
+### The account
+
+Register the inventory with a domain account that is a local administrator of
+every node. For a standalone host a local account will do as well.
+
+Windows filters the rights of local accounts that sign in over the network:
+only the built-in Administrator keeps the administrator rights. A host with the
+Desktop Experience then refuses any other local administrator over WinRM, in
+the same way as a wrong password. To use such an account, set this value on the
+host; it counts from the next sign-in, without a restart:
+
+```powershell
+Set-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System LocalAccountTokenFilterPolicy 1 -Type DWord
+```
+
+The value lifts the filter for every local administrator of the host, not only
+for the registered account: anyone who has the password of one of them can then
+administer the host over the network. A domain account needs no such change.
+The built-in Administrator needs it only on a host whose security policy turns
+on *Admin Approval Mode for the Built-in Administrator account*.
+
+The server checks the rights of the account each time it signs in. An account
+that gets in without administrator rights, as a member of *Remote Management
+Users* does, is refused when the inventory is added.
 
 ### WinRM: HTTPS by default
 
@@ -550,8 +575,9 @@ Lock validation. Credentials and encryption keys are never written to either.
 | `the port answers without TLS` | The port is an HTTP listener: give the HTTPS listener's port, or set the inventory to HTTP |
 | `The TLS certificate of Hyper-V host ... was not trusted` | Give the host a certificate the server trusts, or accept it with `--insecure` (*Skip TLS verification*) |
 | `Could not sign in to Hyper-V host ... with Kerberos` (server log) | The reason that follows: the server reaches no domain controller on port 88, its clock is off, or the domain does not know the host's name. NTLM is used meanwhile |
-| `rejected the credentials for ...: Failed to authenticate the user ... with ntlm` | The host refused a sign-in with NTLM: the username or the password is wrong, or the account may not use NTLM (it is in *Protected Users*, or the domain has NTLM switched off) while Kerberos could not be used for this connection. See *Signing in* above for what Kerberos needs |
+| `rejected the credentials for ...: Failed to authenticate the user ... with ntlm` | The host refused a sign-in with NTLM: the username or the password is wrong, or it is a local account whose rights Windows filters (see *The account* above), or the account may not use NTLM (it is in *Protected Users*, or the domain has NTLM switched off) while Kerberos could not be used for this connection. See *Signing in* above for what Kerberos needs |
 | `rejected the credentials for ...: the password is wrong` | The domain refused the account (also `has expired`, `is disabled or locked out`): set the password with `abr inventory edit --password` |
+| `may sign in to ... but lacks the rights this needs` | The account is not a local administrator of that host, or it is a local account whose rights Windows filters. See *The account* above |
 | `abr-vhdx-tool is not installed on ...` | Install the `altastor-backup-vhdx-tools` package on the appliance, set `ALTASTOR_VHDX_TOOL_PATH`, or install the tool on the host at `ALTASTOR_HYPERV_TOOL_PATH` |
 | `needs an elevated (administrator) process` | The registered account is not a local administrator of that node |
 | `may not boot: its source booted from the loader file` | A warning of a restore as a new VM: the guest boots only with the fallback loader `\EFI\BOOT\BOOTX64.EFI` on its EFI partition (see *Recovery*) |

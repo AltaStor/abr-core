@@ -65,6 +65,11 @@ SCRIPT_LIBRARIES = {
     name: ("adapter_settings.ps1",) for name in ("vm_config.ps1", "create_vm.ps1", "restore_adapters.ps1")
 }
 NOTICE_NAMES_SHOWN = 5
+FILTERED_RIGHTS_REASON = (
+    "Windows takes the administrator rights from a local account that signs in over the network, except the built-in "
+    "Administrator, until the registry value LocalAccountTokenFilterPolicy is 1 on the host. Set it, or use a domain "
+    "account that is a local administrator of the host"
+)
 _LOGGED_CONNECTIONS: set[tuple[str, int, str, str, str]] = set()
 _LOGGED_CONNECTIONS_LOCK = threading.Lock()
 
@@ -182,6 +187,18 @@ def _ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _json_command(script: str, depth: int = 6) -> str:
+    return f"@({script}) | ConvertTo-Json -Depth {depth} -Compress"
+
+
+def _json_rows(text: str) -> List[Dict[str, Any]]:
+    """The objects a command of _json_command printed."""
+    parsed = json.loads(text) if text.strip() else []
+    if isinstance(parsed, dict):
+        return [parsed]
+    return [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
+
+
 @functools.lru_cache(maxsize=None)
 def load_script(name: str) -> str:
     path = SCRIPT_DIR / name
@@ -213,6 +230,16 @@ def _is_auth_failure(exc: BaseException) -> bool:
 def _is_permission_failure(exc: BaseException) -> bool:
     text = str(exc).lower()
     return "access is denied" in text or "accessdenied" in text or "403" in text
+
+
+def _may_have_filtered_rights(account: str, kerberos_names: Dict[str, Any]) -> bool:
+    """Whether a refused account may be a local one whose rights Windows filters.
+
+    A name alone does not always tell: what stands before the backslash may be the domain or the host.
+    """
+    domain, _, name = account.rpartition("\\")
+    in_a_domain = "@" in account or "." in domain.strip(".") or bool(kerberos.principal_of(account, kerberos_names))
+    return not in_a_domain and name.lower() != "administrator"
 
 
 def _is_certificate_failure(exc: BaseException) -> bool:
@@ -781,9 +808,27 @@ class HyperVNode(Hypervisor):
         if client is not None:
             return client, "Kerberos"
         client = self._build_client(host, port, protocol)
-        client.execute_ps("$env:COMPUTERNAME")
+        self._require_administrator(client, host)
         keep_signed_in(client)
         return client, "NTLM"
+
+    def _require_administrator(self, client: Any, host: str) -> None:
+        """Run the first command of a connection, which signs it in, and refuse an account without administrator rights.
+
+        Such an account gets in when it is a member of Remote Management Users, and everything else would then fail with
+        a bare "Access denied". An answer that does not say what the account is changes nothing.
+        """
+        out, _, _ = client.execute_ps(_json_command(load_script("sign_in.ps1")))
+        try:
+            rows = _json_rows(out)
+        except ValueError:
+            rows = []
+        answer = rows[0] if rows else {}
+        if answer.get("administrator") is not False:
+            return
+        if answer.get("filtered"):
+            raise HyperVPermissionError(host, self.user, FILTERED_RIGHTS_REASON)
+        raise HyperVPermissionError(host, self.user, "the account is not a local administrator of the host")
 
     def _sign_in_with_kerberos(self, host: str, port: int, protocol: str) -> Any:
         principal = kerberos.principal_of(self.user, self.kerberos_names)
@@ -796,7 +841,7 @@ class HyperVNode(Hypervisor):
         for name in names:
             client = self._build_client(host, port, protocol, principal=principal, dns_name=name)
             try:
-                client.execute_ps("$env:COMPUTERNAME")
+                self._require_administrator(client, host)
                 keep_signed_in(client, kerberos.SIGN_IN_AGAIN_SECONDS)
                 return client
             except Exception as exc:
@@ -836,7 +881,7 @@ class HyperVNode(Hypervisor):
         for port, protocol in reachable:
             try:
                 client, signed_in_with = self._sign_in(host, port, protocol)
-            except HyperVAuthError as exc:
+            except (HyperVAuthError, HyperVPermissionError) as exc:
                 logger.warning("%s", exc)
                 raise
             except StoredCredentialUnreadable:
@@ -844,6 +889,8 @@ class HyperVNode(Hypervisor):
             except Exception as exc:
                 reason = first_line(exc)
                 if _is_auth_failure(exc):
+                    if _may_have_filtered_rights(self.user, self.kerberos_names):
+                        reason += f". If the password is right and this is a local account: {FILTERED_RIGHTS_REASON}"
                     logger.warning(
                         "Hyper-V host %s rejected the credentials of %s on WinRM port %d: %s",
                         host,
@@ -938,15 +985,7 @@ class HyperVNode(Hypervisor):
         return out
 
     def _run_json(self, script: str, node: str | None = None, depth: int = 6) -> List[Dict[str, Any]]:
-        text = self._run(f"@({script}) | ConvertTo-Json -Depth {depth} -Compress", node).strip()
-        if not text:
-            return []
-
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return [parsed]
-
-        return [item for item in parsed if isinstance(item, dict)]
+        return _json_rows(self._run(_json_command(script, depth), node))
 
     def _discover_cluster(self) -> None:
         rows = self._run_json(load_script("cluster.ps1"))
