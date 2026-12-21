@@ -25,6 +25,7 @@ from ..parsing.secret_arguments import (
 )
 from ..progress_watch import run_with_elapsed_indicator
 from .base import CommandDependencies
+from .system_commands import FROM_SERVER_HELP, server_label
 
 IMMUTABILITY_MODES = ("none", "governance", "compliance")
 # The password of a configuration backup, as abr system import takes it
@@ -264,8 +265,8 @@ def _print_rebuild_report(report: dict) -> None:
     config = report.get("config_backup") or {}
     if config.get("used"):
         print(
-            f"Configuration backup: the {config.get('copy')} one of {config.get('created_at')} by server "
-            f"{config.get('server_id')} gave {config.get('points', 0)} restore point(s)"
+            f"Configuration backup: {config.get('name')} by server "
+            f"{server_label({**config, 'this_server': False})} gave {config.get('points', 0)} restore point(s)"
         )
     elif config.get("hint"):
         print(f"Note: {config['hint']}; run again with --use-config-backup")
@@ -353,7 +354,9 @@ def _job_definition_text(job: dict, inventories: dict, repositories: dict) -> st
             f"the newest {settings.get('keep') or '-'} kept"
         )
     if job.get("job_type") == "config-backup":
-        return f"the server's catalog to {names((job.get('config_backup') or {}).get('repository_ids') or [])}"
+        settings = job.get("config_backup") or {}
+        kept = f", the newest {settings['keep']} kept" if settings.get("keep") else ""
+        return f"the server's catalog to {names(settings.get('repository_ids') or [])}{kept}"
     repository = repositories.get(str(job.get("repo_id"))) or {}
     return (
         f"{len(job.get('vm_ids') or [])} VM(s) of {inventory_name} "
@@ -370,7 +373,7 @@ def _print_job_definitions(result: dict) -> None:
         return
     for server in servers:
         document = server.get("newest") or {}
-        whose = "this server" if server.get("own") else f"server {server.get('server_id')}"
+        whose = "this server" if server.get("own") else f"server {server_label(server)}"
         print(f"Job definitions of {whose}, written {document.get('created_at')} ({server.get('documents')} kept)")
         inventories = {str(item.get("id")): item for item in document.get("inventories") or []}
         repositories = {str(item.get("id")): item for item in document.get("repositories") or []}
@@ -667,10 +670,11 @@ class RepositoryCommands:
                 "catalog database. Each restore point keeps the ID, job ID and session ID its manifest names; a point "
                 "of 26.11 and earlier gets an ID derived from the repository and the session. Chains are built by job "
                 "and VM, and every link is checked disk by disk.\n\n"
-                "With --use-config-backup the password of the repository's configuration backup is asked for, or "
-                f"taken from {CONFIG_PASSWORD_ENV_VAR}: the restore points, sessions, jobs and inventories it recorded "
-                "for the sessions still in the repository then come back from it, keys and credentials included, and "
-                "only newer sessions are read from their manifests. Jobs that came back from it are disabled until you "
+                "With --use-config-backup the password of a configuration backup of the repository is asked for, or "
+                f"taken from {CONFIG_PASSWORD_ENV_VAR}: the newest one of this server, or the one --previous, --backup "
+                "and --from-server name, as for abr system import. The restore points, sessions, jobs and "
+                "inventories it recorded for the sessions still in the repository then come back from it, keys and "
+                "credentials included, and only newer sessions are read from their manifests. Jobs that came back from it are disabled until you "
                 "enable them. This also needs system.import, as abr system import does.\n\n"
                 "A job or inventory that neither the catalog nor the configuration backup holds is recreated from the "
                 "manifests: the inventory without address and credentials, the job without a schedule and disabled. "
@@ -696,10 +700,17 @@ class RepositoryCommands:
             action="store_true",
             help=f"Take what the repository's configuration backup recorded; its password is asked for, or read from {CONFIG_PASSWORD_ENV_VAR} (needs system.import)",
         )
-        rebuild.add_argument(
+        rebuild_which = rebuild.add_mutually_exclusive_group()
+        rebuild_which.add_argument(
             "--previous",
             action="store_true",
-            help="With --use-config-backup: the previous configuration backup instead of the current one",
+            help="With --use-config-backup: the configuration backup before the newest one",
+        )
+        rebuild_which.add_argument(
+            "--backup", metavar="NAME", help="With --use-config-backup: the configuration backup of this name"
+        )
+        rebuild.add_argument(
+            "--from-server", dest="from_server", metavar="SERVER", help=f"With --use-config-backup: {FROM_SERVER_HELP}"
         )
         rebuild.add_argument(
             "--adopt-server",
@@ -1142,9 +1153,11 @@ class RepositoryCommands:
 
     def rebuild(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
-        if args.previous and not args.use_config_backup:
+        if (args.previous or args.backup or args.from_server) and not args.use_config_backup:
             raise CliStructuredError(
-                code="invalid_argument", message="--previous goes with --use-config-backup", exit_code=INVALID_USAGE
+                code="invalid_argument",
+                message="--previous, --backup and --from-server go with --use-config-backup",
+                exit_code=INVALID_USAGE,
             )
         if args.all and (getattr(args, "name", None) or getattr(args, "id", None)):
             raise CliStructuredError(
@@ -1161,7 +1174,9 @@ class RepositoryCommands:
         payload: dict = {"dry_run": bool(args.dry_run)}
         if args.use_config_backup:
             payload["config_backup_password"] = os.environ.get(CONFIG_PASSWORD_ENV_VAR) or _read_config_password()
-            payload["config_backup"] = "previous" if args.previous else "current"
+            payload["config_backup"] = args.backup or ("previous" if args.previous else "current")
+            if args.from_server:
+                payload["from_server"] = args.from_server
         if args.adopt_server_id:
             payload["adopt_server_id"] = args.adopt_server_id
         status = 0

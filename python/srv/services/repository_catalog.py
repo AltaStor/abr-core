@@ -4,8 +4,11 @@
 """What the server keeps about itself in a repository, under .abr-catalog: the repository marker and the job
 definitions.
 
-The marker names the repository, its ID and the server that uses it, so a new server adds the repository under the ID
-its sessions were written with, and notices when another server is still writing there.
+The marker names the repository, its ID and the server that added it last, so a new server adds the repository under
+the ID its sessions were written with.
+
+A server that uses the repository keeps its objects in a folder of its own, so the marker together with the names of
+those objects tells every server that still writes there, also when several do.
 
 The job definitions are the jobs, inventories and repositories of the catalog as plain JSON, together with the GFS
 marks and recycle bin states of restore points, which no manifest carries. A rebuild gives the jobs it recreates
@@ -20,10 +23,8 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import threading
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit, urlunsplit
 
@@ -48,24 +49,28 @@ from python.srv.core.storage_tool import (
     immutability_is_enabled,
     is_abr_repository,
     is_s3_repository,
-    join_s3_prefix,
     list_repository_names,
     load_metadata,
     normalize_immutability_config,
-    normalize_s3_prefix,
     remove_disk_tool_backup,
     save_metadata,
 )
 from python.srv.core.utils import utc_now
-from python.srv.services import server_identity
+from python.srv.services import catalog_folder, server_identity
 from python.srv.services.api_errors import api_error
+from python.srv.services.catalog_folder import (
+    CATALOG_FOLDER,
+    DEFINITIONS_PREFIX,
+    MARKER_NAME,
+    STAMP_FORMAT,
+    catalog_path,
+    no_folder,
+    server_label,
+)
 
 logger = logging.getLogger(__name__)
 
-CATALOG_FOLDER = ".abr-catalog"
-MARKER_NAME = "repository"
 MARKER_FORMAT = "altastor-repository"
-DEFINITIONS_PREFIX = "jobs-"
 DEFINITIONS_FORMAT = "altastor-job-definitions"
 FORMAT_VERSION = 1
 DEFINITIONS_KEPT = 14
@@ -75,8 +80,6 @@ DAILY_INTERVAL = timedelta(days=1)
 # Another server that wrote into a repository this recently counts as using it
 LIVE_WINDOW = timedelta(hours=48)
 STATE_ID = "job_definitions"
-STAMP_FORMAT = "%Y%m%dT%H%M%S%fZ"
-_DEFINITIONS_NAME = re.compile(r"^\.abr-catalog/(?P<server>[^/]+)/(?P<name>jobs-(?P<stamp>\d{8}T\d{6,12}Z))$")
 
 # The fields of a job that go into the definitions; anything else, secrets above all, stays in the catalog
 JOB_FIELDS = (
@@ -146,48 +149,9 @@ def _parse_time(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-# ---- where the objects lie ----------------------------------------------------------------------------------------
-
-
-def catalog_path(repository: dict[str, Any], *parts: str) -> str:
-    """The folder under .abr-catalog as the disk tool takes it: a folder of this server, or a key prefix."""
-    if is_s3_repository(repository):
-        return join_s3_prefix(normalize_s3_prefix(extract_s3_config(repository).get("prefix")), CATALOG_FOLDER, *parts)
-    root = str(repository.get("path") or "").rstrip("/")
-    return "/".join([root, CATALOG_FOLDER, *parts])
-
-
-def _no_folder(repository: dict[str, Any], folder: str) -> bool:
-    """Whether a folder of a file repository is not there, which the tool refuses to open rather than finding empty."""
-    return not is_s3_repository(repository) and not Path(folder).is_dir()
-
-
 def definitions_in_listing(metadata: Iterable[str]) -> dict[str, list[str]]:
     """The job definitions a listing of a repository's root names, newest first, by the server that wrote them."""
-    found: dict[str, list[str]] = {}
-    for name in metadata:
-        match = _DEFINITIONS_NAME.match(name)
-        if match:
-            found.setdefault(match["server"], []).append(match["name"])
-    now = _now()
-    return {
-        server: sorted(names, key=lambda name: _read_order(name, now), reverse=True) for server, names in found.items()
-    }
-
-
-def _read_order(name: str, now: datetime) -> tuple[bool, str]:
-    written = _stamp_time(name)
-    return written is None or written <= now, name
-
-
-def _stamp_time(name: str) -> datetime | None:
-    stamp = name.removeprefix(DEFINITIONS_PREFIX)
-    for pattern in (STAMP_FORMAT, "%Y%m%dT%H%M%SZ"):
-        try:
-            return datetime.strptime(stamp, pattern).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-    return None
+    return catalog_folder.definitions_in_listing(metadata, _now())
 
 
 # ---- the marker ---------------------------------------------------------------------------------------------------
@@ -196,7 +160,7 @@ def _stamp_time(name: str) -> datetime | None:
 def read_marker(repository: dict[str, Any]) -> dict[str, Any] | None:
     """The marker of a repository, or None when it has none. Raises StorageToolError when it cannot be read."""
     folder = catalog_path(repository)
-    if _no_folder(repository, folder):
+    if no_folder(repository, folder):
         return None
     try:
         text = load_metadata(repository, folder, MARKER_NAME)
@@ -217,6 +181,7 @@ def write_marker(repository: dict[str, Any]) -> dict[str, Any]:
         "repository_name": repository.get("name"),
         "repository_type": repository.get("type"),
         "server_id": server_identity.server_id(),
+        "server_name": server_identity.server_name(),
         "written_at": utc_now(),
     }
     save_metadata(repository, catalog_path(repository), MARKER_NAME, json.dumps(marker, indent=1), create_folder=True)
@@ -264,25 +229,26 @@ def inspect_location(repository: dict[str, Any]) -> dict[str, Any] | None:
             raise
         backups, metadata, unlisted = [], [], str(exc)
     sessions = catalog_rebuild.found_sessions(abr_path, label, backups, metadata)
-    definitions = definitions_in_listing(metadata)
-    if not sessions and marker is None and not definitions:
+    servers = servers_writing(metadata, marker)
+    if not sessions and marker is None and not servers:
         return None
+    # The server to name: another one that still writes there, else the one of the marker
+    others = [server for server in servers if _is_another_live(server)]
+    _name_from_definitions(repository, others, metadata)
+    marker_server = str((marker or {}).get("server_id") or "")
+    shown = others[0] if others else next((item for item in servers if item["server_id"] == marker_server), {})
     found: dict[str, Any] = {
         "sessions": len(sessions),
         "vms": len({relative.split("/")[-2] for relative in sessions if "/" in relative}),
-        "server_id": str((marker or {}).get("server_id") or "") or None,
+        "server_id": shown.get("server_id") or marker_server or None,
+        "server_name": shown.get("server_name"),
         "repository_id": str((marker or {}).get("repository_id") or "") or None,
         "repository_name": (marker or {}).get("repository_name"),
-        "last_written_at": None,
+        "last_written_at": shown.get("last_written_at"),
+        "servers": servers,
     }
     if unlisted:
         found["unlisted"] = unlisted
-    written = [_parse_time((marker or {}).get("written_at"))]
-    names = definitions.get(found["server_id"] or "") or []
-    if names:
-        written.append(_stamp_time(names[0]))
-    if any(written):
-        found["last_written_at"] = max(value for value in written if value).isoformat()
     if sessions:
         marked = found["repository_id"]
         named = _manifest_repository_ids(repository, abr_path, list(sessions.values()), sample=marked is not None)
@@ -317,35 +283,97 @@ def _manifest_repository_ids(
     return {str((session.manifest or {}).get("repository_id") or "") for session in sessions} - {""}
 
 
+def servers_writing(metadata: Iterable[str], marker: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The servers that wrote into a repository, the one that wrote last first: by its marker, and by the names of
+    their job definitions and configuration backups in a listing of its root.
+
+    Each has its server ID, its host name when the marker gives it, and when it last wrote.
+    A server of 26.11 and earlier leaves none of these and is not seen.
+    """
+    names = list(metadata)
+    written: dict[str, datetime] = {}
+
+    def wrote(server: str, moment: datetime | None) -> None:
+        if server and moment and (server not in written or moment > written[server]):
+            written[server] = moment
+
+    for server, documents in definitions_in_listing(names).items():
+        wrote(server, catalog_folder.definitions_time(documents[0]))
+    for server, backups in catalog_folder.config_backups_in_listing(names, _now()).items():
+        wrote(server, backups[0].written_at)
+    marked = str((marker or {}).get("server_id") or "")
+    wrote(marked, _parse_time((marker or {}).get("written_at")))
+    return [
+        {
+            "server_id": server,
+            "server_name": ((marker or {}).get("server_name") or None) if server == marked else None,
+            "last_written_at": moment.isoformat(),
+        }
+        for server, moment in sorted(written.items(), key=lambda item: item[1], reverse=True)
+    ]
+
+
+def _is_another_live(server: dict[str, Any]) -> bool:
+    """Whether a server is another one, and wrote within the last two days."""
+    moment = _parse_time(server.get("last_written_at"))
+    return server["server_id"] != server_identity.server_id() and moment is not None and _now() - moment < LIVE_WINDOW
+
+
 def used_by_another_server(found: dict[str, Any]) -> bool:
-    server = str(found.get("server_id") or "")
-    written = _parse_time(found.get("last_written_at"))
-    return bool(server) and server != server_identity.server_id() and written is not None and _now() - written < LIVE_WINDOW
+    return any(_is_another_live(server) for server in found.get("servers") or [])
 
 
-def other_server_using(repository: dict[str, Any], metadata: list[str]) -> str | None:
-    """Another server that wrote into the repository within the last two days, by the marker and the job definitions
-    a listing of the repository names, or None."""
-    own = server_identity.server_id()
-    written = {server: _stamp_time(names[0]) for server, names in definitions_in_listing(metadata).items() if names}
+def other_servers_using(repository: dict[str, Any], metadata: Iterable[str]) -> list[dict[str, Any]]:
+    """The other servers that wrote into a repository within the last two days, by its marker and a listing of its
+    root, each with its host name when what it wrote gives one."""
     try:
-        marker = read_marker(repository) or {}
+        marker = read_marker(repository)
     except StorageToolError as exc:
         logger.warning("The marker of repository %s cannot be read: %s", repository.get("name"), exc)
-        marker = {}
-    server = str(marker.get("server_id") or "")
-    marked = _parse_time(marker.get("written_at"))
-    if server and marked and (written.get(server) is None or marked > written[server]):
-        written[server] = marked
-    return next(
-        (server for server, moment in written.items() if server != own and moment and _now() - moment < LIVE_WINDOW), None
-    )
+        marker = None
+    names = list(metadata)
+    others = [server for server in servers_writing(names, marker) if _is_another_live(server)]
+    _name_from_definitions(repository, others, names)
+    return others
+
+
+def _name_from_definitions(repository: dict[str, Any], servers: list[dict[str, Any]], metadata: Iterable[str]) -> None:
+    """Give the servers the marker does not name their host names, from the newest job definitions of each."""
+    documents = definitions_in_listing(metadata) if servers else {}
+    for server in servers:
+        newest = documents.get(server["server_id"])
+        if server["server_name"] or not newest:
+            continue
+        try:
+            document = load_definitions(repository, server["server_id"], newest[0])
+        except StorageToolError as exc:
+            logger.warning("%s of server %s cannot be read: %s", newest[0], server["server_id"], exc)
+            continue
+        server["server_name"] = document.get("server_name") or None
+
+
+def shared_with_other_servers(repository: dict[str, Any]) -> list[str]:
+    """What to tell an administrator who checks a repository that other servers write into as well."""
+    if not _catalog_usable(repository):
+        return []
+    folder = catalog_path(repository)
+    try:
+        metadata = [] if no_folder(repository, folder) else list_repository_names(repository, folder)[1]
+    except StorageToolError as exc:
+        logger.warning("The servers that use repository %s cannot be listed: %s", repository.get("name"), exc)
+        return []
+    return [
+        f"Server {server_label(server['server_id'], server['server_name'])} uses this repository too: it last wrote "
+        f"into it at {server['last_written_at']}. Each server keeps its own backups there; a server that is gone is "
+        "named for two days after its last write"
+        for server in other_servers_using(repository, [f"{CATALOG_FOLDER}/{name}" for name in metadata])
+    ]
 
 
 def describe_location(found: dict[str, Any]) -> str:
     text = f"holds {found['sessions']} backup session(s) of {found['vms']} VM(s)"
     if found.get("server_id"):
-        text += f" written by server {found['server_id']}"
+        text += f" written by server {server_label(found['server_id'], found.get('server_name'))}"
     if found.get("repository_id"):
         text += f", repository ID {found['repository_id']}"
     return text
@@ -366,8 +394,9 @@ def refuse_a_repository_in_use(found: dict[str, Any] | None, *, force: bool) -> 
         409,
         "repository_used_by_another_server",
         f"This location {describe_location(found)}, and that server wrote into it at {found['last_written_at']}. Force "
-        "the add only when that server no longer uses it",
+        "the add when that server no longer uses it, or when both servers are to use the repository",
         server_id=found.get("server_id"),
+        server_name=found.get("server_name"),
         last_written_at=found.get("last_written_at"),
         sessions=found.get("sessions"),
     )
@@ -454,7 +483,10 @@ def _job_definition(job: dict[str, Any]) -> dict[str, Any]:
         definition["replication"] = {key: replication[key] for key in REPLICATION_FIELDS if key in replication}
     config_backup = job.get("config_backup")
     if isinstance(config_backup, dict):
-        definition["config_backup"] = {"repository_ids": list(config_backup.get("repository_ids") or [])}
+        definition["config_backup"] = {
+            "repository_ids": list(config_backup.get("repository_ids") or []),
+            "keep": config_backup.get("keep"),
+        }
     inventory_backup = job.get("inventory_backup")
     if isinstance(inventory_backup, dict):
         definition["inventory_backup"] = {
@@ -563,6 +595,7 @@ def job_definitions() -> dict[str, Any]:
         "format": DEFINITIONS_FORMAT,
         "format_version": FORMAT_VERSION,
         "server_id": server_identity.server_id(),
+        "server_name": server_identity.server_name(),
         "product_version": system_info.PRODUCT_VERSION,
         "created_at": utc_now(),
         "jobs": sorted((_job_definition(job) for job in jobs), key=lambda job: str(job.get("id"))),
@@ -577,7 +610,7 @@ def job_definitions() -> dict[str, Any]:
 def _definition_names(repository: dict[str, Any], server_id: str) -> list[str]:
     """The job definitions one server wrote into a repository, newest first."""
     folder = catalog_path(repository, server_id)
-    if _no_folder(repository, folder):
+    if no_folder(repository, folder):
         return []
     _, metadata = list_repository_names(repository, folder, recursive=False)
     return sorted((name for name in metadata if name.startswith(DEFINITIONS_PREFIX)), reverse=True)
@@ -717,6 +750,11 @@ def write_due_job_definitions(now: datetime | None = None) -> dict[str, str | No
         _WRITE_LOCK.release()
 
 
+def _written(name: str) -> datetime:
+    """When a document was written, by its name; one whose name gives no time counts as the oldest."""
+    return catalog_folder.definitions_time(name) or datetime.min.replace(tzinfo=timezone.utc)
+
+
 class Definitions:
     """What the job definitions in a repository say, the newest word of any server on each job and inventory.
 
@@ -728,7 +766,7 @@ class Definitions:
         now = _now()
         self._unread = sorted(
             ((name, server) for server, names in names_by_server.items() for name in names),
-            key=lambda item: (*_read_order(item[0], now), item[1]),
+            key=lambda item: (*catalog_folder.read_order(_written(item[0]), now), item[1]),
             reverse=True,
         )
         self.documents: list[dict[str, Any]] = []
@@ -797,16 +835,18 @@ def show_job_definitions(repository_id: str) -> dict[str, Any]:
     point_storage._ensure_share_mounted(repository)
     try:
         folder = catalog_path(repository)
-        metadata = [] if _no_folder(repository, folder) else list_repository_names(repository, folder)[1]
+        metadata = [] if no_folder(repository, folder) else list_repository_names(repository, folder)[1]
         by_server = definitions_in_listing(f"{CATALOG_FOLDER}/{name}" for name in metadata)
         servers = []
         for server, names in sorted(by_server.items()):
+            newest = load_definitions(repository, server, names[0])
             servers.append(
                 {
                     "server_id": server,
+                    "server_name": newest.get("server_name") or None,
                     "own": server == server_identity.server_id(),
                     "documents": len(names),
-                    "newest": load_definitions(repository, server, names[0]),
+                    "newest": newest,
                 }
             )
     except StorageToolError as exc:

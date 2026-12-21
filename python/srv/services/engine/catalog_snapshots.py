@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import base64
 import binascii
-from typing import Any
+from typing import Any, Callable
 
 from python.srv.core.mongo_db_wrapper import (
     CATALOG_LOCK,
@@ -21,7 +21,7 @@ from python.srv.core.secure_archive import (
     encrypt_payload,
 )
 from python.srv.core.utils import utc_now
-from python.srv.services import auth_service, config_backups
+from python.srv.services import auth_service, config_backup_copies, config_backups
 from python.srv.services.api_errors import api_error
 from python.srv.services.auth_service import MIN_PASSWORD_LENGTH
 from python.srv.services.engine import common, repository_records
@@ -84,8 +84,8 @@ def _snapshot_repository(payload: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def export_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
-    """The encrypted catalog export: handed back, or with a repository stored as the configuration backup in its
-    root, where the copy it replaces is kept as the previous one."""
+    """The encrypted catalog export: handed back, or with a repository stored in it as a configuration backup of this
+    server, beside those before it."""
     payload = payload if isinstance(payload, dict) else {}
     password = payload.get("password")
     repository = _snapshot_repository(payload)
@@ -103,7 +103,7 @@ def export_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def list_catalog_snapshots(payload: dict[str, Any]) -> dict[str, Any]:
-    """The configuration backups a repository holds: the current and the previous one."""
+    """The configuration backups a repository holds, of every server that wrote some."""
     repository = _snapshot_repository(payload if isinstance(payload, dict) else {})
     common._ensure(repository is not None, 422, "invalid_argument", "Name the repository with repo or repo_id")
     return config_backups.list_config_backups(repository)
@@ -169,7 +169,13 @@ def _settle_tasks(catalog: dict[str, Any], manifest: dict[str, Any]) -> tuple[li
     return kept, ended
 
 
-def import_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
+def import_catalog_snapshot(
+    payload: dict[str, Any], *, check_server: Callable[[Any], None] | None = None
+) -> dict[str, Any]:
+    """Import an export given in the request, or the configuration backup of a repository.
+
+    check_server is asked about the server ID in the archive before anything is imported, and raises to refuse it.
+    """
     from python.srv.services import server_identity
 
     password = payload.get("password") if isinstance(payload, dict) else None
@@ -177,8 +183,10 @@ def import_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
     repository = _snapshot_repository(payload) if isinstance(payload, dict) and not archive_base64 else None
     if repository is not None:
         common._ensure(isinstance(password, str) and bool(password), 422, "invalid_argument", "password is required")
-        which = str(payload.get("which") or "current").strip().lower()
-        return config_backups.restore_config_backup(repository, password, which)
+        which = config_backup_copies.checked_choice(payload.get("which"))
+        return config_backups.restore_config_backup(
+            repository, password, which, from_server=str(payload.get("from_server") or "")
+        )
     if (
         not isinstance(password, str)
         or not password
@@ -214,6 +222,10 @@ def import_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
             f"(expects {CATALOG_SNAPSHOT_FORMAT_VERSION}). Restore onto a matching version",
         )
 
+    exported_server = export_payload.get("server") if isinstance(export_payload.get("server"), dict) else None
+    if check_server is not None:
+        check_server((exported_server or {}).get("server_id"))
+
     configuration = export_payload.get("configuration")
     if not isinstance(configuration, dict):
         configuration = {}
@@ -224,7 +236,6 @@ def import_catalog_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
     with CATALOG_LOCK:
         sessions_kept, sessions_ended = _settle_tasks(catalog, manifest)
         counts = restore_catalog(catalog)
-    exported_server = export_payload.get("server") if isinstance(export_payload.get("server"), dict) else None
     if exported_server:
         # The server goes on as the one the catalog belongs to, so the manifests it wrote stay its own
         server_identity.adopt_server_id(exported_server)

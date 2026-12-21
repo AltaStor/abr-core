@@ -180,7 +180,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             422,
             "invalid_job",
             f"{', '.join(foreign)} do not apply to config-backup job {updated.get('name')}: it takes a schedule, "
-            "its repositories and its password",
+            "its repositories, its password and the number of backups to keep",
         )
         changed = config_backups.apply_config_backup_settings(updated, payload, creating=False) or changed
         with CATALOG_LOCK:

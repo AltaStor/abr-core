@@ -77,6 +77,8 @@ from python.srv.core.storage_tool import (
 )
 from python.srv.core.utils import utc_now
 from python.srv.services import (
+    catalog_folder,
+    config_backup_copies,
     config_backups,
     point_details,
     repository_catalog,
@@ -1045,40 +1047,44 @@ class ConfigCatalog:
         return point
 
 
-def open_config_backup(repository: dict[str, Any], password: str, which: str = "current") -> ConfigCatalog:
-    """Decrypt the current or the previous configuration backup of a repository for the rebuild."""
+def open_config_backup(
+    repository: dict[str, Any], password: str, which: str = "current", *, from_server: str = ""
+) -> ConfigCatalog:
+    """Decrypt a configuration backup of a repository for the rebuild."""
     from python.srv.services.engine import system_info
 
-    envelope = config_backups.read_config_backup(repository, which)
+    copy = config_backups.choose_config_backup(repository, which, from_server=from_server)
+    envelope = config_backup_copies.read_copy(repository, copy)
+    label = f"configuration backup {copy.name}"
     try:
         archive = base64.b64decode(envelope["archive_base64"], validate=True)
     except (binascii.Error, ValueError) as exc:
         raise api_error(
-            422, "invalid_config_backup", f"The {which} configuration backup holds no valid archive"
+            422, "invalid_config_backup", f"The {label} holds no valid archive"
         ) from exc
     try:
         payload = decrypt_payload(archive, password)
     except WrongPasswordError as exc:
         raise api_error(
-            422, "wrong_password", f"The password does not open the {which} configuration backup: {exc}"
+            422, "wrong_password", f"The password does not open the {label}: {exc}"
         ) from exc
     except ArchiveError as exc:
         raise api_error(422, "invalid_config_backup", str(exc)) from exc
     manifest = payload.get("manifest") if isinstance(payload, dict) else None
     catalog = payload.get("catalog") if isinstance(payload, dict) else None
     if not isinstance(manifest, dict) or not isinstance(catalog, dict):
-        raise api_error(422, "invalid_config_backup", f"The {which} configuration backup holds no catalog")
+        raise api_error(422, "invalid_config_backup", f"The {label} holds no catalog")
     if manifest.get("format_version") != system_info.CATALOG_SNAPSHOT_FORMAT_VERSION:
         raise api_error(
             422,
             "incompatible_export",
-            f"The {which} configuration backup has format {manifest.get('format_version')!r}, which this server does "
+            f"The {label} has format {manifest.get('format_version')!r}, which this server does "
             "not read",
         )
-    summary = config_backups._summary(envelope, which, int(envelope.get("_size_bytes") or 0))
     server = payload.get("server") if isinstance(payload.get("server"), dict) else {}
-    summary["server_id"] = str(server.get("server_id") or summary.get("server_id") or "")
-    return ConfigCatalog(summary, catalog, repository)
+    config_backup_copies.ensure_written_by(copy, server.get("server_id"))
+    marked = which if which in (config_backup_copies.CURRENT, config_backup_copies.PREVIOUS) else None
+    return ConfigCatalog(config_backup_copies.summary(repository, copy, envelope, marked), catalog, repository)
 
 
 # ---- the rebuild ---------------------------------------------------------------------------------------------------
@@ -1175,7 +1181,7 @@ class Rebuild:
 
     # ---- steps ----
 
-    def _list(self) -> tuple[dict[str, FoundSession], list[str]]:
+    def _list(self) -> dict[str, FoundSession]:
         from python.srv.services.engine import chain_import
 
         abr_path, label = chain_import._import_location(self.repository, "")
@@ -1189,10 +1195,9 @@ class Rebuild:
                 f"The sessions of repository {self.repository.get('name')} cannot be listed: {exc}",
                 repository_id=self.repository["id"],
             ) from exc
-        root_metadata = [name for name in metadata if "/" not in name]
         self.definition_names = repository_catalog.definitions_in_listing(metadata)
         self.listed_metadata = metadata
-        return found_sessions(abr_path, label, backups, metadata), root_metadata
+        return found_sessions(abr_path, label, backups, metadata)
 
     def _fetch_manifests(
         self, wanted: list[FoundSession], found: list[FoundSession]
@@ -1255,31 +1260,37 @@ class Rebuild:
         if len(self.report["skipped"]) < REPORT_LIMIT:
             self.report["skipped"].append({"session": session.label, "class": kind, "reason": reason})
 
+    def _report_unused_config_backups(self) -> None:
+        """Say that the repository holds configuration backups this rebuild could take from: those of this server or
+        of one it accepts, and those of any server while this one holds no restore point."""
+        found = catalog_folder.config_backups_in_listing(self.listed_metadata, datetime.now(timezone.utc))
+        fresh = not any(True for _ in catalog_records(BACKUPS))
+        usable = {server: copies for server, copies in found.items() if fresh or server in self.accepted_server_ids}
+        if not usable:
+            return
+        servers = ", ".join(f"{len(copies)} of server {server}" for server, copies in usable.items())
+        self.report["config_backup"] = {
+            "used": False,
+            "servers": {server: len(copies) for server, copies in usable.items()},
+            "hint": (
+                f"The repository holds configuration backups, {servers}: with the password of one an Administrator can "
+                "take the points, jobs, inventories, keys and sessions it recorded from it instead of reading each "
+                "manifest"
+            ),
+        }
+
     def _accepted(self, server_id: str) -> bool:
         return not server_id or server_id in self.accepted_server_ids
 
     def run(self) -> dict[str, Any]:
         started = time.monotonic()
         self.progress(2, f"Listing the sessions of repository {self.repository.get('name')}")
-        sessions, root_metadata = self._list()
-        self.root_metadata = root_metadata
+        sessions = self._list()
         self.report["sessions_found"] = len(sessions)
-        present_copies = [
-            name
-            for name in (config_backups.CONFIG_BACKUP_NAME, config_backups.PREVIOUS_CONFIG_BACKUP_NAME)
-            if name in root_metadata
-        ]
         if self.config is not None:
             self.report["config_backup"] = {**self.config.summary, "used": True, "points": 0}
-        elif present_copies:
-            self.report["config_backup"] = {
-                "used": False,
-                "copies": present_copies,
-                "hint": (
-                    "The repository holds a configuration backup: with its password an Administrator can take the "
-                    "points, jobs, inventories, keys and sessions it recorded from it instead of reading each manifest"
-                ),
-            }
+        else:
+            self._report_unused_config_backups()
 
         by_session, by_task = _known_points(self.repository)
         new: list[FoundSession] = []
@@ -1819,22 +1830,28 @@ def rebuild_repository(
     dry_run: bool = False,
     password: str | None = None,
     which: str = "current",
+    from_server: str = "",
     adopt_server_id: str = "",
     wait: bool = True,
 ) -> dict[str, Any]:
     """Rebuild a repository's part of the catalog from its sessions, as a session of its own.
 
     A dry run answers what it would register and changes nothing. A configuration backup is used only with its
-    password. A server that holds no restore point yet may go on as the server that wrote the sessions: the one of
-    the configuration backup, or the one named.
+    password: the one which names, of the server from_server names, else of the server to adopt, else of this one. A
+    server that holds no restore point yet may go on as the server that wrote the sessions: the one of the
+    configuration backup, or the one named.
     """
     from python.srv.services import server_identity
     from python.srv.services.engine import point_storage
 
     point_storage._ensure_share_mounted(repository)
-    which = str(which or "current").strip().lower()
+    which = config_backup_copies.checked_choice(which)
     adopt_server_id = str(adopt_server_id or "").strip()
-    config = open_config_backup(repository, password, which) if password else None
+    config = (
+        open_config_backup(repository, password, which, from_server=from_server or adopt_server_id)
+        if password
+        else None
+    )
     own = server_identity.server_id()
     fresh = not any(True for _ in catalog_records(BACKUPS))
     if adopt_server_id and adopt_server_id != own and not fresh:
@@ -1866,7 +1883,7 @@ def rebuild_repository(
             return Rebuild(
                 repository, dry_run=True, config=config, adopt_server_id=adopt_server_id, accepted_server_ids=accepted
             ).run()
-        task = _rebuild_session(repository, which=which if config else None)
+        task = _rebuild_session(repository, which=str(config.summary["name"]) if config else None)
     except BaseException:
         with _RUNNING_LOCK:
             _RUNNING.discard(str(repository["id"]))
@@ -1902,9 +1919,7 @@ def rebuild_request(record_id: str, payload: dict[str, Any]) -> dict[str, Any]:
 
     payload = payload if isinstance(payload, dict) else {}
     repository = repository_records.stored_repository(record_id=record_id)
-    which = str(payload.get("config_backup") or "current").strip().lower()
-    if which not in config_backups.COPIES:
-        raise api_error(422, "invalid_argument", "config_backup is current or previous")
+    which = config_backup_copies.checked_choice(payload.get("config_backup"))
     password = payload.get("config_backup_password")
     if password is not None and (not isinstance(password, str) or not password):
         raise api_error(
@@ -1915,6 +1930,7 @@ def rebuild_request(record_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         dry_run=bool(payload.get("dry_run")),
         password=password or None,
         which=which,
+        from_server=str(payload.get("from_server") or ""),
         adopt_server_id=str(payload.get("adopt_server_id") or ""),
         wait=bool(payload.get("wait", True)),
     )

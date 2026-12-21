@@ -392,7 +392,7 @@ class JobDTO(_LenientModel):
             "of that VM in the same run, after interval_minutes; its first log line says which attempt it is. count 0: no retries"
         ),
     )
-    config_backup: DocObject = Field(default=None, description="Config-backup jobs only: the repositories the configuration backup goes into, whether the password is set (it is never shown), the names of the two copies kept, and the outcome per repository of the last run")
+    config_backup: DocObject = Field(default=None, description="Config-backup jobs only: the repositories the configuration backups go into, whether the password is set (it is never shown), keep, the number of backups kept in each repository, and the outcome per repository of the last run")
     inventory_backup: DocObject = Field(default=None, description="Inventory-backup jobs only: the inventory, the repositories, whether the password is set (it is never shown), whether a recovery key is in use, the number of backups kept, and the outcome per repository of the last run")
     new_recovery_key: DocStr = Field(default=None, description="Inventory-backup jobs only, in the answer of the request that made it: the recovery key, shown this once and kept nowhere")
     replication: DocObject = Field(default=None, description="Replication jobs only: source job and VM, target environment, host, datastore, network map, replica name, run_after_source, the replica: its VM, the restore point it is at and the time of the last successful update, and run_pending with pending_trigger (what asked for the next run and since when) when a trigger arrived while a run was going")
@@ -855,7 +855,8 @@ class RepositoryDTO(_LenientModel):
         default=None,
         description=(
             "On create only, when the location already held something of a server: sessions, vms, server_id, "
-            "repository_id, adopted (the new repository took that ID), last_written_at and summary"
+            "server_name, repository_id, adopted (the new repository took that ID), last_written_at, servers (every "
+            "server that wrote there, with its ID, name when known and last write) and summary"
         ),
     )
     backup_chain_count: int = 0
@@ -1540,8 +1541,11 @@ class CreateBackupCopyJobRequest(_LenientModel):
 
 CONFIG_BACKUP_REPOSITORIES = "The repositories the configuration backup goes into, by name (case-insensitive) or ID; at least one"
 CONFIG_BACKUP_PASSWORD = "The password the configuration backups are encrypted with, at least 8 characters; kept encrypted with the server's credential key and never shown"
-CONFIG_BACKUP_TARGET = "Store the export as the configuration backup in the root of this repository, abr-config-backup, keeping the copy it replaces as abr-config-backup-previous, instead of handing it back"
-CONFIG_BACKUP_SOURCE = "Import the configuration backup stored in the root of this repository"
+CONFIG_BACKUP_TARGET = "Store the export as a configuration backup of this server in this repository, .abr-catalog/<server ID>/config-<UTC time>, instead of handing it back; the newest 14 made so are kept"
+CONFIG_BACKUP_SOURCE = "Import a configuration backup of this repository"
+CONFIG_BACKUP_KEEP = "How many of the configuration backups it made the job keeps in each repository, 1 to 3650 (14 on creation); one still under Object Lock stays until its hold ends"
+CONFIG_BACKUP_WHICH = "current (the default), the newest configuration backup of the server; previous, the one before it; or the name of one, as config-backups lists it"
+CONFIG_BACKUP_SERVER = "The server whose configuration backup is meant, by its ID or host name. Omitted: this server; one that holds no restore point takes that of the only other server. Anything else is refused with config_backup_server_needed, whose details list the servers"
 INVENTORY_BACKUP_REPOSITORIES = "The repositories the inventory backups go into, by name (case-insensitive) or ID; omitted on creation: the repositories of the inventory's backup jobs"
 INVENTORY_BACKUP_PASSWORD = "The password the inventory backups are encrypted with, at least 8 characters; kept encrypted with the server's credential key and never shown. A backup made before a change keeps the password it was made with"
 INVENTORY_BACKUP_KEEP = "How many of the backups it made the job keeps in each repository, 1 to 3650 (14 on creation); a backup still under Object Lock stays until its hold ends"
@@ -1582,6 +1586,7 @@ class CreateConfigBackupJobRequest(_LenientModel):
     repos: list[LaxStr] | LaxStr | None = Field(default=None, description=CONFIG_BACKUP_REPOSITORIES)
     repo_ids: list[LaxStr] | LaxStr | None = Field(default=None, description=CONFIG_BACKUP_REPOSITORIES)
     password: LaxStr | None = Field(default=None, description=CONFIG_BACKUP_PASSWORD)
+    keep: RawInt | None = Field(default=None, description=CONFIG_BACKUP_KEEP)
     schedule: Annotated[SkipValidation[ScheduleRequest] | LaxStr | None, _checked_booleans(ScheduleRequest)] = Field(default=None, description="When the catalog is exported; null or omitted: only manually")
     enabled: LaxBool | None = Field(default=None, description="Used only when no schedule is given; with a schedule its own enabled decides. null or omitted: true")
     description: LaxStr | None = None
@@ -1651,7 +1656,7 @@ class UpdateJobRequest(_LenientModel):
     repos: list[LaxStr] | LaxStr | None = Field(default=None, description=f"Config-backup and inventory-backup jobs only: {CONFIG_BACKUP_REPOSITORIES}; replaces the list")
     repo_ids: list[LaxStr] | LaxStr | None = Field(default=None, description=f"Config-backup and inventory-backup jobs only: {CONFIG_BACKUP_REPOSITORIES}; replaces the list")
     password: LaxStr | None = Field(default=None, description=f"Config-backup and inventory-backup jobs only: {CONFIG_BACKUP_PASSWORD}")
-    keep: RawInt | None = Field(default=None, description=f"Inventory-backup jobs only: {INVENTORY_BACKUP_KEEP}")
+    keep: RawInt | None = Field(default=None, description=f"Config-backup and inventory-backup jobs only: {INVENTORY_BACKUP_KEEP}")
     recovery_key: LaxBool | None = Field(default=None, description=f"Inventory-backup jobs only: {INVENTORY_BACKUP_RECOVERY_KEY}")
 
 
@@ -2417,7 +2422,8 @@ class RepositoryRebuildRequest(_LenientModel):
             "credentials included, and only newer sessions are read from their manifests. Needs system.import as well"
         ),
     )
-    config_backup: LaxStr | None = Field(default=None, description="current (the default) or previous: which configuration backup to open")
+    config_backup: LaxStr | None = Field(default=None, description=f"With config_backup_password: {CONFIG_BACKUP_WHICH}")
+    from_server: LaxStr | None = Field(default=None, description=f"With config_backup_password: {CONFIG_BACKUP_SERVER}. adopt_server_id names it as well")
     adopt_server_id: LaxStr | None = Field(
         default=None,
         description=(
@@ -2463,7 +2469,10 @@ class RepositoryRebuildResult(_LenientModel):
     written_under_repository_ids: DocStrArray = Field(
         default=None, description="Other repository IDs the manifests name; the points are registered under this repository's ID"
     )
-    config_backup: DocObject = None
+    config_backup: DocObject = Field(
+        default=None,
+        description="The configuration backup the rebuild took from, with used true; or, with used false, servers, how many the repository holds of each server this one could take from, and a hint",
+    )
     job_definitions: DocObject = Field(
         default=None, description="Whether job definitions of the repository were used, of which server and from when"
     )
@@ -2676,14 +2685,14 @@ class CatalogRestoreRequest(_LenientModel):
     archive_base64: LaxStr | None = None
     repo: LaxStr | None = Field(default=None, description=f"{CONFIG_BACKUP_SOURCE} by name, instead of archive_base64")
     repo_id: LaxStr | None = Field(default=None, description=f"{CONFIG_BACKUP_SOURCE} by ID, instead of archive_base64")
-    which: LaxStr | None = Field(default=None, description="With repo or repo_id: current (the default) or previous")
-
+    which: LaxStr | None = Field(default=None, description=f"With repo or repo_id: {CONFIG_BACKUP_WHICH}")
+    from_server: LaxStr | None = Field(default=None, description=f"With repo or repo_id: {CONFIG_BACKUP_SERVER}")
 
 
 class CatalogSnapshotResult(_LenientModel):
     manifest: CatalogManifestDTO | DocObject = None
     archive_base64: DocStr = Field(default=None, description="Without a repository: the encrypted archive")
-    config_backup: DocObject = Field(default=None, description="With a repository: where the configuration backup went, its size, and whether the copy it replaced was kept as the previous one")
+    config_backup: DocObject = Field(default=None, description="With a repository: the name of the configuration backup, where it went, its size, earlier_kept, how many earlier ones of this server stay there, removed, the ones that fell out of the newest 14, and held, the ones of these that Object Lock still holds")
 
 
 class CatalogRestoreResult(_LenientModel):
@@ -2693,14 +2702,15 @@ class CatalogRestoreResult(_LenientModel):
     sessions_kept: DocStrArray = Field(default=None, description="Sessions the archive holds as queued, running or stopping that this server has: left as the server has them")
     sessions_ended: DocStrArray = Field(default=None, description="Sessions the archive holds as queued, running or stopping that this server does not have: recorded as ended (failed, canceled, stopped, or completed for the config-backup session that wrote the archive)")
     configuration: DocObject = None
-    config_backup: DocObject = Field(default=None, description="With a repository: the copy that was restored, its time, server and counts")
+    config_backup: DocObject = Field(default=None, description="With a repository: the configuration backup that was imported, its name, time, server and counts")
 
 
 class ConfigBackupListResult(_LenientModel):
     repository_id: DocStr = None
     repository_name: DocStr = None
-    copies: DocArray = Field(default=None, description="The current and the previous configuration backup: time, server, product version, counts and size; or the error that kept one from being read")
-    missing: DocStrArray = Field(default=None, description="The copies the repository does not hold")
+    servers: DocObjectArray = Field(default=None, description="The servers whose configuration backups the repository holds, this one first: server_id, server_name, this_server, count and newest_at")
+    copies: DocArray = Field(default=None, description="The configuration backups: name, location, time, server_id, server_name, this_server, job_id, job_name, product version, counts and size; or the error that kept one from being read. First those an import takes when no server is named, newest first, whose copy is current for the newest and previous for the one before it; then those of the other servers")
+    missing: DocStrArray = Field(default=None, description="current or previous when an import that names no server finds none")
 
 
 class InventoryBackupDTO(_LenientModel):

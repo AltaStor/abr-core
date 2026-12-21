@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import socket
 import threading
 import time
 from pathlib import Path
@@ -107,6 +108,11 @@ def server_id() -> str:
             persist_system_state(identity)
         _SERVER_ID = str(identity["server_id"])
         return _SERVER_ID
+
+
+def server_name() -> str | None:
+    """The host name of this server, which what it writes into a repository gives beside its ID."""
+    return socket.gethostname() or None
 
 
 def adopt_server_id(identity: dict[str, Any]) -> None:

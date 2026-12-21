@@ -64,8 +64,8 @@ def create_replication_job(
 def create_config_backup_job(
     payload: CreateConfigBackupJobRequest = Body(default_factory=CreateConfigBackupJobRequest),
 ) -> JobDTO:
-    """A job that exports the catalog into the root of its repositories on its schedule, as abr system export
-    --repo does, keeping the current and the previous copy in each."""
+    """A job that exports the catalog into its repositories on its schedule, as abr system export --repo does, and
+    keeps the newest it made in each."""
     return job_create.create_config_backup_job(unset_excluded(payload))
 
 

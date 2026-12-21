@@ -22,10 +22,10 @@ from python.srv.core.mongo_db_wrapper import (
     REPOSITORIES,
     TASKS,
 )
-from python.srv.core.storage_tool import MetadataNotFound
 from python.srv.services import (
+    catalog_folder,
     catalog_rebuild,
-    config_backups,
+    config_backup_copies,
     server_identity,
     session_manifests,
 )
@@ -69,19 +69,6 @@ def _pve_config(smbios: str) -> dict[str, Any]:
     }
 
 
-class _RepositoryRoot:
-    """Stands in for meta_save and meta_load of the configuration backups in the root of a file repository."""
-
-    def save(self, repository: dict[str, Any], abr_path: str, name: str, text: str, **_kwargs: Any) -> None:
-        (Path(abr_path) / f"{name}.abrm").write_text(text, encoding="utf-8")
-
-    def load_to_file(self, repository: dict[str, Any], abr_path: str, name: str, target: Path, **_kwargs: Any) -> None:
-        stored = Path(abr_path) / f"{name}.abrm"
-        if not stored.is_file():
-            raise MetadataNotFound(f"no metadata is stored under '{stored}'")
-        target.write_text(stored.read_text(encoding="utf-8"), encoding="utf-8")
-
-
 class _Rebuild(unittest.TestCase):
     def setUp(self) -> None:
         for table in (BACKUPS, JOBS, REPOSITORIES, TASKS, HYPERVISORS):
@@ -94,9 +81,7 @@ class _Rebuild(unittest.TestCase):
         self.root.mkdir()
         REPOSITORIES["repo"] = {"id": "repo", "name": "Main", "type": "local", "path": str(self.root)}
         self.tool = self.enterContext(FakeDiskTool().installed())
-        store = _RepositoryRoot()
-        self.enterContext(patch.object(config_backups, "save_metadata", store.save))
-        self.enterContext(patch.object(config_backups, "load_metadata_to_file", store.load_to_file))
+        config_backup_copies.forget_summaries()
 
     def session(
         self,
@@ -346,7 +331,7 @@ class RebuildFromManifestsTests(_Rebuild):
         probe = self.root / "abr-lock-check-0a1b" / "job" / "vm" / "session"
         probe.mkdir(parents=True)
         (probe / "probe.abri").write_bytes(b"index")
-        (self.root / "abr-config-backup.abrm").write_text("{}", encoding="utf-8")
+        catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo_id": "repo"})
 
         report = self.rebuild()
 
@@ -354,7 +339,8 @@ class RebuildFromManifestsTests(_Rebuild):
         self.assertEqual((report["sessions_found"], report["classes"]["orphan"]), (2, 1))
         self.assertIn("no manifest", report["skipped"][0]["reason"])
         self.assertFalse(report["config_backup"]["used"])
-        self.assertIn("configuration backup", report["config_backup"]["hint"])
+        self.assertEqual(report["config_backup"]["servers"], {OWN_SERVER: 1})
+        self.assertIn(f"1 of server {OWN_SERVER}", report["config_backup"]["hint"])
 
     def test_sessions_of_another_server_are_skipped_unless_this_server_goes_on_as_it(self) -> None:
         self.session(JOB_DAILY, "t1", "2026-12-01T01:00:00+00:00", server_id=OLD_SERVER)
@@ -598,6 +584,52 @@ class RebuildWithConfigBackupTests(_Rebuild):
         self.assertEqual(report["classes"]["foreign"], 3)
         self.assertEqual(report["config_backup"]["used"], False)
 
+    def third_server(self) -> None:
+        """Another server of the same repository, whose newest configuration backup is newer than the old server's."""
+        with patch.object(server_identity, "_SERVER_ID", "server-third"):
+            catalog_snapshots.export_catalog_snapshot({"password": PASSWORD, "repo_id": "repo"})
+
+    def test_with_the_backups_of_several_servers_the_one_to_take_has_to_be_named(self) -> None:
+        self.third_server()
+
+        with self.assertRaises(ApiError) as caught:
+            self.rebuild(password=PASSWORD)
+
+        self.assertEqual((caught.exception.status_code, caught.exception.code), (409, "config_backup_server_needed"))
+        self.assertEqual(BACKUPS, {})
+        for options in ({"from_server": OLD_SERVER}, {"adopt_server_id": OLD_SERVER}):
+            with self.subTest(options=options):
+                report = self.rebuild(password=PASSWORD, dry_run=True, **options)
+
+                self.assertEqual(report["registered"]["from_config_backup"], 2)
+                self.assertEqual(report["config_backup"]["server_id"], OLD_SERVER)
+
+    def test_a_server_with_restore_points_does_not_take_the_backup_of_another_unasked(self) -> None:
+        BACKUPS["own"] = {"id": "own", "repository_id": "elsewhere", "created_at": "2026-11-01T00:00:00+00:00"}
+
+        with self.assertRaises(ApiError) as caught:
+            self.rebuild(password=PASSWORD)
+        named = self.rebuild(password=PASSWORD, from_server=OLD_SERVER)
+
+        self.assertEqual(caught.exception.code, "config_backup_server_needed")
+        self.assertEqual(named["registered"]["points"], 3)
+        self.assertEqual(server_identity.server_id(), OWN_SERVER)
+
+    def test_an_archive_of_another_server_put_into_the_folder_is_refused(self) -> None:
+        folder = self.root / ".abr-catalog"
+        planted = folder / OWN_SERVER
+        planted.mkdir()
+        for backup in (folder / OLD_SERVER).glob("config-*.abrm"):
+            self.assertTrue(catalog_folder.is_config_backup_name(backup.stem))
+            (planted / backup.name).write_bytes(backup.read_bytes())
+
+        with self.assertRaises(ApiError) as caught:
+            self.rebuild(password=PASSWORD)
+
+        self.assertEqual((caught.exception.status_code, caught.exception.code), (422, "invalid_config_backup"))
+        self.assertIn(f"in the folder of server {OWN_SERVER}", caught.exception.message)
+        self.assertEqual((BACKUPS, server_identity.server_id()), ({}, OWN_SERVER))
+
 
 class RebuildApiTests(_Rebuild):
     def setUp(self) -> None:
@@ -643,8 +675,7 @@ class InventoryBackupEnvelopeTests(_Rebuild):
 
     def setUp(self) -> None:
         super().setUp()
-        store = _RepositoryRoot()
-        self.enterContext(patch.object(catalog_rebuild, "load_metadata_to_file", store.load_to_file))
+        self.enterContext(patch.object(catalog_rebuild, "load_metadata_to_file", self.tool.load_to_file))
 
     def inventory_backup(self, created_at: str, name: str, nodes: tuple[str, ...] = ("pve-1", "pve-2")) -> str:
         """An inventory backup of INVENTORY in the repository's folder .abr-inventory, as an inventory-backup job

@@ -513,6 +513,9 @@ def verify_repository(record_id: str) -> dict[str, Any]:
         problem = repository_catalog.ensure_marker(stored)
         if problem:
             payload["warnings"] = [*(payload.get("warnings") or []), f"The repository marker could not be written: {problem}"]
+        shared = repository_catalog.shared_with_other_servers(stored)
+        if shared:
+            payload["warnings"] = [*(payload.get("warnings") or []), *shared]
     return payload
 
 

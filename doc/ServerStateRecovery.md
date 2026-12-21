@@ -147,20 +147,32 @@ The export can also go into a repository, where it survives the server:
 abr system export --repo <name>
 ```
 
-The server stores it in the root of the repository, through the disk tool, as
-`abr-config-backup`, and keeps the copy it replaces as
-`abr-config-backup-previous`. A config-backup job does this on a schedule, into
-one or more repositories:
+The server stores it in a folder of its own in the repository, through the disk
+tool, as `.abr-catalog/<server ID>/config-<UTC time>`, and keeps the newest 14
+made so. A config-backup job does this on a schedule, into one or more
+repositories:
 
 ```bash
 abr job create-config-backup --name Catalog --repo <name> --repo <other> --schedule daily --time 01:00
 ```
 
-In an S3 repository with Object Lock both copies are held for the
-repository's retention, so neither can be deleted or overwritten in place
-before it ends. The job keeps the password encrypted with the credentials key. `abr system
+The names of a job's backups end with `-job-<job ID>`. In each repository the
+job keeps the newest `--keep` it made itself, 14 by default, so a daily job goes
+back two weeks and an hourly one 14 hours. Two jobs never remove each other's,
+nor those made by hand.
+
+In an S3 repository with Object Lock each backup is held for the repository's
+retention, so it cannot be deleted before it ends; retention removes it then.
+The job keeps the password encrypted with the credentials key. `abr system
 config-backups --repo <name>` lists what a repository holds without the
 password.
+
+Several servers can keep their configuration backups in one repository. Each
+has its own folder, and each backup names its server in plain text, by its ID
+and host name. A server takes back its own; to take that of another server, name
+it with `--from-server <server ID or host name>`. Only a server that holds no
+restore point, as a new one that replaces a lost server, takes the backup of the
+only other server without that.
 
 ### The catalog database
 
@@ -207,7 +219,7 @@ empty catalog and restore it from a configuration backup:
 ALTASTOR_START_WITH_EMPTY_CATALOG=1   # in /etc/altastor-backup/server.conf, for one start
 systemctl restart altastor-backup
 abr repo add ...                      # the repository that holds the configuration backup
-abr system import --repo <name>       # or --previous for the copy before it
+abr system import --repo <name>       # or --previous for the one before it, or --backup <name>
 ```
 
 Remove the setting again afterwards. The server keeps its old server ID, and
@@ -245,9 +257,8 @@ verify`.
 Besides the sessions, every repository holds under `.abr-catalog`:
 
 - `repository`, the marker: the repository ID, name and type, and the server
-  that uses it. `abr repo add` writes it, and `abr repo verify` when it is
-  missing. A repository added again takes its ID from it, and a location
-  another server wrote into within the last two days needs `--force`.
+  that added it last, with its host name. `abr repo add` writes it, and `abr
+  repo verify` when it is missing. A repository added again takes its ID from it.
 - `<server ID>/jobs-<UTC time>`, the job definitions: jobs, inventories,
   repositories, and the GFS marks and recycle bin states of restore points, as
   plain JSON. They are written after backups, at most every 15 minutes, and
@@ -256,17 +267,30 @@ Besides the sessions, every repository holds under `.abr-catalog`:
   and documents dated later than the clock are read after the others. The
   newest 14 are kept. `abr repo show-jobs` shows them. They
   hold no key, credential or user name, but whoever can read the repository can
-  read the job and VM names, the schedules and the inventory addresses.
+  read the server's host name, the job and VM names, the schedules and the
+  inventory addresses.
+- `<server ID>/config-<UTC time>-job-<job ID>`, the configuration backups, and
+  `<server ID>/config-<UTC time>` those made by hand: the encrypted catalog
+  export, with the server, the time and the counts in plain text.
 
-In an S3 repository with Object Lock the sessions, their manifests and each
-document of job definitions are held for the repository's retention; the marker
+A location another server wrote into within the last two days needs `--force`
+in `abr repo add`, and `abr repo verify` warns of every such server. The names of
+these objects tell which servers write there, also after one was added with
+`--force` and the marker names that one. A server of 26.11 and earlier writes
+none of them and is not seen. Servers with the same server ID cannot be told
+apart: do not run a clone of a server, or a server restored from a configuration
+backup beside the one it replaces.
+
+In an S3 repository with Object Lock the sessions, their manifests, each
+document of job definitions and each configuration backup are held for the
+repository's retention; the marker
 is not held, as `abr repo add` writes it again whenever a server adds the
 location. A lock keeps every version as it was written: no held version can be
 deleted or overwritten in place, and the earlier versions stay in the bucket.
 It does not stop whoever has the repository's S3 key from writing a newer
 version of an object, a new marker or a newer document of job definitions, and
-the server reads the newest. That is why `.abr-catalog` is taken no further
-than the manifests confirm it:
+the server reads the newest. That is why the marker and the job definitions are
+taken no further than the manifests confirm them:
 
 - `abr repo add` takes the repository ID the manifests of the location's
   sessions name. The marker's ID is taken only when a manifest names it too, or
@@ -275,15 +299,15 @@ than the manifests confirm it:
   the repository ID.
 - A rebuild registers the restore points, their IDs, jobs, VMs and chains from
   the manifests, or from the configuration backup with `--use-config-backup`,
-  never from `.abr-catalog`.
+  never from the marker or the job definitions.
 - What only the job definitions hold comes back as a proposal for the admin: a
   job is disabled until `abr job edit --enabled`, so its schedule and retention
   do nothing before the admin has checked them, and a point the definitions put
   in the recycle bin is kept at least 7 more days, so it can still be undeleted.
   The rebuild report gives the server and the time of the newest document it
   read, under `job_definitions`.
-- A marker that names another server that wrote lately makes `abr repo add`
-  refuse the location until `--force`.
+- Another server that wrote lately, by the marker or by the names of its
+  objects, makes `abr repo add` refuse the location until `--force`.
 
 In its folder `.abr-inventory` a repository also holds the inventory backups
 of the inventory-backup jobs, `abr-inventory-<inventory ID>-<UTC time>-job-<job ID>`: the
@@ -336,7 +360,7 @@ configuration backup, or a repository moved from another server:
 ```bash
 abr repo rebuild --name <name> --dry-run   # what it would register
 abr repo rebuild --name <name>
-abr repo rebuild --name <name> --use-config-backup   # with the repository's configuration backup
+abr repo rebuild --name <name> --use-config-backup   # with a configuration backup of the repository
 abr repo rebuild --all
 ```
 
@@ -385,9 +409,10 @@ repository, and a second run registers only what is still missing.
   that needs the inventory completed with `abr inventory edit`, the key of an
   encrypted job, and for a job no definitions named a full backup schedule and
   `--retention-days`.
-- With `--use-config-backup` the password of the repository's configuration
-  backup is asked for, or taken from `ABR_EXPORT_PASSWORD` (`--previous` opens
-  the copy before it). The restore points, sessions, jobs and inventories it
+- With `--use-config-backup` the password of a configuration backup of the
+  repository is asked for, or taken from `ABR_EXPORT_PASSWORD`. It is the newest
+  one of this server, or the one `--previous`, `--backup <name>` and
+  `--from-server <server>` name, as for `abr system import`. The restore points, sessions, jobs and inventories it
   recorded for the session folders still in the repository then come back from
   it as they were, with their keys, GFS marks and credentials, without reading
   their manifests, and only the sessions taken after it are read. Jobs from it
@@ -425,7 +450,7 @@ empty at this point.
 
 ```bash
 abr system import --file <path>
-abr system import --repo <name>   # the configuration backup of a repository
+abr system import --repo <name>   # a configuration backup of a repository
 ```
 
 Prompts for the password from step 1.

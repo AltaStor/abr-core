@@ -35,6 +35,7 @@ from python.srv.core.storage_tool import (
 )
 from python.srv.services import repository_catalog, session_manifests
 from python.srv.services.api_errors import api_error
+from python.srv.services.catalog_folder import server_label
 
 logger = logging.getLogger(__name__)
 
@@ -103,14 +104,17 @@ def find_orphans(repository: dict[str, Any]) -> tuple[list[dict[str, Any]], list
 
     abr_path, label = chain_import._import_location(repository, "")
     backups, metadata = list_repository_names(repository, abr_path, recursive=True)
-    other = repository_catalog.other_server_using(repository, metadata)
-    if other:
+    others = repository_catalog.other_servers_using(repository, metadata)
+    if others:
+        other = others[0]
         raise api_error(
             409,
             "repository_used_by_another_server",
-            f"Server {other} wrote into repository {repository.get('name')} within the last two days, and its running "
-            "backups look like orphans from here: nothing is removed",
-            server_id=other,
+            f"Server {server_label(other['server_id'], other['server_name'])} wrote into repository "
+            f"{repository.get('name')} within the last two days, and its running backups look like orphans from "
+            "here: nothing is removed",
+            server_id=other["server_id"],
+            server_name=other["server_name"],
         )
     sessions = catalog_rebuild.found_sessions(abr_path, label, backups, metadata)
     s3 = is_s3_repository(repository)

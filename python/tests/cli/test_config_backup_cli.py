@@ -13,10 +13,10 @@ from unittest.mock import patch
 
 from python.cli.parsing.parser_builder import AltaStorParserBuilder
 from python.cli.services.job_service import JobService
-from python.srv.core.mongo_db_wrapper import JOBS, REPOSITORIES
-from python.srv.core.storage_tool import MetadataNotFound
-from python.srv.services import config_backups, rbac
+from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
+from python.srv.services import config_backup_copies, rbac, server_identity
 from python.tests.cli import test_rbac_cli
+from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 
 FIRST_PASSWORD = "the first password"
 NEW_PASSWORD = "the second password"
@@ -68,6 +68,13 @@ class ConfigBackupJobCliTests(test_rbac_cli.CliApiCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.job("Catalog")["config_backup"]["encryption_key"], NEW_PASSWORD)
 
+    def test_the_number_kept_is_given_on_creation_and_changed_by_an_edit(self) -> None:
+        self.cli(FIRST_PASSWORD, "job", "create-config-backup", "--name", "Hourly", "--repo", "Main", "--keep", "72")
+        code, err = self.cli(FIRST_PASSWORD, "job", "edit", "--name", "Catalog", "--keep", "30")
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual([self.job(name)["config_backup"]["keep"] for name in ("Hourly", "Catalog")], [72, 30])
+
     def test_an_edit_that_names_nothing_is_still_refused(self) -> None:
         code, err = self.cli(NEW_PASSWORD, "job", "edit", "--name", "Catalog")
 
@@ -88,36 +95,61 @@ class ExportIntoARepositoryCliTests(test_rbac_cli.CliApiCase):
     def setUp(self) -> None:
         super().setUp()
         self.addCleanup(REPOSITORIES.clear)
+        self.addCleanup(BACKUPS.clear)
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         REPOSITORIES["r1"] = {"id": "r1", "name": "Main", "type": "local", "path": str(self.folder)}
-        self.enterContext(patch.object(config_backups, "save_metadata", self._save))
-        self.enterContext(patch.object(config_backups, "load_metadata_to_file", self._load))
+        self.enterContext(FakeDiskTool().installed())
+        self.enterContext(patch.object(server_identity, "server_name", lambda: "abr-01"))
+        config_backup_copies.forget_summaries()
 
-    def _save(self, _repository: dict, abr_path: str, name: str, text: str, **_kwargs: object) -> None:
-        (Path(abr_path) / f"{name}.abrm").write_text(text, encoding="utf-8")
-
-    def _load(self, _repository: dict, abr_path: str, name: str, target: Path, **_kwargs: object) -> None:
-        stored = Path(abr_path) / f"{name}.abrm"
-        if not stored.is_file():
-            raise MetadataNotFound(f"no metadata is stored under '{stored}'")
-        target.write_text(stored.read_text(encoding="utf-8"), encoding="utf-8")
-
-    def export(self) -> tuple[int, str, str]:
+    def abr(self, *argv: str) -> tuple[int, str, str]:
         with patch.dict(os.environ, {"ABR_EXPORT_PASSWORD": FIRST_PASSWORD}):
-            return self.run_cli(rbac.ADMINISTRATOR, "system", "export", "--repo", "Main")
+            return self.run_cli(rbac.ADMINISTRATOR, "system", *argv)
 
-    def test_an_export_that_narrowed_the_folder_warns_on_stderr_and_one_that_did_not_stays_quiet(self) -> None:
-        self.folder.chmod(0o755)
+    def test_an_export_says_where_it_went_and_how_many_earlier_ones_stay(self) -> None:
+        self.abr("export", "--repo", "Main")
+        code, out, err = self.abr("export", "--repo", "Main")
 
-        with self.assertLogs("python.srv.services.engine.repository_checks", "INFO"):
-            code, out, err = self.export()
-        again_code, _again_out, again_err = self.export()
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"Stored the configuration backup in repository Main as {self.folder}/.abr-catalog/", out)
+        self.assertIn("The repository keeps 1 earlier configuration backup(s) of this server", out)
 
-        self.assertEqual((code, again_code), (0, 0), err)
-        self.assertIn("Stored the configuration backup in repository Main", out)
-        self.assertIn(f"Warning: Repository path {self.folder} had mode 0755 and has 0750 now", err)
-        self.assertEqual(self.folder.stat().st_mode & 0o777, 0o750)
-        self.assertNotIn("Warning:", again_err)
+    def test_the_listing_names_the_server_of_each(self) -> None:
+        with patch.object(server_identity, "_SERVER_ID", "server-b"):
+            self.abr("export", "--repo", "Main")
+        with patch.object(server_identity, "_SERVER_ID", "server-a"):
+            self.abr("export", "--repo", "Main")
+            code, out, err = self.abr("config-backups", "--repo", "Main")
+
+        self.assertEqual(code, 0, err)
+        rows = [line for line in out.splitlines() if "config-" in line]
+        self.assertIn(" this ", rows[0])
+        self.assertTrue(rows[0].startswith("current"), rows)
+        self.assertIn("abr-01 (server-b)", rows[1])
+
+    def test_an_import_of_another_servers_backup_needs_its_name(self) -> None:
+        with patch.object(server_identity, "_SERVER_ID", "server-b"):
+            self.abr("export", "--repo", "Main")
+        BACKUPS["p1"] = {"id": "p1", "repository_id": "elsewhere"}
+        with patch.object(server_identity, "_SERVER_ID", "server-a"), patch.object(
+            server_identity, "persist_system_state"
+        ):
+            refused, _out, message = self.abr("import", "--repo", "Main")
+            code, out, err = self.abr("import", "--repo", "Main", "--from-server", "abr-01")
+
+        self.assertNotEqual(refused, 0)
+        self.assertIn("abr-01 (server-b)", message)
+        self.assertIn("--from-server", message)
+        self.assertEqual(code, 0, err)
+        self.assertIn("by server abr-01 (server-b)", out)
+
+    def test_the_options_of_a_repository_do_not_go_with_a_file(self) -> None:
+        for options in (("--previous",), ("--backup", "config-20261221T000000Z"), ("--from-server", "abr-01")):
+            with self.subTest(options=options):
+                code, _out, err = self.abr("import", "--file", "/nowhere/export.enc", *options)
+
+                self.assertNotEqual(code, 0)
+                self.assertIn(options[0], err)
 
 
 if __name__ == "__main__":

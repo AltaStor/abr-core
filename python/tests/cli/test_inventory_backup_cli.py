@@ -130,7 +130,7 @@ class JobCommandTest(InventoryBackupCliCase):
         code, _out, err = self.cli("job", "edit", "--name", "Lab VMs", "--keep", "7")
 
         self.assertNotEqual(code, 0)
-        self.assertIn("--keep apply to inventory-backup jobs only", err)
+        self.assertIn("--keep applies to config-backup and inventory-backup jobs only", err)
 
     def test_a_backup_administrator_may_neither_make_nor_change_one(self) -> None:
         code, _out, err = self.cli(

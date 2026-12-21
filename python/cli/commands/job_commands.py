@@ -327,19 +327,22 @@ class JobCommands:
 
         create_config_backup = commands.add_parser(
             "create-config-backup",
-            help="Create a config-backup job: exports the catalog into the root of repositories on a schedule.",
+            help="Create a config-backup job: exports the catalog into repositories on a schedule.",
             description=(
                 "Create a config-backup job.\n\n"
                 "Each run exports the catalog and the server configuration, as abr system export does, and stores the "
-                "encrypted archive in the root of each repository as abr-config-backup, keeping the copy it replaces "
-                "as abr-config-backup-previous. abr system import --repo brings either back onto a server whose "
-                "catalog is lost. The archive holds the credentials and encryption keys of the catalog, protected by "
-                f"the password only: set {EXPORT_PASSWORD_ENV_VAR} to script this, or omit it to be prompted. The "
+                "encrypted archive in this server's folder of each repository as "
+                ".abr-catalog/<server ID>/config-<time>-job-<job ID>, and keeps the newest it made there (--keep, 14 "
+                "by default, which an hourly job makes in 14 hours). Other servers that use the repository keep "
+                "theirs apart. abr system config-backups lists them, and abr system import --repo brings one back "
+                "onto a server whose catalog is lost. The archive holds the credentials and encryption keys of the "
+                f"catalog, protected by the password only: set {EXPORT_PASSWORD_ENV_VAR} to script this, or omit it to be prompted. The "
                 "server keeps the password encrypted with its credential key and never shows it.\n\n"
                 "Examples:\n"
                 '  abr job create-config-backup --name "Catalog" --repo "SMB-Main" --repo "S3-Offsite" '
                 "--schedule daily --time 01:00\n"
-                '  abr job create-config-backup --name "Catalog-hourly" --repo-id <repo-id> --schedule periodic --every 1h'
+                '  abr job create-config-backup --name "Catalog-hourly" --repo-id <repo-id> --schedule periodic '
+                "--every 1h --keep 72"
             ),
             formatter_class=CompactHelpFormatter,
         )
@@ -349,6 +352,12 @@ class JobCommands:
         )
         create_config_backup.add_argument(
             "--repo-id", dest="repo_ids", action="append", metavar="ID", help="A repository by ID; repeat for more"
+        )
+        create_config_backup.add_argument(
+            "--keep",
+            type=int,
+            metavar="N",
+            help="How many of the backups it made the job keeps in each repository, 1-3650 (default 14)",
         )
         self._add_schedule_arguments(create_config_backup)
         create_config_backup.set_defaults(handler=self.create_config_backup)
@@ -464,7 +473,10 @@ class JobCommands:
             "--keep",
             type=int,
             metavar="N",
-            help="Inventory-backup jobs only: how many of the backups it made the job keeps in each repository, 1-3650",
+            help=(
+                "Config-backup and inventory-backup jobs only: how many of the backups it made the job keeps in each "
+                "repository, 1-3650"
+            ),
         )
         recovery = edit.add_mutually_exclusive_group()
         recovery.add_argument(

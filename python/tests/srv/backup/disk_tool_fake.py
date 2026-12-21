@@ -31,6 +31,8 @@ class FakeDiskTool:
         # What info says of a backup, by its name under the folder asked for
         self.infos: dict[str, dict[str, Any]] = {}
         self.object_lock = "none"
+        # The repositories that take nothing more, by ID
+        self.full: set[str] = set()
 
     def folder(self, repository: dict[str, Any], abr_path: str | None) -> Path:
         if is_s3_repository(repository):
@@ -60,8 +62,16 @@ class FakeDiskTool:
         return backups, metadata
 
     def load(self, repository: dict[str, Any], abr_path: str | None, name: str, **_kwargs: Any) -> str:
+        self.loaded.append(str(self.folder(repository, abr_path) / f"{name}.abrm"))
+        return self._read(repository, abr_path, name)
+
+    def load_to_file(
+        self, repository: dict[str, Any], abr_path: str | None, name: str, target: Path, **_kwargs: Any
+    ) -> None:
+        target.write_text(self._read(repository, abr_path, name), encoding="utf-8")
+
+    def _read(self, repository: dict[str, Any], abr_path: str | None, name: str) -> str:
         path = self.folder(repository, abr_path) / f"{name}.abrm"
-        self.loaded.append(str(path))
         if not path.is_file():
             raise MetadataNotFound(f"no metadata is stored under '{path.with_suffix('')}'")
         try:
@@ -90,6 +100,8 @@ class FakeDiskTool:
         return {name: {"name": name, "status": "ok", **self.infos.get(name, {})} for name in names}
 
     def save(self, repository: dict[str, Any], abr_path: str | None, name: str, text: str, **kwargs: Any) -> None:
+        if str(repository.get("id") or "") in self.full:
+            raise StorageToolError("Failed to write metadata: No space left on device")
         path = self.folder(repository, abr_path) / f"{name}.abrm"
         path.parent.mkdir(parents=True, exist_ok=True)
         # With a source file the tool reads it itself
@@ -106,13 +118,18 @@ class FakeDiskTool:
 
     @contextlib.contextmanager
     def installed(self):
-        """The fake in place of the tool for the import, the rebuild, the manifest loader and writer, and the server's
-        own objects."""
+        """The fake in place of the tool for the import, the rebuild, the manifest loader and writer, the server's
+        own objects and its configuration backups."""
         # Looked up at each call, so a test can patch one of them on the fake
         manifests = "python.srv.services.session_manifests"
         rebuild = "python.srv.services.catalog_rebuild"
         catalog = "python.srv.services.repository_catalog"
+        config = "python.srv.services.config_backup_copies"
         with (
+            patch(f"{config}.list_repository_names", lambda *a, **kw: self.list_names(*a, **kw)),
+            patch(f"{config}.load_metadata_to_file", lambda *a, **kw: self.load_to_file(*a, **kw)),
+            patch(f"{config}.save_metadata", lambda *a, **kw: self.save(*a, **kw)),
+            patch(f"{config}.remove_disk_tool_backup", lambda *a, **kw: self.remove(*a, **kw)),
             patch(f"{manifests}.disk_tool_lists_metadata", lambda *a, **kw: True),
             patch(f"{manifests}.list_repository_names", lambda *a, **kw: self.list_names(*a, **kw)),
             patch(f"{catalog}.disk_tool_lists_metadata", lambda *a, **kw: True),

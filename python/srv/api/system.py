@@ -118,7 +118,7 @@ def list_config_backups(
     repo: str | None = Query(default=None, description="The repository by name"),
     repo_id: str | None = Query(default=None, description="The repository by ID"),
 ) -> ConfigBackupListResult:
-    """The configuration backups in the root of a repository, current and previous, without their archives."""
+    """The configuration backups a repository holds, of every server that wrote some, without their archives."""
     return catalog_snapshots.list_catalog_snapshots({"repo": repo, "repo_id": repo_id})
 
 

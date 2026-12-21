@@ -611,6 +611,8 @@ class JobService:
             payload["repos"] = repos
         if repo_ids:
             payload["repo_ids"] = repo_ids
+        if getattr(args, "keep", None) is not None:
+            payload["keep"] = int(args.keep)
         schedule_given = bool(getattr(args, "schedule", None)) or self._schedule_detail_fields_present(args)
         schedule = self.build_schedule_payload(args) if schedule_given else None
         if schedule is not None:
@@ -836,17 +838,20 @@ class JobService:
             payload["task_parameters"] = task_parameter_updates
 
         recovery_key = getattr(args, "recovery_key", None)
-        if getattr(args, "keep", None) is not None or recovery_key is not None:
-            if job_type != "inventory-backup":
-                options = {"--keep": getattr(args, "keep", None), "--new-recovery-key/--no-recovery-key": recovery_key}
-                flags = [flag for flag, value in options.items() if value is not None]
+        if getattr(args, "keep", None) is not None:
+            if job_type not in ("config-backup", "inventory-backup"):
                 raise ValueError(
-                    f"{', '.join(flags)} apply to inventory-backup jobs only, and {job.get('name')} is a {job_type} job"
+                    "--keep applies to config-backup and inventory-backup jobs only, and "
+                    f"{job.get('name')} is a {job_type} job"
                 )
-            if getattr(args, "keep", None) is not None:
-                payload["keep"] = int(args.keep)
-            if recovery_key is not None:
-                payload["recovery_key"] = bool(recovery_key)
+            payload["keep"] = int(args.keep)
+        if recovery_key is not None:
+            if job_type != "inventory-backup":
+                raise ValueError(
+                    "--new-recovery-key/--no-recovery-key apply to inventory-backup jobs only, and "
+                    f"{job.get('name')} is a {job_type} job"
+                )
+            payload["recovery_key"] = bool(recovery_key)
 
         # --set-password alone is an edit too: the password is added once the job is known to take one
         if not payload and not getattr(args, "set_password", False):

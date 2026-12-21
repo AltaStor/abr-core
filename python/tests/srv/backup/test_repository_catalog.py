@@ -20,7 +20,7 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
-from python.srv.services import repository_catalog, session_manifests
+from python.srv.services import catalog_folder, repository_catalog, session_manifests
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import job_records, repository_admin, session_records
 from python.tests.srv.backup.test_repository_rebuild import (
@@ -483,6 +483,66 @@ class RepoAddTests(_Catalog):
         self.assertEqual(REPOSITORIES, {})
         self.assertEqual(self.marker()["server_id"], OLD_SERVER)
         self.assertEqual(self.add(force=True)["id"], "repo-old")
+
+    def definitions_of(self, server: str, age: timedelta, name: str | None = None) -> None:
+        folder = self.root / ".abr-catalog" / server
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = (datetime.now(timezone.utc) - age).strftime(repository_catalog.STAMP_FORMAT)
+        document = {"format": repository_catalog.DEFINITIONS_FORMAT, "server_id": server, "server_name": name}
+        (folder / f"jobs-{stamp}.abrm").write_text(json.dumps(document), encoding="utf-8")
+
+    def test_a_server_the_marker_no_longer_names_still_needs_force(self) -> None:
+        # The first server goes on writing after this one was added by force, which put its own ID into the marker
+        self.location(age=timedelta(hours=3))
+        self.definitions_of(OLD_SERVER, timedelta(minutes=5), "abr-01")
+        self.add(force=True)
+        self.assertEqual(self.marker()["server_id"], OWN_SERVER)
+        REPOSITORIES.clear()
+
+        with self.assertRaises(ApiError) as refused:
+            self.add()
+
+        self.assertEqual(refused.exception.code, "repository_used_by_another_server")
+        self.assertIn(f"written by server abr-01 ({OLD_SERVER})", refused.exception.message)
+
+    def test_a_server_that_only_wrote_a_configuration_backup_is_seen(self) -> None:
+        self.location(age=timedelta(days=30))
+        name = catalog_folder.config_backup_name(datetime.now(timezone.utc) - timedelta(hours=1))
+        folder = self.root / ".abr-catalog" / "server-third"
+        folder.mkdir(parents=True)
+        (folder / f"{name}.abrm").write_text("{}", encoding="utf-8")
+
+        with self.assertRaises(ApiError) as refused:
+            self.add()
+
+        self.assertEqual(refused.exception.details["server_id"], "server-third")
+
+    def test_a_server_that_wrote_long_ago_needs_no_force(self) -> None:
+        self.location(age=timedelta(days=30))
+        self.definitions_of("server-third", timedelta(days=3))
+
+        found = self.add()["found"]
+
+        self.assertEqual((found["server_id"], [server["server_id"] for server in found["servers"]]), (
+            OLD_SERVER, ["server-third", OLD_SERVER]
+        ))
+
+    def test_verify_names_the_other_servers_that_write_into_the_repository(self) -> None:
+        self.location(age=timedelta(days=30))
+        created = self.add()
+        self.definitions_of(OWN_SERVER, timedelta(minutes=1))
+        alone = repository_catalog.shared_with_other_servers(REPOSITORIES[created["id"]])
+        self.definitions_of(OLD_SERVER, timedelta(hours=2), "abr-01")
+
+        checked = {"status": "success"}
+        with patch.object(
+            repository_admin.repository_checks, "_repository_verification_result", return_value=checked
+        ):
+            warnings = repository_admin.verify_repository(created["id"])["warnings"]
+
+        self.assertEqual(alone, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(f"Server abr-01 ({OLD_SERVER}) uses this repository too", warnings[0])
 
     def test_an_id_the_catalog_has_already_is_not_taken_twice(self) -> None:
         self.location()

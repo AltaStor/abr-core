@@ -49,21 +49,23 @@ All notable changes to this project are documented in this file.
   `abr repo show-jobs --name <name>` shows them, API `GET /api/v1/repositories/{id}/job-definitions`. The rebuild gives
   the jobs and inventories it recreates their settings from them, and the points their GFS marks and bin states.
 - `abr repo add` and `abr repo verify` write a marker, `.abr-catalog/repository`, that names the repository and the
-  server using it. Adding a location that holds one, or sessions, says what it holds, and the repository takes the
-  repository ID they were written under. A location another server wrote into within the last two days is refused
-  (409 `repository_used_by_another_server`) unless `--force` is given.
+  server that added it. Adding a location that holds one, or sessions, says what it holds, and the repository takes
+  the repository ID they were written under. A location another server wrote into within the last two days is refused
+  (409 `repository_used_by_another_server`) unless `--force` is given. Every server that writes there is seen, by the
+  marker and by the names of its job definitions and configuration backups, also after another one was added with
+  `--force`, and `abr repo verify` warns of each.
 - The rebuild and `abr backup import` read all manifests of a repository with one run of the disk tool
   (`meta_load --recursive`), and the rebuild takes from one `info --recursive` the exact size of the disks of older
   sessions and, in an S3 repository with Object Lock, until when each point is held. With a disk tool without
   `--recursive` they read one manifest a run, as before.
-- `abr repo rebuild --name <name> [--dry-run] [--use-config-backup [--previous]] [--adopt-server <id>]` and
-  `abr repo rebuild --all` register the sessions of a repository the catalog does not hold, under the restore point,
-  job and session IDs their manifests name (IDs derived from the repository and the session for manifests of 26.11),
-  with chains built by job and VM and each link checked disk by disk and, for Proxmox VE, by SMBIOS UUID. Missing
-  jobs and inventories come back as disabled placeholders whose retention waits until an admin enables the job. With
-  the password of the repository's configuration backup, the points, sessions, jobs, inventories and keys it recorded
-  come back from it without reading their manifests, and only newer sessions are read. API
-  `POST /api/v1/repositories/{id}/rebuild`, permission `repository.rebuild`, and `system.import` as well when the
+- `abr repo rebuild --name <name> [--dry-run] [--use-config-backup [--previous | --backup <name>] [--from-server
+  <server>]] [--adopt-server <id>]` and `abr repo rebuild --all` register the sessions of a repository the catalog does
+  not hold, under the restore point, job and session IDs their manifests name (IDs derived from the repository and the
+  session for manifests of 26.11), with chains built by job and VM and each link checked disk by disk and, for Proxmox
+  VE, by SMBIOS UUID. Missing jobs and inventories come back as disabled placeholders whose retention waits until an
+  admin enables the job. With the password of a configuration backup of the repository, the points, sessions, jobs,
+  inventories and keys it recorded come back from it without reading their manifests, and only newer sessions are read.
+  API `POST /api/v1/repositories/{id}/rebuild`, permission `repository.rebuild`, and `system.import` as well when the
   password is given; the session type is `repository-rebuild`.
 - Restore points keep the useful part of their manifest in the catalog as `details`, with the same keys for vSphere,
   Hyper-V and Proxmox VE (VM, backup, encryption, sizes, disks, platform), and record `server_id`, `job_type` and the
@@ -71,17 +73,20 @@ All notable changes to this project are documented in this file.
   get them from the catalog's copy of their manifest at startup or when the manifest is next read.
 
 - Configuration backups in the repositories: `abr system export --repo <name>` stores the encrypted catalog export in
-  the root of a repository as `abr-config-backup`, through the disk tool, and keeps the copy it replaces as
-  `abr-config-backup-previous`. `abr system import --repo <name> [--previous]` restores either, and
-  `abr system config-backups --repo <name>` lists them without the password. The object is JSON with the time, the
-  server ID, the product version and the counts in plain text, and the archive encrypted as before. In an S3
-  repository with Object Lock both copies are held for the repository's retention, as its backups are, and a copy the
-  bucket does not lock fails the backup (502 `config_backup_not_locked`).
-- Config-backup jobs: `abr job create-config-backup --name <name> --repo <name> [--repo ...] --schedule ...` exports the
-  catalog into each of its repositories on its schedule. Its password is kept encrypted with the credential key and
-  never shown; `abr job edit --set-password` gives it again. API `POST /api/v1/jobs/config-backup`. Creating one needs
-  `system.export`, and changing one needs it besides `job.edit`, since the job writes the whole catalog under its
-  password.
+  the server's own folder of a repository as `.abr-catalog/<server ID>/config-<UTC time>`, through the disk tool, and
+  keeps the newest 14 made so. Several servers can use one repository, and none touches the configuration backups of
+  another. `abr system import --repo <name> [--previous | --backup <name>]` restores one of this server; that of another
+  server has to be named with `--from-server <server ID or host name>` (409 `config_backup_server_needed`), unless this
+  server holds no restore point and the repository only those of one server. `abr system config-backups --repo <name>`
+  lists them, each with its server, without the password. The object is JSON with the time, the server's ID and host
+  name, the job, the product version and the counts in plain text, and the archive encrypted as before. In an S3
+  repository with Object Lock each is held for the repository's retention, as its backups are, and one the bucket does
+  not lock fails the backup (502 `config_backup_not_locked`).
+- Config-backup jobs: `abr job create-config-backup --name <name> --repo <name> [--repo ...] [--keep N] --schedule ...`
+  exports the catalog into each of its repositories on its schedule and keeps the newest N it made there, 14 by default.
+  Its password is kept encrypted with the credential key and never shown; `abr job edit --set-password` gives it again.
+  API `POST /api/v1/jobs/config-backup`. Creating one needs `system.export`, and changing one needs it besides
+  `job.edit`, since the job writes the whole catalog under its password.
 - `abr backup import` finds sessions with the disk tool's `list --recursive --metadata` and reads their manifests with
   `meta_load`, so it works for S3 repositories as well; `abr repo rescan` counts the sessions S3 repositories hold that
   the catalog does not know. It needs abr-disk-tools with `list --metadata`.
@@ -571,8 +576,8 @@ All notable changes to this project are documented in this file.
   repository, and the last run's result counted in VMs. The table now shows - for VMS and COMPRESSION, ENCRYPTED true,
   since their archives are always encrypted, every repository, and the result alone; `--output json` is unchanged.
 - `abr repo show-jobs` showed an inventory-backup or config-backup job as "0 VM(s) ... retention - day(s)". Each job
-  now says in the words of its type what it backs up, into which repositories, and how many an inventory-backup job
-  keeps.
+  now says in the words of its type what it backs up, into which repositories, and how many an inventory-backup or
+  config-backup job keeps.
 - `abr inventory-backup verify`, `files`, `extract`, `diff` and `guide` without `--password`, for a backup that no
   password of the server's jobs opens, said that the backup needs a password without naming the flag. The error now
   says to give it with `--password`, which reads ABR_INVENTORY_BACKUP_PASSWORD or asks for it.
@@ -698,8 +703,6 @@ All notable changes to this project are documented in this file.
   now also read from the node, where the VM runs now, when the restore starts and again before the VM is stopped or
   created, and a restore whose disks cannot fit on a thick LVM storage even after the VM's own volumes are removed is
   refused.
-- `abr system export --repo` and a config-backup job narrowed a local repository folder of mode 755 to 750 without a
-  word; the export now warns of it on stderr and the job in its session's warnings, as `abr repo verify` does.
 - A first setup of a Proxmox VE cluster that failed, for example because apt could not install the package on the
   second node, left the abr-pve-backup package on the nodes it reached, with its dependencies, although the key, the
   token, the user and the role were taken back. The setup now removes the package it installed from nodes that had none,
@@ -768,12 +771,12 @@ All notable changes to this project are documented in this file.
   test` passed it, since the host's own connection never shows its cluster. The server now asks the vCenter that
   manages the host, and refuses a clustered host with `esx_host_in_cluster` naming the cluster. A backup through such
   an inventory added earlier is refused before its snapshot when the host is in a cluster.
-- A local repository whose folder let others in, such as one made with mode 755, took backups and passed
-  `abr repo verify`, but refused its configuration backup, and `abr repo rescan` showed it with nothing to import.
-  `repo add`, `repo edit`, `repo verify`, `repo rescan` and a configuration backup now narrow such a folder to 750, what
-  abr-vmdk-tool opens, and say so. A folder the server may not change is warned of, and a folder an admin shares over
-  SMB by hand keeps the group's write, with that warning. When the sessions of a repository cannot be listed,
-  `repo rescan` says why, in `warnings`.
+- A local repository whose folder let others in, such as one made with mode 755, took backups and passed `abr repo
+  verify`, but refused its configuration backup, and `abr repo rescan` showed it with nothing to import. `repo add`,
+  `repo edit`, `repo verify` and `repo rescan` now narrow such a folder to 750, what abr-vmdk-tool opens, and say so,
+  and a configuration backup goes into a folder of its own whatever the mode. A folder the server may not change is
+  warned of, and a folder an admin shares over SMB by hand keeps the group's write, with that warning. When the sessions
+  of a repository cannot be listed, `repo rescan` says why, in `warnings`.
 - A server that could not start, such as one whose MongoDB did not answer in time, exited with status 0 under the
   uvicorn of Debian, so systemd did not start it again.
 - A MongoDB outage longer than the session lifetime signed every user out, and the CLI reported "not authenticated".

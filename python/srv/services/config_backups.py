@@ -1,26 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 
-"""Configuration backups: the encrypted catalog export, kept in the root of a repository.
+"""Configuration backups: the encrypted catalog export, kept in repositories.
 
-abr system export --repo writes the archive of abr system export into a repository as the metadata object
-abr-config-backup.abrm, through the disk tool, and keeps the one it replaces as abr-config-backup-previous.abrm: the
-current and the previous copy. abr system import --repo brings either back onto a server whose catalog is lost.
-A config-backup job does the export on its own schedule, into one or more repositories. In an S3 repository with
-Object Lock both copies are held for the repository's retention, as its backups are.
+abr system export --repo writes the archive of abr system export into a repository through the disk tool, and abr
+system import --repo brings it back onto a server whose catalog is lost.
+A config-backup job does the export on its own schedule, into one or more repositories, and keeps the newest N it
+made in each.
 
-The object is JSON: the time, the server, the product version and the counts in plain text, so a copy can be told
-apart without its password, and the archive itself, encrypted with the password as abr system export encrypts it.
+config_backup_copies.py has the objects themselves: where they lie, what they say of themselves and which one is
+taken back.
 """
 
 from __future__ import annotations
 
-import base64
-import json
 import logging
-import tempfile
 import time
-from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -34,36 +29,23 @@ from python.srv.core.mongo_db_wrapper import (
     persist_task,
 )
 from python.srv.core.storage_tool import (
-    MetadataNotFound,
-    StorageToolError,
-    apply_repository_immutability,
     extract_s3_config,
-    immutability_is_enabled,
     is_s3_repository,
-    load_metadata_to_file,
-    normalize_immutability_config,
     normalize_s3_prefix,
-    repository_root,
-    save_metadata,
 )
 from python.srv.core.utils import utc_now
+from python.srv.services import config_backup_copies
 from python.srv.services.api_errors import api_error
+from python.srv.services.config_backup_copies import DEFAULT_KEEP, MAX_KEEP
 
 logger = logging.getLogger(__name__)
-
-CONFIG_BACKUP_NAME = "abr-config-backup"
-PREVIOUS_CONFIG_BACKUP_NAME = "abr-config-backup-previous"
-COPIES = {"current": CONFIG_BACKUP_NAME, "previous": PREVIOUS_CONFIG_BACKUP_NAME}
-ENVELOPE_FORMAT = "altastor-config-backup"
-ENVELOPE_VERSION = 1
 
 JOB_TYPE = "config-backup"
 TASK_TYPE = "config-backup"
 WORKER_MODE = "config-backup"
-SAVE_TIMEOUT_SECONDS = 900
 # What abr job edit may change on a config-backup job
 EDITABLE_FIELDS = frozenset(
-    {"name", "schedule", "enabled", "description", "repo", "repo_id", "repos", "repo_ids", "password"}
+    {"name", "schedule", "enabled", "description", "repo", "repo_id", "repos", "repo_ids", "password", "keep"}
 )
 
 ProgressCallback = Callable[[dict[str, Any]], None] | None
@@ -72,206 +54,70 @@ ProgressCallback = Callable[[dict[str, Any]], None] | None
 # ---- the copies in a repository ----------------------------------------------------------------------------------
 
 
-def _where(repository: dict[str, Any], name: str) -> str:
-    if is_s3_repository(repository):
-        bucket = str(extract_s3_config(repository).get("bucket") or "")
-        root = repository_root(repository)
-        return f"s3://{bucket}/{root + '/' if root else ''}{name}.abrm"
-    return f"{repository_root(repository).rstrip('/')}/{name}.abrm"
+def _holds_no_points() -> bool:
+    return not any(True for _ in catalog_records(BACKUPS))
 
 
-def _envelope(manifest: dict[str, Any], archive: bytes, repository: dict[str, Any]) -> dict[str, Any]:
-    from python.srv.services import server_identity
+def _ensure_mounted(repository: dict[str, Any]) -> None:
+    from python.srv.services.engine import point_storage
 
-    return {
-        "format": ENVELOPE_FORMAT,
-        "format_version": ENVELOPE_VERSION,
-        "product": manifest.get("product"),
-        "product_version": manifest.get("product_version"),
-        "server_id": server_identity.server_id(),
-        "created_at": manifest.get("exported_at") or utc_now(),
-        "repository_id": repository.get("id"),
-        "repository_name": repository.get("name"),
-        "counts": manifest.get("counts") or {},
-        "archive_base64": base64.b64encode(archive).decode("ascii"),
-    }
+    point_storage._ensure_share_mounted(repository)
 
 
-def _summary(envelope: dict[str, Any], which: str, size: int) -> dict[str, Any]:
-    return {
-        "copy": which,
-        "name": COPIES[which],
-        "created_at": envelope.get("created_at"),
-        "server_id": envelope.get("server_id"),
-        "product_version": envelope.get("product_version"),
-        "repository_id": envelope.get("repository_id"),
-        "repository_name": envelope.get("repository_name"),
-        "counts": envelope.get("counts") or {},
-        "size_bytes": size,
-    }
-
-
-def _load_text(repository: dict[str, Any], name: str) -> str:
-    """The object name in the root of the repository. Raises MetadataNotFound when there is none."""
-    with tempfile.TemporaryDirectory(prefix="abr-config-backup-") as folder:
-        target = Path(folder) / f"{name}.json"
-        load_metadata_to_file(repository, repository_root(repository), name, target, timeout=SAVE_TIMEOUT_SECONDS)
-        return target.read_text(encoding="utf-8")
-
-
-def _parse_envelope(text: str, repository: dict[str, Any], name: str) -> dict[str, Any]:
-    try:
-        envelope = json.loads(text)
-    except ValueError as exc:
-        raise api_error(
-            422, "invalid_config_backup", f"{_where(repository, name)} is not a configuration backup: {exc}"
-        ) from exc
-    if not isinstance(envelope, dict) or envelope.get("format") != ENVELOPE_FORMAT:
-        raise api_error(422, "invalid_config_backup", f"{_where(repository, name)} is not a configuration backup")
-    if not isinstance(envelope.get("archive_base64"), str):
-        raise api_error(422, "invalid_config_backup", f"{_where(repository, name)} holds no archive")
-    return envelope
-
-
-def read_config_backup(repository: dict[str, Any], which: str = "current") -> dict[str, Any]:
-    """The current or the previous configuration backup of a repository."""
-    if which not in COPIES:
-        raise api_error(422, "invalid_argument", "Choose the current or the previous configuration backup")
-    name = COPIES[which]
-    try:
-        text = _load_text(repository, name)
-    except MetadataNotFound as exc:
-        raise api_error(
-            404,
-            "config_backup_not_found",
-            f"Repository {repository.get('name')} holds no {which} configuration backup ({_where(repository, name)})",
-            repository_id=repository.get("id"),
-        ) from exc
-    except StorageToolError as exc:
-        raise api_error(
-            502,
-            "config_backup_unreadable",
-            f"The {which} configuration backup of repository {repository.get('name')} cannot be read: {exc}",
-            repository_id=repository.get("id"),
-        ) from exc
-    envelope = _parse_envelope(text, repository, name)
-    envelope["_size_bytes"] = len(text)
-    return envelope
+def choose_config_backup(
+    repository: dict[str, Any], which: str = "current", *, from_server: str = ""
+) -> config_backup_copies.ConfigBackupName:
+    """The configuration backup of a repository that a request means."""
+    _ensure_mounted(repository)
+    return config_backup_copies.choose_copy(repository, which, from_server=from_server, fresh=_holds_no_points())
 
 
 def list_config_backups(repository: dict[str, Any]) -> dict[str, Any]:
-    """The configuration backups a repository holds, without their archives."""
-    copies: list[dict[str, Any]] = []
-    missing: list[str] = []
-    for which in COPIES:
-        try:
-            envelope = read_config_backup(repository, which)
-        except Exception as exc:  # noqa: BLE001 - each copy is reported on its own
-            code = getattr(exc, "code", "")
-            if code == "config_backup_not_found":
-                missing.append(which)
-                continue
-            copies.append({"copy": which, "name": COPIES[which], "error": getattr(exc, "message", str(exc))})
-            continue
-        copies.append(_summary(envelope, which, int(envelope.get("_size_bytes") or 0)))
+    """The configuration backups a repository holds, of every server, without their archives."""
+    _ensure_mounted(repository)
+    return config_backup_copies.list_copies(repository, fresh=_holds_no_points())
+
+
+def _jobs_storing_in(repository_id: str) -> set[str]:
+    """This server's config-backup jobs that store in a repository."""
     return {
-        "repository_id": repository.get("id"),
-        "repository_name": repository.get("name"),
-        "copies": copies,
-        "missing": missing,
+        str(job.get("id"))
+        for job in catalog_records(JOBS)
+        if is_config_backup_job(job)
+        and repository_id in {str(value) for value in _settings(job).get("repository_ids") or []}
     }
 
 
-def _object_lock(repository: dict[str, Any]) -> dict[str, Any] | None:
-    """The Object Lock a repository holds its backups under, or None when it has none."""
-    if not is_s3_repository(repository):
-        return None
-    config = normalize_immutability_config(extract_s3_config(repository).get("immutability"))
-    return config if immutability_is_enabled(config) else None
+def write_config_backup(
+    repository: dict[str, Any], password: str, *, session_id: str | None = None, job: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Export the catalog into a repository, for a job or by hand, and keep the newest of those before it."""
+    from python.srv.services.engine import catalog_snapshots
 
-
-def _hold(repository: dict[str, Any], name: str, lock: dict[str, Any] | None) -> str | None:
-    """Put a copy under the repository's Object Lock retention. Answers until when it is held."""
-    if lock is None:
-        return None
-    try:
-        held = apply_repository_immutability(
-            repository,
-            repository_root(repository),
-            name,
-            retention_days=int(lock["retention_days"]),
-            timeout=SAVE_TIMEOUT_SECONDS,
-        )
-    except StorageToolError as exc:
-        raise api_error(
-            502,
-            "config_backup_not_locked",
-            f"The configuration backup was stored in repository {repository.get('name')} as "
-            f"{_where(repository, name)}, but it could not be put under the repository's Object Lock: {exc}",
-            repository_id=repository.get("id"),
-        ) from exc
-    return str((held or {}).get("held_until") or "") or None
-
-
-def write_config_backup(repository: dict[str, Any], password: str, *, session_id: str | None = None) -> dict[str, Any]:
-    """Export the catalog into the root of a repository, keeping the copy it replaces as the previous one."""
-    from python.srv.services.engine import catalog_snapshots, repository_checks
-
+    # The tool makes the server's folder, so an unmounted share would take the export onto the server's own disk
+    _ensure_mounted(repository)
     manifest, archive = catalog_snapshots.catalog_snapshot_archive(password, session_id=session_id)
-    text = json.dumps(_envelope(manifest, archive, repository), indent=1)
-    root = repository_root(repository)
-    # The copies go into the repository's folder itself, which backups never open
-    narrowed = repository_checks.narrow_repository_folder(repository)
-    previous_kept = False
-    try:
-        current = _load_text(repository, CONFIG_BACKUP_NAME)
-    except MetadataNotFound:
-        current = None
-    except StorageToolError as exc:
-        # A copy that cannot be read is not worth keeping as the previous one
-        logger.warning(
-            "The configuration backup in repository %s cannot be read, so it is not kept as the previous one: %s",
-            repository.get("name"),
-            exc,
-        )
-        current = None
-    lock = _object_lock(repository)
-    held_until = None
-    try:
-        if current is not None:
-            save_metadata(repository, root, PREVIOUS_CONFIG_BACKUP_NAME, current, timeout=SAVE_TIMEOUT_SECONDS)
-            previous_kept = True
-        if previous_kept:
-            _hold(repository, PREVIOUS_CONFIG_BACKUP_NAME, lock)
-        save_metadata(repository, root, CONFIG_BACKUP_NAME, text, timeout=SAVE_TIMEOUT_SECONDS)
-        held_until = _hold(repository, CONFIG_BACKUP_NAME, lock)
-    except StorageToolError as exc:
-        raise api_error(
-            502,
-            "config_backup_failed",
-            f"The configuration backup could not be stored in repository {repository.get('name')}: {exc}",
-            repository_id=repository.get("id"),
-        ) from exc
-    logger.info(
-        "Stored the configuration backup in repository %s (%d bytes)%s%s",
-        repository.get("name"),
-        len(text),
-        ", the copy it replaced kept as the previous one" if previous_kept else "",
-        f", both held under Object Lock ({lock['mode']}) until {held_until}" if lock else "",
+    stored = config_backup_copies.write_copy(
+        repository,
+        manifest,
+        archive,
+        job=job,
+        keep=_keep(_settings(job)) if job else DEFAULT_KEEP,
+        jobs=_jobs_storing_in(str(repository.get("id") or "")),
     )
     return {
         "repository_id": repository.get("id"),
         "repository_name": repository.get("name"),
-        "location": _where(repository, CONFIG_BACKUP_NAME),
-        "name": CONFIG_BACKUP_NAME,
-        "previous_kept": previous_kept,
-        "previous_location": _where(repository, PREVIOUS_CONFIG_BACKUP_NAME) if previous_kept else None,
+        "location": stored.location,
+        "name": stored.name,
+        "previous_kept": stored.earlier > 0,
+        "earlier_kept": stored.earlier,
+        "removed": stored.removed,
+        "held": stored.held,
         "created_at": manifest.get("exported_at"),
-        "size_bytes": len(text),
-        "object_lock": {"mode": lock["mode"], "retention_days": lock["retention_days"], "held_until": held_until}
-        if lock
-        else None,
-        "warnings": [narrowed] if narrowed else [],
+        "size_bytes": stored.size_bytes,
+        "object_lock": stored.object_lock,
+        "warnings": stored.warnings,
         "manifest": manifest,
     }
 
@@ -322,16 +168,21 @@ def _drop_reading_repository(reading: dict[str, Any]) -> str | None:
     return str(replacement.get("id") or "")
 
 
-def restore_config_backup(repository: dict[str, Any], password: str, which: str = "current") -> dict[str, Any]:
-    """Import the current or the previous configuration backup of a repository into the catalog."""
+def restore_config_backup(
+    repository: dict[str, Any], password: str, which: str = "current", *, from_server: str = ""
+) -> dict[str, Any]:
+    """Import a configuration backup of a repository into the catalog."""
     from python.srv.services.engine import catalog_snapshots
 
-    envelope = read_config_backup(repository, which)
-    result = catalog_snapshots.import_catalog_snapshot({"password": password, "archive_base64": envelope["archive_base64"]})
+    copy = choose_config_backup(repository, which, from_server=from_server)
+    envelope = config_backup_copies.read_copy(repository, copy)
+    result = catalog_snapshots.import_catalog_snapshot(
+        {"password": password, "archive_base64": envelope["archive_base64"]},
+        check_server=lambda server_id: config_backup_copies.ensure_written_by(copy, server_id),
+    )
     replaced_by = _drop_reading_repository(repository)
     result["config_backup"] = {
-        **_summary(envelope, which, int(envelope.get("_size_bytes") or 0)),
-        "location": _where(repository, COPIES[which]),
+        **config_backup_copies.summary(repository, copy, envelope, which if which in ("current", "previous") else None),
         "read_through_repository_id": repository.get("id"),
         "read_through_repository_replaced_by": replaced_by,
     }
@@ -354,8 +205,15 @@ def _settings(job: dict[str, Any]) -> dict[str, Any]:
     return settings if isinstance(settings, dict) else {}
 
 
+def _keep(settings: dict[str, Any]) -> int:
+    try:
+        return max(1, int(settings.get("keep") or DEFAULT_KEEP))
+    except (TypeError, ValueError):
+        return DEFAULT_KEEP
+
+
 def normalize_config_backup_fields(item: dict[str, Any]) -> None:
-    """The settings of a config-backup job: its repositories and the archive password."""
+    """The settings of a config-backup job: its repositories, the archive password and how many backups it keeps."""
     settings = _settings(item)
     ids = [str(value) for value in settings.get("repository_ids") or [] if str(value or "").strip()]
     names = [str((REPOSITORIES.get(value) or {}).get("name") or "") for value in ids]
@@ -364,6 +222,7 @@ def normalize_config_backup_fields(item: dict[str, Any]) -> None:
         "repository_ids": ids,
         "repository_names": [name or (stored_names[index] if index < len(stored_names) else "") for index, name in enumerate(names)],
         "encryption_key": str(settings.get("encryption_key") or ""),
+        "keep": _keep(settings),
         "last_results": [entry for entry in settings.get("last_results") or [] if isinstance(entry, dict)],
     }
     item["repo_id"] = ids[0] if ids else ""
@@ -371,7 +230,8 @@ def normalize_config_backup_fields(item: dict[str, Any]) -> None:
 
 
 def apply_config_backup_settings(job: dict[str, Any], payload: dict[str, Any], *, creating: bool) -> bool:
-    """Take the repositories and the password of a config-backup job from a request. Answers whether any changed."""
+    """Take the repositories, the password and the count of a config-backup job from a request. Answers whether any
+    changed."""
     from python.srv.services.auth_service import MIN_PASSWORD_LENGTH
     from python.srv.services.engine import repository_records
 
@@ -395,6 +255,15 @@ def apply_config_backup_settings(job: dict[str, Any], payload: dict[str, Any], *
             )
         settings["encryption_key"] = password
         changed = True
+    if payload.get("keep") is not None:
+        try:
+            keep = int(payload["keep"])
+        except (TypeError, ValueError):
+            keep = 0
+        if not 1 <= keep <= MAX_KEEP:
+            raise api_error(422, "invalid_job", f"keep is the number of backups to keep, from 1 to {MAX_KEEP}")
+        settings["keep"] = keep
+        changed = True
     if creating:
         if not settings.get("repository_ids"):
             raise api_error(422, "invalid_job", "A config-backup job needs at least one repository (--repo)")
@@ -414,7 +283,7 @@ def config_backup_view(job: dict[str, Any]) -> dict[str, Any]:
             for index, repository_id in enumerate(ids)
         ],
         "password_set": bool(settings.get("encryption_key")),
-        "copies": [CONFIG_BACKUP_NAME, PREVIOUS_CONFIG_BACKUP_NAME],
+        "keep": _keep(settings),
         "last_results": [entry for entry in settings.get("last_results") or [] if isinstance(entry, dict)],
     }
 
@@ -506,7 +375,7 @@ def run_config_backup(task: dict[str, Any], progress_callback: ProgressCallback 
             continue
         _report(progress_callback, progress, f"Storing the configuration backup in repository {repository.get('name')}")
         try:
-            written = write_config_backup(repository, password, session_id=str(task.get("id") or "") or None)
+            written = write_config_backup(repository, password, session_id=str(task.get("id") or "") or None, job=job)
         except Exception as exc:  # noqa: BLE001 - one repository failing leaves the others to try
             message = f"Repository {repository.get('name')}: {getattr(exc, 'message', str(exc))}"
             warnings.append(message)
@@ -515,16 +384,28 @@ def run_config_backup(task: dict[str, Any], progress_callback: ProgressCallback 
                 {"repository_id": repository_id, "repository_name": repository.get("name"), "status": "failed", "message": message}
             )
             continue
-        for note in written.get("warnings") or []:
-            warnings.append(note)
-            _warn(progress_callback, progress, note, "repository_folder_mode")
+        for note in written["warnings"]:
+            message = f"Repository {repository.get('name')}: {note}"
+            warnings.append(message)
+            _warn(progress_callback, progress, message, "config_backup_warning")
+        if written["held"]:
+            # Not a warning: it is what Object Lock is for, and a run after the holds end removes them
+            _report(
+                progress_callback,
+                progress,
+                f"Repository {repository.get('name')}: {len(written['held'])} older configuration backup(s) stay "
+                f"under Object Lock until their holds end, so more than {_keep(settings)} are kept for now",
+            )
         results.append(
             {
                 "repository_id": repository_id,
                 "repository_name": repository.get("name"),
                 "status": "ok",
+                "name": written["name"],
                 "location": written["location"],
                 "previous_kept": written["previous_kept"],
+                "removed": written["removed"],
+                "held": written["held"],
                 "object_lock": written["object_lock"],
                 "size_bytes": written["size_bytes"],
                 "created_at": written["created_at"],

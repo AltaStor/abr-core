@@ -14,9 +14,10 @@ from ..parsing.secret_arguments import confirms, read_secret
 from .base import CommandDependencies
 
 PASSWORD_ENV_VAR = "ABR_EXPORT_PASSWORD"
-# The names of the configuration backups in the root of a repository, as the server stores them
-CONFIG_BACKUP_NAME = "abr-config-backup"
-PREVIOUS_CONFIG_BACKUP_NAME = "abr-config-backup-previous"
+FROM_SERVER_HELP = (
+    "The server whose configuration backup is meant, by its ID or host name; needed for one of another server, unless "
+    "this server holds no restore point and the repository only those of that server"
+)
 CATALOG_TABLE_LABELS = {
     "hypervisors": "inventories",
 }
@@ -31,6 +32,14 @@ def _read_password(prompt: str) -> str:
             message=f"No password provided; set {PASSWORD_ENV_VAR} or run interactively",
             exit_code=INVALID_USAGE,
         ) from exc
+
+
+def server_label(record: dict) -> str:
+    """The server of a configuration backup in a table: this one, or its host name with its ID."""
+    if record.get("this_server"):
+        return "this"
+    name = record.get("server_name")
+    return f"{name} ({record.get('server_id')})" if name else str(record.get("server_id") or "-")
 
 
 def _label_counts(counts: dict) -> str:
@@ -111,9 +120,9 @@ class SystemCommands:
                 f"performs the encryption; set {PASSWORD_ENV_VAR} to script this "
                 "non-interactively, or omit it to be prompted.\n\n"
                 "With --file the archive is written to a file of this machine. With --repo or --repo-id the server "
-                f"stores it in the root of the repository as {CONFIG_BACKUP_NAME}, keeping the copy it replaces as "
-                f"{PREVIOUS_CONFIG_BACKUP_NAME}, so the repository holds the current and the previous configuration "
-                "backup; abr job create-config-backup does the same on a schedule\n\n"
+                "stores it in its own folder of the repository, as .abr-catalog/<server ID>/config-<time>, and keeps "
+                "the newest 14 made so; other servers that use the repository keep theirs apart. abr job "
+                "create-config-backup does the same on a schedule, and abr system config-backups lists them\n\n"
                 "Examples:\n"
                 "  abr system export --file /var/backups/altastor-export.enc\n"
                 '  abr system export --repo "SMB-Main"'
@@ -122,7 +131,7 @@ class SystemCommands:
         )
         export_target = export.add_mutually_exclusive_group(required=True)
         export_target.add_argument("--file", help="Path to write the encrypted export archive to")
-        export_target.add_argument("--repo", help="Store the archive in the root of this repository, by name")
+        export_target.add_argument("--repo", help="Store the archive in this repository, by name")
         export_target.add_argument("--repo-id", dest="repo_id", help="The same, the repository by ID")
         export.set_defaults(handler=self.export)
 
@@ -131,13 +140,18 @@ class SystemCommands:
             help="Import an encrypted archive created by 'abr system export', from a file or a repository",
             description=(
                 "Restore DB catalog + configuration onto this (normally freshly installed) server.\n\n"
-                "With --repo or --repo-id it imports the configuration backup stored in the root of the repository, "
-                "the current one or with --previous the one before it. On a server whose catalog was lost, add the "
-                "repository first (abr repo add); its record gives way to the restored record of the same location\n\n"
+                "With --repo or --repo-id it imports a configuration backup of the repository: the newest one of this "
+                "server, with --previous the one before it, or with --backup the one of that name, as abr system "
+                "config-backups lists it. On a server whose catalog was lost, add the repository first (abr repo add); "
+                "its record gives way to the restored record of the same location.\n\n"
+                "The server goes on as the one that wrote the backup. A server without restore points, as a new one "
+                "that replaces a lost one, takes that of the only other server in the repository; in any other case "
+                "name the server with --from-server\n\n"
                 "Examples:\n"
                 "  abr system import --file /var/backups/altastor-export.enc\n"
                 '  abr system import --repo "SMB-Main"\n'
-                '  abr system import --repo "SMB-Main" --previous'
+                '  abr system import --repo "SMB-Main" --previous\n'
+                '  abr system import --repo "SMB-Main" --from-server abr-01'
             ),
             formatter_class=CompactHelpFormatter,
         )
@@ -145,20 +159,27 @@ class SystemCommands:
         import_source.add_argument("--file", help="Path to the encrypted export archive")
         import_source.add_argument("--repo", help="Import the configuration backup of this repository, by name")
         import_source.add_argument("--repo-id", dest="repo_id", help="The same, the repository by ID")
-        import_cmd.add_argument(
+        import_which = import_cmd.add_mutually_exclusive_group()
+        import_which.add_argument(
             "--previous",
             action="store_true",
-            help="With --repo or --repo-id: the previous configuration backup instead of the current one",
+            help="With --repo or --repo-id: the configuration backup before the newest one",
+        )
+        import_which.add_argument(
+            "--backup", metavar="NAME", help="With --repo or --repo-id: the configuration backup of this name"
+        )
+        import_cmd.add_argument(
+            "--from-server", dest="from_server", metavar="SERVER", help=f"With --repo or --repo-id: {FROM_SERVER_HELP}"
         )
         import_cmd.set_defaults(handler=self.import_)
 
         config_backups = commands.add_parser(
             "config-backups",
-            help="List the configuration backups in the root of a repository",
+            help="List the configuration backups a repository holds",
             description=(
-                f"List the configuration backups a repository holds, {CONFIG_BACKUP_NAME} and "
-                f"{PREVIOUS_CONFIG_BACKUP_NAME}: when and by which server each was written, and what it holds. "
-                "No password is needed\n\n"
+                "List the configuration backups a repository holds, of every server that wrote some: when and by "
+                "which server and job each was written, and what it holds. No password is needed. COPY marks the ones "
+                "abr system import takes when no server is named: current, and previous with --previous\n\n"
                 "Examples:\n"
                 '  abr system config-backups --repo "SMB-Main"'
             ),
@@ -249,11 +270,15 @@ class SystemCommands:
                 f"Stored the configuration backup in repository {stored.get('repository_name')} as "
                 f"{stored.get('location')} ({human_size(stored.get('size_bytes'))})"
             )
-            if stored.get("previous_kept"):
-                print(f"The copy it replaced is kept as {stored.get('previous_location')}")
             lock = stored.get("object_lock") or {}
             if lock:
-                print(f"Both are held under Object Lock ({lock.get('mode')}) until {lock.get('held_until')}")
+                print(f"It is held under Object Lock ({lock.get('mode')}) until {lock.get('held_until')}")
+            print(
+                f"The repository keeps {stored.get('earlier_kept', 0)} earlier configuration backup(s) of this server"
+                + (f"; {len(stored['removed'])} older one(s) were removed" if stored.get("removed") else "")
+            )
+            if stored.get("held"):
+                print(f"{len(stored['held'])} older one(s) stay until their Object Lock hold ends")
             for warning in result.get("warnings") or []:
                 print(f"Warning: {warning}", file=sys.stderr)
         if counts:
@@ -274,10 +299,15 @@ class SystemCommands:
 
     def import_(self, args) -> int:
         deps = CommandDependencies(args)
-        if getattr(args, "previous", False) and args.file:
+        previous = bool(getattr(args, "previous", False))
+        backup = getattr(args, "backup", None)
+        from_server = getattr(args, "from_server", None)
+        options = (("--previous", previous), ("--backup", backup), ("--from-server", from_server))
+        given = [flag for flag, value in options if value]
+        if given and args.file:
             raise CliStructuredError(
                 code="invalid_argument",
-                message="--previous applies to a configuration backup of a repository (--repo or --repo-id)",
+                message=f"{', '.join(given)} apply to a configuration backup of a repository (--repo or --repo-id)",
                 exit_code=INVALID_USAGE,
             )
         password = os.environ.get(PASSWORD_ENV_VAR) or _read_password(
@@ -295,13 +325,14 @@ class SystemCommands:
                 repo=args.repo,
                 repo_id=args.repo_id,
                 password=password,
-                which="previous" if args.previous else "current",
+                which=backup or ("previous" if previous else "current"),
+                from_server=from_server,
             )
             restored_copy = result.get("config_backup") or {}
             print(
-                f"Restoring the {restored_copy.get('copy')} configuration backup {restored_copy.get('location')}, "
-                f"written {restored_copy.get('created_at')} by server {restored_copy.get('server_id')} "
-                f"({restored_copy.get('product_version')})"
+                f"Restoring the configuration backup {restored_copy.get('location')}, written "
+                f"{restored_copy.get('created_at')} by server "
+                f"{server_label({**restored_copy, 'this_server': False})} ({restored_copy.get('product_version')})"
             )
             if restored_copy.get("read_through_repository_replaced_by"):
                 print(
@@ -361,12 +392,13 @@ class SystemCommands:
             return 0
         rows = [
             {
-                "copy": item.get("copy"),
-                "created_at": item.get("created_at") or item.get("error"),
-                "server_id": item.get("server_id"),
+                "copy": item.get("copy") or "-",
+                "name": item.get("name"),
+                "created_at": item.get("created_at"),
+                "server": server_label(item),
                 "product_version": item.get("product_version"),
                 "size": human_size(item.get("size_bytes")) if item.get("size_bytes") else None,
-                "holds": _label_counts(item.get("counts") or {}) if item.get("counts") else None,
+                "holds": item.get("error") or (_label_counts(item["counts"]) if item.get("counts") else None),
             }
             for item in copies
         ]
@@ -374,8 +406,9 @@ class SystemCommands:
             {"items": rows},
             [
                 ("copy", "COPY"),
+                ("name", "NAME"),
                 ("created_at", "WRITTEN"),
-                ("server_id", "SERVER"),
+                ("server", "SERVER"),
                 ("product_version", "VERSION"),
                 ("size", "SIZE"),
                 ("holds", "HOLDS"),

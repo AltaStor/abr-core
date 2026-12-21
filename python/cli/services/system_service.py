@@ -171,10 +171,18 @@ class SystemService:
         return self.context.api_client.post("api/v1/system/catalog-snapshot", json=body)
 
     def import_catalog_from_repository(
-        self, *, repo: str | None, repo_id: str | None, password: str, which: str = "current"
+        self,
+        *,
+        repo: str | None,
+        repo_id: str | None,
+        password: str,
+        which: str = "current",
+        from_server: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {"password": password, "which": which}
         body.update({"repo": repo} if repo else {"repo_id": repo_id})
+        if from_server:
+            body["from_server"] = from_server
         return self.context.api_client.post("api/v1/system/catalog-restore", json=body)
 
     def import_catalog(self, *, file: str, password: str) -> dict[str, Any]:
