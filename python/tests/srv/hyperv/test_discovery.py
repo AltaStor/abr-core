@@ -216,6 +216,8 @@ class FakeHyperVNode:
             "disks": [dict(item) for item in DISKS if item["vm_id"] != "ghost-vm"],
             "network_adapters": [dict(item) for item in NICS],
         }
+        self.asked: list[str] = []
+        self.learning_error: Exception | None = None
 
     def __enter__(self) -> "FakeHyperVNode":
         return self
@@ -224,12 +226,16 @@ class FakeHyperVNode:
         return None
 
     def get_inventory(self) -> dict:
+        self.asked.append("the VMs of the nodes")
         return self.inventory
 
     def list_hosts(self) -> list:
         return self.hosts
 
     def learn_kerberos_names(self) -> dict:
+        self.asked.append("what Kerberos needs")
+        if self.learning_error:
+            raise self.learning_error
         return {}
 
 
@@ -269,6 +275,23 @@ class HyperVDiscoveryTests(unittest.TestCase):
                 "network_adapter": 4,
             },
         )
+
+    def test_what_kerberos_needs_is_asked_before_the_nodes_are_signed_in_to(self) -> None:
+        node = FakeHyperVNode(HYPERV_HOST, "u", "p")
+
+        self._build(node)
+
+        self.assertEqual(node.asked, ["what Kerberos needs", "the VMs of the nodes"])
+
+    def test_a_host_that_does_not_tell_what_kerberos_needs_is_scanned_all_the_same(self) -> None:
+        node = FakeHyperVNode(HYPERV_HOST, "u", "p")
+        node.learning_error = RuntimeError("no answer")
+
+        with self.assertLogs("python.srv.services.discovery", level="WARNING") as logs:
+            resources = self._build(node)
+
+        self.assertEqual(len(self._of_type(resources, "virtual_machine")), 2)
+        self.assertIn("so what is known stays: no answer", logs.output[0])
 
     def test_a_vm_is_identified_by_its_hyperv_guid(self) -> None:
         resources = self._build()

@@ -323,6 +323,11 @@ All notable changes to this project are documented in this file.
   and the next command on it, such as turning the checkpoint into a reference point, could not be read by the host. The
   server now signs in again and sends the command once more. Only inventories over HTTP were affected, with Kerberos and
   NTLM alike, since backups and restores run two disks at a time.
+- Hyper-V: an account that may not use NTLM, such as a member of Protected Users, could not scan a cluster. The scan
+  signed in to the host it is registered with through Kerberos and then to the nodes by their addresses through NTLM,
+  since it asked for the nodes' DNS names, which Kerberos needs, only afterwards. A scan now asks for them first, and
+  every connection uses the names the cluster gives for its nodes when no scan has kept them yet. The first scan of
+  any domain account signs in to the nodes with Kerberos that way.
 - vSphere: a backup found its VM by name and took the first match, while vCenter allows one name in several folders
   and datacenters, so a job could snapshot and read another VM of the same name. VMs that share a BIOS UUID, as a
   clone or an imported OVF may with its source, had one inventory record between them, and only one of them could be
