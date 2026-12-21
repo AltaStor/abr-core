@@ -1055,6 +1055,7 @@ def run_hyperv_backup(
                 point_id=session_manifests.new_point_id(task),
                 parent=previous_point if incremental else None,
             )
+            session_lock.close_task_session(repository, task_root)
             manifest_state = session_manifests.write_session_manifest(
                 repository, abr_path, manifest_payload, written_backup_names
             )

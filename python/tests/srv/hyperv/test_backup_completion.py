@@ -220,6 +220,19 @@ class HyperVBackupCompletionTests(BackupRun, unittest.TestCase):
         self.assertNotIn("manifest_pending", result)
         self.assertEqual([update["warning"] for update in updates if isinstance(update.get("warning"), dict)], [])
 
+    def test_the_session_is_closed_to_the_share_account_before_the_manifest_is_written(self) -> None:
+        order: list[str] = []
+
+        def seen(step: str):
+            return lambda *args, **kwargs: order.append(f"{step} after {self.save_metadata.call_count} manifest")
+
+        with patch.object(hyperv_backup.session_lock, "close_task_session", side_effect=seen("close")), patch.object(
+            hyperv_backup.session_lock, "lock_task_session", side_effect=seen("lock")
+        ):
+            self._run({"resolved_backup_type": "ActiveFull"}, None)
+
+        self.assertEqual(order, ["close after 0 manifest", "lock after 1 manifest"])
+
     def test_what_was_put_right_in_the_hosts_work_folder_is_a_warning_of_the_session(self) -> None:
         notice = r"Hyper-V node NODE-A: C:\ProgramData\AltaStor\abr-hyperv was open to other accounts and is closed now"
         with patch.object(FakeNode, "host_notices", [notice], create=True):

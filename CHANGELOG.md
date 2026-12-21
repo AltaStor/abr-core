@@ -540,6 +540,11 @@ All notable changes to this project are documented in this file.
 - The restore guide of an inventory backup named every guest of a node or cluster, in the node's facts and again in
   the ABR step, some 3,700 lines for 5,000 guests. It names the first 20 and counts the rest, the ABR step lists their
   files with `abr inventory-backup files`, and the guide's data still holds every guest.
+- Every Proxmox VE and Hyper-V backup into a protected share of this server ended with the warning
+  `manifest_pending`: the session folder was still 2770 for the share account when the manifest was written, and
+  the disk tool takes it only into a folder of 750 or stricter, so the session had no manifest until a repo verify
+  or rescan saved it. The server now limits the share account to Read & execute on the session folder once the
+  hosts have written the backup, and the manifest is written with the backup.
 - A vSphere backup whose session could not be locked against the hosts ended completed with no warning, while
   Hyper-V and Proxmox VE sessions warn; the restore point alone said the lock failed. A vSphere backup now locks its
   session once the manifest is written and ends with the warning `session_lock_failed`, naming the reason and that

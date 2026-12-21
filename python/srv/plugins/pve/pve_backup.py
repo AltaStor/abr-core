@@ -2436,6 +2436,7 @@ def _write_manifest(
     completed = session_manifests.complete_manifest(
         manifest, task=task, repository=repository, abr_path=abr_path, point_id=point_id, parent=parent
     )
+    session_lock.close_task_session(repository, task_root)
     state = session_manifests.write_session_manifest(repository, abr_path, completed, written)
     try:
         make_durable(task_root, up_to=destination_root)

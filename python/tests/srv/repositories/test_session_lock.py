@@ -414,6 +414,22 @@ class OwnShareTests(_SessionCase):
         smb_opened.assert_not_called()
         self.assertEqual((state["state"], state["items"]), ("locked", 3))
 
+    def test_only_a_protected_share_of_this_server_is_closed_before_the_manifest(self) -> None:
+        with patch.object(posix_acl, "close_session") as closed:
+            session_lock.close_task_session(self.own, self.session)
+            session_lock.close_task_session(self.repository, self.session)
+            session_lock.close_task_session({"type": "s3"}, self.session)
+            session_lock.close_task_session(None, self.session)
+
+        closed.assert_called_once_with(self.session, "abr-smb-p4m8z1wt")
+
+    def test_a_session_that_cannot_be_closed_is_logged_and_the_backup_goes_on(self) -> None:
+        refusal = posix_acl.PosixAclError("cannot change the ACL of the session")
+        with patch.object(posix_acl, "close_session", side_effect=refusal), self.assertLogs(session_lock.LOGGER, "WARNING") as logged:
+            session_lock.close_task_session(self.own, self.session)
+
+        self.assertIn("cannot change the ACL of the session", logged.output[0])
+
     def test_a_session_that_cannot_be_opened_names_the_share_account(self) -> None:
         refusal = posix_acl.PosixAclError("the file system of /srv does not keep POSIX ACLs")
         with patch.object(posix_acl, "open_session", side_effect=refusal), self.assertRaises(

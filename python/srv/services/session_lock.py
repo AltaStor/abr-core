@@ -354,6 +354,20 @@ def open_task_session(repository: dict[str, Any] | None, session: Path) -> None:
         ) from exc
 
 
+def close_task_session(repository: dict[str, Any] | None, session: Path) -> None:
+    if not in_lock_mode(repository) or not _is_own_share(repository):
+        return
+    try:
+        posix_acl.close_session(session, _share_account(repository))
+    except posix_acl.PosixAclError as exc:
+        LOGGER.warning(
+            "Could not close session %s of repository %s to the share account before its manifest: %s",
+            session,
+            repository.get("name"),
+            exc,
+        )
+
+
 def lock_task_session(
     repository: dict[str, Any] | None, session: Path, *, checked: dict[str, str] | None = None
 ) -> dict[str, Any] | None:
