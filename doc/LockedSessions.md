@@ -203,8 +203,9 @@ there. A lock costs four calls an item and one a folder above it, 150 to 200 ms 
 Server 2025; a session holds two files a disk and the manifest files.
 
 Sessions the server writes itself (VMware backups, backup copies, synthetic fulls) are never opened for the
-hypervisors. The server wakes the background pass as soon as such a session, or one `abr backup import` takes in, is
-recorded; the pass locks it and records it as locked.
+hypervisors. A VMware backup locks its session once the manifest is written, as Hyper-V and Proxmox VE backups do.
+For a backup copy or a synthetic full, or a session `abr backup import` takes in, the server wakes the background
+pass as soon as it is recorded; the pass locks it and records it as locked.
 
 `abr backup import` registers a chain where it lies. A session whose folder is outside the repository's folder, such
 as one of another repository, is not locked: the lock would change files the repository's hosts never reach. Its

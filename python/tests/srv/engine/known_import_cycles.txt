@@ -73,6 +73,7 @@ srv.plugins.vcenter.vcenter_backup -> srv.plugins.vcenter.vcenter
 srv.plugins.vcenter.vcenter_backup -> srv.services.backup_catalog
 srv.plugins.vcenter.vcenter_backup -> srv.services.backup_mode
 srv.plugins.vcenter.vcenter_backup -> srv.services.repository_mounts
+srv.plugins.vcenter.vcenter_backup -> srv.services.session_lock
 srv.plugins.vcenter.vcenter_backup -> srv.services.session_manifests
 srv.plugins.vcenter.vcenter_backup -> srv.services.share_mount
 srv.plugins.vcenter.vcenter_inplace -> srv.plugins.vcenter.vcenter

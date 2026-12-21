@@ -540,6 +540,10 @@ All notable changes to this project are documented in this file.
 - The restore guide of an inventory backup named every guest of a node or cluster, in the node's facts and again in
   the ABR step, some 3,700 lines for 5,000 guests. It names the first 20 and counts the rest, the ABR step lists their
   files with `abr inventory-backup files`, and the guide's data still holds every guest.
+- A vSphere backup whose session could not be locked against the hosts ended completed with no warning, while
+  Hyper-V and Proxmox VE sessions warn; the restore point alone said the lock failed. A vSphere backup now locks its
+  session once the manifest is written and ends with the warning `session_lock_failed`, naming the reason and that
+  the server tries again.
 - `abr system import` of an export taken while a backup ran wrote that backup's session back as running, though it
   had completed since; it stayed running, `abr session stop` did not end it, and the next restart marked it failed
   with partial output discarded. A session the archive holds as queued, running or stopping is now left as this server

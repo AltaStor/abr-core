@@ -21,7 +21,7 @@ from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, R
 from ...core.credential_encryption import is_encrypted, unreadable_encryption_key_message
 from ...core.server_defaults import env_int
 from ...core.task_executor import TaskStopRequested, cancel_requested
-from ...services import session_manifests
+from ...services import session_lock, session_manifests
 from ...services.share_mount import ensure_share_mounted
 from .host_cluster import EsxHostClusterUnknownError, direct_host_cluster
 from .disk_transport import (
@@ -444,6 +444,25 @@ def stop_check_for(task_id: str) -> Callable[[], None]:
             raise TaskStopRequested("Session stop requested")
 
     return check
+
+
+def _lock_session(
+    repository: dict[str, Any], task_root: Path, progress_callback: ProgressCallback, vm_name: str
+) -> tuple[dict[str, Any] | None, bool]:
+    state = session_lock.lock_task_session(repository, task_root)
+    warning = session_lock.lock_warning(state)
+    message = warning or session_lock.lock_message(state)
+    if not message:
+        return state, False
+    extra: dict[str, object] = {}
+    if warning:
+        logger.warning("%s", warning)
+        extra = {"log_level": "warn", "warning": {"code": "session_lock_failed", "message": warning, "vm_name": vm_name}}
+    try:
+        _emit_progress(progress_callback, "finalize", 91, message, worker_mode="vcenter-abr-vmdk-tool", **extra)
+    except TaskStopRequested:
+        return state, True
+    return state, False
 
 
 def _record_backup_snapshot(
@@ -3411,6 +3430,8 @@ def run_vcenter_backup(
                     )
                 except TaskStopRequested:
                     stop_requested_after_completion = True
+            session_lock_state, stopped = _lock_session(repository, task_root, progress_callback, vm_name)
+            stop_requested_after_completion = stop_requested_after_completion or stopped
 
             try:
                 _emit_progress(
@@ -3495,6 +3516,7 @@ def run_vcenter_backup(
             "snapshot_removed": snapshot_name is None,
             "stop_requested_after_completion": stop_requested_after_completion,
             "backup_root": str(task_root),
+            "session_lock": session_lock_state,
             "point_id": manifest_payload.get("point_id"),
             "session": manifest_payload.get("session") or "",
             **manifest_state,
