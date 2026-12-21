@@ -338,9 +338,13 @@ class ChangeCheckpointTests(unittest.TestCase):
 
 
 class _RunNode(FakeNode):
-    def __init__(self, *, moving: bool = False, refused: bool = False, disks: list | None = None) -> None:
+    """Hyper-V that moves the VM, or refuses to convert its checkpoint, or to remove it as well."""
+
+    def __init__(
+        self, *, moving: bool = False, refused: bool = False, stuck: bool = False, disks: list | None = None
+    ) -> None:
         super().__init__()
-        self.moving, self.refused, self.reported = moving, refused, disks or []
+        self.moving, self.refused, self.stuck, self.reported = moving, refused or stuck, stuck, disks or []
         self.removed_checkpoints: list[str] = []
 
     def checkpoint_disks(self, vm_id, checkpoint_id):
@@ -358,7 +362,7 @@ class _RunNode(FakeNode):
         return {**super().convert_to_reference_point(vm_id, checkpoint_id), "disks": self.reported}
 
     def remove_snapshot(self, _vm_id, checkpoint_id):
-        if self.moving:
+        if self.moving or self.stuck:
             raise HyperVError("failed with return code 32775")
         self.removed_checkpoints.append(checkpoint_id)
 
@@ -415,8 +419,8 @@ class MovedStorageRunTests(BackupRun, unittest.TestCase):
             result, *_ = self._run(self.FULL, None, node=_RunNode(moving=True), updates=updates)
 
         self.assertFalse(result["snapshot_removed"])
-        self.assertEqual(result["disks"][0]["change_id"], "")
-        self.assertIn("the next backup of the VM removes it", result["warnings"][0])
+        self.assertEqual(self._saved_manifest()["disks"][0]["change_id"], "rct-2")
+        self.assertIn("the next backup of et-vm removes it, and can still be incremental", result["warnings"][0])
         self.assertEqual([note["warning"]["code"] for note in updates if note.get("warning")], ["checkpoint_left"])
         recorded = [note["backup_snapshot"] for note in updates if "backup_snapshot" in note]
         self.assertEqual([entry and entry["name"] for entry in recorded], ["cp-1"])
@@ -428,7 +432,57 @@ class MovedStorageRunTests(BackupRun, unittest.TestCase):
 
         self.assertEqual(node.removed_checkpoints, ["cp-1"])
         self.assertTrue(result["snapshot_removed"])
-        self.assertIn("it is removed instead", result["warnings"][0])
+        self.assertIn("is removed instead", result["warnings"][0])
+
+
+class RefusedReferencePointTests(BackupRun, unittest.TestCase):
+    """Hyper-V does not turn the checkpoint into a reference point: the backup and its positions are kept."""
+
+    FULL = {"resolved_backup_type": "Full"}
+    INCREMENTAL = {"resolved_backup_type": "Incremental", "parent_point_id": "point-1", "parent_task_id": "task-1"}
+
+    def _codes(self, updates: list) -> list[str]:
+        return [note["warning"]["code"] for note in updates if note.get("warning")]
+
+    def test_the_backup_after_a_refused_conversion_is_incremental(self) -> None:
+        updates: list = []
+        result, *_ = self._run(self.FULL, None, node=_RunNode(refused=True), updates=updates)
+        refused = self._saved_manifest()
+
+        self.assertEqual(self._codes(updates), ["reference_point_failed"])
+        self.assertEqual(refused["reference_point_id"], "")
+        self.assertTrue(refused["cbt_enabled"])
+        self.assertIn("the next backup of et-vm can still be incremental", result["warnings"][0])
+
+        disk = {**refused["disks"][0], "uuid": "disk-uuid"}
+        following, *_ = self._run(self.INCREMENTAL, {**refused, "disks": [disk]}, node=_RunNode())
+
+        self.assertEqual(following["resolved_backup_type"], "Incremental")
+        self.assertEqual(self.back_up.call_args.kwargs["change_ids"], {"SCSI 0:0": "rct-2"})
+
+    def test_a_backup_whose_checkpoint_cannot_be_removed_either_is_kept(self) -> None:
+        updates: list = []
+
+        result, _task_root, _root, _durable, discard, _fsynced = self._run(
+            self.FULL, None, node=_RunNode(stuck=True), updates=updates
+        )
+
+        discard.assert_not_called()
+        self.assertFalse(result["snapshot_removed"])
+        self.assertEqual(self._codes(updates), ["checkpoint_left"])
+        self.assertIn(
+            "return code 32768), and could not be removed either (failed with return code 32775)", result["warnings"][0]
+        )
+        self.assertEqual(self._saved_manifest()["disks"][0]["change_id"], "rct-2")
+        recorded = [note["backup_snapshot"] for note in updates if "backup_snapshot" in note]
+        self.assertEqual([entry and entry["name"] for entry in recorded], ["cp-1"], "the next backup finds it")
+
+    def test_a_disk_without_change_tracking_still_has_no_position(self) -> None:
+        disk = {"index": 1, "slot": "SCSI 0:0", "change_id": "", "logical_bytes": 4, "stored_bytes": 4}
+
+        self._run(self.FULL, None, node=_RunNode(refused=True), disk_outputs=[disk])
+
+        self.assertFalse(self._saved_manifest()["cbt_enabled"])
 
 
 if __name__ == "__main__":

@@ -558,6 +558,11 @@ All notable changes to this project are documented in this file.
   now read from where the checkpoint has it when its turn comes, and the end of the backup waits for the move, for up to
   `ALTASTOR_HYPERV_MOVE_WAIT_SECONDS` (3600). The old files of the disks that were being read stay behind, since Hyper-V
   cannot delete an open file. The session said nothing of them and now names them in the warning `old_disk_files_left`.
+- Hyper-V: the next backup of a VM was a full one when Hyper-V had not turned the recovery checkpoint into a reference
+  point, though Hyper-V tells what changed since a backup without one too. The change tracking positions are now kept,
+  and the next backup is incremental, also after a storage move that outlasted the backup. A backup whose checkpoint
+  could then not be removed either failed, and its finished data was discarded. It is now kept with the warning
+  `checkpoint_left`, and the next backup of the VM removes the checkpoint.
 - Hyper-V: a host with the Desktop Experience refuses a local administrator other than the built-in Administrator until
   its registry value `LocalAccountTokenFilterPolicy` is 1, and the server reported it as wrong credentials alone. The
   message now names the value for an account that may be a local one, and the Hyper-V guide describes it. An account

@@ -314,9 +314,9 @@ the move, and the backup still has the right data:
   removes it. A backup that has read its disks by then waits up to
   `ALTASTOR_HYPERV_MOVE_WAIT_SECONDS` (3600) for the move to end, whether of the
   storage or of the VM to another node. After that the backup is kept with a
-  warning (`checkpoint_left`), the next backup of the VM removes the checkpoint,
-  and that one is a full backup. A stop during the wait ends the run without a
-  restore point.
+  warning (`checkpoint_left`), and the next backup of the VM removes
+  the checkpoint and can still be incremental. A stop during the wait ends
+  the run without a restore point.
 
 A write that failed because the share is full is not retried: the session says
 that the repository ran out of space, with the free space when the disk
@@ -369,8 +369,15 @@ previous backup's reference point, so the next incremental still has its
 position, and removes the reference point it made itself, also when it fails
 after the checkpoint was turned into one. A session the server lost at that
 point leaves its reference point recorded, and the next backup of the VM
-removes it. If the checkpoint cannot be turned into a reference point, it is
-removed instead, and the next backup is a full one.
+removes it.
+
+If the checkpoint cannot be turned into a reference point, it is removed
+instead, with a warning (`reference_point_failed`). If it cannot be removed
+either, it stays, with the warning `checkpoint_left`, and the next backup of
+the VM removes it. The backup is kept in both cases, and so are the change
+tracking positions: Hyper-V tells what changed since a position also without
+a reference point, so the next backup is incremental. A disk whose position
+Hyper-V no longer knows is backed up in full then (`change_tracking_reset`).
 
 ## SQL Server, Exchange and their logs
 

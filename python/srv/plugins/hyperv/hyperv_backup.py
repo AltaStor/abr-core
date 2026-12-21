@@ -979,22 +979,10 @@ def run_hyperv_backup(
                 reference_point_id = str(reference.get("reference_point_id") or "")
                 files.moved_to(reference.get("disks") or [])
             except (HyperVError, storage_move.StillMovingError) as exc:
-                # Hyper-V refuses to remove the checkpoint too as long as it moves the VM or its storage.
-                checkpoint_left = isinstance(exc, storage_move.StillMovingError)
-                message = (
-                    f"Recovery checkpoint {checkpoint_id} of {vm_name} could not be turned into a reference point "
-                    f"({exc}); "
-                    + ("the next backup of the VM removes it" if checkpoint_left else "it is removed instead")
-                    + f", and the next backup of {vm_name} is a full backup"
-                )
+                checkpoint_left, message = _give_up_reference_point(node, files, vm_id, vm_name, checkpoint_id, exc)
                 code = "checkpoint_left" if checkpoint_left else "reference_point_failed"
                 _warn(progress_callback, "finalize", 89, message, code=code, vm_name=vm_name)
                 warnings.append(message)
-                if not checkpoint_left:
-                    files.look_again(node)
-                    node.remove_snapshot(vm_id, checkpoint_id)
-                for disk in disk_outputs:
-                    disk["change_id"] = ""
             checkpoint_id = None
             if not checkpoint_left:
                 _record_backup_snapshot(progress_callback, vm_id, None)
@@ -1583,6 +1571,33 @@ def _turn_into_reference_point(
         on_wait=lambda: _emit(progress_callback, "finalize", 88, waiting),
         should_cancel=lambda: cancel_requested(task_id),
     )
+
+
+def _give_up_reference_point(
+    node: HyperVNode,
+    files: storage_move.CheckpointFiles,
+    vm_id: str,
+    vm_name: str,
+    checkpoint_id: str,
+    refusal: Exception,
+) -> tuple[bool, str]:
+    """Removes a checkpoint that Hyper-V did not turn into a reference point, or leaves it to the next backup of the VM.
+    Returns whether it is left, and the warning of the session.
+
+    The finished backup and the change tracking positions of its disks are good either way: Hyper-V tells what changed
+    since a position without a reference point too, and a disk whose position it refuses is backed up in full.
+    """
+    failed = f"Recovery checkpoint {checkpoint_id} of {vm_name} could not be turned into a reference point ({refusal})"
+    left = f"the next backup of {vm_name} removes it, and can still be incremental"
+    if isinstance(refusal, storage_move.StillMovingError):
+        # Hyper-V refuses to remove the checkpoint too as long as it moves the VM or its storage.
+        return True, f"{failed}; {left}"
+    files.look_again(node)
+    try:
+        node.remove_snapshot(vm_id, checkpoint_id)
+    except HyperVError as exc:
+        return True, f"{failed}, and could not be removed either ({exc}); {left}"
+    return False, f"{failed} and is removed instead; the next backup of {vm_name} can still be incremental"
 
 
 def _old_files_message(node: HyperVNode, files: storage_move.CheckpointFiles, vm_name: str) -> str:

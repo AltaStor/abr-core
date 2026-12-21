@@ -2,7 +2,8 @@
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 #
 # Control of runs and what goes wrong around them: a stop in each stage of a backup, the backup server killed during a
-# run, the S3 storage lost for a while and for good, and a VM that moves between the hosts or whose storage moves.
+# run, the S3 storage lost for a while and for good, a VM that moves between the hosts or whose storage moves, and
+# a checkpoint removed by hand.
 
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -332,6 +333,45 @@ def control_storage_move(lab):
         restore_new(lab, vm, first, vm.expected["1"], "backup during the move")
         restore_new(lab, vm, third, vm.expected["3"], "next backup")
         return notes_of(first, second, third)
+
+
+@case(
+    "control-checkpoint-removed",
+    "the recovery checkpoint of a backup is removed by hand while the backup reads the disks: the backup completes with "
+    "the data of its checkpoint, the session warns that it left no reference point, and the next backup is incremental "
+    "and complete",
+    "control",
+)
+def control_checkpoint_removed(lab):
+    with vm_with_job(lab, "cpgone", repository_key="s3_forwarded") as vm:
+        vm.write("a", data_mib=256, seek_mib=1)
+        vm.remember("1")
+        with slow_storage(lab, 5) as storage:
+            session_id = lab.abr.start_job(vm.job)
+            lab.abr.wait_text(session_id, "Backing up disk 2/")
+            vm.ps("Get-VMSnapshot -VM $vm -SnapshotType Recovery | Remove-VMSnapshot -Confirm:$false")
+            # Over blocks that the backup still has to read
+            vm.write("b", data_mib=192, seek_mib=64)
+            if "into a reference point" in session_text(lab.abr.session(session_id)):
+                raise LabError("the backup had read its disks before the guest wrote, so the case shows nothing")
+            storage.slow(None)
+            first = lab.abr.ended(vm.job, lab.abr.wait(session_id))
+        check_backup(lab, vm, first, "backup without its checkpoint", "Full")
+        if warning_codes(first) != ["reference_point_failed"]:
+            raise CheckFailed(f"backup without its checkpoint: the session warns of {warning_codes(first)}")
+        # Hyper-V could not merge the disks that the backup had open, and does so after the next checkpoint only.
+        if left := vm.reference_points():
+            raise CheckFailed(f"backup without its checkpoint: {vm.name} has {len(left)} reference point(s), expected none")
+
+        vm.write("c")
+        vm.remember("2")
+        kinds = {"SCSI0:0": "incremental", "SCSI0:1": "incremental"}
+        second = backup(lab, vm, "next backup", "Incremental", disks=kinds)
+        vm.expect_clean("next backup", reference_points=1)
+        vm.shutdown()
+        restore_new(lab, vm, first, vm.expected["1"], "backup without its checkpoint")
+        restore_new(lab, vm, second, vm.expected["2"], "next backup")
+        return notes_of(first, second)
 
 
 def move(lab, vm, kind="Live"):
