@@ -242,7 +242,8 @@ class InventoryBackupCommands:
             description=(
                 "Compare a backup with another, from the older to the newer: the files added, removed and changed. "
                 "For a file that holds secrets only what changed about it is shown; for other text files the changed "
-                "lines too, unless --no-content.\n\n"
+                "lines too, unless --no-content. A file that changes on every run, such as a node's report, is "
+                "named without its lines; --path shows them.\n\n"
                 "Examples:\n"
                 '  abr inventory-backup diff --inventory "PVE-Lab"\n'
                 "  abr inventory-backup diff --name abr-inventory-<id>-20261215T020000Z-job-<job id> --with "
@@ -263,6 +264,9 @@ class InventoryBackupCommands:
             env_var=PASSWORD_ENV_VAR,
             dest="other_password",
             help_text="The secret of --with when it differs from --password",
+        )
+        diff.add_argument(
+            "--path", dest="paths", action="append", help="Only this member and what is under it; repeat for more"
         )
         diff.add_argument("--no-content", dest="content", action="store_false", help="Leave out the changed lines")
         diff.set_defaults(handler=_hint_password(self.diff))
@@ -556,6 +560,8 @@ class InventoryBackupCommands:
             if not args.other:
                 raise _usage("--with-repo and --with-repo-id name the repository of --with")
             body["other_repository_id"] = other_repository
+        if args.paths:
+            body["paths"] = args.paths
         if not args.content:
             body["content"] = False
         result = deps.context.api_client.post(_api_path(item, "diff"), json=body, timeout=OPEN_TIMEOUT_SECONDS)
@@ -592,6 +598,8 @@ class InventoryBackupCommands:
                 for line in entry.get("diff") or []:
                     print(f"    {line}")
         print(f"\nUnchanged: {result.get('unchanged')}")
+        if any(entry.get("each_run") and entry.get("diff_note") and "diff" not in entry for entry in changed):
+            print("The lines of a file that changes on every run are shown when --path names it.")
 
     def guide(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)

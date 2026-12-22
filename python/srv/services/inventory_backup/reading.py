@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import json
 import shutil
 import tempfile
 import threading
@@ -52,6 +53,7 @@ ENVELOPE_CACHE_SIZE = 4096
 DIFF_FILE_LIMIT = 1 << 20
 DIFF_LINES_PER_FILE = 400
 DIFF_LINES_TOTAL = 5000
+DIFF_LINE_CHARS = 400
 # The largest file a guide reads, such as a node's report
 GUIDE_FILE_LIMIT = 16 << 20
 DAMAGE = (SealError, ArchiveError, EnvelopeError)
@@ -383,10 +385,10 @@ def _item_view(item: Item, provider: InventoryBackupProvider) -> dict[str, Any]:
     return {**item.as_json(), "secret": provider.secret(item.path)}
 
 
-def _selection(paths: Any, manifest: Manifest) -> Callable[[str], bool] | None:
+def _selection(paths: Any, *manifests: Manifest) -> Callable[[str], bool] | None:
     """What a list of paths selects: each member it names and everything under it; None selects everything.
 
-    422 for a path that is not a member's name or selects nothing.
+    422 for a path that is not a member's name or selects nothing in any of the manifests.
     """
     if paths in (None, "", []):
         return None
@@ -408,7 +410,8 @@ def _selection(paths: Any, manifest: Manifest) -> Callable[[str], bool] | None:
     def select(path: str) -> bool:
         return any(under(path, prefix) for prefix in wanted)
 
-    unmatched = [prefix for prefix in wanted if not any(under(item.path, prefix) for item in manifest.items)]
+    members = [item.path for manifest in manifests for item in manifest.items]
+    unmatched = [prefix for prefix in wanted if not any(under(path, prefix) for path in members)]
     if unmatched:
         raise api_error(422, "invalid_argument", "Nothing in the backup is under " + ", ".join(unmatched))
     return select
@@ -496,29 +499,81 @@ def _short(item: Item, secret: bool) -> dict[str, Any]:
     return entry
 
 
+def _spread(value: Any) -> Any:
+    """A JSON value with each text of several lines as a list of its lines, and JSON inside a text as a value."""
+    if isinstance(value, dict):
+        return {key: _spread(entry) for key, entry in value.items()}
+    if isinstance(value, list):
+        return [_spread(entry) for entry in value]
+    if isinstance(value, str):
+        if value[:1] in ("{", "["):
+            with contextlib.suppress(ValueError):
+                return _spread(json.loads(value))
+        if "\n" in value.rstrip("\n"):
+            return value.splitlines()
+    return value
+
+
+def _formatted_json(text: str) -> str | None:
+    """JSON text laid out over many lines, its keys in order, or None when the text is not a JSON document."""
+    if text.lstrip()[:1] not in ("{", "["):
+        return None
+    try:
+        return json.dumps(_spread(json.loads(text)), indent=2, sort_keys=True, ensure_ascii=False)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _cut(line: str) -> str:
+    more = len(line) - DIFF_LINE_CHARS
+    return line if more <= 0 else f"{line[:DIFF_LINE_CHARS]} ... {more} more characters"
+
+
 def _text_diff(path: str, before: bytes, after: bytes, limit: int) -> tuple[list[str] | None, str | None]:
+    """The changed lines of a text member and what was done to show them; no lines for a binary one.
+
+    JSON written as one long line is compared laid out over lines, and other long lines are cut.
+    """
     try:
         old, new = before.decode("utf-8"), after.decode("utf-8")
     except UnicodeDecodeError:
         return None, "binary"
     if "\x00" in old or "\x00" in new:
         return None, "binary"
+    notes: list[str] = []
+    if any(len(line) > DIFF_LINE_CHARS for text in (old, new) for line in text.splitlines()):
+        laid_out = _formatted_json(old), _formatted_json(new)
+        if laid_out[0] is not None and laid_out[1] is not None:
+            old, new = laid_out
+            notes.append("JSON, compared laid out over lines")
     lines = list(
         difflib.unified_diff(old.splitlines(), new.splitlines(), fromfile=f"a/{path}", tofile=f"b/{path}", lineterm="")
     )
+    if notes and not lines:
+        notes.append("the same values in another order or layout")
     if len(lines) > limit:
-        return lines[:limit], f"cut at {limit} of {len(lines)} lines"
-    return lines, None
+        notes.append(f"cut at {limit} of {len(lines)} lines")
+        lines = lines[:limit]
+    if any(len(line) > DIFF_LINE_CHARS for line in lines):
+        notes.append(f"long lines cut at {DIFF_LINE_CHARS} characters")
+        lines = [_cut(line) for line in lines]
+    return lines, "; ".join(notes) or None
 
 
 def compare_manifests(
-    older: Manifest, newer: Manifest, secret: Callable[[str], bool]
+    older: Manifest,
+    newer: Manifest,
+    secret: Callable[[str], bool],
+    select: Callable[[str], bool] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int]:
-    """Added, removed and changed members from older to newer, and how many are the same.
+    """Added, removed and changed members from older to newer, and how many are the same, of those select takes.
 
     A member that holds secrets is named with what changed about it, never with its sizes or content.
     """
-    before, after = older.by_path, newer.by_path
+    before, after = (
+        {path: item for path, item in manifest.by_path.items() if select is None or select(path)}
+        for manifest in (older, newer)
+    )
     added = [_short(after[path], secret(path)) for path in sorted(after.keys() - before.keys())]
     removed = [_short(before[path], secret(path)) for path in sorted(before.keys() - after.keys())]
     changed: list[dict[str, Any]] = []
@@ -553,13 +608,19 @@ def compare_manifests(
     return added, removed, changed, len(common) - len(changed)
 
 
-def _add_text_diffs(older: Opened, newer: Opened, changed: list[dict[str, Any]]) -> None:
-    """The changed lines of the text files that hold no secrets, within the limits of a file and of the answer."""
-    wanted = {
-        entry["path"]
-        for entry in changed
-        if not entry["secret"] and entry["what"][:1] == ["content"] and entry["type"] == "file"
-    }
+def _add_text_diffs(older: Opened, newer: Opened, changed: list[dict[str, Any]], *, each_run: bool) -> None:
+    """The changed lines of the text files that hold no secrets, within the limits of a file and of the answer.
+
+    each_run: also those of the files that change on every run, which are otherwise only noted as such.
+    """
+    wanted = set()
+    for entry in changed:
+        if entry["secret"] or entry["what"][:1] != ["content"] or entry["type"] != "file":
+            continue
+        if entry.get("each_run") and not each_run:
+            entry["diff_note"] = "changes on every run, lines left out"
+            continue
+        wanted.add(entry["path"])
     if not wanted:
         return
     before = older.backup.archive.read_files(wanted, older.backup.manifest, limit=DIFF_FILE_LIMIT)
@@ -585,7 +646,7 @@ def _add_text_diffs(older: Opened, newer: Opened, changed: list[dict[str, Any]])
 
 def diff_backups(repository_id: str, name: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Compare a backup with another, by default the one before it in the same repository, from the older to the
-    newer."""
+    newer; paths limits the comparison to the members they name and what is under them."""
     repository, name = repository_by_id(repository_id), checked_name(name)
     other_repository = (
         repository_by_id(payload["other_repository_id"]) if payload.get("other_repository_id") else repository
@@ -609,10 +670,15 @@ def diff_backups(repository_id: str, name: str, payload: dict[str, Any]) -> dict
         def secret(path: str) -> bool:
             return older.provider.secret(path) or newer.provider.secret(path)
 
-        added, removed, changed, same = compare_manifests(older.backup.manifest, newer.backup.manifest, secret)
+        manifests = older.backup.manifest, newer.backup.manifest
+        select = _selection(payload.get("paths"), *manifests)
+        added, removed, changed, same = compare_manifests(*manifests, secret, select)
+        for entry in changed:
+            if newer.provider.changes_each_run(entry["path"]):
+                entry["each_run"] = True
         if payload.get("content") is not False:
             try:
-                _add_text_diffs(older, newer, changed)
+                _add_text_diffs(older, newer, changed, each_run=select is not None)
             except DAMAGE as exc:
                 raise _damaged(name, exc) from exc
         return {

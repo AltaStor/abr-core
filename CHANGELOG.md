@@ -606,6 +606,10 @@ All notable changes to this project are documented in this file.
   fences theirs. The guide now says so. It disables in HA the guests whose disks were on the lost node's own storage,
   moves their configurations back once the node has joined, and gives them their old HA state after the restore. Guests
   on shared storage or with storage replication are left where they run.
+- `abr inventory-backup diff` printed a node's `report.json`, one line of some 270 KB, twice whole whenever anything in
+  it changed, as it does on every run. The reports and HA's status files are now named without their lines, which the
+  new `--path` (API `paths`) shows. JSON on one long line is compared laid out over lines, and other long lines are cut
+  at 400 characters.
 - Every Proxmox VE and Hyper-V backup into a protected share of this server ended with the warning
   `manifest_pending`: the session folder was still 2770 for the share account when the manifest was written, and
   the disk tool takes it only into a folder of 750 or stricter, so the session had no manifest until a repo verify

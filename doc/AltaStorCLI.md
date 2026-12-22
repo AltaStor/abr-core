@@ -1050,11 +1050,11 @@ API: POST /api/v1/inventory-backups/{repository_id}/{name}/extract with {"passwo
 
 abr inventory-backup diff 
 
-Description: Compare a backup with another, from the older to the newer, whichever is named first: the files added, removed and changed, and how many are the same. --with names the other backup (default the newest backup of the same inventory before this one in the same repository, 422 no_earlier_backup when there is none), --with-repo or --with-repo-id its repository, and --with-password its secret when it differs. For a file that holds secrets the comparison says only what changed about it (content, mode, owner), never its size or content; for a text file that holds none it shows the changed lines, up to 400 a file and 5000 in all, unless --no-content. A file larger than 1 MiB is compared by its checksum. 
+Description: Compare a backup with another, from the older to the newer, whichever is named first: the files added, removed and changed, and how many are the same. --with names the other backup (default the newest backup of the same inventory before this one in the same repository, 422 no_earlier_backup when there is none), --with-repo or --with-repo-id its repository, and --with-password its secret when it differs. For a file that holds secrets the comparison says only what changed about it (content, mode, owner), never its size or content; for a text file that holds none it shows the changed lines, up to 400 a file and 5000 in all, unless --no-content. JSON written as one long line is compared laid out over lines, and any other line is cut at 400 characters. A file that changes on every run (a node's report.json and report.txt, and HA's lrm_status and manager_status) is named without its lines. --path compares only the members it names and what is under them, and shows the lines of those files too. A file larger than 1 MiB is compared by its checksum. 
 
-abr inventory-backup diff (--name <backup> | --inventory <name> | --inventory-id <id>) [--repo <name> | --repo-id <id>] [--password] [--with <backup>] [--with-repo <name> | --with-repo-id <id>] [--with-password] [--no-content] [--output json] 
+abr inventory-backup diff (--name <backup> | --inventory <name> | --inventory-id <id>) [--repo <name> | --repo-id <id>] [--password] [--with <backup>] [--with-repo <name> | --with-repo-id <id>] [--with-password] [--path <member>]... [--no-content] [--output json] 
 
-API: POST /api/v1/inventory-backups/{repository_id}/{name}/diff with {"password", "other", "other_repository_id", "other_password", "content"}; the answer has from, to, added, removed, changed and unchanged. 
+API: POST /api/v1/inventory-backups/{repository_id}/{name}/diff with {"password", "other", "other_repository_id", "other_password", "content", "paths"}; the answer has from, to, added, removed, changed and unchanged, and each_run is true for a changed member that changes on every run. 
 
 abr inventory-backup guide 
 

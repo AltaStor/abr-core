@@ -54,6 +54,10 @@ _SECRET_MEMBER = re.compile(
     r"|etc/apt/auth\.conf"
     r"|root/\.ssh/id_[^/]*$))"
 )
+# What the nodes write anew all the time: their reports, with uptime and used space, and the state of HA
+_EACH_RUN_MEMBER = re.compile(
+    r"^(?:nodes/[^/]+/report\.(?:json|txt)|cluster/pve/(?:nodes/[^/]+/lrm_status|ha/manager_status))$"
+)
 _PVE_MANAGER = re.compile(r"^pve-manager:\s+([0-9][^\s]*)", re.MULTILINE)
 NODE_FAULTS = (SshError, NodeHelperError, CollectionError, PveError)
 
@@ -361,6 +365,9 @@ class PveConfigProvider(InventoryBackupProvider):
         if path.endswith(".pub"):
             return False
         return bool(_SECRET_MEMBER.match(path)) or super().secret(path)
+
+    def changes_each_run(self, path: str) -> bool:
+        return bool(_EACH_RUN_MEMBER.match(path))
 
     def check(self, archive: SealedArchive, manifest: Manifest, workdir: Path) -> list[str]:
         """The database copy opens, passes its integrity check and agrees with the file tree."""

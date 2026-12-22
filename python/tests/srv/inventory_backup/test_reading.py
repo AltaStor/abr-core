@@ -295,6 +295,89 @@ class DiffTest(ReadingTestCase):
         self.refused("no_earlier_backup", reading.diff_backups, "r1", FIRST, {})
         self.refused("invalid_argument", reading.diff_backups, "r1", SECOND, {"other": SECOND})
 
+    def test_paths_limit_the_comparison_also_to_a_file_only_the_older_holds(self) -> None:
+        answer = reading.diff_backups("r1", SECOND, {"paths": [STORAGE_CFG, "cluster/pve/datacenter.cfg"]})
+
+        self.assertEqual([entry["path"] for entry in answer["changed"]], [STORAGE_CFG])
+        self.assertEqual([entry["path"] for entry in answer["removed"]], ["cluster/pve/datacenter.cfg"])
+        self.assertEqual((answer["added"], answer["unchanged"]), ([], 0))
+        self.refused("invalid_argument", reading.diff_backups, "r1", SECOND, {"paths": ["cluster/pve/nope.cfg"]})
+
+
+class EachRunDiffTest(ReadingTestCase):
+    """A file that changes on every run is named, and shows its lines only when it is asked for."""
+
+    STATUS = "cluster/pve/ha/manager_status"
+
+    def setUp(self) -> None:
+        super().setUp()
+        for second in (10, 20):
+            self.change_cluster(**{"ha/manager_status": json.dumps({"timestamp": second}).encode()})
+            self.run_job(self.job["id"])
+
+    def entry(self, **payload: object) -> dict:
+        answer = reading.diff_backups("r1", SECOND, payload)
+        return next(entry for entry in answer["changed"] if entry["path"] == self.STATUS)
+
+    def test_its_lines_are_left_out_of_a_whole_comparison(self) -> None:
+        entry = self.entry()
+
+        self.assertTrue(entry["each_run"])
+        self.assertEqual(entry["diff_note"], "changes on every run, lines left out")
+        self.assertNotIn("diff", entry)
+
+    def test_its_lines_are_shown_when_a_path_names_it(self) -> None:
+        self.assertIn('+{"timestamp": 20}', self.entry(paths=[self.STATUS])["diff"])
+
+    def test_the_files_a_proxmox_cluster_writes_all_the_time(self) -> None:
+        changes = PveConfigProvider().changes_each_run
+
+        for path in ("nodes/a/report.json", "nodes/a/report.txt", "cluster/pve/nodes/a/lrm_status", self.STATUS):
+            self.assertTrue(changes(path), path)
+        for path in (STORAGE_CFG, "cluster/pve/ha/resources.cfg", "nodes/a/files/root/report.txt"):
+            self.assertFalse(changes(path), path)
+
+
+class TextDiffTest(unittest.TestCase):
+    """Long lines never fill a comparison."""
+
+    def diff(self, before: str, after: str) -> tuple[list[str], str | None]:
+        lines, note = reading._text_diff("file", before.encode(), after.encode(), 400)
+        self.assertLessEqual(max(map(len, lines), default=0), 450)
+        return lines, note
+
+    def test_one_line_of_json_is_compared_value_by_value(self) -> None:
+        def report(size: int) -> str:
+            commands = [{"argv": [f"command-{n}"], "stdout": "text\n" * 50} for n in range(20)]
+            commands.append({"argv": ["df"], "stdout": f"Filesystem Size\nroot {size}G\n"})
+            commands.append({"argv": ["lsblk"], "stdout": json.dumps({"disks": ["sda"] * 200, "size": size})})
+            return json.dumps({"commands": commands})
+
+        lines, note = self.diff(report(8), report(9))
+
+        changed = [line.strip("+- ,") for line in lines[2:] if line[0] in "+-"]
+        self.assertEqual(changed, ['"root 8G"', '"root 9G"', '"size": 8', '"size": 9'])
+        self.assertEqual(note, "JSON, compared laid out over lines")
+
+    def test_json_in_another_order_has_no_changed_lines_and_says_so(self) -> None:
+        values = {f"key-{number}": number for number in range(100)}
+        lines, note = self.diff(json.dumps(values), json.dumps(dict(reversed(values.items()))))
+
+        self.assertEqual(lines, [])
+        self.assertIn("the same values in another order or layout", note)
+
+    def test_another_long_line_is_cut(self) -> None:
+        lines, note = self.diff("a" * 5000, "b" * 5000)
+
+        self.assertEqual(lines[-1], "+" + "b" * 399 + " ... 4601 more characters")
+        self.assertEqual(note, "long lines cut at 400 characters")
+
+    def test_short_lines_stay_as_they_are(self) -> None:
+        self.assertEqual(
+            self.diff('{"a": 1}', '{"a": 2}'),
+            (["--- a/file", "+++ b/file", "@@ -1 +1 @@", '-{"a": 1}', '+{"a": 2}'], None),
+        )
+
 
 class GuideTest(ReadingTestCase):
     def setUp(self) -> None:
