@@ -223,6 +223,15 @@ on a TLS port, and the handshake failure shows as an unexplained browser error.
 Port 80 answers it with a 308 to `https://<the host the client asked for>`. A
 single TCP port cannot serve both TLS and plaintext, so this cannot live on 443.
 
+The server also shows its API description at `/docs`, open without a sign-in like
+`/openapi.json`. The page is served by the server itself and loads nothing from
+other servers, so it works without internet access.
+
+An installed server allows no pages of other origins to call its API from a
+browser. `ABR_CORS_ORIGINS` names the ones to allow, separated by commas, for a
+console in development; `scripts/run_srv.sh` sets it to `http://localhost:5173`
+and `http://localhost:3000`.
+
 For a development run, `scripts/run_srv.sh` handles the privilege question on
 its own (see the README). To use a different port instead:
 

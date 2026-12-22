@@ -734,8 +734,8 @@ SHARE_PROTECTION_REFUSALS = {
             "repository_share_check_failed": _refusal(
                 "the check after the move failed",
                 "repository_share_check_failed",
-                "Samba (smbd) on this server does not answer at 192.168.14.105, so \\\\192.168.14.105\\abr-ypl3xj7p$ cannot be "
-                "reached (smbclient //192.168.14.105/abr-ypl3xj7p$ failed: do_connect: Connection to 192.168.14.105 failed "
+                "Samba (smbd) on this server does not answer at 192.0.2.10, so \\\\192.0.2.10\\abr-ypl3xj7p$ cannot be "
+                "reached (smbclient //192.0.2.10/abr-ypl3xj7p$ failed: do_connect: Connection to 192.0.2.10 failed "
                 "(Error NT_STATUS_CONNECTION_REFUSED)). local-repo-1 is left unprotected",
             ),
         }}},

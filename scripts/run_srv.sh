@@ -11,6 +11,8 @@ VENV_DIR="${REPO_ROOT}/.venv"
 # Dev default: loopback only. defaults.env ships 0.0.0.0 for a real install.
 HOST="${HOST:-127.0.0.1}"
 MONGODB_URI="${MONGODB_URI:-mongodb://127.0.0.1:27018}"
+# Where a console in development is served from. An installed server allows no other origin.
+CORS_ORIGINS="${ABR_CORS_ORIGINS-http://localhost:5173,http://localhost:3000}"
 
 PORT_WAS_SET=1
 if [[ -z "${PORT:-}" ]]; then
@@ -108,6 +110,7 @@ export ALTASTOR_BACKUP_HOST="${HOST}"
 export ALTASTOR_BACKUP_PORT="${PORT}"
 export ABR_HTTP_REDIRECT_PORT="${REDIRECT_PORT}"
 export MONGODB_URI
+export ABR_CORS_ORIGINS="${CORS_ORIGINS}"
 
 # Launch through the module, the way the altastor-backup-server systemd unit
 # does -- not through `uvicorn python.srv.backup_server:app`. The module is what

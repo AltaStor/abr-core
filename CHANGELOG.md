@@ -239,6 +239,12 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- The API page `/docs` is served by the server itself, with Swagger UI 5.36.0, and works without internet access. It
+  loaded its program from a public server (cdn.jsdelivr.net), and that program saw a session token entered on the page.
+  The browser is now told to load nothing from other servers. `/redoc`, which showed the same description, is gone.
+- An installed server no longer allows web pages of `http://localhost:5173` and `http://localhost:3000`, the addresses
+  of a console in development, to call its API. The new setting `ABR_CORS_ORIGINS` names the origins to allow, none by
+  default, and `scripts/run_srv.sh` sets it for development.
 - A sign-in session is written to the catalog database at most every 30 seconds while it is used, and no longer with
   every request, each of which started a thread for it. A session may so end up to 30 seconds, or a tenth of a shorter
   idle time, earlier than its last request asks for.

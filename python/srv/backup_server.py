@@ -63,6 +63,7 @@ from .api import sessions as sessions_api
 from .api import system as system_api
 from .api import users as users_api
 from .api.dashboard import router as dashboard_router
+from .api.docs import configure_docs
 from .api.schemas import HealthDTO
 from .core import tls_renewal
 from .core.job_scheduler import JobScheduler
@@ -135,7 +136,7 @@ TLS_RUNTIME: TlsRuntime | None = None
 APP_ROOT = Path("/opt/altastor-backup-server")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WEB_ROOT_ENV_VAR = "ALTASTOR_WEB_ROOT"
-RESERVED_WEB_PATHS = {"/api", "/docs", "/health", "/openapi.json", "/redoc"}
+RESERVED_WEB_PATHS = {"/api", "/docs", "/health", "/openapi.json"}
 
 
 def _web_root_candidates() -> list[Path]:
@@ -518,15 +519,26 @@ app = FastAPI(
         f"/api/v{SERVER_API_MAJOR} and answered with the {API_VERSION_HEADER} header."
     ),
     lifespan=lifespan,
+    # The pages of FastAPI load their scripts from a public server
+    docs_url=None,
+    redoc_url=None,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+def allow_other_origins(app: FastAPI) -> None:
+    """Let pages of the origins in ABR_CORS_ORIGINS call the API: a console that a development server serves."""
+    origins = [origin.strip() for origin in os.environ["ABR_CORS_ORIGINS"].split(",") if origin.strip()]
+    if origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+
+
+allow_other_origins(app)
 
 
 @app.middleware("http")
@@ -642,6 +654,7 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+configure_docs(app)
 configure_web_ui(app)
 
 @app.middleware("http")
