@@ -11,7 +11,7 @@ The folders are python/tests/cli, python/tests/manual and each folder of python/
 first. Each runs with a temporary folder of its own under the system's, so no test writes beside the files of another.
 The log of each folder stays in the log folder, and the run ends with every failure and error and the totals.
 It exits 1 when a test failed or a folder did not finish. --junit-xml writes the result of every test to FILE as JUnit
-XML too.
+XML too. A FOLDER that holds test folders, such as srv, runs as those folders, at once as the others do.
 """
 
 from __future__ import annotations
@@ -49,6 +49,13 @@ def test_folders() -> list[str]:
         if folder.is_dir() and (folder / "__init__.py").is_file() and any(folder.rglob("test_*.py")):
             found.append(folder.relative_to(TESTS).as_posix())
     return sorted(found, key=lambda name: (SLOW_FIRST.index(name) if name in SLOW_FIRST else len(SLOW_FIRST), name))
+
+
+def chosen_folders(names: list[str]) -> list[str]:
+    every = test_folders()
+    wanted = [name.strip("/") for name in names]
+    chosen = [folder for folder in every if any(folder == name or folder.startswith(f"{name}/") for name in wanted)]
+    return chosen + [name for name in wanted if not any(folder == name or folder.startswith(f"{name}/") for folder in every)]
 
 
 class RecordingResult(unittest.TextTestResult):
@@ -222,12 +229,12 @@ def main() -> int:
     parser.add_argument("--junit-xml", type=Path, help="also write the result of every test to this file as JUnit XML")
     parser.add_argument("--one-folder", help=argparse.SUPPRESS)
     parser.add_argument("--folder-xml", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("folders", nargs="*", help="folders under python/tests to run (default: all)")
+    parser.add_argument("folders", nargs="*", help="folders under python/tests to run, srv for each folder under it (default: all)")
     options = parser.parse_args()
     if options.one_folder:
         return run_one_folder(options.one_folder, options.folder_xml)
 
-    folders = options.folders or test_folders()
+    folders = chosen_folders(options.folders) if options.folders else test_folders()
     logs = options.logs or Path(tempfile.mkdtemp(prefix="abr-test-logs."))
     logs.mkdir(parents=True, exist_ok=True)
     print(f"{len(folders)} folder(s), {options.jobs} at a time, logs in {logs}", flush=True)

@@ -13,6 +13,13 @@ from pathlib import Path
 # local repository a test adds would be shared through it for real. Tests of the broker's callers patch its client.
 os.environ["ABR_SHARES_BROKER_SOCKET"] = "/nonexistent/abr-tests/altastor-backup-shares.sock"
 
+_SERVER_FILES = Path(tempfile.mkdtemp(prefix="abr-tests-server-files."))
+atexit.register(shutil.rmtree, _SERVER_FILES, True)
+os.environ["ABR_CREDENTIAL_KEY_FILE"] = str(_SERVER_FILES / "credentials.key")
+os.environ["ABR_TLS_CERT_FILE"] = str(_SERVER_FILES / "tls" / "server.crt")
+os.environ["ABR_TLS_KEY_FILE"] = str(_SERVER_FILES / "tls" / "server.key")
+os.environ["ALTASTOR_FLR_DIR"] = str(_SERVER_FILES / "flr")
+
 
 def _disk_tool_stand_in() -> Path:
     root = Path(tempfile.mkdtemp(prefix="abr-tests-disk-tool."))

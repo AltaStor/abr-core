@@ -257,6 +257,11 @@ All notable changes to this project are documented in this file.
   the Python libraries from `python/requirements.txt` instead of a list of its own, and installs `python3-guestfs`
   too. `scripts/run_tests.py --junit-xml FILE` also writes the result of every test to FILE as JUnit XML. The FLR
   worker starts the timer of a close before it queues the close, so a close that ends at once always stops it.
+- The unit tests keep the credential key, the TLS certificate and the FLR folder in a temporary folder of their own,
+  so they pass as a normal user on a machine where the server package is installed and keeps /var/lib/altastor-backup
+  and /etc/altastor-backup/tls to its own user.
+- `scripts/run_tests.py srv` runs each folder under python/tests/srv on its own, several at once, as a run of every
+  folder does, instead of the whole of srv in one process.
 - Proxmox VE: the backup server takes the node helper out of the abr-pve-backup package once per package file, not
   for every backup and restore, which took about 0.1 s each.
 - Proxmox VE backups run side by side, one at a time on each node, since Proxmox VE allows one VM backup at a time on a
