@@ -360,6 +360,10 @@ All notable changes to this project are documented in this file.
   name the repository and the reason, and everything goes on by itself when the disk is mounted again.
   `abr repo edit --new-disk` takes the folder as it is after a disk was replaced for good and marks the restore points
   that are not there as missing. `abr backup delete --force` takes the restore points of a lost disk out of the catalog.
+- When the files of a VM's last backup were gone from the repository, deleted by hand for example, the next run was an
+  incremental on it, ended as completed and could not be restored. A run now looks for the files of the backups it
+  builds on, marks those without files missing, and goes on from the newest whole backup or takes an active full
+  (`MissingBackups`), with a warning in its session.
 - An NFS repository address was compared with the other repositories as a folder of the server's working
   directory: abr repo add refused one with repository_path_overlaps when that directory lay inside a local repository,
   and missed the same export written with the server name in capitals. An NFS address is now compared with the NFS

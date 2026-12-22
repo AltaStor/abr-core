@@ -28,6 +28,7 @@ EXECUTION_REASONS = (
     "IncrementalFallbackToFull",
     "VmConfigurationChanged",
     "DamagedChain",
+    "MissingBackups",
 )
 JOB_TYPES = ("backup", "backup-copy", "replication", "config-backup", "inventory-backup")
 BACKUP_KEEPING_JOB_TYPES = ("backup", "backup-copy")

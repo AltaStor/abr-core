@@ -248,6 +248,7 @@ srv.services.engine.job_start -> srv.plugins.vcenter.disk_transport
 srv.services.engine.job_start -> srv.services.backup_copy
 srv.services.engine.job_start -> srv.services.backup_mode
 srv.services.engine.job_start -> srv.services.config_backups
+srv.services.engine.job_start -> srv.services.engine.chain_retention
 srv.services.engine.job_start -> srv.services.engine.common
 srv.services.engine.job_start -> srv.services.engine.inventory_tree
 srv.services.engine.job_start -> srv.services.engine.job_records

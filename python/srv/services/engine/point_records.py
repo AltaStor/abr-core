@@ -133,12 +133,13 @@ def _points_for_job_vm_repo(job_id: str, vm_id: str, repository_id: str | None) 
     return [point for point in grouped_backup_points().get(chain_id, []) if point.get("status") not in POINTS_LEAVING]
 
 
+def is_usable_point(point: dict[str, Any]) -> bool:
+    """Whether a backup can build on a restore point."""
+    return str(point.get("status") or "") in {"available", "completed", "healthy"}
+
+
 def _latest_successful_point(job_id: str, vm_id: str, repository_id: str | None) -> dict[str, Any] | None:
-    points = [
-        point
-        for point in _points_for_job_vm_repo(job_id, vm_id, repository_id)
-        if str(point.get("status") or "") in {"available", "completed", "healthy"}
-    ]
+    points = [point for point in _points_for_job_vm_repo(job_id, vm_id, repository_id) if is_usable_point(point)]
     return points[-1] if points else None
 
 
