@@ -423,9 +423,10 @@ class TaskProcessPool:
 
     def _report_progress(self, task_id: str, update: dict[str, object]) -> None:
         with TASK_LOCK:
-            task = TASKS.get(task_id)
-            if not task:
+            stored = TASKS.get(task_id)
+            if not stored:
                 return
+            task = dict(stored)
             cancel_requested = bool(task.get("cancel_requested"))
             task["status"] = "stopping" if cancel_requested else "running"
             update = dict(update)
@@ -434,12 +435,8 @@ class TaskProcessPool:
             log_level = str(update.pop("log_level", "") or ("warn" if warning else "info"))
             if "access_lock" in update:
                 task["access_lock"] = update.pop("access_lock") or None
-            current_result = task.get("result")
-            if not isinstance(current_result, dict):
-                current_result = {}
-            current_result.update(update)
-            task["result"] = current_result
-            logs = task.get("logs") if isinstance(task.get("logs"), list) else []
+            task["result"] = {**(task.get("result") if isinstance(task.get("result"), dict) else {}), **update}
+            logs = list(task.get("logs") if isinstance(task.get("logs"), list) else [])
             if update.get("message") and log_entry:
                 logs.append(
                     {
@@ -450,17 +447,14 @@ class TaskProcessPool:
                     }
                 )
                 if log_level == "warn" and not isinstance(warning, dict):
-                    warnings = task.get("warnings") if isinstance(task.get("warnings"), list) else []
-                    warnings.append({"message": str(update.get("message"))})
-                    task["warnings"] = warnings
+                    warning = {"message": str(update.get("message"))}
             task["logs"] = logs
             if isinstance(warning, dict):
-                warnings = task.get("warnings") if isinstance(task.get("warnings"), list) else []
-                warnings.append(warning)
-                task["warnings"] = warnings
+                task["warnings"] = [*(task.get("warnings") if isinstance(task.get("warnings"), list) else []), warning]
             task["updated_at"] = utc_now()
+            TASKS[task_id] = task
             try:
-                persist_task(dict(task))
+                persist_task(task)
             except Exception as exc:
                 logger.warning("Failed to persist progress for task '%s': %s", task_id, exc)
         if cancel_requested:
@@ -492,17 +486,19 @@ class TaskProcessPool:
         except Exception as exc:
             logger.exception("Task '%s' crashed with an unhandled exception: %s", task_id, exc)
             with TASK_LOCK:
-                task = TASKS.get(task_id)
-                if not task:
+                stored = TASKS.get(task_id)
+                if not stored:
                     return
+                task = dict(stored)
                 previous_result = task.get("result") if isinstance(task.get("result"), dict) else {}
                 task["status"] = "failed"
                 task["result"] = {"message": str(exc), "finished_at": utc_now(), "progress": previous_result.get("progress")}
                 _keep_backup_snapshot(task["result"], previous_result)
                 _keep_unfinished_run_facts(task["result"], previous_result, task)
                 task["updated_at"] = utc_now()
+                TASKS[task_id] = task
                 try:
-                    persist_task(dict(task))
+                    persist_task(task)
                 except Exception as persist_exc:
                     logger.error(
                         "Failed to persist crash outcome for task '%s': %s",

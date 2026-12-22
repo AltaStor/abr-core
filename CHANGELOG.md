@@ -239,6 +239,9 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- An export of the catalog, which a configuration backup makes as well, no longer holds up sessions and requests: with
+  10,000 sessions kept, each waited up to 1.5 seconds for the copy of the catalog and now waits a few milliseconds.
+  The export itself takes half the time.
 - The lists of repositories, backups and restore points and the backup tree take less of the server's time with many
   restore points: with 4,660 points in 5 repositories the repository list went from 1.9 seconds to 0.04, the backups
   and the restore points from 0.4 to 0.1, and the tree from 0.7 to 0.23. Every request that names a repository, such

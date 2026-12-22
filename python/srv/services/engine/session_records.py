@@ -60,8 +60,7 @@ def _append_task_log(task: dict[str, Any], *, level: str, message: str, componen
         "message": message,
     }
     entry.update(extra)
-    logs.append(entry)
-    task["logs"] = logs
+    task["logs"] = [*logs, entry]
 
 
 def _session_vm_names(task: dict[str, Any]) -> tuple[str | None, str | None]:
@@ -492,20 +491,20 @@ def save_claimed_task(task: dict[str, Any]) -> None:
 
 def _update_session_result(task_id: str, update: dict[str, Any], *, status: str | None = None) -> None:
     with TASK_LOCK:
-        task = TASKS.get(task_id)
-        if not task:
+        stored = TASKS.get(task_id)
+        if not stored:
             return
+        task = dict(stored)
         if status is not None:
             task["status"] = status
         fields = dict(update)
         as_log_entry = bool(fields.pop("log_entry", True))
-        current_result = task.get("result") if isinstance(task.get("result"), dict) else {}
-        current_result.update(fields)
-        task["result"] = current_result
+        task["result"] = {**(task.get("result") if isinstance(task.get("result"), dict) else {}), **fields}
         if as_log_entry and fields.get("message"):
             _append_task_log(task, level="info", message=str(fields["message"]), component="engine")
         task["updated_at"] = utc_now()
+        TASKS[task_id] = task
         try:
-            persist_task(dict(task))
+            persist_task(task)
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("Failed to persist verify session progress for '%s': %s", task_id, exc)

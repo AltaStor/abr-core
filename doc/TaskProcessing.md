@@ -114,6 +114,14 @@ Without claiming, two workers might accidentally pick the same task.
 A stop of a session takes the same lock as `claim_task()`, so a session is either stopped in the queue or it runs and is
 asked to stop, never both.
 
+### Records are replaced, not changed
+
+A record that is stored in memory is never changed in place. Whoever changes a task makes a new record from the stored
+one and stores it, and holds `TASK_LOCK` in the meantime.
+
+So a record somebody holds stays as it was, and can be read without a lock. The export of the catalog relies on it: it
+takes the records as they are at one moment, without copying them, and writes the archive while sessions go on.
+
 ## 4. MongoDB Support
 
 If MongoDB is enabled, the lower-level database logic is in [db_manager.py](/path/to/backup-server/python/srv/db/db_manager.py).

@@ -7,6 +7,8 @@ import gzip
 import json
 import os
 import struct
+import zlib
+from collections.abc import Iterator
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
@@ -38,6 +40,28 @@ def _derive_key(password: str, salt: bytes, iterations: int) -> bytes:
     return kdf.derive(password.encode("utf-8"))
 
 
+# Deep enough to encode each record of the catalog by itself: payload, catalog, collection, record.
+_PIECE_DEPTH = 3
+
+
+def _json_pieces(value: Any, depth: int = _PIECE_DEPTH) -> Iterator[str]:
+    """The JSON of a large value in pieces. The encoder lets no other thread run until its piece is done."""
+    if not depth or not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        yield json.dumps(value)
+        return
+    yield "{"
+    for index, (key, item) in enumerate(value.items()):
+        yield f"{', ' if index else ''}{json.dumps(key)}: "
+        yield from _json_pieces(item, depth - 1)
+    yield "}"
+
+
+def _compressed_json(payload: dict[str, Any]) -> bytes:
+    compressor = zlib.compressobj(level=9, wbits=zlib.MAX_WBITS | 16)
+    parts = [compressor.compress(piece.encode("utf-8")) for piece in _json_pieces(payload)]
+    return b"".join([*parts, compressor.flush()])
+
+
 def encrypt_payload(
     payload: dict[str, Any],
     password: str,
@@ -48,8 +72,7 @@ def encrypt_payload(
     nonce = os.urandom(NONCE_LEN)
     key = _derive_key(password, salt, iterations)
 
-    plaintext = gzip.compress(json.dumps(payload).encode("utf-8"))
-    ciphertext = AESGCM(key).encrypt(nonce, plaintext, associated_data=MAGIC)
+    ciphertext = AESGCM(key).encrypt(nonce, _compressed_json(payload), associated_data=MAGIC)
 
     return b"".join(
         [
