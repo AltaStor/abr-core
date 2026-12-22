@@ -1412,7 +1412,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(cluster.api.started[0][1]["storage"], "abr-inv1")
         self.assertIn("/run/abr/backup-9002-abr-inv1.result.json", cluster.shell_.removed)
         runs = [entry["pve_run"] for entry in self.progress if "pve_run" in entry]
-        self.assertEqual(runs[-1]["storage"], "abr-inv1")
+        self.assertEqual({run["storage"] for run in runs}, {"abr-inv1"})
         self.assertTrue(any("now backs up to its own storage abr-inv1, not the shared abr" in entry.get("message", "")
                             for entry in self.progress))
         self.assertEqual(outcome["resolved_backup_type"], "ActiveFull")
@@ -1757,6 +1757,20 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(cluster.api.followed, [{"upid": UPID, "log_start": 120}])
         self.assertNotIn("/run/abr/backup-9002.json", cluster.shell_.written)
         self.assertEqual(outcome["pve_run"]["log_lines"], 121)
+
+    def test_a_task_followed_again_is_registered_from_the_result_file_of_its_own_storage(self):
+        """Also when the record of the run does not name the storage, as an earlier version wrote it."""
+        result_file = "/run/abr/backup-9002-abr-inv1.result.json"
+        for recorded in ({"storage": "abr-inv1"}, {}):
+            with self.subTest(recorded=recorded):
+                cluster = FakeCluster(self.full_result())
+                cluster.access.storage = "abr-inv1"
+                cluster.shell_.files[result_file] = json.dumps(cluster.result).encode()
+                earlier = {"pve_run": {"upid": UPID, "node": "node1", "vmid": "9002", "run_id": "task-1", **recorded}}
+                outcome = self.run_session(cluster, result=earlier)
+                self.assertEqual(cluster.api.started, [])
+                self.assertEqual(outcome["pve_run"]["storage"], "abr-inv1")
+                self.assertIn(result_file, cluster.shell_.removed)
 
     def test_a_vzdump_run_the_server_lost_while_starting_it_is_found_by_its_run_and_registered(self):
         cluster = FakeCluster(

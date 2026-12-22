@@ -1591,8 +1591,9 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                 else:
                     upid, run_id = str(resumed["upid"]), str(resumed.get("run_id") or task_id)
                     log_start = int(resumed.get("log_lines") or 0)
-                    # A run abr-core recorded before servers had storages of their own ran on the shared one.
-                    run_storage = str(resumed.get("storage") or SHARED_STORAGE)
+                    # An earlier version left the storage out of the record of a run it had just started. Only the
+                    # start of a run moves an inventory to a storage of its own, so the run is on its present one.
+                    run_storage = str(resumed.get("storage") or cluster.access.storage)
                     emit("prepare", 15, f"Following vzdump task {upid} on node {node} again after the server restarted")
                 run_state: dict[str, Any] = {
                     "upid": upid,
@@ -2360,6 +2361,7 @@ def _start(
             "node": node,
             "vmid": vmid,
             "run_id": task_id,
+            "storage": cluster.access.storage,
             "started_at": utc_now(),
             "power_state": str(located.get("status") or ""),
         },
