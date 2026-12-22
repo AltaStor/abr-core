@@ -9,12 +9,15 @@ Each guide is checked by its steps; the wording of a step is checked where a rul
 from __future__ import annotations
 
 import json
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 from python.srv.plugins.pve import config_guide
 from python.srv.plugins.pve.config_report import Report, pam_users, parse_corosync, parse_storage_cfg
 from python.srv.services.inventory_backup.archive import Item
-from python.srv.services.inventory_backup.guide import GuideError, command, pipeline, render_text
+from python.srv.services.inventory_backup.guide import GuideError, Step, command, pipeline, render_text
 from python.tests.srv.pve import guide_fixture as fixture
 
 NODE_STEPS = [
@@ -30,6 +33,13 @@ NODE_STEPS = [
     "Reboot and check",
     "Join the cluster",
     "ABR",
+    "Remove the downloaded files",
+]
+# The steps of a lost node with an HA guest whose disks were on the node's own storage
+HA_NODE_STEPS = NODE_STEPS[:-2] + [
+    "Guests HA moved",
+    "ABR",
+    "Give the HA guests back to HA",
     "Remove the downloaded files",
 ]
 CLUSTER_STEPS = [
@@ -64,7 +74,7 @@ class GuideStepsTest(unittest.TestCase):
         self.check(fixture.two_nodes(), "node", NODE_STEPS, node="pve-b")
 
     def test_a_lost_node_on_lvm_with_a_data_volume_group_and_a_mounted_disk(self) -> None:
-        self.check(fixture.two_nodes(), "node", NODE_STEPS, node="pve-a")
+        self.check(fixture.two_nodes(), "node", HA_NODE_STEPS, node="pve-a")
 
     def test_a_lost_cluster(self) -> None:
         self.check(fixture.two_nodes(), "cluster", CLUSTER_STEPS)
@@ -246,6 +256,132 @@ class NodeGuideTest(unittest.TestCase):
         self.assertEqual(len(step.commands), 2)
 
 
+class HaGuestsTest(unittest.TestCase):
+    """What the guide of a lost node says of the guests HA moved to another node when it fenced the node."""
+
+    def steps(self, stored: fixture.StoredGuideBackup, node: str = "pve-a") -> dict[str, Step]:
+        return {step.title: step for step in fixture.guide(stored, "node", node=node).steps}
+
+    def with_guest(self, config: str, state: str = "state started") -> fixture.StoredGuideBackup:
+        """VM 100, the HA guest of pve-a, with this configuration and HA state."""
+        stored = fixture.two_nodes()
+        stored.content["cluster/pve/nodes/pve-a/qemu-server/100.conf"] = config.encode()
+        stored.content["cluster/pve/ha/resources.cfg"] = f"vm: 100\n\t{state}\n".encode()
+        return stored
+
+    def test_a_guest_on_the_lost_storage_is_held_moved_back_and_released(self) -> None:
+        steps = self.steps(fixture.two_nodes())
+
+        self.assertEqual(
+            steps["Remove the lost node from the cluster"].commands,
+            ["ha-manager status", "ha-manager set vm:100 --state disabled", "pvecm delnode pve-a"],
+        )
+        self.assertEqual(
+            [line.replace("\\\n    ", "") for line in steps["Guests HA moved"].commands],
+            [
+                "ha-manager status",
+                "mv /etc/pve/nodes/pve-b/qemu-server/100.conf /etc/pve/nodes/pve-a/qemu-server/",
+            ],
+        )
+        self.assertEqual(steps["Give the HA guests back to HA"].commands, ["ha-manager set vm:100 --state started"])
+
+    def test_the_summary_says_that_ha_guests_are_not_in_the_nodes_folder(self) -> None:
+        summary = " ".join(fixture.guide(fixture.two_nodes(), "node", node="pve-a").summary)
+
+        self.assertIn("Its HA guests are the exception, VM 100 web: HA moves them to another node", summary)
+
+    def test_a_container_gets_its_old_state_back_under_its_own_name(self) -> None:
+        stored = fixture.two_nodes()
+        stored.content["cluster/pve/ha/resources.cfg"] = b"ct: 200\n\tgroup all\n\tstate stopped\n"
+        steps = self.steps(stored)
+
+        self.assertIn(
+            "mv /etc/pve/nodes/pve-b/lxc/200.conf /etc/pve/nodes/pve-a/lxc/", steps["Guests HA moved"].commands
+        )
+        self.assertEqual(steps["Give the HA guests back to HA"].commands, ["ha-manager set ct:200 --state stopped"])
+
+    def test_a_guest_that_runs_on_another_node_is_never_stopped(self) -> None:
+        shared = "scsi0: iso:vm-100-disk-0,size=8G\n"
+        cases = {
+            "shared storage": self.with_guest(shared),
+            "a local disk it does not use": self.with_guest(shared + "unused0: local-lvm:vm-100-disk-1\n"),
+            "a local image in its CD drive": self.with_guest(shared + "ide2: local:iso/debian.iso,media=cdrom\n"),
+            "a local disk in a snapshot": self.with_guest(shared + "\n[before]\nscsi0: local-lvm:vm-100-disk-0\n"),
+            "a storage that storage.cfg lacks": self.with_guest("scsi0: gone:vm-100-disk-0\n"),
+        }
+        replicated = fixture.two_nodes()
+        replicated.file("cluster/pve/replication.cfg", "local: 100-0\n\ttarget pve-b\n\tschedule */15\n")
+        cases["storage replication"] = replicated
+        for name, stored in cases.items():
+            with self.subTest(name):
+                steps = self.steps(stored)
+                commands = [line for step in steps.values() for line in step.commands]
+                self.assertFalse([line for line in commands if "--state" in line or line.startswith("mv ")])
+                self.assertIn("ha-manager migrate vm:100 pve-a", steps["Guests HA moved"].commands)
+
+    def test_a_guest_ha_leaves_alone_is_not_named_as_moved(self) -> None:
+        for state in ("disabled", "ignored"):
+            with self.subTest(state):
+                stored = self.with_guest("scsi0: local-lvm:vm-100-disk-0\n", f"state {state}")
+                self.assertEqual([title for title in self.steps(stored)], NODE_STEPS)
+
+    def test_with_more_nodes_the_administrator_names_the_one_ha_chose(self) -> None:
+        stored = fixture.two_nodes()
+        stored.fields["node_names"] = ["pve-a", "pve-b", "pve-c"]
+        moved = self.steps(stored)["Guests HA moved"]
+
+        self.assertIn("/etc/pve/nodes/<node>/qemu-server/100.conf", " ".join(moved.commands))
+        self.assertIn("with the node it is on in place of <node>", " ".join(moved.text))
+
+
+class PackageSourcesTest(unittest.TestCase):
+    """The sources of the new installation that the old node did not have go before apt update."""
+
+    def commands(self, stored: fixture.StoredGuideBackup, failure: str = "node", **options: str) -> list[str]:
+        guide = fixture.guide(stored, failure, **options)
+        step = next(step for step in guide.steps if step.title == "Packages and version")
+        return [" ".join(line.replace("\\\n", " ").split()) for line in step.commands]
+
+    def test_all_but_the_old_nodes_sources_are_removed_first(self) -> None:
+        commands = self.commands(fixture.two_nodes(), node="pve-b")
+        remove = next(line for line in commands if line.startswith("find "))
+
+        self.assertEqual(
+            remove,
+            "find /etc/apt/sources.list.d -maxdepth 1 -type f \\( -name '*.list' -o -name '*.sources' \\) "
+            "! -name debian.sources ! -name pve-enterprise.sources -print -delete",
+        )
+        self.assertLess(commands.index(remove), commands.index("apt update"))
+
+    def test_each_node_of_a_lost_cluster_keeps_its_own(self) -> None:
+        stored = fixture.two_nodes().without("nodes/pve-b/files/etc/apt/sources.list.d/pve-enterprise.sources")
+        first, second = [line for line in self.commands(stored, "cluster") if line.startswith("find ")]
+
+        self.assertIn("pve-enterprise.sources", first)
+        self.assertNotIn("pve-enterprise.sources", second)
+
+    def test_nothing_is_removed_when_the_backup_lacks_the_nodes_apt_settings(self) -> None:
+        stored = fixture.two_nodes()
+        stored.without(*[item.path for item in stored.items if "/files/etc/apt/" in item.path])
+
+        self.assertEqual(self.commands(stored, node="pve-b")[0], "apt update")
+
+    def test_the_command_does_what_it_says(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            sources = Path(folder) / "sources.list.d"
+            sources.mkdir()
+            for name in ("debian.sources", "pve-enterprise.sources", "ceph.sources", "old.list", "README"):
+                (sources / name).write_text("x\n")
+            remove = next(line for line in self.commands(fixture.two_nodes(), node="pve-b") if line.startswith("find "))
+            subprocess.run(
+                ["sh", "-c", remove.replace("/etc/apt/sources.list.d", str(sources))], check=True, capture_output=True
+            )
+
+            self.assertEqual(
+                sorted(path.name for path in sources.iterdir()), ["README", "debian.sources", "pve-enterprise.sources"]
+            )
+
+
 class ClusterGuideTest(unittest.TestCase):
     def test_every_node_gets_the_database_with_the_corosync_files(self) -> None:
         guide = fixture.guide(fixture.two_nodes(), "cluster")
@@ -302,6 +438,20 @@ class FileGuideTest(unittest.TestCase):
 
 
 class DatabaseGuideTest(unittest.TestCase):
+    def test_the_copy_goes_to_the_node_with_a_password_while_its_keys_are_refused(self) -> None:
+        for stored, options in ((fixture.two_nodes(), {"node": "pve-b"}), (fixture.solo(), {})):
+            guide = fixture.guide(stored, "database", **options)
+            step = next(step for step in guide.steps if step.title == "Download the database copy")
+
+            self.assertTrue(step.commands[-1].startswith("scp -o PubkeyAuthentication=no config-db.tar.gz root@"))
+            self.assertIn("the node refuses every SSH key of root until its database is back", " ".join(step.text))
+
+    def test_other_guides_copy_to_nodes_that_take_keys(self) -> None:
+        for failure, options in (("node", {"node": "pve-b"}), ("cluster", {}), ("file", {"path": "cluster/pve/priv"})):
+            self.assertNotIn(
+                "PubkeyAuthentication", render_text(fixture.guide(fixture.two_nodes(), failure, **options))
+            )
+
     def test_a_copy_taken_from_the_damaged_node_is_not_used(self) -> None:
         guide = fixture.guide(fixture.two_nodes(taken_from="pve-b"), "database", node="pve-b")
 

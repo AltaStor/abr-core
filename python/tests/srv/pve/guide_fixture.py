@@ -544,9 +544,13 @@ def two_nodes(*, taken_from: str = "pve-a", partial: bool = False, warnings: tup
     backup.file("cluster/pve/ha/resources.cfg", "vm: 100\n\tstate started\n")
     backup.file("cluster/pve/priv/authkey.key", "key\n", mode=0o600)
     backup.file("cluster/pve/priv/authorized_keys", "ssh-ed25519 AAAA abr\n", mode=0o600)
-    backup.file("cluster/pve/nodes/pve-a/qemu-server/100.conf", "name: web\ncores: 2\n")
-    backup.file("cluster/pve/nodes/pve-a/lxc/200.conf", "hostname: dns\narch: amd64\n")
-    backup.file("cluster/pve/nodes/pve-b/qemu-server/101.conf", "name: db\ncores: 4\n")
+    backup.file(
+        "cluster/pve/nodes/pve-a/qemu-server/100.conf", "name: web\ncores: 2\nscsi0: local-lvm:vm-100-disk-0,size=32G\n"
+    )
+    backup.file("cluster/pve/nodes/pve-a/lxc/200.conf", "hostname: dns\nrootfs: vmdata:vm-200-disk-0,size=8G\n")
+    backup.file(
+        "cluster/pve/nodes/pve-b/qemu-server/101.conf", "name: db\ncores: 4\nscsi0: tank:vm-101-disk-0,size=64G\n"
+    )
     backup.node("pve-a", report_a(), NODE_FILES_A, hosts=HOSTS, fstab=FSTAB_A)
     backup.node("pve-b", report_b(), NODE_FILES_B, hosts=HOSTS, fstab="rpool/ROOT/pve-1 / zfs defaults 0 0\n")
     return backup

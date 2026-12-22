@@ -135,6 +135,16 @@ and the data holds every guest. The rules the guides keep come from rehearsals o
   restored one: keep the old nodes off or wiped until every node has the copy.
 - **A database copy from a healthy node.** Copying the live `config.db` by hand can catch it half written, and stopping
   `pve-cluster` on a node that runs HA guests can get it fenced. The inventory-backup job takes a safe copy.
+- **SSH keys on a node with a damaged database.** Proxmox VE keeps root's `authorized_keys` in `/etc/pve`, which is empty
+  while `pve-cluster` is down, so the node refuses root's SSH keys. The guide copies the database there with root's
+  password; without one, use the node's console.
+- **HA guests of a lost node.** HA moves them, with their configurations, to another node when it fences theirs. The
+  guide disables in HA those whose disks were on the lost node's own storage, moves their configurations back once the
+  node is in the cluster, and gives them their old HA state after ABR has restored their disks. It leaves alone the
+  guests on shared storage and those with storage replication, which can run on the other node.
+- **Package sources of the new installation.** The old `/etc/apt` is copied over the new one, so the guide first removes
+  the sources the old node did not have. Without that, `apt update` fails with 401 Unauthorized for the enterprise
+  repositories on a node without a subscription.
 - **The AltaStor package before any storage edit.** On a node without it, the next change of `storage.cfg` drops the
   `abr` storage for the whole cluster. The guides set the cluster up again with `abr inventory edit --password`, which
   installs it on every node.

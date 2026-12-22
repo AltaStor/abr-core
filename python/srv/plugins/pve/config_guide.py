@@ -58,7 +58,13 @@ FAILURES = [
     Failure("database", "The cluster database of a node is damaged", optional=["node"]),
 ]
 _GUEST = re.compile(r"^cluster/pve/nodes/([^/]+)/(qemu-server|lxc)/([0-9]+)\.conf$")
-_HA_RESOURCE = re.compile(r"^(?:vm|ct):\s*([0-9]+)\s*$", re.MULTILINE)
+_HA_RESOURCE = re.compile(r"^(vm|ct):\s*([0-9]+)\s*$")
+# HA moves the resources in these states to another node when it fences theirs, and leaves disabled and ignored ones
+_HA_RECOVERED = ("started", "stopped", "enabled")
+# The options of a guest configuration that hold a disk or a mount point the guest needs to start, and their volume
+_GUEST_DISK = re.compile(r"^(?:ide|sata|scsi|virtio|efidisk|tpmstate|rootfs|mp)[0-9]*:\s*([^,\s]+)(.*)$", re.MULTILINE)
+_REPLICATION_JOB = re.compile(r"^local:\s*([0-9]+)-[0-9]+\s*$", re.MULTILINE)
+SOURCES_FOLDER = "etc/apt/sources.list.d"
 _UNIT_FOLDERS = ("/lib/systemd/", "/usr/lib/systemd/", "/etc/systemd/system/")
 _NETWORK_FILES = ("etc/network", "usr/local/lib/systemd/network", "etc/systemd/network")
 HOST_ID = "etc/hostid"
@@ -168,6 +174,55 @@ def _extract_words(archive: str, node: "NodeView", paths: set[str]) -> list[str]
 
 
 @dataclass
+class HaGuest:
+    """A guest of a node that HA moves to another node when it fences the node."""
+
+    sid: str
+    folder: str
+    number: str
+    text: str
+    state: str
+    # Its disks were on the node's own storage and nowhere else, so it cannot start on another node
+    stranded: bool
+
+
+def _ha_states(text: str | None) -> dict[str, str]:
+    """The requested state of each HA resource of resources.cfg by guest ID; started when none is given."""
+    states: dict[str, str] = {}
+    current = None
+    for line in (text or "").splitlines():
+        header = _HA_RESOURCE.match(line)
+        if header:
+            current = header.group(2)
+            states[current] = "started"
+        elif current and line[:1].isspace():
+            words = line.split()
+            if len(words) == 2 and words[0] == "state":
+                states[current] = words[1]
+        elif line.strip():
+            current = None
+    return states
+
+
+def _local_disk(config: str, storages: Mapping[str, Storage]) -> bool:
+    """Whether a guest has a disk or mount point on a node's own storage, or on a device or path of the node.
+
+    Only the current configuration counts, not its snapshots. A storage that storage.cfg does not name counts as
+    shared: a guide stops the guests with local disks, and must not stop one that may run on another node.
+    """
+    current = config.split("\n[", 1)[0]
+    for volume, options in _GUEST_DISK.findall(current):
+        if volume == "none" or "media=cdrom" in options:
+            continue
+        if volume.startswith("/"):
+            return True
+        storage = storages.get(volume.split(":", 1)[0])
+        if storage is not None and storage.local:
+            return True
+    return False
+
+
+@dataclass
 class NodeView:
     name: str
     report: Report | None
@@ -177,6 +232,7 @@ class NodeView:
     # The node part's files and links, under nodes/<name>/files/, by their path on the node without the leading /
     files: dict[str, Item] = field(default_factory=dict)
     guests: list[str] = field(default_factory=list)
+    ha_guests: list[HaGuest] = field(default_factory=list)
 
     @property
     def in_backup(self) -> bool:
@@ -232,6 +288,12 @@ class NodeView:
     def network_files(self) -> list[str]:
         return sorted(path for path in self.files if any(_under(path, prefix) for prefix in _NETWORK_FILES))
 
+    def package_sources(self) -> list[str] | None:
+        """The names of the files in /etc/apt/sources.list.d of the old node, or None when the backup lacks /etc/apt."""
+        if not any(_under(path, "etc/apt") for path in self.files):
+            return None
+        return sorted(path.rsplit("/", 1)[1] for path in self.files if path.startswith(SOURCES_FOLDER + "/"))
+
 
 class Backup:
     """The parts of a backup a guide is written from, read once."""
@@ -251,6 +313,7 @@ class Backup:
             "cluster/pve/storage.cfg",
             "cluster/pve/user.cfg",
             "cluster/pve/ha/resources.cfg",
+            "cluster/pve/replication.cfg",
             *(match.group(0) for match in guests),
         }
         for name in names:
@@ -262,7 +325,10 @@ class Backup:
         names |= {node.name for node in self.corosync.nodes} if self.corosync else set()
         self.storages: list[Storage] = parse_storage_cfg(self.text("cluster/pve/storage.cfg"))
         self.pam_users = pam_users(self.text("cluster/pve/user.cfg"))
-        high_availability = set(_HA_RESOURCE.findall(self.text("cluster/pve/ha/resources.cfg") or ""))
+        high_availability = _ha_states(self.text("cluster/pve/ha/resources.cfg"))
+        # HA starts a guest with storage replication from its copy on another node
+        replicated = set(_REPLICATION_JOB.findall(self.text("cluster/pve/replication.cfg") or ""))
+        storages = {storage.id: storage for storage in self.storages}
         self.nodes: dict[str, NodeView] = {}
         for name in sorted(names):
             node = NodeView(
@@ -281,9 +347,16 @@ class Backup:
                 continue
             kind = "VM" if match.group(2) == "qemu-server" else "CT"
             key = "name" if kind == "VM" else "hostname"
-            label = re.search(rf"^{key}:\s*(\S+)", self.text(match.group(0)) or "", re.MULTILINE)
-            text = f"{kind} {match.group(3)}" + (f" {label.group(1)}" if label else "")
-            node.guests.append(text + (" (HA)" if match.group(3) in high_availability else ""))
+            config = self.text(match.group(0)) or ""
+            label = re.search(rf"^{key}:\s*(\S+)", config, re.MULTILINE)
+            number = match.group(3)
+            text = f"{kind} {number}" + (f" {label.group(1)}" if label else "")
+            node.guests.append(text + (" (HA)" if number in high_availability else ""))
+            state = high_availability.get(number)
+            if state in _HA_RECOVERED:
+                sid = f"{'vm' if kind == 'VM' else 'ct'}:{number}"
+                stranded = number not in replicated and _local_disk(config, storages)
+                node.ha_guests.append(HaGuest(sid, match.group(2), number, text, state, stranded))
         cluster = self.fields.get("cluster") if isinstance(self.fields.get("cluster"), dict) else {}
         self.taken_from = cluster.get("taken_from")
         self.quorate = cluster.get("quorate")
@@ -851,9 +924,25 @@ def accounts_step(backup: Backup, nodes: list[NodeView]) -> Step | None:
     return Step("Local accounts", nodes[0].name if len(nodes) == 1 else "every node", text, commands)
 
 
+def _find_pattern(name: str) -> str:
+    """A file name as find -name takes it, its pattern characters escaped."""
+    return re.sub(r"([\\*?\[])", r"\\\1", name)
+
+
+def _sources_lines(node: NodeView) -> list[str]:
+    """Remove the package sources the new installation brought and the old node did not have."""
+    kept = node.package_sources()
+    if kept is None:
+        return []
+    words: list[Any] = ["find", "/" + SOURCES_FOLDER, "-maxdepth", "1", "-type", "f"]
+    words += [("raw", "\\("), "-name", "*.list", "-o", "-name", "*.sources", ("raw", "\\)")]
+    words += [("raw", f"! -name {shlex.quote(_find_pattern(name))}") for name in kept]
+    return ["# sources of the new installation that the old node did not have", command(words + ["-print", "-delete"])]
+
+
 def packages_step(backup: Backup, nodes: list[NodeView], archive: str) -> Step:
     def lines(node: NodeView) -> list[str]:
-        found = ["apt update", "apt full-upgrade", "pveversion"]
+        found = _sources_lines(node) + ["apt update", "apt full-upgrade", "pveversion"]
         if node.report and node.report.manual_packages() and f"nodes/{node.name}/report.txt" in backup.items:
             listing = f"/root/{node.name}-packages.txt"
             found.append(
@@ -869,13 +958,20 @@ def packages_step(backup: Backup, nodes: list[NodeView], archive: str) -> Step:
         return found
 
     versions = "; ".join(f"{node.name} {_version_text(node.report)}" for node in nodes if _version_text(node.report))
-    text = [
-        "The restored /etc/apt holds the old package sources. Bring the node to the version it had"
+    text = []
+    if any(node.package_sources() is not None for node in nodes):
+        text.append(
+            "The restored /etc/apt holds the old package sources, beside those the new installation brought. The first "
+            "command removes and names the ones the old node did not have: on a node without a subscription apt update "
+            "fails with 401 Unauthorized for the enterprise repositories."
+        )
+    text.append(
+        "Bring the node to the version it had"
         + (f" ({versions})" if versions else "")
         + (" or newer." if backup.standalone else " or newer, the same on every node.")
         + " The last commands list the packages the old node had installed by hand and this one lacks: install those "
         "it needs with apt install."
-    ]
+    )
     if backup.corosync and backup.corosync.qdevice:
         text.append(
             "The cluster has a QDevice: the node needs the corosync-qdevice package; its own QDevice files came "
@@ -914,6 +1010,93 @@ def abr_step(backup: Backup, guests: list[str], folder: str) -> Step:
     return Step("ABR", CLI, text, commands)
 
 
+def _ha_names(guests: list[HaGuest]) -> str:
+    return guest_text([guest.text for guest in guests], GUESTS_FOLDER)
+
+
+def _each_ha_guest(guests: list[HaGuest], line: Callable[[HaGuest], str]) -> list[str]:
+    """A command for each guest of a short list; a long one gets the first ones and a note for the rest."""
+    lines = [line(guest) for guest in guests[:GUESTS_SHOWN]]
+    if len(guests) > GUESTS_SHOWN:
+        lines.append(f"# and the same for the other {len(guests) - GUESTS_SHOWN}")
+    return lines
+
+
+def ha_hold(node: NodeView) -> tuple[list[str], list[str]]:
+    """What to tell and type on a node that runs while the lost node is away, so that HA leaves alone the HA guests
+    whose disks were on its own storage."""
+    stranded = [guest for guest in node.ha_guests if guest.stranded]
+    if not stranded:
+        return [], []
+    text = (
+        f"HA fences {node.name} and recovers its HA guests to the nodes that run. {_ha_names(stranded)} had disks on "
+        f"its own storage, which are gone with it, and cannot start anywhere else. Disable every such guest in HA, so "
+        "that HA neither starts nor moves it before ABR has restored its disks."
+    )
+    commands = ["ha-manager status"]
+    commands += _each_ha_guest(stranded, lambda guest: command(["ha-manager", "set", guest.sid, "--state", "disabled"]))
+    return [text], commands
+
+
+def ha_moved_step(node: NodeView, others: list[NodeView]) -> Step | None:
+    """Bring the HA guests HA moved off the lost node back to it, once it is in the cluster again."""
+    if not node.ha_guests:
+        return None
+    stranded = [guest for guest in node.ha_guests if guest.stranded]
+    whole = [guest for guest in node.ha_guests if not guest.stranded]
+    text = [
+        f"HA moved the HA guests of {node.name} to other nodes when it fenced it: their configurations are there now, "
+        f"not in /etc/pve/nodes/{node.name}, and the node did not get them back when it joined. ha-manager status "
+        f"names the node each is on. One it shows on {node.name} was not moved, as when HA's rules allow no other "
+        "node: leave out its command."
+    ]
+    commands = ["ha-manager status"]
+    if stranded:
+        where = "" if len(others) == 1 else ", with the node it is on in place of <node>"
+        text.append(
+            f"Move the configurations of {_ha_names(stranded)} back to {node.name}{where}: ABR restores their disks "
+            "there in the next step. Or leave a guest where HA put it and have ABR restore it there, onto a storage of "
+            "that node."
+        )
+
+        def move(guest: HaGuest) -> str:
+            target = f"/etc/pve/nodes/{node.name}/{guest.folder}/"
+            if len(others) == 1:
+                # With one other node HA had no choice
+                return command(["mv", f"/etc/pve/nodes/{others[0].name}/{guest.folder}/{guest.number}.conf", target])
+            return command(["mv", ("raw", f"/etc/pve/nodes/<node>/{guest.folder}/{guest.number}.conf"), target])
+
+        commands += _each_ha_guest(stranded, move)
+    if whole:
+        one = len(whole) == 1
+        text.append(
+            f"{_ha_names(whole)} {'needs' if one else 'need'} no restore: {'its' if one else 'their'} disks are on "
+            f"shared storage or replicated, and HA goes on with {'it' if one else 'them'} on the other node. "
+            f"ha-manager migrate brings {'it' if one else 'one'} back to {node.name} when you want it there."
+        )
+        commands.append(f"# only when you want {'it' if one else 'them'} on {node.name} again")
+        commands += _each_ha_guest(whole, lambda guest: command(["ha-manager", "migrate", guest.sid, node.name]))
+    return Step("Guests HA moved", node.name, text, commands)
+
+
+def ha_release_step(node: NodeView) -> Step | None:
+    """Give the HA guests whose disks ABR restored their old HA state again."""
+    stranded = [guest for guest in node.ha_guests if guest.stranded]
+    if not stranded:
+        return None
+    return Step(
+        "Give the HA guests back to HA",
+        node.name,
+        [f"Once ABR has restored their disks, set {_ha_names(stranded)} to the HA state each had before."],
+        _each_ha_guest(
+            stranded,
+            lambda guest: command(
+                ["ha-manager", "set", guest.sid, "--state", "started" if guest.state == "enabled" else guest.state]
+            ),
+        ),
+    )
+
+
 def cleanup_step(nodes: list[NodeView], archive: str, local_archive: str) -> Step:
     def lines(node: NodeView) -> list[str]:
         return [command(["rm", "-f", archive, f"/root/{node.name}-packages.txt"])]
@@ -935,14 +1118,27 @@ def download_step(
     *,
     later: bool = False,
     secret: bool = True,
+    cluster_down: bool = False,
 ) -> Step:
-    """Download members of the backup with the ABR CLI and copy the archive to the nodes that need it."""
-    copies = [command(["scp", archive_name, f"root@{node.address or node.name}:/root/"]) for node in nodes]
+    """Download members of the backup with the ABR CLI and copy the archive to the nodes that need it.
+
+    cluster_down: pve-cluster does not run on the nodes, so they refuse root's SSH keys and scp asks for a password.
+    """
+    sign_in = ["-o", "PubkeyAuthentication=no"] if cluster_down else []
+    copies = [command(["scp", *sign_in, archive_name, f"root@{node.address or node.name}:/root/"]) for node in nodes]
     text = [
         ("The archive holds keys: keep it where only root reads it. " if secret else "")
         + f"Copy it to {'each node' if len(nodes) > 1 else 'the node'} "
         f"as /root/{archive_name}" + (", once the node is installed." if later else ".")
     ]
+    if cluster_down:
+        # PVE links /root/.ssh/authorized_keys to /etc/pve/priv/authorized_keys, which pve-cluster serves
+        text.append(
+            "pve-cluster does not run there, so /etc/pve is empty, and Proxmox VE keeps root's authorized_keys in "
+            "/etc/pve/priv: the node refuses every SSH key of root until its database is back. scp signs in with "
+            "root's password instead. When its SSH server takes no password for root, put the archive there from the "
+            "node's console."
+        )
     if later:
         copies = [
             f"# once {node.name} is installed\n{line}" if len(nodes) > 1 else line for node, line in zip(nodes, copies)
@@ -991,6 +1187,11 @@ def node_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
         f"still holds its guest configurations in /etc/pve/nodes/{node.name}. The backup gives the node's files and "
         "report; no cluster part is needed.",
     ]
+    if node.ha_guests:
+        guide.summary.append(
+            f"Its HA guests are the exception, {_ha_names(node.ha_guests)}: HA moves them to another node when it "
+            f"fences {node.name}, with their configurations, whether or not their disks can be reached from there."
+        )
     qdevice = backup.corosync.qdevice if backup.corosync else None
     remove = Step(
         "Remove the lost node from the cluster",
@@ -1011,7 +1212,9 @@ def node_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
             "Leave the QDevice configured: pvecm qdevice remove refuses to run while a node is offline, and the "
             "cluster stays quorate through it."
         )
-    remove.commands.append(command(["pvecm", "delnode", node.name]))
+    held_text, held_commands = ha_hold(node)
+    remove.text += held_text
+    remove.commands += held_commands + [command(["pvecm", "delnode", node.name])]
     download = download_step(
         backup, "Download the node's files", archive_name, [f"nodes/{node.name}"], [node], later=True
     )
@@ -1023,8 +1226,10 @@ def node_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
         "Join the cluster",
         node.name,
         [
-            f"pvecm add asks for the root password of {survivor.name}. The node gets back its guest configurations, "
-            "its storages and a new certificate from the cluster."
+            f"pvecm add asks for the root password of {survivor.name}. The node gets back its storages, a new "
+            "certificate and its guest configurations"
+            + (", all but those of its HA guests," if node.ha_guests else "")
+            + " from the cluster."
         ],
         [command(join_words)],
     )
@@ -1054,7 +1259,9 @@ def node_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
             ["reboot", "hostname -f", "ip -br addr", "zpool status" if node.report and node.report.pools() else "vgs"],
         ),
         join,
+        ha_moved_step(node, others),
         abr_step(backup, node.guests, f"{GUESTS_FOLDER}/{node.name}"),
+        ha_release_step(node),
         cleanup_step([node], archive, archive_name),
     ]
     guide.steps = [step for step in steps if step is not None]
@@ -1434,7 +1641,7 @@ def database_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
         paths = [DATABASE_MEMBER] + ([] if backup.standalone else list(COROSYNC_MEMBERS))
         guide.steps = [
             backup.verify_step(),
-            download_step(backup, "Download the database copy", archive_name, paths, [node]),
+            download_step(backup, "Download the database copy", archive_name, paths, [node], cluster_down=True),
             Step(
                 "Put the copy in place",
                 node.name,
@@ -1485,7 +1692,7 @@ def database_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
             ["pvecm status"],
         ),
         choose,
-        download_step(backup, "Download the database copy", archive_name, [DATABASE_MEMBER], [node]),
+        download_step(backup, "Download the database copy", archive_name, [DATABASE_MEMBER], [node], cluster_down=True),
         Step(
             "Put the copy in place",
             node.name,
