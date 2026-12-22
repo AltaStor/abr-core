@@ -19,6 +19,7 @@ from python.srv.core.storage_tool import (
     list_disk_tool_backups,
     remove_disk_tool_backup,
 )
+from python.srv.services import repository_disk
 from python.srv.services.api_errors import api_error
 from python.srv.services.engine import common, repository_records
 from python.srv.services.share_mount import mount_if_managed, unmounted_share_message
@@ -35,6 +36,7 @@ class StorageRefusal:
 
 
 def _ensure_share_mounted(repository: dict[str, Any] | None) -> None:
+    """Refuse a request for a repository whose share or disk is not mounted."""
     failure = mount_if_managed(repository) if isinstance(repository, dict) else None
     common._ensure(
         not failure,
@@ -48,11 +50,13 @@ def _ensure_share_mounted(repository: dict[str, Any] | None) -> None:
     common._ensure(
         not message,
         409,
-        "repository_share_not_mounted",
+        "repository_disk_not_mounted" if repository_disk.is_own_folder(repository) else "repository_share_not_mounted",
         str(message),
         repository=(repository or {}).get("name"),
         path=(repository or {}).get("path"),
     )
+    if isinstance(repository, dict):
+        repository_disk.remember_mount(repository)
 
 
 def _point_repository_unmounted(point: dict[str, Any]) -> str | None:

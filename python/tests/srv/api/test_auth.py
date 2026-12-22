@@ -381,6 +381,41 @@ class InactivityTimeoutTests(AuthApiTestCase):
         self.assertGreater(self.now - datetime.fromisoformat(SESSIONS[session_key(token)]["created_at"]), timedelta(minutes=12))
         self.assertEqual(self._expires_at(token), self.now + timedelta(seconds=300))
 
+    def test_requests_within_a_short_time_are_one_renewal(self) -> None:
+        for client, seconds_between in (("cli", 30), ("web", 30)):
+            with self.subTest(client):
+                token = self._login(client_type=client).json()["token"]
+                auth_service._renew_session_in_background.reset_mock()
+                for _ in range(2 * seconds_between):
+                    self.now += timedelta(seconds=1)
+                    self.assertEqual(self._get(token).status_code, 200)
+
+                self.assertEqual(auth_service._renew_session_in_background.call_count, 2)
+
+    def test_a_client_that_asks_every_second_stays_signed_in(self) -> None:
+        token = self._login(client_type="cli").json()["token"]
+        for _ in range(3 * auth_service.session_ttl_seconds()):
+            self.now += timedelta(seconds=1)
+            self.assertIsNotNone(auth_service.authenticate(token, background=True))
+
+    def test_a_session_lasts_its_time_after_the_last_request_but_for_thirty_seconds(self) -> None:
+        token = self._login(client_type="web", duration_seconds=900).json()["token"]
+        self.now += timedelta(seconds=29)
+        self._get(token)
+        self.now += timedelta(seconds=900 - 30)
+        self.assertEqual(self._get(token, refresh=True).status_code, 200)
+
+    def test_a_short_session_is_renewed_after_a_tenth_of_its_time(self) -> None:
+        with patch.dict("os.environ", {"ABR_SESSION_TTL_SECONDS": "60"}):
+            token = self._login(client_type="cli").json()["token"]
+            before = self._expires_at(token)
+            self.now += timedelta(seconds=5)
+            self._get(token)
+            self.assertEqual(self._expires_at(token), before)
+            self.now += timedelta(seconds=1)
+            self._get(token)
+            self.assertEqual(self._expires_at(token), self.now + timedelta(seconds=60))
+
     def test_background_refreshes_alone_do_not_keep_a_web_session_alive(self) -> None:
         token = self._login(client_type="web", duration_seconds=300).json()["token"]
         ends = self._expires_at(token)

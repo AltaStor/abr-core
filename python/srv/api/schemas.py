@@ -1431,6 +1431,13 @@ class UpdateRepositoryRequest(_LenientModel):
         default=None,
         description="true makes this the default repository (and no other); false stops it being the default",
     )
+    new_disk: LaxBool | None = Field(
+        default=None,
+        description=(
+            "true takes the folder of the repository as it is now, after its disk was replaced for good or its folder "
+            "moved to another file system; without it a folder whose disk is not mounted is not used"
+        ),
+    )
 
 
 VERIFY_SCHEDULE = (

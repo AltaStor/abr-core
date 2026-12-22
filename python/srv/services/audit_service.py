@@ -16,8 +16,10 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import cache
 from typing import Any
 from uuid import uuid4
 
@@ -145,7 +147,9 @@ def target_from_path(path_params: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _target_from_body(function_id: str, body: dict[str, Any], response: dict[str, Any]) -> dict[str, Any] | None:
+def _target_from_body(
+    function_id: str, body: dict[str, Any], answer: Callable[[], dict[str, Any]]
+) -> dict[str, Any] | None:
     area, _, action = function_id.partition(".")
     if function_id == "restore.start":
         point = body.get("restore_point_id") or body.get("point_id") or body.get("backup_id") or body.get("backup")
@@ -155,8 +159,8 @@ def _target_from_body(function_id: str, body: dict[str, Any], response: dict[str
         point = body.get("restore_point_id") or body.get("point_id")
         return {"type": "restore_point", "id": str(point), "name": None}
     if action == "create" or function_id == "backup.import":
-        item_id = response.get("id")
-        name = response.get("name") or body.get("name")
+        item_id = answer().get("id")
+        name = answer().get("name") or body.get("name")
         if item_id or name:
             return {"type": area, "id": str(item_id) if item_id else None, "name": str(name) if name else None}
     return None
@@ -341,7 +345,11 @@ def record_request(
     if function is None:
         return None
     request_body = _json_body(body)
-    response = _json_body(response_body) if exc is None else {}
+
+    @cache
+    def answer() -> dict[str, Any]:
+        """The answer of the request, read only for a record that needs something of it: a list can be long."""
+        return _json_body(response_body) if exc is None else {}
 
     if function_id == "auth.login":
         # Only the first step of a sign-in with a code: the second request says
@@ -349,6 +357,7 @@ def record_request(
         if getattr(exc, "code", None) == "totp_required":
             return None
         name = str(request_body.get("name") or "").strip()
+        response = answer()
         user = response.get("user") if isinstance(response.get("user"), dict) else _user_named(name)
         context = AuditContext(
             function_id,
@@ -376,11 +385,11 @@ def record_request(
 
     target = context.target
     if target is None:
-        target = _target_from_body(function_id, request_body, response)
-    elif target is not None and not target.get("name") and response.get("name"):
-        target = {**target, "name": response.get("name")}
+        target = _target_from_body(function_id, request_body, answer)
+    elif not target.get("name") and answer().get("name"):
+        target = {**target, "name": answer().get("name")}
 
-    session_ids = session_ids_from(response) if function.starts_session and result == ALLOWED else []
+    session_ids = session_ids_from(answer()) if function.starts_session and result == ALLOWED else []
     details = dict(context.details)
     if len(session_ids) > 1:
         details["session_ids"] = session_ids

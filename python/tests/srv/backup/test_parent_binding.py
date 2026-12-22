@@ -246,7 +246,7 @@ class ChainBaseMismatchTests(_Catalog):
         self._incremental("x2", "x1", "2026-10-09T12:00:00+00:00", ["cid/12", "cid/13"])
         task = _task("job-x", "Incremental", resolved_backup_reason="StandardIncremental")
 
-        with self.assertLogs("python.srv.services.engine", level="WARNING") as logs:
+        with self.assertLogs("python.srv.services.engine.job_start", level="WARNING") as logs:
             task = engine_job_start.refresh_queued_backup_decision(task)
             task = engine_job_start.refresh_queued_backup_decision(task)
 

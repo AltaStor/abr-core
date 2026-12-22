@@ -210,9 +210,9 @@ class JobDefinitionsTests(_Catalog):
         away = self.root.with_name("not-mounted")
         self.root.rename(away)
 
-        self.assertEqual(
-            repository_catalog.write_due_job_definitions(start), {"repo": f"its folder {self.root} does not exist"}
-        )
+        problem = repository_catalog.write_due_job_definitions(start)["repo"]
+
+        self.assertIn(f"The folder {self.root} of repository Main does not exist", problem)
         self.assertFalse(self.root.exists())
 
         away.rename(self.root)

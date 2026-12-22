@@ -183,6 +183,7 @@ srv.services.engine.chain_deletion -> srv.services.engine.point_records
 srv.services.engine.chain_deletion -> srv.services.engine.point_storage
 srv.services.engine.chain_deletion -> srv.services.engine.replication_session
 srv.services.engine.chain_deletion -> srv.services.engine.session_records
+srv.services.engine.chain_deletion -> srv.services.repository_disk
 srv.services.engine.chain_import -> srv.services.catalog_rebuild
 srv.services.engine.chain_retention -> srv.core.mongo_db_wrapper
 srv.services.engine.chain_retention -> srv.services.backup_mode
@@ -247,6 +248,7 @@ srv.services.engine.job_start -> srv.plugins.vcenter.disk_transport
 srv.services.engine.job_start -> srv.services.backup_copy
 srv.services.engine.job_start -> srv.services.backup_mode
 srv.services.engine.job_start -> srv.services.config_backups
+srv.services.engine.job_start -> srv.services.engine.chain_retention
 srv.services.engine.job_start -> srv.services.engine.common
 srv.services.engine.job_start -> srv.services.engine.inventory_tree
 srv.services.engine.job_start -> srv.services.engine.job_records
@@ -293,6 +295,7 @@ srv.services.engine.point_records -> srv.services.session_manifests
 srv.services.engine.point_storage -> srv.core.mongo_db_wrapper
 srv.services.engine.point_storage -> srv.services.engine.common
 srv.services.engine.point_storage -> srv.services.engine.repository_records
+srv.services.engine.point_storage -> srv.services.repository_disk
 srv.services.engine.point_storage -> srv.services.session_manifests
 srv.services.engine.point_storage -> srv.services.share_mount
 srv.services.engine.replica_changes -> srv.core.mongo_db_wrapper
@@ -429,6 +432,8 @@ srv.services.point_details -> srv.plugins.pve.pve
 srv.services.rbac -> srv.core.mongo_db_wrapper
 srv.services.repository_catalog -> srv.services.catalog_rebuild
 srv.services.repository_catalog -> srv.services.engine.chain_import
+srv.services.repository_disk -> srv.core.mongo_db_wrapper
+srv.services.repository_disk -> srv.services.share_mount
 srv.services.repository_mounts -> srv.core.mongo_db_wrapper
 srv.services.repository_mounts -> srv.services.engine.point_records
 srv.services.repository_mounts -> srv.services.repository_shares
@@ -446,6 +451,7 @@ srv.services.session_manifests -> srv.core.mongo_db_wrapper
 srv.services.session_manifests -> srv.services.point_details
 srv.services.session_manifests -> srv.services.server_identity
 srv.services.session_manifests -> srv.services.share_mount
+srv.services.share_mount -> srv.services.repository_disk
 srv.services.share_mount -> srv.services.repository_mounts
 srv.services.share_mount -> srv.services.repository_shares
 srv.services.synthetic_full -> srv.core.mongo_db_wrapper

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -145,7 +146,9 @@ class RetentionUnderObjectLockTests(unittest.TestCase):
         self.assertEqual(asked, ["prefix/job-1/vm-1/i2"])
 
     def test_a_local_repository_never_asks_about_locks(self) -> None:
+        folder = self.enterContext(tempfile.TemporaryDirectory())
         self._use_repository(immutable=False, kind="local")
+        REPOSITORIES["repo-1"]["path"] = folder
 
         failures, attempted, asked = self._pass({})
 

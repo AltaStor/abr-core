@@ -85,7 +85,7 @@ def list_inventory_records() -> list[dict[str, Any]]:
 
 
 def _inventory_record_for_update(record_id: str) -> dict[str, Any]:
-    return common._find_by_id(catalog_records(HYPERVISORS), record_id, label="Inventory")
+    return common.stored_record(HYPERVISORS, record_id, label="Inventory")
 
 
 def resolve_inventory(

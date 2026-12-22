@@ -61,7 +61,11 @@ def delete_backup(
     ),
     force: bool = Query(
         default=False,
-        description="true deletes restore points GFS keeps; without it such a delete is refused with 409 gfs_protected_backup",
+        description=(
+            "true deletes restore points GFS keeps; without it such a delete is refused with 409 gfs_protected_backup. It "
+            "also takes the restore points of a repository whose disk is gone out of the catalog, which is refused with "
+            "409 repository_disk_not_mounted otherwise"
+        ),
     ),
     wait: bool = Query(
         default=True,

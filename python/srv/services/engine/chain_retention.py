@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -18,11 +19,13 @@ from python.srv.core.mongo_db_wrapper import (
 )
 from python.srv.core.storage_tool import (
     StorageToolError,
+    is_file_repository,
     is_s3_repository,
     read_storage_backup_info,
 )
 from python.srv.core.utils import utc_now
 from python.srv.services import clock_guard
+from python.srv.services.api_errors import ApiError
 from python.srv.services.backup_mode import restore_point_taken_at
 from python.srv.services.engine import (
     chain_deletion,
@@ -61,7 +64,8 @@ def _missing_ancestor(point: dict[str, Any], by_id: dict[str, dict[str, Any]], g
     return ""
 
 
-def reconcile_repository_points(repository: dict[str, Any]) -> dict[str, int]:
+def reconcile_repository_points(repository: dict[str, Any], *, only: set[str] | None = None) -> dict[str, int]:
+    """Compare the restore points of a repository, or only the given ones, with the backups stored there."""
     repository_id = str(repository.get("id") or "")
     listings: dict[str, set[str] | None] = {}
     summary = {"checked": 0, "marked_missing": 0, "marked_chain_broken": 0, "restored": 0, "unreadable": 0}
@@ -77,6 +81,10 @@ def reconcile_repository_points(repository: dict[str, Any]) -> dict[str, int]:
         point_id = str(point.get("id") or "")
         status = str(point.get("status") or "available")
         if status in POINTS_LEAVING:
+            continue
+        if only is not None and point_id not in only:
+            if status == POINT_MISSING:
+                gone.add(point_id)
             continue
         locations = point_storage._point_artifact_locations(point)
         if not locations:
@@ -138,6 +146,50 @@ def reconcile_repository_points(repository: dict[str, Any]) -> dict[str, int]:
             persist_backup(point)
             summary["restored"] += 1
     return summary
+
+
+def _looks_lost(point: dict[str, Any]) -> bool:
+    """Whether a file of a restore point is not where the catalog has it. Only a listing of its folder is sure."""
+    return any(not os.path.exists(f"{folder}/{name}.abri") for folder, name in point_storage._point_artifact_locations(point))
+
+
+def _newest_chain(job_id: str, vm_id: str, repository_id: str) -> list[dict[str, Any]]:
+    """The restore point the next backup of a VM builds on, and the points that one builds on, down to its full backup."""
+    points = point_records._points_for_job_vm_repo(job_id, vm_id, repository_id)
+    by_id = {str(point.get("id") or ""): point for point in points}
+    point = next((item for item in reversed(points) if point_records.is_usable_point(item)), None)
+    chain: list[dict[str, Any]] = []
+    while point is not None and point not in chain:
+        chain.append(point)
+        point = by_id.get(str(point.get("parent_point_id") or ""))
+    return chain
+
+
+def mark_lost_backups(job: dict[str, Any], vm_id: str) -> list[str]:
+    """Mark the newest restore points of a VM whose files are gone, so that its next backup does not build on them.
+
+    Looks from the newest usable point down to its full backup, and at older chains only when files are missing there.
+    A repository that cannot be read now marks nothing: the backup itself says why."""
+    job_id, repository_id = str(job.get("id") or ""), str(job.get("repo_id") or "")
+    repository = REPOSITORIES.get(repository_id)
+    if not isinstance(repository, dict) or not is_file_repository(repository):
+        return []
+    lost: list[str] = []
+    chain = _newest_chain(job_id, vm_id, repository_id)
+    try:
+        if chain:
+            point_storage._ensure_share_mounted(repository)
+        while any(_looks_lost(point) for point in chain):
+            reconcile_repository_points(repository, only={str(point.get("id") or "") for point in chain})
+            found = [str(point.get("id") or "") for point in reversed(chain)]
+            lost.extend(point_id for point_id in found if (BACKUPS.get(point_id) or {}).get("status") == POINT_MISSING)
+            older = _newest_chain(job_id, vm_id, repository_id)
+            if older[:1] and older[0].get("id") == chain[0].get("id"):
+                break
+            chain = older
+    except (ApiError, OSError) as exc:
+        LOGGER.warning("The last backups of VM %s in repository %s could not be looked for: %s", vm_id, repository.get("name"), exc)
+    return lost
 
 
 def _retention_dates(points: list[dict[str, Any]]) -> dict[str, datetime]:

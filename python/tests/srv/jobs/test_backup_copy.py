@@ -898,9 +898,11 @@ class DoubleStartTests(_Catalog):
     def test_a_session_queued_as_a_first_run_that_starts_after_the_first_copy_copies_nothing(self) -> None:
         late = backup_copy.create_copy_sessions(JOBS[self.copy["id"]], trigger="schedule", include_idle=True)[0]
         self.assertEqual(late["parameters"]["resolved_backup_reason"], "FirstRun")
-        self._copied("c1", "f1")
-
-        started = job_start.refresh_queued_backup_decision(late)
+        copy = self._copied("c1", "f1")
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "disk-0.vmdk.abri").write_bytes(b"index")
+            copy["artifact"]["disks"][0]["abr_path"] = folder
+            started = job_start.refresh_queued_backup_decision(late)
         result = backup_copy.run_backup_copy(started)
 
         self.assertEqual((started["parameters"]["resolved_backup_type"], started["parameters"]["resolved_backup_reason"]), ("Incremental", "StandardIncremental"))
@@ -1079,6 +1081,7 @@ class CopiedDiskSetTests(_Catalog):
                     queued["status"] = "completed"
                 BACKUPS.pop("c-prev", None)
                 session = folder / "task-prev"
+                session.mkdir(parents=True, exist_ok=True)
                 self._point(
                     "c-prev",
                     "ActiveFull",

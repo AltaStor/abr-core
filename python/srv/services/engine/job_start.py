@@ -13,7 +13,6 @@ from python.srv.core.mongo_db_wrapper import (
     JOBS,
     REPOSITORIES,
     RESOURCES_BY_HV,
-    catalog_records,
     persist_task,
     update_job,
 )
@@ -30,6 +29,7 @@ from python.srv.services.backup_copy import (
 )
 from python.srv.services.backup_mode import continues_chain_message
 from python.srv.services.engine import (
+    chain_retention,
     common,
     inventory_tree,
     job_records,
@@ -129,6 +129,23 @@ def execution_phases(execution_type: str, execution_reason: str) -> list[tuple[s
     ]
 
 
+def _note_lost_backups(task: dict[str, Any], job: dict[str, Any], vm_id: str) -> list[str]:
+    """Mark restore points whose files are gone before this run builds on one of them, and say so in its session."""
+    lost = chain_retention.mark_lost_backups(job, vm_id)
+    if not lost:
+        return lost
+    message = (
+        f"The files of restore point {', '.join(lost)} of this VM are not in repository {job.get('repo_name')} any more, "
+        "so this run does not build on them. They are marked missing"
+    )
+    warnings = task.get("warnings") if isinstance(task.get("warnings"), list) else []
+    task["warnings"] = [*warnings, {"code": "missing_backups", "message": message, "restore_point_ids": lost}]
+    session_records._append_task_log(task, level="warn", message=message, component="session")
+    LOGGER.warning("Backup session %s of job '%s', VM %s: %s", task.get("id"), job.get("name"), vm_id, message)
+    session_records.save_claimed_task(task)
+    return lost
+
+
 def refresh_queued_backup_decision(task: dict[str, Any]) -> dict[str, Any]:
     if str(task.get("task_type") or "") != "backup":
         return task
@@ -142,7 +159,11 @@ def refresh_queued_backup_decision(task: dict[str, Any]) -> dict[str, Any]:
         return task
     job = job_records.resolve_job(record_id=job_id)
     vm_id = str(task.get("resource_external_id") or "")
-    has_point = point_records._latest_successful_point(job_id, vm_id, str(job.get("repo_id") or "") or None) is not None
+    damaged = point_records.damaged_chain_points(job_id, vm_id, str(job.get("repo_id") or "") or None)
+    # A damaged chain is followed by a full backup, whatever is left of the older ones
+    lost = [] if damaged else _note_lost_backups(task, job, vm_id)
+    previous = point_records._latest_successful_point(job_id, vm_id, str(job.get("repo_id") or "") or None)
+    has_point = previous is not None
     if parameters.get("copy_job"):
         if queued_reason != "FirstRun" or not has_point:
             return task
@@ -155,10 +176,12 @@ def refresh_queued_backup_decision(task: dict[str, Any]) -> dict[str, Any]:
         if execution_type == "SyntheticFull":
             execution_type, execution_reason = "Incremental", "StandardIncremental"
     elif queued_type in {"Incremental", "SyntheticFull"} and not has_point:
-        execution_type, execution_reason = "ActiveFull", "FirstRun"
+        execution_type, execution_reason = "ActiveFull", "MissingBackups" if lost else "FirstRun"
+    elif lost and queued_type == "Incremental" and previous and point_records._encryption_differs_from_point(job, previous):
+        # An older backup is the base now, which may be from before a change of the key
+        execution_type, execution_reason = "ActiveFull", "EncryptionKeyChanged"
     else:
         execution_type, execution_reason = queued_type, queued_reason
-    damaged = point_records.damaged_chain_points(job_id, vm_id, str(job.get("repo_id") or "") or None)
     if damaged and (execution_type != "ActiveFull" or execution_reason == "FirstRun"):
         execution_type, execution_reason = "ActiveFull", "DamagedChain"
     if damaged and execution_reason == "DamagedChain":
@@ -419,7 +442,7 @@ def start_job_record(
             "invalid_job",
             "A target repository is only used by a synthetic full",
         )
-        target_repository = common._find_by_id(catalog_records(REPOSITORIES), target_repository_id, label="Repository")
+        target_repository = common.stored_record(REPOSITORIES, target_repository_id, label="Repository")
         inventory_tree._ensure_hosts_reach_repository(job.get("inventory_id"), target_repository)
         common._ensure(
             repository_records.repository_supports_synthetic(repository_records.normalize_repository_record(target_repository)),

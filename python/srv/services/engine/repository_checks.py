@@ -24,7 +24,7 @@ from python.srv.core.storage_tool import (
     normalize_immutability_config,
 )
 from python.srv.core.utils import utc_now
-from python.srv.services import session_lock
+from python.srv.services import repository_disk, session_lock
 from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.engine import (
     chain_verify,
@@ -290,12 +290,17 @@ def _verify_local_repository(
     exists, is_dir, access_error = _stat_operator_path(path)
     if access_error is not None:
         return {"status": "error", "checks": [{"name": "exists", "status": "failed"}], "message": f"Path is not accessible: {path} ({access_error})"}
+    # A new or edited repository takes its folder as it is; one in use has to be on its disk
+    missing_disk = repository_disk.missing_disk_message(repository) if check_backups else None
     if not exists:
-        return {"status": "error", "checks": [{"name": "exists", "status": "failed"}], "message": f"Path does not exist: {path}"}
+        message = missing_disk or f"Path does not exist: {path}"
+        return {"status": "error", "checks": [{"name": "exists", "status": "failed"}], "message": message}
     checks.append({"name": "exists", "status": "ok"})
     if not is_dir:
         return {"status": "error", "checks": [*checks, {"name": "is_directory", "status": "failed"}], "message": f"Path is not a directory: {path}"}
     checks.append({"name": "is_directory", "status": "ok"})
+    if missing_disk:
+        return {"status": "error", "checks": [*checks, {"name": "disk_mounted", "status": "failed"}], "message": missing_disk}
     readable = os.access(path, os.R_OK)
     writable = os.access(path, os.W_OK)
     probe_error = _write_probe(path) if readable and writable else None

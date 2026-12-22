@@ -29,7 +29,7 @@ from python.srv.core.storage_tool import (
     is_s3_repository,
 )
 from python.srv.core.utils import utc_now
-from python.srv.services import audit_service, catalog_events, clock_guard, deleted_backups
+from python.srv.services import audit_service, catalog_events, clock_guard, deleted_backups, repository_disk
 from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.engine import (
     backup_tree,
@@ -207,7 +207,7 @@ def _point_repository_holds_immutable_backups(point: dict[str, Any]) -> bool:
     if not repository_id:
         return False
     try:
-        repository = common._find_by_id(catalog_records(REPOSITORIES), repository_id, label="Repository")
+        repository = common.stored_record(REPOSITORIES, repository_id, label="Repository")
     except ApiError:
         return False
     if not is_s3_repository(repository):
@@ -622,6 +622,26 @@ def purge_recycle_bin(now: datetime | None = None) -> int:
     return purged
 
 
+def _ensure_data_is_there(repository: dict[str, Any] | None, *, force: bool) -> str | None:
+    """Refuse to delete restore points while their data cannot be reached, which would leave it behind.
+
+    With force the restore points of a repository whose disk is gone leave the catalog alone; answers why the disk is
+    taken for gone then."""
+    lost = repository_disk.missing_disk_message(repository) if repository_disk.is_own_folder(repository) else None
+    if lost is None:
+        point_storage._ensure_share_mounted(repository)
+        return None
+    common._ensure(
+        force,
+        409,
+        "repository_disk_not_mounted",
+        f"{lost}. To remove the restore points from the catalog alone, delete them with --force",
+        repository=(repository or {}).get("name"),
+        path=(repository or {}).get("path"),
+    )
+    return lost
+
+
 def delete_backup_chain(
     backup_id: str,
     *,
@@ -681,8 +701,11 @@ def delete_backup_chain(
             user=user,
             progress_callback=progress_callback,
         )
-    for repository_id in dict.fromkeys(str(point.get("repository_id") or "") for point in points):
-        point_storage._ensure_share_mounted(REPOSITORIES.get(repository_id))
+    lost_disks = [
+        lost
+        for repository_id in dict.fromkeys(str(point.get("repository_id") or "") for point in points)
+        if (lost := _ensure_data_is_there(REPOSITORIES.get(repository_id), force=force and point_ids is None))
+    ]
 
     artifacts_removed = True
     retained_points: list[str] = []
@@ -769,6 +792,10 @@ def delete_backup_chain(
         result["segment_id"] = segment_id
     if gfs_protected_point_ids:
         result["gfs_protection_overridden"] = True
+    if lost_disks and not kept_points:
+        result["artifacts_removed"] = False
+        result["message"] = f"Catalog entry removed; the data of these backups could not be deleted. {' '.join(lost_disks)}"
+        return result
     if not artifacts_removed:
         if immutable_points:
             result["immutable_restore_points"] = immutable_points

@@ -239,6 +239,12 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- A sign-in session is written to the catalog database at most every 30 seconds while it is used, and no longer with
+  every request, each of which started a thread for it. A session may so end up to 30 seconds, or a tenth of a shorter
+  idle time, earlier than its last request asks for.
+- The audit log reads the answer of a request only for the functions that take the name of what they changed from it,
+  so a long list is no longer decoded a second time after it was sent.
+- Looking up one job, inventory, repository or restore point by its ID no longer copies the whole list it is in.
 - An export of the catalog, which a configuration backup makes as well, no longer holds up sessions and requests: with
   10,000 sessions kept, each waited up to 1.5 seconds for the copy of the catalog and now waits a few milliseconds.
   The export itself takes half the time.
@@ -353,6 +359,17 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A backup into a repository whose disk was not mounted was written to the system disk, into the folder the disk is
+  mounted at, and hidden there once the disk was back. The server now remembers where the disk of a repository is
+  mounted, and refuses backups, copies, verifications, rescans and deletes at once while its folder is gone, on another
+  file system or without any of its backups (409 `repository_disk_not_mounted`). The repository list and the dashboard
+  name the repository and the reason, and everything goes on by itself when the disk is mounted again.
+  `abr repo edit --new-disk` takes the folder as it is after a disk was replaced for good and marks the restore points
+  that are not there as missing. `abr backup delete --force` takes the restore points of a lost disk out of the catalog.
+- When the files of a VM's last backup were gone from the repository, deleted by hand for example, the next run was an
+  incremental on it, ended as completed and could not be restored. A run now looks for the files of the backups it
+  builds on, marks those without files missing, and goes on from the newest whole backup or takes an active full
+  (`MissingBackups`), with a warning in its session.
 - An NFS repository address was compared with the other repositories as a folder of the server's working
   directory: abr repo add refused one with repository_path_overlaps when that directory lay inside a local repository,
   and missed the same export written with the server name in capitals. An NFS address is now compared with the NFS

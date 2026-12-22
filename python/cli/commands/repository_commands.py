@@ -769,6 +769,7 @@ class RepositoryCommands:
                 '  abr repo edit --name "SMB-Repo" --host-user "CORP\\abr-hosts" --host-password\n'
                 '  abr repo edit --name "SMB-Repo" --no-host-user\n'
                 '  abr repo edit --id <repo-id> --new-name "Local-Repo-1-Renamed"\n'
+                '  abr repo edit --name "Local-Repo-1" --new-disk\n'
                 '  abr repo edit --name "S3-Repo" --default\n'
                 '  abr repo edit --name "S3-WORM" --immutable governance --immutability-days 30\n'
                 '  abr repo edit --name "S3-WORM" --immutable none'
@@ -778,6 +779,13 @@ class RepositoryCommands:
         add_name_or_id_selector(edit, name_help="Repository name", id_help="Repository ID")
         edit.add_argument("--new-name", help="Updated repository name")
         edit.add_argument("--path", help="Updated folder of a local repository, or where an SMB repository's share is mounted")
+        edit.add_argument(
+            "--new-disk",
+            dest="new_disk",
+            action="store_true",
+            default=None,
+            help="Take the folder of a local repository as it is now, after its disk was replaced for good",
+        )
         edit.add_argument("--address", help="Updated remote repository address, or an SMB repository's \\\\server\\share")
         edit.add_argument("--server", help="Updated remote repository server, or the server of an SMB repository's share")
         edit.add_argument("--share", help="Updated remote repository share/export, or an SMB repository's share")
@@ -1101,6 +1109,7 @@ class RepositoryCommands:
             "password": args.password,
             "description": args.description,
             "default": getattr(args, "default", None),
+            "new_disk": getattr(args, "new_disk", None),
             "host_username": "" if getattr(args, "no_host_user", None) else getattr(args, "host_username", None),
             "host_password": getattr(args, "host_password", None),
         }.items() if value is not None}

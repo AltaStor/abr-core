@@ -129,11 +129,11 @@ class ExportIntoARepositoryTests(_Catalog):
         self.assertNotIn("archive_base64", json.dumps(answer))
         self.assertEqual(answer["warnings"], [])
 
-    def test_a_share_that_is_not_mounted_is_refused_before_anything_is_written(self) -> None:
-        with patch.object(point_storage, "unmounted_share_message", return_value="The share is not mounted"):
+    def test_a_repository_that_is_not_mounted_is_refused_before_anything_is_written(self) -> None:
+        with patch.object(point_storage, "unmounted_share_message", return_value="The disk is not mounted"):
             refused = self.refused(self.export)
 
-        self.assertEqual((refused.status_code, refused.code), (409, "repository_share_not_mounted"))
+        self.assertEqual((refused.status_code, refused.code), (409, "repository_disk_not_mounted"))
         self.assertEqual(self.tool.saved, {})
 
     def test_a_short_password_is_refused_before_the_repository_is_touched(self) -> None:

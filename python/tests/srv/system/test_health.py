@@ -184,6 +184,11 @@ class UnavailableDatabaseTests(SystemHealthTestCase):
 
 
 class AuthenticationDuringOutageTests(SystemHealthTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # Each request finds a renewal due, also right after the sign-in
+        self.enterContext(patch.object(auth_service, "RENEW_AFTER", timedelta(0)))
+
     def test_a_valid_session_keeps_working(self) -> None:
         with configured_database(_StoppedDatabase()):
             self.assertEqual(self._health().status_code, 200)
