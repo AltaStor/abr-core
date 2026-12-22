@@ -22,6 +22,11 @@ CATALOG_TABLE_LABELS = {
     "hypervisors": "inventories",
 }
 
+EXPORT_PASSWORD_NOTE = (
+    "Keep this password safe and separate from the archive: it protects repository/inventory credentials and server "
+    "configuration stored in the export. It CAN`T be recovered"
+)
+
 
 def _read_password(prompt: str) -> str:
     try:
@@ -262,6 +267,23 @@ class SystemCommands:
         counts = result.get("manifest", {}).get("counts", {})
         configuration_keys = result.get("manifest", {}).get("configuration_keys", [])
 
+        if deps.context.output != "table":
+            if args.file:
+                written = result.get("file") or args.file
+                where = {"file": written, "size_bytes": os.path.getsize(written) if os.path.isfile(written) else None}
+            else:
+                where = {"config_backup": result.get("config_backup") or {}}
+            deps.context.print_output(
+                {
+                    **where,
+                    "counts": counts,
+                    "configuration_keys": configuration_keys,
+                    "warnings": list(result.get("warnings") or []),
+                }
+            )
+            print(EXPORT_PASSWORD_NOTE, file=sys.stderr)
+            return 0
+
         if args.file:
             print(f"Wrote encrypted export to {result['file']}")
         else:
@@ -290,11 +312,7 @@ class SystemCommands:
                 + ", ".join(configuration_keys)
             )
 
-        print(
-            "Keep this password safe and separate from the archive: it protects "
-            "repository/inventory credentials and server configuration stored in the export. "
-            "It CAN`T be recovered"
-        )
+        print(EXPORT_PASSWORD_NOTE)
         return 0
 
     def import_(self, args) -> int:

@@ -1522,6 +1522,8 @@ Examples:
 abr system export --file /tmp/test.adrx
 abr system export --repo "SMB-Main"
 
+With --output json it answers one JSON object: file and size_bytes for --file, or config_backup (the repository, location, size and what the repository keeps) for --repo, with counts, configuration_keys and warnings; the reminder about the passphrase goes to stderr.
+
 With --repo or --repo-id the server stores the archive in its own folder of the repository through the disk tool, as the metadata object .abr-catalog/<server ID>/config-<UTC time>, beside those before it: the newest 14 made with this command are kept, and those of jobs and of other servers are left alone. The object is JSON: the time, the server's ID and host name, the job, the product version and the counts in plain text, and the archive encrypted as with --file. In an S3 repository with Object Lock it is held for the repository's retention, as its backups are; one the bucket does not lock fails the export (502 config_backup_not_locked), and the answer's object_lock says until when it is held. abr job create-config-backup does the same on a schedule. API: POST /api/v1/system/catalog-snapshot with {"password", "repo"}; the answer holds config_backup instead of archive_base64.
 
 The passphrase comes from ABR_EXPORT_PASSWORD, or is asked for interactively, and must be at least 8 characters - the same minimum the product enforces for user passwords. It is the only thing protecting the credentials and server settings inside the archive, and it cannot be recovered. A shorter one is refused before anything is written. 

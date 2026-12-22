@@ -417,6 +417,8 @@ All notable changes to this project are documented in this file.
   the settings from before, and a change could overwrite what a run had just saved, such as its next start or an added
   encryption key. Both are kept now, a job disabled or deleted meanwhile stays so, and two changes of different
   settings at the same time are both saved.
+- `abr system export --output json` printed its text summary; it now answers one JSON object with where the export
+  went, its size, what it includes and its warnings.
 - Hyper-V: a backup did not record the VM's integration services, so a restore as a new VM turned on a service the
   source had turned off, such as Time Synchronization on a domain controller, and left off one it had turned on. A
   backup now records each service, and a restore, as a new VM or in place, sets it as recorded; the session lists the
