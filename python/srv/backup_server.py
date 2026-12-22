@@ -97,6 +97,7 @@ from .services import (
     clock_guard,
     flr_sessions,
     initial_repository,
+    local_console,
     notification_detectors,
     notification_service,
     reference_points,
@@ -122,6 +123,7 @@ TASK_POOL: TaskProcessPool | None = None
 JOB_SCHEDULER: JobScheduler | None = None
 CERT_RENEWAL_TASK: asyncio.Task | None = None
 DATABASE_WATCH = systemd_status.DatabaseWatch(database_answers)
+LOCAL_CONSOLE = local_console.LocalConsole()
 
 
 @dataclass
@@ -400,6 +402,7 @@ async def lifespan(_: FastAPI):
             clock_guard.load()
         except Exception:
             logger.exception("Could not check the server clock against its last known time; continuing startup.")
+        LOCAL_CONSOLE.start()
 
         notification_service.resume_waiting()
 
@@ -471,6 +474,7 @@ async def lifespan(_: FastAPI):
             logger.debug("Stopping job scheduler...")
             JOB_SCHEDULER.stop()
             JOB_SCHEDULER = None
+        LOCAL_CONSOLE.stop()
         clock_guard.forget()
         try:
             flr_sessions.shutdown()

@@ -12,6 +12,8 @@ from pathlib import Path
 # No test reaches the shares broker of the machine it runs on: a machine set up for a dev server has one, and a
 # local repository a test adds would be shared through it for real. Tests of the broker's callers patch its client.
 os.environ["ABR_SHARES_BROKER_SOCKET"] = "/nonexistent/abr-tests/altastor-backup-shares.sock"
+# No server of a test takes the socket of the console from a server that runs on the machine.
+os.environ["ABR_CONSOLE_SOCKET"] = "/nonexistent/abr-tests/console.sock"
 
 _SERVER_FILES = Path(tempfile.mkdtemp(prefix="abr-tests-server-files."))
 atexit.register(shutil.rmtree, _SERVER_FILES, True)

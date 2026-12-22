@@ -6,6 +6,11 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- The console of the AltaStor Appliance can reset time shift protection: after a jump of the clock its administrator
+  confirms the time there, without a user of the server, and retention deletes expired restore points again. Running
+  sessions are not touched. The server listens for it on `/run/altastor-backup/console.sock`, which only root and its
+  own user may open and which reads and confirms the clock, nothing else. The audit log names the console.
+  [doc/RBAC.md](doc/RBAC.md#the-appliance-console) describes it.
 - An agent skill for AI agents with a shell, such as Claude Code: `abr-cli` in the Agent Skills format, shipped with
   the CLI in `/opt/altastor-backup/python/cli/agent_skills`. It teaches the agent to answer questions about the server
   with `abr --output json` read commands, to start a job, a verification or a rescan only when the user asks, and never
