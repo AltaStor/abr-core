@@ -37,14 +37,13 @@ from python.srv.services.engine import (
 )
 
 from .mongo_db_wrapper import (
-    CATALOG_LOCK,
     HYPERVISORS,
     JOBS,
     RESOURCES_BY_HV,
     TASKS,
     catalog_records,
-    persist_job,
     persist_task,
+    update_job,
 )
 from .server_defaults import env_int
 from .time_zones import load_zone
@@ -250,7 +249,11 @@ class JobScheduler:
         now = datetime.fromisoformat(utc_now())
         jobs = sorted(catalog_records(JOBS), key=lambda item: str(item.get("created_at", "")))
         self._report_clock_anomalies(jobs)
-        for job in jobs:
+        for listed in jobs:
+            # Starting the jobs before this one takes time, in which it may have been edited or removed
+            job = dict(JOBS.get(str(listed.get("id") or "")) or {})
+            if not job:
+                continue
             if str(job.get("job_type") or "") == replication_settings.REPLICATION_JOB_TYPE:
                 self._dispatch_replication(job, now)
                 continue
@@ -276,13 +279,17 @@ class JobScheduler:
             if normalized_job.get("job_type") == "backup-copy":
                 missing = missing_copy_sources(normalized_job)
                 if has_no_source_left(normalized_job, missing):
-                    self._advance_due_slots(job, due_slots)
                     message = no_source_left_message(normalized_job, missing)
                     now_text = utc_now()
-                    job["last_run_at"] = now_text
-                    job["last_run"] = {"id": run_id, "trigger": "schedule", "started_at": now_text, "session_ids": [], "error": message}
-                    job["updated_at"] = now_text
-                    persist_job(dict(job))
+                    self._record_run(
+                        job,
+                        due_slots,
+                        {
+                            "last_run_at": now_text,
+                            "last_run": {"id": run_id, "trigger": "schedule", "started_at": now_text, "session_ids": [], "error": message},
+                            "updated_at": now_text,
+                        },
+                    )
                     logger.warning("Scheduled run of backup copy job '%s' failed: %s", job["id"], message)
                     audit_service.record_server_start(
                         function_id="job.start",
@@ -297,23 +304,11 @@ class JobScheduler:
                 )
             else:
                 tasks = self._create_scheduled_tasks(normalized_job, scheduled_type=due_slots[0][1], run_id=run_id)
-            self._advance_due_slots(job, due_slots)
             if not tasks:
-                job["updated_at"] = utc_now()
-                persist_job(dict(job))
+                self._record_run(job, due_slots, {"updated_at": utc_now()})
                 continue
 
-            job["status"] = "active"
-            job["last_task_id"] = tasks[-1]["id"]
-            job["last_session_id"] = tasks[-1]["id"]
-            job["last_scheduled_at"] = tasks[-1]["created_at"]
-            job["last_run_at"] = tasks[-1]["created_at"]
-            job["last_run"] = job_records.job_run_record(
-                run_id, trigger="schedule", started_at=tasks[0]["created_at"], session_ids=[task["id"] for task in tasks]
-            )
-            job["updated_at"] = tasks[-1]["created_at"]
-            job["last_scheduler_error"] = None
-            persist_job(dict(job))
+            self._record_run(job, due_slots, self._run_fields(tasks, run_id, "schedule"))
             audit_service.record_server_start(
                 function_id="job.start",
                 target=audit_service.job_target(normalized_job),
@@ -334,20 +329,20 @@ class JobScheduler:
             return
         job_id = str(job["id"])
         due_at = _parse_timestamp(job.get("verify_next_run_at"))
-        if due_at is None:
-            planned = normalized_job.get("verify_next_run_at")
-            if planned:
-                with CATALOG_LOCK:
-                    fresh = dict(JOBS.get(job_id) or job)
-                    fresh["verify_next_run_at"] = planned
-                    persist_job(fresh)
+        if due_at is not None and now < due_at:
             return
-        if now < due_at:
+
+        def advance(current: dict[str, Any]) -> dict[str, Any] | None:
+            if current.get("verify_next_run_at") != job.get("verify_next_run_at") or current.get("verify_schedule") != job.get("verify_schedule"):
+                return None
+            if due_at is None:
+                planned = normalized_job.get("verify_next_run_at")
+            else:
+                planned = schedules.schedule_next_run(schedule, after=now).isoformat()
+            return {**current, "verify_next_run_at": planned} if planned else None
+
+        if update_job(job_id, advance) is None or due_at is None:
             return
-        with CATALOG_LOCK:
-            fresh = dict(JOBS.get(job_id) or job)
-            fresh["verify_next_run_at"] = schedules.schedule_next_run(schedule, after=now).isoformat()
-            persist_job(fresh)
         try:
             run = chain_verify.run_job_verify(job_id, trigger="schedule")
         except Exception:
@@ -372,22 +367,7 @@ class JobScheduler:
         run_id = str(uuid4())
         trigger = "schedule" if due_slots else str(request.get("trigger") or "pending")
         task = replication_session.create_replication_session(normalized_job, trigger=trigger, run_id=run_id)
-        with CATALOG_LOCK:
-            fresh = dict(JOBS.get(job_id) or job)
-            self._advance_due_slots(fresh, due_slots)
-            fresh.update(
-                {
-                    "last_task_id": task["id"],
-                    "last_session_id": task["id"],
-                    "last_run_at": task["created_at"],
-                    "last_run": job_records.job_run_record(run_id, trigger=trigger, started_at=task["created_at"], session_ids=[task["id"]]),
-                    "updated_at": task["created_at"],
-                    "last_scheduler_error": None,
-                }
-            )
-            if due_slots:
-                fresh["last_scheduled_at"] = task["created_at"]
-            persist_job(fresh)
+        self._record_run(job, due_slots, self._run_fields([task], run_id, trigger))
         audit_service.record_server_start(
             function_id="job.start",
             target=audit_service.job_target(normalized_job),
@@ -418,21 +398,7 @@ class JobScheduler:
             return
         run_id = str(uuid4())
         task = create_session(normalized_job, trigger="schedule", run_id=run_id)
-        with CATALOG_LOCK:
-            fresh = dict(JOBS.get(job_id) or job)
-            self._advance_due_slots(fresh, due_slots)
-            fresh.update(
-                {
-                    "last_task_id": task["id"],
-                    "last_session_id": task["id"],
-                    "last_run_at": task["created_at"],
-                    "last_scheduled_at": task["created_at"],
-                    "last_run": job_records.job_run_record(run_id, trigger="schedule", started_at=task["created_at"], session_ids=[task["id"]]),
-                    "updated_at": task["created_at"],
-                    "last_scheduler_error": None,
-                }
-            )
-            persist_job(fresh)
+        self._record_run(job, due_slots, self._run_fields([task], run_id, "schedule"))
         audit_service.record_server_start(
             function_id="job.start",
             target=audit_service.job_target(normalized_job),
@@ -471,16 +437,12 @@ class JobScheduler:
         base = _parse_timestamp(job.get("last_scheduled_at")) or _parse_timestamp(job.get("created_at"))
         if base is None:
             return None
-        if job.get("status") != "active":
-            job["status"] = "active"
         try:
             computed = self._compute_next_run_after(schedule, base)
         except ValueError as exc:
             logger.warning("Skipping schedule of job '%s': %s", job.get("id"), exc)
             return None
-        job[next_run_key] = computed.isoformat()
-        job["updated_at"] = utc_now()
-        persist_job(dict(job))
+        self._save_next_run(job, next_run_key, computed)
         return computed
 
     def _trusted_slot_next_run(
@@ -508,20 +470,70 @@ class JobScheduler:
             now.isoformat(),
             soonest.isoformat(),
         )
-        job[next_run_key] = soonest.isoformat()
-        job["updated_at"] = utc_now()
-        persist_job(dict(job))
+        self._save_next_run(job, next_run_key, soonest)
         return soonest
 
-    def _advance_due_slots(
-        self, job: dict[str, Any], due_slots: list[tuple[str, str, str, dict[str, Any]]]
+    def _save_next_run(self, job: dict[str, Any], next_run_key: str, moment: datetime) -> None:
+        """Set the next run of a slot in job, and in the stored job unless an edit has changed it there since."""
+        seen = job_records.stored_slot_next_run(job, next_run_key)
+        job[next_run_key] = moment.isoformat()
+
+        def change(current: dict[str, Any]) -> dict[str, Any] | None:
+            if not job_records._job_is_enabled(current) or job_records.stored_slot_next_run(current, next_run_key) != seen:
+                return None
+            return {**current, next_run_key: job[next_run_key], "status": "active", "updated_at": utc_now()}
+
+        update_job(str(job["id"]), change)
+
+    @staticmethod
+    def _run_fields(tasks: list[dict[str, Any]], run_id: str, trigger: str) -> dict[str, Any]:
+        last = tasks[-1]
+        return {
+            "last_task_id": last["id"],
+            "last_session_id": last["id"],
+            "last_run_at": last["created_at"],
+            "last_run": job_records.job_run_record(
+                run_id, trigger=trigger, started_at=tasks[0]["created_at"], session_ids=[task["id"] for task in tasks]
+            ),
+            "updated_at": last["created_at"],
+            "last_scheduler_error": None,
+        }
+
+    def _record_run(
+        self, job: dict[str, Any], due_slots: list[tuple[str, str, str, dict[str, Any]]], fields: dict[str, Any]
     ) -> None:
+        """Save a run the scheduler started from job, on top of an edit made while it was starting."""
+
+        def change(current: dict[str, Any]) -> dict[str, Any]:
+            changed = {**current, **self._advanced_slots(current, job, due_slots), **fields}
+            if due_slots and fields.get("last_task_id"):
+                changed["last_scheduled_at"] = fields["last_run_at"]
+            if due_slots and job_records._job_is_enabled(current):
+                changed["status"] = "active"
+            return changed
+
+        update_job(str(job["id"]), change)
+
+    def _advanced_slots(
+        self, current: dict[str, Any], started_from: dict[str, Any], due_slots: list[tuple[str, str, str, dict[str, Any]]]
+    ) -> dict[str, str | None]:
+        """The next runs of the slots that fired, from the schedules the job has now.
+
+        A slot whose next run is no longer the one that fired was edited since, and keeps what the edit gave it."""
         fired_at = datetime.fromisoformat(utc_now())
-        for _schedule_key, _execution_type, next_run_key, schedule in due_slots:
+        schedules_now = job_records.normalize_job_record(current)
+        advanced: dict[str, str | None] = {}
+        for schedule_key, _execution_type, next_run_key, _schedule in due_slots:
+            fired = job_records.stored_slot_next_run(started_from, next_run_key)
+            if job_records.stored_slot_next_run(current, next_run_key) != fired:
+                continue
+            schedule = schedules_now.get(schedule_key)
             try:
-                job[next_run_key] = self._compute_next_run_after(schedule, fired_at).isoformat()
+                runs = job_records._schedule_runs(schedule)
+                advanced[next_run_key] = self._compute_next_run_after(schedule, fired_at).isoformat() if runs else None
             except ValueError:
-                job[next_run_key] = None
+                advanced[next_run_key] = None
+        return advanced
 
     SCHEDULE_KINDS = frozenset({"cron", "daily", "weekly", "monthly", "periodic"})
 

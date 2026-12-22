@@ -555,23 +555,23 @@ def _copy_jobs() -> list[dict[str, Any]]:
 def _start_and_record(
     job: dict[str, Any], *, trigger: str, vm_ids: list[str] | None = None, include_idle: bool = False
 ) -> list[dict[str, Any]]:
-    from python.srv.core.mongo_db_wrapper import persist_job
+    from python.srv.core.mongo_db_wrapper import update_job
     from python.srv.services.engine import job_records
 
     run_id = str(uuid4())
     sessions = create_copy_sessions(job, trigger=trigger, run_id=run_id, vm_ids=vm_ids, include_idle=include_idle)
 
-    stored = JOBS.get(str(job.get("id") or ""))
-    if sessions and isinstance(stored, dict):
-        stored = dict(stored)
-        stored["last_run_at"] = sessions[0]["created_at"]
-        stored["last_session_id"] = sessions[-1]["id"]
-        stored["last_task_id"] = sessions[-1]["id"]
-        stored["last_run"] = job_records.job_run_record(
-            run_id, trigger=trigger, started_at=sessions[0]["created_at"], session_ids=[task["id"] for task in sessions]
-        )
-        stored["updated_at"] = utc_now()
-        persist_job(stored)
+    if sessions:
+        run = {
+            "last_run_at": sessions[0]["created_at"],
+            "last_session_id": sessions[-1]["id"],
+            "last_task_id": sessions[-1]["id"],
+            "last_run": job_records.job_run_record(
+                run_id, trigger=trigger, started_at=sessions[0]["created_at"], session_ids=[task["id"] for task in sessions]
+            ),
+            "updated_at": utc_now(),
+        }
+        update_job(str(job.get("id") or ""), lambda current: {**current, **run})
     audit_service.record_server_start(
         function_id="job.start", target=audit_service.job_target(job), trigger=trigger, session_ids=[task["id"] for task in sessions]
     )

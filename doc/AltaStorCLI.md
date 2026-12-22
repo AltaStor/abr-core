@@ -1111,6 +1111,10 @@ Description: Stop a running session. A stopped backup discards the data it had w
 
 abr session stop --id <id> [--force] 
 
+Notes: 
+• A queued session is stopped at once, a running one when it reaches its next safe step, and it shows stopping until then. A session that was still stopping when the server ended is stopped at the next start, and what it left in the repository and on the VM is removed. 
+• A Proxmox VE backup or restore whose task still runs on the node after a restart of the server is queued to follow that task. Stopped then, it stays queued until it starts again, ends the task and stops. 
+
 BACKUP COMMANDS 
 
 Physical storage-oriented layer focused on chains, blocks, and stored restore points. 

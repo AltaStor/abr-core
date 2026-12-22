@@ -111,6 +111,9 @@ This is one of the most important safety points in the design.
 
 Without claiming, two workers might accidentally pick the same task.
 
+A stop of a session takes the same lock as `claim_task()`, so a session is either stopped in the queue or it runs and is
+asked to stop, never both.
+
 ## 4. MongoDB Support
 
 If MongoDB is enabled, the lower-level database logic is in [db_manager.py](/path/to/backup-server/python/srv/db/db_manager.py).

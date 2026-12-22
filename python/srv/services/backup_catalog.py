@@ -1229,23 +1229,22 @@ def discard_unregistered_output(task: dict[str, Any]) -> bool:
     return removed_all
 
 
-def _follows_a_platform_task(record: dict[str, Any]) -> bool:
-    """A Proxmox VE backup or restore whose PVE task had started, or was being started: the task runs on in PVE without
-    the server, and the session follows it again when it runs once more, by its UPID or by looking for it."""
-    result = record.get("result") if isinstance(record.get("result"), dict) else {}
-    run = result.get("pve_run") if isinstance(result.get("pve_run"), dict) else {}
-    started = bool(run.get("upid")) or run.get("state") == "starting"
-    return str(record.get("task_type") or "") in ("backup", "restore") and started
-
-
 def _queue_again(record: dict[str, Any]) -> None:
+    """Has the session follow its PVE task again. One that was being stopped keeps the request, and so ends the task."""
     updated = dict(record)
     updated["status"] = "queued"
     updated["updated_at"] = utc_now()
     run = (updated.get("result") or {}).get("pve_run") or {}
     restore = str(record.get("task_type") or "") == "restore"
     kind = "restore" if restore else "vzdump"
-    if run.get("upid"):
+    if _was_being_stopped(record):
+        updated["cancel_requested"] = True
+        task = f"{kind} task {run['upid']}" if run.get("upid") else f"its {kind} task"
+        message = (
+            f"The server stopped while the session was being stopped; it looks for {task} on node {run.get('node')} "
+            "and ends it"
+        )
+    elif run.get("upid"):
         message = (
             f"The server stopped while {kind} task {run.get('upid')} ran on node {run.get('node')}; the session "
             "follows that task again and " + ("finishes the restore" if restore else "registers its backup")
@@ -1261,7 +1260,18 @@ def _queue_again(record: dict[str, Any]) -> None:
 
 
 INTERRUPTED = "The server stopped while this task was running, so it was abandoned"
-INTERRUPTED_DISCARDED = f"{INTERRUPTED}; any partial output it had written was discarded"
+INTERRUPTED_STOPPING = "The server stopped while this session was being stopped, so it was ended at the next start"
+OUTPUT_DISCARDED = "any partial output it had written was discarded"
+INTERRUPTED_DISCARDED = f"{INTERRUPTED}; {OUTPUT_DISCARDED}"
+
+
+def _was_being_stopped(task: dict[str, Any]) -> bool:
+    return str(task.get("status") or "") == "stopping"
+
+
+def _interrupted(task: dict[str, Any]) -> str:
+    """How the session ended, told from the record the server found at its start."""
+    return INTERRUPTED_STOPPING if _was_being_stopped(task) else INTERRUPTED
 
 
 def _hyperv_backup_inventory(task: dict[str, Any]) -> dict[str, Any] | None:
@@ -1275,8 +1285,8 @@ def _hyperv_backup_inventory(task: dict[str, Any]) -> dict[str, Any] | None:
 
 def _interrupted_message(task: dict[str, Any]) -> str:
     if _hyperv_backup_inventory(task) is None or _task_output_is_registered(str(task.get("id") or "")):
-        return INTERRUPTED_DISCARDED
-    return f"{INTERRUPTED}; what it had written is being removed"
+        return f"{_interrupted(task)}; {OUTPUT_DISCARDED}"
+    return f"{_interrupted(task)}; what it had written is being removed"
 
 
 def _note_interrupted_outcome(
@@ -1377,20 +1387,21 @@ def _end_interrupted_hyperv_tool(task: dict[str, Any], hypervisor: dict[str, Any
 
 def _settle_interrupted_hyperv_folder(task: dict[str, Any], discarded: bool) -> None:
     task_id = str(task.get("id") or "")
+    interrupted = _interrupted(task)
     if _task_output_is_registered(task_id):
         return
     location = _interrupted_task_output_location(task)
     if location is None:
         _note_interrupted_outcome(
-            task_id, f"{INTERRUPTED}; its repository is no longer registered, so what it had written was not removed"
+            task_id, f"{interrupted}; its repository is no longer registered, so what it had written was not removed"
         )
         return
     repository, abr_path = location
     if is_s3_repository(repository):
         if discarded:
-            _note_interrupted_outcome(task_id, INTERRUPTED_DISCARDED)
+            _note_interrupted_outcome(task_id, f"{interrupted}; {OUTPUT_DISCARDED}")
             return
-        message = f"{INTERRUPTED}; some of what it had written could not be removed from {abr_path} (see the server log)"
+        message = f"{interrupted}; some of what it had written could not be removed from {abr_path} (see the server log)"
         _note_interrupted_outcome(task_id, message, log=("warn", message))
         return
     folder = Path(abr_path)
@@ -1398,20 +1409,20 @@ def _settle_interrupted_hyperv_folder(task: dict[str, Any], discarded: bool) -> 
     if not reason:
         if not _inside_repository(repository, folder):
             name = repository.get("name") or repository.get("id")
-            message = f"{INTERRUPTED}; what it had written is in {folder}, outside repository {name}, and was not removed"
+            message = f"{interrupted}; what it had written is in {folder}, outside repository {name}, and was not removed"
             _note_interrupted_outcome(task_id, message, log=("warn", message))
             return
         reason = _remove_session_folder(repository, folder)
     if not reason:
         logger.info("Removed what interrupted task %s had written in %s", task_id, folder)
-        _note_interrupted_outcome(task_id, INTERRUPTED_DISCARDED)
+        _note_interrupted_outcome(task_id, f"{interrupted}; {OUTPUT_DISCARDED}")
         return
     logger.warning("Interrupted task %s left %s behind: %s", task_id, folder, reason)
     if not str(task.get("job_id") or ""):
-        message = f"{INTERRUPTED}; what it had written was left in {folder}: {reason}. Remove it by hand"
+        message = f"{interrupted}; what it had written was left in {folder}: {reason}. Remove it by hand"
         _note_interrupted_outcome(task_id, message, log=("warn", message))
         return
-    message = f"{INTERRUPTED}; what it had written was left in {folder}: {reason}. The next backup of this job removes it"
+    message = f"{interrupted}; what it had written was left in {folder}: {reason}. The next backup of this job removes it"
     _note_interrupted_outcome(
         task_id,
         message,
@@ -1420,25 +1431,28 @@ def _settle_interrupted_hyperv_folder(task: dict[str, Any], discarded: bool) -> 
     )
 
 
+_LEFT_OPEN_STATES = frozenset({"running", "stopping"})
+
+
 def fail_interrupted_tasks() -> int:
-    running = [record for record in catalog_records(TASKS) if str(record.get("status") or "") == "running"]
-    for record in running:
-        if _follows_a_platform_task(record):
+    """Ends the sessions an earlier run of the server left open: a running one as failed, one that was being stopped
+    as stopped. What they left on the VMs and in the repositories is cleaned up in the background."""
+    left_open = [record for record in catalog_records(TASKS) if str(record.get("status") or "") in _LEFT_OPEN_STATES]
+    interrupted: list[dict[str, Any]] = []
+    for record in left_open:
+        if session_records.follows_platform_task(record):
             try:
                 _queue_again(record)
             except Exception:
                 logger.exception("Could not queue task %s again; it is abandoned instead", record.get("id"))
             else:
                 continue
-    interrupted = [
-        record
-        for record in catalog_records(TASKS)
-        if str(record.get("status") or "") == "running"
-    ]
+        interrupted.append(record)
     for record in interrupted:
         task_id = str(record.get("id") or "")
+        stopping = _was_being_stopped(record)
         updated = dict(record)
-        updated["status"] = "failed"
+        updated["status"] = "stopped" if stopping else "failed"
         result = dict(updated.get("result") if isinstance(updated.get("result"), dict) else {})
         result["message"] = _interrupted_message(record)
         result["failure_kind"] = "interrupted"
@@ -1448,13 +1462,22 @@ def fail_interrupted_tasks() -> int:
         try:
             session_records._append_task_log(
                 updated,
-                level="error",
-                message="The server stopped while this task was running; the task was abandoned",
+                level="warn" if stopping else "error",
+                message=(
+                    "The server stopped while this session was being stopped; it was ended at the next start"
+                    if stopping
+                    else "The server stopped while this task was running; the task was abandoned"
+                ),
             )
         except Exception:
             logger.exception("Could not write the interruption log line for task %s", task_id)
         persist_task(updated)
-        logger.warning("Task %s was still running when the server last stopped; marked as failed.", task_id)
+        logger.warning(
+            "Task %s was still %s when the server last stopped; marked as %s.",
+            task_id,
+            "being stopped" if stopping else "running",
+            updated["status"],
+        )
     if interrupted:
         _start_interrupted_task_sweep([dict(record) for record in interrupted])
     return len(interrupted)
@@ -1502,7 +1525,7 @@ def _sweep_interrupted_tasks(tasks: list[dict[str, Any]]) -> None:
                 logger.exception("Could not remove the session folder interrupted task %s left behind", task.get("id"))
                 reason = str(exc).rstrip(". ") or type(exc).__name__
                 _note_interrupted_outcome(
-                    str(task.get("id") or ""), f"{INTERRUPTED}; what it had written could not be removed ({reason})"
+                    str(task.get("id") or ""), f"{_interrupted(task)}; what it had written could not be removed ({reason})"
                 )
         try:
             release_task_access_lock(task)

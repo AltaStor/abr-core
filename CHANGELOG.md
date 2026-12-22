@@ -239,6 +239,9 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- The session list builds only the sessions of the page it returns, so a page no longer takes longer with every session
+  kept: 50 of 10,000 sessions took 5 seconds of server time and take 5 ms. The queue of waiting sessions is read from
+  the catalog database through an index, which the server creates at its start.
 - Hyper-V is supported on Windows Server 2022 and 2025. Nothing changes in the server, which does not check the
   version of a host. [doc/HyperVBackup.md](doc/HyperVBackup.md) names the versions.
 - The Hyper-V guide says that a backup is a VSS copy backup for the applications in the guest: it does not truncate
@@ -340,6 +343,17 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `abr session stop` on a session that was just about to start could be lost: the session ran on, or the server went on
+  counting a stopped one as queued and held back the job's later runs until a restart. A stop now always counts, also
+  for a session that follows a Proxmox VE task again after a restart, and for a backup of a Proxmox VE VM that waits
+  before its vzdump task, which is then not started.
+- A session that was being stopped when the server ended stayed `stopping` for good, and its job was not started again.
+  The next start ends it as `stopped` and removes what it left in the repository and on the VM. One whose Proxmox VE
+  task still runs ends that task first.
+- A change to a job made while a run of it started, by its schedule, by hand or as a retry, could be overwritten with
+  the settings from before, and a change could overwrite what a run had just saved, such as its next start or an added
+  encryption key. Both are kept now, a job disabled or deleted meanwhile stays so, and two changes of different
+  settings at the same time are both saved.
 - Hyper-V: a generation 2 guest that boots through an entry of its UEFI variables naming a loader file, such as a
   Debian guest from the installer (`\EFI\debian\shimx64.efi`), did not boot after a restore as a new VM or as a
   replica when it had no fallback loader `\EFI\BOOT\BOOTX64.EFI`, and the session said nothing. The session now warns

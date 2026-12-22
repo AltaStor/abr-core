@@ -1565,6 +1565,8 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
             try:
                 offer: SecretsOffer | None = None
                 if resumed is None:
+                    if stopped():
+                        raise TaskStopRequested("Session stop requested")
                     upid, run_id, offer = _start(
                         task=task,
                         cluster=cluster,

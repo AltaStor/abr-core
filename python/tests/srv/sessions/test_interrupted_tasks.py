@@ -137,6 +137,29 @@ class InterruptedTaskReconciliationTests(SweepTestCase):
         self.assertTrue(TASKS["task-a"]["result"]["finished_at"])
         self.assertEqual(_removed_names(remove_mock), ["01-disk.vmdk", "manifest"])
 
+    @patch("python.srv.services.backup_catalog.remove_disk_tool_backup")
+    @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value={"01-disk.vmdk"})
+    def test_a_session_that_was_being_stopped_ends_as_stopped_and_its_output_is_discarded(self, list_mock, remove_mock) -> None:
+        TASKS["task-s"] = _task("task-s", "stopping")
+        TASKS["task-s"]["cancel_requested"] = True
+        self._output_dir("task-s")
+
+        self.assertEqual(backup_catalog.fail_interrupted_tasks(), 1)
+
+        self.assertEqual(TASKS["task-s"]["status"], "stopped")
+        self.assertIn("while this session was being stopped", TASKS["task-s"]["result"]["message"])
+        self.assertTrue(TASKS["task-s"]["result"]["finished_at"])
+        self.assertEqual(_removed_names(remove_mock), ["01-disk.vmdk", "manifest"])
+
+    def test_a_stopped_session_whose_pve_task_runs_on_is_queued_to_end_that_task(self) -> None:
+        TASKS["task-p"] = _task("task-p", "stopping")
+        TASKS["task-p"]["result"] = {"pve_run": {"upid": "UPID:node1:1", "node": "node1"}}
+
+        self.assertEqual(backup_catalog.fail_interrupted_tasks(), 0)
+
+        self.assertEqual((TASKS["task-p"]["status"], TASKS["task-p"]["cancel_requested"]), ("queued", True))
+        self.assertIn("looks for vzdump task UPID:node1:1 on node node1 and ends it", TASKS["task-p"]["logs"][-1]["message"])
+
     @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value={"01-disk.vmdk"})
     def test_the_manifests_go_with_the_data_and_the_folder_with_them(self, list_mock) -> None:
         TASKS["task-m"] = _task("task-m", "running")

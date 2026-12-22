@@ -102,10 +102,16 @@ def _normalize_execution_schedule(
     return schedules.normalize_schedule_payload(raw)
 
 
+def stored_job_name(record: dict[str, Any]) -> str:
+    """The name of a stored job, also of one that an older version kept in the metadata."""
+    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    return str(record.get("name") or metadata.get("name") or record.get("id") or "")
+
+
 def normalize_job_record(record: dict[str, Any]) -> dict[str, Any]:
     item = common._json_clone(record)
     metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-    item["name"] = str(item.get("name") or metadata.get("name") or item.get("id") or "")
+    item["name"] = stored_job_name(item)
     raw_job_type = str(item.get("job_type") or "backup")
     if raw_job_type == "backup" and (metadata.get("copy_job") or item.get("source_job_id") or metadata.get("source_job_id")):
         raw_job_type = "backup-copy"

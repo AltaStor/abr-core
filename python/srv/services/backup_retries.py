@@ -14,8 +14,8 @@ from python.srv.core.mongo_db_wrapper import (
     JOBS,
     TASKS,
     catalog_records,
-    persist_job,
     persist_task,
+    update_job,
 )
 from python.srv.core.utils import utc_now
 
@@ -181,6 +181,14 @@ def _retry_task(task: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _with_retry(job: dict[str, Any], retry: dict[str, Any]) -> dict[str, Any]:
+    changed = {**job, "last_session_id": retry["id"], "last_task_id": retry["id"], "updated_at": retry["created_at"]}
+    run = job.get("last_run") if isinstance(job.get("last_run"), dict) else None
+    if run and str(run.get("id") or "") == str(retry.get("run_id") or ""):
+        changed["last_run"] = {**run, "session_ids": [*(run.get("session_ids") or []), retry["id"]]}
+    return changed
+
+
 def start_due_retries(now: datetime | None = None) -> list[dict[str, Any]]:
     moment = now or datetime.now(timezone.utc)
     started: list[dict[str, Any]] = []
@@ -195,13 +203,7 @@ def start_due_retries(now: datetime | None = None) -> list[dict[str, Any]]:
             retry = _retry_task(task, job)
             persist_task(retry)
             persist_task({**task, "retried_by": retry["id"]})
-            run = job.get("last_run") if isinstance(job.get("last_run"), dict) else None
-            if run and str(run.get("id") or "") == str(task.get("run_id") or ""):
-                job["last_run"] = {**run, "session_ids": [*(run.get("session_ids") or []), retry["id"]]}
-            job["last_session_id"] = retry["id"]
-            job["last_task_id"] = retry["id"]
-            job["updated_at"] = retry["created_at"]
-            persist_job(dict(job))
+            update_job(str(job["id"]), lambda current: _with_retry(current, retry))
             LOGGER.warning(
                 "Backup of %s in job %s failed (session %s); %s",
                 retry["parameters"].get("vm_name") or task.get("resource_external_id"),
