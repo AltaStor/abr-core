@@ -160,24 +160,39 @@ def _worse(first: str, second: str) -> str:
     return min(first, second, key=RUN_RESULTS_WORST_FIRST.index)
 
 
+def _run_sessions(run: dict[str, Any]) -> list[tuple[str, dict[str, Any], str]]:
+    """The ID, the stored record and the result of each session of a run. A retried session counts with its retry."""
+    sessions = [(str(session_id), TASKS.get(str(session_id))) for session_id in run.get("session_ids") or []]
+    return [
+        (session_id, task, "running" if backup_retries.retry_pending(task) else _session_run_result(task))
+        for session_id, task in sessions
+        if isinstance(task, dict) and not task.get("retried_by")
+    ]
+
+
+def job_last_result(job: dict[str, Any]) -> str | None:
+    """The result job_run_summary gives for the last run, without building its sessions."""
+    run = job.get("last_run")
+    if not isinstance(run, dict) or not run.get("id"):
+        return None
+    results = [result for _session_id, _task, result in _run_sessions(run)]
+    return min(results, key=RUN_RESULTS_WORST_FIRST.index) if results else "failed" if run.get("error") else None
+
+
 def job_run_summary(job: dict[str, Any]) -> dict[str, Any] | None:
     run = job.get("last_run")
     if not isinstance(run, dict) or not run.get("id"):
         return None
     vms: dict[str, dict[str, Any]] = {}
     finished: list[str] = []
-    for session_id in run.get("session_ids") or []:
-        task = TASKS.get(str(session_id))
-        if not isinstance(task, dict) or task.get("retried_by"):
-            continue
+    for session_id, task, result in _run_sessions(run):
         session = session_records.session_to_dto(task, include_logs=False)
-        result = "running" if backup_retries.retry_pending(task) else _session_run_result(task)
         vm_key = str(task.get("resource_external_id") or session_id)
         entry = vms.setdefault(
             vm_key,
             {"vm_id": session.get("vm_id"), "vm_name": session.get("vm_name"), "result": result, "session_ids": [], "message": None},
         )
-        entry["session_ids"].append(str(session_id))
+        entry["session_ids"].append(session_id)
         entry["result"] = _worse(entry["result"], result)
         if result in {"failed", "stopped"} and not entry["message"]:
             errors = session.get("errors") or []

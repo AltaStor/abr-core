@@ -3,11 +3,17 @@
 
 from __future__ import annotations
 
+import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS, delete_backup
+from python.srv.api import dashboard
 from python.srv.api.dashboard import get_dashboard_summary
+from python.srv.services.engine import repository_health, repository_records
 
 
 class _CleanCatalog(unittest.TestCase):
@@ -100,6 +106,12 @@ class DashboardRecentTimeTests(_CleanCatalog):
 
         self.assertEqual((item.time, item.finished_at), ("7 minutes ago", None))
 
+    def test_the_last_started_sessions_are_shown_newest_first(self) -> None:
+        for name, minutes in (("s-3", 3), ("s-9", 9), ("s-1", 1), ("s-5", 5), ("s-7", 7)):
+            self._session(name, None, _ago(minutes=minutes), status="running")
+
+        self.assertEqual([item.id for item in get_dashboard_summary().recent_jobs], ["s-1", "s-3", "s-5", "s-7"])
+
 
 class DashboardRecentSizeTests(_CleanCatalog):
     def test_an_empty_catalog_reports_no_recent_backups(self) -> None:
@@ -117,6 +129,115 @@ class DashboardRecentSizeTests(_CleanCatalog):
 
         self.assertEqual(summary.recent_backups_size_bytes, 1_500_250_000_000)
         self.assertEqual(summary.recent_backups_size_tb, 1.50025)
+
+
+class DashboardProblemTests(_CleanCatalog):
+    def setUp(self) -> None:
+        super().setUp()
+        self.health = repository_health.RepositoryHealth()
+        for target, name, value in (
+            (dashboard, "REPOSITORY_HEALTH", self.health),
+            (repository_health, "CHECK_EVERY_SECONDS", 0),
+        ):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def problems(self) -> dict[str, str]:
+        return {item.id: item.message for item in get_dashboard_summary().problem_areas}
+
+    def run_of(self, *states: str, **fields) -> None:
+        """A job of one VM per state, whose last run ended so."""
+        sessions = [f"s-{number}" for number in range(len(states))]
+        for session_id, state in zip(sessions, states):
+            TASKS[session_id] = {
+                "id": session_id,
+                "job_id": "job-1",
+                "task_type": "backup",
+                "status": state,
+                "resource_external_id": f"vm-{session_id}",
+                "created_at": _ago(hours=1),
+                "result": {"message": "Disk 1: the read failed"},
+            }
+        JOBS["job-1"] = {
+            "id": "job-1",
+            "name": "Nightly",
+            "enabled": True,
+            "last_run": {"id": "run-1", "trigger": "schedule", "started_at": _ago(hours=1), "session_ids": sessions},
+            **fields,
+        }
+
+    def test_a_job_is_named_while_its_last_run_is_a_failed_one(self) -> None:
+        self.run_of("completed", "failed", "completed")
+        self.assertEqual(self.problems(), {"job_job-1": "Job 'Nightly' failed on its last run (1 of 3 VMs)"})
+
+        self.run_of("completed", "completed", "completed")
+        self.assertEqual(self.problems(), {})
+
+    def test_a_run_that_could_not_begin_is_named_with_its_reason(self) -> None:
+        self.run_of(last_run={"id": "run-1", "session_ids": [], "error": "No source of the copy job is left"})
+        self.assertEqual(self.problems(), {"job_job-1": "Job 'Nightly' failed on its last run: No source of the copy job is left"})
+
+    def test_a_running_or_disabled_job_is_no_problem(self) -> None:
+        self.run_of("failed", "running")
+        self.assertEqual(self.problems(), {})
+
+        self.run_of("failed", enabled=False)
+        self.assertEqual(self.problems(), {})
+
+    def test_a_job_that_does_not_run_as_scheduled_is_named(self) -> None:
+        self.run_of("completed", schedule={"kind": "cron", "expression": "0 2 * * mon#1"}, last_scheduler_error="Hypervisor not found")
+        self.assertEqual(
+            self.problems(),
+            {
+                "job_job-1_schedule": "Job 'Nightly' does not run by its schedule, which is not valid: give it anew.",
+                "job_job-1_scheduler": "Job 'Nightly' could not be run by its schedule: Hypervisor not found",
+            },
+        )
+
+    def test_a_repository_is_named_while_its_folder_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "repo"
+            REPOSITORIES["repo-1"] = {"id": "repo-1", "name": "Main", "type": "local", "path": str(path)}
+            problems = self.problems()
+            self.assertEqual(list(problems), ["repo_repo-1"])
+            self.assertIn("Repository 'Main' is unavailable: ", problems["repo_repo-1"])
+            self.assertIn("No such file or directory", problems["repo_repo-1"])
+
+            path.mkdir()
+            self.assertEqual(self.problems(), {})
+
+    def test_a_storage_that_does_not_answer_is_named_and_holds_no_request(self) -> None:
+        REPOSITORIES["repo-1"] = {"id": "repo-1", "name": "Main", "type": "local", "path": "/mnt/share"}
+        answers = threading.Event()
+        self.addCleanup(answers.set)
+        normalize = repository_records.normalize_repository_record
+
+        def wait_for_storage(record: dict, **catalog) -> dict:
+            answers.wait(10)
+            return {**normalize(record, **catalog), "storage": {"available": True, "error": None}}
+
+        with (
+            patch.object(repository_records, "normalize_repository_record", wait_for_storage),
+            patch.object(repository_health, "WAIT_SECONDS", 0.05),
+            patch.object(repository_health, "NO_ANSWER_SECONDS", 0.05),
+        ):
+            started = datetime.now()
+            self.assertEqual(self.problems(), {"repo_repo-1": "Repository 'Main' is unavailable: its storage does not answer"})
+            self.assertLess((datetime.now() - started).total_seconds(), 2)
+
+            answers.set()
+            self.health._check.join(5)
+            self.assertEqual(self.problems(), {})
+
+    def test_the_storage_is_not_asked_for_every_request(self) -> None:
+        REPOSITORIES["repo-1"] = {"id": "repo-1", "name": "Main", "type": "local", "path": "/nonexistent/repo"}
+        with (
+            patch.object(repository_health, "CHECK_EVERY_SECONDS", 60),
+            patch.object(repository_records, "normalize_repository_record", wraps=repository_records.normalize_repository_record) as asked,
+        ):
+            self.assertEqual(self.problems(), self.problems())
+        self.assertEqual(asked.call_count, 1)
 
 
 if __name__ == "__main__":

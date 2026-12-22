@@ -357,6 +357,14 @@ All notable changes to this project are documented in this file.
   the others; `last_scheduler_error` of the job says what it was.
 - A cron schedule for 29 February was refused in most years, and a job with one that had run was started again and
   again. Its next run is now looked for up to eight years ahead.
+- The dashboard's problem list named neither a job whose last run failed nor a repository that cannot be used, and its
+  last sessions were not always the last ones. It now names enabled jobs whose last run failed, with the number of
+  VMs, jobs that do not run as scheduled, and repositories whose folder, share or bucket is not available, checked in
+  the background so that a file server that does not answer holds no request. The last sessions are in the order of
+  their start, newest first. API: `problem_areas` and `recent_jobs` of `GET /api/v1/dashboard/summary`.
+- The folder of a local repository that was gone, as when its disk is not mounted, was made anew within a minute to
+  take the job definitions, so the repository looked available. It is left alone now, and the definitions are
+  written once it is back.
 - `abr session stop` on a session that was just about to start could be lost: the session ran on, or the server went on
   counting a stopped one as queued and held back the job's later runs until a restart. A stop now always counts, also
   for a session that follows a Proxmox VE task again after a restart, and for a backup of a Proxmox VE VM that waits
