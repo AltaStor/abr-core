@@ -245,6 +245,8 @@ All notable changes to this project are documented in this file.
 - An installed server no longer allows web pages of `http://localhost:5173` and `http://localhost:3000`, the addresses
   of a console in development, to call its API. The new setting `ABR_CORS_ORIGINS` names the origins to allow, none by
   default, and `scripts/run_srv.sh` sets it for development.
+- The output of the disk tools no longer fills `/tmp`, which is in memory on Debian 13. Only its end was ever used, and
+  the space of what is older is now freed while the tool runs: 60 MB of output take 6 MB.
 - A sign-in session is written to the catalog database at most every 30 seconds while it is used, and no longer with
   every request, each of which started a thread for it. A session may so end up to 30 seconds, or a tenth of a shorter
   idle time, earlier than its last request asks for.
