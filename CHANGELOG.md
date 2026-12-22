@@ -417,6 +417,34 @@ All notable changes to this project are documented in this file.
   the settings from before, and a change could overwrite what a run had just saved, such as its next start or an added
   encryption key. Both are kept now, a job disabled or deleted meanwhile stays so, and two changes of different
   settings at the same time are both saved.
+- A full vSphere backup of a VM with two disks showed its progress go back from 54 to 25 when the first disk was
+  stored, and its read bytes climb to about the first disk's whole size, then fall to the data read: the live count
+  followed the space CBT says the disk holds, which for a thick or zero-filled disk is its whole size, while the tool
+  only counts the blocks that hold data. The live count now follows the data the tool has stored, the bytes written
+  count the data files only, and progress, read and written bytes never go back while the session runs. Into an S3
+  repository, where nothing is measured while a disk is read, a disk of a full backup counts when it is done.
+- abr repo add refused a read-only folder of mode 0755, as 26.11 kept its repository folders, as if it held no backup
+  sessions: the disk tool does not read a folder of that mode and the server cannot narrow it there. Its permissions
+  warning told to run chmod on a read-only file system and promised that the sessions could be rebuilt, restored and
+  browsed. The refusal now names the mode and the command that narrows the folder without letting the server write into
+  it; on a file system mounted read-only it tells to run it while the file system can be written, or to add a writable
+  copy.
+- Inventory backups: a node that had a file with a backslash in its name gave no part to the backup, which was then
+  partial and held only the cluster's files. systemd names such files after a storage with a dash in its name, such as
+  `mnt-pve-pve\x2d01.mount` for a directory storage or `zfs-import@pve\x2d02.service` for a ZFS pool. These names are
+  now taken as they are, and the guides start the mount unit that came back with the node's files. A link the guides
+  leave out of a folder they copy back is named to tar with its backslashes and wildcard characters escaped, so tar
+  matches it as it is written.
+- `abr inventory add` offered `--type xcp-ng`, which the product does not support: such an inventory was added at any
+  address and its rescan listed made-up hosts and VMs. The type is no longer offered, and the API refuses it (422
+  invalid_inventory).
+- `abr system export --output json` printed its text summary; it now answers one JSON object with where the export
+  went, its size, what it includes and its warnings.
+- Hyper-V: a backup did not record the VM's integration services, so a restore as a new VM turned on a service the
+  source had turned off, such as Time Synchronization on a domain controller, and left off one it had turned on. A
+  backup now records each service, and a restore, as a new VM or in place, sets it as recorded; the session lists the
+  services it changed and warns about one it could not set. Restore points made before keep the services of the
+  target VM.
 - Hyper-V: a generation 2 guest that boots through an entry of its UEFI variables naming a loader file, such as a
   Debian guest from the installer (`\EFI\debian\shimx64.efi`), did not boot after a restore as a new VM or as a
   replica when it had no fallback loader `\EFI\BOOT\BOOTX64.EFI`, and the session said nothing. The session now warns

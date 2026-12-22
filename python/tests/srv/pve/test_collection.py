@@ -53,6 +53,19 @@ class AcceptedTest(CollectionTestCase):
         self.assertTrue(collected.complete)
         self.assertEqual(collected.helper_version, "1.0.18")
 
+    def test_systemd_units_named_with_escapes_are_taken(self):
+        files = {
+            "nodes/pve-a/files/etc/systemd/system/mnt-pve-pve\\x2d01\\x2dqcow.mount": b"[Mount]\n",
+            "nodes/pve-a/files/etc/systemd/system/zfs-import.target.wants/zfs-import@pve\\x2d02\\x2dzfs.service": (
+                "link",
+                "/usr/lib/systemd/system/zfs-import@.service",
+            ),
+            "nodes/pve-a/report.json": b"{}",
+        }
+        collected = self.read(stream("node", NODE, files))
+
+        self.assertEqual([item.path for item in collected.items], list(files))
+
     def test_the_members_come_back_in_the_streams_order_with_their_content(self):
         collected = self.read(stream("node", NODE, FILES))
         seen = {item.path: (content.read() if content else None) for item, content in collected.members()}
@@ -104,7 +117,7 @@ class RefusedTest(CollectionTestCase):
                 self.refused(stream("node", NODE, {name: b"x"}), "does not hold")
 
     def test_a_name_that_leaves_the_backup_is_refused(self):
-        for name in ("/etc/passwd", "nodes/pve-a/files/../../x", "nodes/pve-a/files//x"):
+        for name in ("/etc/passwd", "nodes/pve-a/files/../../x", "nodes/pve-a/files//x", "nodes/pve-a/files/a\\..\\x"):
             with self.subTest(name=name):
                 self.refused(stream("node", NODE, {name: b"x"}), "member name|does not hold")
 

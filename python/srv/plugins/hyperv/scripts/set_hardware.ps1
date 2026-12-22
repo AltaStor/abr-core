@@ -6,7 +6,7 @@ $vm = Get-AbrVm $AbrArgs.vm_id
 function Get-AbrSettings($vm) {
     $p = Get-VMProcessor -VM $vm
     $m = Get-VMMemory -VM $vm
-    [ordered]@{
+    $settings = [ordered]@{
         'processor count' = [string]$p.Count
         'processor reserve' = "$([int]$p.Reserve)%"
         'processor limit' = "$([int]$p.Maximum)%"
@@ -20,6 +20,10 @@ function Get-AbrSettings($vm) {
         'automatic stop' = [string]$vm.AutomaticStopAction
         'checkpoint type' = [string]$vm.CheckpointType
     }
+    foreach ($service in @(Get-VMIntegrationService -VM $vm)) {
+        $settings["integration service $($service.Name)"] = $(if ($service.Enabled) { 'on' } else { 'off' })
+    }
+    $settings
 }
 
 $before = Get-AbrSettings $vm
@@ -56,8 +60,33 @@ if ($AbrArgs.automatic_stop_action) { $settings.AutomaticStopAction = [string]$A
 if ($AbrArgs.checkpoint_type) { $settings.CheckpointType = [string]$AbrArgs.checkpoint_type }
 if ($settings.Count) { Set-VM -VM $vm @settings -ErrorAction Stop }
 
+$notSet = @()
+if ($null -ne $AbrArgs.integration_services) {
+    $present = @(Get-VMIntegrationService -VM $vm)
+    foreach ($wanted in @($AbrArgs.integration_services)) {
+        $service = $present | Where-Object { ([string]$_.Id -replace '^.*\\', '') -eq [string]$wanted.id } | Select-Object -First 1
+        if (-not $service) { $service = $present | Where-Object { $_.Name -eq [string]$wanted.name } | Select-Object -First 1 }
+        if (-not $service) {
+            $notSet += [pscustomobject]@{ name = [string]$wanted.name; enabled = [bool]$wanted.enabled; error = '' }
+            continue
+        }
+        if ([bool]$service.Enabled -eq [bool]$wanted.enabled) { continue }
+        try {
+            if ($wanted.enabled) {
+                $service | Enable-VMIntegrationService -ErrorAction Stop
+            } else {
+                $service | Disable-VMIntegrationService -ErrorAction Stop
+            }
+        } catch {
+            $reason = "$($_.Exception.Message)".Trim()
+            if (-not $reason) { $reason = 'the host refused the change' }
+            $notSet += [pscustomobject]@{ name = [string]$service.Name; enabled = [bool]$wanted.enabled; error = $reason }
+        }
+    }
+}
+
 $after = Get-AbrSettings (Get-AbrVm $AbrArgs.vm_id)
 $changed = @(foreach ($name in $before.Keys) {
     if ($before[$name] -ne $after[$name]) { [pscustomobject]@{ setting = $name; before = $before[$name]; after = $after[$name] } }
 })
-[pscustomobject]@{ vm_id = $vm.Id.ToString(); changed = $changed }
+[pscustomobject]@{ vm_id = $vm.Id.ToString(); changed = $changed; services_not_set = $notSet }

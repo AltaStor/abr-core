@@ -972,6 +972,48 @@ class SystemCommandTests(unittest.TestCase):
         self.assertIn("No such file", stream_err.getvalue())
         request_mock.assert_not_called()
 
+    def test_export_answers_one_json_object_with_output_json(self) -> None:
+        manifest = {"counts": {"repositories": 1}, "configuration_keys": ["ALTASTOR_BACKUP_PORT"]}
+        stored = {"repository_name": "NAS", "location": "/repo/.abr-catalog/s/config.abrm", "size_bytes": 2048}
+        service = "python.cli.services.system_service.SystemService"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            destination = Path(tmpdir) / "export.abrx"
+            destination.write_bytes(b"x" * 10)
+            for args, method, answer, expected in (
+                (
+                    SimpleNamespace(base_url="http://example.test", output="json", log_level="info", file=str(destination)),
+                    "export_catalog",
+                    {"manifest": manifest, "file": str(destination)},
+                    {"file": str(destination), "size_bytes": 10},
+                ),
+                (
+                    SimpleNamespace(
+                        base_url="http://example.test", output="json", log_level="info", file=None, repo="NAS", repo_id=None
+                    ),
+                    "export_catalog_to_repository",
+                    {"manifest": manifest, "config_backup": stored, "warnings": ["slow share"]},
+                    {"config_backup": stored},
+                ),
+            ):
+                with self.subTest(method=method):
+                    out, err = io.StringIO(), io.StringIO()
+                    with patch(f"{service}.{method}", return_value=answer), patch.dict(
+                        os.environ, {PASSWORD_ENV_VAR: "TestPassword123"}
+                    ), redirect_stdout(out), redirect_stderr(err):
+                        exit_code = self._command().export(args)
+
+                    self.assertEqual(exit_code, 0)
+                    self.assertEqual(
+                        json.loads(out.getvalue()),
+                        {
+                            **expected,
+                            "counts": {"repositories": 1},
+                            "configuration_keys": ["ALTASTOR_BACKUP_PORT"],
+                            "warnings": answer.get("warnings", []),
+                        },
+                    )
+                    self.assertIn("Keep this password safe", err.getvalue())
+
     def test_export_without_env_password_and_no_tty_raises_clean_usage_error(self) -> None:
         args = SimpleNamespace(base_url="http://example.test", output="table", log_level="info", file="/tmp/out.enc")
 

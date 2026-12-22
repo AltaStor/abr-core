@@ -934,7 +934,7 @@ def run_hyperv_restore(
                 )
                 previous_state = node.power_off_vm(target_vm_id)
                 logger.info("VM %s was %s before the in-place restore", target_vm_name, previous_state.get("previous_state"))
-                changed = node.set_vm_hardware(target_vm_id, vm_config)
+                changed, not_set = node.set_vm_hardware(target_vm_id, vm_config)
                 if changed:
                     _emit(
                         progress_callback,
@@ -942,6 +942,10 @@ def run_hyperv_restore(
                         86,
                         f"{target_vm_name} set back to the backup's " + ", ".join(_setting_change(item) for item in changed),
                     )
+                for item in not_set:
+                    message = _service_not_set(target_vm_name, node_name, item)
+                    _warn(progress_callback, "configure", 86, message)
+                    warnings.append(message)
                 swapped = node.replace_vm_disks(
                     target_vm_id,
                     [
@@ -1221,6 +1225,17 @@ def _setting_change(item: dict[str, Any]) -> str:
     return f"{setting} ({item.get('before') or 'none'} -> {item.get('after') or 'none'})"
 
 
+def _service_not_set(vm_name: str, node_name: str, item: dict[str, Any]) -> str:
+    name = str(item.get("name") or "")
+    state = "on" if item.get("enabled") else "off"
+    if item.get("error"):
+        return (
+            f"The integration service {name} of {vm_name} could not be turned {state} as the backup recorded: "
+            f"{str(item['error']).strip().rstrip('.')}. Turn it {state} in the VM's settings"
+        )
+    return f"The backup's integration service {name} ({state}) is not set on {vm_name}: {node_name} has no such service"
+
+
 def on_shared_storage(path: str) -> bool:
     """Whether every node of a cluster reaches a path: a Cluster Shared Volume or an SMB share."""
     text = str(path or "")
@@ -1288,7 +1303,7 @@ def _complete_new_vm(
     """Gives a new VM the rest of the backup's settings, and says what it could not get.
 
     The processor's reserve, limit and weight, nested virtualization, the memory weight, the automatic start and
-    stop actions and the checkpoint type are set as an in-place restore sets them. The VM and its disks are in place
+    stop actions, the checkpoint type and the integration services are set as an in-place restore sets them. The VM and its disks are in place
     by then, so what fails here is a warning, not a failed restore.
     """
     def warn(message: str) -> None:
@@ -1297,10 +1312,10 @@ def _complete_new_vm(
 
     vm_id = str(created["vm_id"])
     try:
-        changed = node.set_vm_hardware(vm_id, config)
+        changed, not_set = node.set_vm_hardware(vm_id, config)
     except HyperVError as exc:
         warn(
-            f"{vm_name} is created, but not all of the backup's processor, memory and start settings could be set: "
+            f"{vm_name} is created, but not all of the backup's processor, memory, start settings and integration services could be set: "
             f"{exc}"
         )
     else:
@@ -1311,6 +1326,8 @@ def _complete_new_vm(
                 86,
                 f"{vm_name} set to the backup's " + ", ".join(_setting_change(item) for item in changed),
             )
+        for item in not_set:
+            warn(_service_not_set(vm_name, node_name, item))
     wanted, got = str(config.get("version") or ""), str(created.get("version") or "")
     if wanted and got and wanted != got and not created.get("version_kept"):
         warn(

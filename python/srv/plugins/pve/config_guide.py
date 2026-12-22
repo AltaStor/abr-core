@@ -65,6 +65,7 @@ _HA_RECOVERED = ("started", "stopped", "enabled")
 _GUEST_DISK = re.compile(r"^(?:ide|sata|scsi|virtio|efidisk|tpmstate|rootfs|mp)[0-9]*:\s*([^,\s]+)(.*)$", re.MULTILINE)
 _REPLICATION_JOB = re.compile(r"^local:\s*([0-9]+)-[0-9]+\s*$", re.MULTILINE)
 SOURCES_FOLDER = "etc/apt/sources.list.d"
+_TAR_PATTERN = re.compile(r"[\\*?[]")
 _UNIT_FOLDERS = ("/lib/systemd/", "/usr/lib/systemd/", "/etc/systemd/system/")
 _NETWORK_FILES = ("etc/network", "usr/local/lib/systemd/network", "etc/systemd/network")
 HOST_ID = "etc/hostid"
@@ -162,11 +163,15 @@ def _compact(chosen: set[str], every: Mapping[str, Item]) -> tuple[list[str], li
     return walk("", 0)
 
 
+def _tar_pattern(path: str) -> str:
+    return _TAR_PATTERN.sub(lambda found: "\\" + found.group(0), path)
+
+
 def _extract_words(archive: str, node: "NodeView", paths: set[str]) -> list[str]:
     """tar words that put the node's chosen files in place under /, with their modes and owners."""
     names, excluded = _compact(paths, node.files)
     words = ["tar", "-xzpf", archive, "--numeric-owner", "--strip-components=3", "-C", "/"]
-    words += [f"--exclude={node.member(path)}" for path in excluded]
+    words += ["--exclude=" + _tar_pattern(node.member(path)) for path in excluded]
     return words + [node.member(path) for path in names]
 
 

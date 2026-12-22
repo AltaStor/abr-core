@@ -92,12 +92,33 @@ class InventoryStatusAfterRegistrationTests(unittest.TestCase):
         self.assertTrue(created["status_checked_at"])
 
     def test_a_type_the_server_cannot_prove_stays_unknown(self) -> None:
-        payload = {"name": "xcp-01", "type": "xcp-ng", "address": "10.0.0.5", "token": "t"}
+        payload = {"name": "mock-01", "type": "mock", "address": "10.0.0.5", "token": "t"}
 
-        created = inventory_admin.create_inventory_record(payload)
+        with patch.dict("os.environ", {"ABR_ENABLE_MOCK_INVENTORY": "1"}):
+            created = inventory_admin.create_inventory_record(payload)
 
         self.assertEqual(created["status"], "unknown")
         self.assertIsNone(created["status_checked_at"])
+
+    def test_xcp_ng_is_refused_as_a_type_the_product_does_not_support(self) -> None:
+        payload = {"name": "xcp-01", "type": "xcp-ng", "address": "xcp-ng.invalid", "token": "t"}
+
+        with self.assertRaises(api_errors.ApiError) as caught:
+            inventory_admin.create_inventory_record(payload)
+
+        self.assertEqual((caught.exception.status_code, caught.exception.code), (422, "invalid_inventory"))
+        self.assertIn("Unsupported inventory type: xcp-ng", caught.exception.message)
+        self.assertEqual(list(HYPERVISORS), [])
+
+    def test_an_old_xcp_ng_inventory_is_refused_on_test_and_rescan(self) -> None:
+        HYPERVISORS["xcp-01"] = {"id": "xcp-01", "name": "xcp-01", "type": "xcp-ng", "kind": "xcp-ng", "metadata": {}}
+
+        for call in (inventory_admin.test_inventory, inventory_admin.rescan_inventory):
+            with self.assertRaises(api_errors.ApiError) as caught:
+                call("xcp-01")
+
+            self.assertEqual((caught.exception.status_code, caught.exception.code), (422, "invalid_inventory"))
+            self.assertIn("Unsupported inventory type: xcp-ng", caught.exception.message)
 
     def test_a_refused_host_is_not_registered_at_all(self) -> None:
         with patch.object(

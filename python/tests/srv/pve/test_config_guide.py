@@ -154,6 +154,30 @@ class NodeGuideTest(unittest.TestCase):
         self.assertNotIn("ceph.service", copy)
         self.assertNotIn("cron.d/vzdump", copy)
 
+    def test_a_link_left_out_by_name_is_matched_as_it_is_written(self) -> None:
+        node = config_guide.NodeView("pve-a", None, [], None, [])
+        wants = "etc/systemd/system/multi-user.target.wants/"
+        node.files = {
+            path: Item(path, kind, link="/dev/null" if kind == "link" else "")
+            for path, kind in (
+                (wants + "a.service", "file"),
+                (wants + "b.service", "file"),
+                (wants + "d.service", "file"),
+                (wants + "mnt-pve-pve\\x2d01.mount", "link"),
+                (wants + "c[1]*?.service", "link"),
+            )
+        }
+        words = config_guide._extract_words("/root/a.tar.gz", node, {wants + name for name in ("a.service", "b.service", "d.service")})
+
+        self.assertEqual(words[-1], "nodes/pve-a/files/etc/systemd")
+        self.assertEqual(
+            sorted(word for word in words if word.startswith("--exclude=")),
+            [
+                "--exclude=nodes/pve-a/files/" + wants + "c\\[1]\\*\\?.service",
+                "--exclude=nodes/pve-a/files/" + wants + "mnt-pve-pve\\\\x2d01.mount",
+            ],
+        )
+
     def test_the_old_host_id_is_not_put_back_on_a_zfs_root_but_is_on_another_root(self) -> None:
         def copy(node: str) -> str:
             guide = fixture.guide(fixture.two_nodes(), "node", node=node)

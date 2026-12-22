@@ -137,6 +137,78 @@ class ReadOnlyLocationTests(unittest.TestCase):
         self.assertFalse(any("mounted read-only" in warning for warning in unflagged))
         self.assertTrue(any("so backups into it will fail" in warning for warning in unflagged), unflagged)
 
+    def refused(self) -> ApiError:
+        with self.assertRaises(ApiError) as caught:
+            self.add()
+        self.assertEqual((caught.exception.status_code, caught.exception.code), (422, "repository_validation_failed"))
+        self.assertEqual(REPOSITORIES, {})
+        return caught.exception
+
+    def test_a_read_only_mount_of_a_mode_the_disk_tool_refuses_is_refused_with_steps_that_work_there(self) -> None:
+        (self.folder / "session" / "01-disk.vmdk.abri").write_bytes(b"")
+        os.chmod(self.folder, 0o555)
+        self.found = None
+
+        with patch.object(repository_records, "_mounted_read_only", return_value=True):
+            error = self.refused()
+
+        checks = {check["name"]: check for check in error.details["checks"]}
+        self.assertIn(f"Repository path {self.folder} has mode 0555", error.message)
+        self.assertIn("abr-vmdk-tool refuses, so any sessions it holds cannot be listed or rebuilt", error.message)
+        self.assertIn("it is on a file system mounted read-only, where the server cannot narrow it", error.message)
+        self.assertIn(f"Narrow it while its file system can be written (chmod g=rx,o= {self.folder})", error.message)
+        self.assertIn("copy the repository into a folder the server can write and add the copy", error.message)
+        self.assertEqual((checks["permissions"]["status"], checks["permissions"]["message"]), ("failed", error.message))
+        self.assertEqual(checks["writable"], {"name": "writable", "status": "failed"})
+        self.assertNotIn("chmod 750", str(error.details))
+        self.assertNotIn("can be rebuilt, restored and browsed", str(error.details))
+        self.assertEqual(sorted(item.name for item in self.folder.iterdir()), ["session"])
+
+    def test_a_folder_of_a_refused_mode_the_account_may_not_write_is_refused_with_the_command_that_narrows_it(self) -> None:
+        (self.folder / "session" / "01-disk.vmdk.abri").write_bytes(b"")
+        os.chmod(self.folder, 0o555)
+        self.found = None
+
+        with patch.object(repository_records, "_mounted_read_only", return_value=False):
+            error = self.refused()
+
+        self.assertIn(f"Repository path {self.folder} has mode 0555", error.message)
+        self.assertIn("cannot write into it, so the server does not narrow it", error.message)
+        self.assertIn(f"Narrow it: chmod g=rx,o= {self.folder}", error.message)
+        self.assertNotIn("mounted read-only", error.message)
+
+    def test_a_folder_of_a_refused_mode_without_backup_files_is_refused_as_holding_no_sessions(self) -> None:
+        os.chmod(self.folder, 0o755)
+        (self.folder / "session").rename(self.folder / "lost+found")
+        os.chmod(self.folder, 0o555)
+        self.found = None
+
+        error = self.refused()
+
+        self.assertIn(f"Path is not readable and writable: {self.folder}", error.message)
+        self.assertIn("added only when it holds backup sessions", error.message)
+
+    def test_a_folder_the_service_account_reads_as_another_user_is_given_its_group_first(self) -> None:
+        with patch.object(repository_records.os, "geteuid", return_value=4242), patch.object(
+            repository_records.os, "getegid", return_value=4242
+        ), patch.object(repository_records.os, "getgroups", return_value=[4242]):
+            command = repository_records._narrow_command(self.folder)
+
+        self.assertRegex(command, rf"^chgrp \S+ {self.folder} && chmod g=rx,o= {self.folder}$")
+        self.assertEqual(repository_records._narrow_command(self.folder, group_write=True), f"chmod g=rwx,o= {self.folder}")
+
+    def test_verify_of_a_read_only_repository_whose_folder_turned_to_a_refused_mode_warns(self) -> None:
+        added = self.add()
+        os.chmod(self.folder, 0o555)
+
+        verified = repository_admin.verify_repository(added["id"])
+
+        self.assertEqual(verified["status"], "success")
+        warning = " ".join(verified["warnings"])
+        self.assertIn(f"Repository path {self.folder} has mode 0555", warning)
+        self.assertIn("which abr-vmdk-tool refuses, so any sessions it holds cannot be listed or rebuilt", warning)
+        self.assertNotIn("can be rebuilt, restored and browsed", warning)
+
     def test_a_folder_the_account_may_not_write_keeps_the_mode_warning(self) -> None:
         permissions = repository_records._local_path_permissions(self.folder)
 

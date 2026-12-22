@@ -223,14 +223,23 @@ def create_repository_record(
         object_lock._assert_immutability_is_usable(s3_config)
     found, found_warnings = repository_catalog.look_before_adding(record, force=bool(payload.get("force")))
     if read_only:
+        holds_sessions = bool(found and found.get("sessions"))
+        unreadable = None if holds_sessions else repository_checks.unreadable_read_only_folder(record)
         common._ensure(
-            bool(found and found.get("sessions")),
+            holds_sessions,
             422,
             "repository_validation_failed",
-            f"Path is not readable and writable: {path}. A location that cannot be written is added only when it holds "
-            "backup sessions, so that they can be rebuilt, restored and browsed",
+            unreadable
+            or (
+                f"Path is not readable and writable: {path}. A location that cannot be written is added only when it "
+                "holds backup sessions, so that they can be rebuilt, restored and browsed"
+            ),
             checks=[
-                {"name": "writable", "status": "failed"} if check.get("name") == "writable" else check
+                {"name": "writable", "status": "failed"}
+                if check.get("name") == "writable"
+                else {"name": "permissions", "status": "failed", "message": unreadable}
+                if unreadable and check.get("name") == "permissions"
+                else check
                 for check in read_only_checks or []
             ],
         )

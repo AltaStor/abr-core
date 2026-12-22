@@ -47,12 +47,14 @@ def check_member_path(path: str) -> str:
         raise ArchiveError("A member has no name")
     if len(path.encode("utf-8", "surrogateescape")) > MAX_NAME_BYTES:
         raise ArchiveError(f"The member name {path[:60]!r} is longer than {MAX_NAME_BYTES} bytes")
-    if "\x00" in path or "\\" in path:
+    if "\x00" in path:
         raise ArchiveError(f"The member name {path[:60]!r} has a character that is not allowed")
     if path.startswith("/"):
         raise ArchiveError(f"The member name {path!r} is absolute")
     parts = path.split("/")
-    if any(part in ("", ".", "..") for part in parts):
+    if any(part in ("", ".", "..") for part in parts) or any(
+        part in (".", "..") for part in path.replace("\\", "/").split("/")
+    ):
         raise ArchiveError(f"The member name {path!r} has an empty part, a dot or ..")
     return path
 

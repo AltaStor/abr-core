@@ -136,10 +136,28 @@ class WritingAndReadingTest(ArchiveTestCase):
 
     def test_names_that_leave_the_archive_are_not_added(self):
         writer = ArchiveWriter(io.BytesIO(), self.key)
-        for name in ("/etc/passwd", "../x", "a/../b", "a//b", "a/./b", "", "a\\b", "x" * 300):
+        for name in ("/etc/passwd", "../x", "a/../b", "a//b", "a/./b", "", "a\\..\\b", "..\\x", "a\\.", "x" * 300):
             with self.subTest(name=name[:20]):
                 with self.assertRaises(ArchiveError):
                     writer.add_file(name, b"")
+
+    def test_systemd_unit_names_with_escapes_go_through_whole(self):
+        unit = "nodes/pve1/files/etc/systemd/system/mnt-pve-pve\\x2d01\\x2dqcow.mount"
+        wants = "nodes/pve1/files/etc/systemd/system/multi-user.target.wants/mnt-pve-pve\\x2d01\\x2dqcow.mount"
+        self.build({unit: b"[Mount]\nWhat=/dev/sdb1\n"}, {wants: "/etc/systemd/system/mnt-pve-pve\\x2d01\\x2dqcow.mount"})
+        sealed = SealedArchive(self.path, self.key)
+        manifest = sealed.verify()
+
+        self.assertEqual([item.path for item in manifest.items], [unit, wants])
+        self.assertEqual(sealed.read_file(unit, manifest=manifest), b"[Mount]\nWhat=/dev/sdb1\n")
+        target = self.root / "out"
+        self.assertEqual(sealed.extract(target, manifest=manifest).files, 1)
+        self.assertEqual((target / unit).read_bytes(), b"[Mount]\nWhat=/dev/sdb1\n")
+        download = io.BytesIO()
+        sealed.export(download, manifest)
+        with tarfile.open(fileobj=io.BytesIO(download.getvalue()), mode="r:gz") as tar:
+            self.assertEqual(tar.getnames(), [unit, wants])
+            self.assertEqual(tar.getmember(wants).linkname, "/etc/systemd/system/mnt-pve-pve\\x2d01\\x2dqcow.mount")
 
 
 class VerificationTest(ArchiveTestCase):
