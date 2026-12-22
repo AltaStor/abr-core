@@ -488,6 +488,7 @@ async def lifespan(_: FastAPI):
             TASK_POOL.stop_with_server(sessions_end - time.monotonic())
             TASK_POOL = None
         chain_verify.RUNNING_CHECKS.stop_with_server(sessions_end - time.monotonic())
+        notification_service.stop_with_server()
         logger.debug("Closing database connection...")
         close_database()
         logger.info("Shutdown complete.")

@@ -410,6 +410,9 @@ All notable changes to this project are documented in this file.
   the backups and restores: the disk tools end at once, the session ends as failed with "The server was stopped while
   this session ran", and the run of the job as stopped. A repository check that is cut off keeps the last verdict of the
   repository. `abr session stop` ends a verify at once too, and no longer after the disks it was reading.
+- A server that stopped or was killed while Apprise sent a message left a folder in `/tmp` with the address and token
+  of the target. The server now ends the run, removes the folder and sends the message after the next start. The start
+  removes the folders that a killed server left.
 - While job retention, Object Lock or the hypervisor took its time after a backup, the whole server waited with it:
   other backups and restores did not go on, could not be stopped, and no new session began, for as long as a slow S3
   repository needed to delete old restore points. Only the finished backup's own worker and VM wait now.

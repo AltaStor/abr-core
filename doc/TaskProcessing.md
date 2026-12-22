@@ -278,6 +278,9 @@ them within the same time. The disk tools of a verify session end at once, the s
 the verify run of a job is `stopped` and does not go on with its next VM. A check of a whole repository has no session:
 it ends without a verdict, and the repository keeps its last one.
 
+At the end the server ends the messages that Apprise is sending, so that no file with their address stays behind. They
+go out after the next start.
+
 systemd must give the server more time than that before it kills it: `TimeoutStopSec` of
 `altastor-backup-server.service` is 90 seconds. With `KillMode=mixed` only the server gets the signal to stop, and not
 the disk tools it runs, which it stops itself.

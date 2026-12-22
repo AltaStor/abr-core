@@ -35,7 +35,7 @@ from typing import Any
 from python.srv.core.mongo_db_wrapper import load_system_state, persist_system_state
 from python.srv.core.utils import utc_now
 
-from . import email_channel
+from . import apprise_runner, email_channel
 from .api_errors import api_error
 from .chat_channels import PLATFORMS
 from .notification_events import EVENTS_BY_ID, TEST_EVENT, DeliveryError, Notification
@@ -45,6 +45,9 @@ LOGGER = logging.getLogger(__name__)
 HISTORY_SIZE = 50
 QUEUE_SIZE = 500
 WAITING_STATUSES = ("queued", "retrying")
+_SERVER_STOPS = threading.Event()
+# How long a stopping server waits until a delivery it ended is recorded.
+RECORD_SECONDS = 2
 
 
 class _History:
@@ -181,6 +184,7 @@ class _Channel:
         self._queue: queue.Queue[_Delivery] = queue.Queue(maxsize=QUEUE_SIZE)
         self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._delivering = threading.Lock()
 
     def submit(self, notification: Notification) -> bool:
         if not self.module.wants(notification):
@@ -246,12 +250,20 @@ class _Channel:
     def _work(self) -> None:
         while True:
             delivery = self._queue.get()
+            if _SERVER_STOPS.is_set():
+                # It is still among the waiting ones, which the next start takes up
+                return
             try:
-                self._attempt(delivery)
+                with self._delivering:
+                    self._attempt(delivery)
             except Exception:
                 LOGGER.exception("%s notification worker failed on %s", self.module.LABEL, delivery.entry.get("event"))
             finally:
                 self._queue.task_done()
+
+    def wait_until_recorded(self) -> None:
+        if self._delivering.acquire(timeout=RECORD_SECONDS):
+            self._delivering.release()
 
     def _attempt(self, delivery: _Delivery) -> None:
         entry, label = delivery.entry, self.module.LABEL
@@ -319,11 +331,22 @@ CHANNELS = (EMAIL, *MESSAGING.values())
 
 
 def resume_waiting() -> None:
+    """Take up what waited when the server last stopped."""
+    _SERVER_STOPS.clear()
+    apprise_runner.start()
     for channel in CHANNELS:
         try:
             channel.resume()
         except Exception:
             LOGGER.exception("Could not take up the %s notifications waiting before the restart", channel.module.LABEL)
+
+
+def stop_with_server() -> None:
+    """Start no more deliveries and end the runs of Apprise. What was not delivered goes out after the next start."""
+    _SERVER_STOPS.set()
+    apprise_runner.stop()
+    for channel in MESSAGING.values():
+        channel.wait_until_recorded()
 
 
 def new_entry(notification: Notification, described: dict[str, Any], **fields: Any) -> dict[str, Any]:
