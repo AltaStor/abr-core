@@ -1152,7 +1152,7 @@ def download_step(
         text.append(
             "A node that is installed again has new SSH host keys: when scp refuses because the host key changed, "
             "remove the old one from known_hosts with ssh-keygen -R and the node's address. The node's own keys come "
-            "back with its files."
+            "back with its files, so the host key changes a second time, back to the old one, when the node reboots."
         )
     return Step(title, CLI, text, [backup.extract(archive_name, paths), *copies])
 
@@ -1168,9 +1168,24 @@ def _heading(backup: Backup, failure: str, title: str, nodes: list[NodeView]) ->
     return guide
 
 
+def _old_host_key_text(nodes: list[NodeView]) -> str:
+    """What to do when SSH refuses a node for the second time, now for its own host key.
+
+    The SSH server reads its keys when it starts, so the keys copied back are in use from the reboot on.
+    """
+    which, address = "each node", "and the node's address"
+    if len(nodes) == 1:
+        which, address = "the node", nodes[0].address or nodes[0].name
+    return (
+        f"If your machine accepted the new installation's host key, SSH now refuses {which} again because the host key "
+        "changed. This is expected: the old key is back. Remove the new installation's key from known_hosts with "
+        f"ssh-keygen -R {address}, then sign in again."
+    )
+
+
 def _reboot_text(node: NodeView) -> list[str]:
     what = "name, address and SSH host keys" if node.zfs_root else "name, address, host ID and SSH host keys"
-    return [f"The node comes up with its old {what}."]
+    return [f"The node comes up with its old {what}.", _old_host_key_text([node])]
 
 
 def node_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
@@ -1368,7 +1383,10 @@ def cluster_guide(backup: Backup, options: Mapping[str, Any], *, failure: str = 
         steps.append(tree_step(backup, nodes, archive))
     check = ["pvecm status", "ls /etc/pve/nodes"] if not backup.standalone else ["ls /etc/pve/nodes", "pvesm status"]
     owner = "node's" if backup.standalone else "cluster's"
-    check_text = [f"After the reboot /etc/pve holds the {owner} settings and guest configurations again."]
+    check_text = [
+        f"After the reboot /etc/pve holds the {owner} settings and guest configurations again.",
+        _old_host_key_text(nodes),
+    ]
     if backup.corosync and not backup.standalone:
         votes = len(backup.corosync.nodes) + (
             int(backup.corosync.qdevice.get("votes") or 1) if backup.corosync.qdevice else 0

@@ -140,6 +140,10 @@ and the data holds every guest. The rules the guides keep come from rehearsals o
 - **SSH keys on a node with a damaged database.** Proxmox VE keeps root's `authorized_keys` in `/etc/pve`, which is empty
   while `pve-cluster` is down, so the node refuses root's SSH keys. The guide copies the database there with root's
   password; without one, use the node's console.
+- **SSH host keys change twice.** A new installation has host keys of its own, and the node's old ones come back with
+  its files and are in use from its reboot on. SSH on your machine therefore refuses the node twice, before the download
+  is copied to it and after the reboot. The guides say so at both steps; `ssh-keygen -R` with the node's address removes
+  the key that no longer applies. The cluster and AltaStor keep the old key throughout.
 - **HA guests of a lost node.** HA moves them, with their configurations, to another node when it fences theirs. The
   guide disables in HA those whose disks were on the lost node's own storage, moves their configurations back once the
   node is in the cluster, and gives them their old HA state after ABR has restored their disks. It leaves alone the

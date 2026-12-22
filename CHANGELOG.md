@@ -741,6 +741,9 @@ All notable changes to this project are documented in this file.
   fences theirs. The guide now says so. It disables in HA the guests whose disks were on the lost node's own storage,
   moves their configurations back once the node has joined, and gives them their old HA state after the restore. Guests
   on shared storage or with storage replication are left where they run.
+- Restore guides for a lost node and a lost cluster: they warned that SSH refuses the new installation because its host
+  key changed, but not that it does so again after the reboot, when the node's old key is back. The guides now say so
+  at the download and at the check after the reboot, with the command that removes the new installation's key.
 - `abr inventory-backup diff` printed a node's `report.json`, one line of some 270 KB, twice whole whenever anything in
   it changed, as it does on every run. The reports and HA's status files are now named without their lines, which the
   new `--path` (API `paths`) shows. JSON on one long line is compared laid out over lines, and other long lines are cut

@@ -406,6 +406,47 @@ class PackageSourcesTest(unittest.TestCase):
             )
 
 
+class HostKeyTest(unittest.TestCase):
+    """A node installed again changes its SSH host key twice: to a new one, and at the reboot back to its own."""
+
+    REFUSED_AGAIN = "SSH now refuses {} again because the host key changed"
+
+    def text(self, stored: fixture.StoredGuideBackup, failure: str, title: str, **options: str) -> str:
+        guide = fixture.guide(stored, failure, **options)
+        return " ".join(next(step for step in guide.steps if step.title == title).text)
+
+    def test_the_download_step_announces_both_changes(self) -> None:
+        for failure, title, options in (
+            ("node", "Download the node's files", {"node": "pve-b"}),
+            ("cluster", "Download the backup", {}),
+        ):
+            with self.subTest(failure):
+                text = self.text(fixture.two_nodes(), failure, title, **options)
+                self.assertIn("A node that is installed again has new SSH host keys", text)
+                self.assertIn("changes a second time, back to the old one, when the node reboots", text)
+
+    def test_a_lost_node_is_refused_again_after_its_reboot(self) -> None:
+        text = self.text(fixture.two_nodes(), "node", "Reboot and check", node="pve-b")
+
+        self.assertIn(self.REFUSED_AGAIN.format("the node"), text)
+        self.assertIn("ssh-keygen -R 192.0.2.12, then sign in again", text)
+
+    def test_the_nodes_of_a_lost_cluster_are_refused_again_after_their_reboot(self) -> None:
+        text = self.text(fixture.two_nodes(), "cluster", "Check the cluster")
+
+        self.assertIn(self.REFUSED_AGAIN.format("each node"), text)
+        self.assertIn("ssh-keygen -R and the node's address, then sign in again", text)
+
+    def test_a_single_node_is_refused_again_too(self) -> None:
+        self.assertIn(self.REFUSED_AGAIN.format("the node"), self.text(fixture.solo(), "cluster", "Check the node"))
+
+    def test_a_node_that_is_not_installed_again_keeps_its_key(self) -> None:
+        for failure, options in (("database", {"node": "pve-b"}), ("file", {"path": "cluster/pve/storage.cfg"})):
+            with self.subTest(failure):
+                guide = fixture.guide(fixture.two_nodes(), failure, **options)
+                self.assertNotIn("host key changed", render_text(guide))
+
+
 class ClusterGuideTest(unittest.TestCase):
     def test_every_node_gets_the_database_with_the_corosync_files(self) -> None:
         guide = fixture.guide(fixture.two_nodes(), "cluster")
