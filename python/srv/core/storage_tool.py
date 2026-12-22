@@ -1067,7 +1067,9 @@ def verify_disk_tool_backup(
     encryption_key: str = "",
     timeout: int | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> None:
+    """Check a stored backup. When should_cancel answers true, the tool is ended and ProcessCancelled raised."""
     try:
         run_disk_tool(
             [
@@ -1081,6 +1083,7 @@ def verify_disk_tool_backup(
             timeout=timeout,
             on_progress=on_progress,
             progress_poll_seconds=VERIFY_PROGRESS_POLL_SECONDS,
+            should_cancel=should_cancel,
         )
     except DiskToolCorruptBackup:
         raise
@@ -1101,7 +1104,7 @@ def verify_disk_tool_backup(
             ) from exc
         if encryption_key:
             try:
-                verify_disk_tool_backup(repository, abr_path, backup_name, timeout=timeout)
+                verify_disk_tool_backup(repository, abr_path, backup_name, timeout=timeout, should_cancel=should_cancel)
             except DiskToolCorruptBackup as damaged:
                 if damaged.unread_object:
                     raise damaged from exc

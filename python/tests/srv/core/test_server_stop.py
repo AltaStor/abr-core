@@ -220,12 +220,12 @@ class ServerStopTests(unittest.TestCase):
 
     def test_an_error_caused_by_the_stop_names_both(self) -> None:
         result = {"message": "abr-vmdk-tool was terminated by signal 15 (SIGTERM)", "failure_kind": "runtime"}
-        task_pool._say_server_stopped(result)
+        session_records.say_server_stopped(result)
         self.assertEqual(
             result["message"], "The server was stopped while this session ran: abr-vmdk-tool was terminated by signal 15 (SIGTERM)"
         )
         refused = {"message": "Wrong password", "failure_kind": "refused"}
-        task_pool._say_server_stopped(refused)
+        session_records.say_server_stopped(refused)
         self.assertEqual(refused["failure_kind"], "refused")
 
     def test_the_server_stops_its_sessions_when_it_ends(self) -> None:

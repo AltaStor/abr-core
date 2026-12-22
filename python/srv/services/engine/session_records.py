@@ -488,6 +488,20 @@ def stops_with_server(task: dict[str, Any]) -> bool:
     return task.get("cancel_reason") == SERVER_STOP
 
 
+SERVER_STOPPED = "The server was stopped while this session ran"
+SERVER_STOPPED_FAILURE = "server_stopped"
+STOP_REQUESTED = "Session stop requested"
+
+
+def say_server_stopped(result: dict[str, Any]) -> None:
+    """Name the stop of the server as the reason, followed by what the session says of its clean-up or its error."""
+    said = str(result.get("message") or "")
+    rest = said.removeprefix(STOP_REQUESTED)
+    result["message"] = f"{SERVER_STOPPED}{rest}" if rest != said or not said else f"{SERVER_STOPPED}: {said}"
+    if result.get("failure_kind") in (None, "runtime"):
+        result["failure_kind"] = SERVER_STOPPED_FAILURE
+
+
 def save_claimed_task(task: dict[str, Any]) -> None:
     """Save what was decided for a session after the pool claimed it, and keep a stop requested in the meantime."""
     with TASK_LOCK:

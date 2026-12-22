@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -30,6 +32,7 @@ from python.srv.core.storage_tool import (
     list_disk_tool_backups,
     verify_disk_tool_backup,
 )
+from python.srv.core.subprocess_util import ProcessCancelled
 from python.srv.core.utils import utc_now
 from python.srv.services import audit_service, deleted_backups
 from python.srv.services.api_errors import ApiError, api_error
@@ -57,6 +60,57 @@ HEALTHY_POINT_STATUSES = {"available", "completed", "healthy"}
 
 _VERIFY_RUNS: set[str] = set()
 _VERIFY_RUNS_LOCK = threading.Lock()
+
+
+class RunningChecks:
+    """The checks of backups that run now: verify sessions, the verify runs of jobs and the checks of repositories.
+
+    They run outside the task pool, so a server that stops asks them to stop here, and waits for them."""
+
+    def __init__(self) -> None:
+        self._ended = threading.Condition()
+        self._sessions: list[str | None] = []
+        self._server_stops = False
+
+    @contextmanager
+    def running(self, session_id: str | None = None) -> Iterator[None]:
+        with self._ended:
+            self._sessions.append(session_id)
+            server_stops = self._server_stops
+        try:
+            if server_stops and session_id:
+                session_records.stop_with_server(session_id)
+            yield
+        finally:
+            with self._ended:
+                self._sessions.remove(session_id)
+                self._ended.notify_all()
+
+    def server_stops(self) -> bool:
+        return self._server_stops
+
+    def ask_to_stop(self) -> None:
+        with self._ended:
+            self._server_stops = True
+            sessions = [session_id for session_id in self._sessions if session_id]
+        for session_id in sessions:
+            session_records.stop_with_server(session_id)
+
+    def stop_with_server(self, seconds: float) -> bool:
+        """Stop the checks and wait up to these seconds for their end. Answers whether all have ended."""
+        deadline = time.monotonic() + seconds
+        self.ask_to_stop()
+        with self._ended:
+            ended = self._ended.wait_for(lambda: not self._sessions, max(0.0, deadline - time.monotonic()))
+            left = [session_id for session_id in self._sessions if session_id]
+            # Another server may start in the same process, as in the tests
+            self._server_stops = False
+        if not ended:
+            LOGGER.warning("The server stops while backups are still being verified: %s", ", ".join(left) or "no session")
+        return ended
+
+
+RUNNING_CHECKS = RunningChecks()
 
 
 class _VerifyProgressTracker:
@@ -161,22 +215,29 @@ def verify_backup_chain(
                     disk,
                     encryption_key=point_key,
                     on_progress=_verify_artifact_progress_reporter(tracker, index),
+                    should_cancel=should_cancel,
                 ): (point, index)
                 for index, (point, disk, point_key) in enumerate(work_items)
             }
 
             for future in as_completed(futures):
                 point, index = futures[future]
-                tracker.finish_item(index)
-
+                if not canceled and should_cancel is not None and should_cancel():
+                    canceled = True
+                    for pending in futures:
+                        pending.cancel()
                 if future.cancelled():
                     continue
-                checked_artifacts += 1
 
                 try:
                     result = future.result()
+                except ProcessCancelled:
+                    canceled = True
+                    continue
                 except Exception as exc:
                     result = {"disk_key": None, "status": "failed", "message": str(exc)}
+                tracker.finish_item(index)
+                checked_artifacts += 1
                 outcomes.setdefault(str(point["id"]), []).append(result)
 
                 if result["status"] != "ok":
@@ -189,11 +250,7 @@ def verify_backup_chain(
                         }
                     )
 
-                if not canceled and should_cancel is not None and should_cancel():
-                    canceled = True
-                    for pending in futures:
-                        pending.cancel()
-
+    canceled = canceled and checked_artifacts < total_items
     if canceled:
         result_state = "canceled"
     elif errors:
@@ -402,6 +459,13 @@ def _run_verify_session(
     point_ids: set[str] | None = None,
     found_by: str = "backup verify",
 ) -> dict[str, Any]:
+    with RUNNING_CHECKS.running(task_id):
+        return _verify_in_session(backup_id, task_id, encryption_key=encryption_key, point_ids=point_ids, found_by=found_by)
+
+
+def _verify_in_session(
+    backup_id: str, task_id: str, *, encryption_key: str | None, point_ids: set[str] | None, found_by: str
+) -> dict[str, Any]:
     try:
         report = verify_backup_chain(
             backup_id,
@@ -431,22 +495,22 @@ def _run_verify_session(
         )
         raise
 
-    if report.get("canceled"):
+    result = {
+        "progress": 100,
+        "message": _verify_report_summary(report),
+        "verify": report,
+        "finished_at": utc_now(),
+    }
+    if report.get("canceled") and session_records.stops_with_server(TASKS.get(task_id) or {}):
+        status = "failed"
+        session_records.say_server_stopped(result)
+    elif report.get("canceled"):
         status = "stopped"
     elif report["result"] == "invalid":
         status = "failed"
     else:
         status = "completed"
-    session_records._update_session_result(
-        task_id,
-        {
-            "progress": 100,
-            "message": _verify_report_summary(report),
-            "verify": report,
-            "finished_at": utc_now(),
-        },
-        status=status,
-    )
+    session_records._update_session_result(task_id, result, status=status)
     from python.srv.services import notification_detectors
 
     notification_detectors.verify_finished(dict(TASKS.get(task_id) or {"id": task_id}), report)
@@ -542,10 +606,18 @@ def newest_restore_path(points: list[dict[str, Any]]) -> set[str]:
 
 
 def _run_job_verify(job_id: str, run: dict[str, Any]) -> None:
+    with RUNNING_CHECKS.running():
+        _verify_job_chains(job_id, run)
+
+
+def _verify_job_chains(job_id: str, run: dict[str, Any]) -> None:
     results: list[str] = []
     try:
         name = str((JOBS.get(job_id) or {}).get("name") or job_id)
         for chain_id, points in _job_verify_targets(job_id):
+            if RUNNING_CHECKS.server_stops():
+                results.append("canceled")
+                break
             point_ids = None if run["scope"] == "whole_chains" else newest_restore_path(points)
             task = _create_verify_session(
                 chain_id, points, job_id=job_id, trigger=str(run["trigger"]), scope=str(run["scope"]), run_id=str(run["id"])
@@ -638,7 +710,10 @@ def _verify_disk_artifact(
     *,
     encryption_key: str = "",
     on_progress: Callable[[int, int], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
+    if should_cancel is not None and should_cancel():
+        raise ProcessCancelled("cancellation requested")
     disk_key = disk.get("disk_key") or disk.get("index")
 
     abr_backup_name = str(disk.get("abr_backup_name") or "").strip()
@@ -684,6 +759,7 @@ def _verify_disk_artifact(
             encryption_key=encryption_key,
             timeout=VERIFY_ARTIFACT_TIMEOUT_SECONDS,
             on_progress=on_progress,
+            should_cancel=should_cancel,
         )
     except DiskToolCorruptBackup as exc:
         return {
@@ -727,6 +803,16 @@ def _manifest_outcomes(health: dict[str, Any]) -> dict[str, Any]:
 
 
 def _verified_backup_health(repository_id: str, *, whole_chains: bool = False) -> dict[str, Any]:
+    with RUNNING_CHECKS.running():
+        try:
+            return _check_repository_backups(repository_id, whole_chains=whole_chains)
+        except ProcessCancelled as exc:
+            # Backups that were not checked say nothing about the repository, so there is no verdict to keep
+            message = "The server is being stopped, so the check of the repository ended before it was done"
+            raise api_error(503, "server_stopping", message) from exc
+
+
+def _check_repository_backups(repository_id: str, *, whole_chains: bool) -> dict[str, Any]:
     if whole_chains:
         chains = point_records._repository_chain_points(repository_id)
         checked_points = [point for chain in chains for point in chain]
@@ -756,14 +842,18 @@ def _verified_backup_health(repository_id: str, *, whole_chains: bool = False) -
     errors: list[dict[str, Any]] = []
     outcomes: dict[str, list[dict[str, Any]]] = {}
     with ThreadPoolExecutor(max_workers=min(VERIFY_CONCURRENCY, len(work_items))) as pool:
-        futures = {pool.submit(_verify_disk_artifact, point, disk): 
-                   point for point, disk in work_items}
+        futures = {
+            pool.submit(_verify_disk_artifact, point, disk, should_cancel=RUNNING_CHECKS.server_stops): point
+            for point, disk in work_items
+        }
 
         for future in as_completed(futures):
             point = futures[future]
 
             try:
                 result = future.result()
+            except ProcessCancelled:
+                raise
             except Exception as exc:
                 result = {"disk_key": None, "status": "failed", "message": str(exc)}
             outcomes.setdefault(str(point.get("id") or ""), []).append(result)
