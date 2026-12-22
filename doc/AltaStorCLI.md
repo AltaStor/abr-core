@@ -1511,7 +1511,7 @@ Description: Confirm the current server time is right, so retention deletes expi
 
 abr system clock confirm 
 
-Check the time first: a restore point removed on a wrong clock cannot be brought back. 
+Check the time first: a restore point removed on a wrong clock cannot be brought back. On the AltaStor Appliance the item Reset time shift protection in Host configuration of its console does the same, without a user of the server; the audit log names it altastor (local console). 
 
 abr system export 
 
