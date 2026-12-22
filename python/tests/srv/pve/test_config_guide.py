@@ -465,6 +465,27 @@ class ClusterGuideTest(unittest.TestCase):
         self.assertIn("pvecm create demo", tree.commands)
         self.assertTrue(any("no database copy" in line for line in guide.warnings))
 
+    def test_without_a_usable_database_copy_the_nodes_reboot_between_the_tree_and_the_check(self) -> None:
+        # The database step reboots by itself, the file tree needs a step for it
+        for case, stored, where, check in (
+            ("cluster", fixture.two_nodes().without("cluster/config.db"), "every node", "Check the cluster"),
+            ("no key", fixture.two_nodes().without("cluster/corosync/authkey"), "every node", "Check the cluster"),
+            ("single node", fixture.solo().without("cluster/config.db"), "pve-solo", "Check the node"),
+        ):
+            with self.subTest(case):
+                steps = fixture.guide(stored, "cluster").steps
+                titles = [step.title for step in steps]
+                tree = titles.index("Bring /etc/pve back from the file tree")
+
+                self.assertEqual(titles[tree + 1 : tree + 3], ["Reboot", check])
+                self.assertEqual(steps[tree + 1].where, where)
+                self.assertEqual(steps[tree + 1].commands, ["reboot"])
+
+    def test_a_guide_with_the_database_copy_reboots_once(self) -> None:
+        for stored in (fixture.two_nodes(), fixture.solo()):
+            commands = [line for step in fixture.guide(stored, "cluster").steps for line in step.commands]
+            self.assertEqual(commands.count("reboot"), 1)
+
     def test_a_corosync_conf_that_names_no_nodes_is_a_single_node(self) -> None:
         stored = fixture.solo()
         stored.file("cluster/pve/corosync.conf", "totem {\n}\n")

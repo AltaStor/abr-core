@@ -744,6 +744,9 @@ All notable changes to this project are documented in this file.
 - Restore guides for a lost node and a lost cluster: they warned that SSH refuses the new installation because its host
   key changed, but not that it does so again after the reboot, when the node's old key is back. The guides now say so
   at the download and at the check after the reboot, with the command that removes the new installation's key.
+- Restore guide for a lost cluster or a single node from an inventory backup without a usable database copy: it said not
+  to reboot yet and later what to check after the reboot, but never to reboot, so the SSH host keys and the kernel
+  settings put back were not in use. A step after the file tree now reboots the node, or every node of the cluster.
 - `abr inventory-backup diff` printed a node's `report.json`, one line of some 270 KB, twice whole whenever anything in
   it changed, as it does on every run. The reports and HA's status files are now named without their lines, which the
   new `--path` (API `paths`) shows. JSON on one long line is compared laid out over lines, and other long lines are cut

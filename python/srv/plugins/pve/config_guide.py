@@ -1380,7 +1380,7 @@ def cluster_guide(backup: Backup, options: Mapping[str, Any], *, failure: str = 
             text.append("Use the same copy on every node.")
         steps.append(Step("Put the cluster database back", where, text, _database_lines(backup, archive)))
     else:
-        steps.append(tree_step(backup, nodes, archive))
+        steps += [tree_step(backup, nodes, archive), tree_reboot_step(nodes)]
     check = ["pvecm status", "ls /etc/pve/nodes"] if not backup.standalone else ["ls /etc/pve/nodes", "pvesm status"]
     owner = "node's" if backup.standalone else "cluster's"
     check_text = [
@@ -1431,6 +1431,15 @@ def tree_step(backup: Backup, nodes: list[NodeView], archive: str) -> Step:
         lines.append("cp -r --no-preserve=all /root/pve-tree/nodes/. /etc/pve/nodes/")
     lines.append("rm -rf /root/pve-tree")
     return Step("Bring /etc/pve back from the file tree", first.name, text, lines)
+
+
+def tree_reboot_step(nodes: list[NodeView]) -> Step:
+    """The reboot the copy step puts off. The database step has its own, the file tree works on one node only."""
+    effect = "The files put back before, such as the SSH host keys and kernel settings, are in use from this reboot on."
+    if len(nodes) == 1:
+        return Step("Reboot", nodes[0].name, [effect], ["reboot"])
+    wait = "Reboot each node once every node has joined the cluster and /etc/pve holds the backup's files."
+    return Step("Reboot", "every node", [wait, effect], ["reboot"])
 
 
 def _target_of(path: str) -> tuple[str | None, str]:
