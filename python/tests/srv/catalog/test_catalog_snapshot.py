@@ -68,7 +68,7 @@ class SnapshotTests(unittest.TestCase):
     def test_a_session_that_goes_on_while_the_database_is_away_does_not_change_it_either(self) -> None:
         persist_task(_session("s", "running"))
         snapshot = snapshot_catalog()
-        with patch.object(task_pool, "persist_task", side_effect=OSError("away")):
+        with patch.object(task_pool, "save_progress", side_effect=OSError("away")):
             self.pool._report_progress("s", {"progress": 50, "message": "Half"})
         self.assertEqual((snapshot["tasks"]["s"]["result"]["progress"], TASKS["s"]["result"]["progress"]), (10, 50))
 

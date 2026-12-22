@@ -213,11 +213,22 @@ class Database:
 
     @_retry()
     def update_if(
-        self, collection: str, match: dict[str, Any], fields: dict[str, Any], *, unset: tuple[str, ...] = ()
+        self,
+        collection: str,
+        match: dict[str, Any],
+        fields: dict[str, Any],
+        *,
+        unset: tuple[str, ...] = (),
+        added: dict[str, list[Any]] | None = None,
     ) -> bool:
+        """Change the document that matches, and answer whether there is one. added holds new entries for its lists.
+
+        Name the sizes of those lists in match: a repeated attempt then finds no document instead of adding twice."""
         update: dict[str, Any] = {"$set": {**fields, "updated_at": _utc_now()}}
         if unset:
             update["$unset"] = dict.fromkeys(unset, "")
+        if added:
+            update["$push"] = {name: {"$each": entries} for name, entries in added.items()}
         return self._db[collection].update_one(match, update).matched_count == 1
 
     @_retry()

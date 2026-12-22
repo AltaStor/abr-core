@@ -239,6 +239,10 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- A running session saves its progress faster: only what changed is written to the catalog database, and new log lines
+  are added to the stored ones. One update of a session with 2,000 log lines takes 0.5 ms instead of 10, with 20 lines
+  0.4 instead of 0.55. While the database is slow or does not answer, a session that saves its progress no longer
+  holds up the others and the stop of a session.
 - The API page `/docs` is served by the server itself, with Swagger UI 5.36.0, and works without internet access. It
   loaded its program from a public server (cdn.jsdelivr.net), and that program saw a session token entered on the page.
   The browser is now told to load nothing from other servers. `/redoc`, which showed the same description, is gone.

@@ -122,6 +122,19 @@ one and stores it, and holds `TASK_LOCK` in the meantime.
 So a record somebody holds stays as it was, and can be read without a lock. The export of the catalog relies on it: it
 takes the records as they are at one moment, without copying them, and writes the archive while sessions go on.
 
+### `save_progress()`
+
+A running task reports progress about once a second. Its update is not saved with `persist_task()`, which writes the
+whole record. This method:
+
+- compares the record with the one the database holds, which the server remembers for each running task
+- writes only the changed fields, and adds new log lines and warnings to the stored lists
+- does it after `TASK_LOCK` is released, so while the database is slow or away the other tasks go on
+
+A lock of the task's own keeps its writes in order. When a write fails, nobody knows whether it arrived. The next one
+then writes all fields and names how long the stored lists should be, so no line is lost or added twice. If the lists
+have another length, or the task is not in the database, the whole record is written.
+
 ## 4. MongoDB Support
 
 If MongoDB is enabled, the lower-level database logic is in [db_manager.py](/path/to/backup-server/python/srv/db/db_manager.py).
@@ -217,7 +230,7 @@ When the worker reports progress, this method:
 - keeps the task status as `running`
 - merges the progress data into the task result
 - updates the timestamp
-- persists the updated task
+- saves what changed with `save_progress()`
 
 This is why the CLI and tests can show:
 

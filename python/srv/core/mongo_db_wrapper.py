@@ -991,7 +991,29 @@ def query_audit_records(query: dict[str, Any], *, offset: int, limit: int) -> tu
     return matches[offset : offset + limit], len(matches)
 
 
+class _SavedSession:
+    """A running session as the database holds it, so that an update can write only what changed since.
+
+    sure is False from the start of a write until it succeeded: a failed one may have reached the database.
+    The lock keeps the writes of the session in order. Whoever holds it takes no lock of the catalog."""
+
+    __slots__ = ("lock", "record", "sure")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.record: dict[str, Any] | None = None
+        self.sure = False
+
+
+_SAVED_SESSIONS: dict[str, _SavedSession] = {}
+_RUNNING_STATES = ("running", "stopping")
+# The lists of a session that only grow while it runs
+_GROWING_LISTS = ("logs", "warnings")
+_FIELDS_LEFT_OUT = ("id", "created_at", "updated_at")
+
+
 def load_tasks() -> dict[str, dict[str, Any]]:
+    _SAVED_SESSIONS.clear()
     db = get_database()
     if db is None:
         return {}
@@ -1001,12 +1023,71 @@ def load_tasks() -> dict[str, dict[str, Any]]:
 
 def persist_task(record: dict[str, Any]) -> None:
     normalized = _normalize_record(record)
+    task_id = record["id"]
     with CATALOG_LOCK:
         db = get_database()
-        if db is not None:
-            stored = _encryption_keys_for_storage(normalized)
+        if db is None:
+            TASKS[task_id] = normalized
+            return
+        stored = _encryption_keys_for_storage(normalized)
+        saved = _SAVED_SESSIONS.setdefault(task_id, _SavedSession())
+        with saved.lock:
+            saved.sure = False
             _run_db_write(lambda: db.upsert("tasks", "id", stored))
-        TASKS[record["id"]] = normalized
+            saved.record, saved.sure = normalized, True
+            TASKS[task_id] = normalized
+        if normalized.get("status") not in _RUNNING_STATES:
+            _SAVED_SESSIONS.pop(task_id, None)
+
+
+def _write_session_changes(db: Database, saved: _SavedSession, task: dict[str, Any]) -> bool:
+    """Write what changed in a session since it was saved. False when that is not known or not what the database holds."""
+    known = saved.record
+    if known is None:
+        return False
+    match: dict[str, Any] = {"id": task["id"]}
+    added: dict[str, Any] = {}
+    fields: dict[str, Any] = {}
+    for name, value in task.items():
+        before = known.get(name)
+        if name in _FIELDS_LEFT_OUT:
+            continue
+        if name in _GROWING_LISTS and isinstance(before, list) and isinstance(value, list):
+            if value[: len(before)] != before:
+                return False
+            match[name] = {"$size": len(before)}
+            if len(value) > len(before):
+                added[name] = value[len(before) :]
+        elif not saved.sure or name not in known or (value is not before and value != before):
+            fields[name] = value
+    stored = _encryption_keys_for_storage({"fields": fields, "added": added})
+    saved.sure = False
+    written = _run_db_write(lambda: db.update_if("tasks", match, stored["fields"], added=stored["added"]))
+    if written:
+        saved.record, saved.sure = task, True
+    return written
+
+
+def save_progress(task_id: str) -> None:
+    """Save the stored record of a running session after an update of it.
+
+    The database is asked without the locks of the catalog, so while it is slow or away the other sessions go on.
+    What a failed save left out goes with the next one."""
+    db = get_database()
+    if db is None:
+        return
+    saved = _SAVED_SESSIONS.setdefault(task_id, _SavedSession())
+    with saved.lock:
+        task = TASKS.get(task_id)
+        written = task is None or (task is saved.record and saved.sure) or _write_session_changes(db, saved, task)
+    if written:
+        if task is None or task.get("status") not in _RUNNING_STATES:
+            _SAVED_SESSIONS.pop(task_id, None)
+        return
+    with TASK_LOCK:
+        task = TASKS.get(task_id)
+        if task is not None:
+            persist_task(task)
 
 
 def load_queued_tasks(limit: int | None = None) -> list[dict[str, Any]]:

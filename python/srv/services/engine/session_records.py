@@ -15,9 +15,11 @@ from python.srv.core.mongo_db_wrapper import (
     REPOSITORIES,
     TASK_LOCK,
     TASKS,
+    _normalize_record,
     catalog_entries,
     catalog_records,
     persist_task,
+    save_progress,
 )
 from python.srv.core.utils import utc_now
 from python.srv.services.engine import common, job_records, server_time
@@ -499,6 +501,8 @@ def save_claimed_task(task: dict[str, Any]) -> None:
 
 
 def _update_session_result(task_id: str, update: dict[str, Any], *, status: str | None = None) -> None:
+    fields = _normalize_record(update)
+    as_log_entry = bool(fields.pop("log_entry", True))
     with TASK_LOCK:
         stored = TASKS.get(task_id)
         if not stored:
@@ -506,14 +510,12 @@ def _update_session_result(task_id: str, update: dict[str, Any], *, status: str 
         task = dict(stored)
         if status is not None:
             task["status"] = status
-        fields = dict(update)
-        as_log_entry = bool(fields.pop("log_entry", True))
         task["result"] = {**(task.get("result") if isinstance(task.get("result"), dict) else {}), **fields}
         if as_log_entry and fields.get("message"):
             _append_task_log(task, level="info", message=str(fields["message"]), component="engine")
         task["updated_at"] = utc_now()
         TASKS[task_id] = task
-        try:
-            persist_task(task)
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.warning("Failed to persist verify session progress for '%s': %s", task_id, exc)
+    try:
+        save_progress(task_id)
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("Failed to persist verify session progress for '%s': %s", task_id, exc)
