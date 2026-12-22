@@ -417,6 +417,12 @@ All notable changes to this project are documented in this file.
   the settings from before, and a change could overwrite what a run had just saved, such as its next start or an added
   encryption key. Both are kept now, a job disabled or deleted meanwhile stays so, and two changes of different
   settings at the same time are both saved.
+- Inventory backups: a node that had a file with a backslash in its name gave no part to the backup, which was then
+  partial and held only the cluster's files. systemd names such files after a storage with a dash in its name, such as
+  `mnt-pve-pve\x2d01.mount` for a directory storage or `zfs-import@pve\x2d02.service` for a ZFS pool. These names are
+  now taken as they are, and the guides start the mount unit that came back with the node's files. A link the guides
+  leave out of a folder they copy back is named to tar with its backslashes and wildcard characters escaped, so tar
+  matches it as it is written.
 - `abr inventory add` offered `--type xcp-ng`, which the product does not support: such an inventory was added at any
   address and its rescan listed made-up hosts and VMs. The type is no longer offered, and the API refuses it (422
   invalid_inventory).
