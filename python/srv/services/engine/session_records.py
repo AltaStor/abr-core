@@ -39,16 +39,25 @@ STOPPED_BEFORE_START_MESSAGE = "Stopped before execution started"
 _TERMINAL_SESSION_STATES = {"completed", "failed", "stopped", "canceled"}
 
 
-def _active_sessions_for_job(job_id: str) -> list[dict[str, Any]]:
-    sessions = []
+_OPEN_SESSION_STATES = {"queued", "running", "stopping"}
+
+
+def open_sessions_by_job() -> dict[str, list[dict[str, Any]]]:
+    """The records of the queued and running sessions by the ID of their job, found in one pass over the history."""
+    found: dict[str, list[dict[str, Any]]] = {}
     for task in catalog_records(TASKS):
-        if str(task.get("job_id") or "") != job_id:
-            continue
-        state = common._session_state(task)
-        if state in {"queued", "running", "stopping"}:
-            sessions.append({"id": task.get("id"), "state": state})
-    sessions.sort(key=lambda item: (str(item.get("state") or ""), str(item.get("id") or "")))
-    return sessions
+        if task.get("status") not in _TERMINAL_SESSION_STATES and common._session_state(task) in _OPEN_SESSION_STATES:
+            found.setdefault(str(task.get("job_id") or ""), []).append(task)
+    return found
+
+
+def active_sessions_view(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    sessions = [{"id": task.get("id"), "state": common._session_state(task)} for task in tasks]
+    return sorted(sessions, key=lambda item: (str(item["state"]), str(item["id"] or "")))
+
+
+def _active_sessions_for_job(job_id: str) -> list[dict[str, Any]]:
+    return active_sessions_view(open_sessions_by_job().get(job_id, []))
 
 
 def _append_task_log(task: dict[str, Any], *, level: str, message: str, component: str = "engine", **extra: Any) -> None:
