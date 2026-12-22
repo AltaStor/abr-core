@@ -183,6 +183,8 @@ class Database:
         for collection, field in specs.items():
             self._db[collection].create_index([(field, ASCENDING)], unique=True, name=f"uq_{field}")
         self._db["users"].create_index([("name", ASCENDING)], unique=True, name="uq_name")
+        # The task pool looks for the queued sessions, oldest first, twice a second
+        self._db["tasks"].create_index([("status", ASCENDING), ("created_at", ASCENDING)], name="ix_status_created_at")
         self._db["sessions"].create_index([("user_id", ASCENDING)], name="ix_user_id")
         self._db["vms"].create_index("node_id")
         self._db["disks"].create_index("vm_id")

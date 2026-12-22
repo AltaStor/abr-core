@@ -239,6 +239,9 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- The session list builds only the sessions of the page it returns, so a page no longer takes longer with every session
+  kept: 50 of 10,000 sessions took 5 seconds of server time and take 5 ms. The queue of waiting sessions is read from
+  the catalog database through an index, which the server creates at its start.
 - Hyper-V is supported on Windows Server 2022 and 2025. Nothing changes in the server, which does not check the
   version of a host. [doc/HyperVBackup.md](doc/HyperVBackup.md) names the versions.
 - The Hyper-V guide says that a backup is a VSS copy backup for the applications in the guest: it does not truncate

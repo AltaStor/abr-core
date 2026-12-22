@@ -15,6 +15,7 @@ from python.srv.core.mongo_db_wrapper import (
     REPOSITORIES,
     TASK_LOCK,
     TASKS,
+    catalog_entries,
     catalog_records,
     persist_task,
 )
@@ -146,13 +147,21 @@ def _keep_job_name_on_sessions(job: dict[str, Any]) -> None:
         persist_task(task)
 
 
+def _session_job(task: dict[str, Any]) -> dict[str, Any] | None:
+    """The job a session ran for, by its ID and name; a deleted one by the name the session kept."""
+    if not task.get("job_id"):
+        return None
+    job_id = str(task["job_id"])
+    job = JOBS.get(job_id)
+    if job is None:
+        return {"id": job_id, "name": deleted_job_name(task) or None, "deleted": True}
+    return {"id": job_id, "name": job_records.stored_job_name(job)}
+
+
 def session_to_dto(task: dict[str, Any], *, include_logs: bool = True) -> dict[str, Any]:
     result = task.get("result") if isinstance(task.get("result"), dict) else {}
     error = task.get("error") if isinstance(task.get("error"), dict) else {}
-    job = job_records.resolve_job(record_id=str(task.get("job_id") or "")) if task.get("job_id") and str(task.get("job_id")) in JOBS else None
-    job_dto: dict[str, Any] | None = {"id": job["id"], "name": job["name"]} if job else None
-    if job is None and task.get("job_id"):
-        job_dto = {"id": str(task.get("job_id")), "name": deleted_job_name(task) or None, "deleted": True}
+    job_dto = _session_job(task)
     vm_name, source_vm_name = _session_vm_names(task)
     finished_at, message = _session_end(task, result)
     dto: dict[str, Any] = {
@@ -245,13 +254,10 @@ def session_type_of(task: dict[str, Any]) -> str | None:
     return task_type
 
 
-def list_sessions(
-    *,
-    job_name: str | None = None,
-    session_type: str | None = None,
-    run_id: str | None = None,
-    include_logs: bool = True,
+def _matching_tasks(
+    *, job_name: str | None = None, session_type: str | None = None, run_id: str | None = None
 ) -> list[dict[str, Any]]:
+    """The stored records of the sessions that match, newest first. No session is built for the answer yet."""
     tasks = catalog_records(TASKS)
     if session_type:
         common._ensure(
@@ -264,18 +270,23 @@ def list_sessions(
         tasks = [task for task in tasks if session_type_of(task) == session_type]
     if run_id:
         tasks = [task for task in tasks if str(task.get("run_id") or "") == run_id]
-    sessions = [session_to_dto(task, include_logs=include_logs) for task in tasks]
     if job_name:
         lowered = job_name.lower()
-        sessions = [
-            session
-            for session in sessions
-            if isinstance(session.get("job"), dict)
-            and not session["job"].get("deleted")
-            and str(session["job"].get("name") or "").lower() == lowered
-        ]
-    sessions.sort(key=lambda item: (str(item.get("started_at") or ""), str(item.get("id") or "")), reverse=True)
-    return sessions
+        job_ids = {job_id for job_id, job in catalog_entries(JOBS) if job_records.stored_job_name(job).lower() == lowered}
+        tasks = [task for task in tasks if str(task.get("job_id") or "") in job_ids]
+    tasks.sort(key=common._sort_key, reverse=True)
+    return tasks
+
+
+def list_sessions(
+    *,
+    job_name: str | None = None,
+    session_type: str | None = None,
+    run_id: str | None = None,
+    include_logs: bool = True,
+) -> list[dict[str, Any]]:
+    tasks = _matching_tasks(job_name=job_name, session_type=session_type, run_id=run_id)
+    return [session_to_dto(task, include_logs=include_logs) for task in tasks]
 
 
 def _sessions_link(path_params: dict[str, Any], limit: int, offset: int) -> str:
@@ -286,15 +297,15 @@ def _sessions_link(path_params: dict[str, Any], limit: int, offset: int) -> str:
     return f"{SESSIONS_PATH}?{urlencode(query)}"
 
 
-def _started_after(session: dict[str, Any], cutoff: datetime) -> bool:
-    """Whether a session row starts at or after ``cutoff``.
+def _started_after(task: dict[str, Any], cutoff: datetime) -> bool:
+    """Whether a session starts at or after ``cutoff``.
 
-    A row whose timestamp cannot be parsed is kept: a ``since`` filter is there
+    A session whose timestamp cannot be parsed is kept: a ``since`` filter is there
     to shrink a response, and silently dropping records the console would
     otherwise show is the one failure mode worse than sending too many.
     """
     try:
-        return server_time._parse_dt(session.get("started_at")) >= cutoff
+        return server_time._parse_dt(task.get("created_at")) >= cutoff
     except (TypeError, ValueError):
         return True
 
@@ -311,8 +322,8 @@ def list_sessions_page(
     """One newest-first page of the session list, with the unpaged match count.
 
     The whole task catalog lives in memory (see mongo_db_wrapper.TASKS), so the
-    page is a slice, not a query -- what it saves is the response body, which
-    had grown to ~1.8 MB at a thousand sessions. Items here carry no ``logs``
+    page is a slice, not a query. The stored records are filtered and sorted,
+    and only the sessions of the page are built. Items here carry no ``logs``
     (GET /sessions/{id}/log serves those per session).
 
     The envelope is what lets a client fetch only what it needs rather than
@@ -322,14 +333,15 @@ def list_sessions_page(
     match set itself -- the console asks for the window it actually renders
     instead of paging back through years of runs to build a 14-day chart.
     """
-    sessions = list_sessions(job_name=job_name, session_type=session_type, run_id=run_id, include_logs=False)
+    tasks = _matching_tasks(job_name=job_name, session_type=session_type, run_id=run_id)
     if since:
         cutoff = server_time._parse_dt(since)
-        sessions = [session for session in sessions if _started_after(session, cutoff)]
+        tasks = [task for task in tasks if _started_after(task, cutoff)]
 
-    total = len(sessions)
+    total = len(tasks)
     start = max(0, offset)
-    items = sessions[start:] if limit is None else sessions[start : start + limit]
+    page_tasks = tasks[start:] if limit is None else tasks[start : start + limit]
+    items = [session_to_dto(task, include_logs=False) for task in page_tasks]
 
     # With no limit the whole match set is one page -- saying "page 1 of 1" is
     # truer than reporting a page size the caller never asked for.
