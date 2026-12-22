@@ -662,6 +662,10 @@ _STARTED = re.compile(r"^INFO: (drive-\S+): (full|incremental) backup to \S+, bi
 _FINISHED = re.compile(r"^INFO: (drive-\S+): (full|incremental) backup \S+, ([0-9]+) bytes read, ([0-9]+) stored$")
 _BITMAP = re.compile(r"^INFO: (\S+): dirty-bitmap status: (.+)$")
 
+# A backup file's headers and index, which make data that does not compress take more than was read of it: a few KiB a
+# file and well under one percent of the data.
+STORED_OVERHEAD_BYTES = 64 << 10
+
 
 class TaskLog:
     """Turns the provider's lines in the task log into progress and messages: the start and end of each disk, the
@@ -670,12 +674,13 @@ class TaskLog:
     Every progress report also says what the run has read and stored so far, as a VMware or Hyper-V session does
     (ABR-694): a disk that is done counts with the bytes the provider reported for it; a disk in a full backup counts
     its percent of the data it holds when its storage tells that (held), as a vSphere disk follows the data CBT says it
-    holds, and of its size otherwise; a disk in an incremental, whose percent is of its dirty blocks alone, counts once
-    it is done. The bytes read never go back while the run goes on (ABR-806): a disk that ends with fewer bytes read
-    than its percent counted holds the counter where it was until the next disks pass it. What is stored is measured in
-    the session's folder when this server sees it (a local or SMB repository), and is otherwise the sum of the disks
-    that are done. tick() reports the same between the provider's lines, which come only every ten percent of a
-    disk."""
+    holds. The percent is of the data the disk's export reports, not of its size, so where the storage does not tell it,
+    as LVM-thin does not, its size says nothing about the bytes read (ABR-806): such a disk counts with what the run has
+    stored since the last disk was done, less what the backup files add to the data, which it has read at least, and in
+    full once it is done. A disk in an incremental, whose percent is of its dirty blocks alone, counts once it is done.
+    The bytes read never go back while the run goes on. What is stored is measured in the session's folder when this
+    server sees it (a local or SMB repository), and is otherwise the sum of the disks that are done. tick() reports the
+    same between the provider's lines, which come only every ten percent of a disk."""
 
     def __init__(
         self,
@@ -689,11 +694,9 @@ class TaskLog:
         tick_seconds: float = 5.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.capacity = {device: max(int(size), 0) for device, size in sizes.items()}
-        # What a full backup of the disk will read, as far as is known before it does.
+        # What a full backup of a disk will read, for the disks whose storage tells it before it does.
         self.expected = {
-            device: min(int((held or {}).get(device) or size), size) if size else int((held or {}).get(device) or 0)
-            for device, size in self.capacity.items()
+            device: min(int(data), int(sizes.get(device) or data)) for device, data in (held or {}).items() if data > 0
         }
         self.read_floor = 0
         self.sizes = {device: max(size, 1) for device, size in sizes.items()}
@@ -718,21 +721,20 @@ class TaskLog:
         return self.start + int(self.span * done / total)
 
     def counters(self) -> dict[str, int]:
-        read = 0
-        for device in set(self.capacity) | set(self.read_done):
-            if device in self.read_done:
-                read += self.read_done[device]
-            elif self.kind.get(device) == "full":
-                read += self.expected.get(device, 0) * self.percent.get(device, 0) // 100
-        read = self.read_floor = max(read, self.read_floor)
-        stored = sum(self.stored_done.values())
+        done = stored = sum(self.stored_done.values())
         if self.measure_stored is not None:
             try:
                 # The folder never holds less than the disks that are done, whatever the share's cache says.
                 stored = max(stored, int(self.measure_stored()))
             except OSError:
                 pass
-        return {"processed_bytes": read, "transferred_bytes": stored}
+        running = [device for device, kind in self.kind.items() if kind == "full" and device not in self.read_done]
+        reading = sum(self.expected.get(device, 0) * self.percent.get(device, 0) // 100 for device in running)
+        if any(device not in self.expected for device in running):
+            overhead = (stored - done) // 100 + STORED_OVERHEAD_BYTES * len(self.kind)
+            reading = max(reading, stored - done - overhead)
+        self.read_floor = max(self.read_floor, sum(self.read_done.values()) + reading)
+        return {"processed_bytes": self.read_floor, "transferred_bytes": stored}
 
     def _report(self, message: str, **extra: object) -> None:
         self.message = message
@@ -787,8 +789,8 @@ def _volume_data_bytes(cluster: PveNode, node: str, vmid: str, disks: list[dict[
     """The data each disk's volume holds, where its storage tells it; only the live counter of a full uses it."""
     try:
         return cluster.volume_data_bytes(node, vmid, [str(disk["datastore_path"]) for disk in disks])
-    except Exception as exc:  # noqa: BLE001 - a live counter that follows the capacity is no reason to fail a backup
-        logger.info("Could not read how much data the disks of VM %s hold (%s); the live read counter follows their size", vmid, exc)
+    except Exception as exc:  # noqa: BLE001 - a coarser live counter is no reason to fail a backup
+        logger.info("Could not read how much data the disks of VM %s hold (%s); the live read counter follows what is stored", vmid, exc)
         return {}
 
 

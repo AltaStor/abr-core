@@ -373,9 +373,9 @@ class TaskLogTests(unittest.TestCase):
             log.line(line)
         self.assertEqual(
             [(extra["processed_bytes"], extra["transferred_bytes"]) for extra in events],
-            # A full disk counts its percent of its size; an incremental disk, whose percent is of its dirty blocks,
-            # counts once it is done, with the provider's own figures.
-            [(0, 0), (300, 0), (300, 0), (300, 0), (320, 7), (1010, 307)],
+            # A full disk whose data is unknown and an incremental disk, whose percent is of its dirty blocks, count
+            # once they are done, with the provider's own figures.
+            [(0, 0), (0, 0), (0, 0), (0, 0), (20, 7), (1010, 307)],
         )
 
     def _full_of_two_disks(self, **options) -> list[int]:
@@ -392,12 +392,52 @@ class TaskLogTests(unittest.TestCase):
             log.line(f"INFO: drive-{disk}: full backup {disk}, {read} bytes read, {read // 3} stored")
         return [extra["processed_bytes"] for extra in events]
 
-    def test_the_bytes_read_of_a_full_never_go_back_when_a_disk_ends_below_its_size(self):
-        # ABR-806: each disk's percent counts by its size, and the disk ends with the bytes vzdump read of it.
+    def test_a_full_disk_whose_data_is_unknown_counts_once_it_is_done(self):
+        # ABR-806: LVM-thin does not tell how much data a volume holds, and its size is no measure of it.
         read = self._full_of_two_disks()
 
-        self.assertEqual(read, [0, 300, 1500, 2700, 2700, 2700, 2700, 2700, 2770, 2770])
+        self.assertEqual(read, [0, 0, 0, 0, 970, 970, 970, 970, 970, 2040])
+
+    def _full_with_folder(self, *steps: tuple[str, int]) -> list[int]:
+        stored = {"bytes": 0}
+        log = TaskLog({"drive-scsi0": 3 << 30, "drive-scsi1": 2 << 30}, lambda *a, **e: None, measure_stored=lambda: stored["bytes"])
+        read = []
+        for line, folder in steps:
+            stored["bytes"] = folder
+            log.line(f"INFO: drive-{line}")
+            read.append(log.counters()["processed_bytes"])
+        return read
+
+    def test_a_full_disk_whose_data_is_unknown_counts_with_what_it_has_stored_so_far(self):
+        mib = 1 << 20
+        read = self._full_with_folder(
+            ("scsi0: full backup to scsi0, bitmap new", 0),
+            ("scsi0: 50%", 200 * mib),
+            (f"scsi0: full backup scsi0, {970 * mib} bytes read, {400 * mib} stored", 400 * mib),
+            ("scsi1: full backup to scsi1, bitmap new", 400 * mib),
+            ("scsi1: 50%", 700 * mib),
+            (f"scsi1: full backup scsi1, {1070 * mib} bytes read, {500 * mib} stored", 900 * mib),
+        )
+
+        overhead = 64 << 10
+        self.assertEqual(
+            read, [0, 198 * mib - overhead, 970 * mib, 970 * mib, (970 + 297) * mib - 2 * overhead, 2040 * mib]
+        )
+
+    def test_data_that_does_not_compress_counts_no_more_than_was_read(self):
+        # What abr-nbd-tool stores of 100 MiB of random data with encryption: 104860650 bytes in a folder of 104865546.
+        raw, stored, folder = 104857600, 104860650, 104865546
+        read = self._full_with_folder(
+            ("scsi0: full backup to scsi0, bitmap new", 0),
+            ("scsi0: 99%", folder),
+            (f"scsi0: full backup scsi0, {raw} bytes read, {stored} stored", folder),
+            ("scsi1: full backup to scsi1, bitmap new", folder),
+            ("scsi1: 99%", 2 * folder),
+            (f"scsi1: full backup scsi1, {raw} bytes read, {stored} stored", 2 * folder),
+        )
+
         self.assertEqual(read, sorted(read))
+        self.assertEqual((read[2], read[-1]), (raw, 2 * raw))
 
     def test_a_full_disk_counts_its_percent_of_the_data_its_storage_says_it_holds(self):
         read = self._full_of_two_disks(held={"drive-scsi0": 1000, "drive-scsi1": 1100})
