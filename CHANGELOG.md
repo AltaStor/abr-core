@@ -641,6 +641,9 @@ All notable changes to this project are documented in this file.
   says null connects them; it now connects them, as when the field is left out. A vSphere in-place restore with
   `connect_nics: false` no longer leaves the VM's adapters disconnected: as on Hyper-V and Proxmox VE, an in-place
   restore puts them back as the restore point records them.
+- `GET /api/v1/backups` and `GET /api/v1/backups/{id}` reported `manifest_pending` false for every restore point, also
+  for one whose manifest its repository did not take, so the web UI marked none of them, in the restore wizard either.
+  They now give `manifest_pending` and `manifest_error` as the repository's `pending_manifests` counts them.
 - `abr repo info` and `abr repo list` of an SMB repository the server mounts itself waited for each mount attempt the
   server made while the SMB server did not answer, up to 90 s, and the CLI timed out after 30 s. They now answer at
   once with the last reason and that an attempt to mount it is in progress.

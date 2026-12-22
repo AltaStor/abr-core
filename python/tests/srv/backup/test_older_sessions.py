@@ -15,7 +15,7 @@ from python.srv.api import dashboard
 from python.srv.core.mongo_db_wrapper import BACKUPS, REPOSITORIES
 from python.srv.plugins.vcenter import vcenter_backup
 from python.srv.services import backup_catalog, session_manifests
-from python.srv.services.engine import point_records, point_storage, repository_records
+from python.srv.services.engine import backup_tree, point_records, point_storage, repository_records
 from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 from python.tests.srv.backup.test_repository_rebuild import JOB_DAILY, _Rebuild
 
@@ -157,6 +157,9 @@ class PendingManifestTests(_Older):
         point = point_records.restore_point_to_dto(BACKUPS["p-t1"])
 
         self.assertEqual((point["manifest_pending"], point["manifest_error"]), (True, "read-only file system"))
+        # The web UI takes every restore point from the chains (ABR-852).
+        listed = backup_tree.backup_chain_to_dto([{**BACKUPS["p-t1"], "chain_id": "c1"}])["restore_points"][0]
+        self.assertEqual((listed["manifest_pending"], listed["manifest_error"]), (True, "read-only file system"))
         self.assertEqual(repository_records.repository_catalog_summary("repo")["pending_manifests"], 1)
         warnings = {item.id: item.message for item in dashboard.get_dashboard_summary().problem_areas}
         self.assertIn("manifest of 1 restore point(s)", warnings["repo_repo_manifests"])

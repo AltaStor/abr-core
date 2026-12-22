@@ -68,6 +68,8 @@ def backup_chain_to_dto(points: list[dict[str, Any]]) -> dict[str, Any]:
             "session_id": (point.get("origin") or {}).get("task_id") if isinstance(point.get("origin"), dict) else None,
             "session": point_records._restore_point_artifact(point).get("session"),
             "server_id": point.get("server_id"),
+            "manifest_pending": bool(point.get("manifest_pending")),
+            "manifest_error": point.get("manifest_error") if point.get("manifest_pending") else None,
             "recovered": point.get("recovered") if isinstance(point.get("recovered"), dict) else None,
             "details": point.get("details") if isinstance(point.get("details"), dict) else None,
         }
