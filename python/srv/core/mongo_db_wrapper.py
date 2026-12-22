@@ -47,6 +47,7 @@ SESSIONS: dict[str, dict[str, Any]] = {}
 AUDIT_RECORDS: deque[dict[str, Any]] = deque(maxlen=10_000)
 SYSTEM_STATE: dict[str, dict[str, Any]] = {}
 
+# TASK_LOCK guards every change of a session that starts from its stored record. Whoever needs both takes it first.
 TASK_LOCK = threading.Lock()
 CATALOG_LOCK = threading.RLock()
 
@@ -995,15 +996,21 @@ def persist_task(record: dict[str, Any]) -> None:
 
 
 def load_queued_tasks(limit: int | None = None) -> list[dict[str, Any]]:
+    """The queued sessions, oldest first. One that was stopped since the database was read is left out."""
     db = get_database()
     if db is not None:
         records = db.get_queued_tasks(limit=limit)
         queued: list[dict[str, Any]] = []
-        for item in records:
-            if isinstance(item, dict) and isinstance(item.get("id"), str):
-                normalized = _with_encryption_keys(item, decrypt_secret)
-                TASKS[normalized["id"]] = normalized
-                queued.append(normalized)
+        with TASK_LOCK:
+            for item in records:
+                if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                    continue
+                task = TASKS.get(item["id"])
+                if task is None:
+                    task = _with_encryption_keys(item, decrypt_secret)
+                    TASKS[item["id"]] = task
+                if task.get("status") == "queued":
+                    queued.append(task)
         return queued
 
     with TASK_LOCK:
@@ -1019,11 +1026,13 @@ def load_queued_tasks(limit: int | None = None) -> list[dict[str, Any]]:
 def claim_task(task_id: str) -> dict[str, Any] | None:
     db = get_database()
     if db is not None:
-        claimed = db.claim_task(task_id)
-        if not isinstance(claimed, dict):
-            return None
-        normalized = _with_encryption_keys(claimed, decrypt_secret)
-        TASKS[task_id] = normalized
+        # The database and the memory change in one step, so that neither a stop nor a save falls between them
+        with TASK_LOCK, CATALOG_LOCK:
+            claimed = db.claim_task(task_id)
+            if not isinstance(claimed, dict):
+                return None
+            normalized = _with_encryption_keys(claimed, decrypt_secret)
+            TASKS[task_id] = normalized
         return normalized
 
     with TASK_LOCK:

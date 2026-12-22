@@ -232,7 +232,8 @@ images there that a killed vzdump left without recording them in the VM's config
 One vzdump runs at a time on a node: PVE holds a lock per node, so the backups of a job that land on one node wait for
 each other. The task runs in PVE and does not depend on the backup server. Its UPID is kept with the session, so a
 session the server lost by a restart follows the same task again when the server is back, and registers its backup. This
-holds for a task that still waits for the node's lock too: the node helper keeps the run's secrets for it meanwhile.
+holds for a task that still waits for the node's lock too: the node helper keeps the run's secrets for it meanwhile. A
+session that was being stopped when the server ended ends its task then.
 
 A backup waits for the node's lock at most `ALTASTOR_PVE_RUN_FILE_MINUTES` less 5 minutes, 55 minutes by default. A
 PVE backup job, for example a nightly one to Proxmox Backup Server, holds the lock for all its VMs on the node, and so

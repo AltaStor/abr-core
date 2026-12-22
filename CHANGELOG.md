@@ -343,6 +343,13 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `abr session stop` on a session that was just about to start could be lost: the session ran on, or the server went on
+  counting a stopped one as queued and held back the job's later runs until a restart. A stop now always counts, also
+  for a session that follows a Proxmox VE task again after a restart, and for a backup of a Proxmox VE VM that waits
+  before its vzdump task, which is then not started.
+- A session that was being stopped when the server ended stayed `stopping` for good, and its job was not started again.
+  The next start ends it as `stopped` and removes what it left in the repository and on the VM. One whose Proxmox VE
+  task still runs ends that task first.
 - Hyper-V: a generation 2 guest that boots through an entry of its UEFI variables naming a loader file, such as a
   Debian guest from the installer (`\EFI\debian\shimx64.efi`), did not boot after a restore as a new VM or as a
   replica when it had no fallback loader `\EFI\BOOT\BOOTX64.EFI`, and the session said nothing. The session now warns

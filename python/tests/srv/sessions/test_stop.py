@@ -5,10 +5,8 @@ from __future__ import annotations
 
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import JOBS, TASKS
-from python.srv.services.engine import session_records
 from python.srv.services.engine import session_records as engine_session_records
 
 
@@ -33,9 +31,6 @@ class StopQueuedSessionTests(unittest.TestCase):
         for store in (JOBS, TASKS):
             store.clear()
             self.addCleanup(store.clear)
-        persist = patch.object(session_records, "persist_task")
-        persist.start()
-        self.addCleanup(persist.stop)
 
     def test_a_queued_session_stopped_gets_its_end_time_and_a_reason(self) -> None:
         TASKS["s1"] = _task("s1", "queued")

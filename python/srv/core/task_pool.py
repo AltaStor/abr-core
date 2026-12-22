@@ -374,8 +374,7 @@ class TaskProcessPool:
             if not task:
                 return
             cancel_requested = bool(task.get("cancel_requested"))
-            if not cancel_requested:
-                task["status"] = "running"
+            task["status"] = "stopping" if cancel_requested else "running"
             update = dict(update)
             log_entry = update.pop("log_entry", True)
             warning = update.pop("warning", None)

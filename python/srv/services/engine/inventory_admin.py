@@ -16,7 +16,6 @@ from python.srv.core.mongo_db_wrapper import (
     catalog_records,
     delete_hypervisor,
     persist_hypervisor,
-    persist_task,
     replace_resources_for_hypervisor,
     update_hypervisor_fields,
 )
@@ -737,7 +736,7 @@ def note_vm_reassignment(task: dict[str, Any]) -> dict[str, Any]:
     ]
     session_records._append_task_log(task, level="warn", message=entry["message"], component="session")
     LOGGER.warning("Backup session %s of job %s: %s", task.get("id"), job_id, entry["message"])
-    persist_task(task)
+    session_records.save_claimed_task(task)
     return task
 
 

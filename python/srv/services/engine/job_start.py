@@ -171,7 +171,7 @@ def refresh_queued_backup_decision(task: dict[str, Any]) -> dict[str, Any]:
             session_records._append_task_log(task, level="warn", message=message, component="session")
             LOGGER.warning("Backup session %s of job '%s', VM %s: %s", task.get("id"), job.get("name"), vm_id, message)
             if (execution_type, execution_reason) == (queued_type, queued_reason):
-                persist_task(task)
+                session_records.save_claimed_task(task)
     mismatched: list[str] = []
     if execution_type in {"Incremental", "SyntheticFull"} or execution_reason == "ChainBaseMismatch":
         mismatched = point_records._chain_base_mismatches(job_id, vm_id, str(job.get("repo_id") or "") or None)
@@ -184,7 +184,7 @@ def refresh_queued_backup_decision(task: dict[str, Any]) -> dict[str, Any]:
         session_records._append_task_log(task, level="warn", message=message, component="session")
         LOGGER.warning("Backup session %s of job '%s', VM %s: %s", task.get("id"), job.get("name"), vm_id, message)
         if (execution_type, execution_reason) == (queued_type, queued_reason):
-            persist_task(task)
+            session_records.save_claimed_task(task)
     return _record_refreshed_decision(task, parameters, (queued_type, queued_reason), (execution_type, execution_reason))
 
 
@@ -218,7 +218,7 @@ def _record_refreshed_decision(
         ),
         component="session",
     )
-    persist_task(task)
+    session_records.save_claimed_task(task)
     return task
 
 
@@ -264,7 +264,7 @@ def bind_backup_parent(task: dict[str, Any]) -> dict[str, Any]:
             message=continues_chain_message(binding["parent_point_id"], binding["parent_task_id"]),
             component="session",
         )
-    persist_task(task)
+    session_records.save_claimed_task(task)
     return task
 
 

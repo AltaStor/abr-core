@@ -335,7 +335,7 @@ async def lifespan(_: FastAPI):
             abandoned = backup_catalog.fail_interrupted_tasks()
             if abandoned:
                 logger.warning(
-                    "Marked %d task(s) as failed: they were still running when the server last stopped.",
+                    "Ended %d task(s) that were still running or being stopped when the server last stopped.",
                     abandoned,
                 )
         except Exception:

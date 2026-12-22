@@ -398,37 +398,66 @@ def _session_end(task: dict[str, Any], result: dict[str, Any]) -> tuple[Any, Any
     return finished_at, message
 
 
+def follows_platform_task(task: dict[str, Any]) -> bool:
+    """A Proxmox VE backup or restore whose PVE task had started, or was being started: the task runs on in PVE without
+    the server, and the session follows it again when it runs once more, by its UPID or by looking for it."""
+    result = task.get("result") if isinstance(task.get("result"), dict) else {}
+    run = result.get("pve_run") if isinstance(result.get("pve_run"), dict) else {}
+    started = bool(run.get("upid")) or run.get("state") == "starting"
+    return str(task.get("task_type") or "") in ("backup", "restore") and started
+
+
 def stop_session(session_id: str, *, force: bool = False) -> dict[str, Any]:
-    task = common._find_by_id(catalog_records(TASKS), session_id, label="Session")
-    current_state = common._session_state(task)
-    if current_state in _TERMINAL_SESSION_STATES:
+    # Under the lock the pool claims sessions with: a session is stopped in the queue or it runs, never both
+    with TASK_LOCK:
+        stored = common._find_by_id(catalog_records(TASKS), session_id, label="Session")
+        current_state = common._session_state(stored)
+        if current_state in _TERMINAL_SESSION_STATES:
+            return {
+                "id": stored["id"],
+                "state": current_state,
+                "message": "Session is already finished",
+            }
+        task = dict(stored)
+        task["logs"] = list(stored["logs"]) if isinstance(stored.get("logs"), list) else []
+        task["updated_at"] = utc_now()
+        waits = current_state == "queued"
+        if waits and not follows_platform_task(stored):
+            task["status"] = "stopped"
+            result = task.get("result") if isinstance(task.get("result"), dict) else {}
+            task["result"] = {**result, "message": STOPPED_BEFORE_START_MESSAGE, "finished_at": utc_now()}
+            _append_task_log(task, level="warn", message="Session stopped before execution started", component="session")
+        else:
+            # A queued session whose PVE task still runs has to start once more, to end that task
+            task["status"] = "queued" if waits else "stopping"
+            task["cancel_requested"] = True
+            _append_task_log(
+                task,
+                level="warn",
+                message="Forced stop requested for running session" if force else "Stop requested for running session",
+                component="session",
+                force=force,
+            )
+            # The session reads the request from the memory, so it stops also while the database does not answer
+            TASKS[session_id] = task
+        persist_task(task)
         return {
             "id": task["id"],
-            "state": current_state,
-            "message": "Session is already finished",
+            "state": common._session_state(task),
+            "message": "Stop requested",
         }
-    if current_state == "queued":
-        task["status"] = "stopped"
-        result = task.get("result") if isinstance(task.get("result"), dict) else {}
-        task["result"] = {**result, "message": STOPPED_BEFORE_START_MESSAGE, "finished_at": utc_now()}
-        _append_task_log(task, level="warn", message="Session stopped before execution started", component="session")
-    else:
-        task["status"] = "stopping"
-        task["cancel_requested"] = True
-        _append_task_log(
-            task,
-            level="warn",
-            message="Stop requested for running session" if not force else "Forced stop requested for running session",
-            component="session",
-            force=force,
-        )
-    task["updated_at"] = utc_now()
-    persist_task(task)
-    return {
-        "id": task["id"],
-        "state": common._session_state(task),
-        "message": "Stop requested",
-    }
+
+
+def save_claimed_task(task: dict[str, Any]) -> None:
+    """Save what was decided for a session after the pool claimed it, and keep a stop requested in the meantime."""
+    with TASK_LOCK:
+        stored = TASKS.get(str(task.get("id") or ""))
+        if isinstance(stored, dict) and stored.get("cancel_requested") and not task.get("cancel_requested"):
+            task["cancel_requested"] = True
+            task["status"] = stored.get("status")
+            known = task.get("logs") if isinstance(task.get("logs"), list) else []
+            task["logs"] = [*known, *(entry for entry in stored.get("logs") or [] if entry not in known)]
+        persist_task(task)
 
 
 def _update_session_result(task_id: str, update: dict[str, Any], *, status: str | None = None) -> None:

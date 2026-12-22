@@ -1572,7 +1572,7 @@ class SessionTests(unittest.TestCase):
     def test_a_stopped_session_does_not_warn_of_its_disks(self):
         cluster = self.failed_disk_cluster()
         cluster.stop_during_task = True
-        with patch.object(pve_backup, "cancel_requested", return_value=True):
+        with self.stop_while_vzdump_runs(cluster):
             with self.assertRaises(TaskStopRequested):
                 self.run_session(cluster)
         self.assertNotIn("was not backed up", self.messages())
@@ -1607,13 +1607,24 @@ class SessionTests(unittest.TestCase):
             with self.assertRaisesRegex(PveBackupError, "the provider left no result file for this run"):
                 self.run_session(cluster)
 
+    def stop_while_vzdump_runs(self, cluster: FakeCluster):
+        """The stop of the session comes once its vzdump task has started."""
+        return patch.object(pve_backup, "cancel_requested", lambda _session_id: bool(cluster.api.started))
+
+    def test_a_session_stopped_before_vzdump_started_starts_no_run(self):
+        cluster = FakeCluster(_result({"scsi0": ("new", "new", "full")}))
+        with patch.object(pve_backup, "cancel_requested", return_value=True):
+            with self.assertRaises(TaskStopRequested):
+                self.run_session(cluster)
+        self.assertEqual(cluster.api.started, [])
+
     def test_a_stop_stops_the_task_and_discards_the_session(self):
         cluster = FakeCluster(
             _result({"scsi0": ("new", "new", "full")}, status="error"),
             {"status": "stopped", "exitstatus": "interrupted by signal"},
         )
         cluster.stop_during_task = True
-        with patch.object(pve_backup, "cancel_requested", return_value=True):
+        with self.stop_while_vzdump_runs(cluster):
             with self.assertRaisesRegex(TaskStopRequested, "Session stopped; what it wrote was discarded"):
                 self.run_session(cluster)
         self.assertTrue(cluster.stopped_by_task)
@@ -1632,7 +1643,7 @@ class SessionTests(unittest.TestCase):
             "TASK ERROR: job errors",
         ]
         cluster.stop_during_task = True
-        with patch.object(pve_backup, "cancel_requested", return_value=True):
+        with self.stop_while_vzdump_runs(cluster):
             with self.assertRaisesRegex(TaskStopRequested, "^Session stopped; what it wrote was discarded$"):
                 self.run_session(cluster)
         self.assertEqual(cluster.shell_.stops, [("backup-9002", "task-1")])
@@ -1652,7 +1663,7 @@ class SessionTests(unittest.TestCase):
             "left": ["the guest's file systems stay frozen: no agent; thaw them with qm guest cmd 9002 fsfreeze-thaw"],
         }
         with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING"):
-            with patch.object(pve_backup, "cancel_requested", return_value=True):
+            with self.stop_while_vzdump_runs(cluster):
                 with self.assertRaises(TaskStopRequested) as raised:
                     self.run_session(cluster)
         self.assertEqual(
@@ -1705,7 +1716,7 @@ class SessionTests(unittest.TestCase):
         cluster = FakeCluster(None, {"status": "stopped", "exitstatus": "unexpected status"})
         cluster.log = ["INFO: starting new backup job: vzdump 9002", "INFO: trying to get global lock - waiting..."]
         cluster.stop_during_task = True
-        with patch.object(pve_backup, "cancel_requested", return_value=True):
+        with self.stop_while_vzdump_runs(cluster):
             with self.assertRaisesRegex(TaskStopRequested, "^Session stopped; what it wrote was discarded$"):
                 self.run_session(cluster)
         self.assertEqual(cluster.killed, [UPID])
@@ -1724,7 +1735,7 @@ class SessionTests(unittest.TestCase):
                 }
             )
         )
-        with patch.object(pve_backup, "cancel_requested", return_value=True):
+        with self.stop_while_vzdump_runs(cluster):
             outcome = self.run_session(cluster)
         self.assertTrue(outcome["stop_requested_after_completion"])
         self.assertEqual(self.discarded, [])
