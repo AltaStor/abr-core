@@ -220,7 +220,7 @@ class DashboardProblemTests(_CleanCatalog):
         with (
             patch.object(repository_records, "normalize_repository_record", wait_for_storage),
             patch.object(repository_health, "WAIT_SECONDS", 0.05),
-            patch.object(repository_health, "NO_ANSWER_SECONDS", 0.05),
+            patch.object(repository_health, "NO_ANSWER_SECONDS", 0),
         ):
             started = datetime.now()
             self.assertEqual(self.problems(), {"repo_repo-1": "Repository 'Main' is unavailable: its storage does not answer"})
