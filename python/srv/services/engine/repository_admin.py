@@ -25,7 +25,7 @@ from python.srv.core.storage_tool import (
     normalize_immutability_config,
 )
 from python.srv.core.utils import utc_now
-from python.srv.services import deleted_backups, repository_catalog, session_lock
+from python.srv.services import deleted_backups, repository_catalog, repository_disk, session_lock
 from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.backup_copy import ensure_repository_not_used_by_copies
 from python.srv.services.engine import (
@@ -205,6 +205,7 @@ def create_repository_record(
                 "address": path,
                 "last_scan_at": None,
                 **(metadata_flags or {}),
+                **_mount_point_field(repo_type, path, metadata_flags),
             }
         ),
     }
@@ -263,6 +264,13 @@ def create_repository_record(
     return created
 
 
+def _mount_point_field(repo_type: str, path: str | None, metadata: dict[str, Any] | None) -> dict[str, Any]:
+    """Where the disk of a repository is mounted, for the metadata of a repository in a folder of this server."""
+    if not is_file_repository({"type": repo_type}) or (metadata or {}).get("managed_mount"):
+        return {}
+    return {repository_disk.MOUNT_POINT: repository_disk.mount_point_of(str(path))}
+
+
 def _reject_storage_location_change_if_repository_has_backups(
     record_id: str, *, original_path: str, new_path: str
 ) -> None:
@@ -276,6 +284,36 @@ def _reject_storage_location_change_if_repository_has_backups(
             "Repository storage location cannot be changed while backup chains still reference it",
             restore_point_count=len(repo_points),
         )
+
+
+def _ensure_disk_can_be_replaced(repository: dict[str, Any]) -> None:
+    name, path = repository.get("name"), str(repository.get("path") or "")
+    common._ensure(
+        repository_disk.is_own_folder(repository),
+        422,
+        "invalid_repository",
+        f"Repository {name} is not a folder on a disk of this server, so it has no disk to replace",
+    )
+    common._ensure(
+        Path(path).is_dir(),
+        422,
+        "invalid_repository",
+        f"The folder {path} of repository {name} does not exist. Mount the new disk and make the folder first",
+        path=path,
+    )
+
+
+def _take_new_disk(repository: dict[str, Any]) -> list[str]:
+    """Mark the new disk of a repository, and in the catalog the restore points that are not on it, so that no backup
+    builds on them. Answers what to tell the admin."""
+    warnings = [] if added_read_only(repository) else repository_catalog.mark_repository(repository)
+    missing = chain_retention.reconcile_repository_points(repository)["marked_missing"]
+    if missing:
+        warnings.append(
+            f"{missing} restore point(s) of repository {repository.get('name')} are not on this disk and are marked "
+            "missing. The next backup of their VMs is a full one"
+        )
+    return warnings
 
 
 def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -406,10 +444,16 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
         # A share mounted by hand without an account serves vSphere jobs only,
         # so a password left behind would only be a secret kept for nothing.
         metadata["password"] = None
+    new_disk = bool(payload.get("new_disk"))
+    if new_disk:
+        _ensure_disk_can_be_replaced(updated)
+        changed = True
     if repo_type != "s3":
         metadata["address"] = updated.get("path")
-        updated["metadata"] = metadata
         new_path = str(updated.get("path") or "")
+        if new_disk or new_path != original_path:
+            metadata.update(_mount_point_field(repo_type, new_path, metadata))
+        updated["metadata"] = metadata
 
         if new_path != original_path:
             _reject_storage_location_change_if_repository_has_backups(
@@ -430,9 +474,12 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
     refuse_unstorable_repository_secrets(updated, record)
     repository_mounts.apply_change(record, updated)
     try:
-        narrowed = repository_checks.narrow_repository_folder(updated) if str(updated.get("path") or "") != original_path else None
+        moved = new_disk or str(updated.get("path") or "") != original_path
+        narrowed = repository_checks.narrow_repository_folder(updated) if moved else None
         registration_check = None
-        if repository_checks._repository_connection_identity(updated) != repository_checks._repository_connection_identity(record):
+        if new_disk or (
+            repository_checks._repository_connection_identity(updated) != repository_checks._repository_connection_identity(record)
+        ):
             registration_check = repository_checks._assert_repository_is_usable(
                 updated, create_bucket=bool(payload.get("create_bucket")), read_only_ok=added_read_only(record)
             )
@@ -469,11 +516,13 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
     if session_lock.in_lock_mode(updated) and account_changed:
         # The sessions the repository holds already are locked in the background, as later failed locks are.
         session_lock.request_lock_pass()
+    taken = _take_new_disk(updated) if new_disk else []
     edited = repository_records.normalize_repository_record(updated)
     edited["warnings"] = [
         *([narrowed] if narrowed else []),
         *edited.get("warnings", []),
         *((registration_check or {}).get("warnings") or []),
+        *taken,
     ]
     if next_immutability is not None:
         edited["immutability_effect"] = object_lock._immutability_effect_report(
@@ -492,7 +541,10 @@ def verify_repository(record_id: str) -> dict[str, Any]:
         narrowed = repository_checks.narrow_repository_folder(repository)
         result = repository_checks._repository_verification_result(repository)
     stored = common._json_clone(repository)
-    stored["last_verify"] = repository_checks._verification_summary(result)
+    # A disk that is not mounted is found at every look at the repository, so this verdict is not kept: it would
+    # outlast the mount
+    if not failure and repository_disk.missing_disk_message(repository) is None:
+        stored["last_verify"] = repository_checks._verification_summary(result)
     if result.get("lock_sids"):
         stored["metadata"] = {**(stored.get("metadata") or {}), "lock_sids": result.pop("lock_sids")}
     read_only = bool(result.pop("read_only", False))
@@ -500,6 +552,8 @@ def verify_repository(record_id: str) -> dict[str, Any]:
     if writable_again:
         stored["metadata"] = {**(stored.get("metadata") or {}), "read_only": False}
     persist_repository(stored)
+    if result.get("status") == "success":
+        repository_disk.remember_mount(stored)
     payload = repository_records.normalize_repository_record(stored)
     payload.update(result)
     if narrowed:

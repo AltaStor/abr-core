@@ -202,7 +202,7 @@ class DashboardProblemTests(_CleanCatalog):
             problems = self.problems()
             self.assertEqual(list(problems), ["repo_repo-1"])
             self.assertIn("Repository 'Main' is unavailable: ", problems["repo_repo-1"])
-            self.assertIn("No such file or directory", problems["repo_repo-1"])
+            self.assertIn("does not exist, so its disk may not be mounted", problems["repo_repo-1"])
 
             path.mkdir()
             self.assertEqual(self.problems(), {})

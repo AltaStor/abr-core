@@ -140,7 +140,8 @@ class BackupCommands:
                 parser.add_argument(
                     "--force",
                     action="store_true",
-                    help="Also delete GFS-protected restore points. Deliberately discards data a GFS policy marked for retention.",
+                    help="Also delete GFS-protected restore points, and take those of a repository whose disk is gone out of "
+                    "the catalog. Deliberately discards data a GFS policy marked for retention.",
                 )
                 parser.add_argument("--yes", action="store_true", help="Delete without asking first")
             parser.set_defaults(handler=handler)

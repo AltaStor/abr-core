@@ -253,7 +253,7 @@ def normalize_repository_record(
                 )
             except OSError as exc:
                 storage["error"] = str(exc)
-            unmounted = unmounted_share_message(item) if storage["available"] or item_is_managed_mount(item) else None
+            unmounted = unmounted_share_message(item)
             if unmounted:
                 storage.update(
                     {

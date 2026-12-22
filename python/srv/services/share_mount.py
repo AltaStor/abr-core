@@ -238,9 +238,12 @@ class ShareNotMountedError(RuntimeError):
 
 
 def unmounted_share_message(repository: dict[str, Any], mountinfo: Path | None = None) -> str | None:
+    """Why a repository cannot be used: its share is not mounted, or the disk its folder lies on is not."""
+    from python.srv.services import repository_disk
+
     check = share_mount_check(repository, mountinfo)
     if not check or check.get("status") != "failed":
-        return None
+        return repository_disk.missing_disk_message(repository, mountinfo)
     name = str(repository.get("name") or repository.get("id") or "")
     if check.get("managed"):
         return (
@@ -267,6 +270,9 @@ def mount_if_managed(repository: dict[str, Any]) -> str | None:
 
 
 def ensure_share_mounted(repository: dict[str, Any] | None) -> None:
+    """Refuse a repository whose share or disk is not mounted, before anything is written into its folder."""
+    from python.srv.services import repository_disk
+
     if not isinstance(repository, dict):
         return
     failure = mount_if_managed(repository)
@@ -275,3 +281,4 @@ def ensure_share_mounted(repository: dict[str, Any] | None) -> None:
     message = unmounted_share_message(repository)
     if message:
         raise ShareNotMountedError(message)
+    repository_disk.remember_mount(repository)

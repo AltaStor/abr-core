@@ -1079,6 +1079,7 @@ class CopiedDiskSetTests(_Catalog):
                     queued["status"] = "completed"
                 BACKUPS.pop("c-prev", None)
                 session = folder / "task-prev"
+                session.mkdir(parents=True, exist_ok=True)
                 self._point(
                     "c-prev",
                     "ActiveFull",
