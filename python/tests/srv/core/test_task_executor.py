@@ -4109,20 +4109,28 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(FakeVCenterNode.snapshots_created, ["demo-vm-snapshot"])
         self.assertEqual(FakeVCenterNode.snapshots_removed, ["demo-vm-snapshot"])
 
-    def _full_backup_read_counters(self, raw: int | None) -> tuple[dict, list[int]]:
+    def _full_backup_read_counters(
+        self, sizes: list[dict[str, int] | None], steps: list[list[tuple[int, int]]]
+    ) -> tuple[dict, list[dict]]:
         self._register_vcenter_hypervisor()
-        live: list[int] = []
-
-        def keep(update: dict) -> None:
-            if update.get("stage") == "transfer" and str(update.get("message") or "").endswith("%"):
-                live.append(int(update["processed_bytes"]))
+        events: list[dict] = []
+        runs = iter(zip(sizes, steps))
 
         def fake_run(command: list[str], **kwargs) -> FakeCompletedProcess:
             if "backup" not in command:
                 return FakeCompletedProcess(returncode=0, stdout="ok")
-            kwargs["on_progress"](50, 0)
-            sizes = {"status": "ok", "raw_data_size": raw, "stored_data_size": raw // 2} if raw is not None else {}
-            return FakeCompletedProcess(returncode=0, stdout=TOOL_PROGRESS + json.dumps(sizes))
+            folder = pathlib.Path(command[command.index("--folder") + 1])
+            name = command[command.index("--name") + 1]
+            folder.mkdir(parents=True, exist_ok=True)
+            data_file = folder / f"{name}.abrd"
+            size, ticks = next(runs)
+            for percent, stored in ticks:
+                with data_file.open("ab") as handle:
+                    handle.truncate(stored)
+                kwargs["on_progress"](percent, 0)
+            (folder / f"{name}.abri").write_bytes(b"i" * 6144)
+            document = {"status": "ok", "raw_data_size": size["raw"], "stored_data_size": size["stored"]} if size else {}
+            return FakeCompletedProcess(returncode=0, stdout=TOOL_PROGRESS + json.dumps(document))
 
         with tempfile.TemporaryDirectory() as temp_dir:
             task = {
@@ -4138,37 +4146,86 @@ class TaskExecutorTests(unittest.TestCase):
                 patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": types.SimpleNamespace(VCenterNode=FakeVCenterNode)}),
                 patch("python.srv.plugins.vcenter.vcenter_backup.run_capped", side_effect=fake_run),
             ):
-                result = run_task(task, progress_callback=keep)
-        return result, live
+                result = run_task(task, progress_callback=events.append)
+        return result, events
 
-    def test_a_full_backup_reads_what_the_tool_read_rather_than_the_disk_capacity(self) -> None:
+    @staticmethod
+    def _found(stored: int) -> int:
+        return max(stored - 4096, 0) * 100 // 101
+
+    def test_a_full_backup_counts_live_the_data_the_tool_stored_and_ends_at_what_it_read(self) -> None:
         gib = 1024**3
-        data = [{"offset": 0, "length": 2 * gib}, {"offset": 10 * gib, "length": gib}]
+        raw, stored = 3 * gib, int(1.5 * gib)
 
-        with patch.object(FakeVCenterNode, "query_changed_disk_areas", lambda self, vm, snapshot, key, change_id: data):
-            result, live = self._full_backup_read_counters(3 * gib - 4096)
+        result, events = self._full_backup_read_counters(
+            [{"raw": raw, "stored": stored}], [[(50, gib), (99, stored)]]
+        )
 
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(result["result"]["processed_bytes"], 3 * gib - 4096)
-        self.assertEqual(result["result"]["transferred_bytes"], (3 * gib - 4096) // 2)
-        self.assertEqual(live, [int(1.5 * gib)])
+        ticks = [event for event in events if str(event.get("message") or "").endswith("%")]
+        self.assertEqual([event["processed_bytes"] for event in ticks], [self._found(gib), self._found(stored)])
+        self.assertEqual([event["transferred_bytes"] for event in ticks], [gib, stored])
+        self.assertEqual(result["result"]["processed_bytes"], raw)
+        self.assertEqual(result["result"]["transferred_bytes"], stored)
 
-    def test_a_full_backup_cbt_cannot_size_counts_its_capacity_live_and_the_tool_figure_at_the_end(self) -> None:
+    def test_a_mostly_empty_first_disk_never_counts_more_than_the_tool_found(self) -> None:
         gib = 1024**3
-        FakeVCenterNode.raise_on_query_changed_disk_areas = RuntimeError("CBT is off")
-        self.addCleanup(setattr, FakeVCenterNode, "raise_on_query_changed_disk_areas", None)
+        FakeVCenterNode.extra_live_disks = [
+            {
+                "disk_label": "Hard disk 2",
+                "capacity_gb": 2,
+                "datastore_path": "[datastore1] demo-vm/demo-vm_1.vmdk",
+                "uuid": "disk-uuid-2",
+                "source_disk_type_code": int(VddkDiskType.VMFS_THIN),
+                "source_disk_type_name": "vmfs_thin",
+            }
+        ]
+        self.addCleanup(setattr, FakeVCenterNode, "extra_live_disks", None)
+        empty_run = [(percent, gib + 27136) for percent in range(10, 100, 10)]
 
-        result, live = self._full_backup_read_counters(gib)
+        result, events = self._full_backup_read_counters(
+            [{"raw": gib, "stored": gib + 27136}, {"raw": gib // 4, "stored": gib // 4 + 6784}],
+            [empty_run, [(50, gib // 8), (99, gib // 4 + 6784)]],
+        )
 
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(live, [20 * gib])
-        self.assertEqual(result["result"]["processed_bytes"], gib)
+        final = result["result"]["processed_bytes"]
+        self.assertEqual(final, gib + gib // 4)
+        for field in ("progress", "processed_bytes", "transferred_bytes"):
+            shown = [event[field] for event in events if isinstance(event.get(field), int)]
+            self.assertEqual(shown, sorted(shown), field)
+        self.assertLessEqual(max(event.get("processed_bytes") or 0 for event in events), final)
+        self.assertLessEqual(
+            max(event.get("transferred_bytes") or 0 for event in events), result["result"]["transferred_bytes"]
+        )
+        stored_first = next(event for event in events if event.get("message") == "Stored disk 1/2 to repository")
+        self.assertEqual(stored_first["progress"], 55)
+        self.assertEqual(stored_first["processed_bytes"], gib)
 
-    def test_a_full_backup_whose_tool_reports_no_sizes_counts_what_cbt_says_the_disk_holds(self) -> None:
-        result, _live = self._full_backup_read_counters(None)
+    def test_a_full_backup_whose_tool_reports_no_sizes_counts_the_disk_capacity(self) -> None:
+        result, events = self._full_backup_read_counters([None], [[(50, 4096 * 64)]])
 
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(result["result"]["processed_bytes"], 8192)
+        self.assertEqual(result["result"]["processed_bytes"], 40 * 1024**3)
+        self.assertLessEqual(max(event.get("processed_bytes") or 0 for event in events), 40 * 1024**3)
+
+    def test_a_session_never_shows_less_than_it_already_showed(self) -> None:
+        from python.srv.plugins.vcenter.vcenter_backup import _forward_only
+
+        shown: list[dict] = []
+        forward = _forward_only(shown.append)
+        for payload in (
+            {"progress": 54, "processed_bytes": 10, "transferred_bytes": 7},
+            {"progress": 25, "processed_bytes": 4, "transferred_bytes": None},
+            {"progress": 60, "processed_bytes": 12, "transferred_bytes": 6, "message": "kept"},
+        ):
+            forward(payload)
+
+        self.assertEqual([event["progress"] for event in shown], [54, 54, 60])
+        self.assertEqual([event["processed_bytes"] for event in shown], [10, 10, 12])
+        self.assertEqual([event["transferred_bytes"] for event in shown], [7, None, 7])
+        self.assertEqual(shown[-1]["message"], "kept")
+        self.assertIsNone(_forward_only(None))
 
     def test_progress_reporter_emits_live_byte_counters(self) -> None:
         from python.srv.plugins.vcenter.vcenter_backup import _disk_tool_progress_reporter
@@ -7974,7 +8031,7 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(len(recorded_commands), 1)
         self.assertEqual(payload["resolved_backup_type"], "ActiveFull")
         self.assertEqual(payload["resolved_backup_reason"], "IncrementalFallbackToFull")
-        self.assertEqual(payload["processed_bytes"], 8192)
+        self.assertEqual(payload["processed_bytes"], 40 * 1024**3)
 
         command = recorded_commands[0]
 

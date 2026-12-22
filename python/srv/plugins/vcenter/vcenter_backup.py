@@ -296,20 +296,28 @@ def _accumulate_tool_sizes(totals: dict[str, Any], stdout: str | None) -> tuple[
     return logical, stored
 
 
-def _disk_data_bytes(node: Any, vm_name: str, snapshot_name: str | None, disk_key: int, capacity: int) -> int:
-    if not disk_key or not snapshot_name:
-        return capacity
+DATA_FILE_SUFFIX = ".abrd"
+
+
+def _data_files_bytes(folder: Path) -> int:
+    total = 0
     try:
-        areas = node.query_changed_disk_areas(vm_name, snapshot_name, disk_key, "*")
-    except Exception as exc:
-        logger.info(
-            "Could not ask CBT how much data disk key %s of VM %s holds (%s); its live read counter follows its capacity",
-            disk_key,
-            vm_name,
-            exc,
-        )
-        return capacity
-    return min(sum(int(area.get("length") or 0) for area in areas), capacity) if capacity else 0
+        for entry in folder.glob(f"*{DATA_FILE_SUFFIX}"):
+            try:
+                total += entry.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        return total
+    return total
+
+
+def _data_found_floor(data_file: Path) -> int:
+    try:
+        stored = data_file.stat().st_size
+    except OSError:
+        return 0
+    return max(stored - 4096, 0) * 100 // 101
 
 
 def _compression_ratio(logical_bytes: Any, stored_bytes: Any) -> float | None:
@@ -362,6 +370,29 @@ def _emit_progress(
     }
     payload.update(extra)
     progress_callback(payload)
+
+
+FORWARD_ONLY_FIELDS = ("progress", "processed_bytes", "transferred_bytes")
+
+
+def _forward_only(progress_callback: ProgressCallback) -> ProgressCallback:
+    if progress_callback is None:
+        return None
+    reached: dict[str, int] = {}
+
+    def forward(payload: dict[str, object]) -> None:
+        held = dict(payload)
+        for field in FORWARD_ONLY_FIELDS:
+            value = held.get(field)
+            if not isinstance(value, int) or isinstance(value, bool):
+                continue
+            if value < reached.get(field, value):
+                held[field] = reached[field]
+            else:
+                reached[field] = value
+        progress_callback(held)
+
+    return forward
 
 
 QUIESCE_FAILURE_ACTIONS = ("fail", "crash_consistent")
@@ -664,6 +695,7 @@ def _disk_tool_progress_reporter(
     message_prefix: str,
     base_read_bytes: int = 0,
     disk_total_bytes: int = 0,
+    measure_read: Callable[[], int] | None = None,
     measure_transferred: Callable[[], int] | None = None,
     base_sent_bytes: int = 0,
     disk_sent_bytes: int = 0,
@@ -679,8 +711,10 @@ def _disk_tool_progress_reporter(
 
     So convert the tool's percent into a byte count on every progress line
     (~1/s): ``base_read_bytes`` is what earlier disks already read, and
-    ``disk_total_bytes`` this disk's size, making processed_bytes a genuine
-    interpolation of guest bytes read rather than a step function.
+    ``disk_total_bytes`` what this disk reads in all, making processed_bytes a
+    genuine interpolation of guest bytes read rather than a step function.
+    ``measure_read`` replaces that for a full backup, whose percent also runs
+    over the empty blocks the tool reads and leaves out.
     ``measure_transferred`` re-measures what has actually landed in the
     repository, which is a real observation, not an estimate. A restore has no
     such local directory to stat -- it writes straight to a datastore over the
@@ -690,7 +724,9 @@ def _disk_tool_progress_reporter(
     def _report(percent: int, block_index: int) -> None:
         mapped = min(base_progress + int(percent * progress_span / 100), base_progress + progress_span)
         counters: dict[str, object] = {}
-        if disk_total_bytes > 0:
+        if measure_read is not None:
+            counters["processed_bytes"] = base_read_bytes + measure_read()
+        elif disk_total_bytes > 0:
             bounded = min(max(percent, 0), 100)
             counters["processed_bytes"] = base_read_bytes + int(disk_total_bytes * bounded / 100)
         if measure_transferred is not None:
@@ -1803,6 +1839,7 @@ def run_vcenter_backup(
     progress_callback: ProgressCallback = None,
 ) -> dict[str, Any]:
     start_time = time.time()
+    progress_callback = _forward_only(progress_callback)
 
     try:
         from .vcenter import VCenterNode
@@ -1862,8 +1899,14 @@ def run_vcenter_backup(
     # measure, so it reports no live transferred figure rather than a wrong one
     # (the same condition guards the post-disk measurement below).
     measure_transferred: Callable[[], int] | None = (
-        None if repository_type == "s3" else lambda: _dir_size_bytes(task_root)
+        None if repository_type == "s3" else lambda: _data_files_bytes(task_root)
     )
+
+    def measure_found(backup_name: str) -> Callable[[], int] | None:
+        if repository_type == "s3":
+            return None
+        return lambda: _data_found_floor(task_root / f"{backup_name}{DATA_FILE_SUFFIX}")
+
     compression_level = _resolve_compression_level(parameters)
     encryption_algorithm, encryption_key = _resolve_encryption_settings(parameters)
     incremental = _resolve_incremental_flag(parameters)
@@ -2640,7 +2683,6 @@ def run_vcenter_backup(
                                 current_disk=datastore_path,
                                 new_disk_detected=new_disk_detected,
                             )
-                            full_data_bytes = _disk_data_bytes(node, vm_name, snapshot_name, disk_key, full_disk_bytes)
                             no_cbt_command = _build_backup_command(
                                 tool_path=tool_path,
                                 backup_name=disk_backup_name,
@@ -2684,9 +2726,7 @@ def run_vcenter_backup(
                                         progress_span=progress_span,
                                         message_prefix=f"Storing changed blocks for disk {index}/{len(disks)}",
                                         base_read_bytes=base_read_bytes,
-                                        # Re-baselining CBT stores the whole disk, so
-                                        # this tick's reads span all the data it holds.
-                                        disk_total_bytes=full_data_bytes,
+                                        measure_read=measure_found(disk_backup_name),
                                         measure_transferred=measure_transferred,
                                     ),
                                 )
@@ -2942,11 +2982,13 @@ def run_vcenter_backup(
                         }
                     )
                     if repository_type != "s3":
-                        total_transferred_bytes = max(_dir_size_bytes(task_root), int(tool_sizes["stored"] or 0))
+                        total_transferred_bytes = max(_data_files_bytes(task_root), int(tool_sizes["stored"] or 0))
+                    else:
+                        total_transferred_bytes = int(tool_sizes["stored"] or 0)
                     _emit_progress(
                         progress_callback,
                         "transfer",
-                        progress,
+                        progress + progress_span,
                         f"Stored disk {index}/{len(disks)} to repository",
                         worker_mode="vcenter-abr-vmdk-tool",
                         processed_bytes=total_read_bytes,
@@ -3035,9 +3077,6 @@ def run_vcenter_backup(
                     # double-counts and never jumps to the total up front.
                     base_read_bytes = total_read_bytes
                     disk_total_bytes = capacity_bytes(_disk_size(payload, disk))
-                    disk_data_bytes = _disk_data_bytes(
-                        node, vm_name, snapshot_name, int((snapshot_entry or {}).get("key") or 0), disk_total_bytes
-                    )
                     # A full backup moves the whole disk, so its budget scales
                     # with capacity -- a flat 900s killed a healthy 94GB transfer
                     # mid-flight.
@@ -3116,7 +3155,7 @@ def run_vcenter_backup(
                                 progress_span=progress_span,
                                 message_prefix=f"Backing up disk {index}/{len(disks)}",
                                 base_read_bytes=base_read_bytes,
-                                disk_total_bytes=disk_data_bytes,
+                                measure_read=measure_found(disk_backup_name),
                                 measure_transferred=measure_transferred,
                             ),
                         )
@@ -3186,7 +3225,7 @@ def run_vcenter_backup(
                                 progress_span=progress_span,
                                 message_prefix=f"Backing up disk {index}/{len(disks)}",
                                 base_read_bytes=base_read_bytes,
-                                disk_total_bytes=disk_data_bytes,
+                                measure_read=measure_found(disk_backup_name),
                                 measure_transferred=measure_transferred,
                             ),
                         )
@@ -3226,7 +3265,7 @@ def run_vcenter_backup(
                         tool_sizes, completed.stdout
                     )
                     total_read_bytes = base_read_bytes + (
-                        disk_logical_bytes if disk_logical_bytes is not None else disk_data_bytes
+                        disk_logical_bytes if disk_logical_bytes is not None else disk_total_bytes
                     )
                     disk_outputs.append(
                         {
@@ -3271,11 +3310,13 @@ def run_vcenter_backup(
                         }
                     )
                     if repository_type != "s3":
-                        total_transferred_bytes = max(_dir_size_bytes(task_root), int(tool_sizes["stored"] or 0))
+                        total_transferred_bytes = max(_data_files_bytes(task_root), int(tool_sizes["stored"] or 0))
+                    else:
+                        total_transferred_bytes = int(tool_sizes["stored"] or 0)
                     _emit_progress(
                         progress_callback,
                         "transfer",
-                        progress,
+                        progress + progress_span,
                         f"Stored disk {index}/{len(disks)} to repository",
                         worker_mode="vcenter-abr-vmdk-tool",
                         processed_bytes=total_read_bytes,

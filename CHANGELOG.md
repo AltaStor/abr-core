@@ -417,6 +417,12 @@ All notable changes to this project are documented in this file.
   the settings from before, and a change could overwrite what a run had just saved, such as its next start or an added
   encryption key. Both are kept now, a job disabled or deleted meanwhile stays so, and two changes of different
   settings at the same time are both saved.
+- A full vSphere backup of a VM with two disks showed its progress go back from 54 to 25 when the first disk was
+  stored, and its read bytes climb to about the first disk's whole size, then fall to the data read: the live count
+  followed the space CBT says the disk holds, which for a thick or zero-filled disk is its whole size, while the tool
+  only counts the blocks that hold data. The live count now follows the data the tool has stored, the bytes written
+  count the data files only, and progress, read and written bytes never go back while the session runs. Into an S3
+  repository, where nothing is measured while a disk is read, a disk of a full backup counts when it is done.
 - abr repo add refused a read-only folder of mode 0755, as 26.11 kept its repository folders, as if it held no backup
   sessions: the disk tool does not read a folder of that mode and the server cannot narrow it there. Its permissions
   warning told to run chmod on a read-only file system and promised that the sessions could be rebuilt, restored and
