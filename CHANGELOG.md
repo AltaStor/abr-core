@@ -239,6 +239,9 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- A sign-in session is written to the catalog database at most every 30 seconds while it is used, and no longer with
+  every request, each of which started a thread for it. A session may so end up to 30 seconds, or a tenth of a shorter
+  idle time, earlier than its last request asks for.
 - An export of the catalog, which a configuration backup makes as well, no longer holds up sessions and requests: with
   10,000 sessions kept, each waited up to 1.5 seconds for the copy of the catalog and now waits a few milliseconds.
   The export itself takes half the time.

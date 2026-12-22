@@ -53,6 +53,7 @@ _TIMING_SALT = bytes(PASSWORD_SALT_BYTES)
 
 _SESSION_RENEWAL_LOCK = threading.Lock()
 _USER_CHANGE_LOCK = threading.Lock()
+RENEW_AFTER = timedelta(seconds=30)
 _SESSION_RENEWALS_IN_FLIGHT: set[str] = set()
 
 
@@ -684,14 +685,29 @@ def _ensure_web_session_duration(duration_seconds: Any) -> None:
         )
 
 
+def _idle_timeout(session: dict[str, Any]) -> timedelta:
+    """How long a session lasts after its last request."""
+    if str(session.get("client") or "") != "web":
+        return timedelta(seconds=session_ttl_seconds())
+    idle = session.get("idle_timeout_seconds")
+    return timedelta(seconds=idle if isinstance(idle, int) and idle > 0 else web_session_ttl_seconds())
+
+
 def _renewed_expiry(session: dict[str, Any], now: datetime) -> datetime:
-    if str(session.get("client") or "") == "web":
-        idle = session.get("idle_timeout_seconds")
-        expiry = now + timedelta(seconds=idle if isinstance(idle, int) and idle > 0 else web_session_ttl_seconds())
-    else:
-        expiry = now + timedelta(seconds=session_ttl_seconds())
+    expiry = now + _idle_timeout(session)
     absolute_expires_at = _parse_dt(session.get("absolute_expires_at"))
     return min(expiry, absolute_expires_at) if absolute_expires_at is not None else expiry
+
+
+def _due_renewal(session: dict[str, Any], expires_at: datetime, now: datetime) -> datetime | None:
+    """When a session in use ends from now on, or None when it was renewed a moment ago.
+
+    A tenth of its time, and 30 seconds at most, may pass between two renewals, so that a client which asks every
+    second does not cause a write every second. A session that is not used ends this much earlier at most.
+    An end that comes sooner than the stored one, as at the limit of a web session, is taken at once."""
+    renewed = _renewed_expiry(session, now)
+    due = renewed < expires_at or renewed - expires_at >= min(_idle_timeout(session) / 10, RENEW_AFTER)
+    return renewed if due else None
 
 
 def _session_expiry(session: dict[str, Any]) -> dict[str, Any]:
@@ -776,7 +792,9 @@ def authenticate(token: str | None, *, background: bool = False) -> dict[str, An
         return None
 
     if not (background and str(session.get("client") or "") == "web" and "idle_timeout_seconds" in session):
-        _renew_session_in_background(token, {"expires_at": _renewed_expiry(session, _now_dt()).isoformat()})
+        renewed = _due_renewal(session, expires_at, _now_dt())
+        if renewed is not None:
+            _renew_session_in_background(token, {"expires_at": renewed.isoformat()})
 
     return {"token": token, "user_id": user["id"], "user_name": user["name"], "role": user.get("role")}
 
