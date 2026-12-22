@@ -13,9 +13,11 @@ resource-exhaustion incident: two concurrent backups taking the VM down).
 ``run_capped`` is a drop-in replacement for the ``subprocess.run`` calls used by
 the backup/restore services. It:
 
-* streams stdout/stderr to temp files (RAM stays flat regardless of volume),
+* streams stdout/stderr to temp files,
 * returns only a bounded tail of each stream as ``.stdout`` / ``.stderr`` so the
-  existing diagnostics/logging code keeps working,
+  existing diagnostics/logging code keeps working, and frees the space of what is
+  older than that tail while the tool runs. The temp folder is in memory by
+  default, so the files must stay small as well,
 * preserves ``TimeoutExpired`` semantics (with the captured tail attached),
 * optionally wraps the command with ``nice``/``ionice`` so a backup cannot
   starve the co-located API + MongoDB for CPU/IO,
@@ -33,6 +35,7 @@ Limits are configurable via environment variables (defaults in defaults.env):
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import logging
 import os
 import re
@@ -211,12 +214,44 @@ def _read_from(handle, pos: int) -> bytes:
     return b"".join(parts)
 
 
+_FALLOC_FL_KEEP_SIZE = 0x01
+_FALLOC_FL_PUNCH_HOLE = 0x02
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_LIBC.fallocate.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64)
+
+
+def _free_file_space(descriptor: int, start: int, length: int) -> bool:
+    """Give back the space of a part of a file. The size of the file and the place where its writer writes stay."""
+    if _LIBC.fallocate(descriptor, _FALLOC_FL_PUNCH_HOLE | _FALLOC_FL_KEEP_SIZE, start, length) == 0:
+        return True
+    logger.debug("Old tool output keeps its space: %s", os.strerror(ctypes.get_errno()))
+    return False
+
+
+class _OldOutput:
+    """The output older than the tail that is returned. Nobody reads it, so its space is freed while the tool runs."""
+
+    def __init__(self, handles: Sequence[IO[bytes]], keep_bytes: int) -> None:
+        self._freed = {handle: 0 for handle in handles}
+        self._keep_bytes = max(keep_bytes, _READ_BLOCK_BYTES)
+
+    def freed(self, handle: IO[bytes]) -> int:
+        return self._freed[handle]
+
+    def free(self) -> None:
+        for handle, freed in self._freed.items():
+            until = os.fstat(handle.fileno()).st_size - self._keep_bytes
+            if until - freed >= self._keep_bytes and _free_file_space(handle.fileno(), freed, until - freed):
+                self._freed[handle] = until
+
+
 def _wait_with_progress(
     proc: subprocess.Popen,
     out_f,
     on_progress: Callable[[int, int], None],
     poll_seconds: float,
     timeout: float | None,
+    old_output: _OldOutput,
     should_cancel: Callable[[], bool] | None = None,
     stall_watch: _StallWatch | None = None,
 ) -> None:
@@ -225,6 +260,7 @@ def _wait_with_progress(
     last_reported: tuple[int, int] | None = None
     while True:
         finished = proc.poll() is not None
+        pos = max(pos, old_output.freed(out_f))
         chunk = _read_from(out_f, pos)
         if chunk:
             if finished:
@@ -261,25 +297,30 @@ def _wait_with_progress(
             raise subprocess.TimeoutExpired(proc.args, timeout)
         if stall_watch is not None:
             stall_watch.check()
+        old_output.free()
         time.sleep(poll_seconds)
 
 
-def _wait_for_cancel(
+def _wait_for_end(
     proc: subprocess.Popen,
     poll_seconds: float,
     timeout: float | None,
-    should_cancel: Callable[[], bool] | None,
+    old_output: _OldOutput,
+    should_cancel: Callable[[], bool] | None = None,
     stall_watch: _StallWatch | None = None,
 ) -> None:
     deadline = time.monotonic() + timeout if timeout is not None else None
     while proc.poll() is None:
         if should_cancel is not None and should_cancel():
             raise ProcessCancelled("cancellation requested")
-        if deadline is not None and time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic() if deadline is not None else poll_seconds
+        if remaining <= 0:
             raise subprocess.TimeoutExpired(proc.args, timeout)
         if stall_watch is not None:
             stall_watch.check()
-        time.sleep(poll_seconds)
+        old_output.free()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=min(poll_seconds, remaining))
 
 
 @dataclass
@@ -361,15 +402,14 @@ def run_capped(
             proc = subprocess.Popen(full_cmd, stdin=subprocess.PIPE, stdout=out_f, stderr=err_f, **spawn)
             _send_stdin(proc, stdin_text)
         stall_watch = _StallWatch(proc.pid, stall_seconds, on_stall) if stall_seconds else None
+        old_output = _OldOutput((out_f, err_f), cap)
         try:
             if on_progress is not None:
                 _wait_with_progress(
-                    proc, out_f, on_progress, progress_poll_seconds, timeout, should_cancel, stall_watch
+                    proc, out_f, on_progress, progress_poll_seconds, timeout, old_output, should_cancel, stall_watch
                 )
-            elif should_cancel is not None or stall_watch is not None:
-                _wait_for_cancel(proc, progress_poll_seconds, timeout, should_cancel, stall_watch)
             else:
-                proc.wait(timeout=timeout)
+                _wait_for_end(proc, progress_poll_seconds, timeout, old_output, should_cancel, stall_watch)
         except ProcessCancelled:
             proc.terminate()
             try:

@@ -297,5 +297,43 @@ class RunCappedProgressTests(unittest.TestCase):
         self.assertEqual(prefix, [])
 
 
+class OldOutputTests(unittest.TestCase):
+    """The temp folder is often in memory, so the output of a chatty tool must not pile up there."""
+
+    LINES = "import os, time\nfor n in range(80):\n    os.write(1, b'o' * 50_000); os.write(2, b'e' * 50_000); time.sleep(0.005)\n"
+    SCRIPT = LINES + "os.write(1, b'the result'); os.write(2, b'the last error')\n"
+
+    def _run(self, **options) -> tuple[subprocess_util.CompletedProcess, int]:
+        """The result, and the largest space one of the two files took at the end."""
+        taken: list[int] = []
+        read_tail = subprocess_util._read_tail
+
+        def note_space(handle, *args):
+            taken.append(os.fstat(handle.fileno()).st_blocks * 512)
+            return read_tail(handle, *args)
+
+        with patch.object(subprocess_util, "_read_tail", side_effect=note_space):
+            result = run_capped(["python3", "-c", self.SCRIPT], timeout=30, max_capture_bytes=100_000, progress_poll_seconds=0.02, **options)
+        return result, max(taken)
+
+    def test_old_output_takes_no_space_and_the_end_is_kept(self) -> None:
+        for label, options in {"plain": {}, "with progress": {"on_progress": lambda _percent, _block: None}}.items():
+            with self.subTest(label):
+                result, taken = self._run(**options)
+
+                self.assertLess(taken, 1_500_000, "4 MB were written to each file")
+                self.assertTrue(result.stdout.endswith("ooo" + "the result"))
+                self.assertTrue(result.stderr.endswith("eee" + "the last error"))
+                self.assertIn("showing last 100000 of 4000010 bytes", result.stdout)
+                self.assertNotIn("\0", result.stdout + result.stderr)
+
+    def test_a_file_system_that_cannot_free_it_changes_nothing_else(self) -> None:
+        with patch.object(subprocess_util, "_free_file_space", return_value=False):
+            result, taken = self._run()
+
+        self.assertGreater(taken, 3_900_000)
+        self.assertTrue(result.stdout.endswith("the result"))
+
+
 if __name__ == "__main__":
     unittest.main()

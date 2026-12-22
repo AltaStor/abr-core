@@ -24,9 +24,11 @@ from .mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASK_LOCK,
     TASKS,
+    _normalize_record,
     claim_task,
     load_queued_tasks,
     persist_task,
+    save_progress,
 )
 from .repository_failure import describe_repository_failure, repository_refused
 from .server_defaults import env_int
@@ -422,6 +424,7 @@ class TaskProcessPool:
         future.add_done_callback(self._complete_task)
 
     def _report_progress(self, task_id: str, update: dict[str, object]) -> None:
+        update = _normalize_record(update)
         with TASK_LOCK:
             stored = TASKS.get(task_id)
             if not stored:
@@ -429,23 +432,21 @@ class TaskProcessPool:
             task = dict(stored)
             cancel_requested = bool(task.get("cancel_requested"))
             task["status"] = "stopping" if cancel_requested else "running"
-            update = dict(update)
             log_entry = update.pop("log_entry", True)
             warning = update.pop("warning", None)
             log_level = str(update.pop("log_level", "") or ("warn" if warning else "info"))
             if "access_lock" in update:
                 task["access_lock"] = update.pop("access_lock") or None
             task["result"] = {**(task.get("result") if isinstance(task.get("result"), dict) else {}), **update}
-            logs = list(task.get("logs") if isinstance(task.get("logs"), list) else [])
+            logs = task.get("logs") if isinstance(task.get("logs"), list) else []
             if update.get("message") and log_entry:
-                logs.append(
-                    {
-                        "timestamp": utc_now(),
-                        "level": log_level,
-                        "component": "engine",
-                        "message": str(update.get("message")),
-                    }
-                )
+                entry = {
+                    "timestamp": utc_now(),
+                    "level": log_level,
+                    "component": "engine",
+                    "message": str(update.get("message")),
+                }
+                logs = [*logs, entry]
                 if log_level == "warn" and not isinstance(warning, dict):
                     warning = {"message": str(update.get("message"))}
             task["logs"] = logs
@@ -453,10 +454,10 @@ class TaskProcessPool:
                 task["warnings"] = [*(task.get("warnings") if isinstance(task.get("warnings"), list) else []), warning]
             task["updated_at"] = utc_now()
             TASKS[task_id] = task
-            try:
-                persist_task(task)
-            except Exception as exc:
-                logger.warning("Failed to persist progress for task '%s': %s", task_id, exc)
+        try:
+            save_progress(task_id)
+        except Exception as exc:
+            logger.warning("Failed to persist progress for task '%s': %s", task_id, exc)
         if cancel_requested:
             raise TaskStopRequested(_STOP_REQUESTED)
 
