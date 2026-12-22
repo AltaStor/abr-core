@@ -19,6 +19,7 @@ from python.srv.services import (
     config_backups,
     notification_detectors,
 )
+from python.srv.services.api_errors import ApiError
 from python.srv.services.inventory_backup import job_settings as inventory_backup_settings
 from python.srv.services.backup_copy import (
     create_copy_sessions,
@@ -40,6 +41,7 @@ from .mongo_db_wrapper import (
     HYPERVISORS,
     JOBS,
     RESOURCES_BY_HV,
+    TASK_LOCK,
     TASKS,
     catalog_records,
     persist_task,
@@ -103,6 +105,8 @@ class JobScheduler:
             time.monotonic() + env_int("BACKUPSERVER_HISTORY_PURGE_DELAY_SECONDS", minimum=0) - self._history_sweep_seconds
         )
         self._reported_clock_anomalies: dict[str, str] = {}
+        self._job_errors: dict[str, str] = {}
+        self._skipped_schedules: set[tuple[str | None, str]] = set()
 
     def start(self) -> None:
         if self._thread is not None:
@@ -254,74 +258,101 @@ class JobScheduler:
             job = dict(JOBS.get(str(listed.get("id") or "")) or {})
             if not job:
                 continue
-            if str(job.get("job_type") or "") == replication_settings.REPLICATION_JOB_TYPE:
-                self._dispatch_replication(job, now)
-                continue
-            if config_backups.is_config_backup_job(job):
-                self._dispatch_config_backup(job, now)
-                continue
-            if inventory_backup_settings.is_inventory_backup_job(job):
-                self._dispatch_inventory_backup(job, now)
-                continue
-            if not self._is_supported_backup_job(job):
-                continue
-
-            if self._has_pending_task(job, now) or chain_verify.job_verify_running(str(job["id"])):
-                continue
-
-            normalized_job = job_records.normalize_job_record(job)
-            due_slots = self._due_slots(normalized_job, job, now)
-            if not due_slots:
-                self._dispatch_due_verify(job, normalized_job, now)
-                continue
-
-            run_id = str(uuid4())
-            if normalized_job.get("job_type") == "backup-copy":
-                missing = missing_copy_sources(normalized_job)
-                if has_no_source_left(normalized_job, missing):
-                    message = no_source_left_message(normalized_job, missing)
-                    now_text = utc_now()
-                    self._record_run(
-                        job,
-                        due_slots,
-                        {
-                            "last_run_at": now_text,
-                            "last_run": {"id": run_id, "trigger": "schedule", "started_at": now_text, "session_ids": [], "error": message},
-                            "updated_at": now_text,
-                        },
-                    )
-                    logger.warning("Scheduled run of backup copy job '%s' failed: %s", job["id"], message)
-                    audit_service.record_server_start(
-                        function_id="job.start",
-                        target=audit_service.job_target(normalized_job),
-                        trigger="schedule",
-                        error={"code": "backup_copy_no_source", "message": message},
-                        details={"schedule": due_slots[0][1]},
-                    )
-                    continue
-                tasks = create_copy_sessions(
-                    normalized_job, trigger="schedule", run_id=run_id, scheduled_type=due_slots[0][1], include_idle=True
-                )
+            try:
+                self._dispatch_due_job(job, now)
+            except Exception as exc:
+                self._note_job_error(job, exc)
             else:
-                tasks = self._create_scheduled_tasks(normalized_job, scheduled_type=due_slots[0][1], run_id=run_id)
-            if not tasks:
-                self._record_run(job, due_slots, {"updated_at": utc_now()})
-                continue
+                self._note_job_error(job, None)
+        self._job_errors = {job_id: error for job_id, error in self._job_errors.items() if job_id in JOBS}
 
-            self._record_run(job, due_slots, self._run_fields(tasks, run_id, "schedule"))
-            audit_service.record_server_start(
-                function_id="job.start",
-                target=audit_service.job_target(normalized_job),
-                trigger="schedule",
-                session_ids=[task["id"] for task in tasks],
-                details={"schedule": due_slots[0][1]},
+    def _note_job_error(self, job: dict[str, Any], exc: Exception | None) -> None:
+        """Keep on the job why it could not be handled, and log it once. The other jobs go on."""
+        job_id = str(job["id"])
+        error = f"{getattr(exc, 'message', '') or exc}" or type(exc).__name__ if exc is not None else None
+        if error != self._job_errors.get(job_id):
+            if error is not None:
+                logger.error("The scheduler could not handle job '%s' (%s): %s", job.get("name"), job_id, error, exc_info=exc)
+                self._job_errors[job_id] = error
+            else:
+                logger.info("The scheduler handles job '%s' (%s) again.", job.get("name"), job_id)
+                self._job_errors.pop(job_id, None)
+        if job.get("last_scheduler_error") == error:
+            return
+        try:
+            update_job(job_id, lambda current: {**current, "last_scheduler_error": error})
+        except Exception as save_error:
+            logger.debug("Could not keep the scheduler error of job '%s': %s", job_id, save_error)
+
+    def _dispatch_due_job(self, job: dict[str, Any], now: datetime) -> None:
+        if str(job.get("job_type") or "") == replication_settings.REPLICATION_JOB_TYPE:
+            self._dispatch_replication(job, now)
+            return
+        if config_backups.is_config_backup_job(job):
+            self._dispatch_config_backup(job, now)
+            return
+        if inventory_backup_settings.is_inventory_backup_job(job):
+            self._dispatch_inventory_backup(job, now)
+            return
+        if not self._is_supported_backup_job(job):
+            return
+
+        if self._has_pending_task(job, now) or chain_verify.job_verify_running(str(job["id"])):
+            return
+
+        normalized_job = job_records.normalize_job_record(job)
+        due_slots = self._due_slots(normalized_job, job, now)
+        if not due_slots:
+            self._dispatch_due_verify(job, normalized_job, now)
+            return
+
+        run_id = str(uuid4())
+        if normalized_job.get("job_type") == "backup-copy":
+            missing = missing_copy_sources(normalized_job)
+            if has_no_source_left(normalized_job, missing):
+                message = no_source_left_message(normalized_job, missing)
+                now_text = utc_now()
+                self._record_run(
+                    job,
+                    due_slots,
+                    {
+                        "last_run_at": now_text,
+                        "last_run": {"id": run_id, "trigger": "schedule", "started_at": now_text, "session_ids": [], "error": message},
+                        "updated_at": now_text,
+                    },
+                )
+                logger.warning("Scheduled run of backup copy job '%s' failed: %s", job["id"], message)
+                audit_service.record_server_start(
+                    function_id="job.start",
+                    target=audit_service.job_target(normalized_job),
+                    trigger="schedule",
+                    error={"code": "backup_copy_no_source", "message": message},
+                    details={"schedule": due_slots[0][1]},
+                )
+                return
+            tasks = create_copy_sessions(
+                normalized_job, trigger="schedule", run_id=run_id, scheduled_type=due_slots[0][1], include_idle=True
             )
-            logger.info(
-                "Scheduled job '%s' enqueued %d task(s); last task is '%s'.",
-                job["id"],
-                len(tasks),
-                tasks[-1]["id"],
-            )
+        else:
+            tasks = self._create_scheduled_tasks(normalized_job, scheduled_type=due_slots[0][1], run_id=run_id)
+        if not tasks:
+            self._record_run(job, due_slots, {"updated_at": utc_now()})
+            return
+
+        self._record_run(job, due_slots, self._run_fields(tasks, run_id, "schedule"))
+        audit_service.record_server_start(
+            function_id="job.start",
+            target=audit_service.job_target(normalized_job),
+            trigger="schedule",
+            session_ids=[task["id"] for task in tasks],
+            details={"schedule": due_slots[0][1]},
+        )
+        logger.info(
+            "Scheduled job '%s' enqueued %d task(s); last task is '%s'.",
+            job["id"],
+            len(tasks),
+            tasks[-1]["id"],
+        )
 
     def _dispatch_due_verify(self, job: dict[str, Any], normalized_job: dict[str, Any], now: datetime) -> None:
         schedule = normalized_job.get("verify_schedule")
@@ -439,9 +470,12 @@ class JobScheduler:
             return None
         try:
             computed = self._compute_next_run_after(schedule, base)
-        except ValueError as exc:
-            logger.warning("Skipping schedule of job '%s': %s", job.get("id"), exc)
+        except (ApiError, ValueError) as exc:
+            if (job.get("id"), next_run_key) not in self._skipped_schedules:
+                self._skipped_schedules.add((job.get("id"), next_run_key))
+                logger.warning("Skipping schedule of job '%s': %s", job.get("id"), getattr(exc, "message", "") or exc)
             return None
+        self._skipped_schedules.discard((job.get("id"), next_run_key))
         self._save_next_run(job, next_run_key, computed)
         return computed
 
@@ -456,7 +490,7 @@ class JobScheduler:
         try:
             soonest = self._compute_next_run_after(schedule, now)
             latest = schedules.schedule_latest_next_run(schedule, until=now)
-        except ValueError:
+        except (ApiError, ValueError):
             return stored
         if stored <= latest:
             return stored
@@ -531,7 +565,7 @@ class JobScheduler:
             try:
                 runs = job_records._schedule_runs(schedule)
                 advanced[next_run_key] = self._compute_next_run_after(schedule, fired_at).isoformat() if runs else None
-            except ValueError:
+            except (ApiError, ValueError):
                 advanced[next_run_key] = None
         return advanced
 
@@ -684,20 +718,16 @@ class JobScheduler:
         now: datetime,
         reason: str,
     ) -> None:
-        task["status"] = "failed"
-        current_result = task.get("result")
-        result: dict[str, Any]
-        if isinstance(current_result, dict):
-            result = dict(current_result)
-        else:
-            result = {}
-        result["message"] = reason
-        result["finished_at"] = now.isoformat()
-        task["result"] = result
-        task["updated_at"] = now.isoformat()
-        persist_task(dict(task))
-        logger.warning("Marked stale task '%s' from job '%s' as failed: %s", task.get("id"), job.get("id"), reason)
-        notification_detectors.task_finished(dict(task))
+        with TASK_LOCK:
+            stored = TASKS.get(str(task.get("id") or ""))
+            if not isinstance(stored, dict) or stored.get("status") != "running":
+                return
+            result = {**(stored.get("result") if isinstance(stored.get("result"), dict) else {})}
+            result.update(message=reason, finished_at=now.isoformat())
+            failed = {**stored, "status": "failed", "result": result, "updated_at": now.isoformat()}
+            persist_task(failed)
+        logger.warning("Marked stale task '%s' from job '%s' as failed: %s", failed.get("id"), job.get("id"), reason)
+        notification_detectors.task_finished(failed)
 
     def _has_pending_task(self, job: dict[str, Any], now: datetime) -> bool:
         from python.srv.core.task_pool import task_in_flight

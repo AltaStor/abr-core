@@ -12,6 +12,7 @@ from uuid import uuid4
 from python.srv.core.mongo_db_wrapper import (
     HYPERVISORS,
     JOBS,
+    TASK_LOCK,
     TASKS,
     catalog_records,
     persist_task,
@@ -202,7 +203,8 @@ def start_due_retries(now: datetime | None = None) -> list[dict[str, Any]]:
                 continue
             retry = _retry_task(task, job)
             persist_task(retry)
-            persist_task({**task, "retried_by": retry["id"]})
+            with TASK_LOCK:
+                persist_task({**(TASKS.get(str(task.get("id") or "")) or task), "retried_by": retry["id"]})
             update_job(str(job["id"]), lambda current: _with_retry(current, retry))
             LOGGER.warning(
                 "Backup of %s in job %s failed (session %s); %s",

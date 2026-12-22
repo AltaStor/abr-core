@@ -142,7 +142,7 @@ class ConcurrentCatalogReadTests(CatalogRaceTestCase):
         self.assertNoFailures()
 
     def test_job_and_session_listings_survive_concurrent_writes(self) -> None:
-        self._run([job_records.normalized_job_records, session_records.list_sessions, point_records._backup_points_raw])
+        self._run([job_records.normalized_job_records, session_records.list_sessions, point_records.catalog_use_by_repository])
         self.assertNoFailures()
 
     def test_repository_creation_refuses_overlaps_with_409_not_500(self) -> None:

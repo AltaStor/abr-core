@@ -2,6 +2,7 @@
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 
 from datetime import datetime, timedelta, timezone
+from heapq import nlargest
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
@@ -11,9 +12,10 @@ from ..core.mongo_db_wrapper import (
     JOBS,
     REPOSITORIES,
     TASKS,
-    catalog_entries,
     catalog_records,
 )
+from ..services.engine import common, job_records, job_views, session_records
+from ..services.engine.repository_health import REPOSITORY_HEALTH
 from ._routing import FUNCTION_ID_KEY, AuditedRoute
 from .auth_guard import authorize, require_session
 
@@ -33,6 +35,7 @@ SESSION_TYPE_LABELS = {
     "file_browse": "File-level restore",
 }
 RECENT_BACKUPS_WINDOW = timedelta(hours=24)
+RECENT_SESSIONS = 4
 BYTES_PER_TB = 10**12
 
 
@@ -101,8 +104,10 @@ class DashboardSummary(BaseModel):
     active_repositories: int
     recent_backups_size_tb: float = Field(description="Stored size of the backups taken in the last 24 hours, in TB")
     recent_backups_size_bytes: int = Field(description="The same size in bytes")
-    recent_jobs: list[JobActivity]
-    problem_areas: list[AlertItem]
+    recent_jobs: list[JobActivity] = Field(description="The sessions that started last, newest first")
+    problem_areas: list[AlertItem] = Field(
+        description="Repositories that cannot be used or lack manifests, enabled jobs whose last run failed or that do not run as scheduled"
+    )
 
 
 def _compact_error_text(value) -> str | None:
@@ -162,6 +167,27 @@ def _backup_protected_vm_key(backup: dict) -> tuple[str, str] | None:
     return inventory_id, vm_text.lower()
 
 
+def _job_problems() -> list[AlertItem]:
+    """The enabled jobs whose last run failed, and those the scheduler cannot run as they are scheduled."""
+    problems: list[AlertItem] = []
+    for job in job_records.normalized_job_records():
+        if not job.get("enabled"):
+            continue
+        invalid = [str(entry["schedule"]).replace("_", " ") for entry in job_records.invalid_schedules_view(job) or []]
+        if invalid:
+            message = f"Job '{job['name']}' does not run by its {' and '.join(invalid)}, which is not valid: give it anew."
+            problems.append(AlertItem(id=f"job_{job['id']}_schedule", type="error", message=message))
+        if job.get("last_scheduler_error"):
+            message = f"Job '{job['name']}' could not be run by its schedule: {_compact_error_text(job['last_scheduler_error'])}"
+            problems.append(AlertItem(id=f"job_{job['id']}_scheduler", type="error", message=message))
+        if job_views.job_last_result(job) != "failed":
+            continue
+        run = job_views.job_run_summary(job) or {}
+        why = f" ({run['failed']} of {run['vm_count']} VMs)" if run.get("vm_count") else f": {_compact_error_text(run.get('message'))}"
+        problems.append(AlertItem(id=f"job_{job['id']}", type="error", message=f"Job '{job['name']}' failed on its last run{why}"))
+    return problems
+
+
 @router.get(
     "/summary",
     response_model=DashboardSummary,
@@ -170,8 +196,6 @@ def _backup_protected_vm_key(backup: dict) -> tuple[str, str] | None:
     description="Function `dashboard.view`: View the dashboard summary.",
 )
 def get_dashboard_summary():
-    from python.srv.services.engine import session_records
-
     total_jobs = len(JOBS)
     active_repositories = len(REPOSITORIES)
     protected_vm_keys = {
@@ -185,7 +209,7 @@ def get_dashboard_summary():
     now = datetime.now(timezone.utc)
     recent_backups_size_bytes = _recent_backups_size_bytes(now)
     recent_jobs_list = []
-    recent_tasks = catalog_records(TASKS)[-4:]
+    recent_tasks = nlargest(RECENT_SESSIONS, catalog_records(TASKS), key=common._sort_key)
 
     for idx, t in enumerate(recent_tasks):
         session = session_records.session_to_dto(t, include_logs=False)
@@ -209,18 +233,15 @@ def get_dashboard_summary():
 
     problem_areas_list = []
 
-    for repo_id, repo in catalog_entries(REPOSITORIES):
-        health = repo.get("health", "Online")
-
-        if health.lower() != "online":
-            alert_type = "error" if health.lower() == "error" else "warning"
-            problem_areas_list.append(
-                AlertItem(
-                    id=f"repo_{repo_id}",
-                    type=alert_type,
-                    message=f"Repository '{repo.get('name', repo_id)}' health is {health}.",
-                )
+    for repo_id, reason in sorted(REPOSITORY_HEALTH.problems().items()):
+        repo = REPOSITORIES.get(repo_id) or {}
+        problem_areas_list.append(
+            AlertItem(
+                id=f"repo_{repo_id}",
+                type="error",
+                message=f"Repository '{repo.get('name', repo_id)}' is unavailable: {_compact_error_text(reason)}",
             )
+        )
 
     pending_manifests: dict[str, int] = {}
     for backup in catalog_records(BACKUPS):
@@ -240,15 +261,7 @@ def get_dashboard_summary():
             )
         )
 
-    for job_id, job in catalog_entries(JOBS):
-        if job.get("last_status", "").lower() == "failed":
-            problem_areas_list.append(
-                AlertItem(
-                    id=f"job_{job_id}",
-                    type="error",
-                    message=f"Job '{job.get('name', job_id)}' failed on last run.",
-                )
-            )
+    problem_areas_list.extend(_job_problems())
 
     return DashboardSummary(
         total_jobs=total_jobs,

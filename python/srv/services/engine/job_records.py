@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfoNotFoundError
@@ -20,7 +21,7 @@ from python.srv.plugins.vcenter import disk_transport
 from python.srv.plugins.vcenter.vcenter_backup import QUIESCE_FAILURE_ACTIONS
 from python.srv.services import config_backups
 from python.srv.services.inventory_backup import job_settings as inventory_backup_settings
-from python.srv.services.api_errors import api_error
+from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.engine import (
     common,
     replication_settings,
@@ -60,6 +61,7 @@ EXECUTION_SCHEDULE_FIELDS = (
     ("active_full_schedule", "active_full_days", "active_full_next_run_at"),
     ("synthetic_full_schedule", "synthetic_full_days", "synthetic_full_next_run_at"),
 )
+INVALID_SCHEDULES = "invalid_schedules"
 DEFAULT_VERIFY_WHOLE_CHAIN_EVERY = 4
 MAX_VERIFY_WHOLE_CHAIN_EVERY = 100
 VERIFY_SETTING_KEYS = ("verify_schedule", "verify_enabled", "verify_whole_chain_every")
@@ -100,6 +102,46 @@ def _normalize_execution_schedule(
     if raw in (None, ""):
         return _schedule_from_legacy_days(legacy_days, base_schedule, created_at)
     return schedules.normalize_schedule_payload(raw)
+
+
+def _read_stored_schedule(
+    job: dict[str, Any], key: str, raw: Any, read: Callable[[Any], dict[str, Any] | None]
+) -> dict[str, Any] | None:
+    """A schedule of a stored job. One that an older version accepted and today's rules refuse does not run.
+
+    The job keeps it with the reason in invalid_schedules, where it is read again next time, until an edit replaces it."""
+    refused = job.get(INVALID_SCHEDULES) if isinstance(job.get(INVALID_SCHEDULES), dict) else {}
+    kept = refused.get(key) if isinstance(refused.get(key), dict) else {}
+    value = raw or kept.get("value")
+    job[INVALID_SCHEDULES] = {name: entry for name, entry in refused.items() if name != key}
+    try:
+        return read(value)
+    except (ApiError, TypeError, ValueError) as exc:
+        job[INVALID_SCHEDULES][key] = {"value": value, "message": str(getattr(exc, "message", "") or exc)}
+        return None
+
+
+def _stored_schedule_next_run(schedule: dict[str, Any] | None) -> str | None:
+    try:
+        return _execution_schedule_next_run(schedule)
+    except ApiError:
+        return None
+
+
+def invalid_schedules_view(job: dict[str, Any]) -> list[dict[str, Any]] | None:
+    refused = job.get(INVALID_SCHEDULES) if isinstance(job.get(INVALID_SCHEDULES), dict) else {}
+    return [{"schedule": key, "message": entry.get("message"), "value": entry.get("value")} for key, entry in refused.items()] or None
+
+
+def without_replaced_schedules(job: dict[str, Any], payload: dict[str, Any]) -> None:
+    """Drop the refused schedules of an edited job that the edit gave anew or removed."""
+    days_keys = {schedule_key: days_key for schedule_key, days_key, _next_run_key in EXECUTION_SCHEDULE_FIELDS}
+    refused = job.get(INVALID_SCHEDULES) if isinstance(job.get(INVALID_SCHEDULES), dict) else {}
+    job[INVALID_SCHEDULES] = {
+        key: entry
+        for key, entry in refused.items()
+        if key not in payload and payload.get(days_keys.get(key, "")) is None and not isinstance(job.get(key), dict)
+    }
 
 
 def stored_job_name(record: dict[str, Any]) -> str:
@@ -170,7 +212,7 @@ def normalize_job_record(record: dict[str, Any]) -> dict[str, Any]:
     raw_schedule = item.get("schedule") if isinstance(item.get("schedule"), dict) else None
     if raw_schedule is None and isinstance(metadata.get("schedule"), dict):
         raw_schedule = metadata.get("schedule")
-    item["schedule"] = schedules.normalize_schedule_payload(raw_schedule)
+    item["schedule"] = _read_stored_schedule(item, "schedule", raw_schedule, schedules.normalize_schedule_payload)
     item["schedule_summary"] = item.get("schedule_summary") or schedules._render_schedule_summary(item["schedule"])
     item["retention_days"] = int(item.get("retention_days") or metadata.get("retention_days") or 14)
     item["retention_min_fulls"] = stored_retention_min_fulls(item)
@@ -185,37 +227,35 @@ def normalize_job_record(record: dict[str, Any]) -> dict[str, Any]:
     }
     item["active_full_days"] = schedules._normalize_day_list(item.get("active_full_days") or metadata.get("active_full_days") or ())
     item["synthetic_full_days"] = schedules._normalize_day_list(item.get("synthetic_full_days") or metadata.get("synthetic_full_days") or ())
-    item["active_full_schedule"] = _normalize_execution_schedule(
-        item.get("active_full_schedule") or metadata.get("active_full_schedule"),
-        item["active_full_days"],
-        item["schedule"],
-        item.get("created_at"),
-    )
-    item["synthetic_full_schedule"] = _normalize_execution_schedule(
-        item.get("synthetic_full_schedule") or metadata.get("synthetic_full_schedule"),
-        item["synthetic_full_days"],
-        item["schedule"],
-        item.get("created_at"),
-    )
     runs = _job_is_enabled(item)
-    for schedule_key, _days_key, next_run_key in EXECUTION_SCHEDULE_FIELDS:
+    for schedule_key, days_key, next_run_key in EXECUTION_SCHEDULE_FIELDS:
+        item[schedule_key] = _read_stored_schedule(
+            item,
+            schedule_key,
+            item.get(schedule_key) or metadata.get(schedule_key),
+            lambda raw, days=item[days_key]: _normalize_execution_schedule(raw, days, item["schedule"], item.get("created_at")),
+        )
         if not runs:
             item[next_run_key] = None
         elif not item.get(next_run_key):
-            item[next_run_key] = _execution_schedule_next_run(item.get(schedule_key))
-    item["verify_schedule"] = item.get("verify_schedule") if isinstance(item.get("verify_schedule"), dict) else None
+            item[next_run_key] = _stored_schedule_next_run(item[schedule_key])
+    raw_verify = item.get("verify_schedule") if isinstance(item.get("verify_schedule"), dict) else None
+    item["verify_schedule"] = _read_stored_schedule(item, "verify_schedule", raw_verify, schedules.normalize_schedule_payload)
     item["verify_whole_chain_every"] = int(item.get("verify_whole_chain_every") or DEFAULT_VERIFY_WHOLE_CHAIN_EVERY)
     if not runs or not _schedule_runs(item["verify_schedule"]):
         item["verify_next_run_at"] = None
     elif not item.get("verify_next_run_at"):
-        item["verify_next_run_at"] = _execution_schedule_next_run(item["verify_schedule"])
+        item["verify_next_run_at"] = _stored_schedule_next_run(item["verify_schedule"])
     item["description"] = str(item.get("description") or metadata.get("description") or "")
     task_parameters = item.get("task_parameters")
     if not isinstance(task_parameters, dict):
         task_parameters = metadata.get("task_parameters") if isinstance(metadata.get("task_parameters"), dict) else {}
     item["task_parameters"] = dict(task_parameters)
     item["enabled"] = _job_is_enabled(item)
-    item["schedule_state"] = "disabled" if not item["enabled"] else "enabled" if item["schedule"] else "manual"
+    invalid = bool(item[INVALID_SCHEDULES])
+    if not invalid:
+        item.pop(INVALID_SCHEDULES)
+    item["schedule_state"] = "disabled" if not item["enabled"] else "invalid" if invalid else "enabled" if item["schedule"] else "manual"
     item["vm_count"] = len(item["vm_ids"]) or len(item["vm_names"])
     if not item["enabled"]:
         item["status"] = "disabled"

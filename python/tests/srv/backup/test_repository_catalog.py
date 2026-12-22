@@ -203,6 +203,21 @@ class JobDefinitionsTests(_Catalog):
         self.assertEqual(len(self.definitions_files()), 3)
         self.assertTrue((self.root / ".abr-catalog" / "repository.abrm").is_file())
 
+    def test_a_repository_whose_folder_is_gone_does_not_get_a_new_one(self) -> None:
+        self.catalog()
+        del REPOSITORIES["smb"], REPOSITORIES["s3"]
+        start = datetime.now(timezone.utc)
+        away = self.root.with_name("not-mounted")
+        self.root.rename(away)
+
+        self.assertEqual(
+            repository_catalog.write_due_job_definitions(start), {"repo": f"its folder {self.root} does not exist"}
+        )
+        self.assertFalse(self.root.exists())
+
+        away.rename(self.root)
+        self.assertEqual(repository_catalog.write_due_job_definitions(start + timedelta(days=1)), {"repo": None})
+
     def test_a_last_write_ahead_of_the_clock_counts_as_long_ago(self) -> None:
         self.catalog()
         del REPOSITORIES["smb"], REPOSITORIES["s3"]

@@ -132,30 +132,15 @@ def repository_supports_synthetic(repository: dict[str, Any]) -> bool:
     return is_abr_repository(repository)
 
 
-def repository_catalog_summary(repository_id: str) -> dict[str, int]:
-    chains: set[str] = set()
-    restore_points = 0
-    used_bytes = 0
-    pending_manifests = 0
-    for point in point_records.normalized_backup_points():
-        if str(point.get("repository_id") or "") != repository_id:
-            continue
-        chains.add(str(point.get("chain_id") or ""))
-        restore_points += 1
-        used_bytes += common._safe_int(point.get("size_bytes")) or 0
-        pending_manifests += bool(point.get("manifest_pending"))
-    return {
-        "backup_chains": len(chains),
-        "restore_points": restore_points,
-        "used_bytes": used_bytes,
-        "pending_manifests": pending_manifests,
-    }
+def repository_catalog_summary(repository_id: str, use: dict[str, dict[str, int]] | None = None) -> dict[str, int]:
+    counted = point_records.catalog_use_by_repository() if use is None else use
+    return dict(counted.get(repository_id) or dict.fromkeys(point_records.CATALOG_USE_FIELDS, 0))
 
 
-def _jobs_referencing_repository_id(repository_id: str) -> list[dict[str, Any]]:
+def _jobs_referencing_repository_id(repository_id: str, jobs: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     linked_jobs = [
         {"id": job["id"], "name": job["name"]}
-        for job in job_records.normalized_job_records()
+        for job in (job_records.normalized_job_records() if jobs is None else jobs)
         if str(job.get("repo_id") or "") == repository_id
         or repository_id in ((job.get("config_backup") or {}).get("repository_ids") or [])
         or repository_id in ((job.get("inventory_backup") or {}).get("repository_ids") or [])
@@ -164,7 +149,12 @@ def _jobs_referencing_repository_id(repository_id: str) -> list[dict[str, Any]]:
     return linked_jobs
 
 
-def normalize_repository_record(record: dict[str, Any]) -> dict[str, Any]:
+def normalize_repository_record(
+    record: dict[str, Any], *, use: dict[str, dict[str, int]] | None = None, jobs: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """A stored repository with its storage, its use and the jobs that name it.
+
+    A caller with many repositories reads the use of all and the jobs once, and gives them here."""
     item = common._json_clone(record)
     metadata = dict(item.get("metadata") if isinstance(item.get("metadata"), dict) else {})
     repo_type = str(item.get("type") or "").strip().lower()
@@ -215,7 +205,7 @@ def normalize_repository_record(record: dict[str, Any]) -> dict[str, Any]:
     mask_credential_fields(metadata)
     item["metadata"] = metadata
     repository_id = str(item.get("id") or "")
-    catalog = repository_catalog_summary(repository_id)
+    catalog = repository_catalog_summary(repository_id, use)
     storage: dict[str, Any] = {
         "capacity_bytes": None,
         "used_bytes": None,
@@ -298,7 +288,7 @@ def normalize_repository_record(record: dict[str, Any]) -> dict[str, Any]:
         "supports_immutability": repo_type == "s3",
     }
     item["catalog"] = catalog
-    referenced_jobs = _jobs_referencing_repository_id(repository_id)
+    referenced_jobs = _jobs_referencing_repository_id(repository_id, jobs)
     item["referenced_jobs"] = referenced_jobs
     item["jobs_count"] = len(referenced_jobs)
     item["backup_chain_count"] = int(item["catalog"].get("backup_chains") or 0)
@@ -693,7 +683,9 @@ def _share_folder_mode_problem(path: Path) -> str | None:
 
 
 def list_repository_records() -> list[dict[str, Any]]:
-    items = [normalize_repository_record(item) for item in catalog_records(REPOSITORIES)]
+    use = point_records.catalog_use_by_repository()
+    jobs = job_records.normalized_job_records()
+    items = [normalize_repository_record(item, use=use, jobs=jobs) for item in catalog_records(REPOSITORIES)]
     items.sort(key=lambda entry: (str(entry.get("name") or "").lower(), str(entry.get("id") or "")))
     return items
 

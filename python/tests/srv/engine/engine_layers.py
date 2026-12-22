@@ -15,6 +15,7 @@ ENGINE_LAYERS: tuple[tuple[str, int], ...] = (
     ("job_records", 1),
     ("point_records", 1),
     ("repository_records", 1),
+    ("repository_health", 1),
     ("encryption_keys", 1),
     ("session_records", 1),
     ("replication_session", 1),

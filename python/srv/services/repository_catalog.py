@@ -25,6 +25,7 @@ import logging
 import os
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit, urlunsplit
 
@@ -697,6 +698,11 @@ def due_repositories(now: datetime | None = None) -> list[dict[str, Any]]:
     return due
 
 
+def _missing_folder_message(repository: dict[str, Any]) -> str | None:
+    path = "" if is_s3_repository(repository) else str(repository.get("path") or "").strip()
+    return f"its folder {path} does not exist" if path and not Path(path).is_dir() else None
+
+
 def write_due_job_definitions(now: datetime | None = None) -> dict[str, str | None]:
     """Write the job definitions into every repository that is due, with its marker when it has none. Answers, by
     repository ID, why a repository did not take them, or None."""
@@ -720,8 +726,9 @@ def write_due_job_definitions(now: datetime | None = None) -> dict[str, str | No
         results: dict[str, str | None] = {}
         for repository in repositories:
             repository_id = str(repository.get("id"))
-            # A share that is not mounted would take the object into the empty folder under its mount point
-            problem = share_mount.unmounted_share_message(repository)
+            # A share or disk that is not mounted would take the object into the empty folder under its mount point,
+            # and a folder made here would make a repository that is gone look available
+            problem = share_mount.unmounted_share_message(repository) or _missing_folder_message(repository)
             if problem is None:
                 try:
                     problem = ensure_marker(repository)

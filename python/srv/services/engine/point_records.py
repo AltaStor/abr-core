@@ -23,24 +23,57 @@ _GFS_FORCED_REASONS = {"ForceFull", "ForceSynthetic"}
 
 CLOCK_SKEW_TOLERANCE = timedelta(seconds=60)
 
+CATALOG_USE_FIELDS = ("backup_chains", "restore_points", "used_bytes", "pending_manifests")
+
 
 def _chain_id_for_point(job_id: str | None, vm_id: str | None, repository_id: str | None) -> str:
     return f"backup::{job_id or '-'}::{vm_id or '-'}::{repository_id or '-'}"
 
 
-def _backup_points_raw() -> list[dict[str, Any]]:
-    return [dict(item) for item in catalog_records(BACKUPS)]
+def _own_copy(value: Any) -> Any:
+    return dict(value) if isinstance(value, dict) else list(value) if isinstance(value, list) else value
 
 
-def normalize_backup_point(record: dict[str, Any]) -> dict[str, Any]:
-    point = common._json_clone(record)
+def _point_ids(point: dict[str, Any]) -> tuple[str, str, str]:
+    """The job, the VM and the repository of a stored point, also of one an older version kept elsewhere in the record."""
     origin = point.get("origin") if isinstance(point.get("origin"), dict) else {}
     source = point.get("source") if isinstance(point.get("source"), dict) else {}
     placements = point.get("placements") if isinstance(point.get("placements"), list) else []
     placement = next((item for item in placements if isinstance(item, dict)), {})
-    job_id = str(point.get("job_id") or origin.get("job_id") or "")
-    vm_id = str(point.get("vm_id") or source.get("vm_external_id") or source.get("resource_external_id") or "")
-    repository_id = str(point.get("repository_id") or placement.get("repository_id") or "")
+    return (
+        str(point.get("job_id") or origin.get("job_id") or ""),
+        str(point.get("vm_id") or source.get("vm_external_id") or source.get("resource_external_id") or ""),
+        str(point.get("repository_id") or placement.get("repository_id") or ""),
+    )
+
+
+def catalog_use_by_repository() -> dict[str, dict[str, int]]:
+    """What the catalog holds in each repository, counted in one pass over the stored points."""
+    chains: dict[str, set[str]] = defaultdict(set)
+    use: dict[str, dict[str, int]] = defaultdict(lambda: dict.fromkeys(CATALOG_USE_FIELDS, 0))
+    for record in catalog_records(BACKUPS):
+        job_id, vm_id, repository_id = _point_ids(record)
+        entry = use[repository_id]
+        chains[repository_id].add(str(record.get("chain_id") or _chain_id_for_point(job_id, vm_id, repository_id)))
+        entry["restore_points"] += 1
+        entry["used_bytes"] += common._safe_int(record.get("size_bytes")) or 0
+        entry["pending_manifests"] += bool(record.get("manifest_pending"))
+    for repository_id, names in chains.items():
+        use[repository_id]["backup_chains"] = len(names)
+    return dict(use)
+
+
+def normalize_backup_point(record: dict[str, Any]) -> dict[str, Any]:
+    """A stored restore point in the shape of this version, with the current names of its job, inventory and repository.
+
+    The point and its blocks are the caller's to change. What lies deeper, such as an entry of the disks, belongs to
+    the catalog: it is replaced, never changed. A full copy of every point would take most of the time of a list."""
+    point = {key: _own_copy(value) for key, value in dict(record).items()}
+    origin = point.get("origin") if isinstance(point.get("origin"), dict) else {}
+    source = point.get("source") if isinstance(point.get("source"), dict) else {}
+    placements = [_own_copy(item) for item in point["placements"]] if isinstance(point.get("placements"), list) else []
+    placement = next((item for item in placements if isinstance(item, dict)), {})
+    job_id, vm_id, repository_id = _point_ids(point)
     execution_type = str(point.get("execution_type") or point.get("resolved_backup_type") or point.get("backup_mode") or "")
     if execution_type.lower() == "incremental":
         execution_type = "Incremental"
@@ -83,7 +116,7 @@ def normalize_backup_point(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def normalized_backup_points() -> list[dict[str, Any]]:
-    items = [normalize_backup_point(item) for item in _backup_points_raw()]
+    items = [normalize_backup_point(item) for item in catalog_records(BACKUPS)]
     items.sort(key=lambda item: (str(item.get("created_at") or ""), str(item.get("id") or "")))
     return items
 

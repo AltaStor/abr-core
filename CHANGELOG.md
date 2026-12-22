@@ -239,6 +239,10 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- The lists of repositories, backups and restore points and the backup tree take less of the server's time with many
+  restore points: with 4,660 points in 5 repositories the repository list went from 1.9 seconds to 0.04, the backups
+  and the restore points from 0.4 to 0.1, and the tree from 0.7 to 0.23. Every request that names a repository, such
+  as starting a job, gains as well.
 - The session list builds only the sessions of the page it returns, so a page no longer takes longer with every session
   kept: 50 of 10,000 sessions took 5 seconds of server time and take 5 ms. The queue of waiting sessions is read from
   the catalog database through an index, which the server creates at its start.
@@ -343,6 +347,24 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- While job retention, Object Lock or the hypervisor took its time after a backup, the whole server waited with it:
+  other backups and restores did not go on, could not be stopped, and no new session began, for as long as a slow S3
+  repository needed to delete old restore points. Only the finished backup's own worker and VM wait now.
+- One job with a schedule the server no longer accepts, such as a cron expression an older version stored, kept every
+  job after it from running and made the job list, the repository list and the dashboard fail. Such a schedule no
+  longer runs, `abr job list` and `abr job info` say which one it is and why, its state is `invalid`, and
+  `abr job edit` gives the job a new one. An error in one job, whatever its reason, no longer keeps the scheduler from
+  the others; `last_scheduler_error` of the job says what it was.
+- A cron schedule for 29 February was refused in most years, and a job with one that had run was started again and
+  again. Its next run is now looked for up to eight years ahead.
+- The dashboard's problem list named neither a job whose last run failed nor a repository that cannot be used, and its
+  last sessions were not always the last ones. It now names enabled jobs whose last run failed, with the number of
+  VMs, jobs that do not run as scheduled, and repositories whose folder, share or bucket is not available, checked in
+  the background so that a file server that does not answer holds no request. The last sessions are in the order of
+  their start, newest first. API: `problem_areas` and `recent_jobs` of `GET /api/v1/dashboard/summary`.
+- The folder of a local repository that was gone, as when its disk is not mounted, was made anew within a minute to
+  take the job definitions, so the repository looked available. It is left alone now, and the definitions are
+  written once it is back.
 - `abr session stop` on a session that was just about to start could be lost: the session ran on, or the server went on
   counting a stopped one as queued and held back the job's later runs until a restart. A stop now always counts, also
   for a session that follows a Proxmox VE task again after a restart, and for a backup of a Proxmox VE VM that waits

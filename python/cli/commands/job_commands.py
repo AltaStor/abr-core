@@ -55,6 +55,22 @@ def _vm_reassignment_messages(job: object) -> list[str]:
     return [str(entry.get("message")) for entry in entries if isinstance(entry, dict) and entry.get("message")]
 
 
+def _schedule_problems(job: object) -> list[str]:
+    """What keeps a job from its schedule: stored schedules the server refuses, and the scheduler's last error."""
+    if not isinstance(job, dict):
+        return []
+    entries = job.get("invalid_schedules") if isinstance(job.get("invalid_schedules"), list) else []
+    problems = [
+        f"its {str(entry.get('schedule')).replace('_', ' ')} is not valid and does not run: {entry.get('message')}. "
+        "Give it anew with abr job edit"
+        for entry in entries
+        if isinstance(entry, dict)
+    ]
+    if job.get("last_scheduler_error"):
+        problems.append(f"the scheduler could not handle it: {job['last_scheduler_error']}")
+    return problems
+
+
 def _print_job_warnings(result: object) -> None:
     warnings = result.get("warnings") if isinstance(result, dict) else None
     for warning in warnings if isinstance(warnings, list) else []:
@@ -977,7 +993,8 @@ class JobCommands:
             decorated["vm_count"] = "all"
         decorated.setdefault("schedule_state", "enabled" if isinstance(schedule, dict) and bool(schedule.get("enabled", True)) else "disabled" if isinstance(schedule, dict) else "manual")
         if not decorated.get("schedule_summary"):
-            decorated["schedule_summary"] = "Manual only"
+            refused = any(entry.get("schedule") == "schedule" for entry in decorated.get("invalid_schedules") or [])
+            decorated["schedule_summary"] = "Not valid" if refused else "Manual only"
         decorated["last_result"] = _last_run_text(
             decorated.get("last_run"), of_vms=decorated.get("job_type") not in SETTINGS_JOB_TYPES
         )
@@ -1106,6 +1123,8 @@ class JobCommands:
                     f"server's clock (!); see abr job info --name {item.get('name')!r}",
                     file=sys.stderr,
                 )
+            for problem in _schedule_problems(item):
+                print(f"Warning: job {item.get('name')!r}: {problem}", file=sys.stderr)
         return 0
 
     def info(self, args: argparse.Namespace) -> int:
@@ -1114,7 +1133,8 @@ class JobCommands:
         anomalies = _clock_anomalies(payload)
         clock_warnings = [str(anomaly.get("message") or anomaly.get("kind")) for anomaly in anomalies]
         reassignments = _vm_reassignment_messages(payload)
-        warnings = [*clock_warnings, *reassignments]
+        schedule_problems = _schedule_problems(payload)
+        warnings = [*clock_warnings, *reassignments, *(f"job {payload.get('name')!r}: {text}" for text in schedule_problems)]
         if deps.context.output == "table":
             shown: dict[str, Any] = {}
             is_replication = payload.get("job_type") == "replication"
@@ -1127,6 +1147,11 @@ class JobCommands:
                     continue
                 if key == "clock_anomalies" and clock_warnings:
                     shown["clock_warning"] = " ".join(clock_warnings)
+                elif key == "invalid_schedules":
+                    if schedule_problems:
+                        shown["schedule_warning"] = " ".join(schedule_problems)
+                elif key == "last_scheduler_error":
+                    continue
                 elif key == "vm_reassignments":
                     if reassignments:
                         shown["vm_reassignment_warning"] = " ".join(reassignments)

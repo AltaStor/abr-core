@@ -406,6 +406,7 @@ def _finish_job_edit(
 ) -> dict[str, Any]:
     common._ensure(changed, 422, "invalid_job", "job edit requires at least one editable option")
     _confirm_recovered_job(updated, payload, was_enabled)
+    job_records.without_replaced_schedules(updated, payload)
     if "vsphere_transport" in (payload.get("task_parameters") or {}) or payload.get("inventory") or payload.get("inventory_id"):
         job_create._ensure_job_transport(updated)
     updated["updated_at"] = utc_now()

@@ -812,18 +812,7 @@ def _task_snapshot_moref(task: dict[str, Any]) -> str:
 
 
 def forget_task_backup_snapshot(task_id: str) -> None:
-    record = TASKS.get(task_id)
-    if not isinstance(record, dict):
-        return
-    result = record.get("result")
-    if not isinstance(result, dict) or "backup_snapshot" not in result:
-        return
-    trimmed = dict(result)
-    trimmed.pop("backup_snapshot", None)
-    updated = dict(record)
-    updated["result"] = trimmed
-    updated["updated_at"] = utc_now()
-    persist_task(updated)
+    _forget_in_result(task_id, "backup_snapshot")
 
 
 def stranded_backup_snapshots(
@@ -862,14 +851,7 @@ def _task_backup_reference(task: dict[str, Any]) -> tuple[str, str] | None:
 
 def forget_task_backup_reference(task_id: str) -> None:
     """The reference point a session made is in the catalog with its restore point, or gone: the session lets go."""
-    record = TASKS.get(task_id)
-    if not isinstance(record, dict):
-        return
-    result = record.get("result")
-    if not isinstance(result, dict) or "backup_reference" not in result:
-        return
-    trimmed = {key: value for key, value in result.items() if key != "backup_reference"}
-    persist_task({**record, "result": trimmed, "updated_at": utc_now()})
+    _forget_in_result(task_id, "backup_reference")
 
 
 def stranded_backup_references(hypervisor_id: str, vm_id: str, exclude_task_id: str = "") -> list[tuple[str, str]]:
@@ -910,18 +892,7 @@ def left_session_data(job_id: str, exclude_task_id: str = "") -> list[tuple[str,
 
 
 def forget_left_session_data(task_id: str) -> None:
-    record = TASKS.get(task_id)
-    if not isinstance(record, dict):
-        return
-    result = record.get("result")
-    if not isinstance(result, dict) or "left_session_data" not in result:
-        return
-    trimmed = dict(result)
-    trimmed.pop("left_session_data", None)
-    updated = dict(record)
-    updated["result"] = trimmed
-    updated["updated_at"] = utc_now()
-    persist_task(updated)
+    _forget_in_result(task_id, "left_session_data")
 
 
 MANIFEST_BACKUP_NAME = "manifest"
@@ -947,6 +918,17 @@ def _update_finished_task(task_id: str, change: Any) -> None:
         change(updated)
         updated["updated_at"] = utc_now()
         persist_task(updated)
+
+
+def _forget_in_result(task_id: str, key: str) -> None:
+    """Take out of a session's result the note of something it left behind that is gone now."""
+    with TASK_LOCK:
+        record = TASKS.get(task_id)
+        result = record.get("result") if isinstance(record, dict) else None
+        if not isinstance(result, dict) or key not in result:
+            return
+        trimmed = {name: value for name, value in result.items() if name != key}
+        persist_task({**record, "result": trimmed, "updated_at": utc_now()})
 
 
 def forget_task_access_lock(task_id: str, *, released_message: str | None = None) -> None:
