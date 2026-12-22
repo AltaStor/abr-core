@@ -158,7 +158,7 @@ def create_repository_record(
     if repo_type == "s3":
         point_storage._refuse_overlapping_s3_repository(s3_config)
     else:
-        conflict = point_storage._find_overlapping_repository(path)
+        conflict = point_storage._find_overlapping_repository(path, repository_type=repo_type)
         if conflict is not None:
             raise api_error(
                 409,
@@ -415,7 +415,7 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
             _reject_storage_location_change_if_repository_has_backups(
                 record_id, original_path=original_path, new_path=new_path
             )
-            conflict = point_storage._find_overlapping_repository(new_path, exclude_id=record_id)
+            conflict = point_storage._find_overlapping_repository(new_path, repository_type=repo_type, exclude_id=record_id)
             if conflict is not None:
                 raise api_error(
                     409,

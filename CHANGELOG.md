@@ -347,6 +347,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- An NFS repository address was compared with the other repositories as a folder of the server's working
+  directory: abr repo add refused one with repository_path_overlaps when that directory lay inside a local repository,
+  and missed the same export written with the server name in capitals. An NFS address is now compared with the NFS
+  addresses of the same server only, and the unit tests no longer depend on the folder they run from.
 - While job retention, Object Lock or the hypervisor took its time after a backup, the whole server waited with it:
   other backups and restores did not go on, could not be stopped, and no new session began, for as long as a slow S3
   repository needed to delete old restore points. Only the finished backup's own worker and VM wait now.

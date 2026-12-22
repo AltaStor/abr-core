@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+import posixpath
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,14 +81,54 @@ def _repository_storage_roots(repository: dict[str, Any] | None) -> list[Path]:
     return roots
 
 
-def _find_overlapping_repository(candidate_path: str, *, exclude_id: str | None = None) -> dict[str, Any] | None:
-    try:
-        candidate = Path(candidate_path).expanduser().resolve()
-    except OSError:
+def _nfs_export(repository_type: str, path: str) -> tuple[str, tuple[str, ...]] | None:
+    if str(repository_type or "").strip().lower() != "nfs":
         return None
-    
+    server, found, export = str(path or "").partition(":")
+    if not found:
+        return None
+    export = posixpath.normpath("/" + export.strip().lstrip("/"))
+    return server.strip().lower(), tuple(part for part in export.split("/") if part)
+
+
+def _find_overlapping_repository(
+    candidate_path: str, *, repository_type: str = "local", exclude_id: str | None = None
+) -> dict[str, Any] | None:
+    export = _nfs_export(repository_type, candidate_path)
+    candidate: Path | None = None
+    if export is None:
+        try:
+            candidate = Path(candidate_path).expanduser().resolve()
+        except OSError:
+            return None
+
     for repo_id, repo in catalog_entries(REPOSITORIES):
-        if repo_id == exclude_id:
+        if repo_id == exclude_id or str(repo.get("type") or "").strip().lower() == "s3":
+            continue
+
+        other = _nfs_export(str(repo.get("type") or ""), str(repo.get("path") or ""))
+        if export is not None or other is not None:
+            if export is not None and other is not None and export[0] == other[0]:
+                shorter = min(len(export[1]), len(other[1]))
+                if export[1][:shorter] == other[1][:shorter]:
+                    return repo
+            continue
+
+        for root in _repository_storage_roots(repo):
+            if candidate == root or root in candidate.parents or candidate in root.parents:
+                return repo
+    return None
+
+    for repo_id, repo in catalog_entries(REPOSITORIES):
+        if repo_id == exclude_id or str(repo.get("type") or "").strip().lower() == "s3":
+            continue
+
+        other = _network_storage(str(repo.get("path") or ""))
+        if network is not None or other is not None:
+            if network is not None and other is not None and network[0] == other[0]:
+                shorter = min(len(network[1]), len(other[1]))
+                if network[1][:shorter] == other[1][:shorter]:
+                    return repo
             continue
 
         for root in _repository_storage_roots(repo):

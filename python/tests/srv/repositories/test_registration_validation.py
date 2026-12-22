@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 import unittest
@@ -18,6 +19,7 @@ from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import (
     common,
     object_lock,
+    point_storage,
     repository_admin,
     repository_checks,
     repository_records,
@@ -253,6 +255,54 @@ class S3OverlapTests(unittest.TestCase):
 
         self.assertEqual(error.code, "repository_path_overlaps")
         self.assertEqual(REPOSITORIES[moved["id"]]["metadata"]["s3"]["prefix"], "y")
+
+
+class NetworkAddressOverlapTests(unittest.TestCase):
+    def setUp(self) -> None:
+        REPOSITORIES.clear()
+        self.addCleanup(REPOSITORIES.clear)
+        self.root = Path(tempfile.mkdtemp(prefix="abr-overlap."))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / "local" / "work").mkdir(parents=True)
+        REPOSITORIES["local"] = {"id": "local", "name": "Local", "type": "local", "path": str(self.root / "local")}
+        REPOSITORIES["nfs"] = {"id": "nfs", "name": "Nfs", "type": "nfs", "path": "nas:/exports/archive"}
+        REPOSITORIES["s3"] = {"id": "s3", "name": "S3", "type": "s3", "path": "s3://bucket/prefix"}
+        cwd = Path.cwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.root / "local" / "work")
+
+    def _overlap(self, path: str, repository_type: str = "nfs") -> str | None:
+        return (point_storage._find_overlapping_repository(path, repository_type=repository_type) or {}).get("name")
+
+    def test_an_nfs_address_is_not_a_folder_of_the_folder_the_server_runs_in(self) -> None:
+        self.assertIsNone(self._overlap("nas2:/exports/other"))
+        created = repository_admin.create_repository_record({"name": "Archive", "type": "nfs", "address": "nas3:/exports/a"})
+
+        self.assertEqual(created["path"], "nas3:/exports/a")
+
+    def test_an_nfs_export_meets_the_same_or_a_nested_export_of_its_server(self) -> None:
+        for path in ("nas:/exports/archive", "NAS:/exports/archive/", "nas:/exports/archive/sub", "nas:/exports"):
+            with self.subTest(path=path):
+                self.assertEqual(self._overlap(path), "Nfs")
+        for path in ("nas:/exports/archive-2", "nas2:/exports/archive"):
+            with self.subTest(path=path):
+                self.assertIsNone(self._overlap(path))
+
+    def test_an_nfs_server_named_s3_does_not_meet_an_s3_repository(self) -> None:
+        self.assertIsNone(self._overlap("s3://bucket/prefix"))
+
+    def test_a_local_folder_meets_local_folders_only(self) -> None:
+        (self.root / "other" / "work").mkdir(parents=True)
+        os.chdir(self.root / "other" / "work")
+
+        self.assertEqual(self._overlap(str(self.root), "local"), "Local")
+        self.assertIsNone(self._overlap(str(self.root / "other"), "local"))
+        self.assertIsNone(self._overlap(str(self.root / "elsewhere"), "local"))
+
+    def test_a_local_path_with_a_colon_stays_a_local_path(self) -> None:
+        os.chdir(self.root / "local")
+
+        self.assertEqual(self._overlap("nas:/exports/archive", "local"), "Local")
 
 
 class BucketProvisioningTests(unittest.TestCase):
