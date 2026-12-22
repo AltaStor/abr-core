@@ -359,6 +359,12 @@ All notable changes to this project are documented in this file.
   `Retry-After` header. New settings: `ABR_LOGIN_ADDRESS_MAX_ATTEMPTS`, `ABR_LOGIN_NAME_MAX_ATTEMPTS`,
   `ABR_LOGIN_NAME_MAX_CODES` and `ABR_LOGIN_PARALLEL_CHECKS`. A server behind a reverse proxy on another machine needs
   `FORWARDED_ALLOW_IPS`. [doc/TwoFactorSignIn.md](doc/TwoFactorSignIn.md) describes the limits.
+- A stop or restart of the server did not stop its backups and restores. It waited until those whose data is moved
+  elsewhere, such as Hyper-V backups, had finished or systemd killed the server after 90 seconds, and a VMware backup
+  failed with "the data mover ended unexpectedly". The server now stops its sessions and gives them
+  `ABR_STOP_SESSIONS_SECONDS` (60) to clean up. They end as failed with "The server was stopped while this session ran",
+  so the retries of the job take a backup up again after the start. A session that follows a Proxmox VE task is left
+  alone and goes on after the start. The service needs `KillMode=mixed`.
 - While job retention, Object Lock or the hypervisor took its time after a backup, the whole server waited with it:
   other backups and restores did not go on, could not be stopped, and no new session began, for as long as a slow S3
   repository needed to delete old restore points. Only the finished backup's own worker and VM wait now.

@@ -13,6 +13,7 @@ import asyncio
 import logging
 import os
 import ssl
+import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -449,6 +450,9 @@ async def lifespan(_: FastAPI):
         raise
     finally:
         logger.info("BackupServer is shutting down. Cleaning up resources...")
+        sessions_end = time.monotonic() + env_int("ABR_STOP_SESSIONS_SECONDS")
+        if TASK_POOL:
+            TASK_POOL.ask_sessions_to_stop()
         # Reset the process-global toggle so it does not leak across app
         # instances (e.g. TestClient lifespans sharing one interpreter).
         from python.srv.services.engine import inventory_admin
@@ -474,7 +478,7 @@ async def lifespan(_: FastAPI):
             logger.exception("Could not close the open file-level restore sessions.")
         if TASK_POOL:
             logger.debug("Stopping task pool...")
-            TASK_POOL.stop(wait=True)
+            TASK_POOL.stop_with_server(sessions_end - time.monotonic())
             TASK_POOL = None
         logger.debug("Closing database connection...")
         close_database()
@@ -653,6 +657,8 @@ app.add_middleware(restore_files_api.CutTransferMiddleware)
 
 
 STARTUP_FAILURE_EXIT_STATUS = 3
+# How long a stopping server waits for the requests it is answering, before it ends its sessions.
+REQUESTS_STOP_SECONDS = 10
 
 
 def serve(config: uvicorn.Config) -> None:
@@ -696,6 +702,7 @@ if __name__ == "__main__":
         ssl_certfile=str(cert_path),
         ssl_keyfile=str(key_path),
         ssl_ciphers=resolve_tls_ciphers(),
+        timeout_graceful_shutdown=REQUESTS_STOP_SECONDS,
     )
     config.load()
     TLS_RUNTIME = TlsRuntime(cert_path=cert_path, key_path=key_path, ssl_context=config.ssl)

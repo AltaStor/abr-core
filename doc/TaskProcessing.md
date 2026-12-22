@@ -237,6 +237,25 @@ Retention can wait minutes for a slow storage, so it runs without the lock of th
 progress and can be stopped. The worker and the VM of the backup stay taken until it ends, so the next backup of that VM
 starts after retention. What retention had to say is added to the task before its notification is sent.
 
+### `stop_with_server()`
+
+A stop or restart of the server also stops the sessions that run:
+
+1. No queued task starts any more. Queued tasks stay queued and run after the next start.
+2. Each running session is asked to stop, as a user would do it, and its log says that the server is being stopped.
+3. The server waits up to `ABR_STOP_SESSIONS_SECONDS` (60) for them to clean up, such as to remove the snapshot of the VM
+   and the unfinished files in the repository.
+4. A session that ended so is `failed`, with "The server was stopped while this session ran" and the failure kind
+   `server_stopped`. It is not `stopped`, so the retries of its job take a backup up again after the next start.
+
+A session that still runs then is left as it is, and the next start ends it and cleans up after it, as after a crash. A
+session that follows a Proxmox VE task is not asked to stop: the task runs on at the node, and the next start follows it
+again.
+
+systemd must give the server more time than that before it kills it: `TimeoutStopSec` of
+`altastor-backup-server.service` is 90 seconds. With `KillMode=mixed` only the server gets the signal to stop, and not
+the disk tools it runs, which it stops itself.
+
 ## 6. Executing the Task
 
 Execution routing is handled in [task_executor.py](/path/to/backup-server/python/srv/core/task_executor.py).

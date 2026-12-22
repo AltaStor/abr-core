@@ -447,6 +447,37 @@ def stop_session(session_id: str, *, force: bool = False) -> dict[str, Any]:
         }
 
 
+# Why a session was asked to stop, when no user asked for it.
+SERVER_STOP = "server_stop"
+
+
+def stop_with_server(session_id: str) -> bool:
+    """Ask a running session to stop because the server does, and answer whether the server should wait for its end.
+
+    One that follows a Proxmox VE task is left alone: the task runs on without the server, and the next start follows
+    it again."""
+    with TASK_LOCK:
+        stored = TASKS.get(session_id)
+        if not isinstance(stored, dict):
+            return False
+        if stored.get("cancel_requested") or common._session_state(stored) in _TERMINAL_SESSION_STATES:
+            return True
+        if follows_platform_task(stored):
+            return False
+        task = {**stored, "status": "stopping", "cancel_requested": True, "cancel_reason": SERVER_STOP, "updated_at": utc_now()}
+        _append_task_log(task, level="warn", message="The server is being stopped, so the session stops too", component="session")
+        TASKS[session_id] = task
+        try:
+            persist_task(task)
+        except Exception as exc:
+            LOGGER.warning("Could not save that session %s stops with the server: %s", session_id, exc)
+        return True
+
+
+def stops_with_server(task: dict[str, Any]) -> bool:
+    return task.get("cancel_reason") == SERVER_STOP
+
+
 def save_claimed_task(task: dict[str, Any]) -> None:
     """Save what was decided for a session after the pool claimed it, and keep a stop requested in the meantime."""
     with TASK_LOCK:
