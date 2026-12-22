@@ -247,9 +247,12 @@ configuration does.
 It asks over a Unix socket, `/run/altastor-backup/console.sock`, and never over the network. Only root and the
 server's own user may open it, which the mode of the socket and its folder ensures and the server checks again for
 each connection. The command behind the menu item is `/usr/lib/altastor-backup/appliance-action` of the server
-package, with `clock-status` or `clock-confirm`. A confirmation is audited as the user `altastor (Appliance console)`,
+package, with `clock-status` or `clock-confirm`. A confirmation is audited as the user `altastor (local console)`,
 a name no user of the server can have, with the interface `console`. The check before it changes nothing and is not
 recorded.
+
+A server installed without the Appliance has the socket and the command too. Its root can confirm the clock with
+`appliance-action clock-confirm`, and the audit log shows the same name.
 
 ## Users and the last Administrator
 
@@ -298,7 +301,7 @@ was allowed, denied, or failed, from every interface. Each record holds:
 | `result` | `allowed`, `denied` or `failed` |
 | `session_id` | The backup, restore, verify or delete session the command started; `details.session_ids` lists them all when there are several |
 | `auth_session_id` | A reference to the sign-in session that made the request (not usable to sign in) |
-| `interface` | `web`, `cli`, `api`, `scheduler` for what the server started itself, or `console` for the [Appliance console](#the-appliance-console); `command` names the CLI command |
+| `interface` | `web`, `cli`, `api`, `scheduler` for what the server started itself, or `console` for the command on the host that the [Appliance console](#the-appliance-console) uses; `command` names the CLI command |
 | `status`, `error` | The HTTP status, and the error code and message when not allowed |
 | `parameters` | The request, for functions that change something |
 | `details` | For a file-level restore request, the volume and path, the search pattern, or a download's `step` (`link` or `download`), restore point, format, `paths_count` and first ten `paths`. For a user change, what changed: `{"changes": {"role": {"from": "auditor", "to": "custom-1a2b3c4d"}}, "roles": {"from": {"id", "name", "built_in"}, "to": {...}}}`; for a new user, its `role`; for a role change, `{"changes": {"name": {...}, "permissions": {"granted": [...], "revoked": [...]}}}`; for a new role, its `allowed_functions` and, for a clone, `cloned_from` |

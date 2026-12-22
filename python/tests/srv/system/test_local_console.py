@@ -119,11 +119,11 @@ class AuditTests(ConsoleCase):
         [record] = self.records
         self.assertEqual(
             (record["function_id"], record["result"], record["user"], record["interface"]),
-            ("system.clock_confirm", "allowed", "altastor (Appliance console)", "console"),
+            ("system.clock_confirm", "allowed", "altastor (local console)", "console"),
         )
         self.assertTrue(record["details"]["was_blocked"])
         self.assertIn(record["function_id"], rbac.FUNCTIONS_BY_ID)
-        self.assertEqual(clock_guard.status()["confirmed_by"], "altastor (Appliance console)")
+        self.assertEqual(clock_guard.status()["confirmed_by"], "altastor (local console)")
 
     def test_the_check_leaves_no_record(self) -> None:
         clock_guard.load()

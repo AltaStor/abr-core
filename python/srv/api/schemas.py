@@ -2923,7 +2923,7 @@ class AuditRecordDTO(_LenientModel):
     result: DocStr = Field(default=None, description="allowed, denied or failed")
     session_id: DocStr = Field(default=None, description="The session the command started, if any")
     auth_session_id: DocStr = Field(default=None, description="A reference to the sign-in session")
-    interface: DocStr = Field(default=None, description="web, cli, api, scheduler (the server itself) or console (the Appliance console)")
+    interface: DocStr = Field(default=None, description="web, cli, api, scheduler (the server itself) or console (a command on the host)")
     command: DocStr = Field(default=None, description="The CLI command, when it came from the CLI")
     client: DocStr = None
     status: DocInt = None

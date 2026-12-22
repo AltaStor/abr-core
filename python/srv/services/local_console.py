@@ -29,7 +29,7 @@ from . import audit_service, clock_guard
 LOGGER = logging.getLogger(__name__)
 
 # No user of the server can have this name, because brackets are not allowed in one.
-CONSOLE_USER = "altastor (Appliance console)"
+CONSOLE_USER = "altastor (local console)"
 CONSOLE_INTERFACE = "console"
 
 SOCKET_MODE = 0o600

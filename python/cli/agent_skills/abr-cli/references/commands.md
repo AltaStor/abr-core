@@ -177,7 +177,8 @@ Newest first. `total` is how many sessions match; `items[]`, one per session:
 Newest first. `total` is how many records match; `items[]`: `timestamp`, `user`, `role`, `function_id`, `result`
 (allowed, denied, failed), `interface` (cli, web, api, scheduler, console), `client`, `status`. Runs the server starts
 on its own, by a schedule or after another job, are there too, as user `system` with interface `scheduler`. Interface
-`console` is the console of the AltaStor Appliance. Needs `audit.view` (Administrator, Auditor).
+`console` is the command on the server's own host that confirms the clock, which the console of the AltaStor Appliance
+uses. Needs `audit.view` (Administrator, Auditor).
 
 ## Users and roles
 
