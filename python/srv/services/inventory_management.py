@@ -22,6 +22,7 @@ from python.srv.plugins.hyperv import (
 from python.srv.plugins.hyperv.hyperv import DEFAULT_WINRM_PROTOCOL, WINRM_PORTS, winrm_protocol, with_protocol
 from python.srv.plugins.pve import inventory as pve_inventory
 from python.srv.plugins.vcenter.host_cluster import EsxHostInClusterError, direct_host_refusal
+from python.srv.services.api_errors import api_error
 from python.srv.services.discovery import (
     build_hyperv_resources,
     build_pve_resources,
@@ -29,7 +30,7 @@ from python.srv.services.discovery import (
     generate_inventory_discovery,
 )
 
-LIVE_INVENTORY_TYPES = ("vsphere", "hyper-v", "proxmox-ve", "xcp-ng")
+LIVE_INVENTORY_TYPES = ("vsphere", "hyper-v", "proxmox-ve")
 SUPPORTED_INVENTORY_TYPES = (*LIVE_INVENTORY_TYPES, "mock")
 
 
@@ -47,7 +48,6 @@ INVENTORY_KIND_BY_TYPE = {
     "vsphere": "vcenter",
     "hyper-v": "hyper-v",
     "proxmox-ve": "proxmox-ve",
-    "xcp-ng": "xcp-ng",
     "mock": "mock",
 }
 INVENTORY_TYPE_BY_KIND = {value: key for key, value in INVENTORY_KIND_BY_TYPE.items()}
@@ -78,7 +78,6 @@ def default_port_for_type(inventory_type: str) -> int:
         "vsphere": 443,
         "hyper-v": 5986,
         "proxmox-ve": 8006,
-        "xcp-ng": 443,
         "mock": 0,
     }[inventory_type]
 
@@ -225,10 +224,6 @@ class PveInventoryProvider(InventoryProvider):
         return build_pve_resources(record)
 
 
-class XcpNgInventoryProvider(_StubInventoryProvider):
-    pass
-
-
 class MockInventoryProvider(_StubInventoryProvider):
     pass
 
@@ -238,7 +233,6 @@ class InventoryProviderRegistry:
         "vsphere": VsphereInventoryProvider(),
         "hyper-v": HyperVInventoryProvider(),
         "proxmox-ve": PveInventoryProvider(),
-        "xcp-ng": XcpNgInventoryProvider(),
         "mock": MockInventoryProvider(),
     }
 
@@ -247,7 +241,7 @@ class InventoryProviderRegistry:
         inventory_type = inventory_type_from_record(record)
         provider = cls._providers.get(inventory_type)
         if provider is None:
-            raise ValueError(f"Unsupported inventory type: {inventory_type}")
+            raise api_error(422, "invalid_inventory", f"Unsupported inventory type: {inventory_type}")
         return provider
 
 

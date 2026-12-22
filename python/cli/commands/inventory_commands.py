@@ -65,7 +65,7 @@ class InventoryCommands:
             formatter_class=CompactHelpFormatter,
         )
         add.add_argument("--name", required=True, help="Inventory display name")
-        add.add_argument("--type", required=True, choices=("vsphere", "hyper-v", "proxmox-ve", "xcp-ng"), help="Inventory type")
+        add.add_argument("--type", required=True, choices=("vsphere", "hyper-v", "proxmox-ve"), help="Inventory type")
         add.add_argument("--address", required=True, help="Inventory endpoint address")
         add.add_argument("--port", type=int, help="Inventory connection port")
         add.add_argument("--protocol", choices=WINRM_PROTOCOLS, help="WinRM protocol of a Hyper-V inventory (default: https)")
