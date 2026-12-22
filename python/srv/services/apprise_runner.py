@@ -12,7 +12,9 @@ whatever it started.
 
 A target's URL holds its secrets (a bot token, a workflow's signature), so it
 never goes on a command line, where any local user could read it: it is written
-to a private configuration file for the run, which is removed afterwards. Apprise
+to a private configuration file for the run, which is removed afterwards. A
+server that stops ends its runs, so their files go too, and one that starts
+removes the files a killed server left. Apprise
 is kept from loading anything else: no plugins from its plugin folders, no
 configuration from ``/etc``, no ``include``, no cache on disk, and an environment
 built from nothing. Apprise prints secrets in its debug output, so only its
@@ -21,18 +23,22 @@ warnings and errors are read, with every secret of the target masked.
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from python.srv.core.logger_conf import redact_text
-from python.srv.core.subprocess_util import run_capped
+from python.srv.core.subprocess_util import CompletedProcess, ProcessCancelled, run_capped
 
 from .notification_events import DeliveryError
 
@@ -46,6 +52,10 @@ CHECK_TIMEOUT_SECONDS = 20
 MAX_CAPTURE_BYTES = 256 * 1024
 MAX_REASON_LENGTH = 600
 MASK = "•••"
+RUN_FOLDER_PREFIX = "abr-apprise-"
+# How often a run looks whether the server stops, and how long the server then waits for the runs to end.
+STOP_POLL_SECONDS = 0.2
+STOP_SECONDS = 5
 
 _LOG_LINE = re.compile(r"^\S+ \S+ - (WARNING|ERROR|DEBUG|INFO|TRACE) - (.*)$")
 _HTTP_STATUS = re.compile(r"error=(\d{3})")
@@ -122,13 +132,93 @@ def _mask(text: str, secrets: tuple[str, ...]) -> str:
     return redact_text(text)
 
 
+_run_ended = threading.Condition()
+_runs_under_way = 0
+_server_stops = threading.Event()
+
+
+def start() -> None:
+    """Allow runs, and remove the folders that a killed server left behind."""
+    _server_stops.clear()
+    try:
+        _remove_left_folders()
+    except OSError as exc:
+        LOGGER.warning("Could not look for folders of earlier Apprise runs: %s", exc)
+
+
+def stop() -> None:
+    """End the runs under way and allow no more, as the server stops. Each run removes its folder, so this waits."""
+    with _run_ended:
+        _server_stops.set()
+        if not _run_ended.wait_for(lambda: not _runs_under_way, STOP_SECONDS):
+            LOGGER.warning("Apprise did not end in %d s. The next start of the server removes its folder", STOP_SECONDS)
+
+
+def _server_stopped(target: Target) -> DeliveryError:
+    return DeliveryError(
+        "server_stopped", f"The server was stopped before the message to {target.label} was sent", stage="send", retryable=True
+    )
+
+
+@contextmanager
+def _run_folder(target: Target) -> Iterator[str]:
+    """A private folder for one run. It is locked while the run uses it, so a server that starts leaves it alone."""
+    global _runs_under_way
+    with _run_ended:
+        if _server_stops.is_set():
+            raise _server_stopped(target)
+        _runs_under_way += 1
+    try:
+        folder = tempfile.mkdtemp(prefix=RUN_FOLDER_PREFIX)
+        try:
+            lock = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                yield folder
+            finally:
+                os.close(lock)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+    finally:
+        with _run_ended:
+            _runs_under_way -= 1
+            _run_ended.notify_all()
+
+
+def _remove_left_folders() -> None:
+    for folder in Path(tempfile.gettempdir()).glob(f"{RUN_FOLDER_PREFIX}*"):
+        try:
+            lock = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            if os.fstat(lock).st_uid != os.geteuid():
+                continue
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            shutil.rmtree(folder)
+            LOGGER.info("Removed %s, which an earlier Apprise run had left", folder)
+        except BlockingIOError:
+            continue
+        except OSError as exc:
+            LOGGER.warning("Could not remove %s, which an earlier Apprise run left: %s", folder, exc)
+        finally:
+            os.close(lock)
+
+
 def _run(target: Target, arguments: list[str], *, stdin_text: str, timeout: float) -> tuple[int, list[tuple[str, str]]]:
     """Run Apprise on `target` alone. Answers its exit code and the log lines
     worth reading, as (level, text) with the secrets masked."""
     path = program()
     if path is None:
         raise missing_error()
-    run_directory = tempfile.mkdtemp(prefix="abr-apprise-")
+    with _run_folder(target) as run_directory:
+        completed = _run_in(run_directory, path, target, arguments, stdin_text=stdin_text, timeout=timeout)
+    return completed.returncode, _log_lines(f"{completed.stdout or ''}\n{completed.stderr or ''}", target.secrets)
+
+
+def _run_in(
+    run_directory: str, path: str, target: Target, arguments: list[str], *, stdin_text: str, timeout: float
+) -> CompletedProcess:
     try:
         plugins = Path(run_directory) / "plugins"
         plugins.mkdir(mode=0o700)
@@ -145,7 +235,7 @@ def _run(target: Target, arguments: list[str], *, stdin_text: str, timeout: floa
             "--config", str(config),
             *arguments,
         ]
-        completed = run_capped(
+        return run_capped(
             command,
             timeout=timeout,
             nice=False,
@@ -154,7 +244,11 @@ def _run(target: Target, arguments: list[str], *, stdin_text: str, timeout: floa
             env=_environment(run_directory),
             cwd=run_directory,
             own_process_group=True,
+            should_cancel=_server_stops.is_set,
+            progress_poll_seconds=STOP_POLL_SECONDS,
         )
+    except ProcessCancelled as exc:
+        raise _server_stopped(target) from exc
     except subprocess.TimeoutExpired as exc:
         raise DeliveryError(
             "timed_out",
@@ -166,9 +260,6 @@ def _run(target: Target, arguments: list[str], *, stdin_text: str, timeout: floa
         raise DeliveryError(
             "apprise_not_started", f"Apprise could not be started: {exc.strerror or exc}", stage="start", retryable=False
         ) from exc
-    finally:
-        shutil.rmtree(run_directory, ignore_errors=True)
-    return completed.returncode, _log_lines(f"{completed.stdout or ''}\n{completed.stderr or ''}", target.secrets)
 
 
 def _log_lines(output: str, secrets: tuple[str, ...]) -> list[tuple[str, str]]:

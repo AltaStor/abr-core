@@ -51,6 +51,7 @@ DAMAGED_DATA = re.compile(r"crc32c mismatch|\bis corrupt\b", re.IGNORECASE)
 
 
 def damaged_chain_note(points: list[dict[str, Any]], session_id: str) -> str:
+    from python.srv.core.task_executor import cancel_requested
     from python.srv.services.api_errors import ApiError
     from python.srv.services.engine import chain_verify, point_records
 
@@ -59,11 +60,19 @@ def damaged_chain_note(points: list[dict[str, Any]], session_id: str) -> str:
     damaged: list[str] = []
     for chain_id in sorted(chain for chain in chain_ids if chain):
         try:
-            report = chain_verify.verify_backup_chain(chain_id, point_ids=point_ids, session_id=session_id, found_by="synthetic full")
+            report = chain_verify.verify_backup_chain(
+                chain_id,
+                point_ids=point_ids,
+                session_id=session_id,
+                found_by="synthetic full",
+                should_cancel=lambda: cancel_requested(session_id),
+            )
         except (ApiError, StorageToolError, OSError) as exc:
             logger.warning("Could not verify chain %s after its synthetic full read damaged data: %s", chain_id, exc)
             return f"The chain could not be verified afterwards ({exc}); check it with abr backup verify --id {chain_id}"
         damaged.extend(report["corrupt"]["damaged"])
+        if report.get("canceled") and not damaged:
+            return f"The session was stopped before the chain was verified; check it with abr backup verify --id {chain_id}"
     if not damaged:
         return "Verifying the chain afterwards found no damaged restore point"
     return (

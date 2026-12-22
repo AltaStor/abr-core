@@ -115,6 +115,7 @@ from .services.api_errors import (
     normalize_http_exception,
     validation_error_payload,
 )
+from .services.engine import chain_verify
 
 # Total worker threads in the task pool. Backups among them are further capped by
 # MAX_CONCURRENT_BACKUPS so a small, MongoDB-co-located host stays responsive.
@@ -457,6 +458,7 @@ async def lifespan(_: FastAPI):
         sessions_end = time.monotonic() + env_int("ABR_STOP_SESSIONS_SECONDS")
         if TASK_POOL:
             TASK_POOL.ask_sessions_to_stop()
+        chain_verify.RUNNING_CHECKS.ask_to_stop()
         # Reset the process-global toggle so it does not leak across app
         # instances (e.g. TestClient lifespans sharing one interpreter).
         from python.srv.services.engine import inventory_admin
@@ -485,6 +487,8 @@ async def lifespan(_: FastAPI):
             logger.debug("Stopping task pool...")
             TASK_POOL.stop_with_server(sessions_end - time.monotonic())
             TASK_POOL = None
+        chain_verify.RUNNING_CHECKS.stop_with_server(sessions_end - time.monotonic())
+        notification_service.stop_with_server()
         logger.debug("Closing database connection...")
         close_database()
         logger.info("Shutdown complete.")

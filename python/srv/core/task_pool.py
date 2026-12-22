@@ -140,20 +140,6 @@ def _keep_backup_snapshot(result: dict[str, object], previous_result: dict[str, 
         result["replica_touched"] = True
 
 
-SERVER_STOPPED = "The server was stopped while this session ran"
-SERVER_STOPPED_FAILURE = "server_stopped"
-_STOP_REQUESTED = "Session stop requested"
-
-
-def _say_server_stopped(result: dict[str, object]) -> None:
-    """Name the stop of the server as the reason, followed by what the session says of its clean-up or its error."""
-    said = str(result.get("message") or "")
-    rest = said.removeprefix(_STOP_REQUESTED)
-    result["message"] = f"{SERVER_STOPPED}{rest}" if rest != said or not said else f"{SERVER_STOPPED}: {said}"
-    if result.get("failure_kind") in (None, "runtime"):
-        result["failure_kind"] = SERVER_STOPPED_FAILURE
-
-
 _IN_FLIGHT: set[str] = set()
 _IN_FLIGHT_LOCK = threading.Lock()
 
@@ -459,7 +445,7 @@ class TaskProcessPool:
         except Exception as exc:
             logger.warning("Failed to persist progress for task '%s': %s", task_id, exc)
         if cancel_requested:
-            raise TaskStopRequested(_STOP_REQUESTED)
+            raise TaskStopRequested(session_records.STOP_REQUESTED)
 
     def _complete_task(self, future: Future[dict[str, object]]) -> None:
         try:
@@ -525,7 +511,7 @@ class TaskProcessPool:
                 if session_records.stops_with_server(task):
                     # Failed and not stopped, so that the job's retry takes it up after the next start
                     final_status = "failed"
-                    _say_server_stopped(result)
+                    session_records.say_server_stopped(result)
             finished = dict(task)
             finished["status"] = final_status
             finished["result"] = result

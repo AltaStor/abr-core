@@ -273,6 +273,14 @@ A session that still runs then is left as it is, and the next start ends it and 
 session that follows a Proxmox VE task is not asked to stop: the task runs on at the node, and the next start follows it
 again.
 
+Verifications run outside the pool, so the server asks them itself (`RUNNING_CHECKS` in `chain_verify.py`) and waits for
+them within the same time. The disk tools of a verify session end at once, the session is `failed` in the same way, and
+the verify run of a job is `stopped` and does not go on with its next VM. A check of a whole repository has no session:
+it ends without a verdict, and the repository keeps its last one.
+
+At the end the server ends the messages that Apprise is sending, so that no file with their address stays behind. They
+go out after the next start.
+
 systemd must give the server more time than that before it kills it: `TimeoutStopSec` of
 `altastor-backup-server.service` is 90 seconds. With `KillMode=mixed` only the server gets the signal to stop, and not
 the disk tools it runs, which it stops itself.

@@ -241,6 +241,12 @@ input. Apprise's debug output carries the URL and the message, so only its
 warnings, errors and the reason a connection failed are read, with every
 secret of the target masked.
 
+A server that stops ends its Apprise runs and waits until each has removed its
+folder. Such a message is tried again after the next start, at the targets that
+did not get it, and its history says `server_stopped` until then. A server that
+was killed cannot clean up, so each start removes the folders
+(`abr-apprise-*` in the temporary folder) that no running server uses.
+
 Apprise reaches the services over HTTPS (port 443) directly; there is no proxy
 setting. It checks their certificates against the system trust store.
 
@@ -322,6 +328,7 @@ The latest 50 deliveries are kept (`<platform>_notification_deliveries` in
 | `delivery_refused` | send | The service answered 4xx: a wrong bot token or access token (401, 403), a chat the bot is not in (400, 403), a webhook that was deleted (404, 410). Its reason is quoted. | no |
 | `delivery_failed` | send | The service answered 5xx, 408 or 429. | yes |
 | `timed_out` | send | Apprise did not finish within 60 seconds and was stopped. | yes |
+| `server_stopped` | send | The server was stopped before the message was sent. It is tried again after the next start. | yes |
 | `apprise_missing` | start | Apprise is not installed. | no |
 | `apprise_not_started` | start | Apprise could not be started. | no |
 | `apprise_url_refused` | start | Apprise cannot read the settings. | no |
