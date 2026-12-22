@@ -54,6 +54,8 @@ CRON_WEEKDAY_NAMES = {
 }
 TIME_PATTERN = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 CRON_PATTERN = re.compile(r"^\S+\s+\S+\s+\S+\s+\S+\s+\S+$")
+# A cron schedule for 29 February waits eight years for its next run at most, around a century year without one.
+CRON_SEARCH_DAYS = 8 * 366
 DURATION_PATTERN = re.compile(r"^(?P<value>[1-9]\d*)(?P<unit>[mhdMHD])$")
 
 
@@ -417,16 +419,13 @@ def schedule_next_run(schedule: dict[str, Any], *, after: datetime) -> datetime:
             _cron_field_values(expression.split()[4], minimum=0, maximum=6, names=CRON_WEEKDAY_NAMES),
         )
         probe = (local_after.replace(second=0, microsecond=0) + timedelta(minutes=1)).replace(fold=local_after.fold)
-        limit = probe + timedelta(days=366)
+        limit = probe + timedelta(days=CRON_SEARCH_DAYS)
         while probe <= limit:
             cron_weekday = (probe.weekday() + 1) % 7
-            if (
-                probe.minute in minute_values
-                and probe.hour in hour_values
-                and probe.day in day_values
-                and probe.month in month_values
-                and cron_weekday in weekday_values
-            ):
+            if probe.day not in day_values or probe.month not in month_values or cron_weekday not in weekday_values:
+                probe = (probe + timedelta(days=1)).replace(hour=0, minute=0, fold=local_after.fold)
+                continue
+            if probe.minute in minute_values and probe.hour in hour_values:
                 return probe.astimezone(timezone.utc)
             probe = (probe + timedelta(minutes=1)).replace(fold=local_after.fold)
         raise api_error(422, "invalid_schedule", "Unable to compute next cron run", schedule=expression)

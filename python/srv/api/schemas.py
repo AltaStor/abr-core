@@ -399,7 +399,9 @@ class JobDTO(_LenientModel):
     schedule: ScheduleDTO | DocObject = None
     schedule_summary: str | None = None
     enabled: bool = False
-    schedule_state: str | None = None
+    schedule_state: DocStr = Field(default=None, description="enabled, disabled, manual (the job has no regular schedule), or invalid when the server refuses one of its stored schedules, see invalid_schedules")
+    invalid_schedules: DocObjectArray = Field(default=None, description="Stored schedules this version of the server refuses, so they do not run: schedule (the field), message (why) and value (as it is stored). Giving or removing the schedule in an edit clears its entry")
+    last_scheduler_error: DocStr = Field(default=None, description="Why the scheduler could not handle the job at its last attempt; null once it can again")
     retention_days: int | None = None
     retention_min_fulls: int | None = None
     gfs: GfsDTO | DocObject = None

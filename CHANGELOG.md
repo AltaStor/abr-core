@@ -346,6 +346,13 @@ All notable changes to this project are documented in this file.
 - While job retention, Object Lock or the hypervisor took its time after a backup, the whole server waited with it:
   other backups and restores did not go on, could not be stopped, and no new session began, for as long as a slow S3
   repository needed to delete old restore points. Only the finished backup's own worker and VM wait now.
+- One job with a schedule the server no longer accepts, such as a cron expression an older version stored, kept every
+  job after it from running and made the job list, the repository list and the dashboard fail. Such a schedule no
+  longer runs, `abr job list` and `abr job info` say which one it is and why, its state is `invalid`, and
+  `abr job edit` gives the job a new one. An error in one job, whatever its reason, no longer keeps the scheduler from
+  the others; `last_scheduler_error` of the job says what it was.
+- A cron schedule for 29 February was refused in most years, and a job with one that had run was started again and
+  again. Its next run is now looked for up to eight years ahead.
 - `abr session stop` on a session that was just about to start could be lost: the session ran on, or the server went on
   counting a stopped one as queued and held back the job's later runs until a restart. A stop now always counts, also
   for a session that follows a Proxmox VE task again after a restart, and for a backup of a Proxmox VE VM that waits

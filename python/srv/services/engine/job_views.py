@@ -103,6 +103,8 @@ def job_to_dto(job: dict[str, Any]) -> dict[str, Any]:
         "schedule_summary": normalized.get("schedule_summary"),
         "enabled": bool(normalized.get("enabled")),
         "schedule_state": normalized.get("schedule_state"),
+        "invalid_schedules": job_records.invalid_schedules_view(normalized),
+        "last_scheduler_error": normalized.get("last_scheduler_error"),
         "retention_days": normalized.get("retention_days"),
         "retention_min_fulls": normalized.get("retention_min_fulls"),
         "gfs": normalized.get("gfs"),
