@@ -1380,7 +1380,7 @@ def cluster_guide(backup: Backup, options: Mapping[str, Any], *, failure: str = 
             text.append("Use the same copy on every node.")
         steps.append(Step("Put the cluster database back", where, text, _database_lines(backup, archive)))
     else:
-        steps += [tree_step(backup, nodes, archive), tree_reboot_step(nodes)]
+        steps += [tree_step(backup, nodes, archive), tree_reboot_step(nodes), qdevice_step(backup, nodes)]
     check = ["pvecm status", "ls /etc/pve/nodes"] if not backup.standalone else ["ls /etc/pve/nodes", "pvesm status"]
     owner = "node's" if backup.standalone else "cluster's"
     check_text = [
@@ -1416,9 +1416,10 @@ def tree_step(backup: Backup, nodes: list[NodeView], archive: str) -> Step:
     if backup.standalone:
         text.append(
             "The backup has no database copy. The new installation's database is empty: renew the certificates and "
-            "copy the files of the backup's tree into /etc/pve, all but the keys of priv/ that the installation made."
+            "copy all files of the backup's tree into /etc/pve, priv/ included: its keys belong to the certificates "
+            "beside it, and it holds the passwords and tokens of users and storages."
         )
-        lines += ["pvecm updatecerts", "cp -r --no-preserve=all /root/pve-tree/. /etc/pve/"]
+        lines += ["pvecm updatecerts", "cp -r /root/pve-tree/. /etc/pve/"]
     else:
         text.append(
             f"The backup has no database copy, so the cluster is made again: create it on {first.name}, join the other "
@@ -1428,7 +1429,7 @@ def tree_step(backup: Backup, nodes: list[NodeView], archive: str) -> Step:
         )
         lines.append(command(["pvecm", "create", backup.cluster_name or "<cluster>"]))
         lines += [f"# then on {node.name}: pvecm add {first.address or first.name}" for node in nodes[1:]]
-        lines.append("cp -r --no-preserve=all /root/pve-tree/nodes/. /etc/pve/nodes/")
+        lines.append("cp -r /root/pve-tree/nodes/. /etc/pve/nodes/")
     lines.append("rm -rf /root/pve-tree")
     return Step("Bring /etc/pve back from the file tree", first.name, text, lines)
 
@@ -1440,6 +1441,30 @@ def tree_reboot_step(nodes: list[NodeView]) -> Step:
         return Step("Reboot", nodes[0].name, [effect], ["reboot"])
     wait = "Reboot each node once every node has joined the cluster and /etc/pve holds the backup's files."
     return Step("Reboot", "every node", [wait, effect], ["reboot"])
+
+
+def qdevice_step(backup: Backup, nodes: list[NodeView]) -> Step | None:
+    """The QDevice of a cluster that was made again, which starts without one.
+
+    pvecm qdevice setup signs in to every node with SSH. The nodes know each other by the host keys copied back, which
+    are in use only from the reboot on. It refuses to run while a node has a QDevice certificate store.
+    """
+    qdevice = backup.corosync.qdevice if backup.corosync and not backup.standalone else None
+    if not qdevice:
+        return None
+    host = str(qdevice.get("host") or "<QDevice address>")
+    text = [
+        "The cluster made again has no QDevice, and its old QDevice files came back with the nodes' files. Once every "
+        "node is up, remove these files from every node, since pvecm qdevice setup refuses to run with them, and add "
+        f"the QDevice again. corosync-qnetd must run on {host}; the setup asks for root's password there when it does "
+        "not know the node's SSH key."
+    ]
+    setup = ["pvecm", "qdevice", "setup", host]
+    if len(nodes) % 2:
+        text.append("Proxmox VE sets up a QDevice for an odd number of nodes only with --force.")
+        setup.append("--force")
+    commands = ["# on every node", "rm -rf /etc/corosync/qdevice", f"# then on {nodes[0].name}", command(setup)]
+    return Step("Add the QDevice again", f"every node, then {nodes[0].name}", text, commands)
 
 
 def _target_of(path: str) -> tuple[str | None, str]:

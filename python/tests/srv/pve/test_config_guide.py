@@ -477,9 +477,47 @@ class ClusterGuideTest(unittest.TestCase):
                 titles = [step.title for step in steps]
                 tree = titles.index("Bring /etc/pve back from the file tree")
 
-                self.assertEqual(titles[tree + 1 : tree + 3], ["Reboot", check])
+                self.assertEqual(titles[tree + 1], "Reboot")
+                self.assertIn(check, titles[tree + 2 :])
                 self.assertEqual(steps[tree + 1].where, where)
                 self.assertEqual(steps[tree + 1].commands, ["reboot"])
+
+    def test_a_cluster_made_again_gets_its_qdevice_back_after_the_reboot(self) -> None:
+        # The check counts the QDevice's vote. The nodes trust each other's SSH host keys from the reboot on
+        guide = fixture.guide(fixture.two_nodes().without("cluster/config.db"), "cluster")
+        titles = [step.title for step in guide.steps]
+        number = titles.index("Add the QDevice again")
+        step, check = guide.steps[number], guide.steps[number + 1]
+
+        self.assertEqual(titles[number - 1], "Reboot")
+        self.assertEqual(step.where, "every node, then pve-a")
+        self.assertEqual(
+            [line for line in step.commands if not line.startswith("#")],
+            ["rm -rf /etc/corosync/qdevice", "pvecm qdevice setup 192.0.2.30"],
+        )
+        self.assertEqual(check.title, "Check the cluster")
+        self.assertIn("quorate with 3 votes", " ".join(check.text))
+
+    def test_an_odd_number_of_nodes_needs_force_for_the_qdevice(self) -> None:
+        backup = config_guide.Backup(fixture.two_nodes().source(), lambda path: False)
+        nodes = list(backup.nodes.values())
+
+        step = config_guide.qdevice_step(backup, [*nodes, nodes[-1]])
+
+        assert step is not None
+        self.assertEqual(step.commands[-1], "pvecm qdevice setup 192.0.2.30 --force")
+
+    def test_only_a_cluster_made_again_that_had_a_qdevice_gets_one(self) -> None:
+        without = fixture.two_nodes().without("cluster/config.db")
+        conf = fixture.COROSYNC.split("quorum {")[0] + "quorum {\n  provider: corosync_votequorum\n}\n"
+        without.content["cluster/corosync/corosync.conf"] = conf.encode()
+        for case, stored in (
+            ("no QDevice", without),
+            ("database copy", fixture.two_nodes()),
+            ("single node", fixture.solo().without("cluster/config.db")),
+        ):
+            with self.subTest(case):
+                self.assertNotIn("pvecm qdevice setup", render_text(fixture.guide(stored, "cluster")))
 
     def test_a_guide_with_the_database_copy_reboots_once(self) -> None:
         for stored in (fixture.two_nodes(), fixture.solo()):
@@ -498,6 +536,9 @@ class ClusterGuideTest(unittest.TestCase):
         tree = next(step for step in guide.steps if step.title == "Bring /etc/pve back from the file tree")
 
         self.assertIn("pvecm updatecerts", tree.commands)
+        # The keys in priv/ belong to the certificates beside it, so neither goes back without the other
+        self.assertIn("cp -r /root/pve-tree/. /etc/pve/", tree.commands)
+        self.assertIn("priv/ included", " ".join(tree.text))
         self.assertNotIn("corosync", render_text(guide).replace("corosync-qdevice", ""))
 
 

@@ -127,7 +127,9 @@ and the data holds every guest. The rules the guides keep come from rehearsals o
 
 - **Same name and address.** The cluster and AltaStor know a node by them; renaming is not covered.
 - **Keep the QDevice.** `pvecm qdevice remove` is refused while a node is offline. The node's own QDevice files and the
-  `corosync-qdevice` package bring its vote back.
+  `corosync-qdevice` package bring its vote back. Only a cluster made again from the file tree starts without one: its
+  guide removes the old QDevice files, with which `pvecm qdevice setup` refuses to run, and adds the QDevice after the
+  reboot.
 - **Host ID.** On a node with a ZFS root the new installation's root pool records its own host ID, and the old
   `/etc/hostid` put back before the first boot stops it in the initramfs, so the guide leaves the file out and imports
   the old data pools with `-f`, the old machine being off for good. On any other root file system `/etc/hostid` goes
