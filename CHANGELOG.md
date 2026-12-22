@@ -417,6 +417,12 @@ All notable changes to this project are documented in this file.
   the settings from before, and a change could overwrite what a run had just saved, such as its next start or an added
   encryption key. Both are kept now, a job disabled or deleted meanwhile stays so, and two changes of different
   settings at the same time are both saved.
+- abr repo add refused a read-only folder of mode 0755, as 26.11 kept its repository folders, as if it held no backup
+  sessions: the disk tool does not read a folder of that mode and the server cannot narrow it there. Its permissions
+  warning told to run chmod on a read-only file system and promised that the sessions could be rebuilt, restored and
+  browsed. The refusal now names the mode and the command that narrows the folder without letting the server write into
+  it; on a file system mounted read-only it tells to run it while the file system can be written, or to add a writable
+  copy.
 - Inventory backups: a node that had a file with a backslash in its name gave no part to the backup, which was then
   partial and held only the cluster's files. systemd names such files after a storage with a dash in its name, such as
   `mnt-pve-pve\x2d01.mount` for a directory storage or `zfs-import@pve\x2d02.service` for a ZFS pool. These names are

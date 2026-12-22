@@ -252,6 +252,17 @@ folder that cannot be written and holds no sessions is refused, as before, and
 a repository added writable whose folder later turns read-only fails `abr repo
 verify`.
 
+The disk tool reads a repository folder only when its group may not write into
+it and others have no access to it (0750 or stricter). A writable folder of
+another mode, such as the 0755 that 26.11 left, is narrowed by `abr repo add`;
+a folder that cannot be written keeps its mode, so its sessions cannot be
+listed and the add is refused, naming the mode and the command that narrows it
+(`chmod g=rx,o= <folder>`, after `chgrp` to the service account's group when
+the account reads the folder as another user). On a file system mounted
+read-only, run it while the file system can be written and mount it read-only
+again, or copy the repository into a folder the server can write and add the
+copy.
+
 ### What the server keeps in a repository
 
 Besides the sessions, every repository holds under `.abr-catalog`:

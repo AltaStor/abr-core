@@ -125,6 +125,32 @@ def _backup_folder_mode_problem(repository: dict[str, Any], path: Path) -> str |
     )
 
 
+BACKUP_FILE_ENDINGS = (".abri", ".abrd", ".abrm")
+
+
+def _holds_backup_files(path: Path, *, depth: int = 4, budget: int = 5000) -> bool:
+    for folder, folders, names in os.walk(path):
+        if ".abr-catalog" in folders or any(name.endswith(BACKUP_FILE_ENDINGS) for name in names):
+            return True
+        budget -= len(folders) + len(names)
+        if budget <= 0:
+            return False
+        if len(Path(folder).relative_to(path).parts) + 1 >= depth:
+            folders.clear()
+    return False
+
+
+def unreadable_read_only_folder(repository: dict[str, Any]) -> str | None:
+    if bool((repository.get("metadata") or {}).get("managed_mount")):
+        return None
+    path = Path(str(repository.get("path") or ""))
+    if not _holds_backup_files(path):
+        return None
+    return repository_records.read_only_mode_problem(
+        path, repository_records._local_path_permissions(path), group_write=group_may_write(repository)
+    )
+
+
 def _reject_insecure_local_repository_path(path: Path, *, mounted_by_server: bool = False) -> None:
     share_problem = None if mounted_by_server else repository_records._share_folder_mode_problem(path)
     if share_problem:
@@ -306,18 +332,27 @@ def _verify_local_repository(
     probe_error = _write_probe(path) if readable and writable else None
     refused = probe_error is not None and probe_error.errno in WRITE_REFUSED
     read_only = read_only_ok and readable and (not writable or refused)
+    permissions = repository_records._local_path_permissions(path)
+    mounted_by_server = bool((repository.get("metadata") or {}).get("managed_mount"))
+    unreadable = (
+        repository_records.read_only_mode_problem(path, permissions, group_write=group_may_write(repository))
+        if read_only and not mounted_by_server
+        else None
+    )
     checks.append({"name": "readable", "status": "ok" if readable else "failed"})
     checks.append(
         {"name": "writable", "status": "warning" if read_only else "ok" if writable else "failed"}
-        | ({"message": repository_records.read_only_note(path, refused=probe_error if refused else None)} if read_only else {})
+        | (
+            {"message": repository_records.read_only_note(path, refused=probe_error if refused else None)}
+            if read_only and not unreadable
+            else {}
+        )
     )
     if not readable or not (writable or read_only):
         return {"status": "error", "checks": checks, "message": f"Path is not readable and writable: {path}"}
-    permissions = repository_records._local_path_permissions(path)
     permission_warnings = repository_records._local_repository_permission_warnings(
         path, permissions, group_write=group_may_write(repository), read_only=read_only
     )
-    mounted_by_server = bool((repository.get("metadata") or {}).get("managed_mount"))
     mode_problem = (None if mounted_by_server else repository_records._share_folder_mode_problem(path)) or _backup_folder_mode_problem(repository, path)
     checks.append(
         {

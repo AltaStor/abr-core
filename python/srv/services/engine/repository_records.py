@@ -622,6 +622,47 @@ def read_only_note(path: Path, *, refused: OSError | None = None) -> str:
     )
 
 
+def _narrow_command(path: Path, *, group_write: bool = False) -> str:
+    chmod = f"chmod {'g=rwx' if group_write else 'g=rx'},o= {path}"
+    try:
+        info = path.stat()
+    except OSError:
+        return chmod
+    if info.st_uid == os.geteuid() or info.st_gid in {os.getegid(), *os.getgroups()}:
+        return chmod
+    try:
+        import grp
+
+        group = grp.getgrgid(os.getegid()).gr_name
+    except (ImportError, KeyError):
+        group = str(os.getegid())
+    return f"chgrp {group} {path} && {chmod}"
+
+
+def read_only_mode_problem(path: Path, permissions: dict[str, Any] | None, *, group_write: bool = False) -> str | None:
+    if (
+        not permissions
+        or permissions["world_writable"]
+        or not _reader_refuses_folder_mode(int(permissions["mode"], 8), group_write=group_write)
+        or _share_folder_mode_problem(path) is not None
+    ):
+        return None
+    narrow = _narrow_command(path, group_write=group_write)
+    if _mounted_read_only(path):
+        cause = "it is on a file system mounted read-only, where the server cannot narrow it"
+        step = (
+            f"Narrow it while its file system can be written ({narrow}), then mount it read-only again and add it, or "
+            "copy the repository into a folder the server can write and add the copy"
+        )
+    else:
+        cause = f"the service account ({_service_account_name()}) cannot write into it, so the server does not narrow it"
+        step = f"Narrow it: {narrow}"
+    return (
+        f"Repository path {path} has mode {permissions['mode']} {permissions['owner']}:{permissions['group']}, which "
+        f"abr-vmdk-tool refuses, so any sessions it holds cannot be listed or rebuilt, and {cause}. {step}"
+    )
+
+
 def _local_repository_permission_warnings(
     path: Path, permissions: dict[str, Any] | None, *, group_write: bool = False, read_only: bool = False
 ) -> list[str]:
@@ -635,7 +676,10 @@ def _local_repository_permission_warnings(
             f"Repository path {path} has a world-writable parent ({path.parent}): any local account "
             f"can move the repository aside and replace it. Run: chmod o-w {path.parent}"
         )
-    if (
+    unreadable = read_only_mode_problem(path, permissions, group_write=group_write) if read_only else None
+    if unreadable:
+        warnings.append(f"{unreadable}.")
+    elif (
         not permissions["world_writable"]
         and _reader_refuses_folder_mode(int(permissions["mode"], 8), group_write=group_write)
         and _share_folder_mode_problem(path) is None
@@ -646,7 +690,8 @@ def _local_repository_permission_warnings(
             f"{_tighten_mode_hint(path)}"
         )
     if permissions["readable"] and read_only:
-        warnings.append(f"{read_only_note(path)}.")
+        if not unreadable:
+            warnings.append(f"{read_only_note(path)}.")
     elif not permissions["readable"] or not permissions["writable"]:
         missing = " or ".join(
             label
