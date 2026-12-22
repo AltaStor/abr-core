@@ -13,7 +13,6 @@ from python.srv.core.mongo_db_wrapper import (
     JOBS,
     REPOSITORIES,
     RESOURCES_BY_HV,
-    catalog_records,
     persist_task,
     update_job,
 )
@@ -443,7 +442,7 @@ def start_job_record(
             "invalid_job",
             "A target repository is only used by a synthetic full",
         )
-        target_repository = common._find_by_id(catalog_records(REPOSITORIES), target_repository_id, label="Repository")
+        target_repository = common.stored_record(REPOSITORIES, target_repository_id, label="Repository")
         inventory_tree._ensure_hosts_reach_repository(job.get("inventory_id"), target_repository)
         common._ensure(
             repository_records.repository_supports_synthetic(repository_records.normalize_repository_record(target_repository)),

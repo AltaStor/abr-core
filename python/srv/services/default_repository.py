@@ -51,7 +51,7 @@ def _with_mark(record: dict[str, Any], default: bool) -> dict[str, Any]:
 def set_default_repository(record_id: str, default: bool) -> dict[str, Any]:
     """Make the repository the default (moving the mark off any other), or stop it being the default."""
     with _LOCK:
-        record = common._find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
+        record = common.stored_record(REPOSITORIES, record_id, label="Repository")
         repository_id = str(record.get("id") or record_id)
         if default:
             for other_id, other in catalog_entries(REPOSITORIES):

@@ -10,7 +10,6 @@ from python.srv.core.mongo_db_wrapper import (
     HYPERVISORS,
     JOBS,
     catalog_entries,
-    catalog_records,
     delete_job,
     update_job,
 )
@@ -448,7 +447,7 @@ def _finish_job_edit(
 
 
 def delete_job_record(job_id: str, *, delete_replica: bool = False) -> dict[str, Any]:
-    job = common._find_by_id(catalog_records(JOBS), job_id, label="Job")
+    job = common.stored_record(JOBS, job_id, label="Job")
     is_replication = str(job.get("job_type") or "") == replication_settings.REPLICATION_JOB_TYPE
     common._ensure(
         is_replication or not delete_replica,

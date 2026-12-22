@@ -375,12 +375,12 @@ def list_sessions_page(
 
 
 def get_session(session_id: str) -> dict[str, Any]:
-    task = common._find_by_id(catalog_records(TASKS), session_id, label="Session")
+    task = common.stored_record(TASKS, session_id, label="Session")
     return session_to_dto(task)
 
 
 def get_session_log(session_id: str) -> dict[str, Any]:
-    task = common._find_by_id(catalog_records(TASKS), session_id, label="Session")
+    task = common.stored_record(TASKS, session_id, label="Session")
     return {
         "id": task.get("id"),
         "logs": task.get("logs") if isinstance(task.get("logs"), list) else [],
@@ -417,7 +417,7 @@ def follows_platform_task(task: dict[str, Any]) -> bool:
 def stop_session(session_id: str, *, force: bool = False) -> dict[str, Any]:
     # Under the lock the pool claims sessions with: a session is stopped in the queue or it runs, never both
     with TASK_LOCK:
-        stored = common._find_by_id(catalog_records(TASKS), session_id, label="Session")
+        stored = common.stored_record(TASKS, session_id, label="Session")
         current_state = common._session_state(stored)
         if current_state in _TERMINAL_SESSION_STATES:
             return {

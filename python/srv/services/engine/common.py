@@ -6,11 +6,11 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from python.srv.core.mongo_db_wrapper import REPOSITORIES
-from python.srv.services.api_errors import api_error
+from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.engine.constants import SESSION_STATES
 
 ASCII_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
@@ -185,11 +185,23 @@ def _get_required(mapping: dict[str, Any], key: str) -> Any:
     return mapping[key]
 
 
+def _not_found(record_id: str, label: str) -> ApiError:
+    return api_error(404, f"{label.lower()}_not_found", f"{label} not found: {record_id}", record_id=record_id)
+
+
+def stored_record(store: Mapping[str, dict[str, Any]], record_id: str, *, label: str) -> dict[str, Any]:
+    """A record of the catalog, which keeps each record under its ID."""
+    record = store.get(str(record_id))
+    if record is None:
+        raise _not_found(record_id, label)
+    return record
+
+
 def _find_by_id(items: Iterable[dict[str, Any]], record_id: str, *, label: str) -> dict[str, Any]:
     for item in items:
         if str(item.get("id") or "") == str(record_id):
             return item
-    raise api_error(404, f"{label.lower()}_not_found", f"{label} not found: {record_id}", record_id=record_id)
+    raise _not_found(record_id, label)
 
 
 def _find_by_name(items: Iterable[dict[str, Any]], name: str, *, label: str) -> dict[str, Any]:

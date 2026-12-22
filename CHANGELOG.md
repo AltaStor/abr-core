@@ -244,6 +244,7 @@ All notable changes to this project are documented in this file.
   idle time, earlier than its last request asks for.
 - The audit log reads the answer of a request only for the functions that take the name of what they changed from it,
   so a long list is no longer decoded a second time after it was sent.
+- Looking up one job, inventory, repository or restore point by its ID no longer copies the whole list it is in.
 - An export of the catalog, which a configuration backup makes as well, no longer holds up sessions and requests: with
   10,000 sessions kept, each waited up to 1.5 seconds for the copy of the catalog and now waits a few milliseconds.
   The export itself takes half the time.

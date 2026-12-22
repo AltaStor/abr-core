@@ -317,7 +317,7 @@ def _take_new_disk(repository: dict[str, Any]) -> list[str]:
 
 
 def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    record = common._find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
+    record = common.stored_record(REPOSITORIES, record_id, label="Repository")
     from python.srv.services import repository_mounts
     from python.srv.services.repository_shares import refuse_managed_share_edit
 
@@ -532,7 +532,7 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
 
 
 def verify_repository(record_id: str) -> dict[str, Any]:
-    repository = common._find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
+    repository = common.stored_record(REPOSITORIES, record_id, label="Repository")
     failure = mount_if_managed(repository)
     narrowed = None
     if failure:
@@ -574,7 +574,7 @@ def verify_repository(record_id: str) -> dict[str, Any]:
 
 
 def rescan_repository(record_id: str) -> dict[str, Any]:
-    repository = common._find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
+    repository = common.stored_record(REPOSITORIES, record_id, label="Repository")
     point_storage._ensure_share_mounted(repository)
     narrowed = repository_checks.narrow_repository_folder(repository)
     warnings = [narrowed] if narrowed else []
@@ -624,7 +624,7 @@ def rescan_repository(record_id: str) -> dict[str, Any]:
 
 
 def remove_repository_record(record_id: str) -> dict[str, Any]:
-    repository = common._find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
+    repository = common.stored_record(REPOSITORIES, record_id, label="Repository")
     linked_jobs = repository_records._jobs_referencing_repository_id(record_id)
     if linked_jobs:
         raise api_error(409, "repository_in_use", "Repository cannot be removed while jobs still reference it", jobs=linked_jobs)

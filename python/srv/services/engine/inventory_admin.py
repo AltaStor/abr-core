@@ -826,7 +826,7 @@ def rescan_inventory(record_id: str) -> dict[str, Any]:
 
 
 def remove_inventory_record(record_id: str) -> dict[str, Any]:
-    inventory = common._find_by_id(catalog_records(HYPERVISORS), record_id, label="Inventory")
+    inventory = common.stored_record(HYPERVISORS, record_id, label="Inventory")
     refs = inventory_references(record_id)
     if refs["jobs"] or refs["tasks"]:
         raise api_error(

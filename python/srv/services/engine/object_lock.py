@@ -11,7 +11,6 @@ from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     JOBS,
     REPOSITORIES,
-    catalog_records,
     persist_backup,
 )
 from python.srv.core.s3_diagnosis import (
@@ -576,7 +575,7 @@ def _applied_period_text(applied_days: set[int], config: dict[str, Any]) -> str:
 
 
 def _apply_immutability_to_existing_backups(record_id: str) -> dict[str, Any]:
-    repository = common._find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
+    repository = common.stored_record(REPOSITORIES, record_id, label="Repository")
     _assert_repository_supports_immutability(repository)
     config = normalize_immutability_config(extract_s3_config(repository).get("immutability"))
     common._ensure(
@@ -702,7 +701,7 @@ def test_s3_immutability(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def verify_repository_immutability(record_id: str) -> dict[str, Any]:
-    repository = common._find_by_id(catalog_records(REPOSITORIES), record_id, label="Repository")
+    repository = common.stored_record(REPOSITORIES, record_id, label="Repository")
     _assert_repository_supports_immutability(repository)
     config = extract_s3_config(repository)
     result = validate_s3_immutability_config(config)

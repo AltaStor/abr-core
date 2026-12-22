@@ -207,7 +207,7 @@ def _point_repository_holds_immutable_backups(point: dict[str, Any]) -> bool:
     if not repository_id:
         return False
     try:
-        repository = common._find_by_id(catalog_records(REPOSITORIES), repository_id, label="Repository")
+        repository = common.stored_record(REPOSITORIES, repository_id, label="Repository")
     except ApiError:
         return False
     if not is_s3_repository(repository):
