@@ -492,7 +492,9 @@ def run_job_verify(job_id: str, *, trigger: str = "schedule") -> dict[str, Any] 
         _VERIFY_RUNS.add(job_id)
     try:
         with CATALOG_LOCK:
-            fresh = dict(JOBS.get(job_id) or job)
+            stored = JOBS.get(job_id)
+            common._ensure(isinstance(stored, dict), 404, "job_not_found", f"Job not found: {job_id}", record_id=job_id)
+            fresh = dict(stored)
             run_number = int(fresh.get("verify_runs") or 0) + 1
             every = int(fresh.get("verify_whole_chain_every") or DEFAULT_VERIFY_WHOLE_CHAIN_EVERY)
             run = {

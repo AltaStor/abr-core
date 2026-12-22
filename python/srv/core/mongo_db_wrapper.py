@@ -431,6 +431,19 @@ def persist_job(record: dict[str, Any]) -> None:
         JOBS[record["id"]] = normalized
 
 
+def update_job(job_id: str, change: Callable[[dict[str, Any]], dict[str, Any] | None]) -> dict[str, Any] | None:
+    """Save what change makes of the job as it is stored now, so that an edit and a run that end together both stay.
+
+    Answers the saved job, or None when change answered None or the job is gone: a late save must not bring it back."""
+    with CATALOG_LOCK:
+        stored = JOBS.get(job_id)
+        changed = change(dict(stored)) if isinstance(stored, dict) else None
+        if changed is None:
+            return None
+        persist_job(changed)
+        return JOBS[job_id]
+
+
 def delete_job(job_id: str) -> bool:
     with CATALOG_LOCK:
         db = get_database()

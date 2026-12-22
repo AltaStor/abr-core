@@ -10,7 +10,6 @@ from python.srv.core import job_scheduler
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import (
-    job_records,
     job_start,
     point_records,
     restore_start,
@@ -70,7 +69,6 @@ class ManualStartOnASyntheticDayTests(unittest.TestCase):
             patch.object(restore_start, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)),
             patch.object(job_start, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)),
             patch.object(session_records, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)),
-            patch.object(job_records, "_persist_canonical_job", side_effect=lambda job: job),
         ):
             target.start()
             self.addCleanup(target.stop)

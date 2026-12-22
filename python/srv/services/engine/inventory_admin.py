@@ -13,11 +13,13 @@ from python.srv.core.mongo_db_wrapper import (
     JOBS,
     RESOURCES_BY_HV,
     TASKS,
+    catalog_entries,
     catalog_records,
     delete_hypervisor,
     persist_hypervisor,
     replace_resources_for_hypervisor,
     update_hypervisor_fields,
+    update_job,
 )
 from python.srv.core.utils import utc_now
 from python.srv.plugins.hyperv.hyperv import (
@@ -668,25 +670,22 @@ def _reconcile_jobs_after_vm_identity_change(
     if not replaced:
         return
     reassigned_at = utc_now()
-    for job in catalog_records(JOBS):
-        if str(job.get("inventory_id") or job.get("hypervisor_id") or "") != inventory_id:
-            continue
-        if replication_settings.is_replication_job(job):
-            continue
+
+    def moved(job: dict[str, Any]) -> dict[str, Any] | None:
         vm_ids = job.get("vm_ids")
-        if not isinstance(vm_ids, list) or not vm_ids:
-            continue
+        if not isinstance(vm_ids, list):
+            return None
         entries = [
             {"vm_name": replaced[str(vm_id)][1], "previous_vm_id": str(vm_id), "vm_id": replaced[str(vm_id)][0], "reassigned_at": reassigned_at}
             for vm_id in vm_ids
             if str(vm_id) in replaced
         ]
         if not entries:
-            continue
+            return None
         for entry in entries:
             LOGGER.warning("Job %r: %s", job.get("name") or job.get("id"), _vm_reassignment_message(entry))
         kept = [entry for entry in job.get("vm_reassignments") or [] if isinstance(entry, dict)]
-        job_records._persist_canonical_job(
+        return job_records.normalize_job_record(
             {
                 **job,
                 "vm_ids": [replaced[str(vm_id)][0] if str(vm_id) in replaced else vm_id for vm_id in vm_ids],
@@ -694,6 +693,12 @@ def _reconcile_jobs_after_vm_identity_change(
                 "updated_at": utc_now(),
             }
         )
+
+    for job_id, job in catalog_entries(JOBS):
+        if str(job.get("inventory_id") or job.get("hypervisor_id") or "") != inventory_id:
+            continue
+        if not replication_settings.is_replication_job(job):
+            update_job(job_id, moved)
 
 
 def _job_vm_reassignments(job: dict[str, Any]) -> list[dict[str, Any]]:

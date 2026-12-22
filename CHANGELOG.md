@@ -350,6 +350,10 @@ All notable changes to this project are documented in this file.
 - A session that was being stopped when the server ended stayed `stopping` for good, and its job was not started again.
   The next start ends it as `stopped` and removes what it left in the repository and on the VM. One whose Proxmox VE
   task still runs ends that task first.
+- A change to a job made while a run of it started, by its schedule, by hand or as a retry, could be overwritten with
+  the settings from before, and a change could overwrite what a run had just saved, such as its next start or an added
+  encryption key. Both are kept now, a job disabled or deleted meanwhile stays so, and two changes of different
+  settings at the same time are both saved.
 - Hyper-V: a generation 2 guest that boots through an entry of its UEFI variables naming a loader file, such as a
   Debian guest from the installer (`\EFI\debian\shimx64.efi`), did not boot after a restore as a new VM or as a
   replica when it had no fallback loader `\EFI\BOOT\BOOTX64.EFI`, and the session said nothing. The session now warns

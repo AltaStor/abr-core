@@ -15,6 +15,7 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     catalog_records,
     persist_task,
+    update_job,
 )
 from python.srv.core.utils import utc_now
 from python.srv.plugins.vcenter import disk_transport
@@ -537,7 +538,6 @@ def start_job_record(
                 )
                 sessions.append(session)
                 requires_task_id = session["id"]
-    schedule = job.get("schedule")
     # A manual "Run now"/"Run full backup" must push next_incremental_run_at forward the
     # same way the scheduler does after its own dispatch (_dispatch_due_jobs
     # in job_scheduler.py) — otherwise a job whose scheduled time has already
@@ -545,22 +545,22 @@ def start_job_record(
     # now-past next_incremental_run_at, and the scheduler's next poll (every 5s) sees it
     # as still due and fires it again right behind the manual run, which
     # looks like the job running twice.
-    next_incremental_run_at = (
-        schedules.schedule_next_run(schedule, after=server_time._now_utc()).isoformat()
-        if isinstance(schedule, dict) and bool(schedule.get("enabled", True))
-        else job.get("next_incremental_run_at")
-    )
-    persisted = job_records._persist_canonical_job(
-        {
-            **job,
-            "last_run_at": utc_now(),
-            "last_session_id": sessions[-1]["id"] if sessions else None,
-            "last_run": job_records.job_run_record(run_id, trigger="manual", started_at=run_started_at, session_ids=[s["id"] for s in sessions]),
-            "next_incremental_run_at": next_incremental_run_at,
-            "updated_at": utc_now(),
-        }
-    )
+    run = {
+        "last_run_at": utc_now(),
+        "last_session_id": sessions[-1]["id"] if sessions else None,
+        "last_run": job_records.job_run_record(run_id, trigger="manual", started_at=run_started_at, session_ids=[s["id"] for s in sessions]),
+        "updated_at": utc_now(),
+    }
+
+    def record_run(stored: dict[str, Any]) -> dict[str, Any]:
+        current = {**job_records.normalize_job_record(stored), **run}
+        if job_records._schedule_runs(current.get("schedule")):
+            next_run = schedules.schedule_next_run(current["schedule"], after=server_time._now_utc())
+            current["next_incremental_run_at"] = next_run.isoformat()
+        return job_records.normalize_job_record(current)
+
+    update_job(str(job["id"]), record_run)
     return {
-        "job": {"id": persisted["id"], "name": persisted["name"], "job_type": persisted["job_type"]},
+        "job": {"id": job["id"], "name": job["name"], "job_type": job["job_type"]},
         "items": sessions,
     }

@@ -12,6 +12,7 @@ from python.srv.core.mongo_db_wrapper import (
     catalog_entries,
     catalog_records,
     delete_job,
+    update_job,
 )
 from python.srv.core.utils import utc_now
 from python.srv.services import backup_retries, catalog_events, config_backups
@@ -45,6 +46,9 @@ from python.srv.services.engine.job_records import (
     EXECUTION_SCHEDULE_FIELDS,
     VERIFY_SETTING_KEYS,
 )
+
+# Blocks of settings that also hold what runs and other requests save, such as earlier encryption keys and last results.
+SETTINGS_A_RUN_ADDS_TO = frozenset({"task_parameters", "config_backup", "inventory_backup"})
 
 
 def _retune_weekly_schedule(schedule: Any, days: list[str]) -> dict[str, Any] | None:
@@ -183,8 +187,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
             "its repositories, its password and the number of backups to keep",
         )
         changed = config_backups.apply_config_backup_settings(updated, payload, creating=False) or changed
-        with CATALOG_LOCK:
-            return _finish_job_edit(updated, payload, changed, was_enabled)
+        return _finish_job_edit(current, updated, payload, changed, was_enabled)
     if updated["job_type"] == inventory_backup_settings.JOB_TYPE:
         from python.srv.services.inventory_backup import job as inventory_backup_job
 
@@ -203,8 +206,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         settings_changed, new_recovery_key = inventory_backup_job.apply_inventory_backup_settings(
             updated, payload, creating=False
         )
-        with CATALOG_LOCK:
-            answer = _finish_job_edit(updated, payload, settings_changed or changed, was_enabled)
+        answer = _finish_job_edit(current, updated, payload, settings_changed or changed, was_enabled)
         if new_recovery_key:
             # Shown once: nothing keeps it but the administrator
             answer["new_recovery_key"] = new_recovery_key
@@ -253,7 +255,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         changed = replication_settings.apply_replication_settings(updated, payload, creating=False) or changed
         with CATALOG_LOCK:
             replication_settings.keep_run_state(updated)
-            return _finish_job_edit(updated, payload, changed, was_enabled)
+            return _finish_job_edit(current, updated, payload, changed, was_enabled)
     backup_only = [key for key in ("inventory", "inventory_id") if payload.get(key) is not None]
     common._ensure(
         updated["job_type"] == "backup" or not backup_only,
@@ -299,7 +301,7 @@ def edit_job_record(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     if _touches_full_backup_policy(payload):
         job_records._ensure_full_backup_schedule(updated)
     job_create._ensure_job_guest_consistency(updated, payload.get("task_parameters"), current.get("task_parameters"))
-    edited = _finish_job_edit(updated, payload, changed, was_enabled)
+    edited = _finish_job_edit(current, updated, payload, changed, was_enabled)
     return {**edited, "warnings": vm_warnings} if vm_warnings else edited
 
 
@@ -387,7 +389,21 @@ def _confirm_recovered_job(updated: dict[str, Any], payload: dict[str, Any], was
     updated["recovered"] = recovered
 
 
-def _finish_job_edit(updated: dict[str, Any], payload: dict[str, Any], changed: bool, was_enabled: bool) -> dict[str, Any]:
+def _with_edit(stored: dict[str, Any], before: dict[str, Any], edited: dict[str, Any]) -> dict[str, Any]:
+    """The stored record with what turned before into edited, and with everything else as it is stored now."""
+    result = dict(stored)
+    for key in before.keys() | edited.keys():
+        if key not in edited:
+            result.pop(key, None)
+        elif key not in before or edited[key] != before[key]:
+            nested = key in SETTINGS_A_RUN_ADDS_TO and all(isinstance(record.get(key), dict) for record in (stored, before, edited))
+            result[key] = _with_edit(stored[key], before[key], edited[key]) if nested else edited[key]
+    return result
+
+
+def _finish_job_edit(
+    current: dict[str, Any], updated: dict[str, Any], payload: dict[str, Any], changed: bool, was_enabled: bool
+) -> dict[str, Any]:
     common._ensure(changed, 422, "invalid_job", "job edit requires at least one editable option")
     _confirm_recovered_job(updated, payload, was_enabled)
     if "vsphere_transport" in (payload.get("task_parameters") or {}) or payload.get("inventory") or payload.get("inventory_id"):
@@ -417,7 +433,13 @@ def _finish_job_edit(updated: dict[str, Any], payload: dict[str, Any], changed: 
             updated[next_run_key] = job_records._execution_schedule_next_run(updated.get(schedule_key))
         updated["next_incremental_run_at"] = job_records._execution_schedule_next_run(updated.get("schedule"))
         updated["verify_next_run_at"] = job_records._execution_schedule_next_run(updated.get("verify_schedule"))
-    saved = job_records._persist_canonical_job(updated)
+    before = common._json_clone(current)
+    saved = update_job(
+        str(updated["id"]),
+        lambda stored: job_records.normalize_job_record(_with_edit(job_records.normalize_job_record(stored), before, updated)),
+    )
+    if saved is None:
+        raise api_error(404, "job_not_found", f"Job {updated.get('name')} was removed while it was being edited", record_id=updated["id"])
     if payload.get("vms") is not None:
         # A VM taken out of a Hyper-V job keeps the reference point of its last backup, which no job needs now.
         catalog_events.protection_changed(str(saved.get("inventory_id") or ""))
