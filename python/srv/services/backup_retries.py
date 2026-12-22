@@ -107,18 +107,35 @@ def _finished_at(task: dict[str, Any]) -> datetime | None:
     return _parse(result.get("finished_at") or task.get("finished_at") or task.get("updated_at"))
 
 
-def _superseded(task: dict[str, Any]) -> bool:
+def _job_and_vm(task: dict[str, Any]) -> tuple[str, str]:
+    return str(task.get("job_id") or ""), str(task.get("resource_external_id") or "")
+
+
+def _newest_backups() -> dict[tuple[str, str], str]:
+    """When the newest backup of each VM in each job was created."""
+    newest: dict[tuple[str, str], str] = {}
+    for task in catalog_records(TASKS):
+        if task.get("task_type") == "backup":
+            key, created = _job_and_vm(task), str(task.get("created_at") or "")
+            if created > newest.get(key, ""):
+                newest[key] = created
+    return newest
+
+
+def _superseded(task: dict[str, Any], newest: dict[tuple[str, str], str] | None = None) -> bool:
     created = str(task.get("created_at") or "")
+    if newest is not None:
+        return newest.get(_job_and_vm(task), "") > created
     return any(
-        str(other.get("job_id") or "") == str(task.get("job_id") or "")
-        and str(other.get("resource_external_id") or "") == str(task.get("resource_external_id") or "")
+        _job_and_vm(other) == _job_and_vm(task)
         and str(other.get("task_type") or "") == "backup"
         and str(other.get("created_at") or "") > created
         for other in catalog_records(TASKS)
     )
 
 
-def retry_due_at(task: dict[str, Any]) -> datetime | None:
+def retry_due_at(task: dict[str, Any], newest: dict[tuple[str, str], str] | None = None) -> datetime | None:
+    """When the failed backup is tried again, or None. Who asks for many gives the newest backups, found only once."""
     job = _backup_job_of(task)
     if job is None or str(task.get("status") or "") != "failed" or task.get("retried_by"):
         return None
@@ -128,7 +145,7 @@ def retry_due_at(task: dict[str, Any]) -> datetime | None:
     if attempt_of(task) > count:
         return None
     finished = _finished_at(task)
-    if finished is None or _superseded(task):
+    if finished is None or _superseded(task, newest):
         return None
     return finished + timedelta(minutes=interval)
 
@@ -194,8 +211,9 @@ def start_due_retries(now: datetime | None = None) -> list[dict[str, Any]]:
     moment = now or datetime.now(timezone.utc)
     started: list[dict[str, Any]] = []
     with _LOCK:
+        newest = _newest_backups()
         for task in catalog_records(TASKS):
-            due = retry_due_at(task)
+            due = retry_due_at(task, newest)
             if due is None or due > moment:
                 continue
             job = _backup_job_of(task)
@@ -213,5 +231,6 @@ def start_due_retries(now: datetime | None = None) -> list[dict[str, Any]]:
                 task.get("id"),
                 retry["logs"][0]["message"],
             )
+            newest[_job_and_vm(retry)] = str(retry["created_at"])
             started.append(retry)
     return started

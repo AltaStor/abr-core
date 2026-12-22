@@ -35,6 +35,7 @@ from python.srv.services.engine import (
     replication_session,
     replication_settings,
     schedules,
+    session_records,
 )
 
 from .mongo_db_wrapper import (
@@ -106,6 +107,8 @@ class JobScheduler:
         )
         self._reported_clock_anomalies: dict[str, str] = {}
         self._job_errors: dict[str, str] = {}
+        # The open sessions of each job, as the pass found them
+        self._open_sessions: dict[str, list[dict[str, Any]]] = {}
         self._skipped_schedules: set[tuple[str | None, str]] = set()
 
     def start(self) -> None:
@@ -253,6 +256,7 @@ class JobScheduler:
         now = datetime.fromisoformat(utc_now())
         jobs = sorted(catalog_records(JOBS), key=lambda item: str(item.get("created_at", "")))
         self._report_clock_anomalies(jobs)
+        self._open_sessions = session_records.open_sessions_by_job()
         for listed in jobs:
             # Starting the jobs before this one takes time, in which it may have been edited or removed
             job = dict(JOBS.get(str(listed.get("id") or "")) or {})
@@ -302,6 +306,8 @@ class JobScheduler:
 
         normalized_job = job_records.normalize_job_record(job)
         due_slots = self._due_slots(normalized_job, job, now)
+        if due_slots and self._started_meanwhile(job, now):
+            return
         if not due_slots:
             self._dispatch_due_verify(job, normalized_job, now)
             return
@@ -393,7 +399,7 @@ class JobScheduler:
         if self._has_pending_task(job, now):
             return
         due_slots = self._due_slots(normalized_job, job, now) if self._schedule_can_fire(normalized_job.get("schedule")) else []
-        if not due_slots and request is None:
+        if (not due_slots and request is None) or self._started_meanwhile(job, now):
             return
         run_id = str(uuid4())
         trigger = "schedule" if due_slots else str(request.get("trigger") or "pending")
@@ -425,7 +431,7 @@ class JobScheduler:
         if not self._schedule_can_fire(normalized_job.get("schedule")):
             return
         due_slots = self._due_slots(normalized_job, job, now)
-        if not due_slots:
+        if not due_slots or self._started_meanwhile(job, now):
             return
         run_id = str(uuid4())
         task = create_session(normalized_job, trigger="schedule", run_id=run_id)
@@ -729,14 +735,20 @@ class JobScheduler:
         logger.warning("Marked stale task '%s' from job '%s' as failed: %s", failed.get("id"), job.get("id"), reason)
         notification_detectors.task_finished(failed)
 
+    def _started_meanwhile(self, job: dict[str, Any], now: datetime) -> bool:
+        """Whether a job that is due now has got a session since the pass looked at all of them."""
+        self._open_sessions = session_records.open_sessions_by_job()
+        return self._has_pending_task(job, now)
+
     def _has_pending_task(self, job: dict[str, Any], now: datetime) -> bool:
         from python.srv.core.task_pool import task_in_flight
 
-        job_id = str(job["id"])
+        found = self._open_sessions.get(str(job["id"]))
+        if not found:
+            return False
         running_timeout_seconds = self._resolve_running_task_timeout_seconds(job)
-        for task in catalog_records(TASKS):
-            if task.get("job_id") != job_id:
-                continue
+        for listed in found:
+            task = TASKS.get(str(listed.get("id") or "")) or {}
             status = task.get("status")
             if status == "queued":
                 return True

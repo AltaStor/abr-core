@@ -54,9 +54,48 @@ exits with code 5 (`UNAUTHORIZED`) and says why.
 - Anything else is invalid (`invalid_totp_code`), and an unknown or used
   recovery code too (`invalid_recovery_code`).
 
-Every refused code counts towards the same lockout as a wrong password
-(`ABR_LOGIN_MAX_ATTEMPTS`, `ABR_LOGIN_LOCKOUT_SECONDS`). With the defaults,
-someone who already has the password gets 1,440 guesses a day.
+A refused code counts towards the limits below, as a wrong password does.
+
+## Limits on wrong passwords and codes
+
+After too many failed attempts the server refuses more of them for a while,
+before it looks at the password. Each failed attempt counts for:
+
+| What is counted | Failed attempts allowed | Setting |
+| --- | --- | --- |
+| One user name from one address | 5 in 5 minutes | `ABR_LOGIN_MAX_ATTEMPTS`, `ABR_LOGIN_LOCKOUT_SECONDS` |
+| One address, whatever the user names | 20 an hour | `ABR_LOGIN_ADDRESS_MAX_ATTEMPTS` |
+| Wrong passwords for one user name, whatever the addresses | 100 an hour | `ABR_LOGIN_NAME_MAX_ATTEMPTS` |
+| Wrong codes for one user name, whatever the addresses | 20 an hour | `ABR_LOGIN_NAME_MAX_CODES` |
+
+The last one means that someone who already has the password gets at most 480
+guesses of a code a day.
+
+- The answer is `429` with the code `too_many_attempts` and a `Retry-After`
+  header: "Too many failed attempts for this user name from this address. Try
+  again in 5 minutes." The server's log names the user name and the address when
+  a limit is reached.
+- Wrong attempts from one address do not keep the user out at another one,
+  until the 100 for the user name are used up.
+- On the server itself only the first limit applies, so an administrator can
+  always sign in there, with `abr auth login` in a shell of the appliance.
+- A successful sign-in clears the failed attempts of that user name from that
+  address, and no others.
+- The password asked for in the settings, to change it or to set up two-factor
+  sign-in, counts the same way.
+- The server checks few passwords at a time, half as many as it has CPU cores
+  (`ABR_LOGIN_PARALLEL_CHECKS`). A few more sign-ins wait up to a second, and
+  others are refused with "Too many sign-ins at the same time", so that a flood
+  of them does not take the server's time from everything else.
+- The counts are kept in memory: a restart of the server clears them.
+
+Users who share an address, such as those behind one NAT gateway, share its 20
+attempts. A client is known by the address its connection comes from. Behind a
+reverse proxy on another machine that is the proxy, for all of them: set
+`FORWARDED_ALLOW_IPS` to the proxy's address in the environment of the server,
+so that the server takes the client's address from the proxy's
+`X-Forwarded-For` header. A proxy on the server itself needs no setting, but it
+must send that header: without it every client counts as the server itself.
 
 ## While it is on
 

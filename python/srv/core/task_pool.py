@@ -11,7 +11,7 @@ from typing import Any
 
 from pymongo.errors import ConnectionFailure
 
-from python.srv.services.engine import replication_session
+from python.srv.services.engine import replication_session, session_records
 
 from ..db import db_manager
 from ..services import backup_copy, backup_retries, notification_detectors
@@ -138,6 +138,20 @@ def _keep_backup_snapshot(result: dict[str, object], previous_result: dict[str, 
         result["replica_touched"] = True
 
 
+SERVER_STOPPED = "The server was stopped while this session ran"
+SERVER_STOPPED_FAILURE = "server_stopped"
+_STOP_REQUESTED = "Session stop requested"
+
+
+def _say_server_stopped(result: dict[str, object]) -> None:
+    """Name the stop of the server as the reason, followed by what the session says of its clean-up or its error."""
+    said = str(result.get("message") or "")
+    rest = said.removeprefix(_STOP_REQUESTED)
+    result["message"] = f"{SERVER_STOPPED}{rest}" if rest != said or not said else f"{SERVER_STOPPED}: {said}"
+    if result.get("failure_kind") in (None, "runtime"):
+        result["failure_kind"] = SERVER_STOPPED_FAILURE
+
+
 _IN_FLIGHT: set[str] = set()
 _IN_FLIGHT_LOCK = threading.Lock()
 
@@ -177,6 +191,7 @@ class TaskProcessPool:
         # future -> host of a backup whose data mover runs on that host, counted per host.
         self._backup_hosts: dict[Future[dict[str, object]], tuple[str, str]] = {}
         self._futures_lock = threading.Lock()
+        self._session_ended = threading.Condition(self._futures_lock)
         self._stop_event = threading.Event()
         self._poller: threading.Thread | None = None
         self._catalog_outage_reported = False
@@ -210,12 +225,49 @@ class TaskProcessPool:
             return
         self._submit_claimed_task(claimed)
 
-    def stop(self, wait: bool = True) -> None:
-        logger.info("Stopping TaskProcessPool (wait=%s)...", wait)
+    def ask_sessions_to_stop(self) -> set[str]:
+        """Start no more sessions and ask the running ones to stop, as the server does. Answers those to wait for."""
+        self._stop_event.set()
+        with self._futures_lock:
+            running = {task_id for task_id, _type, _vm_key in self._futures.values()}
+        return {task_id for task_id in running if session_records.stop_with_server(task_id)}
+
+    def stop_with_server(self, seconds: float) -> set[str]:
+        """Stop the running sessions and wait up to these seconds for their clean-up, such as the removal of the
+        backup snapshot. Answers the sessions still running then: the next start of the server ends them, or follows
+        their Proxmox VE task again."""
+        deadline = time.monotonic() + seconds
+        self._join_poller()
+        while awaited := self.ask_sessions_to_stop():
+            with self._session_ended:
+                left = {task_id for task_id, _type, _vm_key in self._futures.values()}
+                remaining = deadline - time.monotonic()
+                if not awaited & left or remaining <= 0:
+                    break
+                self._session_ended.wait(min(remaining, 1.0))
+        with self._futures_lock:
+            left = {task_id for task_id, _type, _vm_key in self._futures.values()}
+        if self._executor is not None:
+            self._executor.shutdown(wait=not left, cancel_futures=True)
+            self._executor = None
+        if left:
+            logger.warning(
+                "The server stops with %d session(s) still running, which its next start takes up: %s",
+                len(left), ", ".join(sorted(left)),
+            )
+        logger.info("TaskProcessPool stopped.")
+        return left
+
+    def _join_poller(self) -> None:
         self._stop_event.set()
         if self._poller is not None:
             self._poller.join(timeout=max(self._poll_interval_seconds * 2, 1.0))
             self._poller = None
+
+    def stop(self, wait: bool = True) -> None:
+        """Start no more sessions, and wait until the running ones have ended by themselves."""
+        logger.info("Stopping TaskProcessPool (wait=%s)...", wait)
+        self._join_poller()
         if self._executor is None:
             return
         self._executor.shutdown(wait=wait, cancel_futures=not wait)
@@ -266,7 +318,7 @@ class TaskProcessPool:
             logger.debug("Found %d queued task(s). Attempting to dispatch...", len(queued_tasks))
 
         for queued_task in queued_tasks:
-            if available_slots <= 0:
+            if available_slots <= 0 or self._stop_event.is_set():
                 break
             task_id = queued_task.get("id")
             if not isinstance(task_id, str):
@@ -371,9 +423,10 @@ class TaskProcessPool:
 
     def _report_progress(self, task_id: str, update: dict[str, object]) -> None:
         with TASK_LOCK:
-            task = TASKS.get(task_id)
-            if not task:
+            stored = TASKS.get(task_id)
+            if not stored:
                 return
+            task = dict(stored)
             cancel_requested = bool(task.get("cancel_requested"))
             task["status"] = "stopping" if cancel_requested else "running"
             update = dict(update)
@@ -382,12 +435,8 @@ class TaskProcessPool:
             log_level = str(update.pop("log_level", "") or ("warn" if warning else "info"))
             if "access_lock" in update:
                 task["access_lock"] = update.pop("access_lock") or None
-            current_result = task.get("result")
-            if not isinstance(current_result, dict):
-                current_result = {}
-            current_result.update(update)
-            task["result"] = current_result
-            logs = task.get("logs") if isinstance(task.get("logs"), list) else []
+            task["result"] = {**(task.get("result") if isinstance(task.get("result"), dict) else {}), **update}
+            logs = list(task.get("logs") if isinstance(task.get("logs"), list) else [])
             if update.get("message") and log_entry:
                 logs.append(
                     {
@@ -398,21 +447,18 @@ class TaskProcessPool:
                     }
                 )
                 if log_level == "warn" and not isinstance(warning, dict):
-                    warnings = task.get("warnings") if isinstance(task.get("warnings"), list) else []
-                    warnings.append({"message": str(update.get("message"))})
-                    task["warnings"] = warnings
+                    warning = {"message": str(update.get("message"))}
             task["logs"] = logs
             if isinstance(warning, dict):
-                warnings = task.get("warnings") if isinstance(task.get("warnings"), list) else []
-                warnings.append(warning)
-                task["warnings"] = warnings
+                task["warnings"] = [*(task.get("warnings") if isinstance(task.get("warnings"), list) else []), warning]
             task["updated_at"] = utc_now()
+            TASKS[task_id] = task
             try:
-                persist_task(dict(task))
+                persist_task(task)
             except Exception as exc:
                 logger.warning("Failed to persist progress for task '%s': %s", task_id, exc)
         if cancel_requested:
-            raise TaskStopRequested("Session stop requested")
+            raise TaskStopRequested(_STOP_REQUESTED)
 
     def _complete_task(self, future: Future[dict[str, object]]) -> None:
         try:
@@ -421,6 +467,7 @@ class TaskProcessPool:
             with self._futures_lock:
                 entry = self._futures.pop(future, None)
                 self._backup_hosts.pop(future, None)
+                self._session_ended.notify_all()
             if entry is not None:
                 with _IN_FLIGHT_LOCK:
                     _IN_FLIGHT.discard(entry[0])
@@ -439,17 +486,19 @@ class TaskProcessPool:
         except Exception as exc:
             logger.exception("Task '%s' crashed with an unhandled exception: %s", task_id, exc)
             with TASK_LOCK:
-                task = TASKS.get(task_id)
-                if not task:
+                stored = TASKS.get(task_id)
+                if not stored:
                     return
+                task = dict(stored)
                 previous_result = task.get("result") if isinstance(task.get("result"), dict) else {}
                 task["status"] = "failed"
                 task["result"] = {"message": str(exc), "finished_at": utc_now(), "progress": previous_result.get("progress")}
                 _keep_backup_snapshot(task["result"], previous_result)
                 _keep_unfinished_run_facts(task["result"], previous_result, task)
                 task["updated_at"] = utc_now()
+                TASKS[task_id] = task
                 try:
-                    persist_task(dict(task))
+                    persist_task(task)
                 except Exception as persist_exc:
                     logger.error(
                         "Failed to persist crash outcome for task '%s': %s",
@@ -472,6 +521,10 @@ class TaskProcessPool:
             _keep_backup_snapshot(result, previous_result)
             if final_status != "completed":
                 _keep_unfinished_run_facts(result, previous_result, task)
+                if session_records.stops_with_server(task):
+                    # Failed and not stopped, so that the job's retry takes it up after the next start
+                    final_status = "failed"
+                    _say_server_stopped(result)
             finished = dict(task)
             finished["status"] = final_status
             finished["result"] = result

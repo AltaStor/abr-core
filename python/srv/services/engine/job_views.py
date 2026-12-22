@@ -56,9 +56,12 @@ def _job_transport_view(job: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def job_to_dto(job: dict[str, Any]) -> dict[str, Any]:
+def job_to_dto(job: dict[str, Any], *, open_sessions: dict[str, list[dict[str, Any]]] | None = None) -> dict[str, Any]:
+    """The job as the API shows it. A list of jobs gives the open sessions of all jobs, to look for them only once."""
     normalized = job_records.normalize_job_record(job)
-    active_sessions = session_records._active_sessions_for_job(str(normalized["id"]))
+    if open_sessions is None:
+        open_sessions = session_records.open_sessions_by_job()
+    active_sessions = session_records.active_sessions_view(open_sessions.get(str(normalized["id"]), []))
     task_parameters = normalized.get("task_parameters") if isinstance(normalized.get("task_parameters"), dict) else {}
     compression_level = task_parameters.get("compression_level")
     if compression_level is None:
@@ -256,4 +259,5 @@ def job_clock_anomalies(job: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def list_jobs() -> list[dict[str, Any]]:
-    return [job_to_dto(job) for job in job_records.normalized_job_records()]
+    open_sessions = session_records.open_sessions_by_job()
+    return [job_to_dto(job, open_sessions=open_sessions) for job in job_records.normalized_job_records()]

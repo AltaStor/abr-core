@@ -1216,6 +1216,8 @@ def _queue_again(record: dict[str, Any]) -> None:
     updated = dict(record)
     updated["status"] = "queued"
     updated["updated_at"] = utc_now()
+    if session_records.stops_with_server(record):
+        updated.update(cancel_requested=False, cancel_reason=None)
     run = (updated.get("result") or {}).get("pve_run") or {}
     restore = str(record.get("task_type") or "") == "restore"
     kind = "restore" if restore else "vzdump"
@@ -1248,7 +1250,8 @@ INTERRUPTED_DISCARDED = f"{INTERRUPTED}; {OUTPUT_DISCARDED}"
 
 
 def _was_being_stopped(task: dict[str, Any]) -> bool:
-    return str(task.get("status") or "") == "stopping"
+    """Whether a user had asked to stop the session. One that stopped with the server counts as interrupted."""
+    return str(task.get("status") or "") == "stopping" and not session_records.stops_with_server(task)
 
 
 def _interrupted(task: dict[str, Any]) -> str:

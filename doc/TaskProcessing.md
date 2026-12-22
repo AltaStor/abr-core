@@ -114,6 +114,14 @@ Without claiming, two workers might accidentally pick the same task.
 A stop of a session takes the same lock as `claim_task()`, so a session is either stopped in the queue or it runs and is
 asked to stop, never both.
 
+### Records are replaced, not changed
+
+A record that is stored in memory is never changed in place. Whoever changes a task makes a new record from the stored
+one and stores it, and holds `TASK_LOCK` in the meantime.
+
+So a record somebody holds stays as it was, and can be read without a lock. The export of the catalog relies on it: it
+takes the records as they are at one moment, without copying them, and writes the archive while sessions go on.
+
 ## 4. MongoDB Support
 
 If MongoDB is enabled, the lower-level database logic is in [db_manager.py](/path/to/backup-server/python/srv/db/db_manager.py).
@@ -236,6 +244,25 @@ This closes the task lifecycle.
 Retention can wait minutes for a slow storage, so it runs without the lock of the tasks: other tasks go on, report their
 progress and can be stopped. The worker and the VM of the backup stay taken until it ends, so the next backup of that VM
 starts after retention. What retention had to say is added to the task before its notification is sent.
+
+### `stop_with_server()`
+
+A stop or restart of the server also stops the sessions that run:
+
+1. No queued task starts any more. Queued tasks stay queued and run after the next start.
+2. Each running session is asked to stop, as a user would do it, and its log says that the server is being stopped.
+3. The server waits up to `ABR_STOP_SESSIONS_SECONDS` (60) for them to clean up, such as to remove the snapshot of the VM
+   and the unfinished files in the repository.
+4. A session that ended so is `failed`, with "The server was stopped while this session ran" and the failure kind
+   `server_stopped`. It is not `stopped`, so the retries of its job take a backup up again after the next start.
+
+A session that still runs then is left as it is, and the next start ends it and cleans up after it, as after a crash. A
+session that follows a Proxmox VE task is not asked to stop: the task runs on at the node, and the next start follows it
+again.
+
+systemd must give the server more time than that before it kills it: `TimeoutStopSec` of
+`altastor-backup-server.service` is 90 seconds. With `KillMode=mixed` only the server gets the signal to stop, and not
+the disk tools it runs, which it stops itself.
 
 ## 6. Executing the Task
 

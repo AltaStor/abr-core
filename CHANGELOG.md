@@ -239,6 +239,12 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- An export of the catalog, which a configuration backup makes as well, no longer holds up sessions and requests: with
+  10,000 sessions kept, each waited up to 1.5 seconds for the copy of the catalog and now waits a few milliseconds.
+  The export itself takes half the time.
+- The scheduler, the retries of failed backups and the job list look through the kept sessions once and not once for
+  each job or failed session: with 10,000 sessions a pass of the scheduler takes 6 ms instead of 42, the retries 11 ms
+  instead of 87 and the job list 8 ms instead of 60.
 - The lists of repositories, backups and restore points and the backup tree take less of the server's time with many
   restore points: with 4,660 points in 5 repositories the repository list went from 1.9 seconds to 0.04, the backups
   and the restore points from 0.4 to 0.1, and the tree from 0.7 to 0.23. Every request that names a repository, such
@@ -351,6 +357,20 @@ All notable changes to this project are documented in this file.
   directory: abr repo add refused one with repository_path_overlaps when that directory lay inside a local repository,
   and missed the same export written with the server name in capitals. An NFS address is now compared with the NFS
   addresses of the same server only, and the unit tests no longer depend on the folder they run from.
+- Anybody who reaches the server could lock a user out with five wrong passwords, try passwords for many user names
+  without a limit, and take the processor time from every other request by sending sign-ins at the same time, which also
+  let more than five attempts through. Failed attempts are now counted for the user name together with the client's
+  address, for the address, and for the user name, with second-factor codes counted apart, and few passwords are checked
+  at a time. On the server itself only the first limit applies. The refusal says how long to wait, also in a
+  `Retry-After` header. New settings: `ABR_LOGIN_ADDRESS_MAX_ATTEMPTS`, `ABR_LOGIN_NAME_MAX_ATTEMPTS`,
+  `ABR_LOGIN_NAME_MAX_CODES` and `ABR_LOGIN_PARALLEL_CHECKS`. A server behind a reverse proxy on another machine needs
+  `FORWARDED_ALLOW_IPS`. [doc/TwoFactorSignIn.md](doc/TwoFactorSignIn.md) describes the limits.
+- A stop or restart of the server did not stop its backups and restores. It waited until those whose data is moved
+  elsewhere, such as Hyper-V backups, had finished or systemd killed the server after 90 seconds, and a VMware backup
+  failed with "the data mover ended unexpectedly". The server now stops its sessions and gives them
+  `ABR_STOP_SESSIONS_SECONDS` (60) to clean up. They end as failed with "The server was stopped while this session ran",
+  so the retries of the job take a backup up again after the start. A session that follows a Proxmox VE task is left
+  alone and goes on after the start. The service needs `KillMode=mixed`.
 - While job retention, Object Lock or the hypervisor took its time after a backup, the whole server waited with it:
   other backups and restores did not go on, could not be stopped, and no new session began, for as long as a slow S3
   repository needed to delete old restore points. Only the finished backup's own worker and VM wait now.

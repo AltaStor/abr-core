@@ -39,16 +39,25 @@ STOPPED_BEFORE_START_MESSAGE = "Stopped before execution started"
 _TERMINAL_SESSION_STATES = {"completed", "failed", "stopped", "canceled"}
 
 
-def _active_sessions_for_job(job_id: str) -> list[dict[str, Any]]:
-    sessions = []
+_OPEN_SESSION_STATES = {"queued", "running", "stopping"}
+
+
+def open_sessions_by_job() -> dict[str, list[dict[str, Any]]]:
+    """The records of the queued and running sessions by the ID of their job, found in one pass over the history."""
+    found: dict[str, list[dict[str, Any]]] = {}
     for task in catalog_records(TASKS):
-        if str(task.get("job_id") or "") != job_id:
-            continue
-        state = common._session_state(task)
-        if state in {"queued", "running", "stopping"}:
-            sessions.append({"id": task.get("id"), "state": state})
-    sessions.sort(key=lambda item: (str(item.get("state") or ""), str(item.get("id") or "")))
-    return sessions
+        if task.get("status") not in _TERMINAL_SESSION_STATES and common._session_state(task) in _OPEN_SESSION_STATES:
+            found.setdefault(str(task.get("job_id") or ""), []).append(task)
+    return found
+
+
+def active_sessions_view(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    sessions = [{"id": task.get("id"), "state": common._session_state(task)} for task in tasks]
+    return sorted(sessions, key=lambda item: (str(item["state"]), str(item["id"] or "")))
+
+
+def _active_sessions_for_job(job_id: str) -> list[dict[str, Any]]:
+    return active_sessions_view(open_sessions_by_job().get(job_id, []))
 
 
 def _append_task_log(task: dict[str, Any], *, level: str, message: str, component: str = "engine", **extra: Any) -> None:
@@ -60,8 +69,7 @@ def _append_task_log(task: dict[str, Any], *, level: str, message: str, componen
         "message": message,
     }
     entry.update(extra)
-    logs.append(entry)
-    task["logs"] = logs
+    task["logs"] = [*logs, entry]
 
 
 def _session_vm_names(task: dict[str, Any]) -> tuple[str | None, str | None]:
@@ -447,6 +455,37 @@ def stop_session(session_id: str, *, force: bool = False) -> dict[str, Any]:
         }
 
 
+# Why a session was asked to stop, when no user asked for it.
+SERVER_STOP = "server_stop"
+
+
+def stop_with_server(session_id: str) -> bool:
+    """Ask a running session to stop because the server does, and answer whether the server should wait for its end.
+
+    One that follows a Proxmox VE task is left alone: the task runs on without the server, and the next start follows
+    it again."""
+    with TASK_LOCK:
+        stored = TASKS.get(session_id)
+        if not isinstance(stored, dict):
+            return False
+        if stored.get("cancel_requested") or common._session_state(stored) in _TERMINAL_SESSION_STATES:
+            return True
+        if follows_platform_task(stored):
+            return False
+        task = {**stored, "status": "stopping", "cancel_requested": True, "cancel_reason": SERVER_STOP, "updated_at": utc_now()}
+        _append_task_log(task, level="warn", message="The server is being stopped, so the session stops too", component="session")
+        TASKS[session_id] = task
+        try:
+            persist_task(task)
+        except Exception as exc:
+            LOGGER.warning("Could not save that session %s stops with the server: %s", session_id, exc)
+        return True
+
+
+def stops_with_server(task: dict[str, Any]) -> bool:
+    return task.get("cancel_reason") == SERVER_STOP
+
+
 def save_claimed_task(task: dict[str, Any]) -> None:
     """Save what was decided for a session after the pool claimed it, and keep a stop requested in the meantime."""
     with TASK_LOCK:
@@ -461,20 +500,20 @@ def save_claimed_task(task: dict[str, Any]) -> None:
 
 def _update_session_result(task_id: str, update: dict[str, Any], *, status: str | None = None) -> None:
     with TASK_LOCK:
-        task = TASKS.get(task_id)
-        if not task:
+        stored = TASKS.get(task_id)
+        if not stored:
             return
+        task = dict(stored)
         if status is not None:
             task["status"] = status
         fields = dict(update)
         as_log_entry = bool(fields.pop("log_entry", True))
-        current_result = task.get("result") if isinstance(task.get("result"), dict) else {}
-        current_result.update(fields)
-        task["result"] = current_result
+        task["result"] = {**(task.get("result") if isinstance(task.get("result"), dict) else {}), **fields}
         if as_log_entry and fields.get("message"):
             _append_task_log(task, level="info", message=str(fields["message"]), component="engine")
         task["updated_at"] = utc_now()
+        TASKS[task_id] = task
         try:
-            persist_task(dict(task))
+            persist_task(task)
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("Failed to persist verify session progress for '%s': %s", task_id, exc)

@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 from python.srv.services import auth_service
 
-from ._routing import build_router, register
+from ._routing import build_router, client_address, register
 from .auth_guard import require_session
 from .schemas import (
     ExtendSessionResult,
@@ -79,6 +79,7 @@ def login(payload: LoginRequest, request: Request) -> LoginResult:
         duration_seconds=payload.duration_seconds,
         totp_code=payload.totp_code,
         recovery_code=payload.recovery_code,
+        client_address=client_address(request),
     )
 
 
@@ -87,9 +88,15 @@ def logout(session: dict = Depends(require_session)) -> LogoutResult:
     return {"status": "ok"}
 
 
-def change_password(payload: ChangePasswordRequest, session: dict = Depends(require_session)) -> UserResult:
+def change_password(
+    payload: ChangePasswordRequest, request: Request, session: dict = Depends(require_session)
+) -> UserResult:
     return auth_service.change_password(
-        session["user_id"], payload.current_password, payload.new_password, keep_token=session["token"]
+        session["user_id"],
+        payload.current_password,
+        payload.new_password,
+        keep_token=session["token"],
+        client_address=client_address(request),
     )
 
 
@@ -101,12 +108,18 @@ def touch_session(session: dict = Depends(require_session)) -> ExtendSessionResu
     return auth_service.touch_session(session["token"])
 
 
-def start_totp_setup(payload: ReauthenticationRequest, session: dict = Depends(require_session)) -> TotpSetupResult:
+def start_totp_setup(
+    payload: ReauthenticationRequest, request: Request, session: dict = Depends(require_session)
+) -> TotpSetupResult:
     """A new secret for the caller's authenticator app, as a QR code and as text: to turn two-factor sign-in on, or
     to set it up again while it is on, which also takes a code or a recovery code. Sign-in does not change until
     POST /auth/totp/enable has seen a code made from the new secret."""
     return auth_service.start_totp_setup(
-        session["user_id"], payload.password, totp_code=payload.totp_code, recovery_code=payload.recovery_code
+        session["user_id"],
+        payload.password,
+        totp_code=payload.totp_code,
+        recovery_code=payload.recovery_code,
+        client_address=client_address(request),
     )
 
 
@@ -116,20 +129,30 @@ def enable_totp(payload: TotpEnableRequest, session: dict = Depends(require_sess
     return auth_service.enable_totp(session["user_id"], payload.totp_code, keep_token=session["token"])
 
 
-def disable_totp(payload: ReauthenticationRequest, session: dict = Depends(require_session)) -> UserResult:
+def disable_totp(
+    payload: ReauthenticationRequest, request: Request, session: dict = Depends(require_session)
+) -> UserResult:
     """Turn the caller's two-factor sign-in off. An Administrator resets another user's with
     PATCH /users/{user_id}."""
     return auth_service.disable_totp(
-        session["user_id"], payload.password, totp_code=payload.totp_code, recovery_code=payload.recovery_code
+        session["user_id"],
+        payload.password,
+        totp_code=payload.totp_code,
+        recovery_code=payload.recovery_code,
+        client_address=client_address(request),
     )
 
 
 def regenerate_recovery_codes(
-    payload: ReauthenticationRequest, session: dict = Depends(require_session)
+    payload: ReauthenticationRequest, request: Request, session: dict = Depends(require_session)
 ) -> RecoveryCodesResult:
     """New recovery codes for the caller, shown only here; every earlier one stops working."""
     return auth_service.regenerate_recovery_codes(
-        session["user_id"], payload.password, totp_code=payload.totp_code, recovery_code=payload.recovery_code
+        session["user_id"],
+        payload.password,
+        totp_code=payload.totp_code,
+        recovery_code=payload.recovery_code,
+        client_address=client_address(request),
     )
 
 

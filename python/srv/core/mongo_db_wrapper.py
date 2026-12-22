@@ -47,6 +47,7 @@ SESSIONS: dict[str, dict[str, Any]] = {}
 AUDIT_RECORDS: deque[dict[str, Any]] = deque(maxlen=10_000)
 SYSTEM_STATE: dict[str, dict[str, Any]] = {}
 
+# A stored record is never changed, only replaced by a new one, so whoever holds one can read it without a lock.
 # TASK_LOCK guards every change of a session that starts from its stored record. Whoever needs both takes it first.
 TASK_LOCK = threading.Lock()
 CATALOG_LOCK = threading.RLock()
@@ -1037,6 +1038,8 @@ def load_queued_tasks(limit: int | None = None) -> list[dict[str, Any]]:
 
 
 def claim_task(task_id: str) -> dict[str, Any] | None:
+    """Mark a queued session as running and answer its record, a copy for the worker to change, or None if it no longer
+    waits."""
     db = get_database()
     if db is not None:
         # The database and the memory change in one step, so that neither a stop nor a save falls between them
@@ -1044,19 +1047,15 @@ def claim_task(task_id: str) -> dict[str, Any] | None:
             claimed = db.claim_task(task_id)
             if not isinstance(claimed, dict):
                 return None
-            normalized = _with_encryption_keys(claimed, decrypt_secret)
-            TASKS[task_id] = normalized
-        return normalized
+            TASKS[task_id] = _with_encryption_keys(claimed, decrypt_secret)
+            return _normalize_record(TASKS[task_id])
 
     with TASK_LOCK:
         task = TASKS.get(task_id)
         if not task or task.get("status") != "queued":
             return None
-        task["status"] = "running"
-        task["updated_at"] = utc_now()
-        normalized = _normalize_record(task)
-        TASKS[task_id] = normalized
-    return normalized
+        TASKS[task_id] = _normalize_record({**task, "status": "running", "updated_at": utc_now()})
+        return _normalize_record(TASKS[task_id])
 
 
 def load_resources() -> dict[str, dict[tuple[str, str], dict[str, Any]]]:
@@ -1095,21 +1094,17 @@ def replace_resources_for_hypervisor(
 
 
 def snapshot_catalog() -> dict[str, Any]:
-    import copy as _copy
-
+    """The catalog as it is now. Its records are the stored ones, which later changes replace, so only read them."""
     with CATALOG_LOCK:
         return {
-            "hypervisors": _copy.deepcopy(HYPERVISORS),
-            "repositories": _copy.deepcopy(REPOSITORIES),
-            "jobs": _copy.deepcopy(JOBS),
-            "backups": _copy.deepcopy(BACKUPS),
-            "tasks": _copy.deepcopy(TASKS),
-            "users": _copy.deepcopy(USERS),
-            "roles": _copy.deepcopy(CUSTOM_ROLES),
-            "resources": {
-                hypervisor_id: [dict(resource) for resource in bucket.values()]
-                for hypervisor_id, bucket in RESOURCES_BY_HV.items()
-            },
+            "hypervisors": dict(HYPERVISORS),
+            "repositories": dict(REPOSITORIES),
+            "jobs": dict(JOBS),
+            "backups": dict(BACKUPS),
+            "tasks": dict(TASKS),
+            "users": dict(USERS),
+            "roles": dict(CUSTOM_ROLES),
+            "resources": {hypervisor_id: list(bucket.values()) for hypervisor_id, bucket in RESOURCES_BY_HV.items()},
         }
 
 

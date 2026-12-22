@@ -12,7 +12,6 @@ import os
 import re
 import secrets
 import threading
-import time as time_module
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -36,7 +35,7 @@ from python.srv.core.mongo_db_wrapper import (
 from python.srv.core.server_defaults import env_int
 from python.srv.core.utils import utc_now
 
-from . import rbac, role_service, two_factor
+from . import rbac, role_service, sign_in_limits, two_factor
 from .api_errors import ApiError, api_error
 
 LOGGER = logging.getLogger(__name__)
@@ -52,8 +51,6 @@ PASSWORD_SALT_BYTES = 16
 ITERATIONS_PATTERN = re.compile(r"[0-9]{1,8}")
 _TIMING_SALT = bytes(PASSWORD_SALT_BYTES)
 
-_LOCKOUT_LOCK = threading.Lock()
-_FAILED_ATTEMPTS: dict[str, list[float]] = {}
 _SESSION_RENEWAL_LOCK = threading.Lock()
 _USER_CHANGE_LOCK = threading.Lock()
 _SESSION_RENEWALS_IN_FLIGHT: set[str] = set()
@@ -77,14 +74,6 @@ def web_session_ttl_max_seconds() -> int:
 
 def web_session_lifetime_seconds() -> int:
     return env_int("ABR_WEB_SESSION_LIFETIME_SECONDS", minimum=0)
-
-
-def login_max_attempts() -> int:
-    return env_int("ABR_LOGIN_MAX_ATTEMPTS")
-
-
-def login_lockout_seconds() -> int:
-    return env_int("ABR_LOGIN_LOCKOUT_SECONDS")
 
 
 def _derive(raw_password: str, salt: bytes, iterations: int) -> bytes:
@@ -168,27 +157,8 @@ def _parse_dt(value: Any) -> datetime | None:
         return None
 
 
-def _prune_and_count_failures(key: str, window_seconds: int) -> int:
-    now = time_module.monotonic()
-    with _LOCKOUT_LOCK:
-        attempts = [moment for moment in _FAILED_ATTEMPTS.get(key, []) if now - moment < window_seconds]
-        _FAILED_ATTEMPTS[key] = attempts
-        return len(attempts)
-
-
-def _record_failure(key: str) -> None:
-    with _LOCKOUT_LOCK:
-        _FAILED_ATTEMPTS.setdefault(key, []).append(time_module.monotonic())
-
-
-def _clear_failures(key: str) -> None:
-    with _LOCKOUT_LOCK:
-        _FAILED_ATTEMPTS.pop(key, None)
-
-
 def reset_login_lockout_state_for_testing() -> None:
-    with _LOCKOUT_LOCK:
-        _FAILED_ATTEMPTS.clear()
+    sign_in_limits.forget_all_for_testing()
 
 
 def _public_user(user: dict[str, Any]) -> dict[str, Any]:
@@ -433,29 +403,31 @@ def _remove_user(user_id: str, *, acting_user_id: str | None = None) -> dict[str
     return {"id": user_id, "deleted": True}
 
 
-def change_password(user_id: str, current_password: str, new_password: str, *, keep_token: str) -> dict[str, Any]:
+def change_password(
+    user_id: str, current_password: str, new_password: str, *, keep_token: str, client_address: str | None = None
+) -> dict[str, Any]:
     with _USER_CHANGE_LOCK:
-        return _change_password(user_id, current_password, new_password, keep_token=keep_token)
+        return _change_password(
+            user_id, current_password, new_password, keep_token=keep_token, client_address=client_address
+        )
 
 
-def _change_password(user_id: str, current_password: str, new_password: str, *, keep_token: str) -> dict[str, Any]:
+def _change_password(
+    user_id: str, current_password: str, new_password: str, *, keep_token: str, client_address: str | None
+) -> dict[str, Any]:
     user = USERS.get(user_id)
     if user is None:
         raise api_error(404, "user_not_found", f"User not found: {user_id}")
 
     name = str(user["name"])
-    key = name.strip().lower()
 
-    # Same lockout counter as login: a stolen-but-not-yet-invalidated token
-    # shouldn't let an attacker brute-force the current password offline via
-    # this endpoint just because they're already holding a session.
-    if _prune_and_count_failures(key, login_lockout_seconds()) >= login_max_attempts():
-        raise api_error(429, "too_many_attempts", "Too many failed attempts. Try again later.")
-
-    if not _verify_password(user, current_password):
-        _record_failure(key)
-        raise api_error(401, "invalid_credentials", "Current password is incorrect.")
-    _clear_failures(key)
+    # Under the limits of sign-in: whoever holds a stolen session must not be able to guess the password here.
+    with sign_in_limits.attempt(name, client_address) as attempt:
+        right = _verify_password(user, current_password)
+        attempt.password_checked(right)
+        if not right:
+            raise api_error(401, "invalid_credentials", "Current password is incorrect.")
+        attempt.accepted()
 
     problem = password_problem(name, new_password)
     if problem:
@@ -478,11 +450,16 @@ def _change_password(user_id: str, current_password: str, new_password: str, *, 
 
 
 def _use_second_factor(
-    user: dict[str, Any], totp_code: str | None, recovery_code: str | None, *, status: int
+    user: dict[str, Any],
+    totp_code: str | None,
+    recovery_code: str | None,
+    attempt: sign_in_limits.Attempt,
+    *,
+    status: int,
 ) -> dict[str, Any]:
     """Accept the user's second factor, a code from the authenticator app or
     an unused recovery code, through the shared validation in ``two_factor``,
-    and use it up. A refused one counts against the sign-in lockout."""
+    and use it up. A refused one counts against the limits of sign-in."""
     if totp_code and recovery_code:
         raise api_error(
             422, "invalid_argument", "Give a code from the authenticator app or a recovery code, not both."
@@ -493,7 +470,7 @@ def _use_second_factor(
         return two_factor.use_totp_code(user["id"], totp_code, status=status)
     except ApiError as exc:
         if exc.code in two_factor.REFUSALS:
-            _record_failure(str(user["name"]).strip().lower())
+            attempt.code_refused()
         raise
 
 
@@ -505,42 +482,15 @@ def login(
     duration_seconds: int | None = None,
     totp_code: str | None = None,
     recovery_code: str | None = None,
+    client_address: str | None = None,
 ) -> dict[str, Any]:
-    key = name.strip().lower()
-    if _prune_and_count_failures(key, login_lockout_seconds()) >= login_max_attempts():
-        raise api_error(429, "too_many_attempts", "Too many failed login attempts. Try again later.")
-
-    user = _find_user_by_name(name)
-    if user is None:
-        _spend_hash_time(password)
-    valid = user is not None and _verify_password(user, password)
-
-    if user is None or not valid:
-        _record_failure(key)
-        raise api_error(401, "invalid_credentials", "Invalid username or password.")
-
-    if not rbac.is_enabled(user):
-        raise api_error(403, "account_disabled", "This account is disabled. Ask an Administrator to enable it.")
-    if rbac.role_id_of(user) is None:
-        raise api_error(
-            403, "role_invalid", "This account has no valid role. Ask an Administrator to assign one.",
-            role=user.get("role"),
-        )
-
     client = "web" if client_type == "web" else "cli"
-
-    if client == "web" and duration_seconds is not None:
-        _ensure_web_session_duration(duration_seconds)
-
-    # Last of the checks, so that nothing refused afterwards wastes the code,
-    # and only then are the failures cleared: a correct password alone must not
-    # reset the count, or whoever holds it could guess codes without limit.
-    used_recovery_code = bool(user.get("totp_enabled") and recovery_code)
-    if user.get("totp_enabled"):
-        if not totp_code and not recovery_code:
-            raise api_error(401, "totp_required", "Enter the code from your authenticator app.")
-        user = _use_second_factor(user, totp_code, recovery_code, status=401)
-    _clear_failures(key)
+    with sign_in_limits.attempt(name, client_address) as attempt:
+        user, used_recovery_code = _user_signing_in(
+            name, password, attempt, client, duration_seconds, totp_code, recovery_code
+        )
+        # Only now: a correct password alone must not clear the count, or whoever holds it could guess codes without limit.
+        attempt.accepted()
     _rehash_after_sign_in(user, password)
 
     now = _now_dt()
@@ -567,42 +517,82 @@ def login(
     }
 
 
-def _ensure_own_password(user: dict[str, Any], password: str) -> None:
-    """Check the password of a signed-in user, on the lockout counter of login.
-    Refused with 422, because a 401 tells a client its session has ended."""
-    name = str(user["name"])
-    if _prune_and_count_failures(name.strip().lower(), login_lockout_seconds()) >= login_max_attempts():
-        raise api_error(429, "too_many_attempts", "Too many failed attempts. Try again later.")
-    if not _verify_password(user, password):
-        _record_failure(name.strip().lower())
-        raise api_error(422, "invalid_password", "The password is incorrect.")
+def _user_signing_in(
+    name: str,
+    password: str,
+    attempt: sign_in_limits.Attempt,
+    client: str,
+    duration_seconds: int | None,
+    totp_code: str | None,
+    recovery_code: str | None,
+) -> tuple[dict[str, Any], bool]:
+    """The user whose password and second factor these are, and whether a recovery code was used up."""
+    user = _find_user_by_name(name)
+    if user is None:
+        _spend_hash_time(password)
+    valid = user is not None and _verify_password(user, password)
+    attempt.password_checked(valid)
+    if user is None or not valid:
+        raise api_error(401, "invalid_credentials", "Invalid username or password.")
+
+    if not rbac.is_enabled(user):
+        raise api_error(403, "account_disabled", "This account is disabled. Ask an Administrator to enable it.")
+    if rbac.role_id_of(user) is None:
+        raise api_error(
+            403, "role_invalid", "This account has no valid role. Ask an Administrator to assign one.",
+            role=user.get("role"),
+        )
+
+    if client == "web" and duration_seconds is not None:
+        _ensure_web_session_duration(duration_seconds)
+
+    # Last of the checks, so that nothing refused afterwards wastes the code.
+    if not user.get("totp_enabled"):
+        return user, False
+    if not totp_code and not recovery_code:
+        raise api_error(401, "totp_required", "Enter the code from your authenticator app.")
+    return _use_second_factor(user, totp_code, recovery_code, attempt, status=401), bool(recovery_code)
 
 
 def _reauthenticate(
-    user: dict[str, Any], password: str, totp_code: str | None, recovery_code: str | None
+    user: dict[str, Any],
+    password: str,
+    totp_code: str | None,
+    recovery_code: str | None,
+    client_address: str | None,
 ) -> dict[str, Any]:
     """What a change to a user's own second factor takes besides the session:
     the password and, while two-factor sign-in is on, a code or a recovery
-    code. A stolen session alone must not be able to change or remove it."""
-    _ensure_own_password(user, password)
-    if user.get("totp_enabled"):
-        if not totp_code and not recovery_code:
-            raise api_error(
-                422, "totp_required", "Enter a code from your authenticator app, or a recovery code."
-            )
-        user = _use_second_factor(user, totp_code, recovery_code, status=422)
-    _clear_failures(str(user["name"]).strip().lower())
+    code. A stolen session alone must not be able to change or remove it.
+    Refused with 422, because a 401 tells a client its session has ended."""
+    with sign_in_limits.attempt(str(user["name"]), client_address) as attempt:
+        right = _verify_password(user, password)
+        attempt.password_checked(right)
+        if not right:
+            raise api_error(422, "invalid_password", "The password is incorrect.")
+        if user.get("totp_enabled"):
+            if not totp_code and not recovery_code:
+                raise api_error(
+                    422, "totp_required", "Enter a code from your authenticator app, or a recovery code."
+                )
+            user = _use_second_factor(user, totp_code, recovery_code, attempt, status=422)
+        attempt.accepted()
     return user
 
 
 def start_totp_setup(
-    user_id: str, password: str, *, totp_code: str | None = None, recovery_code: str | None = None
+    user_id: str,
+    password: str,
+    *,
+    totp_code: str | None = None,
+    recovery_code: str | None = None,
+    client_address: str | None = None,
 ) -> dict[str, Any]:
     """Give the user a new secret to scan: enrollment, or re-enrollment while
     two-factor sign-in is on. Nothing changes at sign-in until ``enable_totp``
     has seen a code made from it; until then the current secret keeps working,
     and starting again replaces the new one."""
-    user = _reauthenticate(_user_or_404(user_id), password, totp_code, recovery_code)
+    user = _reauthenticate(_user_or_404(user_id), password, totp_code, recovery_code, client_address)
     secret = two_factor.new_secret()
     persist_user({**user, "totp_pending_secret": secret, "updated_at": utc_now()})
     return two_factor.provisioning(secret, str(user["name"]))
@@ -635,27 +625,37 @@ def enable_totp(user_id: str, code: str, *, keep_token: str) -> dict[str, Any]:
 
 
 def disable_totp(
-    user_id: str, password: str, *, totp_code: str | None = None, recovery_code: str | None = None
+    user_id: str,
+    password: str,
+    *,
+    totp_code: str | None = None,
+    recovery_code: str | None = None,
+    client_address: str | None = None,
 ) -> dict[str, Any]:
     """Turn the user's own two-factor sign-in off."""
     user = _user_or_404(user_id)
     if not user.get("totp_enabled"):
         raise api_error(409, "totp_not_enabled", "Two-factor sign-in is not on.")
-    user = _reauthenticate(user, password, totp_code, recovery_code)
+    user = _reauthenticate(user, password, totp_code, recovery_code, client_address)
     updated = {**user, **two_factor.CLEARED, "updated_at": utc_now()}
     persist_user(updated)
     return _public_user(updated)
 
 
 def regenerate_recovery_codes(
-    user_id: str, password: str, *, totp_code: str | None = None, recovery_code: str | None = None
+    user_id: str,
+    password: str,
+    *,
+    totp_code: str | None = None,
+    recovery_code: str | None = None,
+    client_address: str | None = None,
 ) -> dict[str, Any]:
     """A new set of recovery codes for the user; every earlier one stops
     working."""
     user = _user_or_404(user_id)
     if not user.get("totp_enabled"):
         raise api_error(409, "totp_not_enabled", "Two-factor sign-in is not on.")
-    user = _reauthenticate(user, password, totp_code, recovery_code)
+    user = _reauthenticate(user, password, totp_code, recovery_code, client_address)
     recovery_codes, digests = two_factor.new_recovery_codes(user_id)
     persist_user({**user, "totp_recovery": digests, "updated_at": utc_now()})
     return {"recovery_codes": recovery_codes}
