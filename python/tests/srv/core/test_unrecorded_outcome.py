@@ -71,8 +71,7 @@ class UnrecordedOutcomeTests(unittest.TestCase):
         self.assertNotIn("completed", seen)
 
     def test_a_recorded_outcome_is_what_the_session_shows(self) -> None:
-        with patch.object(tp_mod, "persist_task"):
-            task = self._finish()
+        task = self._finish()
 
         self.assertEqual((task["status"], task["result"]["progress"]), ("completed", 100))
 

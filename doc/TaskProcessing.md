@@ -229,8 +229,13 @@ When the worker finishes:
 - final result is collected
 - task becomes `completed` or `failed`
 - final result is stored
+- the restore point of a backup is recorded, and retention and Object Lock run
 
 This closes the task lifecycle.
+
+Retention can wait minutes for a slow storage, so it runs without the lock of the tasks: other tasks go on, report their
+progress and can be stopped. The worker and the VM of the backup stay taken until it ends, so the next backup of that VM
+starts after retention. What retention had to say is added to the task before its notification is sent.
 
 ## 6. Executing the Task
 

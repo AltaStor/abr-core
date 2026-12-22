@@ -40,6 +40,7 @@ from .mongo_db_wrapper import (
     HYPERVISORS,
     JOBS,
     RESOURCES_BY_HV,
+    TASK_LOCK,
     TASKS,
     catalog_records,
     persist_task,
@@ -684,20 +685,16 @@ class JobScheduler:
         now: datetime,
         reason: str,
     ) -> None:
-        task["status"] = "failed"
-        current_result = task.get("result")
-        result: dict[str, Any]
-        if isinstance(current_result, dict):
-            result = dict(current_result)
-        else:
-            result = {}
-        result["message"] = reason
-        result["finished_at"] = now.isoformat()
-        task["result"] = result
-        task["updated_at"] = now.isoformat()
-        persist_task(dict(task))
-        logger.warning("Marked stale task '%s' from job '%s' as failed: %s", task.get("id"), job.get("id"), reason)
-        notification_detectors.task_finished(dict(task))
+        with TASK_LOCK:
+            stored = TASKS.get(str(task.get("id") or ""))
+            if not isinstance(stored, dict) or stored.get("status") != "running":
+                return
+            result = {**(stored.get("result") if isinstance(stored.get("result"), dict) else {})}
+            result.update(message=reason, finished_at=now.isoformat())
+            failed = {**stored, "status": "failed", "result": result, "updated_at": now.isoformat()}
+            persist_task(failed)
+        logger.warning("Marked stale task '%s' from job '%s' as failed: %s", failed.get("id"), job.get("id"), reason)
+        notification_detectors.task_finished(failed)
 
     def _has_pending_task(self, job: dict[str, Any], now: datetime) -> bool:
         from python.srv.core.task_pool import task_in_flight

@@ -278,7 +278,7 @@ def _forget_swap_plan(session_id: str) -> None:
         result["swap_plan"] = {}
         updated = dict(stored, result=result)
         TASKS[session_id] = updated
-    persist_task(updated)
+        persist_task(updated)
 
 
 def metadata_after_swap(

@@ -7,6 +7,7 @@ import logging
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any
 
 from pymongo.errors import ConnectionFailure
 
@@ -487,36 +488,57 @@ class TaskProcessPool:
             if result.get("detail"):
                 logs.append({"timestamp": utc_now(), "level": "error", "component": "engine", "message": f"Detail: {result['detail']}"})
             finished["logs"] = logs
-            unrecorded_backup = None
+            failure: Exception | None = None
             try:
                 persist_task(dict(finished))
-                created_point = register_backup_from_completed_task(finished)
-                if isinstance(created_point, dict):
-                    result["restore_point_id"] = created_point.get("id")
-                    result["backup_id"] = created_point.get("chain_id")
-                if created_point or finished.get("warnings"):
-                    persist_task(dict(finished))
             except Exception as exc:
-                logger.error("Failed to persist final outcome for task '%s': %s", task_id, exc)
-                if _catalog_unavailable(exc) and finished.get("task_type") == "backup":
-                    with self._unrecorded_lock:
-                        self._unrecorded.add(task_id)
-                    if final_status == "completed" and not result.get("restore_point_id"):
-                        unrecorded_backup = finished
-            if unrecorded_backup is None:
+                failure = exc
+        if failure is None:
+            try:
+                self._register_backup(task_id, finished)
+            except Exception as exc:
+                failure = exc
+        if failure is not None:
+            logger.error("Failed to persist final outcome for task '%s': %s", task_id, failure)
+            if _catalog_unavailable(failure) and finished.get("task_type") == "backup":
+                with self._unrecorded_lock:
+                    self._unrecorded.add(task_id)
+                if final_status == "completed" and not result.get("restore_point_id"):
+                    self._fail_unrecorded_backup(task_id, finished)
+                    return
+            with TASK_LOCK:
                 TASKS[task_id] = finished
-        if unrecorded_backup is not None:
-            self._fail_unrecorded_backup(task_id, unrecorded_backup)
-        else:
-            notification_detectors.task_finished(dict(finished))
-            try:
-                backup_copy.on_session_finished(dict(finished))
-            except Exception:
-                logger.exception("Could not start the backup copies that follow task '%s'", task_id)
-            try:
-                replication_session.on_backup_session_finished(dict(finished))
-            except Exception:
-                logger.exception("Could not request the replication runs that follow task '%s'", task_id)
+        notification_detectors.task_finished(dict(finished))
+        try:
+            backup_copy.on_session_finished(dict(finished))
+        except Exception:
+            logger.exception("Could not start the backup copies that follow task '%s'", task_id)
+        try:
+            replication_session.on_backup_session_finished(dict(finished))
+        except Exception:
+            logger.exception("Could not request the replication runs that follow task '%s'", task_id)
+
+    def _register_backup(self, task_id: str, finished: dict[str, Any]) -> None:
+        """Record the restore point of a finished backup, and add what that and retention said to the session.
+
+        It runs without the lock of the sessions: retention, Object Lock and a hypervisor can take minutes, in which
+        the other sessions report their progress and are stopped. The worker and the VM stay taken until it is done."""
+        logged = len(finished["logs"])
+        point = register_backup_from_completed_task(finished)
+        if isinstance(point, dict):
+            finished["result"].update(restore_point_id=point.get("id"), backup_id=point.get("chain_id"))
+        if not point and not finished.get("warnings"):
+            return
+        with TASK_LOCK:
+            stored = TASKS.get(task_id)
+            if not isinstance(stored, dict):
+                return
+            updated = {**stored, "logs": [*(stored.get("logs") or []), *finished["logs"][logged:]]}
+            if finished.get("warnings"):
+                updated["warnings"] = list(finished["warnings"])
+            if isinstance(point, dict):
+                updated["result"] = {**(stored.get("result") or {}), "restore_point_id": point.get("id"), "backup_id": point.get("chain_id")}
+            persist_task(updated)
 
     def _fail_unrecorded_backup(self, task_id: str, snapshot: dict[str, object]) -> None:
         removed = False

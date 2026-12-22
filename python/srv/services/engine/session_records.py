@@ -137,14 +137,13 @@ def _keep_job_name_on_sessions(job: dict[str, Any]) -> None:
     name = str(job.get("name") or "")
     if not job_id or not name:
         return
-    owned = [task for task in catalog_records(TASKS) if str(task.get("job_id") or "") == job_id]
-    for task in owned:
-        parameters = dict(task.get("parameters") if isinstance(task.get("parameters"), dict) else {})
-        if parameters.get("job_name") == name:
-            continue
-        parameters["job_name"] = name
-        task["parameters"] = parameters
-        persist_task(task)
+    with TASK_LOCK:
+        for task in catalog_records(TASKS):
+            if str(task.get("job_id") or "") != job_id:
+                continue
+            parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+            if parameters.get("job_name") != name:
+                persist_task({**task, "parameters": {**parameters, "job_name": name}})
 
 
 def _session_job(task: dict[str, Any]) -> dict[str, Any] | None:

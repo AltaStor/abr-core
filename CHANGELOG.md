@@ -343,6 +343,9 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- While job retention, Object Lock or the hypervisor took its time after a backup, the whole server waited with it:
+  other backups and restores did not go on, could not be stopped, and no new session began, for as long as a slow S3
+  repository needed to delete old restore points. Only the finished backup's own worker and VM wait now.
 - `abr session stop` on a session that was just about to start could be lost: the session ran on, or the server went on
   counting a stopped one as queued and held back the job's later runs until a restart. A stop now always counts, also
   for a session that follows a Proxmox VE task again after a restart, and for a backup of a Proxmox VE VM that waits
