@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -96,7 +95,7 @@ def reconcile_repository_points(repository: dict[str, Any], *, only: set[str] | 
         unreadable = False
         for abr_path, backup_name in locations:
             if abr_path not in listings:
-                listings[abr_path] = point_storage._stored_backup_names(repository, abr_path)
+                listings[abr_path] = point_storage._whole_backup_names(repository, abr_path)
             names = listings[abr_path]
             if names is None:
                 unreadable = True
@@ -150,7 +149,8 @@ def reconcile_repository_points(repository: dict[str, Any], *, only: set[str] | 
 
 def _looks_lost(point: dict[str, Any]) -> bool:
     """Whether a file of a restore point is not where the catalog has it. Only a listing of its folder is sure."""
-    return any(not os.path.exists(f"{folder}/{name}.abri") for folder, name in point_storage._point_artifact_locations(point))
+    locations = point_storage._point_artifact_locations(point)
+    return any(not point_storage._backup_files_present(folder, name) for folder, name in locations)
 
 
 def _newest_chain(job_id: str, vm_id: str, repository_id: str) -> list[dict[str, Any]]:

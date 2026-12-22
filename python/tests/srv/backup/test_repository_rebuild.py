@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -322,6 +324,51 @@ class RebuildFromManifestsTests(_Rebuild):
         self.assertEqual(BACKUPS["p-t1"]["status"], "missing")
         self.assertEqual((BACKUPS["p-t2"]["status"], BACKUPS["p-t2"]["missing_ancestor_id"]), ("chain_broken", "p-t1"))
         self.assertEqual((report["classes"]["partial"], report["registered"]["chain_broken"]), (1, 1))
+
+    def test_a_session_without_a_data_file_is_missing_and_says_which_file_is_gone(self) -> None:
+        folder = self.session(
+            JOB_DAILY, "t1", "2026-12-01T01:00:00+00:00", disks=("scsi0", "scsi1", "scsi2"), indexed=("scsi1", "scsi2")
+        )
+        self.session(
+            JOB_DAILY, "t2", "2026-12-02T01:00:00+00:00", parent=("p-t1", "t1"), disks=("scsi0", "scsi1", "scsi2")
+        )
+        (folder / "scsi1.abrd").unlink()
+        (folder / "scsi2.abrd").write_bytes(b"")
+
+        report = self.rebuild()
+
+        self.assertEqual(BACKUPS["p-t1"]["status"], "missing")
+        self.assertEqual((BACKUPS["p-t2"]["status"], BACKUPS["p-t2"]["missing_ancestor_id"]), ("chain_broken", "p-t1"))
+        self.assertEqual(
+            report["skipped"][0]["reason"],
+            "registered as missing: no index of disk backup(s) scsi0; no data file of disk backup(s) scsi1",
+        )
+
+    def test_a_session_of_26_11_whose_only_data_file_is_gone_is_registered_as_missing(self) -> None:
+        (self.session(JOB_DAILY, "t1", "2026-12-01T01:00:00+00:00", manifest_format=1) / "scsi0.abrd").unlink()
+
+        report = self.rebuild()
+
+        self.assertEqual([point["status"] for point in BACKUPS.values()], ["missing"])
+        self.assertEqual(report["classes"]["partial"], 1)
+
+    def test_a_data_file_that_cannot_be_looked_at_is_not_taken_as_gone(self) -> None:
+        self.session(JOB_DAILY, "t1", "2026-12-01T01:00:00+00:00")
+
+        class Os:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(os, name)
+
+            @staticmethod
+            def stat(path: str, *args: Any, **kwargs: Any) -> Any:
+                if str(path).endswith(".abrd"):
+                    raise OSError(errno.EIO, "Input/output error")
+                return os.stat(path, *args, **kwargs)
+
+        with patch.object(catalog_rebuild, "os", Os()):
+            report = self.rebuild()
+
+        self.assertEqual((BACKUPS["p-t1"]["status"], report["classes"]["partial"]), ("available", 0))
 
     def test_orphans_probes_and_configuration_backups_are_not_registered(self) -> None:
         self.session(JOB_DAILY, "t1", "2026-12-01T01:00:00+00:00")

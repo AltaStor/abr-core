@@ -387,6 +387,10 @@ All notable changes to this project are documented in this file.
   incremental on it, ended as completed and could not be restored. A run now looks for the files of the backups it
   builds on, marks those without files missing, and goes on from the newest whole backup or takes an active full
   (`MissingBackups`), with a warning in its session.
+- A restore point whose data file (.abrd) was gone while its index (.abri) was left stayed available: the next run was
+  an incremental on it without a warning, `abr repo rescan` and `abr repo rebuild` took it as whole, and no later
+  restore point could be restored. Runs, rescans and rebuilds now count such a point as missing, the same as one whose
+  folder is gone; S3 repositories are not looked at.
 - An NFS repository address was compared with the other repositories as a folder of the server's working
   directory: abr repo add refused one with repository_path_overlaps when that directory lay inside a local repository,
   and missed the same export written with the server name in capitals. An NFS address is now compared with the NFS

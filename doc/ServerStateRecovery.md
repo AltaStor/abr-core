@@ -401,8 +401,10 @@ repository, and a second run registers only what is still missing.
   The capacity is compared to the byte, and at the two decimals of a GB when a
   record has no exact one.
 - A session with a disk backup missing is registered as missing, and the
-  incrementals on it with a broken chain. A folder without a manifest, or with
-  one the tool cannot read, is listed and not registered.
+  incrementals on it with a broken chain. In a file repository a disk backup
+  whose index is left without its data file (.abrd) counts as missing. A
+  folder without a manifest, or with one the tool cannot read, is listed and
+  not registered.
 - Each point gets its backup session back under its own ID, marked as
   recovered, so session lists and reports show it.
 - A job or inventory the points refer to and the catalog lacks comes back from

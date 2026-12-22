@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import shutil
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -332,6 +333,11 @@ class RescanMarksRestorePointsWithoutDataTests(unittest.TestCase):
         BACKUPS.clear()
         REPOSITORIES.clear()
 
+    def _stored(self, session: str) -> None:
+        folder = self.repo_path / "vm-1" / session
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "01-disk.vmdk.abrd").write_bytes(b"data")
+
     def _store(self, point_id: str, session: str, *, status: str = "available", parent: str | None = None) -> None:
         BACKUPS[point_id] = {
             "id": point_id,
@@ -362,7 +368,7 @@ class RescanMarksRestorePointsWithoutDataTests(unittest.TestCase):
         self.assertEqual(BACKUPS["point-gone"]["status"], "missing")
 
     def test_a_point_whose_data_is_there_is_left_alone(self) -> None:
-        (self.repo_path / "vm-1" / "session-there").mkdir(parents=True)
+        self._stored("session-there")
         self._store("point-there", "session-there")
 
         with patch("python.srv.services.engine.point_storage.list_disk_tool_backups", return_value={"01-disk.vmdk"}):
@@ -383,7 +389,7 @@ class RescanMarksRestorePointsWithoutDataTests(unittest.TestCase):
         self.assertEqual(BACKUPS["point-unreadable"]["status"], "available")
 
     def test_a_stale_missing_mark_is_lifted_when_the_data_is_back(self) -> None:
-        (self.repo_path / "vm-1" / "session-back").mkdir(parents=True)
+        self._stored("session-back")
         self._store("point-back", "session-back", status="missing")
 
         with patch("python.srv.services.engine.point_storage.list_disk_tool_backups", return_value={"01-disk.vmdk"}):
@@ -396,7 +402,7 @@ class RescanMarksRestorePointsWithoutDataTests(unittest.TestCase):
 class RescanMarksPointsBuiltOnMissingDataTests(RescanMarksRestorePointsWithoutDataTests):
     def _chain(self, *, stored: tuple[str, ...]) -> None:
         for session in stored:
-            (self.repo_path / "vm-1" / session).mkdir(parents=True, exist_ok=True)
+            self._stored(session)
         self._store("full", "s-full")
         self._store("i1", "s-i1", parent="full")
         self._store("i2", "s-i2", parent="i1")
@@ -454,7 +460,7 @@ class RescanMarksPointsBuiltOnMissingDataTests(RescanMarksRestorePointsWithoutDa
     def test_the_chain_is_whole_again_once_the_data_is_back(self) -> None:
         self._chain(stored=("s-full", "s-i2", "s-i3", "s-sibling"))
         self._rescan()
-        (self.repo_path / "vm-1" / "s-i1").mkdir()
+        self._stored("s-i1")
 
         summary = self._rescan()
 
@@ -465,7 +471,7 @@ class RescanMarksPointsBuiltOnMissingDataTests(RescanMarksRestorePointsWithoutDa
     def test_a_point_whose_own_data_goes_too_turns_from_chain_broken_to_missing(self) -> None:
         self._chain(stored=("s-full", "s-i2", "s-i3", "s-sibling"))
         self._rescan()
-        (self.repo_path / "vm-1" / "s-i2").rmdir()
+        shutil.rmtree(self.repo_path / "vm-1" / "s-i2")
 
         summary = self._rescan()
 
