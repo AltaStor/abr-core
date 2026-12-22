@@ -25,6 +25,11 @@ def function_id_of(route: APIRoute) -> str | None:
     return (route.openapi_extra or {}).get(FUNCTION_ID_KEY)
 
 
+def client_address(request: Request) -> str | None:
+    """The address the request came from. Behind a proxy named in FORWARDED_ALLOW_IPS it is the client's own."""
+    return request.client.host if request.client else None
+
+
 def _error_status(error: BaseException | None) -> int:
     if isinstance(error, RequestValidationError):
         return 422
@@ -60,7 +65,7 @@ class AuditedRoute(APIRoute):
                     function_id=function_id,
                     context=getattr(request.state, "audit", None),
                     headers=request.headers,
-                    client=request.client.host if request.client else None,
+                    client=client_address(request),
                     query=dict(request.query_params),
                     body=body,
                     status=response.status_code if response is not None else _error_status(error),

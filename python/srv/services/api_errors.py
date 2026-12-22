@@ -16,6 +16,7 @@ class ApiError(Exception):
     code: str
     message: str
     details: dict[str, Any] = field(default_factory=dict)
+    headers: dict[str, str] = field(default_factory=dict)
 
     def to_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -29,7 +30,7 @@ class ApiError(Exception):
         return payload
 
     def to_http_exception(self) -> HTTPException:
-        return HTTPException(status_code=self.status_code, detail=self.to_payload())
+        return HTTPException(status_code=self.status_code, detail=self.to_payload(), headers=self.headers or None)
 
 
 def api_error(status_code: int, code: str, message: str, **details: Any) -> ApiError:

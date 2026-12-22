@@ -351,6 +351,14 @@ All notable changes to this project are documented in this file.
   directory: abr repo add refused one with repository_path_overlaps when that directory lay inside a local repository,
   and missed the same export written with the server name in capitals. An NFS address is now compared with the NFS
   addresses of the same server only, and the unit tests no longer depend on the folder they run from.
+- Anybody who reaches the server could lock a user out with five wrong passwords, try passwords for many user names
+  without a limit, and take the processor time from every other request by sending sign-ins at the same time, which also
+  let more than five attempts through. Failed attempts are now counted for the user name together with the client's
+  address, for the address, and for the user name, with second-factor codes counted apart, and few passwords are checked
+  at a time. On the server itself only the first limit applies. The refusal says how long to wait, also in a
+  `Retry-After` header. New settings: `ABR_LOGIN_ADDRESS_MAX_ATTEMPTS`, `ABR_LOGIN_NAME_MAX_ATTEMPTS`,
+  `ABR_LOGIN_NAME_MAX_CODES` and `ABR_LOGIN_PARALLEL_CHECKS`. A server behind a reverse proxy on another machine needs
+  `FORWARDED_ALLOW_IPS`. [doc/TwoFactorSignIn.md](doc/TwoFactorSignIn.md) describes the limits.
 - While job retention, Object Lock or the hypervisor took its time after a backup, the whole server waited with it:
   other backups and restores did not go on, could not be stopped, and no new session began, for as long as a slow S3
   repository needed to delete old restore points. Only the finished backup's own worker and VM wait now.

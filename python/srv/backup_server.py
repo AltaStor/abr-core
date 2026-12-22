@@ -560,7 +560,7 @@ async def api_version_middleware(request: Request, call_next):
 
 @app.exception_handler(ApiError)
 async def api_error_handler(_: Request, exc: ApiError) -> JSONResponse:
-    return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+    return JSONResponse(status_code=exc.status_code, content=exc.to_payload(), headers=exc.headers)
 
 
 @app.exception_handler(HTTPException)
