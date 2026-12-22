@@ -93,6 +93,11 @@ class InventoryBackupProvider(ABC):
         """
         return looks_secret(path)
 
+    def changes_each_run(self, path: str) -> bool:
+        """Whether a member differs in every backup though nobody changed anything, such as a status file: a
+        comparison names it, and shows its lines only when asked for it by path."""
+        return False
+
     def failures(self) -> list[Failure]:
         """The failures the provider writes a restore guide for; none by default."""
         return []

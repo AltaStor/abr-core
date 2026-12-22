@@ -131,7 +131,8 @@ def diff_inventory_backup(
     """Compare the backup with another, by default the one before it, from the older to the newer.
 
     For a member that holds secrets the answer says only what changed about it; for a text file that holds none it
-    gives the changed lines, up to 400 a file and 5000 in all.
+    gives the changed lines, up to 400 a file and 5000 in all. The lines of a member that changes on every run are
+    left out unless paths names it.
     """
     body = unset_excluded(payload)
     _audit(request, backup=name, other=body.get("other"))

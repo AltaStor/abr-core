@@ -596,6 +596,20 @@ All notable changes to this project are documented in this file.
 - The restore guide of an inventory backup named every guest of a node or cluster, in the node's facts and again in
   the ABR step, some 3,700 lines for 5,000 guests. It names the first 20 and counts the rest, the ABR step lists their
   files with `abr inventory-backup files`, and the guide's data still holds every guest.
+- Restore guide for a damaged cluster database: the step that copies the database to the node was refused with root's
+  SSH key. Proxmox VE keeps root's `authorized_keys` in `/etc/pve`, which is empty while `pve-cluster` is down. The
+  step now signs in with root's password and says why, and names the console for a node that takes none.
+- Restore guides for a lost node and a lost cluster: the package sources of the new installation stayed beside the
+  restored ones, so `apt update` failed with 401 Unauthorized for the enterprise repositories on a node without a
+  subscription. The guides now remove the sources the old node did not have first.
+- Restore guide for a lost node: it placed the node's HA guests on the node, though HA moves them to another one when it
+  fences theirs. The guide now says so. It disables in HA the guests whose disks were on the lost node's own storage,
+  moves their configurations back once the node has joined, and gives them their old HA state after the restore. Guests
+  on shared storage or with storage replication are left where they run.
+- `abr inventory-backup diff` printed a node's `report.json`, one line of some 270 KB, twice whole whenever anything in
+  it changed, as it does on every run. The reports and HA's status files are now named without their lines, which the
+  new `--path` (API `paths`) shows. JSON on one long line is compared laid out over lines, and other long lines are cut
+  at 400 characters.
 - Every Proxmox VE and Hyper-V backup into a protected share of this server ended with the warning
   `manifest_pending`: the session folder was still 2770 for the share account when the manifest was written, and
   the disk tool takes it only into a folder of 750 or stricter, so the session had no manifest until a repo verify

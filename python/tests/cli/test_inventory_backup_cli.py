@@ -281,6 +281,25 @@ class ReadingCommandTest(InventoryBackupCliCase):
         self.assertIn("cluster/corosync/authkey: content, holds secrets, content not shown", out)
         self.assertNotIn("nnnn", out)
 
+    def test_diff_names_a_file_that_changes_on_every_run_and_shows_it_by_path(self) -> None:
+        self.change_cluster(**{"ha/manager_status": b'{"timestamp": 1}'})
+        self.run_job("cfg-1")
+        self.change_cluster(**{"ha/manager_status": b'{"timestamp": 2}'})
+        self.run_job("cfg-1")
+        diff = ("inventory-backup", "diff", "--inventory", "lab cluster", "--repo", "Main")
+        status = "cluster/pve/ha/manager_status"
+
+        code, out, err = self.cli(*diff)
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"{status}: content, changes on every run, lines left out", out)
+        self.assertIn("shown when --path names it", out)
+        self.assertNotIn("timestamp", out)
+
+        code, out, err = self.cli(*diff, "--path", status)
+        self.assertEqual(code, 0, err)
+        self.assertIn('+{"timestamp": 2}', out)
+        self.assertNotIn("shown when --path names it", out)
+
     def test_the_audit_masks_the_password_and_names_the_backup(self) -> None:
         self.cli("inventory-backup", "verify", "--name", FIRST, "--repo", "Main", "--password")
 

@@ -2754,6 +2754,7 @@ class InventoryBackupDiffRequest(_LenientModel):
     other_repository_id: LaxStr | None = Field(default=None, description="The repository of other, by ID; omitted: the same repository")
     other_password: LaxStr | None = Field(default=None, description="The secret of other, when it was made with another; omitted: password")
     content: LaxBool | None = Field(default=None, description="false leaves out the changed lines of text files")
+    paths: list[LaxStr] | LaxStr | None = Field(default=None, description="The members to compare, each with everything under it, as files names them, also those that change on every run with their lines; omitted: all")
 
 
 class InventoryBackupVerifyResult(_LenientModel):
@@ -2781,7 +2782,7 @@ class InventoryBackupDiffResult(_LenientModel):
     to: DocObject = Field(default=None, description="The newer backup")
     added: DocObjectArray = Field(default=None, description="Members only the newer holds")
     removed: DocObjectArray = Field(default=None, description="Members only the older holds")
-    changed: DocObjectArray = Field(default=None, description="Members in both that differ: what (type, content, link, mode, owner) and, unless secret, sizes, link targets and the changed lines of a text file (diff) or why they are left out (diff_note)")
+    changed: DocObjectArray = Field(default=None, description="Members in both that differ: what (type, content, link, mode, owner) and, unless secret, sizes, link targets and the changed lines of a text file (diff) and why they are cut or left out (diff_note). each_run is true for a member that changes on every run, such as a node's report; its lines are left out unless paths names it")
     unchanged: DocInt = None
 
 
