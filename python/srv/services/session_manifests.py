@@ -8,7 +8,8 @@ through the disk tool alone, and a copy is kept in the catalog database under th
 copies, synthetic fulls and the other work of a running server read that copy. Restore and recovery read the
 repository: manifest.abrm first, and the session's manifest.json, written by 26.11 and earlier, only when the tool
 reports that there is no manifest.abrm. A manifest.abrm that cannot be read is an error, never answered with
-manifest.json.
+manifest.json; a restore takes the catalog's copy instead of a damaged or changed one, and the verifies write it
+back from that copy.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from python.srv.core.storage_tool import (
     extract_s3_config,
     is_abr_repository,
     is_s3_repository,
+    list_disk_tool_backups,
     list_repository_names,
     load_metadata,
     load_metadata_tree,
@@ -58,6 +60,7 @@ MANIFEST_FORMAT_VERSION = 2
 LEGACY_MANIFEST_FILE = "manifest.json"
 MANIFEST_SAVE_TRIES = 3
 MANIFESTS_COLLECTION = "manifests"
+IMPORT_ADDED_KEYS = {"vm_name", "vm_external_id"}
 
 # Keys that hold absolute paths of manifest.json on the server that wrote a format 1 manifest
 LEGACY_PATH_KEYS = ("manifest_path", "parent_manifest_path")
@@ -73,6 +76,10 @@ class ManifestNotFound(Exception):
 
 class ManifestUnreadable(Exception):
     """The manifest of a session is there but cannot be read or is not a JSON object."""
+
+
+class ManifestDamaged(ManifestUnreadable):
+    pass
 
 
 # ---- the catalog's copy ------------------------------------------------------------------------------------------
@@ -605,9 +612,9 @@ def _parse(text: str, where: str) -> dict[str, Any]:
     try:
         payload = json.loads(text)
     except (ValueError, TypeError) as exc:
-        raise ManifestUnreadable(f"the manifest in {where} is not valid JSON: {exc}") from exc
+        raise ManifestDamaged(f"the manifest in {where} is not valid JSON: {exc}") from exc
     if not isinstance(payload, dict):
-        raise ManifestUnreadable(f"the manifest in {where} is not a JSON object")
+        raise ManifestDamaged(f"the manifest in {where} is not a JSON object")
     return payload
 
 
@@ -616,7 +623,9 @@ def _legacy_manifest(path: Path) -> dict[str, Any]:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
         raise ManifestNotFound(f"{path} is not there") from exc
-    except (OSError, UnicodeDecodeError) as exc:
+    except UnicodeDecodeError as exc:
+        raise ManifestDamaged(f"{path} cannot be read: {exc}") from exc
+    except OSError as exc:
         raise ManifestUnreadable(f"{path} cannot be read: {exc}") from exc
     return _parse(text, str(path))
 
@@ -750,8 +759,9 @@ def restore_manifest(
 ) -> dict[str, Any]:
     """The manifest of a restore point for a restore: from the repository it is restored from.
 
-    The catalog's copy stands in only when the repository holds no manifest of the session, as for S3 sessions of
-    26.11 whose manifest the bucket never took. Raises ManifestNotFound or ManifestUnreadable.
+    The catalog's copy stands in when the repository holds no manifest of the session, as for S3 sessions of 26.11
+    whose manifest the bucket never took, and for a restore from the point's own repository also when the
+    repository's is damaged or differs from it. Raises ManifestNotFound or ManifestUnreadable.
     """
     if repository is None and isinstance(placement, dict) and placement.get("repository_id"):
         repository = REPOSITORIES.get(str(placement["repository_id"]))
@@ -760,10 +770,22 @@ def restore_manifest(
     legacy = _legacy_path(point, placement)
     if repository is not None:
         abr_path = point_storage_folder(point, repository)
+        own = point_repository(point)
+        kept = stored_manifest(point_id) if own is not None and own.get("id") == repository.get("id") else None
         try:
-            return load_repository_manifest(repository, abr_path, legacy_path=legacy)
+            held = load_repository_manifest(repository, abr_path, legacy_path=legacy)
         except ManifestNotFound:
             pass
+        except ManifestDamaged as exc:
+            if kept is None:
+                raise
+            logger.warning("The restore of %s uses the catalog's copy of its manifest: %s", point_id, exc)
+            return kept
+        else:
+            if kept is not None and not _same_manifest(point, held, kept):
+                logger.warning("The restore of %s uses the catalog's copy of its manifest: the repository's differs", point_id)
+                return kept
+            return held
     elif legacy:
         try:
             return _legacy_manifest(Path(legacy).expanduser())
@@ -773,6 +795,120 @@ def restore_manifest(
     if stored is not None:
         return stored
     raise ManifestNotFound(f"no manifest of restore point {point_id} is in its repository or in the catalog")
+
+
+def manifest_findings(points: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    for point in points:
+        try:
+            found = _check_repository_manifest(point)
+        except Exception as exc:
+            logger.exception("Could not check the manifest of restore point %s", point.get("id"))
+            found = ("warning", f"The manifest of restore point {point.get('id')} could not be checked: {exc}")
+        if found is not None and found[0] == "error":
+            errors.append({"chain_id": point.get("chain_id"), "point_id": point.get("id"), "disk_key": None, "manifest": True, "message": found[1]})
+        elif found is not None:
+            warnings.append({"point_id": point.get("id"), "message": found[1]})
+    return errors, warnings
+
+
+def manifest_check(points: list[dict[str, Any]]) -> dict[str, Any]:
+    errors, warnings = manifest_findings(points)
+    found = errors or warnings
+    if not found:
+        return {"name": "manifests", "status": "ok", "message": f"No manifest problem found in {len(points)} restore point(s)"}
+    message = found[0]["message"] + (f" ({len(found) - 1} more like it)" if len(found) > 1 else "")
+    return {
+        "name": "manifests",
+        "status": "failed" if errors else "warning",
+        "message": message,
+        **({"errors": errors} if errors else {}),
+        **({"warnings": warnings} if warnings else {}),
+    }
+
+
+def _check_repository_manifest(point: dict[str, Any]) -> tuple[str, str] | None:
+    point_id = str(point.get("id") or "")
+    repository = point_repository(point)
+    abr_path = point_storage_folder(point, repository) if repository else ""
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    abr_disks = [disk for disk in artifact.get("disks") or [] if isinstance(disk, dict) and disk.get("abr_backup_name")]
+    if repository is None or not abr_path or not abr_disks:
+        return None
+    stored = stored_manifest(point_id)
+    try:
+        held = load_repository_manifest(repository, abr_path, legacy_path=_legacy_path(point))
+    except ManifestNotFound:
+        if stored is None:
+            return "error", f"No manifest of restore point {point_id} is in its repository or in the catalog, so it cannot be restored"
+        if not _holds_disks(repository, abr_path):
+            return None
+        problem = "is not there"
+    except ManifestDamaged as exc:
+        if stored is None:
+            return "error", (
+                f"The manifest of restore point {point_id} cannot be read ({exc}), and the catalog holds no copy of it, "
+                "so the restore point cannot be restored"
+            )
+        problem = f"cannot be read ({exc})"
+    except (ManifestUnreadable, OSError) as exc:
+        return "warning", f"The manifest of restore point {point_id} could not be read to check it: {exc}"
+    else:
+        if stored is None or _same_manifest(point, held, stored):
+            return None
+        problem = "differs from the copy the catalog kept of it"
+    return "warning", _write_back(repository, abr_path, point, stored, problem)
+
+
+def _holds_disks(repository: dict[str, Any], abr_path: str) -> bool:
+    try:
+        return bool(list_disk_tool_backups(repository, abr_path, timeout=30))
+    except StorageToolError:
+        return False
+
+
+def _same_manifest(point: dict[str, Any], held: dict[str, Any], stored: dict[str, Any]) -> bool:
+    if held == stored:
+        return True
+    recovered = point.get("recovered") if isinstance(point.get("recovered"), dict) else {}
+    added = IMPORT_ADDED_KEYS if recovered.get("by") == "import" else set()
+    return {key: value for key, value in held.items() if key not in added or value} == {
+        key: value for key, value in stored.items() if key not in added or key in held and held[key]
+    }
+
+
+def _write_back(repository: dict[str, Any], abr_path: str, point: dict[str, Any], manifest: dict[str, Any], problem: str) -> str:
+    from python.srv.core.mongo_db_wrapper import persist_backup
+
+    point_id = str(point.get("id") or "")
+    said = f"The manifest of restore point {point_id} in the repository {problem}"
+    if read_only_now(repository) or not point_session(point):
+        return f"{said}; a restore uses the catalog's copy of it"
+    with CATALOG_LOCK:
+        current = BACKUPS.get(point_id)
+    if not isinstance(current, dict) or (current.get("status") or "available") != (point.get("status") or "available"):
+        return f"{said}; the restore point changed meanwhile, so it was left as it is"
+    try:
+        save_metadata(repository, abr_path, MANIFEST_BACKUP_NAME, manifest_text(manifest))
+        error = None
+    except StorageToolError as exc:
+        error = str(exc)
+    if error is None:
+        _hold_as_the_point(repository, abr_path, current)
+    with CATALOG_LOCK:
+        current = BACKUPS.get(point_id)
+        if isinstance(current, dict) and error is not None:
+            persist_backup({**current, "manifest_pending": True, "manifest_error": error})
+        elif isinstance(current, dict) and current.get("manifest_pending"):
+            persist_backup({key: value for key, value in current.items() if key not in ("manifest_pending", "manifest_error")})
+    if error is None:
+        logger.warning("%s; it was written again from the catalog's copy", said)
+        return f"{said}; it was written again from the catalog's copy"
+    return (
+        f"{said}, and writing it again from the catalog's copy failed ({error}); a restore uses the catalog's copy, "
+        "and repo verify and repo rescan write it again"
+    )
 
 
 def relocated_disk_folder(

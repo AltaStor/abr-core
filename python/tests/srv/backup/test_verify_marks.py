@@ -70,6 +70,7 @@ def _point(point_id: str, *, parent: str | None, day: int, job_id: str = "job-1"
 
 class _Catalog(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(patch("python.srv.services.session_manifests.manifest_findings", return_value=([], [])))
         for store in (BACKUPS, JOBS, REPOSITORIES, TASKS):
             store.clear()
         self.addCleanup(lambda: [store.clear() for store in (BACKUPS, JOBS, REPOSITORIES, TASKS)])
@@ -547,6 +548,20 @@ class VerifyNotificationTests(unittest.TestCase):
         self.assertEqual(notify.call_count, 1)
         self.assertEqual(notify.call_args.args[1], "Repo verify of Repo found damaged data")
 
+
+    def test_a_manifest_no_restore_could_use_sends_the_event_from_both_verifies(self) -> None:
+        error = {"point_id": "p", "disk_key": None, "manifest": True, "message": "The manifest of restore point p cannot be read"}
+        manifests = {"name": "manifests", "status": "failed", "message": "The manifest of restore point p cannot be read"}
+        with patch.object(notification_detectors, "notify") as notify:
+            notification_detectors.verify_finished({"id": "s", "parameters": {"vm_name": "VM-1"}}, {"result": "invalid", "errors": [error]})
+            notification_detectors.repository_verify_failed({"id": "r", "name": "Repo"}, {"status": "ok", "message": "Verified", "manifest_check": manifests})
+            notification_detectors.repository_verify_failed({"id": "r", "name": "Repo"}, {"status": "ok", "manifest_check": {**manifests, "status": "warning"}})
+
+        self.assertEqual(
+            [call.args[1] for call in notify.call_args_list],
+            ["Backup verification of VM-1 found a manifest no restore could use", "Repo verify of Repo found a manifest no restore could use"],
+        )
+        self.assertIn("The manifest of restore point p cannot be read", notify.call_args_list[1].args[2])
 
 class VerifyScheduleSettingsTests(unittest.TestCase):
     def test_a_schedule_its_state_and_the_whole_chain_cycle_are_read(self) -> None:

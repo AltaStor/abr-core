@@ -58,6 +58,7 @@ def _disk_tool_stub(*, percentages=(25, 50, 75, 100), listing_names=None, corrup
 
 class _VerifyFixture(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(patch("python.srv.services.session_manifests.manifest_findings", return_value=([], [])))
         BACKUPS.clear()
         HYPERVISORS.clear()
         JOBS.clear()

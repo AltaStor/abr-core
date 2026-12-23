@@ -34,6 +34,7 @@ class DiskCase(unittest.TestCase):
     """A repository Main in <mnt>/backup, where a disk of its own is mounted."""
 
     def setUp(self) -> None:
+        self.enterContext(patch("python.srv.services.session_manifests.manifest_findings", return_value=([], [])))
         for store in (BACKUPS, JOBS, REPOSITORIES, TASKS):
             store.clear()
             self.addCleanup(store.clear)

@@ -64,6 +64,7 @@ def _disk_tool_stub(*backup_names: str):
 
 class S3RepositorySupportTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(patch("python.srv.services.session_manifests.manifest_findings", return_value=([], [])))
         BACKUPS.clear()
         HYPERVISORS.clear()
         JOBS.clear()

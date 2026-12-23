@@ -34,7 +34,7 @@ from python.srv.core.storage_tool import (
 )
 from python.srv.core.subprocess_util import ProcessCancelled
 from python.srv.core.utils import utc_now
-from python.srv.services import audit_service, deleted_backups
+from python.srv.services import audit_service, deleted_backups, session_manifests
 from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.engine import (
     chain_retention,
@@ -156,8 +156,7 @@ def verify_backup_chain(
         points = [point for point in points if str(point.get("id") or "") in point_ids]
     chain_retention.ensure_points_mounted(points)
 
-    warnings: list[dict[str, Any]] = []
-    errors: list[dict[str, Any]] = []
+    errors, warnings = session_manifests.manifest_findings([point for point in points if point.get("status") not in POINTS_LEAVING])
     work_items: list[tuple[dict[str, Any], dict[str, Any], str]] = []
 
     for point in points:
@@ -382,8 +381,11 @@ def _verify_report_summary(report: dict[str, Any]) -> str:
     if report.get("canceled"):
         return f"Verification stopped after {checked} artifact(s)"
     errors = report.get("errors") if isinstance(report.get("errors"), list) else []
+    manifests = sum(1 for error in errors if error.get("manifest"))
+    if errors and manifests == len(errors):
+        return f"The manifest of {manifests} restore point(s) cannot be used by a restore"
     if errors:
-        return f"{len(errors)} of {checked} backup artifact(s) failed verification"
+        return f"{len(errors) - manifests} of {checked} backup artifact(s) failed verification" + (f", and the manifest of {manifests} restore point(s) cannot be used" if manifests else "")
     warnings = report.get("warnings") if isinstance(report.get("warnings"), list) else []
     suffix = f" with {len(warnings)} warning(s)" if warnings else ""
     return f"Verified {checked} backup artifact(s) across {report.get('checked_restore_points')} restore point(s){suffix}"
@@ -701,11 +703,8 @@ def verify_backup_chain_request(
 
 
 def _imported_disk_folder(point: dict[str, Any], abr_path: str) -> str:
-    from python.srv.services import session_manifests
-
     if not abr_path:
         return abr_path
-    # The catalog's copy alone: a verify reads no manifest from the repository
     manifest = session_manifests.stored_manifest(str(point.get("id") or ""))
     return session_manifests.relocated_disk_folder(manifest, point, abr_path) if manifest else abr_path
 
@@ -782,8 +781,6 @@ def _verify_disk_artifact(
 
 
 def _verify_repository_backup_health(repository_id: str, *, whole_chains: bool = False) -> dict[str, Any]:
-    from python.srv.services import session_manifests
-
     repository_record = REPOSITORIES.get(repository_id)
     pending = (
         session_manifests.save_pending_manifests(repository_record)
@@ -826,6 +823,7 @@ def _check_repository_backups(repository_id: str, *, whole_chains: bool) -> dict
     else:
         checked_points = point_records._repository_latest_points(repository_id)
         chain_count = len(checked_points)
+    manifest_check = session_manifests.manifest_check([point for point in checked_points if point.get("status") not in POINTS_LEAVING])
     work_items: list[tuple[dict[str, Any], dict[str, Any]]] = []
 
     for point in checked_points:
@@ -843,6 +841,7 @@ def _check_repository_backups(repository_id: str, *, whole_chains: bool) -> dict
             "checked_artifacts": 0,
             "errors": [],
             "message": "No backup artifacts to verify",
+            "manifest_check": manifest_check,
         }
 
     errors: list[dict[str, Any]] = []
@@ -893,6 +892,7 @@ def _check_repository_backups(repository_id: str, *, whole_chains: bool) -> dict
         "errors": errors,
         "corrupt": corrupt,
         "message": message,
+        "manifest_check": manifest_check,
     }
     from python.srv.services import notification_detectors
 

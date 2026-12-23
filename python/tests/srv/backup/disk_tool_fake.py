@@ -125,7 +125,7 @@ class FakeDiskTool:
         rebuild = "python.srv.services.catalog_rebuild"
         catalog = "python.srv.services.repository_catalog"
         config = "python.srv.services.config_backup_copies"
-        with (
+        patchers = (
             patch(f"{config}.list_repository_names", lambda *a, **kw: self.list_names(*a, **kw)),
             patch(f"{config}.load_metadata_to_file", lambda *a, **kw: self.load_to_file(*a, **kw)),
             patch(f"{config}.save_metadata", lambda *a, **kw: self.save(*a, **kw)),
@@ -146,5 +146,12 @@ class FakeDiskTool:
             patch(f"{rebuild}.disk_tool_reads_recursively", lambda: self.recursive),
             patch(f"{rebuild}.read_backup_info_tree", lambda *a, **kw: self.info_tree(*a, **kw)),
             patch(f"{rebuild}.read_storage_folder_info", lambda *a, **kw: {"immutability_supported": self.object_lock}),
-        ):
+            patch(f"{manifests}.list_disk_tool_backups", self.backup_names),
+        )
+        with contextlib.ExitStack() as stack:
+            for patcher in patchers:
+                stack.enter_context(patcher)
             yield self
+
+    def backup_names(self, repository: dict[str, Any], abr_path: str | None, **_kwargs: Any) -> set[str]:
+        return set(self.list_names(repository, abr_path, recursive=False)[0])

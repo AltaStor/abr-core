@@ -397,17 +397,11 @@ def _verify_local_repository(
     if check_backups:
         backup_health = chain_verify._verify_repository_backup_health(str(repository.get("id") or ""), whole_chains=whole_chains)
         manifests = chain_verify._manifest_outcomes(backup_health)
-        checks.append(
-            {
-                "name": "block_consistency",
-                "status": backup_health["status"],
-                "message": backup_health["message"],
-                **({"errors": backup_health["errors"]} if backup_health["errors"] else {}),
-            }
-        )
-        if backup_health["status"] == "failed" and not mode_problem:
-            message = f"Backup integrity check failed: {backup_health['message']}"
-            return {"status": "error", "checks": checks, "message": message, **manifests}
+        failure, manifest_warning = _backup_checks(checks, backup_health)
+        if failure and not mode_problem:
+            return {"status": "error", "checks": checks, "message": failure, **manifests}
+        if manifest_warning:
+            permission_warnings = [*permission_warnings, manifest_warning]
 
     if mode_problem:
         return {"status": "error", "checks": checks, "message": mode_problem, **manifests}
@@ -474,6 +468,21 @@ def _verify_s3_repository(repository: dict[str, Any], *, whole_chains: bool = Fa
         )
 
     backup_health = chain_verify._verify_repository_backup_health(str(repository.get("id") or ""), whole_chains=whole_chains)
+    failure, manifest_warning = _backup_checks(checks, backup_health)
+    manifests = chain_verify._manifest_outcomes(backup_health)
+    if failure:
+        return {"status": "error", "checks": checks, "message": failure, **manifests}
+
+    message = f"S3 repository is available; immutability: {object_lock._immutability_summary(immutability)}"
+    return {
+        "status": "success",
+        "checks": checks,
+        "message": f"{message}. Warning: {manifest_warning}" if manifest_warning else message,
+        **manifests,
+    }
+
+
+def _backup_checks(checks: list[dict[str, Any]], backup_health: dict[str, Any]) -> tuple[str | None, str | None]:
     checks.append(
         {
             "name": "block_consistency",
@@ -482,17 +491,14 @@ def _verify_s3_repository(repository: dict[str, Any], *, whole_chains: bool = Fa
             **({"errors": backup_health["errors"]} if backup_health["errors"] else {}),
         }
     )
-    manifests = chain_verify._manifest_outcomes(backup_health)
+    manifest_check = backup_health.get("manifest_check")
+    if manifest_check:
+        checks.append(manifest_check)
     if backup_health["status"] == "failed":
-        message = f"Backup integrity check failed: {backup_health['message']}"
-        return {"status": "error", "checks": checks, "message": message, **manifests}
-
-    return {
-        "status": "success",
-        "checks": checks,
-        "message": f"S3 repository is available; immutability: {object_lock._immutability_summary(immutability)}",
-        **manifests,
-    }
+        return f"Backup integrity check failed: {backup_health['message']}", None
+    if manifest_check and manifest_check["status"] == "failed":
+        return f"Backup integrity check failed: {manifest_check['message']}", None
+    return None, manifest_check["message"] if manifest_check and manifest_check["status"] == "warning" else None
 
 
 def test_s3_connection(payload: dict[str, Any]) -> dict[str, Any]:

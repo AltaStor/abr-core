@@ -92,15 +92,43 @@ class CatalogCopyTests(_Repository):
         self.assertEqual(session_manifests.point_manifest(point)["vm_name"], "in the catalog")
         self.assertEqual(self.tool.loaded, [])
 
-    def test_a_restore_reads_the_repository_and_takes_the_catalogs_copy_only_when_the_repository_has_none(self) -> None:
-        with_abrm = self.point("p1", self.session("t1", abrm={"vm_name": "in the repository"}))
+    def test_a_restore_takes_the_catalogs_copy_when_the_repository_has_none_or_a_damaged_or_changed_one(self) -> None:
+        same = self.point("p1", self.session("t1", abrm={"vm_name": "in the catalog"}))
         without = self.point("p2", self.session("t2"))
-        for point_id in ("p1", "p2"):
+        changed = self.point("p3", self.session("t3", abrm={"vm_name": "changed in the repository"}))
+        damaged = self.point("p4", self.session("t4"))
+        (self.root / "job-1" / "vm-1" / "t4" / "manifest.abrm").write_text('x\n  "vm_name": "in the catalog"}', encoding="utf-8")
+        for point_id in ("p1", "p2", "p3", "p4"):
             session_manifests.store_manifest(point_id, {"vm_name": "in the catalog"})
             self.addCleanup(session_manifests.drop_manifest, point_id)
 
-        self.assertEqual(session_manifests.restore_manifest(with_abrm)["vm_name"], "in the repository")
-        self.assertEqual(session_manifests.restore_manifest(without)["vm_name"], "in the catalog")
+        with self.assertLogs("python.srv.services.session_manifests", "WARNING") as logged:
+            manifests = [session_manifests.restore_manifest(point)["vm_name"] for point in (same, without, changed, damaged)]
+
+        self.assertEqual(manifests, ["in the catalog"] * 4)
+        self.assertEqual(len(self.tool.loaded), 4)
+        self.assertEqual(len(logged.output), 2)
+        self.assertIn("p3 uses the catalog's copy of its manifest: the repository's differs", logged.output[0])
+        self.assertIn("not valid JSON", logged.output[1])
+
+    def test_a_manifest_the_tool_cannot_fetch_still_fails_the_restore(self) -> None:
+        point = self.point("p1", self.session("t1", abrm={"vm_name": "in the repository"}))
+        session_manifests.store_manifest("p1", {"vm_name": "in the catalog"})
+        self.addCleanup(session_manifests.drop_manifest, "p1")
+
+        with patch.object(self.tool, "load", side_effect=StorageToolError("Access Denied")):
+            with self.assertRaises(session_manifests.ManifestUnreadable) as raised:
+                session_manifests.restore_manifest(point)
+
+        self.assertIn("Access Denied", str(raised.exception))
+
+    def test_a_damaged_manifest_without_a_catalog_copy_still_fails_the_restore(self) -> None:
+        folder = self.session("t1")
+        (folder / "manifest.abrm").write_text("x", encoding="utf-8")
+        point = self.point("p1", folder)
+
+        with self.assertRaises(session_manifests.ManifestUnreadable):
+            session_manifests.restore_manifest(point)
 
     def test_a_deleted_point_takes_its_catalog_copy_with_it(self) -> None:
         from python.srv.core.mongo_db_wrapper import delete_backup
@@ -215,6 +243,246 @@ class WritingTests(_Repository):
     def test_a_session_folder_that_is_gone_fails_the_session(self) -> None:
         with self.assertRaises(FileNotFoundError):
             session_manifests.write_session_manifest(self.repository, str(self.root / "gone"), {"point_id": "p1"}, [])
+
+
+GOOD = {"point_id": "p1", "vm_name": "VM-1", "vm_config": {"memory_mb": 2048, "guest_id": "debian12_64Guest"}}
+
+
+class ManifestCheckTests(_Repository):
+    def checked(self, text: str | None, *, stored: dict | None = GOOD, **extra) -> tuple[Path, tuple[list, list]]:
+        folder = self.session("t1")
+        if text is not None:
+            (folder / "manifest.abrm").write_text(text, encoding="utf-8")
+        self.point("p1", folder, **extra)
+        if stored is not None:
+            session_manifests.store_manifest("p1", stored)
+        self.addCleanup(session_manifests.drop_manifest, "p1")
+        return folder, session_manifests.manifest_findings([BACKUPS["p1"]])
+
+    def test_a_good_manifest_says_nothing_and_is_not_written(self) -> None:
+        _folder, found = self.checked(session_manifests.manifest_text(GOOD))
+
+        self.assertEqual(found, ([], []))
+        self.assertEqual(self.tool.saved, {})
+
+    def test_a_damaged_manifest_is_written_again_from_the_catalogs_copy(self) -> None:
+        text = session_manifests.manifest_text(GOOD)
+        folder, (errors, warnings) = self.checked("x" + text[1:])
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("The manifest of restore point p1 in the repository cannot be read", warnings[0]["message"])
+        self.assertIn("it was written again from the catalog's copy", warnings[0]["message"])
+        self.assertEqual((folder / "manifest.abrm").read_text(), text)
+
+    def test_a_changed_value_that_is_still_json_is_found_and_written_back(self) -> None:
+        text = session_manifests.manifest_text(GOOD)
+        folder, (errors, warnings) = self.checked(text.replace('"memory_mb": 2048', '"memory_mb": 1048'))
+
+        self.assertEqual(errors, [])
+        self.assertIn("differs from the copy the catalog kept of it; it was written again", warnings[0]["message"])
+        self.assertEqual((folder / "manifest.abrm").read_text(), text)
+
+    def test_a_deleted_manifest_is_written_back_while_the_disk_backups_are_there(self) -> None:
+        folder, (_errors, warnings) = self.checked(None)
+
+        self.assertIn("in the repository is not there; it was written again", warnings[0]["message"])
+        self.assertEqual(json.loads((folder / "manifest.abrm").read_text()), GOOD)
+
+    def test_a_session_whose_disk_backups_are_gone_gets_no_manifest(self) -> None:
+        folder = self.session("t1")
+        (folder / "scsi0.abri").unlink()
+        self.point("p1", folder)
+        session_manifests.store_manifest("p1", GOOD)
+        self.addCleanup(session_manifests.drop_manifest, "p1")
+
+        self.assertEqual(session_manifests.manifest_findings([BACKUPS["p1"]]), ([], []))
+        self.assertFalse((folder / "manifest.abrm").exists())
+
+    def test_without_a_catalog_copy_a_damaged_or_missing_manifest_is_an_error(self) -> None:
+        _folder, (errors, warnings) = self.checked("x", stored=None)
+
+        self.assertEqual(warnings, [])
+        self.assertIn("cannot be read", errors[0]["message"])
+        self.assertIn("the catalog holds no copy of it, so the restore point cannot be restored", errors[0]["message"])
+        self.assertEqual(self.tool.saved, {})
+        (_folder / "manifest.abrm").unlink()
+        self.assertIn("No manifest of restore point p1", session_manifests.manifest_findings([BACKUPS["p1"]])[0][0]["message"])
+
+    def test_a_manifest_that_cannot_be_written_back_leaves_the_point_pending(self) -> None:
+        self.tool.full.add("repo-1")
+
+        folder, (_errors, warnings) = self.checked("x")
+
+        self.assertIn("writing it again from the catalog's copy failed (Failed to write metadata", warnings[0]["message"])
+        self.assertIn("a restore uses the catalog's copy, and repo verify and repo rescan write it again", warnings[0]["message"])
+        self.assertTrue(BACKUPS["p1"]["manifest_pending"])
+        self.assertEqual((folder / "manifest.abrm").read_text(), "x")
+
+    def test_a_read_only_repository_is_not_written(self) -> None:
+        with patch.object(session_manifests, "read_only_now", return_value=True):
+            folder, (_errors, warnings) = self.checked("x")
+
+        self.assertIn("cannot be read", warnings[0]["message"])
+        self.assertTrue(warnings[0]["message"].endswith("; a restore uses the catalog's copy of it"))
+        self.assertEqual((folder / "manifest.abrm").read_text(), "x")
+
+    def test_a_manifest_the_tool_cannot_read_is_a_warning_and_nothing_is_written(self) -> None:
+        with patch.object(self.tool, "load", side_effect=StorageToolError("connection refused")):
+            _folder, (errors, warnings) = self.checked(session_manifests.manifest_text(GOOD))
+
+        self.assertEqual(errors, [])
+        self.assertIn("could not be read to check it", warnings[0]["message"])
+        self.assertIn("connection refused", warnings[0]["message"])
+        self.assertEqual(self.tool.saved, {})
+        self.assertNotIn("manifest_pending", BACKUPS["p1"])
+
+    def test_a_restore_point_that_changed_meanwhile_is_not_written(self) -> None:
+        folder = self.session("t1")
+        (folder / "manifest.abrm").write_text("x", encoding="utf-8")
+        point = self.point("p1", folder)
+        session_manifests.store_manifest("p1", GOOD)
+        self.addCleanup(session_manifests.drop_manifest, "p1")
+        BACKUPS["p1"] = {**point, "status": "deleting"}
+
+        _errors, warnings = session_manifests.manifest_findings([point])
+
+        self.assertIn("the restore point changed meanwhile, so it was left as it is", warnings[0]["message"])
+        self.assertEqual((folder / "manifest.abrm").read_text(), "x")
+
+    def test_a_check_that_breaks_is_a_warning_and_the_next_point_is_still_checked(self) -> None:
+        self.point("p0", self.session("t0"))
+        folder = self.session("t1")
+        (folder / "manifest.abrm").write_text("x", encoding="utf-8")
+        self.point("p1", folder)
+        with patch.object(session_manifests, "stored_manifest", side_effect=[RuntimeError("database gone"), GOOD]):
+            found = session_manifests.manifest_findings([BACKUPS["p0"], BACKUPS["p1"]])
+
+        self.assertEqual(found[0], [])
+        self.assertEqual(found[1][0]["message"], "The manifest of restore point p0 could not be checked: database gone")
+        self.assertIn("it was written again from the catalog's copy", found[1][1]["message"])
+
+    def test_a_written_back_manifest_is_held_as_long_as_the_point_and_no_longer(self) -> None:
+        held = "2030-01-01T00:00:00+00:00"
+        with (
+            patch.object(session_manifests, "is_s3_repository", return_value=True),
+            patch.object(session_manifests, "apply_repository_immutability") as hold,
+        ):
+            _folder, (_errors, warnings) = self.checked("x", immutability_expires_at=held)
+
+        self.assertIn("it was written again", warnings[0]["message"])
+        self.assertEqual(hold.call_count, 1)
+        self.assertEqual(hold.call_args.kwargs["retention_till"], session_manifests.retention_till_text(session_manifests.datetime.fromisoformat(held)))
+
+    def test_an_empty_name_an_import_filled_in_is_no_change_either(self) -> None:
+        held = {"point_id": "p1", "vm_name": "", "vm_config": {"memory_mb": 2048}}
+
+        _folder, found = self.checked(session_manifests.manifest_text(held), stored={**held, "vm_name": "t1"}, recovered={"by": "import"})
+
+        self.assertEqual(found, ([], []))
+
+    def test_the_names_an_import_gave_a_manifest_without_them_are_no_change(self) -> None:
+        held = {"point_id": "p1", "vm_config": {"memory_mb": 2048}}
+        stored = {**held, "vm_name": "t1", "vm_external_id": "imported-1"}
+
+        _folder, found = self.checked(session_manifests.manifest_text(held), stored=stored, recovered={"by": "import"})
+
+        self.assertEqual(found, ([], []))
+        self.assertEqual(self.tool.saved, {})
+
+    def test_a_pending_point_is_checked_too_and_is_no_longer_pending_once_written(self) -> None:
+        folder, (_errors, warnings) = self.checked("x", manifest_pending=True, manifest_error="bucket unreachable")
+
+        self.assertIn("it was written again from the catalog's copy", warnings[0]["message"])
+        self.assertEqual(json.loads((folder / "manifest.abrm").read_text()), GOOD)
+        self.assertNotIn("manifest_pending", BACKUPS["p1"])
+        self.assertNotIn("manifest_error", BACKUPS["p1"])
+
+    def test_points_without_disk_backups_of_the_tool_are_not_checked(self) -> None:
+        folder = self.session("t1")
+        (folder / "manifest.abrm").write_text("x", encoding="utf-8")
+        self.point("p1", folder)
+        BACKUPS["p1"] = {**BACKUPS["p1"], "artifact": {"disks": [{"destination_path": "/x/01.vmdk"}]}}
+
+        self.assertEqual(session_manifests.manifest_findings([BACKUPS["p1"]]), ([], []))
+        self.assertEqual(self.tool.loaded, [])
+
+    def test_the_repo_verify_check_names_the_first_problem_and_how_many_more(self) -> None:
+        self.assertEqual(session_manifests.manifest_check([])["status"], "ok")
+        _folder, _found = self.checked("x", stored=None)
+        second = self.session("t2")
+        self.point("p2", second)
+
+        check = session_manifests.manifest_check([BACKUPS["p1"], BACKUPS["p2"]])
+
+        self.assertEqual((check["name"], check["status"]), ("manifests", "failed"))
+        self.assertTrue(check["message"].endswith("(1 more like it)"))
+        self.assertEqual([error["point_id"] for error in check["errors"]], ["p1", "p2"])
+
+
+class VerifyReadsTheManifestTests(_Repository):
+    def setUp(self) -> None:
+        super().setUp()
+        from python.srv.services.engine import chain_verify, point_records
+
+        self.chain_verify = chain_verify
+        folder = self.session("t1", abrm={"point_id": "p1", "vm_config": {"memory_mb": 2048}})
+        self.folder = folder
+        BACKUPS["p1"] = point_records.normalize_backup_point(
+            {
+                "id": "p1",
+                "chain_id": "chain-1",
+                "job_id": "job-1",
+                "vm_id": "vm-1",
+                "repository_id": "repo-1",
+                "repository_type": "local",
+                "execution_type": "ActiveFull",
+                "full_backup": True,
+                "status": "available",
+                "created_at": "2026-06-01T12:00:00+00:00",
+                "artifact": {"session": "job-1/vm-1/t1", "disks": [{"disk_key": "d1", "abr_path": str(folder), "abr_backup_name": "scsi0"}]},
+            }
+        )
+        session_manifests.store_manifest("p1", {"point_id": "p1", "vm_config": {"memory_mb": 2048}})
+        self.addCleanup(session_manifests.drop_manifest, "p1")
+        verified = {"disk_key": "d1", "status": "ok", "message": "Verified"}
+        self.enterContext(patch.object(chain_verify, "_verify_disk_artifact", return_value=verified))
+
+    def test_a_chain_with_a_changed_manifest_is_a_warning_and_the_manifest_is_good_again(self) -> None:
+        (self.folder / "manifest.abrm").write_text('{"point_id": "p1", "vm_config": {"memory_mb": 1048}}', encoding="utf-8")
+
+        report = self.chain_verify.verify_backup_chain(BACKUPS["p1"]["chain_id"])
+
+        self.assertEqual(report["result"], "warning")
+        self.assertIn("it was written again from the catalog's copy", report["warnings"][0]["message"])
+        self.assertEqual(json.loads((self.folder / "manifest.abrm").read_text())["vm_config"]["memory_mb"], 2048)
+        self.assertEqual(self.chain_verify.verify_backup_chain(BACKUPS["p1"]["chain_id"])["result"], "valid")
+
+    def test_a_chain_whose_manifest_no_restore_could_use_is_invalid(self) -> None:
+        (self.folder / "manifest.abrm").write_text("x", encoding="utf-8")
+        session_manifests.drop_manifest("p1")
+
+        report = self.chain_verify.verify_backup_chain(BACKUPS["p1"]["chain_id"])
+
+        self.assertEqual(report["result"], "invalid")
+        self.assertEqual(report["errors"][0]["point_id"], "p1")
+        self.assertEqual(
+            self.chain_verify._verify_report_summary(report), "The manifest of 1 restore point(s) cannot be used by a restore"
+        )
+
+    def test_repo_verify_lists_the_manifests_check_and_fails_on_a_manifest_no_restore_could_use(self) -> None:
+        from python.srv.services.engine import repository_checks
+
+        health = {"status": "ok", "message": "Verified 1 backup artifact(s)", "errors": []}
+        checks: list[dict] = []
+        warning = {"name": "manifests", "status": "warning", "message": "written again"}
+        self.assertEqual(repository_checks._backup_checks(checks, {**health, "manifest_check": warning}), (None, "written again"))
+        self.assertEqual([check["name"] for check in checks], ["block_consistency", "manifests"])
+        failed = {"name": "manifests", "status": "failed", "message": "cannot be restored"}
+
+        failure, _ = repository_checks._backup_checks([], {**health, "manifest_check": failed})
+
+        self.assertEqual(failure, "Backup integrity check failed: cannot be restored")
 
 
 class SessionFolderTests(unittest.TestCase):

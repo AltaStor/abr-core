@@ -252,7 +252,8 @@ def verify_finished(task: dict[str, Any], report: dict[str, Any]) -> None:
         errors = [item for item in report.get("errors") or [] if isinstance(item, dict)]
         vm = params.get("vm_name") or task.get("resource_external_id") or "-"
         job = JOBS.get(str(task.get("job_id") or "")) or {}
-        found = "found damaged data" if damaged else "could not check every restore point"
+        unusable = bool(errors) and all(error.get("manifest") for error in errors)
+        found = "found damaged data" if damaged else "found a manifest no restore could use" if unusable else "could not check every restore point"
         lines = [
             f"The verification of the backup of {vm} {found}.",
             "",
@@ -303,16 +304,19 @@ def verify_refused(task: dict[str, Any], backup_id: str, code: str, message: str
 
 def repository_verify_failed(repository: dict[str, Any], health: dict[str, Any]) -> None:
     try:
-        if health.get("status") != "failed":
+        manifests = health.get("manifest_check") if isinstance(health.get("manifest_check"), dict) else {}
+        unusable = manifests.get("status") == "failed"
+        if health.get("status") != "failed" and not unusable:
             return
         marks = health.get("corrupt") if isinstance(health.get("corrupt"), dict) else {}
         damaged = sorted({str(item.get("point_id")) for item in health.get("errors") or [] if isinstance(item, dict) and item.get("damaged")})
-        found = "found damaged data" if damaged else "could not check every restore point"
+        found = "found damaged data" if damaged else "could not check every restore point" if health.get("status") == "failed" else "found a manifest no restore could use"
         name = repository.get("name") or repository.get("id")
         lines = [
             f"Repo verify of repository {name} {found}.",
             "",
             str(health.get("message") or ""),
+            *([str(manifests.get("message") or "")] if unusable else []),
         ]
         if damaged:
             lines += [
