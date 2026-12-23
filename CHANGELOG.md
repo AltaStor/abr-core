@@ -409,6 +409,8 @@ All notable changes to this project are documented in this file.
   is now read from its storage; when the storage tells none, the backup fails naming the disk and `qm disk rescan`.
   The inventory reads it the same way, so the VM tree shows its size and `abr inventory list-vms --output json` counts
   it in the VM's `disk_capacity_bytes`; when the storage tells none, the disk is still shown as 0 B.
+- `abr repo rebuild --output json` ended with exit code 0 when a session was unreadable or had no parent, while the
+  table form ended with 4 as documented, so a script took an incomplete rebuild for a complete one. Both forms exit 4.
 - An NFS repository address was compared with the other repositories as a folder of the server's working
   directory: abr repo add refused one with repository_path_overlaps when that directory lay inside a local repository,
   and missed the same export written with the server name in capitals. An NFS address is now compared with the NFS

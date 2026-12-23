@@ -1214,12 +1214,12 @@ class RepositoryCommands:
                         file=sys.stderr,
                     )
                 continue
+            if result.get("classes", {}).get("unreadable") or result.get("broken_links"):
+                status = INVALID_STATE
             if deps.context.output != "table":
                 deps.context.print_output(result, [("repository_name", "REPOSITORY")])
                 continue
             _print_rebuild_report(result)
-            if result.get("classes", {}).get("unreadable") or result.get("broken_links"):
-                status = INVALID_STATE
         if failed and deps.context.output == "table":
             verb = "checked" if args.dry_run else "rebuilt"
             print(

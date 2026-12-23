@@ -178,6 +178,50 @@ class RebuildAllTests(unittest.TestCase):
         error = _documents(err[err.index("{"):])[0]["error"]
         self.assertEqual(error["details"], {"repository_id": "r-broken"})
 
+    def incomplete(self, **found) -> None:
+        report = {**_report("copy", False), **found}
+        self.answers = {"r-copy": (200, report)}
+
+    def test_an_unreadable_manifest_exits_4_in_both_forms(self) -> None:
+        self.incomplete(classes={"complete": 0, "unreadable": 1})
+
+        for output in ("table", "json"):
+            for dry_run in ((), ("--dry-run",)):
+                with self.subTest(output=output, dry_run=bool(dry_run)):
+                    code, _out, err = self.run_cli("--output", output, "repo", "rebuild", "--id", "r-copy", *dry_run)
+                    self.assertEqual(code, INVALID_STATE, err)
+
+    def test_a_session_without_a_parent_exits_4_in_both_forms(self) -> None:
+        self.incomplete(broken_links=[{"session_id": "s-2", "reason": "no parent"}])
+
+        for output in ("table", "json"):
+            with self.subTest(output=output):
+                code, _out, err = self.run_cli("--output", output, "repo", "rebuild", "--id", "r-copy")
+                self.assertEqual(code, INVALID_STATE, err)
+
+    def test_json_of_every_repository_with_an_unreadable_manifest_gives_each_report_and_exits_4(self) -> None:
+        self.incomplete(classes={"complete": 0, "unreadable": 1})
+
+        code, out, _err = self.run_cli("--output", "json", "repo", "rebuild", "--all")
+
+        self.assertEqual(code, INVALID_STATE)
+        self.assertEqual([report["repository_name"] for report in _documents(out)], ["broken", "copy", "Initial Repo"])
+
+    def test_json_of_a_complete_rebuild_exits_0(self) -> None:
+        self.answers = {}
+
+        code, out, err = self.run_cli("--output", "json", "repo", "rebuild", "--id", "r-copy")
+
+        self.assertEqual(code, 0, err)
+        self.assertEqual(_documents(out)[0]["classes"], {"complete": 2})
+
+    def test_a_repository_that_fails_gives_its_exit_over_an_unreadable_manifest_of_another(self) -> None:
+        self.answers["r-copy"] = (200, {**_report("copy", False), "classes": {"complete": 0, "unreadable": 1}})
+
+        code, _out, _err = self.run_cli("--output", "json", "repo", "rebuild", "--all")
+
+        self.assertEqual(code, GENERAL_ERROR)
+
 
 if __name__ == "__main__":
     unittest.main()
