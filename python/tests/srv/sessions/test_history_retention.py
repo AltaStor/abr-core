@@ -684,6 +684,8 @@ class LimitTests(_Stores):
     def test_a_dry_run_reports_what_the_change_removes_and_saves_nothing(self) -> None:
         AUDIT_RECORDS.clear()
         self.addCleanup(AUDIT_RECORDS.clear)
+        # The limits count from the real clock here, and the sessions of setUp have fixed dates that grow older than them
+        TASKS.clear()
         self.add(_task("forty-days", ended=(datetime.now(timezone.utc) - timedelta(days=40)).isoformat()), _task("recent", ended=datetime.now(timezone.utc).isoformat()))
         for days in (100, 50, 1):
             AUDIT_RECORDS.append({"id": f"a-{days}", "timestamp": timestamp(datetime.now(timezone.utc) - timedelta(days=days))})
