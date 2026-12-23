@@ -25,6 +25,8 @@ from python.srv.services.engine import common, repository_records
 from python.srv.services.share_mount import mount_if_managed, unmounted_share_message
 
 LOGGER = logging.getLogger(__name__)
+DATA_FILE_ENDING = ".abrd"
+INDEX_AND_DATA_ENDINGS = (".abri", DATA_FILE_ENDING)
 
 
 @dataclass(frozen=True)
@@ -374,6 +376,26 @@ def _stored_backup_names(repository: dict[str, Any], abr_path: str) -> set[str] 
         return list_disk_tool_backups(repository, abr_path, timeout=60)
     except StorageToolError:
         return None
+
+
+def _whole_backup_names(repository: dict[str, Any], abr_path: str) -> set[str] | None:
+    names = _stored_backup_names(repository, abr_path)
+    if names is None or is_s3_repository(repository):
+        return names
+    whole: set[str] = set()
+    for name in names:
+        try:
+            os.stat(f"{abr_path}/{name}{DATA_FILE_ENDING}")
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        whole.add(name)
+    return whole
+
+
+def _backup_files_present(abr_path: str, backup_name: str) -> bool:
+    return all(os.path.exists(f"{abr_path}/{backup_name}{ending}") for ending in INDEX_AND_DATA_ENDINGS)
 
 
 def _stored_backup_is_absent(repository: dict[str, Any], abr_path: str, backup_name: str) -> bool:

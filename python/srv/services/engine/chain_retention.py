@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -96,7 +95,7 @@ def reconcile_repository_points(repository: dict[str, Any], *, only: set[str] | 
         unreadable = False
         for abr_path, backup_name in locations:
             if abr_path not in listings:
-                listings[abr_path] = point_storage._stored_backup_names(repository, abr_path)
+                listings[abr_path] = point_storage._whole_backup_names(repository, abr_path)
             names = listings[abr_path]
             if names is None:
                 unreadable = True
@@ -148,9 +147,23 @@ def reconcile_repository_points(repository: dict[str, Any], *, only: set[str] | 
     return summary
 
 
+def ensure_points_mounted(points: list[dict[str, Any]]) -> None:
+    repository_ids: set[str] = set()
+    for point in points:
+        if point.get("status") in POINTS_LEAVING:
+            continue
+        own = str(point.get("repository_id") or "")
+        artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+        disks = [disk for disk in artifact.get("disks") or [] if isinstance(disk, dict)]
+        repository_ids.update({str(disk.get("repository_id") or own) for disk in disks} or {own})
+    for repository_id in sorted(repository_id for repository_id in repository_ids if repository_id in REPOSITORIES):
+        point_storage._ensure_share_mounted(REPOSITORIES[repository_id])
+
+
 def _looks_lost(point: dict[str, Any]) -> bool:
     """Whether a file of a restore point is not where the catalog has it. Only a listing of its folder is sure."""
-    return any(not os.path.exists(f"{folder}/{name}.abri") for folder, name in point_storage._point_artifact_locations(point))
+    locations = point_storage._point_artifact_locations(point)
+    return any(not point_storage._backup_files_present(folder, name) for folder, name in locations)
 
 
 def _newest_chain(job_id: str, vm_id: str, repository_id: str) -> list[dict[str, Any]]:

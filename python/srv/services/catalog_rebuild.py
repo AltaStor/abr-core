@@ -128,6 +128,7 @@ class FoundSession:
     abr_path: str
     label: str
     disk_names: set[str] = field(default_factory=set)
+    without_data: set[str] = field(default_factory=set)
     has_manifest_object: bool = False
     manifest: dict[str, Any] | None = None
     legacy_path: str = ""
@@ -173,6 +174,16 @@ def found_sessions(abr_path: str, label: str, backups: list[str], metadata: list
         if leaf == MANIFEST_BACKUP_NAME and chain_import._is_session_folder_name(folder):
             session(folder).has_manifest_object = True
     return sessions
+
+
+def _data_file_gone(session: FoundSession, name: str) -> bool:
+    try:
+        os.stat(f"{session.abr_path}/{name}.abrd")
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def read_manifest(
@@ -1197,7 +1208,12 @@ class Rebuild:
             ) from exc
         self.definition_names = repository_catalog.definitions_in_listing(metadata)
         self.listed_metadata = metadata
-        return found_sessions(abr_path, label, backups, metadata)
+        sessions = found_sessions(abr_path, label, backups, metadata)
+        if not is_s3_repository(self.repository):
+            for session in sessions.values():
+                session.without_data = {name for name in session.disk_names if _data_file_gone(session, name)}
+                session.disk_names -= session.without_data
+        return sessions
 
     def _fetch_manifests(
         self, wanted: list[FoundSession], found: list[FoundSession]
@@ -1319,7 +1335,11 @@ class Rebuild:
             )
 
         self.progress(10, f"Reading the manifests of {len(to_read)} session(s)")
-        read = [session for session in to_read if session.has_manifest_object or session.disk_names]
+        read = [
+            session
+            for session in to_read
+            if session.has_manifest_object or session.disk_names or session.without_data
+        ]
         blobs = self._fetch_manifests(read, list(sessions.values()))
         start = 10 if blobs is None else 65
         read_manifests(
@@ -1584,12 +1604,12 @@ class Rebuild:
 
     def _note_skipped_disks(self, session: FoundSession, missing: list[str]) -> None:
         if len(self.report["skipped"]) < REPORT_LIMIT:
+            no_data = [name for name in missing if name in session.without_data]
+            no_index = [name for name in missing if name not in session.without_data]
+            reasons = [f"no index of disk backup(s) {', '.join(no_index)}"] if no_index else []
+            reasons += [f"no data file of disk backup(s) {', '.join(no_data)}"] if no_data else []
             self.report["skipped"].append(
-                {
-                    "session": session.label,
-                    "class": "partial",
-                    "reason": f"registered as missing: no index of disk backup(s) {', '.join(missing)}",
-                }
+                {"session": session.label, "class": "partial", "reason": f"registered as missing: {'; '.join(reasons)}"}
             )
 
     def _parent(

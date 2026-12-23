@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 MOUNT_POINT = "mount_point"
 NEWEST_POINTS = 5
 NOT_THERE = {errno.ENOENT, errno.ENOTDIR}
+UNREADABLE = "cannot be opened"
 
 
 def _metadata(repository: dict[str, Any]) -> dict[str, Any]:
@@ -105,6 +106,15 @@ def _advice(name: str) -> str:
     )
 
 
+def _cannot_open(path: Path, name: str, exc: OSError) -> str:
+    opened = f"The folder {path} of repository {name} {UNREADABLE} ({exc.strerror or exc})"
+    if exc.errno in (errno.EACCES, errno.EPERM):
+        return f"{opened}: the backup service may not read it. Give the folder back to the service user (mode 750), then try again"
+    if exc.errno == errno.EIO:
+        return f"{opened}. Check the disk it lies on, then try again"
+    return f"{opened}. {_advice(name)}"
+
+
 def missing_disk_message(repository: dict[str, Any], mountinfo: Path | None = None) -> str | None:
     """Why the folder of a repository is not the repository now, or None when it is or when nothing speaks against it."""
     if not _is_checked(repository):
@@ -112,7 +122,11 @@ def missing_disk_message(repository: dict[str, Any], mountinfo: Path | None = No
     path = _path(repository)
     name = str(repository.get("name") or repository.get("id") or "")
     # Looking for the marker walks into the folder, which makes an automatic mount happen before the mounts are read
-    marked = (path / CATALOG_FOLDER / f"{MARKER_NAME}.abrm").exists()
+    unreadable: OSError | None = None
+    try:
+        marked = (path / CATALOG_FOLDER / f"{MARKER_NAME}.abrm").exists()
+    except OSError as exc:
+        marked, unreadable = False, exc
     try:
         holding = _file_system(path, mountinfo)
     except OSError as exc:
@@ -122,10 +136,12 @@ def missing_disk_message(repository: dict[str, Any], mountinfo: Path | None = No
         return None
     try:
         path.stat()
+        if unreadable is not None:
+            raise unreadable
     except OSError as exc:
         if exc.errno in NOT_THERE:
             return f"The folder {path} of repository {name} does not exist, so its disk may not be mounted. {_advice(name)}"
-        return f"The folder {path} of repository {name} cannot be opened ({exc.strerror or exc}). {_advice(name)}"
+        return _cannot_open(path, name, exc)
     if holding is None:
         return None
     known = str(_metadata(repository).get(MOUNT_POINT) or "")
@@ -134,7 +150,11 @@ def missing_disk_message(repository: dict[str, Any], mountinfo: Path | None = No
         return None
     # A few old backups may be left under the mount point, from a time before the disk was mounted there
     folders = _backup_folders(repository, path, newest=NEWEST_POINTS if moved_up else None)
-    if any(folder.exists() for folder in folders) or (not folders and (marked or not moved_up)):
+    try:
+        found = any(folder.exists() for folder in folders)
+    except OSError as exc:
+        return _cannot_open(path, name, exc)
+    if found or (not folders and (marked or not moved_up)):
         return None
     if moved_up:
         return (

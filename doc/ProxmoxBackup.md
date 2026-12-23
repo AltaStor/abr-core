@@ -336,6 +336,7 @@ Only the current state of the disks is backed up: no PVE snapshots of the VM and
 | EFI disk (`efidisk0`) | Like a disk | Like a disk |
 | TPM state (`tpmstate0`) | In full every time, since PVE attaches it only for the backup | Like a disk |
 | A physical disk passed through by its path | Like a disk | A new VM gets it as a volume on the storage chosen, with a warning; an in-place restore leaves the VM's physical disk as it is |
+| A disk whose line has no `size=` | Like a disk: its size is read from its storage, by the backup and by the inventory. When the storage tells none, the inventory shows the disk as 0 B and the backup fails naming the disk, the reason and `qm disk rescan --vmid <vmid>`; a device passed through without `size=` fails naming `qm set` with `size=` | Like a disk |
 | A disk marked `backup=0` | Left out | PVE comments its line out in the restored configuration |
 | CD-ROM drive or empty drive | Left out | The drive comes back as configured; its ISO must be on a storage of the target node |
 | Unused volumes (`unused0`, ...) | Left out | PVE drops them from the restored configuration |

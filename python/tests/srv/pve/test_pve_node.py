@@ -511,6 +511,51 @@ class NodeTests(unittest.TestCase):
             self.assertEqual((vm["name"], vm["unused_volumes"][0]["capacity_bytes"]), ("uefi-vm", None))
         self.assertIn("Could not list the volumes of VM 9002 on storage local-lvm", "\n".join(logs.output))
 
+    def _sizeless(self, rows, asked=None):
+        fake = self._content(rows)
+        config = {
+            **CONFIG_9002,
+            "scsi0": "local-lvm:vm-9002-disk-1,iothread=1",
+            "virtio0": "local-lvm:vm-9001-disk-3",
+            "scsi10": "/dev/disk/by-id/ata-SSD-1,backup=0",
+        }
+        fake.routes[("GET", "/nodes/node1/qemu/9002/config")] = {"data": config}
+        for volume, size in (asked or {}).items():
+            fake.routes[("GET", f"/nodes/node1/storage/local-lvm/content/{volume}")] = {"data": {"size": size}}
+        return fake
+
+    def _disk_sizes(self, inventory):
+        return {
+            disk["name"]: (disk["capacity_bytes"], disk["capacity_gb"]) for disk in inventory["disks"] if disk["vm_id"] == "9002"
+        }
+
+    def test_a_disk_without_a_size_in_its_line_takes_the_size_its_storage_tells(self):
+        fake = self._sizeless([{"volid": "local-lvm:vm-9002-disk-1", "size": 5 << 30}], {"local-lvm:vm-9001-disk-3": 1 << 30})
+
+        sizes = self._disk_sizes(self.node(fake).get_inventory())
+
+        self.assertEqual((sizes["scsi0"], sizes["virtio0"], sizes["scsi10"]), ((5 << 30, 5.0), (1 << 30, 1.0), (0, 0.0)))
+        content = [request.url.path for request in fake.requests if "/content" in request.url.path]
+        self.assertEqual(
+            content,
+            [
+                "/api2/json/nodes/node1/storage/local-lvm/content",
+                "/api2/json/nodes/node1/storage/local-lvm/content/local-lvm:vm-9001-disk-3",
+            ],
+        )
+
+    def test_a_disk_whose_size_no_storage_tells_stays_unsized_and_the_rest_is_listed(self):
+        fake = self._sizeless(None)
+        with self.assertLogs("python.srv.plugins.pve.pve", "WARNING") as logs:
+            inventory = self.node(fake).get_inventory()
+
+        sizes = self._disk_sizes(inventory)
+        self.assertEqual((sizes["scsi0"], sizes["virtio0"], sizes["scsi1"]), ((0, 0.0), (0, 0.0), (4 << 30, 4.0)))
+        self.assertEqual([vm["vm_id"] for vm in inventory["virtual_machines"]], ["9002", "9004"])
+        self.assertIn("Could not read the size of volume local-lvm:vm-9001-disk-3 on node node1", "\n".join(logs.output))
+        asked = [request.url.path.rsplit("/", 1)[-1] for request in fake.requests if "/content/" in request.url.path]
+        self.assertEqual(asked, ["local-lvm:vm-9001-disk-3"])
+
     def _permissions(self, answer):
         fake = _cluster()
         fake.routes[("GET", "/access/permissions")] = answer

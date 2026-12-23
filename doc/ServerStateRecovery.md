@@ -386,8 +386,11 @@ manifests of the new sessions with another (`meta_load --recursive`). A third
 manifests only round it, and in an S3 repository with Object Lock until when
 each point is held. When only a few sessions of a repository are new, or with a
 disk tool without `--recursive`, the manifests are read one a call, a few at a
-time (`ALTASTOR_REBUILD_READ_THREADS`, 4). The rebuild writes nothing into the
-repository, and a second run registers only what is still missing.
+time (`ALTASTOR_REBUILD_READ_THREADS`, 4). A repository at the mount point of
+a disk of its own, whose `lost+found` the server cannot open (ext4 makes it for
+root), is listed and read folder by folder without `lost+found`; any other
+folder it cannot open still stops the rebuild. The rebuild writes nothing into
+the repository, and a second run registers only what is still missing.
 
 - Every restore point keeps the ID, job ID and session ID its manifest names.
   A session written by 26.11 or earlier, whose manifest names no point ID, gets
@@ -401,8 +404,10 @@ repository, and a second run registers only what is still missing.
   The capacity is compared to the byte, and at the two decimals of a GB when a
   record has no exact one.
 - A session with a disk backup missing is registered as missing, and the
-  incrementals on it with a broken chain. A folder without a manifest, or with
-  one the tool cannot read, is listed and not registered.
+  incrementals on it with a broken chain. In a file repository a disk backup
+  whose index is left without its data file (.abrd) counts as missing. A
+  folder without a manifest, or with one the tool cannot read, is listed and
+  not registered.
 - Each point gets its backup session back under its own ID, marked as
   recovered, so session lists and reports show it.
 - A job or inventory the points refer to and the catalog lacks comes back from

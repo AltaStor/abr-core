@@ -387,6 +387,30 @@ All notable changes to this project are documented in this file.
   incremental on it, ended as completed and could not be restored. A run now looks for the files of the backups it
   builds on, marks those without files missing, and goes on from the newest whole backup or takes an active full
   (`MissingBackups`), with a warning in its session.
+- A restore point whose data file (.abrd) was gone while its index (.abri) was left stayed available: the next run was
+  an incremental on it without a warning, `abr repo rescan` and `abr repo rebuild` took it as whole, and no later
+  restore point could be restored. Runs, rescans and rebuilds now count such a point as missing, the same as one whose
+  folder is gone; S3 repositories are not looked at.
+- A local repository at the mount point of an ext4 disk could not be listed past the disk's `lost+found`, which belongs
+  to root: `abr repo rebuild` failed and registered nothing, `abr repo add` said the disk held no sessions and `abr repo
+  rescan` did not count unknown ones. The server now lists such a repository folder by folder and leaves `lost+found`
+  out; any other folder it cannot open is still an error.
+- `abr backup verify` of a chain in a repository whose disk was not mounted read the empty folder: the tool's
+  "Directory does not exist" failed it with exit 4 instead of the refusal that `abr repo rescan` gives. It is now refused
+  at once (409 `repository_disk_not_mounted`, or `repository_share_not_mounted` for a share) with the message that
+  names the disk and what to do, and starts no session; a scheduled verify fails its session with that message and
+  sends `backup.verify_failed`.
+- One local repository whose folder the server could not read (owner or mode changed, a disk with I/O errors) made
+  `abr repo list` and every command that reads it answer internal_error for all repositories, and a scheduled backup
+  into it left no session. Such a repository is now shown unavailable with "cannot be opened" and the reason, its
+  backups end as failed sessions that name the folder, and the other repositories work as before.
+- Proxmox VE: a VM with a disk whose configuration line had no `size=`, which PVE keeps for information only, could not
+  be backed up ("run file: disks.drive-scsi1.size is out of range"), while vzdump backed it up. The size of such a disk
+  is now read from its storage; when the storage tells none, the backup fails naming the disk and `qm disk rescan`.
+  The inventory reads it the same way, so the VM tree shows its size and `abr inventory list-vms --output json` counts
+  it in the VM's `disk_capacity_bytes`; when the storage tells none, the disk is still shown as 0 B.
+- `abr repo rebuild --output json` ended with exit code 0 when a session was unreadable or had no parent, while the
+  table form ended with 4 as documented, so a script took an incomplete rebuild for a complete one. Both forms exit 4.
 - An NFS repository address was compared with the other repositories as a folder of the server's working
   directory: abr repo add refused one with repository_path_overlaps when that directory lay inside a local repository,
   and missed the same export written with the server name in capitals. An NFS address is now compared with the NFS

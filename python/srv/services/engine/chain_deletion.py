@@ -631,11 +631,12 @@ def _ensure_data_is_there(repository: dict[str, Any] | None, *, force: bool) -> 
     if lost is None:
         point_storage._ensure_share_mounted(repository)
         return None
+    hint = "" if repository_disk.UNREADABLE in lost else ". To remove the restore points from the catalog alone, delete them with --force"
     common._ensure(
         force,
         409,
         "repository_disk_not_mounted",
-        f"{lost}. To remove the restore points from the catalog alone, delete them with --force",
+        f"{lost}{hint}",
         repository=(repository or {}).get("name"),
         path=(repository or {}).get("path"),
     )

@@ -251,6 +251,7 @@ def inventory_backup_folder(repository: dict[str, Any]) -> str:
 # Repositories that are a folder of the appliance: a local one, or an SMB one,
 # whose path is where the appliance mounts the share its hosts reach.
 FILE_REPOSITORY_TYPES = frozenset({"local", "smb"})
+LOST_AND_FOUND = "lost+found"
 
 
 def is_file_repository(repository: dict[str, Any] | None) -> bool:
@@ -925,6 +926,7 @@ def list_repository_names(
     *,
     recursive: bool = True,
     timeout: int = 600,
+    subfolder: str = "",
 ) -> tuple[list[str], list[str]]:
     """The names under abr_path that hold a backup, and those that hold metadata, as paths relative to it.
 
@@ -936,7 +938,19 @@ def list_repository_names(
             "the backup tool is too old to list the sessions of a repository: it does not take list --metadata. "
             "Install the disk tools of this server version"
         )
+    folders = _folders_beside_lost_and_found(repository, abr_path) if recursive and not subfolder else None
+    if folders is not None:
+        backups, metadata = list_repository_names(repository, abr_path, recursive=False, timeout=timeout)
+        for folder in folders:
+            inner_backups, inner_metadata = list_repository_names(
+                repository, abr_path, recursive=True, timeout=timeout, subfolder=folder
+            )
+            backups.extend(f"{folder}/{name}" for name in inner_backups)
+            metadata.extend(f"{folder}/{name}" for name in inner_metadata)
+        return backups, metadata
     command = ["list", "--json", "--metadata", *disk_tool_storage_args(repository, abr_path=abr_path)]
+    if subfolder:
+        command.extend(["--path", subfolder])
     if recursive:
         command.insert(2, "--recursive")
     # The listing of a large repository is far longer than the tail kept of a tool's output
@@ -945,6 +959,26 @@ def list_repository_names(
     backups = [str(name) for name in document.get("backups") or [] if str(name)]
     metadata = [str(name) for name in document.get("metadata") or [] if str(name)]
     return backups, metadata
+
+
+def _folders_beside_lost_and_found(repository: dict[str, Any], abr_path: str | None) -> list[str] | None:
+    if str(repository.get("type") or "").strip().lower() not in FILE_REPOSITORY_TYPES:
+        return None
+    root = str(abr_path if abr_path is not None else repository.get("path") or "").strip()
+    lost = os.path.join(root, LOST_AND_FOUND)
+    if not root or not os.path.ismount(root) or os.path.islink(lost) or not os.path.isdir(lost):
+        return None
+    if os.access(lost, os.R_OK | os.X_OK):
+        return None
+    try:
+        with os.scandir(root) as entries:
+            names = sorted(
+                entry.name for entry in entries if entry.name != LOST_AND_FOUND and entry.is_dir(follow_symlinks=False)
+            )
+    except OSError:
+        return None
+    logger.debug("Listing %s without %s, which belongs to its file system and cannot be opened", root, LOST_AND_FOUND)
+    return names
 
 
 def disk_tool_reads_recursively(tool_path: Path | None = None) -> bool:
@@ -985,6 +1019,41 @@ def _read_entries(
     return entries
 
 
+def _tree_entries(
+    repository: dict[str, Any],
+    abr_path: str | None,
+    head: list[str],
+    *,
+    timeout: int,
+    on_progress: Callable[[int], None] | None,
+    tool_path: Path | None,
+) -> list[dict[str, Any]]:
+    folders = _folders_beside_lost_and_found(repository, abr_path)
+    if folders is not None and any(list_repository_names(repository, abr_path, recursive=False, timeout=timeout)):
+        folders = None
+    if folders is None:
+        return _read_entries(
+            [*head, *disk_tool_storage_args(repository, abr_path=abr_path)],
+            timeout=timeout,
+            on_progress=on_progress,
+            tool_path=tool_path,
+        )
+    entries: list[dict[str, Any]] = []
+    for position, folder in enumerate(folders):
+        done = position * 100
+        for entry in _read_entries(
+            [*head, *disk_tool_storage_args(repository, abr_path=abr_path), "--path", folder],
+            timeout=timeout,
+            on_progress=(lambda percent, done=done: on_progress((done + percent) // len(folders)))
+            if on_progress
+            else None,
+            tool_path=tool_path,
+        ):
+            entry["name"] = f"{folder}/{entry.get('name') or ''}"
+            entries.append(entry)
+    return entries
+
+
 def load_metadata_tree(
     repository: dict[str, Any],
     abr_path: str | None,
@@ -1000,8 +1069,10 @@ def load_metadata_tree(
     listing, or StorageToolError for one that cannot be read.
     """
     blobs: dict[str, str | StorageToolError] = {}
-    for entry in _read_entries(
-        ["meta_load", "--name", name, *disk_tool_storage_args(repository, abr_path=abr_path)],
+    for entry in _tree_entries(
+        repository,
+        abr_path,
+        ["meta_load", "--name", name],
         timeout=timeout,
         on_progress=on_progress,
         tool_path=tool_path,
@@ -1029,11 +1100,8 @@ def read_backup_info_tree(
 
     A backup that cannot be read has the reason under error and no other field of its own.
     """
-    entries = _read_entries(
-        ["info", *disk_tool_storage_args(repository, abr_path=abr_path)],
-        timeout=timeout,
-        on_progress=on_progress,
-        tool_path=tool_path,
+    entries = _tree_entries(
+        repository, abr_path, ["info"], timeout=timeout, on_progress=on_progress, tool_path=tool_path
     )
     return {str(entry.get("name") or ""): entry for entry in entries}
 

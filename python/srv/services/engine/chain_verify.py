@@ -154,6 +154,7 @@ def verify_backup_chain(
         raise api_error(404, "backup_not_found", "Backup chain not found", backup_id=backup_id)
     if point_ids is not None:
         points = [point for point in points if str(point.get("id") or "") in point_ids]
+    chain_retention.ensure_points_mounted(points)
 
     warnings: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
@@ -485,6 +486,9 @@ def _verify_in_session(
             {"progress": 100, "message": str(exc.message), "finished_at": utc_now()},
             status="failed",
         )
+        from python.srv.services import notification_detectors
+
+        notification_detectors.verify_refused(dict(TASKS.get(task_id) or {"id": task_id}), backup_id, exc.code, str(exc.message))
         raise
     except Exception as exc:
         LOGGER.exception("Verification of backup '%s' failed", backup_id)
@@ -632,10 +636,11 @@ def _verify_job_chains(job_id: str, run: dict[str, Any]) -> None:
                 details={"job": audit_service.job_target(JOBS.get(job_id) or {"id": job_id})},
             )
             try:
-                report = _run_verify_session(
-                    chain_id, str(task["id"]), point_ids=point_ids, found_by=f"the verify schedule of job {name}"
-                )
+                report = _run_verify_session(chain_id, str(task["id"]), point_ids=point_ids, found_by=f"the verify schedule of job {name}")
                 results.append(str(report.get("result") or ""))
+            except ApiError as exc:
+                LOGGER.warning("Scheduled verify of chain %s of job %s could not run: %s", chain_id, name, exc.message)
+                results.append("invalid")
             except Exception:
                 LOGGER.exception("Scheduled verify of chain %s of job %s failed", chain_id, name)
                 results.append("invalid")
@@ -667,6 +672,7 @@ def verify_backup_chain_request(
     if not points:
         raise api_error(404, "backup_not_found", "Backup chain not found", backup_id=backup_id)
 
+    chain_retention.ensure_points_mounted(points)
     task = _create_verify_session(backup_id, points)
     task_id = str(task["id"])
 
