@@ -59,7 +59,7 @@ class ServerStopTests(unittest.TestCase):
         self.hypervisor = FakeHypervisor()
         self.enterContext(patch.object(task_executor, "build_hypervisor_plugin", lambda _hypervisor: self.hypervisor))
         self.enterContext(patch.object(task_pool, "_refresh_backup_decision", lambda task: task))
-        self.enterContext(patch.object(task_pool, "register_backup_from_completed_task", lambda task: None))
+        self.enterContext(patch.object(task_pool, "register_backup_from_completed_task", lambda task, on_recorded=None: None))
         self.enterContext(patch.object(task_pool.notification_detectors, "task_finished"))
         self.addCleanup(self.wait_for_the_workers)
         self.addCleanup(self.hypervisor.may_complete.set)
@@ -193,7 +193,7 @@ class ServerStopTests(unittest.TestCase):
         self.queue()
         in_retention, storage_answers = threading.Event(), threading.Event()
 
-        def register(_task) -> None:
+        def register(_task, on_recorded=None) -> None:
             in_retention.set()
             storage_answers.wait(WAIT_SECONDS)
 

@@ -376,6 +376,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A backup session read "completed" before its restore point was linked to it: the clean-up on the hypervisor,
+  retention and Object Lock ran in between, about 12 s for a Hyper-V incremental, so `abr job start --wait --output json`
+  gave `backup_id` and `restore_point_id` null, and a server stopped in that time left them null for good. A session
+  now reads completed with both, and at its start the server links a backup session an earlier run left without them
+  to its restore point, completing one that was still running when its point had been recorded.
 - Changing the share or account of an SMB repository the server mounts itself could fail with 409
   `repository_share_busy` because the trial mount of the new settings was still in use, and that mount then stayed at
   `/run/altastor-backup-mounts/<repository id>.trial`, even after the repository was removed. A trial mount in use is

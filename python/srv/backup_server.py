@@ -337,6 +337,10 @@ async def lifespan(_: FastAPI):
         except Exception:
             logger.exception("Could not end the file-level restore sessions an earlier run left; continuing startup.")
         try:
+            backup_catalog.link_recorded_points()
+        except Exception:
+            logger.exception("Could not link the backup sessions an earlier run left to their restore points; continuing startup.")
+        try:
             abandoned = backup_catalog.fail_interrupted_tasks()
             if abandoned:
                 logger.warning(

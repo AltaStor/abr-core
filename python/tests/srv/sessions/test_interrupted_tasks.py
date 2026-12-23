@@ -1267,3 +1267,60 @@ class InterruptedInPlaceRestoreTests(SweepTestCase):
         messages = [line["message"] for line in TASKS["restore-down"]["logs"]]
         self.assertTrue(any("could not be settled after the server restart (vCenter is not reachable)" in message for message in messages), messages)
         self.assertTrue(any("the next in-place restore of this VM settles it first" in message for message in messages))
+
+
+class LinkRecordedPointsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        for store in (BACKUPS, TASKS):
+            store.clear()
+            self.addCleanup(store.clear)
+
+    def _point(self, task_id: str, point_id: str = "point-1") -> None:
+        BACKUPS[point_id] = {
+            "id": point_id,
+            "chain_id": "chain-1",
+            "created_at": "2026-12-23T12:00:00+00:00",
+            "origin": {"task_id": task_id},
+        }
+
+    def test_a_completed_backup_without_its_point_is_linked_to_it(self) -> None:
+        TASKS["task-a"] = {
+            **_task("task-a", "completed"),
+            "result": {"progress": 100, "finished_at": "2026-12-23T12:00:00+00:00"},
+            "logs": [],
+        }
+        self._point("task-a")
+
+        self.assertEqual(backup_catalog.link_recorded_points(), 1)
+
+        task = TASKS["task-a"]
+        self.assertEqual(
+            (task["status"], task["result"]["restore_point_id"], task["result"]["backup_id"]), ("completed", "point-1", "chain-1")
+        )
+        self.assertEqual(task["logs"], [])
+
+    def test_a_backup_left_running_after_its_point_was_recorded_is_completed(self) -> None:
+        TASKS["task-a"] = {**_task("task-a", "running"), "result": {"progress": 90}, "logs": []}
+        self._point("task-a")
+
+        self.assertEqual(backup_catalog.link_recorded_points(), 1)
+        self.assertEqual(backup_catalog.fail_interrupted_tasks(), 0)
+
+        task = TASKS["task-a"]
+        self.assertEqual((task["status"], task["result"]["restore_point_id"]), ("completed", "point-1"))
+        self.assertEqual((task["result"]["progress"], task["result"]["finished_at"]), (100, "2026-12-23T12:00:00+00:00"))
+        self.assertIn("restore point of this backup was recorded", task["logs"][-1]["message"])
+
+    def test_other_sessions_stay_as_they_are(self) -> None:
+        TASKS["linked"] = {**_task("linked", "completed"), "result": {"restore_point_id": "point-0", "backup_id": "chain-0"}}
+        TASKS["failed"] = {**_task("failed", "failed"), "result": {"message": "boom"}}
+        TASKS["restore"] = {**_task("restore", "completed"), "task_type": "restore", "result": {}}
+        TASKS["running"] = {**_task("running", "running"), "result": {}}
+        TASKS["recovered"] = {**_task("recovered", "completed"), "result": {"recovered": True, "point_id": "point-recovered"}}
+        for task_id in ("linked", "failed", "restore", "recovered"):
+            self._point(task_id, point_id=f"point-{task_id}")
+        before = {task_id: dict(task) for task_id, task in TASKS.items()}
+
+        self.assertEqual(backup_catalog.link_recorded_points(), 0)
+
+        self.assertEqual(TASKS, before)

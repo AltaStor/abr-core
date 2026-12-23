@@ -115,15 +115,13 @@ class UnrecordedOutcomeTests(unittest.TestCase):
         self.assertEqual(self.pool._unrecorded, set())
 
     def test_a_recorded_point_keeps_the_backup_completed(self) -> None:
-        self.register.return_value = {"id": "point-1", "chain_id": "chain-1"}
-        calls = []
+        def register(task, on_recorded=None):
+            point = {"id": "point-1", "chain_id": "chain-1"}
+            on_recorded(point)
+            return point
 
-        def second_write_fails(record):
-            calls.append(record)
-            if len(calls) > 1:
-                _catalog_down()
-
-        with patch.object(tp_mod, "persist_task", side_effect=second_write_fails):
+        self.register.side_effect = register
+        with patch.object(tp_mod, "persist_task", side_effect=_catalog_down):
             task = self._finish()
 
         self.assertEqual((task["status"], task["result"]["restore_point_id"]), ("completed", "point-1"))

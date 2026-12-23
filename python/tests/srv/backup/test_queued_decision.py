@@ -225,7 +225,7 @@ class PoolDispatchTests(unittest.TestCase):
         self.addCleanup(TASKS.clear)
         busy_while_registering: list[bool] = []
 
-        def register(task):
+        def register(task, on_recorded=None):
             busy_while_registering.append(("inv-1", VM_ID) in pool._capacity_snapshot()[2])
             return None
 

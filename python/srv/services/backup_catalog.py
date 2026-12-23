@@ -8,6 +8,7 @@ import logging
 import shutil
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -287,7 +288,9 @@ def _report_clock_anomalies(task: dict[str, Any], chain_id: str, retention_days:
         _record_session_warning(task, message, component="catalog", **anomaly)
 
 
-def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] | None:
+def register_backup_from_completed_task(
+    task: dict[str, Any], on_recorded: Callable[[dict[str, Any]], None] | None = None
+) -> dict[str, Any] | None:
     if task.get("task_type") != "backup" or task.get("status") != "completed":
         return None
 
@@ -462,6 +465,8 @@ def register_backup_from_completed_task(task: dict[str, Any]) -> dict[str, Any] 
         normalized_record["segment_id"] = normalized_record["id"]
     persist_backup(normalized_record)
     session_lock.request_lock_pass_for(normalized_record)
+    if on_recorded is not None:
+        on_recorded(normalized_record)
     catalog_events.point_registered(task, normalized_record)
     if generation.get("starts_new_generation") and generation.get("expires_at"):
         try:
@@ -1417,6 +1422,38 @@ def _settle_interrupted_hyperv_folder(task: dict[str, Any], discarded: bool) -> 
 
 
 _LEFT_OPEN_STATES = frozenset({"running", "stopping"})
+
+
+def link_recorded_points() -> int:
+    recorded = {
+        str(point["origin"]["task_id"]): point
+        for point in catalog_records(BACKUPS)
+        if isinstance(point.get("origin"), dict) and point["origin"].get("task_id")
+    }
+    linked = 0
+    for record in catalog_records(TASKS):
+        point = recorded.get(str(record.get("id") or ""))
+        status = str(record.get("status") or "")
+        result = dict(record.get("result") if isinstance(record.get("result"), dict) else {})
+        if point is None or record.get("task_type") != "backup" or result.get("restore_point_id") or result.get("recovered"):
+            continue
+        if status != "completed" and status not in _LEFT_OPEN_STATES:
+            continue
+        updated = {**record, "result": result, "updated_at": utc_now()}
+        result.update(restore_point_id=point.get("id"), backup_id=point.get("chain_id"))
+        if status != "completed":
+            updated["status"] = "completed"
+            result.update(progress=100, finished_at=result.get("finished_at") or point.get("created_at") or utc_now())
+            session_records._append_task_log(
+                updated,
+                level="info",
+                message="The server stopped right after the restore point of this backup was recorded; the session was "
+                "completed at the next start",
+            )
+        persist_task(updated)
+        logger.warning("Linked backup session %s, left %s, to its restore point %s", record.get("id"), status, point.get("id"))
+        linked += 1
+    return linked
 
 
 def fail_interrupted_tasks() -> int:

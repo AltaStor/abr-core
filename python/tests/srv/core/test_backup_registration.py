@@ -48,6 +48,10 @@ class BackupRegistrationTests(unittest.TestCase):
         self.in_retention = threading.Event()
         self.storage_answers = threading.Event()
         self.addCleanup(self.storage_answers.set)
+        self.registering = threading.Event()
+        self.point_may_be_recorded = threading.Event()
+        self.point_may_be_recorded.set()
+        self.addCleanup(self.point_may_be_recorded.set)
         self.notified: list[dict] = []
         for name, replacement in (
             ("run_task", self._run_task),
@@ -65,12 +69,16 @@ class BackupRegistrationTests(unittest.TestCase):
         self.data_copied.wait(WAIT_SECONDS)
         return {"task_id": task["id"], "status": "completed", "result": {"message": "Backup completed"}, "updated_at": "2026-12-22T01:05:00+00:00"}
 
-    def _register(self, task: dict) -> dict:
+    def _register(self, task: dict, on_recorded=None) -> dict:
+        point = {"id": "point-1", "chain_id": "chain-1"}
+        self.registering.set()
+        self.point_may_be_recorded.wait(WAIT_SECONDS)
+        on_recorded(point)
         self.in_retention.set()
         self.storage_answers.wait(WAIT_SECONDS)
         task["warnings"] = [{"message": "Retention could not remove point-0"}]
         task["logs"].append({"level": "warn", "component": "retention", "message": "Retention could not remove point-0"})
-        return {"id": "point-1", "chain_id": "chain-1"}
+        return point
 
     def _finish_a_backup_whose_retention_waits(self) -> None:
         TASKS["first"] = _backup("first", "vm-1")
@@ -110,6 +118,44 @@ class BackupRegistrationTests(unittest.TestCase):
         self.assertEqual(session["warnings"], [{"message": "Retention could not remove point-0"}])
         self.assertEqual([entry["message"] for entry in session["logs"]], ["Backup completed", "Retention could not remove point-0"])
         self.assertEqual([(task["id"], task["warnings"]) for task in self.notified], [("first", session["warnings"])])
+
+    def test_the_session_reads_completed_with_its_point_while_retention_waits(self) -> None:
+        self._finish_a_backup_whose_retention_waits()
+
+        session = TASKS["first"]
+        self.assertEqual(session["status"], "completed")
+        self.assertEqual((session["result"]["restore_point_id"], session["result"]["backup_id"]), ("point-1", "chain-1"))
+
+    def test_the_session_is_not_completed_before_its_point_is_recorded(self) -> None:
+        self.point_may_be_recorded.clear()
+        TASKS["first"] = _backup("first", "vm-1")
+        self.pool._submit_claimed_task(TASKS["first"])
+        self.data_copied.set()
+        deadline = time.monotonic() + 0.3
+        while time.monotonic() < deadline:
+            self.assertNotEqual(TASKS["first"]["status"], "completed")
+            time.sleep(0.01)
+
+        self.point_may_be_recorded.set()
+        self.assertTrue(self.in_retention.wait(WAIT_SECONDS))
+        self.assertEqual(TASKS["first"]["result"]["restore_point_id"], "point-1")
+
+    def test_a_stop_asked_while_the_point_is_recorded_stays_in_the_session(self) -> None:
+        self.point_may_be_recorded.clear()
+        TASKS["first"] = _backup("first", "vm-1")
+        self.pool._submit_claimed_task(TASKS["first"])
+        self.data_copied.set()
+        self.assertTrue(self.registering.wait(WAIT_SECONDS))
+        session_records.stop_session("first")
+        stop_lines = [entry for entry in TASKS["first"]["logs"] if "Stop requested" in str(entry.get("message"))]
+
+        self.point_may_be_recorded.set()
+        self._let_retention_end()
+
+        session = TASKS["first"]
+        self.assertEqual((session["status"], session["result"]["restore_point_id"]), ("completed", "point-1"))
+        self.assertTrue(stop_lines)
+        self.assertEqual([entry for entry in session["logs"] if entry in stop_lines], stop_lines)
 
     def test_a_change_of_the_session_made_while_retention_waits_stays(self) -> None:
         self._finish_a_backup_whose_retention_waits()
