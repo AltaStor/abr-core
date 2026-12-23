@@ -300,6 +300,20 @@ class UnmountTests(_Case):
         self.assertIsNotNone(mounts_broker.mount_at(self.system, self.point()))
 
 
+class BusyTrialTests(_Case):
+    def test_a_trial_mount_in_use_is_detached(self) -> None:
+        self.mount(trial=True)
+        self.fake.busy.add(str(self.point(trial=True)))
+
+        with redirect_stderr(io.StringIO()) as err:
+            result = mounts_broker.unmount_share(self.system, {"repository_id": REPOSITORY, "trial": True})
+
+        self.assertTrue(result["unmounted"])
+        self.assertIsNone(mounts_broker.mount_at(self.system, self.point(trial=True)))
+        self.assertFalse(self.point(trial=True).exists())
+        self.assertIn("was in use and is detached", err.getvalue())
+
+
 class UnmountAllTests(_Case):
     def run_command_line(self) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()

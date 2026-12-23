@@ -333,6 +333,29 @@ class EditTests(_MountsCase):
         self.assertEqual(self.broker.operations(), ["mount.trial", "unmount.trial"])
         self.assertEqual(REPOSITORIES[self.repository["id"]]["metadata"]["share"], "backups/vm")
 
+    def test_a_trial_mount_that_cannot_be_unmounted_does_not_fail_the_edit_and_goes_with_the_next(self) -> None:
+        self.broker.refuse["unmount.trial"] = broker_client.BrokerRefused("failed", "umount could not unmount it")
+        self.edit(password="New-Secret")
+        self.assertEqual(REPOSITORIES[self.repository["id"]]["metadata"]["password"], "New-Secret")
+        self.assertIn(f"{self.repository['path']}.trial", self.broker.mounts)
+
+        self.broker.refuse.clear()
+        self.broker.calls.clear()
+        self.edit(password="Newer-Secret")
+
+        self.assertEqual(self.broker.operations(), ["unmount.trial", "mount.trial", "unmount.trial", "unmount", "mount"])
+        self.assertEqual(list(self.broker.mounts), [self.repository["path"]])
+
+    def test_a_password_is_not_taken_untried_while_an_old_trial_mount_stays(self) -> None:
+        self.broker.mounts[f"{self.repository['path']}.trial"] = "//nas.example/backups/vm"
+        self.broker.write()
+        self.broker.refuse["unmount.trial"] = broker_client.BrokerRefused("failed", "umount could not unmount it")
+
+        self.refused(lambda: self.edit(password="typo"))
+
+        self.assertEqual(self.broker.operations(), ["unmount.trial"])
+        self.assertEqual(REPOSITORIES[self.repository["id"]]["metadata"]["password"], PASSWORD)
+
     def test_a_share_that_holds_the_backups_is_taken(self) -> None:
         point_dir = Path(self.repository["path"]) / "app-01" / "chain-1" / "task-1"
         BACKUPS["p1"] = point_records.normalize_backup_point(
@@ -453,6 +476,15 @@ class RemoveTests(_MountsCase):
 
         self.assertEqual(self.broker.mounts, {})
         self.assertNotIn(repository["id"], REPOSITORIES)
+
+    def test_a_trial_mount_left_behind_goes_with_its_repository(self) -> None:
+        repository = self.add()
+        self.broker.mounts[f"{repository['path']}.trial"] = "//nas.example/backups/vm"
+        self.broker.write()
+
+        engine_repository_admin.remove_repository_record(repository["id"])
+
+        self.assertEqual(self.broker.mounts, {})
 
     def test_a_share_in_use_keeps_its_repository(self) -> None:
         repository = self.add()

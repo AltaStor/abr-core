@@ -340,12 +340,18 @@ def _umount(system: System, point: Path, *, lazy: bool = False) -> subprocess.Co
 def unmount_share(system: System, arguments: Mapping[str, Any]) -> dict[str, Any]:
     given = _arguments(arguments, UNMOUNT_FIELDS, OPTIONAL_UNMOUNT_FIELDS)
     repository_id = _repository_id(_text(given, "repository_id"))
-    point = _point(system, repository_id, bool(given.get("trial", False)))
+    trial = bool(given.get("trial", False))
+    point = _point(system, repository_id, trial)
     existing = mount_at(system, point)
     if existing is None:
         _remove_point(point)
         return {"mount_point": str(point), "unmounted": False}
     done = _umount(system, point)
+    if trial and done.returncode != 0 and "busy" in _last_line(done).lower():
+        # Nothing needs a trial mount after its check, and one left behind would be in the way of the next
+        done = _umount(system, point, lazy=True)
+        if done.returncode == 0:
+            print(f"mounts_broker: {point} was in use and is detached; it goes once nothing uses it", file=sys.stderr, flush=True)
     if done.returncode != 0:
         reason = _last_line(done)
         if "busy" in reason.lower():

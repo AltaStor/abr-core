@@ -376,6 +376,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Changing the share or account of an SMB repository the server mounts itself could fail with 409
+  `repository_share_busy` because the trial mount of the new settings was still in use, and that mount then stayed at
+  `/run/altastor-backup-mounts/<repository id>.trial`, even after the repository was removed. A trial mount in use is
+  now detached, and one left behind goes with the next such edit or with the repository. While it was there, a new
+  password for the same share was not tried before the swap.
 - A backup into a repository whose disk was not mounted was written to the system disk, into the folder the disk is
   mounted at, and hidden there once the disk was back. The server now remembers where the disk of a repository is
   mounted, and refuses backups, copies, verifications, rescans and deletes at once while its folder is gone, on another

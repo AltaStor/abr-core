@@ -253,6 +253,13 @@ def unmount(record: dict[str, Any], *, trial: bool = False) -> dict[str, Any]:
         raise _broker_error(record, exc, "unmounted") from exc
 
 
+def _release_trial(record: dict[str, Any]) -> None:
+    try:
+        unmount(record, trial=True)
+    except ApiError as exc:
+        logger.warning("The trial mount of repository %s stays until its next edit or its removal: %s", record.get("name"), exc.message)
+
+
 def ensure_mounted(record: dict[str, Any]) -> None:
     record_id = str(record.get("id") or "")
     with LOCK:
@@ -320,6 +327,9 @@ def apply_change(before: dict[str, Any], after: dict[str, Any]) -> None:
 
     refuse_while_sessions_use(before, action="moved to another share or account")
     with LOCK:
+        if current_mount(after, trial=True) is not None:
+            # The broker takes a share mounted there already as it is, without trying the new account
+            unmount(after, trial=True)
         result = mount(after, trial=True)
         try:
             trial_point = Path(str(result.get("mount_point") or mount_point(str(after.get("id") or ""), trial=True)))
@@ -331,7 +341,7 @@ def apply_change(before: dict[str, Any], after: dict[str, Any]) -> None:
                     "its restore points is there. Give the share the repository is on, or add the new share as a new repository",
                 )
         finally:
-            unmount(after, trial=True)
+            _release_trial(after)
         if current_mount(before) is not None:
             unmount(before)
         try:
@@ -372,6 +382,8 @@ def remove(record: dict[str, Any]) -> None:
         return
     with LOCK:
         unmount(record)
+        if current_mount(record, trial=True) is not None:
+            _release_trial(record)
         _note(str(record.get("id") or ""), None)
 
 
