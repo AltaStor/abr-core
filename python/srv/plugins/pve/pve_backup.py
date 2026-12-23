@@ -36,6 +36,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
+from urllib.parse import quote
 
 from ...core.credential_encryption import decrypt_secret, is_encrypted
 from ...core.s3_diagnosis import CONNECTIVITY, CREDENTIALS, describe_s3_failure, without_create_hint
@@ -495,6 +496,48 @@ def disk_bitmaps(disks: list[dict[str, Any]], previous: dict[str, Any] | None, i
         )
         for disk in disks
     }
+
+
+def _volume_size(cluster: Any, node: str, disk: dict[str, Any]) -> tuple[int, str]:
+    storage = str(disk["storage"] or "")
+    if not storage:
+        return 0, "it is a device passed through, whose size no storage tells"
+    path = f"/nodes/{quote(node, safe='')}/storage/{quote(storage, safe='')}/content/{quote(disk['datastore_path'], safe='')}"
+    try:
+        info = cluster.api.get(path) or {}
+    except PveApiError as exc:
+        return 0, f"its storage {storage} does not tell it ({exc})"
+    size = info.get("size") if isinstance(info, dict) else None
+    if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+        return size, ""
+    return 0, f"its storage {storage} does not tell it"
+
+
+def _unsized_advice(vmid: str, node: str, disk: dict[str, Any]) -> str:
+    if disk["storage"]:
+        return f"Run qm disk rescan --vmid {vmid} on node {node}, then run the job again"
+    line = f"{disk['datastore_path']},size=<size>"
+    return f"Give it its size with qm set {vmid} --{disk['drive']} {line} on node {node}, then run the job again"
+
+
+def _size_unsized_disks(cluster: Any, node: str, vmid: str, vm_name: str, disks: list[dict[str, Any]]) -> None:
+    unsized = [disk for disk in disks if not disk["capacity_bytes"]]
+    if not unsized:
+        return
+    sizes = cluster.volume_sizes(node, vmid, [disk["datastore_path"] for disk in unsized])
+    unknown: list[str] = []
+    for disk in unsized:
+        size, reason = int(sizes.get(disk["datastore_path"]) or 0), ""
+        if not size:
+            size, reason = _volume_size(cluster, node, disk)
+        disk.update(capacity_bytes=size, capacity_gb=round(size / (1 << 30), 2))
+        if not size:
+            unknown.append(
+                f"The size of disk {disk['drive']} ({disk['datastore_path']}) of VM {vm_name} ({vmid}) is unknown: its line in "
+                f"the VM configuration has no size= and {reason}. {_unsized_advice(vmid, node, disk)}"
+            )
+    if unknown:
+        raise PveBackupError(". ".join(unknown))
 
 
 # ---- the run file --------------------------------------------------------------------------------------------------
@@ -1522,6 +1565,7 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
             disks = [disk for disk in vm_disks(vmid, config) if disk["backup"]]
             if not disks:
                 raise PveBackupError(f"VM {vm_name} ({vmid}) has no disk vzdump backs up: each is marked backup=0")
+            _size_unsized_disks(cluster, node, vmid, vm_name, disks)
             written = [backup_name(disk["drive"]) for disk in disks]
             firewall_digest = cluster.firewall_digest(node, vmid)
             if resumed is None:

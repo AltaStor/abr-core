@@ -2841,5 +2841,79 @@ class PendingManifestTests(unittest.TestCase):
         self.assertEqual(updates, [])
 
 
+class SizelessCluster(FakeCluster):
+    def __init__(self, listed: dict[str, int], asked: dict[str, int]) -> None:
+        super().__init__(
+            _result({"scsi0": ("new", "new", "full"), "efidisk0": ("new", "new", "full"), "tpmstate0": ("new", "new", "full")})
+        )
+        self.listed, self.asked, self.volume_paths = listed, asked, []
+        plain_get = self.api.get
+
+        def get(path, **params):
+            if "/content/" in path:
+                self.volume_paths.append(path)
+                volume = path.rsplit("/", 1)[-1].replace("%3A", ":")
+                if volume not in self.asked:
+                    raise PveApiError("no such volume", status=500, path=path)
+                return {"size": self.asked[volume]}
+            return plain_get(path, **params)
+
+        self.api.get = get
+
+    line = "local-lvm:vm-9002-disk-1"
+
+    def vm_config(self, node, vmid):
+        return {**CONFIG, "scsi0": self.line}
+
+    def volume_sizes(self, node, vmid, volumes):
+        return {volume: self.listed[volume] for volume in volumes if volume in self.listed}
+
+
+class SizelessDiskTests(SessionTests):
+    def run_file(self, cluster: SizelessCluster) -> dict:
+        self.run_session(cluster)
+        return cluster.shell_.written["/run/abr/backup-9002.json"]
+
+    def test_a_disk_without_a_size_in_its_line_takes_the_size_its_storage_lists(self):
+        cluster = SizelessCluster({"local-lvm:vm-9002-disk-1": 5 << 30}, {})
+
+        run = self.run_file(cluster)
+
+        self.assertEqual(run["disks"]["drive-scsi0"]["size"], 5 << 30)
+        self.assertEqual(cluster.volume_paths, [])
+
+    def test_a_volume_the_storage_does_not_list_for_the_vm_is_asked_for_its_size(self):
+        cluster = SizelessCluster({}, {"local-lvm:vm-9002-disk-1": 5 << 30})
+
+        run = self.run_file(cluster)
+
+        self.assertEqual(run["disks"]["drive-scsi0"]["size"], 5 << 30)
+        self.assertEqual(cluster.volume_paths, ["/nodes/node1/storage/local-lvm/content/local-lvm%3Avm-9002-disk-1"])
+
+    def test_a_disk_whose_size_nobody_tells_fails_before_vzdump_and_says_what_to_do(self):
+        cluster = SizelessCluster({}, {})
+
+        with self.assertRaises(PveBackupError) as raised:
+            self.run_session(cluster)
+
+        self.assertEqual(
+            str(raised.exception),
+            "The size of disk scsi0 (local-lvm:vm-9002-disk-1) of VM web (9002) is unknown: its line in the VM configuration "
+            "has no size= and its storage local-lvm does not tell it (no such volume). Run qm disk rescan --vmid 9002 on "
+            "node node1, then run the job again",
+        )
+        self.assertEqual(cluster.api.started, [])
+
+    def test_a_device_passed_through_without_a_size_is_told_how_to_get_one(self):
+        cluster = SizelessCluster({}, {})
+        cluster.line = "/dev/disk/by-id/ata-disk1"
+
+        with self.assertRaises(PveBackupError) as raised:
+            self.run_session(cluster)
+
+        self.assertIn("it is a device passed through, whose size no storage tells", str(raised.exception))
+        self.assertIn("qm set 9002 --scsi0 /dev/disk/by-id/ata-disk1,size=<size> on node node1", str(raised.exception))
+        self.assertEqual(cluster.volume_paths, [])
+
 if __name__ == "__main__":
     unittest.main()

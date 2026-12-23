@@ -775,6 +775,16 @@ class PveNode(Hypervisor):
             str(row["volid"]): int(row["size"]) for row in self._volume_rows(node, vm_id, volumes) if row.get("size")
         }
 
+    def volume_size(self, node: str, volume: str) -> int:
+        path = f"/nodes/{quote(node, safe='')}/storage/{quote(volume_storage(volume), safe='')}/content/{quote(volume, safe='')}"
+        try:
+            info = self.api.get(path) or {}
+        except PveApiError as exc:
+            logger.warning("Could not read the size of volume %s on node %s: %s", volume, node, exc)
+            return 0
+        size = info.get("size") if isinstance(info, dict) else None
+        return size if isinstance(size, int) and not isinstance(size, bool) and size > 0 else 0
+
     def volume_data_bytes(self, node: str, vm_id: str, volumes: list[str]) -> dict[str, int]:
         """How much data each volume holds, for those whose storage tells it ("used" of the storage's content: a qcow2
         file's allocated size, a ZFS volume's used space), never more than the volume's size. A storage that tells
@@ -851,14 +861,23 @@ class PveNode(Hypervisor):
             read_vms = list(pool.map(read, vms))
         records: Dict[str, List[Dict[str, Any]]] = {"virtual_machines": [], "disks": [], "network_adapters": []}
         for item, (config, ip_address, state) in zip(vms, read_vms):
+            node, vm_id = str(item.get("node")), str(item.get("vmid"))
+            disks = vm_disks(vm_id, config) if config is not None else []
+            unsized = [disk for disk in disks if not disk["capacity_bytes"] and disk["storage"]]
             unused = [volume for _, volume in unused_volumes(config or {})]
-            sizes = self.volume_sizes(str(item.get("node")), str(item.get("vmid")), unused) if unused else {}
+            wanted = unused + [disk["datastore_path"] for disk in unsized]
+            sizes = self.volume_sizes(node, vm_id, wanted) if wanted else {}
+            for disk in unsized:
+                size = sizes.get(disk["datastore_path"]) or 0
+                if not size and not re.search(rf"\b(?:vm|base)-{vm_id}-", disk["datastore_path"]):
+                    size = self.volume_size(node, disk["datastore_path"])
+                disk.update(capacity_bytes=size, capacity_gb=round(size / (1 << 30), 2))
             record = self._vm_record(item, config, ip_address, state, sizes)
             record["config_read"] = config is not None
             records["virtual_machines"].append(record)
+            records["disks"].extend(disks)
             if config is not None:
-                records["disks"].extend(vm_disks(record["vm_id"], config))
-                records["network_adapters"].extend(vm_network_adapters(record["vm_id"], config))
+                records["network_adapters"].extend(vm_network_adapters(vm_id, config))
         return records
 
     def get_all_vms(self) -> List[Dict[str, Any]]:

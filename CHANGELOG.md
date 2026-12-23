@@ -404,6 +404,11 @@ All notable changes to this project are documented in this file.
   `abr repo list` and every command that reads it answer internal_error for all repositories, and a scheduled backup
   into it left no session. Such a repository is now shown unavailable with "cannot be opened" and the reason, its
   backups end as failed sessions that name the folder, and the other repositories work as before.
+- Proxmox VE: a VM with a disk whose configuration line had no `size=`, which PVE keeps for information only, could not
+  be backed up ("run file: disks.drive-scsi1.size is out of range"), while vzdump backed it up. The size of such a disk
+  is now read from its storage; when the storage tells none, the backup fails naming the disk and `qm disk rescan`.
+  The inventory reads it the same way, so the VM tree shows its size and `abr inventory list-vms --output json` counts
+  it in the VM's `disk_capacity_bytes`; when the storage tells none, the disk is still shown as 0 B.
 - An NFS repository address was compared with the other repositories as a folder of the server's working
   directory: abr repo add refused one with repository_path_overlaps when that directory lay inside a local repository,
   and missed the same export written with the server name in capitals. An NFS address is now compared with the NFS
