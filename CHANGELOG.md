@@ -391,6 +391,10 @@ All notable changes to this project are documented in this file.
   an incremental on it without a warning, `abr repo rescan` and `abr repo rebuild` took it as whole, and no later
   restore point could be restored. Runs, rescans and rebuilds now count such a point as missing, the same as one whose
   folder is gone; S3 repositories are not looked at.
+- A local repository at the mount point of an ext4 disk could not be listed past the disk's `lost+found`, which belongs
+  to root: `abr repo rebuild` failed and registered nothing, `abr repo add` said the disk held no sessions and `abr repo
+  rescan` did not count unknown ones. The server now lists such a repository folder by folder and leaves `lost+found`
+  out; any other folder it cannot open is still an error.
 - An NFS repository address was compared with the other repositories as a folder of the server's working
   directory: abr repo add refused one with repository_path_overlaps when that directory lay inside a local repository,
   and missed the same export written with the server name in capitals. An NFS address is now compared with the NFS

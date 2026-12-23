@@ -386,8 +386,11 @@ manifests of the new sessions with another (`meta_load --recursive`). A third
 manifests only round it, and in an S3 repository with Object Lock until when
 each point is held. When only a few sessions of a repository are new, or with a
 disk tool without `--recursive`, the manifests are read one a call, a few at a
-time (`ALTASTOR_REBUILD_READ_THREADS`, 4). The rebuild writes nothing into the
-repository, and a second run registers only what is still missing.
+time (`ALTASTOR_REBUILD_READ_THREADS`, 4). A repository at the mount point of
+a disk of its own, whose `lost+found` the server cannot open (ext4 makes it for
+root), is listed and read folder by folder without `lost+found`; any other
+folder it cannot open still stops the rebuild. The rebuild writes nothing into
+the repository, and a second run registers only what is still missing.
 
 - Every restore point keeps the ID, job ID and session ID its manifest names.
   A session written by 26.11 or earlier, whose manifest names no point ID, gets
