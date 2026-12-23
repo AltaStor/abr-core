@@ -1175,6 +1175,7 @@ Notes:
 • When a run starts, the server also looks whether the files of the VM's last backup, and of those it builds on, are still in the repository (not for S3 repositories). Restore points whose files are gone, deleted by hand for example, are marked missing with a warning in the session; a restore point whose index (.abri) is left but whose data file (.abrd) is gone counts as gone too, while an empty data file of a backup with no changes is whole. The run goes on from the newest backup that is still whole, or takes an active full (reason MissingBackups) when there is none. 
 • A later verify that finds the data intact again (the file restored, the storage repaired) clears the marks. Retention deletes corrupt points by age like any other. 
 • The same marks come from a job's verify schedule and from abr repo verify. A verify that found damage or could not check every point sends the backup.verify_failed event (see doc/Notifications.md). 
+• A repository whose disk or share is not mounted (see Disk that is not mounted under abr repo verify) is not read: backup verify is refused at once (409 repository_disk_not_mounted or repository_share_not_mounted) with the message that names the disk and what to do, starts no session and changes no restore point. A run of the job's verify schedule fails its session with the same message and sends the backup.verify_failed event. Restore points waiting for deletion do not count. 
 
 abr backup key add 
 

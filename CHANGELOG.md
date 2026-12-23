@@ -395,6 +395,11 @@ All notable changes to this project are documented in this file.
   to root: `abr repo rebuild` failed and registered nothing, `abr repo add` said the disk held no sessions and `abr repo
   rescan` did not count unknown ones. The server now lists such a repository folder by folder and leaves `lost+found`
   out; any other folder it cannot open is still an error.
+- `abr backup verify` of a chain in a repository whose disk was not mounted read the empty folder: the tool's
+  "Directory does not exist" failed it with exit 4 instead of the refusal that `abr repo rescan` gives. It is now refused
+  at once (409 `repository_disk_not_mounted`, or `repository_share_not_mounted` for a share) with the message that
+  names the disk and what to do, and starts no session; a scheduled verify fails its session with that message and
+  sends `backup.verify_failed`.
 - An NFS repository address was compared with the other repositories as a folder of the server's working
   directory: abr repo add refused one with repository_path_overlaps when that directory lay inside a local repository,
   and missed the same export written with the server name in capitals. An NFS address is now compared with the NFS
