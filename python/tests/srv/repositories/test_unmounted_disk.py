@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import errno
 import logging
+import os
 import shutil
 import tempfile
 import threading
@@ -194,6 +196,95 @@ class IsTheDiskThereTests(DiskCase):
 
         with self.assertLogs("python.srv.services.repository_disk", "WARNING"):
             self.assertIsNone(self.problem())
+
+
+class UnreadableFolderTests(DiskCase):
+    def failing(self, code: int, *, below: Path | None = None):
+        original = Path.exists
+        below = below or self.path
+
+        def exists(path: Path, *args, **kwargs) -> bool:
+            if path != below and below in path.parents:
+                raise OSError(code, os.strerror(code), str(path))
+            return original(path, *args, **kwargs)
+
+        return patch.object(Path, "exists", exists)
+
+    def test_a_folder_the_service_may_not_read_names_the_reason_and_what_to_do(self) -> None:
+        self.repository(seen_at=self.path)
+
+        with self.failing(errno.EACCES):
+            problem = self.problem()
+
+        self.assertEqual(
+            problem,
+            f"The folder {self.path} of repository Main cannot be opened (Permission denied): the backup service may not "
+            "read it. Give the folder back to the service user (mode 750), then try again",
+        )
+
+    def test_a_disk_with_read_errors_says_so(self) -> None:
+        self.repository(seen_at=self.path)
+
+        with self.failing(errno.EIO):
+            problem = self.problem()
+
+        self.assertEqual(
+            problem,
+            f"The folder {self.path} of repository Main cannot be opened (Input/output error). Check the disk it lies on, "
+            "then try again",
+        )
+
+    def test_a_backup_folder_that_cannot_be_read_says_so_too(self) -> None:
+        self.repository(seen_at=self.path)
+        folder = self.backup()
+
+        with self.failing(errno.EIO, below=folder.parent):
+            problem = self.problem()
+
+        self.assertIn("cannot be opened (Input/output error)", problem)
+
+    def test_a_share_mounted_by_hand_is_left_to_the_share_check(self) -> None:
+        self.mounted(self.path, fstype="cifs")
+        self.repository(seen_at=self.path)
+
+        with self.failing(errno.EACCES):
+            self.assertIsNone(self.problem())
+
+    def test_the_list_shows_every_repository_and_this_one_unavailable(self) -> None:
+        other = self.mnt / "other"
+        other.mkdir(mode=0o750)
+        self.mounted(self.path, other)
+        self.repository(seen_at=self.path)
+        REPOSITORIES["repo-2"] = {"id": "repo-2", "name": "Other", "type": "local", "path": str(other), "metadata": {"mount_point": str(other)}}
+        (other / ".abr-catalog").mkdir()
+        (other / ".abr-catalog" / "repository.abrm").write_bytes(b"marker")
+
+        with self.failing(errno.EACCES):
+            listed = {item["name"]: item for item in repository_records.list_repository_records()}
+
+        self.assertEqual((listed["Main"]["status"], listed["Other"]["status"]), ("unavailable", "available"))
+        self.assertIn("cannot be opened (Permission denied)", listed["Main"]["storage"]["error"])
+
+    def test_a_delete_is_refused_without_pointing_to_force_since_the_data_is_still_there(self) -> None:
+        self.repository(seen_at=self.path)
+        self.backup()
+        chain_id = str(point_records.normalize_backup_point(BACKUPS["p1"])["chain_id"])
+
+        with self.failing(errno.EACCES), self.assertRaises(ApiError) as caught:
+            chain_deletion.delete_backup_chain(chain_id)
+
+        self.assertIn("cannot be opened (Permission denied)", caught.exception.message)
+        self.assertNotIn("--force", caught.exception.message)
+        self.assertIn("p1", BACKUPS)
+
+    def test_a_backup_into_it_fails_with_the_reason(self) -> None:
+        self.repository(seen_at=self.path)
+        JOBS["job-1"] = {"id": "job-1", "name": "Job", "job_type": "backup", "repo_id": "repo-1"}
+
+        with self.failing(errno.EACCES), self.assertRaisesRegex(share_mount.ShareNotMountedError, "cannot be opened"):
+            vcenter_backup._resolve_backup_storage_layout(
+                task={"id": "task-1", "job_id": "job-1"}, vm_name="vm", parameters={}, repository=REPOSITORIES["repo-1"]
+            )
 
 
 class RepositoryFromAnEarlierVersionTests(DiskCase):

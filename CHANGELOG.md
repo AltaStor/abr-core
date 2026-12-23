@@ -400,6 +400,10 @@ All notable changes to this project are documented in this file.
   at once (409 `repository_disk_not_mounted`, or `repository_share_not_mounted` for a share) with the message that
   names the disk and what to do, and starts no session; a scheduled verify fails its session with that message and
   sends `backup.verify_failed`.
+- One local repository whose folder the server could not read (owner or mode changed, a disk with I/O errors) made
+  `abr repo list` and every command that reads it answer internal_error for all repositories, and a scheduled backup
+  into it left no session. Such a repository is now shown unavailable with "cannot be opened" and the reason, its
+  backups end as failed sessions that name the folder, and the other repositories work as before.
 - An NFS repository address was compared with the other repositories as a folder of the server's working
   directory: abr repo add refused one with repository_path_overlaps when that directory lay inside a local repository,
   and missed the same export written with the server name in capitals. An NFS address is now compared with the NFS
