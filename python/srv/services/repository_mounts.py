@@ -257,7 +257,11 @@ def _release_trial(record: dict[str, Any]) -> None:
     try:
         unmount(record, trial=True)
     except ApiError as exc:
-        logger.warning("The trial mount of repository %s stays until its next edit or its removal: %s", record.get("name"), exc.message)
+        logger.warning(
+            "The trial mount of repository %s stays until its share or account is changed again or the repository is removed: %s",
+            record.get("name"),
+            exc.message,
+        )
 
 
 def ensure_mounted(record: dict[str, Any]) -> None:
