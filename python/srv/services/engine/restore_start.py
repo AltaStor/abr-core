@@ -269,6 +269,8 @@ def _unavailable_reason(point: dict[str, Any]) -> str:
         return f"it builds on restore point {corruption.get('damaged_point_id')}, whose data is damaged"
     if status == POINT_CORRUPT:
         found = f"{corruption.get('found_by') or 'verification'} on {corruption.get('found_at')}" if corruption.get("found_at") else "verification"
+        if corruption.get("foreign_files"):
+            return f"{found} found the files of another backup in its place"
         return f"{found} found its data damaged"
     if status == POINT_CHAIN_BROKEN:
         return f"it builds on restore point {point.get('missing_ancestor_id')}, whose data is missing from the repository"
@@ -317,6 +319,7 @@ def ensure_restore_point_available(point: dict[str, Any]) -> None:
         status=point.get("status"),
         **({"missing_point_id": missing_ancestor} if missing_ancestor else {}),
     )
+    restore_targets.ensure_own_disk_files(point)
 
 
 def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str]:

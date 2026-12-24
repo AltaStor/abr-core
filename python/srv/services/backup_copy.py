@@ -723,6 +723,11 @@ def _copy_once(
         unmounted = unmounted_share_message(candidate)
         if unmounted:
             raise BackupCopyValidationError(unmounted)
+    from python.srv.services import session_manifests
+
+    foreign = session_manifests.foreign_chain_files(points)
+    if foreign:
+        raise BackupCopyValidationError("The restore points cannot be copied: " + " ".join(foreign))
 
     merges = disks_of_newest(points, build_disk_merges(points))
     for merge in merges:

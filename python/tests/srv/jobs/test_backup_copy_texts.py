@@ -262,6 +262,22 @@ class CopyUnwritableTests(_CopyRun):
         self.assertIn("ran out of space", message)
 
 
+class CopyForeignFilesTests(_CopyRun):
+    def test_a_copy_of_points_holding_another_backups_files_is_refused_before_the_tool_runs(self) -> None:
+        task = self.start()
+        found = "The backup files of disk Hard disk 1 (scsi0.abri and .abrd in /repo/t1) are not the ones restore point f1 wrote"
+        with (
+            patch.object(session_manifests, "foreign_chain_files", return_value=[found]) as check,
+            patch.object(backup_copy, "copy_disk_tool_chain") as tool,
+            self.assertRaises(backup_copy.BackupCopyValidationError) as caught,
+        ):
+            backup_copy.run_backup_copy(task)
+
+        self.assertEqual(str(caught.exception), f"The restore points cannot be copied: {found}")
+        self.assertEqual([point["id"] for point in check.call_args.args[0]], ["f1"])
+        tool.assert_not_called()
+
+
 class CopyManifestAlgorithmTests(_CopyRun):
     def run_copy(self, **job) -> tuple[dict, dict]:
         task = self.start(**job)

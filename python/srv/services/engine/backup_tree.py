@@ -112,6 +112,11 @@ def corrupt_point_message(point: dict[str, Any]) -> str:
             f"Restore point is not available for restore: it builds on restore point {corruption.get('damaged_point_id')}, "
             f"whose data {found} found damaged. Restore an earlier point; the job's next run takes an active full"
         )
+    if corruption.get("foreign_files"):
+        return (
+            f"Restore point is not available for restore: {found} found the files of another backup in its place. "
+            f"{corruption.get('message')}"
+        )
     return (
         f"Restore point is not available for restore: {found} found its data damaged. Restore an earlier point; "
         "the job's next run takes an active full"

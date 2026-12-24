@@ -514,6 +514,11 @@ def run_synthetic_full(
             "vm_external_id": vm_id,
         }
     validate_chain(points)
+    from python.srv.services import session_manifests
+
+    foreign = session_manifests.foreign_chain_files(points)
+    if foreign:
+        raise SyntheticFullValidationError("The chain cannot be merged: " + " ".join(foreign))
     merges = disks_of_newest(points, build_disk_merges(points))
 
     vm_name = str(points[-1].get("vm_name") or parameters.get("vm_name") or vm_id)

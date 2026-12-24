@@ -15,6 +15,7 @@ back from that copy.
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import logging
 import threading
@@ -64,6 +65,8 @@ MANIFESTS_COLLECTION = "manifests"
 
 # Keys that hold absolute paths of manifest.json on the server that wrote a format 1 manifest
 LEGACY_PATH_KEYS = ("manifest_path", "parent_manifest_path")
+DISK_FINGERPRINT_KEY = "index_sha256"
+INDEX_HEADER_BYTES = 4096
 
 # The manifests of a server without a catalog database, as in tests
 _MEMORY: dict[str, dict[str, Any]] = {}
@@ -385,6 +388,104 @@ def save_manifest(
     return None
 
 
+def disk_fingerprint(folder: str, backup_name: str) -> str | None:
+    try:
+        with open(Path(folder) / f"{backup_name}.abri", "rb") as handle:
+            header = handle.read(INDEX_HEADER_BYTES)
+    except OSError:
+        return None
+    return hashlib.sha256(header).hexdigest() if len(header) == INDEX_HEADER_BYTES else None
+
+
+def _with_fingerprint(repository: dict[str, Any], abr_path: str, disk: dict[str, Any]) -> dict[str, Any]:
+    disk = {key: value for key, value in disk.items() if key != DISK_FINGERPRINT_KEY}
+    name = str(disk.get("abr_backup_name") or "").strip()
+    folder = str(disk.get("abr_path") or abr_path or "").strip()
+    if not name or is_s3_repository(repository) or not Path(folder).is_absolute():
+        return disk
+    fingerprint = disk_fingerprint(folder, name)
+    if fingerprint is None:
+        logger.warning("Could not read the index of backup %s in %s, so its manifest records no fingerprint", name, folder)
+        return disk
+    return {**disk, DISK_FINGERPRINT_KEY: fingerprint}
+
+
+def _record_disk_fingerprints(repository: dict[str, Any], abr_path: str, manifest: dict[str, Any]) -> None:
+    if isinstance(manifest.get("disks"), list):
+        manifest["disks"] = [
+            _with_fingerprint(repository, abr_path, disk) if isinstance(disk, dict) else disk
+            for disk in manifest["disks"]
+        ]
+
+
+def recorded_disk_fingerprint(point: dict[str, Any], disk: dict[str, Any]) -> str:
+    name = str(disk.get("abr_backup_name") or "").strip()
+    if not name:
+        return ""
+    manifest = stored_manifest(str(point.get("id") or "")) or {}
+    entry = next(
+        (item for item in manifest.get("disks") or [] if isinstance(item, dict) and item.get("abr_backup_name") == name),
+        {},
+    )
+    return str(entry.get(DISK_FINGERPRINT_KEY) or "")
+
+
+def foreign_disk_files(folder: str, backup_name: str, recorded: str) -> bool:
+    found = disk_fingerprint(folder, backup_name) if recorded else None
+    return found is not None and found != recorded
+
+
+def _disk_label(disk: dict[str, Any], backup_name: str) -> str:
+    return str(disk.get("disk_label") or disk.get("drive") or disk.get("slot") or backup_name)
+
+
+def foreign_files_finding(point: dict[str, Any], disk: dict[str, Any], folder: str) -> dict[str, Any] | None:
+    name = str(disk.get("abr_backup_name") or "").strip()
+    if not name or not foreign_disk_files(folder, name, recorded_disk_fingerprint(point, disk)):
+        return None
+    message = foreign_files_message(_disk_label(disk, name), folder, name, str(point.get("id") or ""))
+    return {"status": "corrupt", "message": message, "foreign_files": True}
+
+
+def foreign_chain_files(points: list[dict[str, Any]]) -> list[str]:
+    repository = point_repository(points[0]) if points else None
+    if repository is None or is_s3_repository(repository):
+        return []
+    found: list[str] = []
+    for current in points:
+        point_id = str(current.get("id") or "")
+        manifest = stored_manifest(point_id) or {}
+        for disk in manifest.get("disks") or []:
+            name = str(disk.get("abr_backup_name") or "").strip() if isinstance(disk, dict) else ""
+            if not name or not disk.get(DISK_FINGERPRINT_KEY):
+                continue
+            folder = relocated_disk_folder(manifest, current, str(disk.get("abr_path") or ""), repository)
+            if foreign_disk_files(folder, name, str(disk[DISK_FINGERPRINT_KEY])):
+                found.append(foreign_files_message(_disk_label(disk, name), folder, name, point_id))
+    return found
+
+
+def foreign_restore_files(point: dict[str, Any]) -> list[str]:
+    chain: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    current: dict[str, Any] | None = point
+    while current is not None and str(current.get("id") or "") not in seen:
+        seen.add(str(current.get("id") or ""))
+        chain.append(current)
+        parent_id = str(current.get("parent_point_id") or "")
+        current = BACKUPS.get(parent_id) if parent_id else None
+    return foreign_chain_files(chain)
+
+
+def foreign_files_message(disk_name: str, folder: str, backup_name: str, point_id: str) -> str:
+    return (
+        f"The backup files of disk {disk_name} ({backup_name}.abri and .abrd in {folder}) are not the ones restore "
+        f"point {point_id} wrote: their index differs from the one its manifest records, so they hold the data of "
+        "another backup, for example of another full copied into this folder. Put the point's own files back and "
+        "verify it again"
+    )
+
+
 def write_session_manifest(
     repository: dict[str, Any],
     abr_path: str,
@@ -406,6 +507,7 @@ def write_session_manifest(
             errno.ENOENT, f"The session folder {abr_path} is gone, and the disk backups written into it with it", abr_path
         )
     point_id = str(manifest.get("point_id") or "")
+    _record_disk_fingerprints(repository, abr_path, manifest)
     store_manifest(point_id, manifest)
     error = save_manifest(
         repository,

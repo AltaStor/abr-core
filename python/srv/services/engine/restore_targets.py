@@ -122,6 +122,20 @@ def _load_restore_manifest_record(point: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def ensure_own_disk_files(point: dict[str, Any]) -> None:
+    from python.srv.services import session_manifests
+
+    found = session_manifests.foreign_restore_files(point)
+    if found:
+        LOGGER.warning("Restore of restore point %s refused: %s", point.get("id"), " ".join(found))
+        raise api_error(
+            409,
+            "restore_point_foreign_files",
+            "Restore point is not available for restore: " + " ".join(found),
+            point_id=str(point.get("id") or ""),
+        )
+
+
 def _inventory_resources_by_type(inventory_id: str, resource_type: str) -> list[dict[str, Any]]:
     resources = []
     for resource in RESOURCES_BY_HV.get(inventory_id, {}).values():

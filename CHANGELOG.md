@@ -376,6 +376,13 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- When the data files of one full backup lay in the session folder of another full of the same VM, for example after a
+  wrong copy in the repository, abr backup verify and abr repo verify answered "valid", and a restore or a file-level
+  restore of that point gave the other backup's data without a word. A new manifest now records a fingerprint of each
+  disk's index; in local and SMB repositories a verify that finds other files marks the point corrupt naming the disk,
+  and a restore of it, or of a point that builds on it, is refused with the same reason, as is a synthetic full or a
+  backup copy that would read those files.
+  [doc/AltaStorCLI.md](doc/AltaStorCLI.md) describes it.
 - A Proxmox VE backup that waited for the node's backup lock, held by another vzdump task such as a PVE backup job,
   showed only "Started vzdump task" at 15 % until it got the lock, up to 55 minutes. The session now says that it
   waits, names the vzdump task that holds the lock and when it gives up, and says how long it waited once it goes on.

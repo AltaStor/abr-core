@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -528,6 +530,162 @@ class VerifyReadsTheManifestTests(_Repository):
         failure, _ = repository_checks._backup_checks([], {**health, "manifest_check": failed})
 
         self.assertEqual(failure, "Backup integrity check failed: cannot be restored")
+
+
+class ForeignDiskFilesTests(_Repository):
+    def setUp(self) -> None:
+        super().setUp()
+        from python.srv.services.engine import chain_verify, point_records
+
+        self.chain_verify = chain_verify
+        self.point_records = point_records
+        self.enterContext(patch.object(chain_verify, "list_disk_tool_backups", return_value=["scsi0"]))
+        self.enterContext(patch.object(chain_verify, "verify_disk_tool_backup", return_value=None))
+        self.first = self.written("p1", "t1", b"first", execution_type="ActiveFull")
+        self.second = self.written("p2", "t2", b"second", execution_type="ActiveFull")
+
+    def written(self, point_id: str, session: str, data: bytes, *, parent: str | None = None, **extra) -> Path:
+        folder = self.root / "job-1" / "vm-1" / session
+        folder.mkdir(parents=True)
+        (folder / "scsi0.abri").write_bytes(data.ljust(4096, b"\0") + b"records of " + data)
+        (folder / "scsi0.abrd").write_bytes(data * 100)
+        disk = {"disk_key": "d1", "disk_label": "Hard disk 1", "abr_path": str(folder), "abr_backup_name": "scsi0"}
+        session_manifests.write_session_manifest(self.repository, str(folder), {"point_id": point_id, "disks": [dict(disk)]}, [])
+        self.addCleanup(session_manifests.drop_manifest, point_id)
+        BACKUPS[point_id] = self.point_records.normalize_backup_point(
+            {
+                "id": point_id,
+                "chain_id": "chain-1",
+                "job_id": "job-1",
+                "vm_id": "vm-1",
+                "repository_id": "repo-1",
+                "repository_type": "local",
+                "full_backup": parent is None,
+                "parent_point_id": parent,
+                "status": "available",
+                "created_at": f"2026-06-0{len(BACKUPS) + 1}T12:00:00+00:00",
+                "artifact": {"session": f"job-1/vm-1/{session}", "disks": [disk]},
+                **extra,
+            }
+        )
+        return folder
+
+    def swap(self, source: Path, target: Path) -> None:
+        for suffix in (".abri", ".abrd"):
+            shutil.copy2(source / f"scsi0{suffix}", target / f"scsi0{suffix}")
+
+    def test_a_new_manifest_records_the_fingerprint_of_each_disks_index_header(self) -> None:
+        header = (self.second / "scsi0.abri").read_bytes()[:4096]
+        disk = session_manifests.stored_manifest("p2")["disks"][0]
+        self.assertEqual(disk["index_sha256"], hashlib.sha256(header).hexdigest())
+        held = json.loads((self.second / "manifest.abrm").read_text())
+        self.assertEqual(held["disks"][0]["index_sha256"], disk["index_sha256"])
+
+    def test_a_copied_disk_entry_gets_the_fingerprint_of_its_own_files_and_s3_or_a_missing_index_gets_none(self) -> None:
+        stale = {"abr_path": str(self.second), "abr_backup_name": "scsi0", "index_sha256": "from-the-source"}
+        manifest = {"point_id": "p9", "disks": [stale]}
+        session_manifests._record_disk_fingerprints(self.repository, str(self.second), manifest)
+        own = session_manifests.stored_manifest("p2")["disks"][0]["index_sha256"]
+        self.assertEqual(manifest["disks"][0]["index_sha256"], own)
+        self.assertEqual(stale["index_sha256"], "from-the-source")
+        s3 = {"id": "repo-s3", "type": "s3"}
+        manifest = {"disks": [dict(stale)]}
+        session_manifests._record_disk_fingerprints(s3, "prefix/t2", manifest)
+        self.assertNotIn("index_sha256", manifest["disks"][0])
+        manifest = {"disks": [{"abr_path": str(self.second), "abr_backup_name": "gone"}]}
+        with self.assertLogs("python.srv.services.session_manifests", "WARNING"):
+            session_manifests._record_disk_fingerprints(self.repository, str(self.second), manifest)
+        self.assertNotIn("index_sha256", manifest["disks"][0])
+
+    def test_verify_marks_a_point_that_holds_another_fulls_files_and_clears_it_once_they_are_back(self) -> None:
+        kept = self.root / "kept"
+        kept.mkdir()
+        self.swap(self.second, kept)
+        self.swap(self.first, self.second)
+
+        report = self.chain_verify.verify_backup_chain("chain-1")
+
+        self.assertEqual(report["result"], "invalid")
+        self.assertEqual([error["point_id"] for error in report["errors"]], ["p2"])
+        self.assertIn(
+            f"The backup files of disk Hard disk 1 (scsi0.abri and .abrd in {self.second}) are not the ones restore point "
+            "p2 wrote", report["errors"][0]["message"],
+        )
+        self.assertTrue(report["errors"][0]["damaged"])
+        marked = BACKUPS["p2"]
+        self.assertEqual((marked["status"], marked["corruption"]["foreign_files"]), ("corrupt", True))
+        from python.srv.services.engine import backup_tree, restore_start
+
+        self.assertIn("backup verify on ", backup_tree.corrupt_point_message(marked))
+        refusal = backup_tree.corrupt_point_message(marked)
+        self.assertIn("found the files of another backup in its place. The backup files of disk Hard disk 1", refusal)
+        self.assertIn("found the files of another backup in its place", restore_start._unavailable_reason(marked))
+        self.assertEqual(BACKUPS["p1"]["status"], "available")
+
+        self.swap(kept, self.second)
+        self.assertEqual(self.chain_verify.verify_backup_chain("chain-1")["result"], "valid")
+        self.assertEqual(BACKUPS["p2"]["status"], "available")
+
+    def test_an_incremental_whose_catalog_disk_carries_its_parents_fingerprint_is_judged_by_its_own_manifest(self) -> None:
+        from python.srv.services.engine import restore_start
+
+        self.written("p3", "t3", b"third", parent="p2", execution_type="Incremental")
+        inherited = session_manifests.stored_manifest("p2")["disks"][0]["index_sha256"]
+        BACKUPS["p3"]["artifact"]["disks"][0]["index_sha256"] = inherited
+
+        self.assertEqual(self.chain_verify.verify_backup_chain("chain-1")["result"], "valid")
+        self.assertEqual(BACKUPS["p3"]["status"], "available")
+        restore_start.ensure_restore_point_available(BACKUPS["p3"])
+
+    def test_the_chain_check_names_only_the_points_given_that_hold_another_backups_files(self) -> None:
+        self.swap(self.first, self.second)
+
+        found = session_manifests.foreign_chain_files([BACKUPS["p1"], BACKUPS["p2"]])
+
+        self.assertEqual(len(found), 1)
+        self.assertIn("are not the ones restore point p2 wrote", found[0])
+        self.assertEqual(session_manifests.foreign_chain_files([BACKUPS["p1"]]), [])
+        self.assertEqual(session_manifests.foreign_chain_files([]), [])
+
+    def test_repo_verify_finds_the_newest_point_holding_another_fulls_files(self) -> None:
+        self.swap(self.first, self.second)
+        with self.assertLogs("python.srv.services.engine.chain_verify", "WARNING"):
+            health = self.chain_verify._check_repository_backups("repo-1", whole_chains=False)
+        self.assertEqual(health["status"], "failed")
+        self.assertIn("are not the ones restore point p2 wrote", health["errors"][0]["message"])
+
+    def test_a_restore_of_a_point_whose_chain_holds_another_backups_files_is_refused_naming_the_disk(self) -> None:
+        from python.srv.services.api_errors import ApiError
+        from python.srv.services.engine import restore_start
+
+        third = self.written("p3", "t3", b"third", parent="p2", execution_type="Incremental")
+        restore_start.ensure_restore_point_available(BACKUPS["p3"])
+        self.swap(self.first, self.second)
+
+        for point_id in ("p2", "p3"):
+            with self.subTest(point_id=point_id), self.assertLogs("python.srv.services.engine.restore_targets", "WARNING"):
+                with self.assertRaises(ApiError) as raised:
+                    restore_start.ensure_restore_point_available(BACKUPS[point_id])
+                self.assertEqual((raised.exception.status_code, raised.exception.code), (409, "restore_point_foreign_files"))
+                refusal = raised.exception.message
+                self.assertIn("Restore point is not available for restore: The backup files of disk Hard disk 1", refusal)
+                self.assertIn("restore point p2 wrote", raised.exception.message)
+        restore_start.ensure_restore_point_available(BACKUPS["p1"])
+        self.assertTrue(third.is_dir())
+
+    def test_files_with_the_same_index_or_a_point_written_before_fingerprints_are_not_refused(self) -> None:
+        from python.srv.services.engine import restore_start
+
+        shutil.copy2(self.second / "scsi0.abri", self.root / "same.abri")
+        shutil.copy2(self.root / "same.abri", self.second / "scsi0.abri")
+        restore_start.ensure_restore_point_available(BACKUPS["p2"])
+        self.swap(self.first, self.second)
+        manifest = session_manifests.stored_manifest("p2")
+        older = {**manifest, "disks": [{k: v for k, v in manifest["disks"][0].items() if k != "index_sha256"}]}
+        session_manifests.store_manifest("p2", older)
+        (self.second / "manifest.abrm").write_text(session_manifests.manifest_text(older), encoding="utf-8")
+        restore_start.ensure_restore_point_available(BACKUPS["p2"])
+        self.assertEqual(self.chain_verify.verify_backup_chain("chain-1")["result"], "valid")
 
 
 class SessionFolderTests(unittest.TestCase):

@@ -370,6 +370,21 @@ class SyntheticFullRunTests(unittest.TestCase):
                 synthetic_full.run_synthetic_full(task)
             self.assertIn(status, str(ctx.exception))
 
+    @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
+    def test_a_chain_holding_another_backups_files_is_not_merged(self, copy_mock) -> None:
+        from python.srv.services import session_manifests
+
+        found = "The backup files of disk Hard disk 1 are not the ones restore point p2 wrote"
+        with (
+            patch.object(session_manifests, "foreign_chain_files", return_value=[found]) as check,
+            self.assertRaises(synthetic_full.SyntheticFullValidationError) as ctx,
+        ):
+            synthetic_full.run_synthetic_full(self._task())
+
+        self.assertEqual(str(ctx.exception), f"The chain cannot be merged: {found}")
+        self.assertEqual([point["id"] for point in check.call_args.args[0]], [point["id"] for point in _chain()])
+        copy_mock.assert_not_called()
+
     def test_a_merge_waiting_on_a_vanished_increment_refuses(self) -> None:
         from python.srv.core.mongo_db_wrapper import TASKS
 

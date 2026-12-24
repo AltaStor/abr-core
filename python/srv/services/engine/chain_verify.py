@@ -335,6 +335,7 @@ def apply_verify_marks(
                     "message": str(result.get("message") or ""),
                     "corrupt_ranges": result.get("corrupt_ranges"),
                     "data_ranges": result.get("data_ranges"),
+                    **({"foreign_files": True} if result.get("foreign_files") else {}),
                 }
                 persist_backup(point)
                 summary["damaged"].append(point_id)
@@ -726,13 +727,10 @@ def _verify_disk_artifact(
 
     if not abr_backup_name:
         destination_path = str(disk.get("destination_path") or "").strip()
-
         if not destination_path:
             return {"disk_key": disk_key, "status": "failed", "message": "No backup artifact recorded for this disk"}
-        
         if not Path(destination_path).is_file():
             return {"disk_key": disk_key, "status": "failed", "message": f"Backup file is missing: {destination_path}"}
-        
         return {
             "disk_key": disk_key,
             "status": "ok",
@@ -755,6 +753,8 @@ def _verify_disk_artifact(
         names = None
     if names is not None and abr_backup_name not in names:
         return {"disk_key": disk_key, "status": "failed", "message": "Backup artifact not found in storage"}
+    if not is_s3_repository(repository) and (found := session_manifests.foreign_files_finding(point, disk, abr_path)):
+        return {"disk_key": disk_key, **found}
 
     try:
         verify_disk_tool_backup(
