@@ -376,6 +376,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A backup that held an incremental without its full backup, as abr repo rebuild registers it after the full is
+  lost, could not be deleted: abr backup delete answered "Repository/catalog state is inconsistent", with --force
+  too, so the fulls the job made since and the repository stayed. Such a backup is now deleted like any other, with
+  its files. An incremental linked to nothing while it is still marked available is refused with a message that
+  names it and says to run abr repo rescan first. [doc/AltaStorCLI.md](doc/AltaStorCLI.md) describes it.
 - abr repo rescan set an incremental whose full backup is lost, which abr repo rebuild had registered as
   chain_broken, back to available. A vSphere restore of it then ended successfully with empty disks, and the job's
   next run built an incremental on it. The rescan now leaves such a point chain_broken until the point it builds on
