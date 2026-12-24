@@ -804,6 +804,25 @@ All notable changes to this project are documented in this file.
   after the reboot, and first removes the old QDevice files, with which `pvecm qdevice setup` refuses to run. For a
   single node it said to leave out the keys in `priv/` and copied them: they belong there, and the guide now says so.
   Its copy into `/etc/pve` no longer prints `Operation not permitted` for every new file.
+- Restore guide for a lost cluster from an inventory backup without a usable database copy: its commands copied only
+  the guest configurations into the cluster made again, so the storages, users, HA resources, firewall rules, SDN and
+  jobs stayed missing, guests on those storages could neither start nor be restored, and the guide still said that
+  `/etc/pve` held the cluster's settings. The guide now copies every file of the backup's tree once all nodes have
+  joined and the cluster is quorate, and compares the files after the copy. It leaves out `corosync.conf`, which stays
+  the new cluster's own, and the files Proxmox VE writes itself. It stops HA before the copy, gives every node its old
+  ID, votes and corosync links, and its summary and its step on the old nodes no longer speak of a database copy.
+- Restore guides for a lost node and a lost cluster: a node installed again had no vnets of the SDN configuration, also
+  after it joined the cluster, since Proxmox VE writes them at a boot only when the configuration changed. A step now
+  reloads the node's network after the join, or applies SDN for the whole cluster once the nodes are up.
+- Restore guide for a lost node: it numbered the node's corosync links by their position and named none in a cluster
+  with one link. `pvecm add` refuses a node that does not name exactly the cluster's links, so the join failed in a
+  cluster that lacks link 0 or skips a number, and with one link the node joined on the address of its name, which need
+  not be on the corosync network. The guide now names every link with its number, and the node's old ID and votes. The
+  guides copy the download to the address of the node's name, not to its first corosync link, and count the votes of
+  the nodes, not the nodes, for the quorum they expect.
+- Restore guides for a lost cluster: HA started the cluster's HA guests by itself, and one whose disks were gone ended
+  in the error state, in which it refuses every start, also after its restore. The guides now disable in HA the guests
+  that had disks on a node's own storage before the ABR step, which clears that state, and start them after it.
 - `abr inventory-backup diff` printed a node's `report.json`, one line of some 270 KB, twice whole whenever anything in
   it changed, as it does on every run. The reports and HA's status files are now named without their lines, which the
   new `--path` (API `paths`) shows. JSON on one long line is compared laid out over lines, and other long lines are cut

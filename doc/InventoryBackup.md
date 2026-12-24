@@ -116,7 +116,7 @@ abr inventory-backup guide database --node pve2 --inventory "PVE-Lab"
 | Failure | The guide |
 | --- | --- |
 | `node`: one node is lost, the rest of the cluster runs | Removes the node from the cluster with the QDevice left in place, installs it again with its old name, address and version, puts its own files back from the downloaded archive, brings its pools and volume groups back, and joins it with `pvecm add` on every corosync link |
-| `cluster`: every node is lost, or a single node without a cluster | Installs every node again, puts back its files, then the same database copy and corosync files on every node; without a database copy it makes the cluster again from the file tree |
+| `cluster`: every node is lost, or a single node without a cluster | Installs every node again, puts back its files, then the same database copy and corosync files on every node; without a usable database copy it makes the cluster again and copies the files of `/etc/pve` from the backup into it |
 | `file`: a setting or a guest configuration was changed or deleted | Compares the file with the current one and puts it back through Proxmox's own commands where it has them; a file goes into `/etc/pve` only when nothing else will do |
 | `database`: the cluster database of one node is damaged | Puts a copy taken from a healthy node in its place; the node gets the later changes from the cluster when it joins |
 
@@ -137,6 +137,20 @@ and the data holds every guest. The rules the guides keep come from rehearsals o
   "do not use" in the installer.
 - **One database copy on every node.** A node that comes back with a newer database leads the cluster and overwrites the
   restored one: keep the old nodes off or wiped until every node has the copy.
+- **Without a database copy.** The cluster guide creates the cluster again, lets the other nodes join, and then copies
+  every file of the backup's `/etc/pve` tree into it: the storages, the users with their passwords and tokens, the HA
+  resources, the firewall, SDN, the jobs and the guest configurations. `corosync.conf` stays the new cluster's own, with
+  every node's old ID, votes and links, and the files Proxmox VE writes itself, `cluster-id` and HA's status among
+  them, are left out. `/etc/pve` takes no file without quorum, so the guide checks the quorum before the copy and
+  compares the files after it. HA is stopped before the copy: a node that runs an HA guest waits in its shutdown, or is
+  reset by its watchdog, when the reboot of another node takes the quorum away.
+- **SDN after a new installation.** Proxmox VE writes a node's vnets when the SDN configuration is applied, and at a
+  boot only when it changed, so a node installed again has none, also after it joined the cluster. The node guide
+  reloads the node's network after the join, and the cluster guide applies the configuration once the nodes are up.
+- **Corosync links by their numbers.** `pvecm add` refuses a node that does not name exactly the links the cluster has,
+  and without a link option it takes the address of the node's name, which need not be on the corosync network. The
+  guides name every link with its own number, also a single one and in a cluster that lacks link 0 or skips a number,
+  and give the node its old ID and votes. Downloads go to the address of the node's name, not to a corosync link.
 - **A database copy from a healthy node.** Copying the live `config.db` by hand can catch it half written, and stopping
   `pve-cluster` on a node that runs HA guests can get it fenced. The inventory-backup job takes a safe copy.
 - **SSH keys on a node with a damaged database.** Proxmox VE keeps root's `authorized_keys` in `/etc/pve`, which is empty
@@ -150,6 +164,10 @@ and the data holds every guest. The rules the guides keep come from rehearsals o
   guide disables in HA those whose disks were on the lost node's own storage, moves their configurations back once the
   node is in the cluster, and gives them their old HA state after ABR has restored their disks. It leaves alone the
   guests on shared storage and those with storage replication, which can run on the other node.
+- **HA guests of a lost cluster.** HA starts its guests as soon as the nodes are up. The start of a guest whose disks
+  are gone fails, and within a minute HA holds it in the error state, in which it refuses every start, also after a
+  restore. The cluster guide disables in HA the guests that had disks on a node's own storage, replicated or not,
+  which clears that state, and starts them again after ABR has restored their disks.
 - **Package sources of the new installation.** The old `/etc/apt` is copied over the new one, so the guide first removes
   the sources the old node did not have. Without that, `apt update` fails with 401 Unauthorized for the enterprise
   repositories on a node without a subscription.

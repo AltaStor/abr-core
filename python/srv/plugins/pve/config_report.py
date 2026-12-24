@@ -41,8 +41,11 @@ FIRST_RESERVED_UID = 60000
 class CorosyncNode:
     name: str
     nodeid: str | None
-    # The node's address on each corosync link, link 0 first
+    # The node's address on each corosync link, the lowest link number first
     addresses: list[str]
+    # The number of each of these links: a cluster may lack link 0 or skip a number
+    link_numbers: list[int] = field(default_factory=list)
+    votes: str | None = None
 
 
 @dataclass
@@ -52,6 +55,8 @@ class Corosync:
     nodes: list[CorosyncNode] = field(default_factory=list)
     # host, model, algorithm and votes of the QDevice, when the cluster has one
     qdevice: dict[str, str] | None = None
+    # The knet priority of the links that have one, by link number
+    link_priorities: dict[int, str] = field(default_factory=dict)
 
     def node(self, name: str) -> CorosyncNode | None:
         return next((node for node in self.nodes if node.name == name), None)
@@ -95,9 +100,22 @@ def parse_corosync(text: str | None) -> Corosync | None:
         links = sorted(
             (int(match.group(1)), value)
             for key, value in entry.items()
-            if (match := re.fullmatch(r"ring([0-9])_addr", key)) and value
+            if (match := re.fullmatch(r"(?:ring|link)([0-9])_addr", key)) and value
         )
-        nodes.append(CorosyncNode(str(entry["name"]), entry.get("nodeid"), [value for _, value in links]))
+        nodes.append(
+            CorosyncNode(
+                str(entry["name"]),
+                entry.get("nodeid"),
+                [value for _, value in links],
+                [number for number, _ in links],
+                entry.get("quorum_votes"),
+            )
+        )
+    priorities = {}
+    for interface in totem.get("interface") or []:
+        number = interface.get("linknumber", interface.get("ringnumber")) if isinstance(interface, dict) else None
+        if number is not None and str(number).isdigit() and interface.get("knet_link_priority"):
+            priorities[int(number)] = str(interface["knet_link_priority"])
     device = _section(_section(tree, "quorum"), "device")
     qdevice = None
     if device:
@@ -112,7 +130,7 @@ def parse_corosync(text: str | None) -> Corosync | None:
             )
             if value
         }
-    return Corosync(totem.get("cluster_name"), totem.get("config_version"), nodes, qdevice)
+    return Corosync(totem.get("cluster_name"), totem.get("config_version"), nodes, qdevice, priorities)
 
 
 # ---- storage.cfg and user.cfg -------------------------------------------------------------------------------

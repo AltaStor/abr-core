@@ -11,6 +11,8 @@ administrator does the restore. The steps follow the rehearsals on a two-node cl
 the QDevice stays configured while a node is replaced, the node's own files bring back its host ID, SSH host keys and
 QDevice vote, the same database copy goes onto every node, and the ABR package is installed before anyone edits a
 storage.
+A backup without a usable database copy gives a cluster made again, with the files of /etc/pve copied into it once
+every node has joined.
 """
 
 from __future__ import annotations
@@ -51,6 +53,19 @@ CLI = "ABR CLI"
 # A guide names this many guests of a node or a cluster; a longer list is counted and left to the backup's file list
 GUESTS_SHOWN = 20
 GUESTS_FOLDER = "cluster/pve/nodes"
+PVE_FOLDER = "cluster/pve/"
+# The files of /etc/pve that do not go into a new database. pmxcfs makes cluster-id and its links itself and refuses a
+# copy of them. corosync.conf is the new cluster's own, and what HA last wrote about its services no longer holds.
+TREE_LEFT_OUT = (
+    "cluster-id",
+    "local",
+    "lxc",
+    "openvz",
+    "qemu-server",
+    "corosync.conf",
+    "ha/crm_commands",
+    "ha/manager_status",
+)
 FAILURES = [
     Failure("node", "A node is lost and the rest of the cluster runs", needs=["node"]),
     Failure("cluster", "The whole cluster, or a single node without a cluster, is lost"),
@@ -189,6 +204,8 @@ class HaGuest:
     state: str
     # Its disks were on the node's own storage and nowhere else, so it cannot start on another node
     stranded: bool
+    # It had a disk on a node's own storage, replicated or not, which is gone when every node is lost
+    local_disk: bool = False
 
 
 def _ha_states(text: str | None) -> dict[str, str]:
@@ -238,6 +255,10 @@ class NodeView:
     files: dict[str, Item] = field(default_factory=dict)
     guests: list[str] = field(default_factory=list)
     ha_guests: list[HaGuest] = field(default_factory=list)
+    # The number of each corosync link, and the node's ID and votes in the cluster
+    link_numbers: list[int] = field(default_factory=list)
+    nodeid: str | None = None
+    votes: str | None = None
 
     @property
     def in_backup(self) -> bool:
@@ -254,10 +275,12 @@ class NodeView:
 
     @property
     def address(self) -> str | None:
-        if self.links:
-            return self.links[0]
+        """Where to reach the node: the address of its name, which SSH and the API use. A corosync link may be a
+        network of its own that only the nodes are on."""
         if self.hosts:
             return self.hosts[0]
+        if self.links:
+            return self.links[0]
         for interface in self.report.interfaces() if self.report else []:
             if interface.addresses:
                 return interface.addresses[0].split("/")[0]
@@ -265,6 +288,9 @@ class NodeView:
 
     def member(self, path: str) -> str:
         return f"{self.prefix}/{path}"
+
+    def numbered_links(self) -> list[tuple[int, str]]:
+        return list(zip(self.link_numbers, self.links))
 
     @property
     def zfs_root(self) -> bool:
@@ -343,6 +369,10 @@ class Backup:
                 host_line(self.text(f"nodes/{name}/files/etc/hosts"), name),
                 parse_fstab(self.text(f"nodes/{name}/files/etc/fstab")),
             )
+            member = self.corosync.node(name) if self.corosync else None
+            if member:
+                node.link_numbers = member.link_numbers or list(range(len(member.addresses)))
+                node.nodeid, node.votes = member.nodeid, member.votes
             prefix = node.prefix + "/"
             node.files = {path[len(prefix) :]: item for path, item in self.items.items() if path.startswith(prefix)}
             self.nodes[name] = node
@@ -360,8 +390,9 @@ class Backup:
             state = high_availability.get(number)
             if state in _HA_RECOVERED:
                 sid = f"{'vm' if kind == 'VM' else 'ct'}:{number}"
-                stranded = number not in replicated and _local_disk(config, storages)
-                node.ha_guests.append(HaGuest(sid, match.group(2), number, text, state, stranded))
+                local = _local_disk(config, storages)
+                stranded = local and number not in replicated
+                node.ha_guests.append(HaGuest(sid, match.group(2), number, text, state, stranded, local))
         cluster = self.fields.get("cluster") if isinstance(self.fields.get("cluster"), dict) else {}
         self.taken_from = cluster.get("taken_from")
         self.quorate = cluster.get("quorate")
@@ -493,7 +524,7 @@ def node_facts(backup: Backup, node: NodeView) -> FactGroup:
     disks = report.disks() if report else []
     group.add("Host name", node.fqdn)
     if node.links:
-        group.add("Cluster links", [f"link {number}: {address}" for number, address in enumerate(node.links)])
+        group.add("Cluster links", [f"link {number}: {address}" for number, address in node.numbered_links()])
     if report:
         group.add(
             "Addresses",
@@ -601,6 +632,7 @@ def _data(backup: Backup, nodes: list[NodeView]) -> dict[str, Any]:
             "name": node.name,
             "fqdn": node.fqdn,
             "links": node.links,
+            "link_numbers": node.link_numbers,
             "in_backup": node.in_backup,
             "versions": report.versions() if report else {},
             "interfaces": [asdict(item) for item in report.interfaces()] if report else [],
@@ -1102,6 +1134,45 @@ def ha_release_step(node: NodeView) -> Step | None:
     )
 
 
+def _lost_ha_guests(nodes: list[NodeView]) -> list[HaGuest]:
+    """The HA guests HA starts by itself that had a disk on a node's own storage."""
+    return [
+        guest
+        for node in nodes
+        for guest in node.ha_guests
+        if guest.local_disk and guest.state in ("started", "enabled")
+    ]
+
+
+def cluster_ha_hold_step(nodes: list[NodeView]) -> Step | None:
+    """Keep HA from the guests whose disks went with the nodes, until ABR has restored them."""
+    guests = _lost_ha_guests(nodes)
+    if not guests:
+        return None
+    text = [
+        f"HA starts its guests as soon as the nodes are up. {_ha_names(guests)} had disks on a node's own storage. "
+        "Where these disks are gone the start fails, and within a minute HA holds the guest in the error state, in "
+        "which it refuses every start, also after a restore.",
+        "Disable every such guest in HA until ABR has restored its disks: this clears the error state too. Leave out "
+        "the command of a guest that ha-manager status shows as started, since its disks are there.",
+    ]
+    commands = ["ha-manager status"]
+    commands += _each_ha_guest(guests, lambda guest: command(["ha-manager", "set", guest.sid, "--state", "disabled"]))
+    return Step("Hold the HA guests", nodes[0].name, text, commands)
+
+
+def cluster_ha_release_step(nodes: list[NodeView]) -> Step | None:
+    guests = _lost_ha_guests(nodes)
+    if not guests:
+        return None
+    return Step(
+        "Give the HA guests back to HA",
+        nodes[0].name,
+        [f"Once ABR has restored their disks, start the guests you disabled in HA again: {_ha_names(guests)}."],
+        _each_ha_guest(guests, lambda guest: command(["ha-manager", "set", guest.sid, "--state", "started"])),
+    )
+
+
 def cleanup_step(nodes: list[NodeView], archive: str, local_archive: str) -> Step:
     def lines(node: NodeView) -> list[str]:
         return [command(["rm", "-f", archive, f"/root/{node.name}-packages.txt"])]
@@ -1188,6 +1259,26 @@ def _reboot_text(node: NodeView) -> list[str]:
     return [f"The node comes up with its old {what}.", _old_host_key_text([node])]
 
 
+def _node_votes(corosync: Corosync) -> int:
+    return sum(int(node.votes) if node.votes and node.votes.isdigit() else 1 for node in corosync.nodes)
+
+
+def _member_words(node: NodeView, *, create: bool = False, priorities: Mapping[int, str] | None = None) -> list[str]:
+    """The options of pvecm create and pvecm add that give a node its old place in the cluster.
+
+    Every link goes with its own number: a node that joins must name exactly the links the cluster has, and without a
+    link option pvecm takes the address of the node's name, which need not be on the corosync network.
+    The priorities of the links are the cluster's, so only pvecm create takes them. It takes no node without a vote.
+    """
+    words = ["--nodeid", node.nodeid] if node.nodeid else []
+    if node.votes and node.votes != "1" and not (create and node.votes == "0"):
+        words += ["--votes", node.votes]
+    for number, address in node.numbered_links():
+        priority = (priorities or {}).get(number) if create else None
+        words += [f"--link{number}", address + (f",priority={priority}" if priority else "")]
+    return words
+
+
 def node_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
     node = backup.node(options.get("node"), required=True)
     assert node is not None
@@ -1238,10 +1329,6 @@ def node_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
     download = download_step(
         backup, "Download the node's files", archive_name, [f"nodes/{node.name}"], [node], later=True
     )
-    join_words = ["pvecm", "add", survivor_address]
-    if len(node.links) > 1:
-        for number, address in enumerate(node.links):
-            join_words += [f"--link{number}", address]
     join = Step(
         "Join the cluster",
         node.name,
@@ -1251,10 +1338,10 @@ def node_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
             + (", all but those of its HA guests," if node.ha_guests else "")
             + " from the cluster."
         ],
-        [command(join_words)],
+        [command(["pvecm", "add", survivor_address, *_member_words(node)])],
     )
     if qdevice:
-        votes = len(backup.corosync.nodes) + int(qdevice.get("votes") or 1)
+        votes = _node_votes(backup.corosync) + int(qdevice.get("votes") or 1)
         join.text.append(
             f"Its own QDevice files brought its QDevice vote back: start the QDevice client and check that the cluster "
             f"is quorate with {votes} votes and the flag Qdevice."
@@ -1279,6 +1366,7 @@ def node_guide(backup: Backup, options: Mapping[str, Any]) -> Guide:
             ["reboot", "hostname -f", "ip -br addr", "zpool status" if node.report and node.report.pools() else "vgs"],
         ),
         join,
+        node_sdn_step(backup, node),
         ha_moved_step(node, others),
         abr_step(backup, node.guests, f"{GUESTS_FOLDER}/{node.name}"),
         ha_release_step(node),
@@ -1334,31 +1422,36 @@ def cluster_guide(backup: Backup, options: Mapping[str, Any], *, failure: str = 
     archive_name = f"{label}-config.tar.gz"
     archive = f"/root/{archive_name}"
     what = f"node {nodes[0].name}" if backup.standalone else f"cluster {backup.cluster_name}"
+    from_copy = backup.database and (backup.standalone or backup.corosync_files)
     guide = _heading(backup, failure, f"Restore guide: {what} is lost", nodes)
-    guide.summary = [
-        (
+    if backup.standalone:
+        settings = "the cluster database copy" if from_copy else "the files of /etc/pve"
+        guide.summary = [
             f"Node {nodes[0].name} is lost. Install it again with the same name, address and version, put back its "
-            "own files and the cluster database copy, and restore the guests with ABR."
-            if backup.standalone
-            else f"Every node of cluster {backup.cluster_name} is lost. Install each node again with its old name, "
-            "address and version, put back its own files, then the same database copy and corosync files on every "
-            "node, and restore the guests with ABR."
+            f"own files and {settings}, and restore the guests with ABR."
+        ]
+    else:
+        settings = (
+            "then the same database copy and corosync files on every node"
+            if from_copy
+            else "make the cluster again, copy the files of /etc/pve into it"
         )
-    ]
+        guide.summary = [
+            f"Every node of cluster {backup.cluster_name} is lost. Install each node again with its old name, "
+            f"address and version, put back its own files, {settings}, and restore the guests with ABR."
+        ]
     steps: list[Step | None] = [backup.verify_step()]
     if not backup.standalone:
-        steps.append(
-            Step(
-                "Keep the old nodes off",
-                "every old node",
-                [
-                    "Power off every old node that still runs, or wipe its disks, until every node has the restored "
-                    "database: a node that comes back with a newer database leads the cluster and overwrites the "
-                    "restored one. Never replace the database of a node whose cluster is quorate with other nodes "
-                    "online."
-                ],
-            )
+        keep_off = (
+            "Power off every old node that still runs, or wipe its disks, until every node has the restored "
+            "database: a node that comes back with a newer database leads the cluster and overwrites the "
+            "restored one. Never replace the database of a node whose cluster is quorate with other nodes "
+            "online."
+            if from_copy
+            else "Switch off for good every old node that still runs, or wipe its disks: the nodes installed again "
+            "have the old names and addresses."
         )
+        steps.append(Step("Keep the old nodes off", "every old node", [keep_off]))
     steps += [
         download_step(backup, "Download the backup", archive_name, None, nodes, later=True),
         install_step(backup, nodes),
@@ -1369,7 +1462,7 @@ def cluster_guide(backup: Backup, options: Mapping[str, Any], *, failure: str = 
         packages_step(backup, nodes, archive),
     ]
     where = nodes[0].name if single else "every node"
-    if backup.database and (backup.standalone or backup.corosync_files):
+    if from_copy:
         text = [
             "Stop the cluster services, move the new installation's database away and put the backup's copy in its "
             "place, mode 0600"
@@ -1381,20 +1474,23 @@ def cluster_guide(backup: Backup, options: Mapping[str, Any], *, failure: str = 
         steps.append(Step("Put the cluster database back", where, text, _database_lines(backup, archive)))
     else:
         steps += [tree_step(backup, nodes, archive), tree_reboot_step(nodes), qdevice_step(backup, nodes)]
-    check = ["pvecm status", "ls /etc/pve/nodes"] if not backup.standalone else ["ls /etc/pve/nodes", "pvesm status"]
+    steps.append(sdn_step(backup, nodes))
+    check = ([] if backup.standalone else ["pvecm status"]) + ["ls /etc/pve/nodes", "pvesm status"]
     owner = "node's" if backup.standalone else "cluster's"
     check_text = [
         f"After the reboot /etc/pve holds the {owner} settings and guest configurations again.",
         _old_host_key_text(nodes),
     ]
     if backup.corosync and not backup.standalone:
-        votes = len(backup.corosync.nodes) + (
+        votes = _node_votes(backup.corosync) + (
             int(backup.corosync.qdevice.get("votes") or 1) if backup.corosync.qdevice else 0
         )
         check_text.append(f"The cluster must be quorate with {votes} votes once every node is up.")
     steps += [
         Step("Check the cluster" if not single else "Check the node", where, check_text, check),
+        cluster_ha_hold_step(nodes),
         abr_step(backup, [guest for node in nodes for guest in node.guests], GUESTS_FOLDER),
+        cluster_ha_release_step(nodes),
         cleanup_step(nodes, archive, archive_name),
     ]
     guide.steps = [step for step in steps if step is not None]
@@ -1405,33 +1501,72 @@ def cluster_guide(backup: Backup, options: Mapping[str, Any], *, failure: str = 
     return guide
 
 
+def _tree_words(backup: Backup, archive: str) -> list[str]:
+    """tar words that unpack the files of /etc/pve a new database takes into /root/pve-tree."""
+    left_out = [name for name in TREE_LEFT_OUT if PVE_FOLDER + name in backup.items]
+    if any(path.startswith(PVE_FOLDER) and path.endswith("/lrm_status") for path in backup.items):
+        left_out.append("nodes/*/lrm_status")
+    words = ["tar", "-xzf", archive, "--strip-components=2", "-C", "/root/pve-tree"]
+    return words + [f"--exclude={PVE_FOLDER}{name}" for name in left_out] + [PVE_FOLDER.rstrip("/")]
+
+
 def tree_step(backup: Backup, nodes: list[NodeView], archive: str) -> Step:
-    """Without a database copy: a new database, with the files of the tree copied in."""
-    first = nodes[0]
-    lines = [
-        "install -d -m 0700 /root/pve-tree",
-        command(["tar", "-xzf", archive, "--strip-components=2", "-C", "/root/pve-tree", "cluster/pve"]),
-    ]
-    text = []
+    """Without a usable database copy: a new database, with the files of the tree copied in."""
+    first, others = nodes[0], nodes[1:]
+    where = first.name
+    lines = ["install -d -m 0700 /root/pve-tree", command(_tree_words(backup, archive))]
     if backup.standalone:
-        text.append(
+        text = [
             "The backup has no database copy. The new installation's database is empty: renew the certificates and "
-            "copy all files of the backup's tree into /etc/pve, priv/ included: its keys belong to the certificates "
+            "copy the files of the backup's tree into /etc/pve, priv/ included: its keys belong to the certificates "
             "beside it, and it holds the passwords and tokens of users and storages."
-        )
-        lines += ["pvecm updatecerts", "cp -r /root/pve-tree/. /etc/pve/"]
+        ]
+        lines.append("pvecm updatecerts")
     else:
-        text.append(
-            f"The backup has no database copy, so the cluster is made again: create it on {first.name}, join the other "
-            "nodes, then copy the settings and the guest configurations from the backup's tree into /etc/pve, with care "
-            "and through Proxmox's commands where it has them (see the guide for a file). This way was not rehearsed "
-            "for a cluster."
+        lack = (
+            "lacks the corosync key or configuration its database copy needs"
+            if backup.database
+            else "has no database copy"
         )
-        lines.append(command(["pvecm", "create", backup.cluster_name or "<cluster>"]))
-        lines += [f"# then on {node.name}: pvecm add {first.address or first.name}" for node in nodes[1:]]
-        lines.append("cp -r /root/pve-tree/nodes/. /etc/pve/nodes/")
-    lines.append("rm -rf /root/pve-tree")
-    return Step("Bring /etc/pve back from the file tree", first.name, text, lines)
+        join = ", let the other nodes join it, which asks for its root password," if others else ""
+        text = [
+            f"The backup {lack}, so the cluster is made again: create it on {first.name}{join} and copy the files of "
+            "the backup's tree into /etc/pve. The new cluster has no settings of its own yet, so all of them go in as "
+            "they are: the storages, the users with their passwords and tokens, the HA resources, the firewall, SDN, "
+            "the backup and replication jobs and the guest configurations, and priv/ with the keys that belong to the "
+            "certificates.",
+            "Only corosync.conf stays the new cluster's own. The commands give every node its old ID, votes and "
+            "links; other settings the old one had are in cluster/pve/corosync.conf of the backup. The state HA keeps "
+            "of its services is left out too, and HA writes it anew.",
+        ]
+        name = backup.cluster_name or "<cluster>"
+        priorities = backup.corosync.link_priorities if backup.corosync else {}
+        lines.append(command(["pvecm", "create", name, *_member_words(first, create=True, priorities=priorities)]))
+        for node in others:
+            join_words = ["pvecm", "add", first.address or first.name, *_member_words(node)]
+            lines += [f"# then on {node.name}", command(join_words)]
+        if others:
+            where = f"{first.name}, and the other nodes where named"
+            lines.insert(0, f"# on {first.name}")
+            if _ha_states(backup.text("cluster/pve/ha/resources.cfg")):
+                text.append(
+                    "Stop HA on every node before the copy: it would start its guests at once, and a node that runs "
+                    "one waits in its shutdown, or is reset by its watchdog, when the reboot of another node takes "
+                    "the quorum away. HA starts again with the node."
+                )
+                lines += ["# then on every node, once all have joined", "systemctl stop pve-ha-lrm pve-ha-crm"]
+            lines += [f"# then on {first.name} again, once every node has joined", "pvecm status"]
+            text.append("Copy the files once pvecm status says Quorate: Yes, since /etc/pve takes none without quorum.")
+    text.append(
+        "The command after the copy compares the files and prints nothing when every one arrived. When it names one, "
+        "copy again before you remove the unpacked tree."
+    )
+    lines += [
+        "cp -r /root/pve-tree/. /etc/pve/",
+        "(cd /root/pve-tree && find . -type f -exec cmp {} /etc/pve/{} \\;)",
+        "rm -rf /root/pve-tree",
+    ]
+    return Step("Bring /etc/pve back from the file tree", where, text, lines)
 
 
 def tree_reboot_step(nodes: list[NodeView]) -> Step:
@@ -1465,6 +1600,40 @@ def qdevice_step(backup: Backup, nodes: list[NodeView]) -> Step | None:
         setup.append("--force")
     commands = ["# on every node", "rm -rf /etc/corosync/qdevice", f"# then on {nodes[0].name}", command(setup)]
     return Step("Add the QDevice again", f"every node, then {nodes[0].name}", text, commands)
+
+
+def _has_sdn(backup: Backup) -> bool:
+    files = [backup.items.get(f"{PVE_FOLDER}sdn/{name}.cfg") for name in ("zones", "fabrics")]
+    return any(item and item.size for item in files)
+
+
+def node_sdn_step(backup: Backup, node: NodeView) -> Step | None:
+    """The vnets of a node that joined a cluster with SDN: the join brings the configuration, not the node's files."""
+    if not _has_sdn(backup):
+        return None
+    text = (
+        "The cluster's SDN configuration came with the join, but the node installed again lacks the network settings "
+        "Proxmox VE writes from it, so its vnets are missing and guests on them do not start. Reload the node's "
+        "network: this writes the settings and reloads the network on this node only."
+    )
+    return Step("Apply SDN", node.name, [text], [command(["pvesh", "set", f"/nodes/{node.name}/network"])])
+
+
+def sdn_step(backup: Backup, nodes: list[NodeView]) -> Step | None:
+    """Write the nodes' network settings of SDN again. At a boot Proxmox VE does so only for a changed configuration."""
+    if not _has_sdn(backup):
+        return None
+    when, where = (
+        ("the node", "and reloads the network")
+        if len(nodes) == 1
+        else ("every node", "on every node and reloads its network")
+    )
+    text = (
+        "The SDN configuration is in /etc/pve again, but a node installed again lacks the network settings Proxmox VE "
+        f"writes from it, so its vnets are missing and guests on them do not start. Once {when} is up, apply the "
+        f"configuration: this writes the settings {where}."
+    )
+    return Step("Apply SDN", nodes[0].name, [text], ["pvesh set /cluster/sdn"])
 
 
 def _target_of(path: str) -> tuple[str | None, str]:

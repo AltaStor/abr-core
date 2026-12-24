@@ -54,9 +54,24 @@ CLUSTER_STEPS = [
     "Packages and version",
     "Put the cluster database back",
     "Check the cluster",
+    "Hold the HA guests",
     "ABR",
+    "Give the HA guests back to HA",
     "Remove the downloaded files",
 ]
+
+
+def three_nodes() -> fixture.StoredGuideBackup:
+    """Three nodes on the links 0 and 2: link 2 has a priority, and pve-c the node ID 5 and two votes."""
+    conf = fixture.COROSYNC.replace("ring1_addr", "ring2_addr")
+    conf = conf.replace("linknumber: 1", "linknumber: 2\n    knet_link_priority: 20")
+    third = "  node {\n    name: pve-c\n    nodeid: 5\n    quorum_votes: 2\n"
+    third += "    ring0_addr: 192.0.2.13\n    ring2_addr: 198.51.100.13\n  }\n"
+    conf = conf.replace("  node {\n    name: pve-b", third + "  node {\n    name: pve-b")
+    stored = fixture.two_nodes()
+    for path in ("cluster/corosync/corosync.conf", "cluster/pve/corosync.conf"):
+        stored.content[path] = conf.encode()
+    return stored
 
 
 class GuideStepsTest(unittest.TestCase):
@@ -139,8 +154,46 @@ class NodeGuideTest(unittest.TestCase):
 
         self.assertIn("pvecm delnode pve-a", commands)
         self.assertNotIn("pvecm qdevice remove", "\n".join(commands))
-        self.assertIn("pvecm add 192.0.2.12 --link0 192.0.2.11 --link1 198.51.100.11", commands)
+        self.assertIn("pvecm add 192.0.2.12 --nodeid 1 --link0 192.0.2.11 --link1 198.51.100.11", commands)
         self.assertIn("systemctl enable --now corosync-qdevice", commands)
+
+    def test_the_node_joins_with_the_numbers_of_its_links_its_id_and_its_votes(self) -> None:
+        # pvecm add refuses a node that does not name exactly the links the cluster has
+        guide = fixture.guide(three_nodes(), "node", node="pve-c")
+        join = next(step for step in guide.steps if step.title == "Join the cluster")
+
+        self.assertEqual(
+            join.commands[0], "pvecm add 192.0.2.11 --nodeid 5 --votes 2 --link0 192.0.2.13 --link2 198.51.100.13"
+        )
+        # Two nodes with one vote, one with two, and the QDevice
+        self.assertIn("quorate with 5 votes", " ".join(join.text))
+        self.assertIn("link 2: 198.51.100.13", render_text(guide))
+
+    def test_a_single_link_is_named_too(self) -> None:
+        # Without a link option pvecm takes the address of the node's name, which may be on another network
+        stored = fixture.two_nodes()
+        conf = "\n".join(line for line in fixture.COROSYNC.splitlines() if "ring1_addr" not in line)
+        conf = conf.replace("ring0_addr: 192.0.2.1", "ring0_addr: 10.0.0.1")
+        stored.content["cluster/corosync/corosync.conf"] = conf.encode()
+        guide = fixture.guide(stored, "node", node="pve-a")
+        commands = [line for step in guide.steps for line in step.commands]
+
+        self.assertIn("pvecm add 192.0.2.12 --nodeid 1 --link0 10.0.0.11", commands)
+        # The download goes to the address of the node's name, not to the corosync network
+        self.assertIn("scp pve-a-config.tar.gz root@192.0.2.11:/root/", commands)
+
+    def test_a_node_that_joins_a_cluster_with_sdn_gets_its_vnets(self) -> None:
+        # The join brings the SDN configuration but not the node's network settings
+        stored = fixture.two_nodes()
+        self.assertNotIn("Apply SDN", [step.title for step in fixture.guide(stored, "node", node="pve-a").steps])
+        stored.file("cluster/pve/sdn/zones.cfg", "simple: z1\n")
+        steps = fixture.guide(stored, "node", node="pve-a").steps
+        titles = [step.title for step in steps]
+        number = titles.index("Apply SDN")
+
+        self.assertEqual(titles[number - 1], "Join the cluster")
+        self.assertEqual(steps[number].where, "pve-a")
+        self.assertEqual(steps[number].commands, ["pvesh set /nodes/pve-a/network"])
 
     def test_only_the_files_a_restore_copies_and_the_enable_links_are_put_back(self) -> None:
         guide = fixture.guide(fixture.two_nodes(), "node", node="pve-b")
@@ -167,7 +220,9 @@ class NodeGuideTest(unittest.TestCase):
                 (wants + "c[1]*?.service", "link"),
             )
         }
-        words = config_guide._extract_words("/root/a.tar.gz", node, {wants + name for name in ("a.service", "b.service", "d.service")})
+        words = config_guide._extract_words(
+            "/root/a.tar.gz", node, {wants + name for name in ("a.service", "b.service", "d.service")}
+        )
 
         self.assertEqual(words[-1], "nodes/pve-a/files/etc/systemd")
         self.assertEqual(
@@ -358,6 +413,56 @@ class HaGuestsTest(unittest.TestCase):
         self.assertIn("with the node it is on in place of <node>", " ".join(moved.text))
 
 
+class ClusterHaGuestsTest(unittest.TestCase):
+    """A lost cluster: HA starts its guests by itself, and one whose disks are gone ends in the error state."""
+
+    def titles(self, stored: fixture.StoredGuideBackup) -> list[str]:
+        return [step.title for step in fixture.guide(stored, "cluster").steps]
+
+    def with_guest(self, config: str, state: str = "state started") -> fixture.StoredGuideBackup:
+        stored = fixture.two_nodes()
+        stored.content["cluster/pve/nodes/pve-a/qemu-server/100.conf"] = config.encode()
+        stored.content["cluster/pve/ha/resources.cfg"] = f"vm: 100\n\t{state}\n".encode()
+        return stored
+
+    def test_a_guest_with_a_lost_disk_is_disabled_before_the_restore_and_started_after(self) -> None:
+        # In the error state a guest refuses every start; disabling it is what clears the state
+        for case, stored in (
+            ("database copy", fixture.two_nodes()),
+            ("file tree", fixture.two_nodes().without("cluster/config.db")),
+        ):
+            with self.subTest(case):
+                steps = fixture.guide(stored, "cluster").steps
+                titles = [step.title for step in steps]
+                hold = titles.index("Hold the HA guests")
+
+                self.assertEqual(titles[hold - 1], "Check the cluster")
+                self.assertEqual(titles[hold + 1 : hold + 3], ["ABR", "Give the HA guests back to HA"])
+                self.assertEqual(steps[hold].commands, ["ha-manager status", "ha-manager set vm:100 --state disabled"])
+                self.assertEqual(steps[hold + 2].commands, ["ha-manager set vm:100 --state started"])
+                self.assertIn("VM 100 web", " ".join(steps[hold].text))
+
+    def test_storage_replication_does_not_save_a_disk_when_every_node_is_lost(self) -> None:
+        stored = fixture.two_nodes()
+        stored.file("cluster/pve/replication.cfg", "local: 100-0\n\ttarget pve-b\n\tschedule */15\n")
+
+        self.assertIn("Hold the HA guests", self.titles(stored))
+
+    def test_guests_ha_does_not_start_or_whose_disks_are_shared_are_left_alone(self) -> None:
+        local = "scsi0: local-lvm:vm-100-disk-0\n"
+        cases = {
+            "shared storage": self.with_guest("scsi0: iso:vm-100-disk-0,size=8G\n"),
+            "requested stopped": self.with_guest(local, "state stopped"),
+            "disabled": self.with_guest(local, "state disabled"),
+            "ignored": self.with_guest(local, "state ignored"),
+        }
+        for case, stored in cases.items():
+            with self.subTest(case):
+                titles = self.titles(stored)
+                self.assertNotIn("Hold the HA guests", titles)
+                self.assertNotIn("Give the HA guests back to HA", titles)
+
+
 class PackageSourcesTest(unittest.TestCase):
     """The sources of the new installation that the old node did not have go before apt update."""
 
@@ -457,13 +562,121 @@ class ClusterGuideTest(unittest.TestCase):
         self.assertTrue(any("cluster/corosync/authkey" in line for line in step.commands))
         self.assertEqual(step.commands[-1], "reboot")
 
+    def tree_step(self, stored: fixture.StoredGuideBackup) -> Step:
+        steps = fixture.guide(stored, "cluster").steps
+        return next(step for step in steps if step.title == "Bring /etc/pve back from the file tree")
+
     def test_without_a_database_copy_the_cluster_is_made_again_from_the_tree(self) -> None:
         stored = fixture.two_nodes().without("cluster/config.db")
         guide = fixture.guide(stored, "cluster")
-        tree = next(step for step in guide.steps if step.title == "Bring /etc/pve back from the file tree")
+        tree = self.tree_step(stored)
 
-        self.assertIn("pvecm create demo", tree.commands)
+        # Both corosync links come back with the nodes
+        self.assertIn("pvecm create demo --nodeid 1 --link0 192.0.2.11 --link1 198.51.100.11", tree.commands)
+        self.assertIn("pvecm add 192.0.2.11 --nodeid 2 --link0 192.0.2.12 --link1 198.51.100.12", tree.commands)
         self.assertTrue(any("no database copy" in line for line in guide.warnings))
+        self.assertIn("make the cluster again, copy the files of /etc/pve into it", guide.summary[0])
+        self.assertNotIn("restored database", render_text(guide))
+
+    def test_every_node_of_a_cluster_made_again_gets_its_links_id_and_votes(self) -> None:
+        stored = three_nodes().without("cluster/config.db")
+        tree = self.tree_step(stored)
+        joins = [line for line in tree.commands if line.startswith("pvecm ")]
+
+        self.assertEqual(
+            joins,
+            [
+                # The priority of a link is the cluster's, so the first node sets it
+                "pvecm create demo --nodeid 1 --link0 192.0.2.11 --link2 198.51.100.11,priority=20",
+                "pvecm add 192.0.2.11 --nodeid 2 --link0 192.0.2.12 --link2 198.51.100.12",
+                "pvecm add 192.0.2.11 --nodeid 5 --votes 2 --link0 192.0.2.13 --link2 198.51.100.13",
+                "pvecm status",
+            ],
+        )
+        self.assertEqual(tree.commands[tree.commands.index(joins[2]) - 1], "# then on pve-c")
+        check = next(step for step in fixture.guide(stored, "cluster").steps if step.title == "Check the cluster")
+        self.assertIn("quorate with 5 votes", " ".join(check.text))
+
+    def test_a_cluster_made_again_gets_every_file_of_the_tree_once_all_nodes_have_joined(self) -> None:
+        # Storages, users, HA, firewall and SDN stayed missing when only nodes/ was copied
+        tree = self.tree_step(fixture.two_nodes().without("cluster/config.db"))
+        copy = tree.commands.index("cp -r /root/pve-tree/. /etc/pve/")
+
+        self.assertGreater(copy, next(n for n, line in enumerate(tree.commands) if line.startswith("pvecm add")))
+        self.assertEqual(tree.commands[copy - 1], "pvecm status")
+        self.assertIn("cmp {} /etc/pve/{}", tree.commands[copy + 1])
+        self.assertEqual(tree.commands[copy + 2], "rm -rf /root/pve-tree")
+
+    def test_ha_is_stopped_before_its_resources_are_copied(self) -> None:
+        # HA started its guest right after the copy, and its node hung in the shutdown once the other one was down
+        stored = fixture.two_nodes().without("cluster/config.db")
+        commands = self.tree_step(stored).commands
+        stop = commands.index("systemctl stop pve-ha-lrm pve-ha-crm")
+
+        self.assertTrue(commands[stop - 1].startswith("# then on every node"))
+        self.assertLess(stop, commands.index("cp -r /root/pve-tree/. /etc/pve/"))
+        self.assertNotIn(
+            "systemctl stop pve-ha-lrm pve-ha-crm",
+            self.tree_step(stored.without("cluster/pve/ha/resources.cfg")).commands,
+        )
+
+    def test_the_tree_goes_in_without_what_the_new_database_has_of_its_own(self) -> None:
+        # Unpacks a tree with the guide's own tar command. pmxcfs refuses a copy of cluster-id and of its links
+        own = ["cluster-id", "corosync.conf", "ha/manager_status", "ha/crm_commands", "nodes/pve-a/lrm_status"]
+        links = {"local": "nodes/pve-a", "lxc": "nodes/pve-a/lxc", "qemu-server": "nodes/pve-a/qemu-server"}
+        kept = ["storage.cfg", "ha/resources.cfg", "priv/shadow.cfg", "sdn/.running-config", "nodes/pve-a/lxc/200.conf"]
+        stored = fixture.two_nodes().without("cluster/config.db", *(f"cluster/pve/{name}" for name in own + kept))
+        for name in own + kept:
+            stored.file(f"cluster/pve/{name}")
+        for name, target in links.items():
+            stored.link(f"cluster/pve/{name}", target)
+        unpack = next(line for line in self.tree_step(stored).commands if line.startswith("tar "))
+
+        with tempfile.TemporaryDirectory() as folder:
+            source, target = Path(folder, "source"), Path(folder, "target")
+            target.mkdir()
+            for name in own + kept:
+                path = source / "cluster/pve" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("x\n")
+            for name, link in links.items():
+                (source / "cluster/pve" / name).symlink_to(link)
+            archive = Path(folder, "demo-config.tar.gz")
+            subprocess.run(["tar", "-czf", archive, "-C", source, "cluster"], check=True)
+            unpack = unpack.replace("/root/demo-config.tar.gz", str(archive)).replace("/root/pve-tree", str(target))
+            subprocess.run(["bash", "-ec", unpack], check=True)
+            found = sorted(str(path.relative_to(target)) for path in target.rglob("*") if not path.is_dir())
+
+        self.assertEqual(found, sorted(kept))
+
+    def test_a_database_copy_without_the_corosync_key_is_not_called_missing(self) -> None:
+        tree = self.tree_step(fixture.two_nodes().without("cluster/corosync/authkey"))
+
+        self.assertIn("lacks the corosync key or configuration its database copy needs", tree.text[0])
+        self.assertNotIn("no database copy", " ".join(tree.text))
+
+    def test_sdn_is_applied_once_the_nodes_are_up(self) -> None:
+        # A node installed again had no vnets: Proxmox VE writes them at a boot only when the configuration changed
+        for case, stored, before in (
+            ("tree", fixture.two_nodes().without("cluster/config.db"), "Add the QDevice again"),
+            ("database copy", fixture.two_nodes(), "Put the cluster database back"),
+            ("single node", fixture.solo(), "Put the cluster database back"),
+        ):
+            with self.subTest(case):
+                self.assertNotIn("pvesh set /cluster/sdn", render_text(fixture.guide(stored, "cluster")))
+                stored.file("cluster/pve/sdn/zones.cfg", "simple: z1\n")
+                steps = fixture.guide(stored, "cluster").steps
+                titles = [step.title for step in steps]
+                number = titles.index("Apply SDN")
+
+                self.assertEqual(titles[number - 1], before)
+                self.assertTrue(titles[number + 1].startswith("Check the "))
+                self.assertEqual(steps[number].commands, ["pvesh set /cluster/sdn"])
+
+    def test_the_check_shows_the_storages(self) -> None:
+        for stored in (fixture.two_nodes(), fixture.two_nodes().without("cluster/config.db")):
+            check = next(step for step in fixture.guide(stored, "cluster").steps if step.title == "Check the cluster")
+            self.assertEqual(check.commands, ["pvecm status", "ls /etc/pve/nodes", "pvesm status"])
 
     def test_without_a_usable_database_copy_the_nodes_reboot_between_the_tree_and_the_check(self) -> None:
         # The database step reboots by itself, the file tree needs a step for it
@@ -539,6 +752,7 @@ class ClusterGuideTest(unittest.TestCase):
         # The keys in priv/ belong to the certificates beside it, so neither goes back without the other
         self.assertIn("cp -r /root/pve-tree/. /etc/pve/", tree.commands)
         self.assertIn("priv/ included", " ".join(tree.text))
+        self.assertIn("own files and the files of /etc/pve, and restore", guide.summary[0])
         self.assertNotIn("corosync", render_text(guide).replace("corosync-qdevice", ""))
 
 
@@ -652,7 +866,23 @@ class ClusterFilesTest(unittest.TestCase):
 
         self.assertEqual(corosync.cluster_name, "demo")
         self.assertEqual(corosync.node("pve-b").addresses, ["192.0.2.12", "198.51.100.12"])
+        self.assertEqual(corosync.node("pve-b").link_numbers, [0, 1])
+        self.assertEqual(corosync.node("pve-b").votes, "1")
+        self.assertEqual(corosync.link_priorities, {})
         self.assertEqual(corosync.qdevice, {"host": "192.0.2.30", "model": "net", "algorithm": "ffsplit", "votes": "1"})
+
+    def test_corosync_links_keep_their_numbers_and_priorities(self) -> None:
+        conf = (
+            "totem {\n  interface {\n    linknumber: 3\n    knet_link_priority: 5\n  }\n"
+            "  interface {\n    linknumber: 1\n  }\n}\n"
+            "nodelist {\n  node {\n    name: n1\n    nodeid: 4\n    quorum_votes: 0\n"
+            "    link3_addr: 10.3.0.1\n    ring1_addr: 10.1.0.1\n  }\n}\n"
+        )
+        node = parse_corosync(conf).node("n1")
+
+        self.assertEqual((node.link_numbers, node.addresses), ([1, 3], ["10.1.0.1", "10.3.0.1"]))
+        self.assertEqual((node.nodeid, node.votes), ("4", "0"))
+        self.assertEqual(parse_corosync(conf).link_priorities, {3: "5"})
 
     def test_storages_with_their_nodes_and_flags(self) -> None:
         storages = {storage.id: storage for storage in parse_storage_cfg(fixture.STORAGE)}
