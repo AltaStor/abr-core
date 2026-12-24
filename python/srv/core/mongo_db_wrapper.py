@@ -1295,6 +1295,19 @@ def restore_catalog(snapshot: dict[str, Any]) -> dict[str, int]:
     return counts
 
 
+def update_hypervisor_unless_reconnected(record: dict[str, Any], fields: dict[str, Any]) -> bool:
+    with CATALOG_LOCK:
+        if not hypervisor_connection_is_current(record):
+            return False
+        update_hypervisor_fields(str(record.get("id") or ""), fields)
+        return True
+
+
+def hypervisor_connection_is_current(record: dict[str, Any]) -> bool:
+    current = HYPERVISORS.get(str(record.get("id") or ""))
+    return isinstance(current, dict) and current.get("connection_revision") == record.get("connection_revision")
+
+
 def update_hypervisor_fields(
     hypervisor_id: str, fields: dict[str, Any]
 ) -> dict[str, Any] | None:

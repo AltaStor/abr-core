@@ -671,11 +671,28 @@ class DiscoveryTests(unittest.TestCase):
             return ["node node3 at pve3.example.com joined"]
 
         record = dict(self.RECORD)
+        mongo_db_wrapper.HYPERVISORS["inv-1"] = dict(self.RECORD)
+        self.addCleanup(mongo_db_wrapper.HYPERVISORS.pop, "inv-1", None)
         with patch.object(pve_inventory, "refresh_access", refresh), patch.object(
             mongo_db_wrapper, "update_hypervisor_fields"
         ) as saved, patch.object(PveNode, "from_record", return_value=FakeNode()):
             discovery.build_pve_resources(record)
         saved.assert_called_once_with("inv-1", {"metadata": {"host": "pve1.example.com", "pve": {"nodes": ["three"]}}})
+
+    def test_discovery_does_not_write_back_what_it_read_before_the_cluster_was_set_up_again(self):
+        def refresh(record):
+            mongo_db_wrapper.HYPERVISORS["inv-1"] = {**mongo_db_wrapper.HYPERVISORS["inv-1"], "connection_revision": "new"}
+            record["metadata"] = {**record["metadata"], "pve": {"nodes": ["three"]}}
+            return ["node node3 at pve3.example.com joined"]
+
+        record = dict(self.RECORD)
+        mongo_db_wrapper.HYPERVISORS["inv-1"] = dict(self.RECORD)
+        self.addCleanup(mongo_db_wrapper.HYPERVISORS.pop, "inv-1", None)
+        with patch.object(pve_inventory, "refresh_access", refresh), patch.object(
+            mongo_db_wrapper, "update_hypervisor_fields"
+        ) as saved, patch.object(PveNode, "from_record", return_value=FakeNode()):
+            discovery.build_pve_resources(record)
+        saved.assert_not_called()
 
     def test_discovery_goes_on_when_the_nodes_cannot_be_read_over_ssh(self):
         with patch.object(pve_inventory, "refresh_access", side_effect=SshError("unreachable")):

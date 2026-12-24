@@ -9,6 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 from python.srv.core.mongo_db_wrapper import (
+    CATALOG_LOCK,
     HYPERVISORS,
     JOBS,
     RESOURCES_BY_HV,
@@ -17,8 +18,10 @@ from python.srv.core.mongo_db_wrapper import (
     catalog_records,
     delete_hypervisor,
     persist_hypervisor,
+    hypervisor_connection_is_current,
     replace_resources_for_hypervisor,
     update_hypervisor_fields,
+    update_hypervisor_unless_reconnected,
     update_job,
 )
 from python.srv.core.utils import utc_now
@@ -119,9 +122,8 @@ def schedule_inventory_discovery(inventory_id: str, *, force: bool = False) -> t
         try:
             discover_inventory_vms(inventory_id, force=force)
         except Exception as exc:
-            LOGGER.warning(
-                "Background inventory discovery could not reach inventory %s: %s", inventory_id, exc
-            )
+            reason = (exc.details.get("error") or exc.message) if isinstance(exc, ApiError) else exc
+            LOGGER.warning("Background inventory discovery of inventory %s did not finish: %s", inventory_id, reason)
             LOGGER.debug("Inventory discovery failure detail", exc_info=True)
 
     thread = threading.Thread(
@@ -565,12 +567,14 @@ def edit_inventory_record(record_id: str, payload: dict[str, Any]) -> dict[str, 
             normalized = _recheck_inventory_connection(normalized, refuse_untrusted_certificate=verifies and endpoint_or_tls_changed)
         except (HyperVAlreadyRegisteredError, pve_inventory.PveAlreadyRegisteredError) as exc:
             raise _already_registered_error(exc) from exc
+        if _connection_settings(normalized) != _connection_settings(record):
+            normalized["connection_revision"] = uuid4().hex
     persist_hypervisor(normalized)
     return inventory_records.normalize_inventory_record(normalized)
 
 
 def test_inventory(record_id: str) -> dict[str, Any]:
-    record = inventory_records._inventory_record_for_update(record_id)
+    record = dict(inventory_records._inventory_record_for_update(record_id))
     provider = InventoryProviderRegistry.resolve(record)
     checked_at = utc_now()
     try:
@@ -578,8 +582,8 @@ def test_inventory(record_id: str) -> dict[str, Any]:
         managed_by = str(identity.pop("managed_by", "") or "") if isinstance(identity, dict) else ""
     except EsxHostInClusterError as exc:
         if not isinstance(exc, EsxHostClusterUnknownError):
-            update_hypervisor_fields(
-                record["id"],
+            update_hypervisor_unless_reconnected(
+                record,
                 {
                     "status": "unavailable",
                     "status_error": str(exc),
@@ -598,8 +602,8 @@ def test_inventory(record_id: str) -> dict[str, Any]:
             "error": str(exc),
         }
     except Exception as exc:
-        update_hypervisor_fields(
-            record["id"],
+        update_hypervisor_unless_reconnected(
+            record,
             {
                 "status": "unavailable",
                 "status_error": str(exc),
@@ -616,8 +620,8 @@ def test_inventory(record_id: str) -> dict[str, Any]:
             "error": str(exc),
         }
     learned = _record_inventory_identity(record, identity)
-    update_hypervisor_fields(
-        record["id"],
+    update_hypervisor_unless_reconnected(
+        record,
         {
             "status": "available",
             "status_error": None,
@@ -746,7 +750,7 @@ def note_vm_reassignment(task: dict[str, Any]) -> dict[str, Any]:
 
 
 def rescan_inventory(record_id: str) -> dict[str, Any]:
-    record = inventory_records._inventory_record_for_update(record_id)
+    record = dict(inventory_records._inventory_record_for_update(record_id))
     provider = InventoryProviderRegistry.resolve(record)
     previous_vm_names = {
         str(resource.get("external_id") or ""): str(resource.get("name") or "")
@@ -761,8 +765,8 @@ def rescan_inventory(record_id: str) -> dict[str, Any]:
         # retry) still shows *why* the environment is unavailable instead of
         # just that it is. Cleared below on the next successful rescan.
         failed_at = utc_now()
-        update_hypervisor_fields(
-            record_id,
+        stored = update_hypervisor_unless_reconnected(
+            record,
             {
                 "status": "unavailable",
                 "last_scan_error": str(exc),
@@ -771,6 +775,8 @@ def rescan_inventory(record_id: str) -> dict[str, Any]:
                 "updated_at": failed_at,
             },
         )
+        if not stored:
+            raise _changed_during_rescan(record) from exc
         raise api_error(
             502,
             "inventory_rescan_failed",
@@ -792,7 +798,22 @@ def rescan_inventory(record_id: str) -> dict[str, Any]:
             counts["host_count"] += 1
         elif resource_type == "cluster":
             counts["cluster_count"] += 1
-    replace_resources_for_hypervisor(record_id, items)
+    with CATALOG_LOCK:
+        if not hypervisor_connection_is_current(record):
+            raise _changed_during_rescan(record)
+        replace_resources_for_hypervisor(record_id, items)
+        update_hypervisor_fields(
+            record_id,
+            {
+                **counts,
+                "status": "available",
+                "last_scan_at": discovered_at,
+                "updated_at": discovered_at,
+                "last_scan_error": None,
+                "status_error": None,
+                "status_checked_at": discovered_at,
+            },
+        )
     _reconcile_jobs_after_vm_identity_change(record_id, previous_vm_names, items)
     updated = dict(record)
     updated.update(counts)
@@ -802,18 +823,6 @@ def rescan_inventory(record_id: str) -> dict[str, Any]:
     updated["last_scan_error"] = None
     updated["status_error"] = None
     updated["status_checked_at"] = discovered_at
-    update_hypervisor_fields(
-        record_id,
-        {
-            **counts,
-            "status": "available",
-            "last_scan_at": discovered_at,
-            "updated_at": discovered_at,
-            "last_scan_error": None,
-            "status_error": None,
-            "status_checked_at": discovered_at,
-        },
-    )
     # A rescan is when the reference points that no job needs any more are looked for, on a Hyper-V inventory.
     catalog_events.protection_changed(record_id)
     return {
@@ -823,6 +832,35 @@ def rescan_inventory(record_id: str) -> dict[str, Any]:
         "last_scan_at": updated.get("last_scan_at"),
         "discovery": counts,
     }
+
+
+def _connection_settings(record: dict[str, Any]) -> tuple[Any, ...]:
+    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    credentials = metadata.get("credentials") if isinstance(metadata.get("credentials"), dict) else {}
+    pve = metadata.get("pve") if isinstance(metadata.get("pve"), dict) else {}
+    return (
+        record.get("address"),
+        metadata.get("host"),
+        metadata.get("port"),
+        metadata.get("protocol"),
+        metadata.get("verify_ssl", True),
+        credentials.get("username"),
+        credentials.get("password"),
+        metadata.get("token"),
+        pve.get("ssh_key"),
+    )
+
+
+def _changed_during_rescan(record: dict[str, Any]) -> ApiError:
+    current = common.stored_record(HYPERVISORS, str(record.get("id") or ""), label="Inventory")
+    return api_error(
+        409,
+        "inventory_changed_during_rescan",
+        f"The connection settings of inventory {record.get('name')} were changed while it was rescanned, so what the "
+        f"rescan found with the settings before is not kept and the inventory keeps the status the newer check gave it "
+        f"({current.get('status') or 'unknown'}). Rescan it again.",
+        inventory_id=record.get("id"),
+    )
 
 
 def remove_inventory_record(record_id: str) -> dict[str, Any]:

@@ -25,6 +25,7 @@ from uuid import uuid4
 
 from pymongo.errors import PyMongoError
 
+from python.srv.core.disk_sizes import exact_capacity_bytes
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     CATALOG_LOCK,
@@ -60,7 +61,6 @@ MANIFEST_FORMAT_VERSION = 2
 LEGACY_MANIFEST_FILE = "manifest.json"
 MANIFEST_SAVE_TRIES = 3
 MANIFESTS_COLLECTION = "manifests"
-IMPORT_ADDED_KEYS = {"vm_name", "vm_external_id"}
 
 # Keys that hold absolute paths of manifest.json on the server that wrote a format 1 manifest
 LEGACY_PATH_KEYS = ("manifest_path", "parent_manifest_path")
@@ -760,8 +760,8 @@ def restore_manifest(
     """The manifest of a restore point for a restore: from the repository it is restored from.
 
     The catalog's copy stands in when the repository holds no manifest of the session, as for S3 sessions of 26.11
-    whose manifest the bucket never took, and for a restore from the point's own repository also when the
-    repository's is damaged or differs from it. Raises ManifestNotFound or ManifestUnreadable.
+    whose manifest the bucket never took, and is used for every restore from the point's own repository; the
+    repository's is read then only to log that it is damaged or differs. Raises ManifestNotFound or ManifestUnreadable.
     """
     if repository is None and isinstance(placement, dict) and placement.get("repository_id"):
         repository = REPOSITORIES.get(str(placement["repository_id"]))
@@ -784,8 +784,7 @@ def restore_manifest(
         else:
             if kept is not None and not _same_manifest(point, held, kept):
                 logger.warning("The restore of %s uses the catalog's copy of its manifest: the repository's differs", point_id)
-                return kept
-            return held
+            return held if kept is None else kept
     elif legacy:
         try:
             return _legacy_manifest(Path(legacy).expanduser())
@@ -872,10 +871,34 @@ def _same_manifest(point: dict[str, Any], held: dict[str, Any], stored: dict[str
     if held == stored:
         return True
     recovered = point.get("recovered") if isinstance(point.get("recovered"), dict) else {}
-    added = IMPORT_ADDED_KEYS if recovered.get("by") == "import" else set()
-    return {key: value for key, value in held.items() if key not in added or value} == {
-        key: value for key, value in stored.items() if key not in added or key in held and held[key]
+    if recovered.get("by") == "rebuild":
+        return _without_exact_sizes(held, held) == _without_exact_sizes(stored, held)
+    if recovered.get("by") == "import":
+        return _without_import_names(held, held) == _without_import_names(stored, held)
+    return False
+
+
+def _without_exact_sizes(manifest: dict[str, Any], held: dict[str, Any]) -> dict[str, Any]:
+    disks, held_disks = manifest.get("disks"), held.get("disks")
+    if not isinstance(disks, list) or not isinstance(held_disks, list) or len(disks) != len(held_disks):
+        return manifest
+    return {
+        **manifest,
+        "disks": [
+            {key: value for key, value in disk.items() if key != "capacity_bytes"}
+            if isinstance(disk, dict) and isinstance(other, dict) and not exact_capacity_bytes(other) else disk
+            for disk, other in zip(disks, held_disks, strict=True)
+        ],
     }
+
+
+def _without_import_names(manifest: dict[str, Any], held: dict[str, Any]) -> dict[str, Any]:
+    added = set()
+    if not held.get("vm_name") and not held.get("name"):
+        added.add("vm_name")
+    if not held.get("vm_external_id") and not held.get("vm_id"):
+        added.add("vm_external_id")
+    return {key: value for key, value in manifest.items() if key not in added}
 
 
 def _write_back(repository: dict[str, Any], abr_path: str, point: dict[str, Any], manifest: dict[str, Any], problem: str) -> str:

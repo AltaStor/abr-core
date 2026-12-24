@@ -376,11 +376,25 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- An inventory rescan that ran while `abr inventory edit` saved a wrong password set the inventory back to available
+  and cleared the reason at its end. A rescan, the first scan after `abr inventory add` and `abr inventory test` now
+  keep their result only while the connection settings are the ones they used; a rescan whose settings were changed
+  fails with 409 `inventory_changed_during_rescan` and the inventory keeps the status the edit's check gave it.
+- After the server was killed while it uploaded a disk to S3, the restarted server left the unfinished multipart upload
+  in the bucket, where no object listing shows it and the parts are still billed, and the session said its partial
+  output was discarded. A vSphere or Hyper-V backup, a backup copy and a synthetic full now record each disk's name
+  before writing it, the clean-up removes it by that name, which aborts the upload, and a session whose output could
+  not all be removed says where it is.
+- A Backup Administrator could run and delete an inventory-backup job, and a Backup Operator run one, without
+  `inventory_backup.open`, and both could stop its run. Starting, stopping, deleting and any other action on an
+  inventory-backup job now need that right too, as creating and changing one did.
 - `abr backup verify` and `abr repo verify` answered "valid" for a restore point whose manifest.abrm in the
   repository was damaged: the restore of it failed, and a value changed in it, such as the memory size, went into the
   restored VM. Both verifies now read the manifest of every point they check and compare it with the catalog's copy;
   one that cannot be read, is gone or differs is written again from the copy with a warning, and one no restore could
-  use makes the verdict invalid. A restore from the point's own repository uses the catalog's copy then.
+  use makes the verdict invalid. A restore from the point's own repository uses the catalog's copy. What a
+  `repo rebuild` or a `backup import` added to the copy of a point it recovered, a disk's exact size or the VM's name
+  and id, is no difference.
 - A backup session read "completed" before its restore point was linked to it: the clean-up on the hypervisor,
   retention and Object Lock ran in between, about 12 s for a Hyper-V incremental, so `abr job start --wait --output json`
   gave `backup_id` and `restore_point_id` null, and a server stopped in that time left them null for good. A session

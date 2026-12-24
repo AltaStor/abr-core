@@ -482,7 +482,7 @@ def build_hyperv_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def build_pve_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
-    from ..core.mongo_db_wrapper import update_hypervisor_fields
+    from ..core.mongo_db_wrapper import update_hypervisor_unless_reconnected
     from ..plugins.pve.inventory import SET_UP_AGAIN, check_node_access, refresh_access
     from ..plugins.pve.pve import PveError, PveNode
     from ..plugins.pve.pve_api import PveAuthError
@@ -492,7 +492,7 @@ def build_pve_resources(hv: dict[str, Any]) -> list[dict[str, Any]]:
     # Nodes that joined and renewed API certificates, read over SSH before the API is used.
     try:
         if refresh_access(hv):
-            update_hypervisor_fields(str(hv["id"]), {"metadata": hv["metadata"]})
+            update_hypervisor_unless_reconnected(hv, {"metadata": hv["metadata"]})
     except Exception as exc:
         discovery_logger.warning(
             "Proxmox VE inventory %s: could not read its nodes and certificates over SSH: %s", hv.get("name"), exc

@@ -493,6 +493,20 @@ class BulkReadTests(_Rebuild):
         self.assertEqual((self.capacity("p-t1"), self.capacity("p-t2")), (self.SIZE, self.SIZE))
         self.assertEqual(report["broken_links"], [])
 
+    def test_a_verify_after_the_rebuild_takes_the_exact_sizes_it_added_for_no_change(self) -> None:
+        folders = self.chain()
+        for folder, task_id in zip(folders, ("t1", "t2"), strict=True):
+            self.round_sizes(folder)
+            self.tool.infos[f"{JOB_DAILY}/9500/{task_id}/scsi0"] = {"sectors": self.SIZE // 512, "sector_size": 512}
+        before = {folder: (folder / "manifest.abrm").read_text() for folder in folders}
+        self.rebuild()
+
+        found = session_manifests.manifest_findings(self.points())
+
+        self.assertEqual(found, ([], []))
+        self.assertEqual({folder: (folder / "manifest.abrm").read_text() for folder in folders}, before)
+        self.assertEqual(session_manifests.restore_manifest(BACKUPS["p-t1"])["disks"][0]["capacity_bytes"], self.SIZE)
+
     def test_an_exact_size_links_to_a_parent_that_has_the_rounded_one(self) -> None:
         full, _incremental = self.chain()
         self.round_sizes(full)

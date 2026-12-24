@@ -337,6 +337,51 @@ class ManifestCheckTests(_Repository):
         self.assertEqual(self.tool.saved, {})
         self.assertNotIn("manifest_pending", BACKUPS["p1"])
 
+    def test_what_a_rebuild_added_to_the_catalogs_copy_is_no_change_but_a_changed_value_still_is(self) -> None:
+        held = {"point_id": "p1", "vm_config": {"memory_mb": 2048}, "disks": [{"abr_backup_name": "scsi0", "capacity_gb": 1.0}]}
+        stored = {**held, "disks": [{"abr_backup_name": "scsi0", "capacity_gb": 1.0, "capacity_bytes": 1 << 30}]}
+
+        folder, found = self.checked(session_manifests.manifest_text(held), stored=stored, recovered={"by": "rebuild"})
+
+        self.assertEqual(found, ([], []))
+        self.assertEqual(self.tool.saved, {})
+        self.assertEqual(session_manifests.restore_manifest(BACKUPS["p1"])["disks"][0]["capacity_bytes"], 1 << 30)
+        (folder / "manifest.abrm").write_text(session_manifests.manifest_text({**held, "vm_config": {"memory_mb": 1048}}))
+        self.assertIn("differs from the copy", session_manifests.manifest_findings([BACKUPS["p1"]])[1][0]["message"])
+
+    def test_a_key_the_repository_lost_or_one_more_disk_is_a_change_for_a_rebuilt_point_too(self) -> None:
+        held = {"point_id": "p1", "vm_config": {"memory_mb": 2048}, "disks": [{"abr_backup_name": "scsi0"}]}
+        changes = (
+            {**held, "vm_config": {}},
+            {**held, "vm_config": {"memory_mb": 0}},
+            {**held, "disks": [{"abr_backup_name": "scsi0"}, {"abr_backup_name": "scsi1"}]},
+            {**held, "disks": [{"abr_backup_name": "scsi0", "capacity_bytes": 1 << 30}]},
+        )
+        for changed in changes:
+            self.assertFalse(session_manifests._same_manifest({"recovered": {"by": "rebuild"}}, changed, held))
+            self.assertFalse(session_manifests._same_manifest({"recovered": {"by": "rebuild"}}, changed, {**held, "disks": [{"abr_backup_name": "scsi0", "capacity_bytes": 1 << 31}]}))
+
+    def test_only_what_the_way_of_recovery_adds_is_no_change(self) -> None:
+        held = {"point_id": "p1", "vm_id": "vm-1", "disks": [{"abr_backup_name": "scsi0", "capacity_bytes": ""}]}
+        sized = {**held, "disks": [{"abr_backup_name": "scsi0", "capacity_bytes": 1 << 30}]}
+        named = {**held, "vm_name": "vm1"}
+
+        self.assertTrue(session_manifests._same_manifest({"recovered": {"by": "rebuild"}}, held, sized))
+        self.assertFalse(session_manifests._same_manifest({"recovered": {"by": "import"}}, held, sized))
+        self.assertTrue(session_manifests._same_manifest({"recovered": {"by": "import"}}, held, named))
+        self.assertFalse(session_manifests._same_manifest({"recovered": {"by": "rebuild"}}, held, named))
+        self.assertFalse(session_manifests._same_manifest({"recovered": {"by": "import"}}, held, {**held, "vm_external_id": "vm-2"}))
+        configured = {**held, "disks": [{"abr_backup_name": "scsi0", "configured_bytes": 1 << 30}]}
+        self.assertFalse(session_manifests._same_manifest({"recovered": {"by": "rebuild"}}, configured, {**configured, "disks": [{**configured["disks"][0], "capacity_bytes": 1 << 30}]}))
+
+    def test_a_point_this_server_wrote_has_to_match_its_copy_exactly(self) -> None:
+        held = {"point_id": "p1", "disks": [{"abr_backup_name": "scsi0"}]}
+        stored = {**held, "disks": [{"abr_backup_name": "scsi0", "capacity_bytes": 1 << 30}]}
+
+        _folder, (_errors, warnings) = self.checked(session_manifests.manifest_text(held), stored=stored)
+
+        self.assertIn("differs from the copy", warnings[0]["message"])
+
     def test_a_restore_point_that_changed_meanwhile_is_not_written(self) -> None:
         folder = self.session("t1")
         (folder / "manifest.abrm").write_text("x", encoding="utf-8")

@@ -1398,6 +1398,7 @@ def _back_up_disks(
             has_moved()
         args = command(change_id)
         kind = f"incremental since {change_id}" if change_id else "full"
+        written_backup_names.append(backup_name)
         _emit(
             progress_callback,
             "transfer",
@@ -1406,9 +1407,9 @@ def _back_up_disks(
             f"as {backup_name} in {repository_label}",
             current_disk=disk["checkpoint_path"],
             processed_bytes=meter.read_bytes,
+            written_backup_names=list(written_backup_names),
         )
         report = reporter(change_id)
-        written_backup_names.append(backup_name)
         attempts = env_int("ALTASTOR_HYPERV_STORAGE_ATTEMPTS")
         attempt = 1
         while True:

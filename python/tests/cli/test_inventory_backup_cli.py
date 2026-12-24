@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 from python.cli.commands import repository_commands
 from python.cli.exit_codes import PERMISSION_DENIED, VALIDATION_FAILED
-from python.srv.core.mongo_db_wrapper import JOBS
+from python.srv.core.mongo_db_wrapper import JOBS, TASKS
 from python.srv.services import rbac
 from python.tests.cli import test_rbac_cli
 from python.tests.srv.inventory_backup.reading_fixture import PASSWORD, InventoryBackupFixture
@@ -101,6 +101,65 @@ class JobCommandTest(InventoryBackupCliCase):
         self.assertTrue(settings["recovery_public"])
         self.assertEqual(self.cli("job", "edit", "--name", "Lab config", "--no-recovery-key")[0], 0)
         self.assertEqual(self.job()["inventory_backup"]["recovery_public"], "")
+
+    def test_a_role_that_cannot_open_its_backups_may_neither_run_prune_key_nor_delete_one(self) -> None:
+        self.cli("job", "create-inventory-backup", "--name", "Lab config", "--inventory", "lab cluster")
+        actions = (
+            ("job", "start", "--name", "Lab config"),
+            ("job", "retention", "--name", "Lab config", "--dry-run"),
+            ("job", "key", "add", "--name", "Lab config", "--encryption-key", "a-key"),
+            ("job", "delete", "--name", "Lab config", "--yes"),
+        )
+        engine = "python.srv.services.engine."
+        with (
+            patch(f"{engine}job_start.start_job_record") as start,
+            patch(f"{engine}chain_retention.run_job_retention") as retention,
+            patch("python.srv.services.backup_keys.add_job_keys") as keys,
+            patch(f"{engine}job_admin.delete_job_record") as delete,
+        ):
+            for role in (rbac.BACKUP_ADMINISTRATOR, rbac.BACKUP_OPERATOR):
+                for action in actions:
+                    with self.subTest(role=role, action=action[1]):
+                        code, _out, err = self.cli(*action, role=role)
+                        self.assertEqual(code, PERMISSION_DENIED, err)
+                        if role == rbac.BACKUP_ADMINISTRATOR or action[1] == "start":
+                            self.assertIn("inventory_backup.open", err)
+
+        for engine_call in (start, retention, keys, delete):
+            engine_call.assert_not_called()
+        self.assertEqual(self.job()["name"], "Lab config")
+
+    def test_the_administrator_runs_and_deletes_one_and_a_backup_job_needs_no_inventory_right(self) -> None:
+        self.cli("job", "create-inventory-backup", "--name", "Lab config", "--inventory", "lab cluster")
+        job_id = self.job()["id"]
+        with patch("python.srv.services.engine.job_start.start_job_record", return_value={"job": {"id": job_id}, "items": []}) as start:
+            code, _out, err = self.cli("job", "start", "--name", "Lab config")
+            self.assertEqual(code, 0, err)
+            start.assert_called_once()
+
+            code, _out, err = self.cli("job", "start", "--name", "Lab VMs", role=rbac.BACKUP_OPERATOR)
+            self.assertEqual(code, 0, err)
+
+        code, _out, err = self.cli("job", "delete", "--name", "Lab config", "--yes")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(job_id, JOBS)
+
+    def test_only_a_role_that_opens_its_backups_stops_a_run_of_one(self) -> None:
+        self.cli("job", "create-inventory-backup", "--name", "Lab config", "--inventory", "lab cluster")
+        for task_id, task_type in (("run-1", "inventory-backup"), ("run-2", "backup")):
+            TASKS[task_id] = {"id": task_id, "task_type": task_type, "status": "queued", "job_id": self.job()["id"], "logs": []}
+
+        for role in (rbac.BACKUP_ADMINISTRATOR, rbac.BACKUP_OPERATOR):
+            code, _out, err = self.cli("session", "stop", "--id", "run-1", role=role)
+            self.assertEqual(code, PERMISSION_DENIED, err)
+            self.assertIn("inventory_backup.open", err)
+        self.assertEqual(TASKS.get("run-1")["status"], "queued")
+
+        code, _out, err = self.cli("session", "stop", "--id", "run-2", role=rbac.BACKUP_OPERATOR)
+        self.assertEqual(code, 0, err)
+        code, _out, err = self.cli("session", "stop", "--id", "run-1")
+        self.assertEqual(code, 0, err)
+        self.assertNotEqual(TASKS.get("run-1")["status"], "queued")
 
     def test_the_job_list_shows_every_repository_and_no_vms(self) -> None:
         self.cli(

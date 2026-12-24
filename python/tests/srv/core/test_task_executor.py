@@ -713,8 +713,11 @@ class TaskExecutorTests(unittest.TestCase):
                 },
             }
 
+            names_when_run: list[list[str]] = []
+
             def fake_run(command: list[str], **kwargs) -> FakeCompletedProcess:
                 recorded_commands.append(command)
+                names_when_run.append([name for update in progress_updates for name in update.get("written_backup_names") or []])
                 return FakeCompletedProcess(returncode=0, stdout="ok")
 
             with patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}):
@@ -723,6 +726,7 @@ class TaskExecutorTests(unittest.TestCase):
             manifest_payload = _written_manifest(result)
 
         self.assertEqual(result["status"], "completed")
+        self.assertIn(recorded_commands[0][recorded_commands[0].index("--name") + 1], names_when_run[0])
         payload = result["result"]
         self.assertEqual(payload["worker_mode"], "vcenter-abr-vmdk-tool")
         self.assertEqual(payload["operation"], "backup")

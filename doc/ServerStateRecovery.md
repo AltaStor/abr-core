@@ -332,10 +332,13 @@ Each backup session's manifest is stored in its session folder as
 `manifest.abrm`, written only by the disk tool, and a copy is kept in the
 catalog database. Backups, copies and synthetic fulls read the catalog's copy;
 restores read the repository: `manifest.abrm`, or the `manifest.json` of a
-session written by 26.11 or earlier when it has no `manifest.abrm`, and take
-the catalog's copy instead when the repository's is damaged or differs from it.
+session written by 26.11 or earlier when it has no `manifest.abrm`; a restore
+from the point's own repository takes the catalog's copy and logs it when the
+repository's is damaged or differs from it.
 `abr backup verify` and `abr repo verify` compare the two and write a damaged,
-missing or changed `manifest.abrm` again from the catalog's copy. A
+missing or changed `manifest.abrm` again from the catalog's copy. What
+`abr repo rebuild` or `abr backup import` added to the copy of a point it
+recovered, a disk's exact size or the VM's name and id, is no difference. A
 repository that does not take a manifest when its session ends leaves the
 point marked `manifest_pending`, and the session completes with the warning
 `manifest_pending` and the repository's reason, on vSphere, Hyper-V and

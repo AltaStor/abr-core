@@ -329,6 +329,12 @@ class ProgressTickLoggingTest(unittest.TestCase):
 
         self.assertNotIn("log_entry", tp_mod.TASKS[self.task_id]["result"])
 
+    def test_the_disk_names_a_session_started_writing_only_grow(self):
+        for names in (["01-a.vmdk"], ["01-a.vmdk", "02-b.vmdk"], ["01-a.vmdk"], [], ["03-c.vmdk", "03-c.vmdk"]):
+            self.pool._report_progress(self.task_id, {"message": "tick", "log_entry": False, "written_backup_names": names})
+
+        self.assertEqual(tp_mod.TASKS[self.task_id]["result"]["written_backup_names"], ["01-a.vmdk", "02-b.vmdk", "03-c.vmdk"])
+
 
 class CappedSubprocessTest(unittest.TestCase):
     """run_capped must bound captured output regardless of how much the child

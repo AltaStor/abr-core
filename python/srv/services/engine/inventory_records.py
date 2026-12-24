@@ -30,6 +30,7 @@ INVENTORY_TEXT_FIELDS = (
 
 def normalize_inventory_record(record: dict[str, Any]) -> dict[str, Any]:
     item = common._json_clone(record)
+    item.pop("connection_revision", None)
     metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
     credentials = metadata.get("credentials") if isinstance(metadata.get("credentials"), dict) else {}
     metadata["credentials"] = credentials

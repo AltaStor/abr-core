@@ -2611,6 +2611,7 @@ def run_vcenter_backup(
                         ),
                         worker_mode="vcenter-abr-vmdk-tool",
                         current_disk=datastore_path,
+                        written_backup_names=list(written_backup_names),
                         changed_area_count=len(changed_areas),
                         changed_bytes=changed_bytes,
                         processed_bytes=base_read_bytes,
@@ -3090,6 +3091,7 @@ def run_vcenter_backup(
                         f"Backing up disk {index}/{len(disks)} from {transfer_datastore_path}",
                         worker_mode="vcenter-abr-vmdk-tool",
                         current_disk=transfer_datastore_path,
+                        written_backup_names=list(written_backup_names),
                         processed_bytes=total_read_bytes,
                     )
 

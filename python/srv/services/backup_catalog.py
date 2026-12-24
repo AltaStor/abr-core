@@ -1183,6 +1183,8 @@ def discard_unregistered_output(task: dict[str, Any]) -> bool:
             abr_path,
         )
         return False
+    if is_s3_repository(repository):
+        names = [*names, *_started_uploads(task, names)]
     removed_all = True
     for name in sorted(names):
         try:
@@ -1214,6 +1216,22 @@ def discard_unregistered_output(task: dict[str, Any]) -> bool:
         except OSError:
             pass
     return removed_all
+
+
+def _started_uploads(task: dict[str, Any], listed: list[str]) -> list[str]:
+    return [name for name in _recorded_disk_names(task) if name not in listed]
+
+
+def _recorded_disk_names(task: dict[str, Any]) -> list[str]:
+    if str(task.get("task_type") or "") != "backup":
+        return []
+    result = task.get("result") if isinstance(task.get("result"), dict) else {}
+    written = result.get("written_backup_names") if isinstance(result.get("written_backup_names"), list) else []
+    return [
+        name
+        for name in dict.fromkeys(str(name) for name in written)
+        if name and "/" not in name and "\\" not in name and name not in (".", "..")
+    ]
 
 
 def _queue_again(record: dict[str, Any]) -> None:
@@ -1274,7 +1292,9 @@ def _hyperv_backup_inventory(task: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _interrupted_message(task: dict[str, Any]) -> str:
-    if _hyperv_backup_inventory(task) is None or _task_output_is_registered(str(task.get("id") or "")):
+    if _task_output_is_registered(str(task.get("id") or "")):
+        return f"{_interrupted(task)}; {OUTPUT_DISCARDED}"
+    if _hyperv_backup_inventory(task) is None and not _recorded_disk_names(task):
         return f"{_interrupted(task)}; {OUTPUT_DISCARDED}"
     return f"{_interrupted(task)}; what it had written is being removed"
 
@@ -1375,6 +1395,30 @@ def _end_interrupted_hyperv_tool(task: dict[str, Any], hypervisor: dict[str, Any
         _note_interrupted_outcome(task_id, log=("warn", f"Could not look for abr-vhdx-tool of this session on {host}"))
 
 
+def _note_output_outcome(task: dict[str, Any], discarded: bool) -> None:
+    task_id = str(task.get("id") or "")
+    if str(task.get("task_type") or "") != "backup" or _task_output_is_registered(task_id):
+        return
+    if discarded:
+        if _recorded_disk_names(task):
+            _note_interrupted_outcome(task_id, f"{_interrupted(task)}; {OUTPUT_DISCARDED}")
+        return
+    location = _interrupted_task_output_location(task)
+    if location is None:
+        return
+    repository, abr_path = location
+    if not _recorded_disk_names(task) and (is_s3_repository(repository) or not Path(abr_path).exists()):
+        return
+    message = f"{_interrupted(task)}; some of what it had written could not be removed from {_output_place(repository, abr_path)} (see the server log)"
+    _note_interrupted_outcome(task_id, message, log=("warn", message))
+
+
+def _output_place(repository: dict[str, Any], abr_path: str) -> str:
+    if not is_s3_repository(repository):
+        return abr_path
+    return f"{abr_path} in bucket {extract_s3_config(repository).get('bucket')}"
+
+
 def _settle_interrupted_hyperv_folder(task: dict[str, Any], discarded: bool) -> None:
     task_id = str(task.get("id") or "")
     interrupted = _interrupted(task)
@@ -1391,7 +1435,7 @@ def _settle_interrupted_hyperv_folder(task: dict[str, Any], discarded: bool) -> 
         if discarded:
             _note_interrupted_outcome(task_id, f"{interrupted}; {OUTPUT_DISCARDED}")
             return
-        message = f"{interrupted}; some of what it had written could not be removed from {abr_path} (see the server log)"
+        message = f"{interrupted}; some of what it had written could not be removed from {_output_place(repository, abr_path)} (see the server log)"
         _note_interrupted_outcome(task_id, message, log=("warn", message))
         return
     folder = Path(abr_path)
@@ -1540,6 +1584,11 @@ def _sweep_interrupted_tasks(tasks: list[dict[str, Any]]) -> None:
             logger.exception(
                 "Could not discard what interrupted task %s left behind", task.get("id")
             )
+        if hyperv is None:
+            try:
+                _note_output_outcome(task, discarded)
+            except Exception:
+                logger.exception("Could not record what interrupted task %s left behind", task.get("id"))
         if hyperv is not None:
             try:
                 _settle_interrupted_hyperv_folder(task, discarded)

@@ -255,6 +255,148 @@ class InventoryStatusFromAnExplicitTestTests(unittest.TestCase):
         self.assertEqual(item["status"], "available")
 
 
+class _Provider:
+    def __init__(self, during=None, error: Exception | None = None) -> None:
+        self.during = during
+        self.error = error
+
+    def rescan(self, record: dict) -> list[dict]:
+        if self.during is not None:
+            self.during()
+        if self.error is not None:
+            raise self.error
+        return [{"resource_type": "virtual_machine", "external_id": "vm-1", "name": "web01", "payload": {}}]
+
+    def test_connection(self, record: dict) -> dict:
+        if self.during is not None:
+            self.during()
+        if self.error is not None:
+            raise self.error
+        return {}
+
+
+class InventoryCheckRacingAnEditTests(unittest.TestCase):
+    def setUp(self) -> None:
+        HYPERVISORS.clear()
+        RESOURCES_BY_HV.clear()
+        with patch.object(
+            inventory_management.HyperVInventoryProvider, "test_connection", return_value=None
+        ):
+            self.inventory_id = inventory_admin.create_inventory_record(dict(HYPERV_PAYLOAD))["id"]
+
+    def tearDown(self) -> None:
+        HYPERVISORS.clear()
+        RESOURCES_BY_HV.clear()
+
+    def _edit(self, error: Exception | None = None):
+        def edit() -> None:
+            with patch.object(inventory_admin.InventoryProviderRegistry, "resolve", return_value=_Provider(error=error)):
+                inventory_admin.edit_inventory_record(self.inventory_id, {"password": "changed"})
+
+        return edit
+
+    def _run(self, action, provider: _Provider):
+        with patch.object(inventory_admin.InventoryProviderRegistry, "resolve", return_value=provider):
+            return action(self.inventory_id)
+
+    def test_a_rescan_that_ends_after_a_wrong_password_was_saved_keeps_the_edit_unavailable(self) -> None:
+        wrong = self._edit(HyperVAuthError(HYPERV_HOST, HYPERV_USERNAME, "401"))
+
+        with self.assertRaises(ApiError) as caught:
+            self._run(inventory_admin.rescan_inventory, _Provider(during=wrong))
+
+        self.assertEqual((caught.exception.status_code, caught.exception.code), (409, "inventory_changed_during_rescan"))
+        self.assertIn("keeps the status the newer check gave it (unavailable). Rescan it again.", caught.exception.message)
+        record = HYPERVISORS[self.inventory_id]
+        self.assertEqual(record["status"], "unavailable")
+        self.assertIn("rejected the credentials", record["status_error"])
+        self.assertIsNone(record.get("last_scan_at"))
+        self.assertEqual(RESOURCES_BY_HV.get(self.inventory_id) or {}, {})
+
+    def test_a_rescan_that_fails_after_a_working_password_was_saved_keeps_the_edit_available(self) -> None:
+        HYPERVISORS[self.inventory_id] = {**HYPERVISORS[self.inventory_id], "status": "unavailable", "status_error": "old"}
+        right = self._edit()
+
+        with self.assertRaises(ApiError) as caught:
+            self._run(inventory_admin.rescan_inventory, _Provider(during=right, error=HyperVAuthError(HYPERV_HOST, HYPERV_USERNAME, "401")))
+
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(HYPERVISORS[self.inventory_id]["status"], "available")
+        self.assertIsNone(HYPERVISORS[self.inventory_id]["status_error"])
+
+    def test_a_test_that_answers_after_an_edit_does_not_overwrite_it(self) -> None:
+        wrong = self._edit(HyperVAuthError(HYPERV_HOST, HYPERV_USERNAME, "401"))
+
+        self._run(inventory_admin.test_inventory, _Provider(during=wrong))
+
+        self.assertEqual(HYPERVISORS[self.inventory_id]["status"], "unavailable")
+
+    def test_what_the_rescan_itself_records_does_not_count_as_an_edit(self) -> None:
+        def learn() -> None:
+            metadata = dict(HYPERVISORS[self.inventory_id]["metadata"])
+            inventory_admin.update_hypervisor_fields(self.inventory_id, {"metadata": {**metadata, "protocol": "https"}})
+
+        result = self._run(inventory_admin.rescan_inventory, _Provider(during=learn))
+
+        self.assertEqual(result["status"], "available")
+        self.assertTrue(HYPERVISORS[self.inventory_id]["last_scan_at"])
+        self.assertEqual(result["discovery"]["vm_count"], 1)
+
+    def test_renaming_the_inventory_during_a_rescan_keeps_the_rescan(self) -> None:
+        def rename() -> None:
+            inventory_admin.edit_inventory_record(self.inventory_id, {"name": "HyperV-01-renamed"})
+
+        result = self._run(inventory_admin.rescan_inventory, _Provider(during=rename))
+
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(HYPERVISORS[self.inventory_id]["name"], "HyperV-01-renamed")
+
+    def test_the_first_scan_after_add_keeps_a_wrong_password_saved_meanwhile(self) -> None:
+        wrong = self._edit(HyperVAuthError(HYPERV_HOST, HYPERV_USERNAME, "401"))
+
+        with patch.object(inventory_admin.InventoryProviderRegistry, "resolve", return_value=_Provider(during=wrong)), self.assertLogs(
+            inventory_admin.LOGGER, "WARNING"
+        ) as logged:
+            inventory_admin.schedule_inventory_discovery(self.inventory_id).join()
+
+        self.assertEqual(HYPERVISORS[self.inventory_id]["status"], "unavailable")
+        self.assertIn("were changed while it was rescanned", "".join(logged.output))
+
+    def test_an_edit_that_saves_the_same_password_leaves_a_running_rescan_alone(self) -> None:
+        def same() -> None:
+            with patch.object(inventory_admin.InventoryProviderRegistry, "resolve", return_value=_Provider()):
+                inventory_admin.edit_inventory_record(self.inventory_id, {"password": HYPERV_PASSWORD})
+
+        result = self._run(inventory_admin.rescan_inventory, _Provider(during=same))
+
+        self.assertEqual(result["status"], "available")
+        self.assertNotIn("connection_revision", HYPERVISORS[self.inventory_id])
+
+    def test_an_inventory_removed_during_its_rescan_answers_not_found(self) -> None:
+        def remove() -> None:
+            HYPERVISORS.pop(self.inventory_id)
+
+        with self.assertRaises(ApiError) as caught:
+            self._run(inventory_admin.rescan_inventory, _Provider(during=remove))
+
+        self.assertEqual(caught.exception.status_code, 404)
+
+    def test_metadata_read_before_an_edit_is_not_written_back(self) -> None:
+        stale = dict(HYPERVISORS[self.inventory_id])
+        self._edit()()
+
+        written = inventory_admin.update_hypervisor_unless_reconnected(stale, {"metadata": stale["metadata"]})
+
+        self.assertFalse(written)
+        self.assertEqual(HYPERVISORS[self.inventory_id]["metadata"]["credentials"]["password"], "changed")
+
+    def test_the_revision_is_not_shown(self) -> None:
+        self._edit()()
+
+        self.assertIn("connection_revision", HYPERVISORS[self.inventory_id])
+        self.assertNotIn("connection_revision", inventory_records.normalize_inventory_record(HYPERVISORS[self.inventory_id]))
+
+
 if __name__ == "__main__":
     unittest.main()
 
