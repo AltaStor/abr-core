@@ -9,6 +9,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,9 +30,12 @@ MOUNTINFO = Path("/proc/self/mountinfo")
 POINT_MODE = 0o555
 TRIAL_SUFFIX = ".trial"
 BUSY = "busy"
+BUSY_ANSWER = "busy"
 CIFS_FILESYSTEMS = frozenset({"cifs", "smb3"})
 COMMAND_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 COMMAND_TIMEOUT_SECONDS = 90
+BUSY_RETRY_SECONDS = 5.0
+BUSY_RETRY_PAUSE_SECONDS = 0.25
 REPOSITORY_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 HOST_NAME = re.compile(r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
 IPV6 = re.compile(r"[0-9A-Fa-f:.]{2,45}")
@@ -63,6 +67,8 @@ class System:
     pipe: Callable[[], tuple[int, int]] = field(default=os.pipe)
     geteuid: Callable[[], int] = field(default=os.geteuid)
     root_uid: int = 0
+    sleep: Callable[[float], None] = field(default=time.sleep)
+    clock: Callable[[], float] = field(default=time.monotonic)
 
 
 def _unescape(value: str) -> str:
@@ -337,6 +343,23 @@ def _umount(system: System, point: Path, *, lazy: bool = False) -> subprocess.Co
         raise BrokerError(FAILED, f"umount could not unmount {point}: {exc}") from exc
 
 
+def _busy(done: subprocess.CompletedProcess[str]) -> bool:
+    return done.returncode != 0 and BUSY_ANSWER in _last_line(done).lower()
+
+
+def _umount_once_free(system: System, point: Path) -> subprocess.CompletedProcess[str]:
+    deadline = system.clock() + BUSY_RETRY_SECONDS
+    done = _umount(system, point)
+    tries = 1
+    while _busy(done) and system.clock() < deadline:
+        system.sleep(BUSY_RETRY_PAUSE_SECONDS)
+        done = _umount(system, point)
+        tries += 1
+    if done.returncode == 0 and tries > 1:
+        print(f"mounts_broker: {point} was in use for a moment and is unmounted at try {tries}", file=sys.stderr, flush=True)
+    return done
+
+
 def unmount_share(system: System, arguments: Mapping[str, Any]) -> dict[str, Any]:
     given = _arguments(arguments, UNMOUNT_FIELDS, OPTIONAL_UNMOUNT_FIELDS)
     repository_id = _repository_id(_text(given, "repository_id"))
@@ -346,16 +369,17 @@ def unmount_share(system: System, arguments: Mapping[str, Any]) -> dict[str, Any
     if existing is None:
         _remove_point(point)
         return {"mount_point": str(point), "unmounted": False}
-    done = _umount(system, point)
-    if trial and done.returncode != 0 and "busy" in _last_line(done).lower():
+    done = _umount(system, point) if trial else _umount_once_free(system, point)
+    if trial and _busy(done):
         # Nothing needs a trial mount after its check, and one left behind would be in the way of the next
         done = _umount(system, point, lazy=True)
         if done.returncode == 0:
             print(f"mounts_broker: {point} was in use and is detached; it goes once nothing uses it", file=sys.stderr, flush=True)
     if done.returncode != 0:
         reason = _last_line(done)
-        if "busy" in reason.lower():
-            raise BrokerError(BUSY, f"{existing.source} at {point} is in use, so it is not unmounted")
+        if BUSY_ANSWER in reason.lower():
+            waited = "" if trial else f" (tried for {BUSY_RETRY_SECONDS:g} s)"
+            raise BrokerError(BUSY, f"{existing.source} at {point} is in use, so it is not unmounted{waited}")
         raise BrokerError(FAILED, f"{existing.source} at {point} could not be unmounted: {reason}")
     if mount_at(system, point) is not None:
         raise BrokerError(FAILED, f"umount reported success, but {point} is still mounted")

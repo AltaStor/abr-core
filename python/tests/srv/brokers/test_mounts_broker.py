@@ -41,6 +41,8 @@ class FakeMounts:
         self.mount_result: tuple[int, str] = (0, "")
         self.mount_lands = True
         self.busy: set[str] = set()
+        self.busy_for: dict[str, int] = {}
+        self.now = 0.0
         self.umount_fails: set[str] = set()
         self.write()
 
@@ -59,9 +61,14 @@ class FakeMounts:
             "run": self.run,
             "geteuid": lambda: 0,
             "root_uid": os.getuid(),
+            "sleep": self.sleep,
+            "clock": lambda: self.now,
         }
         values.update(changes)
         return mounts_broker.System(**values)
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
 
     def run(self, argv, **kwargs):
         argv = list(argv)
@@ -77,6 +84,9 @@ class FakeMounts:
             return subprocess.CompletedProcess(argv, code, stdout="", stderr=stderr)
         if argv[0] == "umount":
             point = argv[-1]
+            if self.busy_for.get(point) and "-l" not in argv:
+                self.busy_for[point] -= 1
+                return subprocess.CompletedProcess(argv, 32, stdout="", stderr=f"umount: {point}: target is busy.\n")
             if point in self.umount_fails:
                 return subprocess.CompletedProcess(argv, 32, stdout="", stderr=f"umount: {point}: permission denied.\n")
             if point in self.busy and "-l" not in argv:
@@ -280,15 +290,42 @@ class UnmountTests(_Case):
 
         error = self.refused(lambda: mounts_broker.unmount_share(self.system, {"repository_id": REPOSITORY}), mounts_broker.BUSY)
 
-        self.assertIn("is in use", error.message)
+        self.assertIn("is in use, so it is not unmounted (tried for 5 s)", error.message)
         self.assertIsNotNone(mounts_broker.mount_at(self.system, self.point()))
         self.assertTrue(all("-l" not in call for call in self.fake.calls))
+        self.assertEqual(sum(call[0] == "umount" for call in self.fake.calls), 21)
+        self.assertEqual(self.fake.now, 5.0)
+
+    def test_a_share_busy_for_a_moment_is_unmounted_once_it_is_free(self) -> None:
+        self.mount()
+        self.fake.busy_for[str(self.point())] = 2
+
+        with redirect_stderr(io.StringIO()) as err:
+            result = mounts_broker.unmount_share(self.system, {"repository_id": REPOSITORY})
+
+        self.assertTrue(result["unmounted"])
+        self.assertFalse(self.point().exists())
+        self.assertEqual([call for call in self.fake.calls if call[0] == "umount"], [["umount", str(self.point())]] * 3)
+        self.assertEqual(self.fake.now, 0.5)
+        self.assertIn("was in use for a moment and is unmounted at try 3", err.getvalue())
+
+    def test_a_share_busy_then_refused_otherwise_reports_that_reason(self) -> None:
+        self.mount()
+        self.fake.busy_for[str(self.point())] = 1
+        self.fake.umount_fails.add(str(self.point()))
+
+        error = self.refused(lambda: mounts_broker.unmount_share(self.system, {"repository_id": REPOSITORY}), FAILED)
+
+        self.assertIn("permission denied", error.message)
+        self.assertEqual(sum(call[0] == "umount" for call in self.fake.calls), 2)
+        self.assertTrue(self.point().exists())
 
     def test_another_failure_is_reported(self) -> None:
         self.mount()
         self.fake.umount_fails.add(str(self.point()))
 
         self.assertIn("permission denied", self.refused(lambda: mounts_broker.unmount_share(self.system, {"repository_id": REPOSITORY}), FAILED).message)
+        self.assertEqual((sum(call[0] == "umount" for call in self.fake.calls), self.fake.now), (1, 0.0))
 
     def test_the_trial_point_is_unmounted_on_its_own(self) -> None:
         self.mount()
@@ -312,6 +349,7 @@ class BusyTrialTests(_Case):
         self.assertIsNone(mounts_broker.mount_at(self.system, self.point(trial=True)))
         self.assertFalse(self.point(trial=True).exists())
         self.assertIn("was in use and is detached", err.getvalue())
+        self.assertEqual((sum(call[0] == "umount" for call in self.fake.calls), self.fake.now), (2, 0.0))
 
 
 class UnmountAllTests(_Case):

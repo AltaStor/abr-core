@@ -376,6 +376,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- abr repo remove, repo edit and repo add --force of an SMB repository the server mounts itself were refused now
+  and then with "is in use, so it is not unmounted" though nothing used the share: over a slow link MongoDB's
+  diagnostics read the mounted share at that moment, and the unmount was tried only once. A busy unmount is now
+  tried again for 5 seconds before the command is refused. [doc/AltaStorCLI.md](doc/AltaStorCLI.md) describes it.
 - When the data files of one full backup lay in the session folder of another full of the same VM, for example after a
   wrong copy in the repository, abr backup verify and abr repo verify answered "valid", and a restore or a file-level
   restore of that point gave the other backup's data without a word. A new manifest now records a fingerprint of each
