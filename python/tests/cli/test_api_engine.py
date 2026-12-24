@@ -240,7 +240,7 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
                 "description": "Archive tier",
             },
             params=None,
-            timeout=30,
+            timeout=900,
             headers={"X-Client-Type": "cli", "X-ABR-API-Version": "1.0"},
             verify=False,
         )
@@ -344,13 +344,13 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
     def test_repo_edit_command_updates_description_and_remote_address(self, request_mock: object) -> None:
         request_mock.side_effect = [
             _FakeCliResponse({"items": [{"id": "repo-1", "name": "Archive"}]}),
-            _FakeCliResponse({"id": "repo-1", "name": "Archive", "type": "nfs", "path": "nas:/exports/archive"}),
+            _FakeCliResponse({"id": "repo-1", "name": "Archive", "type": "smb", "path": "//nas/archive"}),
             _FakeCliResponse(
                 {
                     "id": "repo-1",
                     "name": "Archive",
-                    "type": "nfs",
-                    "path": "nas2:/exports/archive-2",
+                    "type": "smb",
+                    "path": "//nas2/archive-2",
                     "description": "Updated archive tier",
                     "status": "available",
                 }
@@ -363,7 +363,7 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
             id=None,
             new_name=None,
             path=None,
-            address="nas2:/exports/archive-2",
+            address="//nas2/archive-2",
             server=None,
             share=None,
             username=None,
@@ -380,7 +380,7 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
             request_mock.call_args_list[2].kwargs["json"],
             {
                 "server": "nas2",
-                "share": "/exports/archive-2",
+                "share": "archive-2",
                 "description": "Updated archive tier",
             },
         )
@@ -482,6 +482,43 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
 
         self.assertEqual(sent["json"]["host_username"], "CORP\\hosts")
         self.assertEqual(sent["timeout"], self.repository_commands.STORAGE_VALIDATION_TIMEOUT_SECONDS)
+
+    @patch("python.cli.api.client.requests.Session.request")
+    def test_repo_add_of_an_smb_share_without_a_host_account_waits_for_the_share_probe(self, request_mock: object) -> None:
+        sent = self._send_smb_repository(request_mock, "add", "--name", "NAS", "--type", "smb", "--address", "//nas/share", "--username", "core")
+
+        self.assertNotIn("host_username", sent["json"])
+        self.assertEqual(sent["timeout"], self.repository_commands.STORAGE_VALIDATION_TIMEOUT_SECONDS)
+
+    def test_repo_add_refuses_nfs_with_what_to_do_instead(self) -> None:
+        from python.cli.parsing.parser_builder import build_parser
+
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as refused:
+            build_parser().parse_args(["repo", "add", "--name", "NFS-1", "--type", "nfs", "--address", "nas:/export"])
+
+        self.assertEqual(refused.exception.code, 2)
+        self.assertIn("mount the export on this server and add its folder as a local repository", stderr.getvalue())
+        self.assertNotIn("nfs", build_parser().parse_args(["repo", "add", "--name", "x", "--type", "local"]).type)
+
+    @patch("python.cli.api.client.requests.Session.request")
+    def test_repo_rescan_waits_as_long_as_the_server_works(self, request_mock: object) -> None:
+        from python.cli.commands import repository_commands
+        from python.cli.parsing.parser_builder import build_parser
+
+        request_mock.side_effect = [
+            _FakeCliResponse({"items": [{"id": "repo-1", "name": "NAS"}]}),
+            _FakeCliResponse({"id": "repo-1", "name": "NAS", "status": "available", "last_scan_at": "now"}),
+        ]
+        args = build_parser().parse_args(["repo", "rescan", "--name", "NAS"])
+        args.base_url = "http://example.test"
+        args.output = "json"
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(RepositoryCommands().rescan(args), 0)
+
+        self.assertEqual(request_mock.call_args.args, ("POST", "http://example.test/api/v1/repositories/repo-1/rescan"))
+        self.assertEqual(request_mock.call_args.kwargs["timeout"], repository_commands.REBUILD_TIMEOUT_SECONDS)
 
     @patch("python.cli.api.client.requests.Session.request")
     def test_repo_edit_of_an_smb_account_waits_for_the_share_probe(self, request_mock: object) -> None:
@@ -2675,31 +2712,6 @@ class AbrV41EngineTests(unittest.TestCase):
         self.assertEqual(repository["username"], "backup")
         self.assertEqual(repository["description"], "Archive tier")
         self.assertEqual(REPOSITORIES[repository["id"]]["metadata"]["description"], "Archive tier")
-
-    def test_edit_repository_record_updates_remote_address_and_description(self) -> None:
-        repository = repository_admin.create_repository_record(
-            {
-                "name": "Archive",
-                "type": "nfs",
-                "address": "nas:/exports/archive",
-            }
-        )
-
-        updated = repository_admin.edit_repository_record(
-            repository["id"],
-            {
-                "address": "nas2:/exports/archive-2",
-                "description": "Updated archive tier",
-                "username": "nfs-user",
-            },
-        )
-
-        self.assertEqual(updated["path"], "nas2:/exports/archive-2")
-        self.assertEqual(updated["address"], "nas2:/exports/archive-2")
-        self.assertEqual(updated["server"], "nas2")
-        self.assertEqual(updated["share"], "/exports/archive-2")
-        self.assertEqual(updated["username"], "nfs-user")
-        self.assertEqual(updated["description"], "Updated archive tier")
 
     def test_edit_repository_record_blocks_local_path_change_when_backups_exist(self) -> None:
         REPOSITORIES.clear()

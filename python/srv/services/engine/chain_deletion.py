@@ -42,7 +42,9 @@ from python.srv.services.engine import (
 )
 from python.srv.services.engine.constants import (
     CHAIN_READER_TYPES,
+    POINT_CHAIN_BROKEN,
     POINT_DELETING,
+    POINT_MISSING,
     POINTS_LEAVING,
 )
 
@@ -643,6 +645,24 @@ def _ensure_data_is_there(repository: dict[str, Any] | None, *, force: bool) -> 
     return lost
 
 
+def _unlinked_points_message(points: list[dict[str, Any]]) -> str:
+    ids = ", ".join(str(point.get("id") or "") for point in points)
+    repository_id = str(points[0].get("repository_id") or "")
+    repository = REPOSITORIES.get(repository_id) or {}
+    rescan = (
+        f"abr repo rescan --name {repository['name']}" if repository.get("name") else f"abr repo rescan --id {repository_id}"
+    )
+    told = (
+        f"Restore point {ids} of this backup is an incremental"
+        if len(points) == 1
+        else f"Restore points {ids} of this backup are incrementals"
+    )
+    return (
+        f"{told} linked to no earlier restore point, which the catalog cannot explain: {rescan} marks the chain "
+        "broken, and the backup can be deleted after that"
+    )
+
+
 def delete_backup_chain(
     backup_id: str,
     *,
@@ -685,12 +705,20 @@ def delete_backup_chain(
             gfs_protected_point_ids,
         )
     inconsistent = [
-        point["id"]
-        for point in points
-        if point["execution_type"] == "Incremental" and not point.get("parent_point_id")
+        point
+        for point in in_use
+        if point["execution_type"] == "Incremental"
+        and not point.get("parent_point_id")
+        and point.get("status") not in {POINT_CHAIN_BROKEN, POINT_MISSING}
+        and not point_records.starts_chain(point)
     ]
     if inconsistent:
-        raise api_error(409, "inconsistent_backup_chain", "Repository/catalog state is inconsistent", restore_point_ids=inconsistent)
+        raise api_error(
+            409,
+            "inconsistent_backup_chain",
+            _unlinked_points_message(inconsistent),
+            restore_point_ids=[point["id"] for point in inconsistent],
+        )
     keep_days = 0 if permanently else deleted_backups.keep_days()
     if keep_days and in_use:
         return _move_to_recycle_bin(

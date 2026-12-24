@@ -130,6 +130,10 @@ class HyperVVmNotFoundError(HyperVError):
     pass
 
 
+class HyperVVmGoneError(HyperVVmNotFoundError):
+    pass
+
+
 class HyperVVmStateError(HyperVError):
     pass
 
@@ -1157,6 +1161,8 @@ class HyperVNode(Hypervisor):
         """
         vm_id = self._vm_id(vm)
         tried: set[str] = set()
+        answered: list[str] = []
+        unanswered = False
         candidates = [self._vm_nodes.get(vm_id), hint, *self.nodes]
         for node in candidates:
             if not node or node.lower() in tried:
@@ -1166,15 +1172,32 @@ class HyperVNode(Hypervisor):
                 rows = self._run_script("vm_state.ps1", {"vm_id": vm_id}, node)
             except HyperVUnreachableError:
                 logger.warning("Hyper-V node %s is unreachable while looking for VM %s", node, vm_id)
+                unanswered = True
                 continue
             if rows:
                 state = rows[0]
                 self._vm_nodes[vm_id] = str(state.get("computer") or node)
                 self._vm_states[vm_id] = state
                 return state
-        raise HyperVVmNotFoundError(
+            answered.append(node)
+        gone = not unanswered and bool(answered) and self._vm_absent_everywhere(vm_id, answered)
+        raise (HyperVVmGoneError if gone else HyperVVmNotFoundError)(
             f"Virtual machine {vm} is not on any node of {self.host} ({', '.join(sorted(tried)) or 'none reachable'})"
         )
+
+    def _vm_absent_everywhere(self, vm_id: str, answered: list[str]) -> bool:
+        asked = {node.lower().split(".")[0] for node in answered}
+        for node in answered:
+            try:
+                rows = self._run_script("vm_absent.ps1", {"vm_id": vm_id}, node)
+            except HyperVError as exc:
+                logger.warning("Hyper-V node %s could not confirm that VM %s is not there: %s", node, vm_id, exc)
+                return False
+            answer = rows[0] if rows else {}
+            cluster = {str(name).lower().split(".")[0] for name in answer.get("cluster_nodes") or []}
+            if answer.get("absent") is not True or not cluster <= asked:
+                return False
+        return True
 
     def _vm_node(self, vm_id: str) -> str:
         node = self._vm_nodes.get(vm_id)

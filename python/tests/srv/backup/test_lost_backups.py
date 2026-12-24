@@ -15,12 +15,22 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES, TASKS
 from python.srv.core.storage_tool import StorageToolError
-from python.srv.services.engine import chain_retention, job_start, point_storage
+from python.srv.services.api_errors import ApiError
+from python.srv.services.engine import (
+    chain_retention,
+    job_start,
+    point_storage,
+    restore_start,
+)
 from python.tests.srv.backup.test_queued_decision import JOB_ID, REPO_ID, VM_ID, _task
 
 
 def _stored_names(_repository: dict, folder: str, **_kwargs: object) -> set[str]:
     return {path.stem for path in Path(folder).glob("*.abri")}
+
+
+def _repository_names(_repository: dict, root: str, **_kwargs: object) -> tuple[list[str], list[str]]:
+    return [str(path.relative_to(root).with_suffix("")) for path in Path(root).rglob("*.abri")], []
 
 
 class LostBackupTests(unittest.TestCase):
@@ -34,6 +44,7 @@ class LostBackupTests(unittest.TestCase):
         REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "Main", "type": "local", "path": str(self.path)}
         JOBS[JOB_ID] = {"id": JOB_ID, "name": "Nightly", "job_type": "backup", "repo_id": REPO_ID, "repo_name": "Main"}
         self.listing = self.enterContext(patch.object(point_storage, "list_disk_tool_backups", side_effect=_stored_names))
+        self.whole = self.enterContext(patch.object(point_storage, "list_repository_names", side_effect=_repository_names))
 
     def backup(self, name: str, *, day: int, on: str | None = None, **extra: object) -> Path:
         """A full backup of one disk, or an incremental on another backup, with its files in the repository."""
@@ -201,6 +212,174 @@ class LostBackupTests(unittest.TestCase):
 
         self.assertEqual(summary["restored"], 2)
         self.assertEqual(set(self.statuses().values()), {"available"})
+
+    def test_a_rescan_lists_the_repository_once_and_no_folder_on_its_own(self) -> None:
+        self.backup("full", day=1)
+        self.backup("monday", day=2, on="full")
+        self.backup("tuesday", day=3, on="monday")
+
+        summary = chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual((summary["checked"], summary["marked_missing"]), (3, 0))
+        self.assertEqual((self.whole.call_count, self.listing.call_count), (1, 0))
+
+    def test_a_backup_the_repository_listing_misses_is_looked_for_in_its_folder(self) -> None:
+        self.backup("full", day=1)
+        self.backup("monday", day=2, on="full")
+        self.whole.side_effect = StorageToolError("the listing timed out")
+
+        with self.assertLogs(point_storage.LOGGER, level="INFO"):
+            summary = chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual((summary["marked_missing"], self.listing.call_count), (0, 2))
+        self.assertEqual(set(self.statuses().values()), {"available"})
+
+    def test_a_data_file_gone_after_the_listing_still_marks_its_point_missing(self) -> None:
+        self.backup("full", day=1)
+        data = self.backup("monday", day=2, on="full") / "disk0.abrd"
+        data.unlink()
+
+        summary = chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual(summary["marked_missing"], 1)
+        self.assertEqual(self.statuses(), {"full": "available", "monday": "missing"})
+
+    def lost_full(self, *, named: str | None = "gone-full", **extra: object) -> None:
+        self.backup(
+            "monday", day=2, status="chain_broken", missing_ancestor_id=named, segment_id="monday",
+            recovered={"by": "rebuild", "at": "2026-02-01T00:00:00+00:00"}, **extra,
+        )
+        BACKUPS["monday"]["artifact"]["disks"][0]["store_mode"] = "incremental"
+        BACKUPS["monday"]["full_backup"] = False
+        BACKUPS["monday"]["execution_type"] = "Incremental"
+
+    def test_a_rescan_leaves_an_incremental_whose_full_is_lost_broken_and_the_next_run_takes_a_full(self) -> None:
+        self.lost_full()
+        self.backup("tuesday", day=3, on="monday", status="chain_broken", missing_ancestor_id="gone-full")
+
+        summary = chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual((summary["restored"], summary["marked_chain_broken"]), (0, 0))
+        self.assertEqual(self.statuses(), {"monday": "chain_broken", "tuesday": "chain_broken"})
+        self.assertEqual({point["missing_ancestor_id"] for point in BACKUPS.values()}, {"gone-full"})
+        self.assertEqual(self.start()[1][0], "ActiveFull")
+
+    def test_a_rescan_marks_an_incremental_whose_parent_record_is_gone(self) -> None:
+        self.backup("monday", day=2, on="purged-full")
+
+        summary = chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual(summary["marked_chain_broken"], 1)
+        self.assertEqual((BACKUPS["monday"]["status"], BACKUPS["monday"]["missing_ancestor_id"]), ("chain_broken", "purged-full"))
+
+    def test_a_named_full_kept_only_in_another_repository_leaves_the_copy_broken(self) -> None:
+        BACKUPS["gone-full"] = {"id": "gone-full", "repository_id": "other", "status": "available", "full_backup": True}
+        self.lost_full()
+
+        summary = chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual((summary["restored"], BACKUPS["monday"]["status"]), (0, "chain_broken"))
+        self.assertIsNone(BACKUPS["monday"]["parent_point_id"])
+
+    def test_a_named_full_on_its_way_out_is_not_linked(self) -> None:
+        self.backup("gone-full", day=1, status="deleting", recovered={"by": "rebuild", "at": "2026-02-02T00:00:00+00:00"})
+        self.lost_full()
+
+        chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual((BACKUPS["monday"]["status"], BACKUPS["monday"]["parent_point_id"]), ("chain_broken", None))
+
+    def test_a_parent_kept_in_another_repository_is_left_as_it_was(self) -> None:
+        BACKUPS["elsewhere"] = {"id": "elsewhere", "repository_id": "other", "status": "available", "full_backup": True}
+        self.backup("monday", day=2, on="elsewhere")
+
+        chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual(BACKUPS["monday"]["status"], "available")
+
+    def test_an_incremental_with_every_disk_backed_up_in_full_needs_no_parent(self) -> None:
+        self.lost_full()
+        BACKUPS["monday"]["artifact"]["disks"][0]["store_mode"] = "full-capacity-changed"
+
+        summary = chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual((summary["restored"], BACKUPS["monday"]["status"]), (1, "available"))
+
+    def test_an_incremental_naming_no_parent_stays_broken(self) -> None:
+        self.lost_full(named=None)
+
+        summary = chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual((summary["restored"], BACKUPS["monday"]["status"]), (0, "chain_broken"))
+        self.assertIsNone(BACKUPS["monday"].get("missing_ancestor_id"))
+
+    def test_an_available_incremental_linked_to_nothing_is_marked_broken(self) -> None:
+        self.lost_full(named=None)
+        BACKUPS["monday"]["status"] = "available"
+
+        summary = chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual((summary["marked_chain_broken"], BACKUPS["monday"]["status"]), (1, "chain_broken"))
+        with self.assertRaises(ApiError) as refused:
+            restore_start.ensure_restore_point_available(BACKUPS["monday"])
+        self.assertIn("it is an incremental whose full backup is not in the repository", refused.exception.message)
+
+    def test_the_full_brought_back_under_its_id_links_the_incremental_again(self) -> None:
+        self.backup("gone-full", day=1, recovered={"by": "rebuild", "at": "2026-02-02T00:00:00+00:00"})
+        self.lost_full()
+        self.backup("tuesday", day=3, on="monday", status="chain_broken", missing_ancestor_id="gone-full", segment_id="monday")
+
+        summary = chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual(summary["restored"], 2)
+        monday = BACKUPS["monday"]
+        self.assertEqual((monday["status"], monday["parent_point_id"], monday["segment_id"]), ("available", "gone-full", "gone-full"))
+        self.assertNotIn("missing_ancestor_id", monday)
+        self.assertEqual((BACKUPS["tuesday"]["status"], BACKUPS["tuesday"]["segment_id"]), ("available", "gone-full"))
+
+    def test_the_named_point_leaves_the_catalog_database_once_the_incremental_is_linked(self) -> None:
+        stored: dict[str, dict] = {}
+
+        class Database:
+            def upsert(self, collection, id_field, document, *, unset=()):
+                record = stored.setdefault(document[id_field], {})
+                record.update(document)
+                for field in unset:
+                    record.pop(field, None)
+
+        self.backup("gone-full", day=1, recovered={"by": "rebuild", "at": "2026-02-02T00:00:00+00:00"})
+        self.lost_full()
+        stored["monday"] = dict(BACKUPS["monday"])
+
+        with patch("python.srv.core.mongo_db_wrapper.get_database", return_value=Database()):
+            chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual((stored["monday"]["status"], stored["monday"]["parent_point_id"]), ("available", "gone-full"))
+        self.assertNotIn("missing_ancestor_id", stored["monday"])
+
+    def test_a_full_the_rebuild_already_held_and_refused_is_not_linked(self) -> None:
+        self.backup("gone-full", day=1, recovered={"by": "rebuild", "at": "2026-02-01T00:00:00+00:00"})
+        self.lost_full()
+
+        chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual((BACKUPS["monday"]["status"], BACKUPS["monday"]["parent_point_id"]), ("chain_broken", None))
+
+    def test_a_full_of_another_vm_under_that_id_is_not_linked(self) -> None:
+        self.backup("gone-full", day=1, vm_id="vm-other", recovered={"by": "rebuild", "at": "2026-02-02T00:00:00+00:00"})
+        self.lost_full()
+
+        chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertIsNone(BACKUPS["monday"]["parent_point_id"])
+
+    def test_a_full_of_another_job_under_that_id_is_not_linked(self) -> None:
+        self.backup("gone-full", day=1, job_id="job-other", recovered={"by": "rebuild", "at": "2026-02-02T00:00:00+00:00"})
+        self.lost_full()
+
+        chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual((BACKUPS["monday"]["status"], BACKUPS["monday"]["parent_point_id"]), ("chain_broken", None))
 
     def test_a_data_file_that_cannot_be_looked_at_marks_nothing(self) -> None:
         self.backup("full", day=1)

@@ -274,11 +274,19 @@ class NetworkAddressOverlapTests(unittest.TestCase):
     def _overlap(self, path: str, repository_type: str = "nfs") -> str | None:
         return (point_storage._find_overlapping_repository(path, repository_type=repository_type) or {}).get("name")
 
-    def test_an_nfs_address_is_not_a_folder_of_the_folder_the_server_runs_in(self) -> None:
-        self.assertIsNone(self._overlap("nas2:/exports/other"))
-        created = repository_admin.create_repository_record({"name": "Archive", "type": "nfs", "address": "nas3:/exports/a"})
+    def test_an_nfs_repository_is_refused_with_what_to_do_instead(self) -> None:
+        with self.assertRaises(ApiError) as refused:
+            repository_admin.create_repository_record({"name": "Archive", "type": "nfs", "address": "nas3:/exports/a"})
 
-        self.assertEqual(created["path"], "nas3:/exports/a")
+        self.assertEqual((refused.exception.status_code, refused.exception.code), (422, "invalid_repository"))
+        self.assertIn("mount the export on this server and add its folder as a local repository", refused.exception.message)
+        self.assertNotIn("Archive", [record["name"] for record in REPOSITORIES.values()])
+
+    def test_an_nfs_repository_added_before_verifies_as_unsupported(self) -> None:
+        result = engine_repository_checks._repository_verification_result(REPOSITORIES["nfs"])
+
+        self.assertEqual(result["status"], "error")
+        self.assertIn("NFS repositories are not supported", result["message"])
 
     def test_an_nfs_export_meets_the_same_or_a_nested_export_of_its_server(self) -> None:
         for path in ("nas:/exports/archive", "NAS:/exports/archive/", "nas:/exports/archive/sub", "nas:/exports"):

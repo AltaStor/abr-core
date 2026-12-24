@@ -5,7 +5,11 @@ from __future__ import annotations
 
 from python.srv.services import deleted_backups
 
-REPO_TYPES = ("local", "nfs", "smb", "s3")
+REPO_TYPES = ("local", "smb", "s3")
+NFS_UNSUPPORTED = (
+    "NFS repositories are not supported: mount the export on this server and add its folder as a local repository "
+    "(type local with the folder it is mounted at as its path)"
+)
 # The repository a new backup job stores to when none is named (at most one), and the one the server made itself
 # at its first start, the Initial Repo.
 DEFAULT_REPOSITORY_MARK = "default_repository"

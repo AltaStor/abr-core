@@ -9,6 +9,7 @@ from .hyperv import (
     HyperVNode,
     HyperVPermissionError,
     HyperVUnreachableError,
+    HyperVVmGoneError,
     HyperVVmNotFoundError,
     HyperVVmStateError,
 )
@@ -21,6 +22,7 @@ __all__ = [
     "HyperVNode",
     "HyperVPermissionError",
     "HyperVUnreachableError",
+    "HyperVVmGoneError",
     "HyperVVmNotFoundError",
     "HyperVVmStateError",
 ]

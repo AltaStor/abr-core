@@ -15,6 +15,7 @@ from python.srv.services.api_errors import api_error
 from python.srv.services.backup_mode import (
     restore_point_copied_at,
     restore_point_taken_at,
+    starts_disk_chain,
 )
 from python.srv.services.engine import common, job_records, server_time
 from python.srv.services.engine.constants import POINT_CORRUPT, POINTS_LEAVING
@@ -437,6 +438,14 @@ def _restore_point_size_bytes(point: dict[str, Any]) -> int | None:
 
 def _restore_point_type(point: dict[str, Any]) -> str:
     return "full" if bool(point.get("full_backup")) or str(point.get("execution_type") or "") != "Incremental" else "incremental"
+
+
+def starts_chain(point: dict[str, Any]) -> bool:
+    if _restore_point_type(point) == "full":
+        return True
+    artifact = point.get("artifact") if isinstance(point.get("artifact"), dict) else {}
+    disks = [disk for disk in artifact.get("disks") or [] if isinstance(disk, dict)]
+    return bool(disks) and all(starts_disk_chain(disk) for disk in disks)
 
 
 def restore_point_to_dto(point: dict[str, Any]) -> dict[str, Any]:

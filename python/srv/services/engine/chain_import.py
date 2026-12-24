@@ -153,6 +153,15 @@ def _same_folder(repository: dict[str, Any], first: str, second: str) -> bool:
         return first.rstrip("/") == second.rstrip("/")
 
 
+def _folder_key(repository: dict[str, Any], folder: str) -> str:
+    if is_s3_repository(repository):
+        return normalize_s3_prefix(folder)
+    try:
+        return str(Path(folder).resolve())
+    except OSError:
+        return folder.rstrip("/")
+
+
 def _imported_point_at(repository: dict[str, Any], abr_path: str) -> dict[str, Any] | None:
     from python.srv.services.session_manifests import point_storage_folder
 
@@ -391,13 +400,13 @@ def sessions_not_in_catalog(repository: dict[str, Any]) -> list[str]:
     if not abr_path:
         return []
     sessions = _sessions_under(repository, abr_path, label)
-    known = [
-        point_storage_folder(point, repository)
-        for point in point_records.normalized_backup_points()
-        if str(point.get("repository_id") or "") == str(repository.get("id") or "")
-    ]
-    return [
-        session.label
-        for session in sessions
-        if session.relative and not any(_same_folder(repository, folder, session.abr_path) for folder in known)
-    ]
+    known = {
+        _folder_key(repository, folder)
+        for folder in (
+            point_storage_folder(point, repository)
+            for point in point_records.normalized_backup_points()
+            if str(point.get("repository_id") or "") == str(repository.get("id") or "")
+        )
+        if folder
+    }
+    return [session.label for session in sessions if session.relative and _folder_key(repository, session.abr_path) not in known]

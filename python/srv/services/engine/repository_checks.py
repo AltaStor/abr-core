@@ -6,7 +6,6 @@ from __future__ import annotations
 import errno
 import logging
 import os
-import socket
 import stat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -34,8 +33,11 @@ from python.srv.services.engine import (
     repository_records,
     s3_probes,
 )
-from python.srv.services.engine.constants import BACKUP_READER_FOLDER_MODE
-from python.srv.services.engine.repository_records import NFS_PATTERN, SMB_PATTERN
+from python.srv.services.engine.constants import (
+    BACKUP_READER_FOLDER_MODE,
+    NFS_UNSUPPORTED,
+)
+from python.srv.services.engine.repository_records import SMB_PATTERN
 from python.srv.services.share_mount import (
     SMB_FILESYSTEMS,
     mount_holding,
@@ -412,23 +414,7 @@ def _verify_local_repository(
 
 
 def _verify_remote_repository(repository: dict[str, Any]) -> dict[str, Any]:
-    metadata = repository.get("metadata") if isinstance(repository.get("metadata"), dict) else {}
-    server = str(metadata.get("server") or "").strip()
-    share = str(metadata.get("share") or "").strip()
-    checks = []
-    path = str(repository.get("path") or "")
-    if not NFS_PATTERN.fullmatch(path):
-        return {"status": "error", "checks": [{"name": "format", "status": "failed"}], "message": "NFS repositories must use host:/export/path"}
-    checks.append({"name": "format", "status": "ok"})
-    common._ensure(bool(server and share), 422, "invalid_repository", "Remote repository metadata is incomplete", repository_id=repository.get("id"))
-    try:
-        socket.getaddrinfo(server, None)
-        checks.append({"name": "dns", "status": "ok"})
-    except OSError as exc:
-        checks.append({"name": "dns", "status": "failed", "message": str(exc)})
-        return {"status": "error", "checks": checks, "message": f"Unable to resolve repository host: {server}"}
-    checks.append({"name": "block_consistency", "status": "skipped", "message": "Remote block consistency is not available in mock mode"})
-    return {"status": "success", "checks": checks, "message": "Repository address and connectivity checks passed"}
+    return {"status": "error", "checks": [{"name": "type", "status": "failed", "message": NFS_UNSUPPORTED}], "message": NFS_UNSUPPORTED}
 
 
 def _verify_s3_repository(repository: dict[str, Any], *, whole_chains: bool = False) -> dict[str, Any]:

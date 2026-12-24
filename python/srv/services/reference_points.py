@@ -185,8 +185,9 @@ def sweep(inventory_id: str | None = None, vm_id: str | None = None) -> dict[str
     One already gone is forgotten as well. A VM that cannot be reached keeps its records for the next sweep.
     """
     from python.srv.plugins import build_hypervisor_plugin
+    from python.srv.plugins.hyperv import HyperVVmGoneError
 
-    report: dict[str, Any] = {"removed": [], "failures": []}
+    report: dict[str, Any] = {"removed": [], "forgotten": [], "failures": []}
     for (inventory, vm), documents in unneeded(inventory_id, vm_id).items():
         hypervisor = HYPERVISORS.get(inventory)
         references = [str(document["reference_point_id"]) for document in documents]
@@ -198,6 +199,12 @@ def sweep(inventory_id: str | None = None, vm_id: str | None = None) -> dict[str
         try:
             with build_hypervisor_plugin(hypervisor) as node:
                 node.remove_reference_points(vm, references)
+        except HyperVVmGoneError as exc:
+            logger.info("Forgot the reference point(s) %s of VM %s, which is gone: %s", ", ".join(references), vm, exc)
+            for document in documents:
+                _forget(str(document["id"]))
+            report["forgotten"].extend((vm, reference) for reference in references)
+            continue
         except Exception as exc:
             logger.warning("Could not remove the reference point(s) %s of VM %s: %s", ", ".join(references), vm, exc)
             report["failures"].append(

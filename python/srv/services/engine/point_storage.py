@@ -17,6 +17,8 @@ from python.srv.core.storage_tool import (
     extract_s3_config,
     is_s3_repository,
     list_disk_tool_backups,
+    list_repository_names,
+    normalize_s3_prefix,
     remove_disk_tool_backup,
 )
 from python.srv.services import repository_disk
@@ -378,8 +380,30 @@ def _stored_backup_names(repository: dict[str, Any], abr_path: str) -> set[str] 
         return None
 
 
-def _whole_backup_names(repository: dict[str, Any], abr_path: str) -> set[str] | None:
-    names = _stored_backup_names(repository, abr_path)
+def stored_backup_listing(repository: dict[str, Any]) -> dict[str, set[str]]:
+    root = normalize_s3_prefix(extract_s3_config(repository).get("prefix")) if is_s3_repository(repository) else str(repository.get("path") or "").strip()
+    if not root:
+        return {}
+    try:
+        backups, _ = list_repository_names(repository, root, recursive=True)
+    except (StorageToolError, OSError) as exc:
+        LOGGER.info("The backups of repository %s could not be listed in one run, so each folder is listed on its own: %s", repository.get("id"), exc)
+        return {}
+    listing: dict[str, set[str]] = {}
+    for name in backups:
+        folder, _, backup = name.rpartition("/")
+        listing.setdefault(listing_key(repository, f"{root}/{folder}" if folder else root), set()).add(backup)
+    return listing
+
+
+def listing_key(repository: dict[str, Any], abr_path: str) -> str:
+    if is_s3_repository(repository):
+        return normalize_s3_prefix(abr_path)
+    return os.path.normpath(abr_path) if abr_path else ""
+
+
+def _whole_backup_names(repository: dict[str, Any], abr_path: str, listed: set[str] | None = None) -> set[str] | None:
+    names = _stored_backup_names(repository, abr_path) if listed is None else listed
     if names is None or is_s3_repository(repository):
         return names
     whole: set[str] = set()

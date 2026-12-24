@@ -48,10 +48,41 @@ LOGGER = logging.getLogger(__name__)
 
 
 _RETENTION_LOCK_REPORTED: set[str] = set()
+_NO_BASE = "\0"
+
+
+def _recovered_at(point: dict[str, Any]) -> str:
+    recovered = point.get("recovered") if isinstance(point.get("recovered"), dict) else {}
+    return str(recovered.get("at") or "")
+
+
+def _relink_named_parent(point: dict[str, Any], by_id: dict[str, dict[str, Any]]) -> None:
+    if point.get("parent_point_id") or point_records.starts_chain(point):
+        return
+    named = str(point.get("missing_ancestor_id") or "")
+    parent = by_id.get(named)
+    if parent is None or parent.get("status") in POINTS_LEAVING:
+        return
+    if any(str(parent.get(key) or "") != str(point.get(key) or "") for key in ("vm_id", "job_id")):
+        return
+    if str(parent.get("created_at") or "") >= str(point.get("created_at") or ""):
+        return
+    if _recovered_at(parent) <= _recovered_at(point):
+        return
+    old_segment = str(point.get("segment_id") or "")
+    segment = str(parent.get("segment_id") or named)
+    point["parent_point_id"] = named
+    point["segment_id"] = segment
+    persist_backup(point)
+    for other in by_id.values():
+        if old_segment and other is not point and str(other.get("segment_id") or "") == old_segment:
+            other["segment_id"] = segment
+            persist_backup(other)
 
 
 def _missing_ancestor(point: dict[str, Any], by_id: dict[str, dict[str, Any]], gone: set[str], unknown: set[str]) -> str | None:
     seen: set[str] = set()
+    last = point
     parent_id = str(point.get("parent_point_id") or "")
     while parent_id and parent_id in by_id and parent_id not in seen:
         if parent_id in gone:
@@ -59,14 +90,21 @@ def _missing_ancestor(point: dict[str, Any], by_id: dict[str, dict[str, Any]], g
         if parent_id in unknown:
             return None
         seen.add(parent_id)
-        parent_id = str(by_id[parent_id].get("parent_point_id") or "")
-    return ""
+        last = by_id[parent_id]
+        parent_id = str(last.get("parent_point_id") or "")
+    if parent_id in by_id or point_records.starts_chain(last):
+        return ""
+    if parent_id:
+        return "" if BACKUPS.get(parent_id) is not None else parent_id
+    return str(last.get("missing_ancestor_id") or "") or _NO_BASE
 
 
 def reconcile_repository_points(repository: dict[str, Any], *, only: set[str] | None = None) -> dict[str, int]:
     """Compare the restore points of a repository, or only the given ones, with the backups stored there."""
     repository_id = str(repository.get("id") or "")
     listings: dict[str, set[str] | None] = {}
+    whole_listing: dict[str, set[str]] | None = None
+    listed: dict[str, set[str]] = {}
     summary = {"checked": 0, "marked_missing": 0, "marked_chain_broken": 0, "restored": 0, "unreadable": 0}
     points = [
         point
@@ -94,6 +132,13 @@ def reconcile_repository_points(repository: dict[str, Any], *, only: set[str] | 
         absent = False
         unreadable = False
         for abr_path, backup_name in locations:
+            if only is None and whole_listing is None:
+                whole_listing = point_storage.stored_backup_listing(repository)
+            if abr_path not in listed:
+                found = (whole_listing or {}).get(point_storage.listing_key(repository, abr_path))
+                listed[abr_path] = (point_storage._whole_backup_names(repository, abr_path, found) if found else None) or set()
+            if backup_name in listed[abr_path]:
+                continue
             if abr_path not in listings:
                 listings[abr_path] = point_storage._whole_backup_names(repository, abr_path)
             names = listings[abr_path]
@@ -121,11 +166,26 @@ def reconcile_repository_points(repository: dict[str, Any], *, only: set[str] | 
             )
     by_id = {str(point.get("id") or ""): point for point in points}
     for point in present:
+        _relink_named_parent(point, by_id)
+    for point in present:
         status = str(point.get("status") or "available")
         ancestor = _missing_ancestor(point, by_id, gone, unknown)
         if ancestor is None:
             continue
-        if ancestor:
+        if ancestor == _NO_BASE:
+            if status == POINT_CHAIN_BROKEN and not point.get("missing_ancestor_id"):
+                continue
+            point["status"] = POINT_CHAIN_BROKEN
+            point.pop("missing_ancestor_id", None)
+            persist_backup(point)
+            summary["marked_chain_broken"] += 1
+            LOGGER.warning(
+                "Restore point is an incremental linked to no earlier restore point; marking its chain broken: "
+                "point=%s repository=%s",
+                point.get("id"),
+                repository_id,
+            )
+        elif ancestor:
             if status == POINT_CHAIN_BROKEN and point.get("missing_ancestor_id") == ancestor:
                 continue
             point["status"] = POINT_CHAIN_BROKEN

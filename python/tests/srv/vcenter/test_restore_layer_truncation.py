@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 from python.srv.core.mongo_db_wrapper import BACKUPS
+from python.srv.plugins.vcenter.vcenter_backup import VCenterBackupError
 from python.srv.plugins.vcenter.vcenter_restore import _resolve_abr_restore_layers
 
 
@@ -204,6 +205,59 @@ class ResolveAbrRestoreLayersCapacityChangeTests(unittest.TestCase):
         )
 
         self.assertEqual([layer["point_id"] for layer in layers], ["full-1", "inc-1", "inc-2"])
+
+    def test_an_incremental_whose_full_is_lost_is_refused_before_anything_is_written(self) -> None:
+        inc1_manifest = self._write_manifest("inc1", capacity_gb=16, store_mode="incremental")
+        inc2_manifest = self._write_manifest("inc2", capacity_gb=16, store_mode="incremental")
+
+        self._register_point("inc-1", parent_point_id=None, manifest_path=inc1_manifest)
+        self._register_point("inc-2", parent_point_id="inc-1", manifest_path=inc2_manifest)
+
+        with self.assertRaisesRegex(VCenterBackupError, "restore point inc-2 holds no full backup of disk disk 1 to start from"):
+            _resolve_abr_restore_layers(
+                selected_point=BACKUPS["inc-2"],
+                selected_disk={"uuid": "disk-1", "datastore_path": "[ds] vm/vm.vmdk"},
+                disk_index=1,
+                repository={"type": "local"},
+            )
+
+    def test_the_refusal_names_the_disk_by_its_label(self) -> None:
+        inc_manifest = self._write_manifest("inc", capacity_gb=16, store_mode="incremental")
+        self._register_point("inc-1", parent_point_id=None, manifest_path=inc_manifest)
+
+        with self.assertRaisesRegex(VCenterBackupError, "holds no full backup of disk Hard disk 1 to start from"):
+            _resolve_abr_restore_layers(
+                selected_point=BACKUPS["inc-1"],
+                selected_disk={"uuid": "disk-1", "datastore_path": "[ds] vm/vm.vmdk", "disk_label": "Hard disk 1"},
+                disk_index=1,
+                repository={"type": "local"},
+            )
+
+    def test_an_older_manifest_of_an_incremental_without_its_full_is_refused_too(self) -> None:
+        old_manifest = self._write_manifest("old-inc", capacity_gb=16, store_mode=None)
+        self._register_point("inc-1", parent_point_id=None, manifest_path=old_manifest)
+        BACKUPS["inc-1"].update(execution_type="Incremental", full_backup=False)
+
+        with self.assertRaisesRegex(VCenterBackupError, "restore point inc-1 holds no full backup of disk disk 1"):
+            _resolve_abr_restore_layers(
+                selected_point=BACKUPS["inc-1"],
+                selected_disk={"uuid": "disk-1", "datastore_path": "[ds] vm/vm.vmdk"},
+                disk_index=1,
+                repository={"type": "local"},
+            )
+
+    def test_an_older_manifest_without_a_store_mode_still_starts_the_chain(self) -> None:
+        old_manifest = self._write_manifest("old", capacity_gb=16, store_mode=None)
+        self._register_point("old-1", parent_point_id=None, manifest_path=old_manifest)
+
+        layers = _resolve_abr_restore_layers(
+            selected_point=BACKUPS["old-1"],
+            selected_disk={"uuid": "disk-1", "datastore_path": "[ds] vm/vm.vmdk"},
+            disk_index=1,
+            repository={"type": "local"},
+        )
+
+        self.assertEqual([(layer["point_id"], layer["store_mode"]) for layer in layers], [("old-1", "full")])
 
 
 if __name__ == "__main__":

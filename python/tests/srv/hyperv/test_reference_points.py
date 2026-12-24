@@ -8,6 +8,14 @@ import unittest
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, TASKS
+from python.srv.plugins.hyperv import (
+    HyperVError,
+    HyperVNode,
+    HyperVUnreachableError,
+    HyperVVmGoneError,
+    HyperVVmNotFoundError,
+    hyperv,
+)
 from python.srv.services import backup_catalog, catalog_events, reference_points
 
 CATALOGS = (BACKUPS, HYPERVISORS, JOBS, TASKS)
@@ -119,6 +127,27 @@ class SweepTests(_Catalogs):
         self.assertEqual(report["failures"][0]["references"], ["rp-1"])
         self.assertEqual(self.left(), ["rp-1", "rp-2"])
 
+    def test_the_records_of_a_vm_no_node_has_any_more_are_forgotten(self) -> None:
+        self.backed_up(_point("p1", "rp-1"), _point("p2", "rp-2"))
+        del JOBS["job-1"]
+        self.node.error = HyperVVmGoneError("Virtual machine vm-1 is not on any node of hv.example (node-a, node-b)")
+
+        with self.assertNoLogs(reference_points.logger, level="WARNING"):
+            report = reference_points.sweep()
+
+        self.assertEqual((self.left(), report["failures"]), ([], []))
+        self.assertEqual(report["forgotten"], [("vm-1", "rp-1"), ("vm-1", "rp-2")])
+
+    def test_a_vm_not_found_while_a_node_did_not_answer_keeps_its_records(self) -> None:
+        self.backed_up(_point("p1", "rp-1"))
+        del JOBS["job-1"]
+        self.node.error = HyperVVmNotFoundError("Virtual machine vm-1 is not on any node of hv.example (node-a)")
+
+        with self.assertLogs(reference_points.logger, level="WARNING"):
+            report = reference_points.sweep()
+
+        self.assertEqual((self.left(), len(report["failures"])), (["rp-1"], 1))
+
     def test_the_records_of_a_removed_inventory_are_forgotten(self) -> None:
         self.backed_up(_point("p1", "rp-1"))
         del JOBS["job-1"], HYPERVISORS["inv-1"]
@@ -135,6 +164,50 @@ class SweepTests(_Catalogs):
         reference_points.sweep("inv-1", "VM-1")
 
         self.assertEqual(self.node.calls, [("vm-1", ["rp-1"])])
+
+
+class LocateVmTests(unittest.TestCase):
+    VM = "8c017902-be34-4036-90fc-dbbc60ac036c"
+
+    def _node(self, unreachable: set[str] = frozenset(), refusing: set[str] = frozenset(), cluster=("NODE-A", "NODE-B")) -> HyperVNode:
+        node = HyperVNode("hv.example.test", "user", "secret")
+        node._nodes = ["NODE-A", "NODE-B"]
+
+        def run(name, _args, target, **_kwargs):
+            if target in unreachable:
+                raise HyperVUnreachableError(target, [5985])
+            if name == "vm_absent.ps1":
+                if target in refusing:
+                    raise HyperVError("The Virtual Machine Management service on the host is not running")
+                return [{"absent": True, "computer": target, "cluster_nodes": list(cluster)}]
+            return []
+
+        node._run_script = run
+        return node
+
+    def test_a_vm_every_node_says_it_does_not_have_is_gone(self) -> None:
+        with self.assertRaises(HyperVVmGoneError) as refused:
+            self._node().locate_vm(self.VM)
+
+        self.assertIn("is not on any node of hv.example.test (node-a, node-b)", str(refused.exception))
+
+    def test_a_vm_looked_for_while_a_node_did_not_answer_is_only_not_found(self) -> None:
+        with self.assertLogs(hyperv.logger, level="WARNING"), self.assertRaises(HyperVVmNotFoundError) as refused:
+            self._node(unreachable={"NODE-B"}).locate_vm(self.VM)
+
+        self.assertNotIsInstance(refused.exception, HyperVVmGoneError)
+
+    def test_a_node_that_cannot_say_whether_it_has_the_vm_keeps_it_only_not_found(self) -> None:
+        with self.assertLogs(hyperv.logger, level="WARNING"), self.assertRaises(HyperVVmNotFoundError) as refused:
+            self._node(refusing={"NODE-B"}).locate_vm(self.VM)
+
+        self.assertNotIsInstance(refused.exception, HyperVVmGoneError)
+
+    def test_a_cluster_node_that_was_not_asked_keeps_it_only_not_found(self) -> None:
+        with self.assertRaises(HyperVVmNotFoundError) as refused:
+            self._node(cluster=("NODE-A", "NODE-B", "NODE-C")).locate_vm(self.VM)
+
+        self.assertNotIsInstance(refused.exception, HyperVVmGoneError)
 
 
 class SeedTests(_Catalogs):

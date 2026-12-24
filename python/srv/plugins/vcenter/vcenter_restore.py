@@ -634,6 +634,7 @@ def _resolve_abr_restore_layers(
     """
     repository_type = str((repository or {}).get("type") or "").strip().lower()
     layers: list[dict[str, Any]] = []
+    base: dict[str, Any] = {}
     for point in _resolve_point_chain(selected_point):
         manifest = _load_manifest_for_point(point, repository)
         disk_entry = _resolve_chain_disk_entry(
@@ -668,6 +669,7 @@ def _resolve_abr_restore_layers(
 
         if store_mode != "incremental":
             layers = []
+            base = {"point": point, "store_mode": store_mode}
 
         layers.append(
             {
@@ -681,7 +683,19 @@ def _resolve_abr_restore_layers(
                 "stored_bytes": disk_entry.get("stored_bytes"),
             }
         )
+    if layers and (layers[0]["store_mode"] == "incremental" or _incremental_without_mode(base)):
+        name = str(selected_disk.get("disk_label") or "").strip() or f"disk {disk_index}"
+        raise VCenterBackupError(
+            f"The chain of restore point {selected_point.get('id')} holds no full backup of disk {name} to start from"
+        )
     return layers
+
+
+def _incremental_without_mode(base: dict[str, Any]) -> bool:
+    point = base.get("point") if isinstance(base.get("point"), dict) else {}
+    if base.get("store_mode") or not point or point.get("full_backup"):
+        return False
+    return str(point.get("execution_type") or "") == "Incremental" and not point.get("parent_point_id")
 
 
 def layers_bytes(abr_layers: list[dict[str, Any]], field: str, default: int) -> int:
