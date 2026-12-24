@@ -777,6 +777,19 @@ Description: Refresh the discovered object catalog. A job keeps its VM by ID, wh
 
 abr inventory rescan --name <name> [--id <id>] 
 
+A rescan works with the connection settings the inventory had when it started.
+When abr inventory edit saves another address, port, protocol, user name,
+password, token or TLS verification while the rescan runs, the rescan keeps
+neither its status nor the VMs and counts it found, and fails with 409
+inventory_changed_during_rescan, which names the status the edit's check gave
+the inventory; that status stays, so a password that does not work keeps the
+inventory unavailable with its reason. Rescan it again. An edit that saves the
+same values changes nothing for a running rescan. The same holds for the first
+scan after abr inventory add, which then logs the refusal, for the scan abr job
+create starts for an inventory with no VMs yet, which fails with the same 409,
+and for abr inventory test, which answers for the settings it used and leaves
+the status to the edit. An inventory removed while it was rescanned answers 404.
+
 Note:
 Job create discovers VMs automatically when needed; run this to re-discover the
 object catalog on demand.

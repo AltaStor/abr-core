@@ -376,6 +376,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- An inventory rescan that ran while `abr inventory edit` saved a wrong password set the inventory back to available
+  and cleared the reason at its end. A rescan, the first scan after `abr inventory add` and `abr inventory test` now
+  keep their result only while the connection settings are the ones they used; a rescan whose settings were changed
+  fails with 409 `inventory_changed_during_rescan` and the inventory keeps the status the edit's check gave it.
 - After the server was killed while it uploaded a disk to S3, the restarted server left the unfinished multipart upload
   in the bucket, where no object listing shows it and the parts are still billed, and the session said its partial
   output was discarded. A vSphere or Hyper-V backup, a backup copy and a synthetic full now record each disk's name
