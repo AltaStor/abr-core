@@ -29,6 +29,10 @@ def _stored_names(_repository: dict, folder: str, **_kwargs: object) -> set[str]
     return {path.stem for path in Path(folder).glob("*.abri")}
 
 
+def _repository_names(_repository: dict, root: str, **_kwargs: object) -> tuple[list[str], list[str]]:
+    return [str(path.relative_to(root).with_suffix("")) for path in Path(root).rglob("*.abri")], []
+
+
 class LostBackupTests(unittest.TestCase):
     def setUp(self) -> None:
         for store in (BACKUPS, JOBS, REPOSITORIES, TASKS):
@@ -40,6 +44,7 @@ class LostBackupTests(unittest.TestCase):
         REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "Main", "type": "local", "path": str(self.path)}
         JOBS[JOB_ID] = {"id": JOB_ID, "name": "Nightly", "job_type": "backup", "repo_id": REPO_ID, "repo_name": "Main"}
         self.listing = self.enterContext(patch.object(point_storage, "list_disk_tool_backups", side_effect=_stored_names))
+        self.whole = self.enterContext(patch.object(point_storage, "list_repository_names", side_effect=_repository_names))
 
     def backup(self, name: str, *, day: int, on: str | None = None, **extra: object) -> Path:
         """A full backup of one disk, or an incremental on another backup, with its files in the repository."""
@@ -207,6 +212,37 @@ class LostBackupTests(unittest.TestCase):
 
         self.assertEqual(summary["restored"], 2)
         self.assertEqual(set(self.statuses().values()), {"available"})
+
+    def test_a_rescan_lists_the_repository_once_and_no_folder_on_its_own(self) -> None:
+        self.backup("full", day=1)
+        self.backup("monday", day=2, on="full")
+        self.backup("tuesday", day=3, on="monday")
+
+        summary = chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual((summary["checked"], summary["marked_missing"]), (3, 0))
+        self.assertEqual((self.whole.call_count, self.listing.call_count), (1, 0))
+
+    def test_a_backup_the_repository_listing_misses_is_looked_for_in_its_folder(self) -> None:
+        self.backup("full", day=1)
+        self.backup("monday", day=2, on="full")
+        self.whole.side_effect = StorageToolError("the listing timed out")
+
+        with self.assertLogs(point_storage.LOGGER, level="INFO"):
+            summary = chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual((summary["marked_missing"], self.listing.call_count), (0, 2))
+        self.assertEqual(set(self.statuses().values()), {"available"})
+
+    def test_a_data_file_gone_after_the_listing_still_marks_its_point_missing(self) -> None:
+        self.backup("full", day=1)
+        data = self.backup("monday", day=2, on="full") / "disk0.abrd"
+        data.unlink()
+
+        summary = chain_retention.reconcile_repository_points(REPOSITORIES[REPO_ID])
+
+        self.assertEqual(summary["marked_missing"], 1)
+        self.assertEqual(self.statuses(), {"full": "available", "monday": "missing"})
 
     def lost_full(self, *, named: str | None = "gone-full", **extra: object) -> None:
         self.backup(

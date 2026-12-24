@@ -993,21 +993,18 @@ class RepositoryCommands:
                     else "Validating repository storage"
                 ),
             )
-        elif payload.get("host_username"):
-            # The repository check opens, locks and probes a session on the share as both accounts.
-            result = run_with_elapsed_indicator(
-                lambda: deps.context.api_client.post(
-                    "api/v1/repositories", json=payload, timeout=STORAGE_VALIDATION_TIMEOUT_SECONDS
-                ),
-                label="Validating repository storage",
-            )
         elif repo_type == "local" and payload.get("shared") is not False:
             # Sharing the new folder runs smbpasswd and a Samba reload through the shares broker.
             result = deps.context.api_client.post(
                 "api/v1/repositories", json=payload, timeout=DEFAULT_REPOSITORY_TIMEOUT_SECONDS
             )
         else:
-            result = deps.context.api_client.post("api/v1/repositories", json=payload)
+            result = run_with_elapsed_indicator(
+                lambda: deps.context.api_client.post(
+                    "api/v1/repositories", json=payload, timeout=STORAGE_VALIDATION_TIMEOUT_SECONDS
+                ),
+                label="Validating repository storage",
+            )
         deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("type", "TYPE"), ("path", "PATH"), ("status", "STATUS")])
         _print_repository_warnings(result)
         if isinstance(result, dict) and isinstance(result.get("found"), dict):
@@ -1152,7 +1149,10 @@ class RepositoryCommands:
 
     def rescan(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
-        result = deps.context.api_client.post(f"api/v1/repositories/{self._resolve_id(deps, args)}/rescan")
+        path = f"api/v1/repositories/{self._resolve_id(deps, args)}/rescan"
+        result = run_with_elapsed_indicator(
+            lambda: deps.context.api_client.post(path, timeout=REBUILD_TIMEOUT_SECONDS), label="Rescanning repository"
+        )
         deps.context.print_output(result, [("id", "ID"), ("name", "NAME"), ("status", "STATUS"), ("last_scan_at", "LAST SCAN")])
         _print_repository_warnings(result)
         _print_manifest_outcomes(result)

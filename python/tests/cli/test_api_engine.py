@@ -240,7 +240,7 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
                 "description": "Archive tier",
             },
             params=None,
-            timeout=30,
+            timeout=900,
             headers={"X-Client-Type": "cli", "X-ABR-API-Version": "1.0"},
             verify=False,
         )
@@ -482,6 +482,32 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
 
         self.assertEqual(sent["json"]["host_username"], "CORP\\hosts")
         self.assertEqual(sent["timeout"], self.repository_commands.STORAGE_VALIDATION_TIMEOUT_SECONDS)
+
+    @patch("python.cli.api.client.requests.Session.request")
+    def test_repo_add_of_an_smb_share_without_a_host_account_waits_for_the_share_probe(self, request_mock: object) -> None:
+        sent = self._send_smb_repository(request_mock, "add", "--name", "NAS", "--type", "smb", "--address", "//nas/share", "--username", "core")
+
+        self.assertNotIn("host_username", sent["json"])
+        self.assertEqual(sent["timeout"], self.repository_commands.STORAGE_VALIDATION_TIMEOUT_SECONDS)
+
+    @patch("python.cli.api.client.requests.Session.request")
+    def test_repo_rescan_waits_as_long_as_the_server_works(self, request_mock: object) -> None:
+        from python.cli.commands import repository_commands
+        from python.cli.parsing.parser_builder import build_parser
+
+        request_mock.side_effect = [
+            _FakeCliResponse({"items": [{"id": "repo-1", "name": "NAS"}]}),
+            _FakeCliResponse({"id": "repo-1", "name": "NAS", "status": "available", "last_scan_at": "now"}),
+        ]
+        args = build_parser().parse_args(["repo", "rescan", "--name", "NAS"])
+        args.base_url = "http://example.test"
+        args.output = "json"
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(RepositoryCommands().rescan(args), 0)
+
+        self.assertEqual(request_mock.call_args.args, ("POST", "http://example.test/api/v1/repositories/repo-1/rescan"))
+        self.assertEqual(request_mock.call_args.kwargs["timeout"], repository_commands.REBUILD_TIMEOUT_SECONDS)
 
     @patch("python.cli.api.client.requests.Session.request")
     def test_repo_edit_of_an_smb_account_waits_for_the_share_probe(self, request_mock: object) -> None:

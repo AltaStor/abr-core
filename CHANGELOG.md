@@ -376,6 +376,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- abr repo rescan of a repository with a few hundred restore points, or of an SMB repository over a slow link, and
+  abr repo add of an SMB share over a slow link ended after 30 s with "Read timed out" (exit code 1) while the server
+  went on and finished, so what the rescan found was lost and the add looked failed. Both commands now wait as long
+  as the server works and show the time elapsed, and a rescan lists the repository's backups in one run of the disk
+  tool instead of one for each session folder. [doc/AltaStorCLI.md](doc/AltaStorCLI.md) describes it.
 - A backup that held an incremental without its full backup, as abr repo rebuild registers it after the full is
   lost, could not be deleted: abr backup delete answered "Repository/catalog state is inconsistent", with --force
   too, so the fulls the job made since and the repository stayed. Such a backup is now deleted like any other, with

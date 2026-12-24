@@ -103,6 +103,8 @@ def reconcile_repository_points(repository: dict[str, Any], *, only: set[str] | 
     """Compare the restore points of a repository, or only the given ones, with the backups stored there."""
     repository_id = str(repository.get("id") or "")
     listings: dict[str, set[str] | None] = {}
+    whole_listing: dict[str, set[str]] | None = None
+    listed: dict[str, set[str]] = {}
     summary = {"checked": 0, "marked_missing": 0, "marked_chain_broken": 0, "restored": 0, "unreadable": 0}
     points = [
         point
@@ -130,6 +132,13 @@ def reconcile_repository_points(repository: dict[str, Any], *, only: set[str] | 
         absent = False
         unreadable = False
         for abr_path, backup_name in locations:
+            if only is None and whole_listing is None:
+                whole_listing = point_storage.stored_backup_listing(repository)
+            if abr_path not in listed:
+                found = (whole_listing or {}).get(point_storage.listing_key(repository, abr_path))
+                listed[abr_path] = (point_storage._whole_backup_names(repository, abr_path, found) if found else None) or set()
+            if backup_name in listed[abr_path]:
+                continue
             if abr_path not in listings:
                 listings[abr_path] = point_storage._whole_backup_names(repository, abr_path)
             names = listings[abr_path]
