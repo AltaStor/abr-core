@@ -376,6 +376,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- After the server was killed while it uploaded a disk to S3, the restarted server left the unfinished multipart upload
+  in the bucket, where no object listing shows it and the parts are still billed, and the session said its partial
+  output was discarded. A vSphere or Hyper-V backup, a backup copy and a synthetic full now record each disk's name
+  before writing it, the clean-up removes it by that name, which aborts the upload, and a session whose output could
+  not all be removed says where it is.
 - A Backup Administrator could run and delete an inventory-backup job, and a Backup Operator run one, without
   `inventory_backup.open`, and both could stop its run. Starting, stopping, deleting and any other action on an
   inventory-backup job now need that right too, as creating and changing one did.

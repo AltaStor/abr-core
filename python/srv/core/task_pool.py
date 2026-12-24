@@ -150,6 +150,11 @@ def task_in_flight(task_id: str) -> bool:
         return task_id in _IN_FLIGHT
 
 
+def _written_names(known: object, new: list[object]) -> list[str]:
+    names = [str(name) for name in known] if isinstance(known, list) else []
+    return list(dict.fromkeys([*names, *(str(name) for name in new)]))
+
+
 class TaskProcessPool:
     def __init__(
         self,
@@ -424,7 +429,10 @@ class TaskProcessPool:
             log_level = str(update.pop("log_level", "") or ("warn" if warning else "info"))
             if "access_lock" in update:
                 task["access_lock"] = update.pop("access_lock") or None
-            task["result"] = {**(task.get("result") if isinstance(task.get("result"), dict) else {}), **update}
+            result = task.get("result") if isinstance(task.get("result"), dict) else {}
+            if isinstance(update.get("written_backup_names"), list):
+                update["written_backup_names"] = _written_names(result.get("written_backup_names"), update["written_backup_names"])
+            task["result"] = {**result, **update}
             logs = task.get("logs") if isinstance(task.get("logs"), list) else []
             if update.get("message") and log_entry:
                 entry = {

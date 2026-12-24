@@ -252,6 +252,102 @@ class InterruptedTaskReconciliationTests(SweepTestCase):
         self.assertEqual(list_mock.call_args.args[1], "chains/job-1/vm-1/task-d")
         self.assertEqual(remove_mock.call_args.args[1], "chains/job-1/vm-1/task-d")
 
+    @patch("python.srv.services.backup_catalog.remove_disk_tool_backup")
+    @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value={"01-disk.vmdk"})
+    def test_an_s3_disk_whose_upload_was_cut_is_removed_by_the_name_the_session_recorded(self, list_mock, remove_mock) -> None:
+        REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "S3", "type": "s3", "metadata": {"s3": {"bucket": "abr-dev", "prefix": "chains"}}}
+        TASKS["task-u"] = {**_task("task-u", "running"), "result": {"written_backup_names": ["01-disk.vmdk", "02-disk.vmdk", "../x", "a/b", ""]}}
+
+        backup_catalog.fail_interrupted_tasks()
+
+        self.assertEqual(_removed_names(remove_mock), ["01-disk.vmdk", "02-disk.vmdk", "manifest"])
+        self.assertEqual({call.args[1] for call in remove_mock.call_args_list}, {"chains/job-1/vm-1/task-u"})
+        self.assertEqual(TASKS["task-u"]["status"], "failed")
+        self.assertEqual(TASKS["task-u"]["result"]["message"], backup_catalog.INTERRUPTED_DISCARDED)
+
+    @patch("python.srv.services.backup_catalog.remove_disk_tool_backup", side_effect=RuntimeError("upload not aborted"))
+    @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value=set())
+    def test_an_s3_upload_that_could_not_be_removed_is_named_with_its_place(self, list_mock, remove_mock) -> None:
+        REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "S3", "type": "s3", "metadata": {"s3": {"bucket": "abr-dev", "prefix": "chains"}}}
+        TASKS["task-v"] = {**_task("task-v", "running"), "result": {"written_backup_names": ["01-disk.vmdk"]}}
+
+        with self.assertLogs(backup_catalog.logger, "WARNING"):
+            backup_catalog.fail_interrupted_tasks()
+
+        message = (
+            "The server stopped while this task was running, so it was abandoned; some of what it had written could not be "
+            "removed from chains/job-1/vm-1/task-v in bucket abr-dev (see the server log)"
+        )
+        self.assertEqual(TASKS["task-v"]["result"]["message"], message)
+        self.assertIn(message, [entry["message"] for entry in TASKS["task-v"]["logs"]])
+
+    @patch("python.srv.services.backup_catalog.remove_disk_tool_backup")
+    @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value={"01-disk.vmdk"})
+    def test_a_local_session_removes_only_what_the_tool_lists(self, list_mock, remove_mock) -> None:
+        TASKS["task-w"] = {**_task("task-w", "running"), "result": {"written_backup_names": ["01-disk.vmdk", "02-disk.vmdk"]}}
+        self._output_dir("task-w")
+
+        backup_catalog.fail_interrupted_tasks()
+
+        self.assertEqual(_removed_names(remove_mock), ["01-disk.vmdk", "manifest"])
+
+    @patch("python.srv.services.backup_catalog.remove_disk_tool_backup")
+    @patch("python.srv.services.backup_catalog.list_disk_tool_backups", side_effect=RuntimeError("Directory does not exist"))
+    def test_sessions_that_wrote_nothing_keep_the_discarded_message_when_listing_fails(self, list_mock, remove_mock) -> None:
+        TASKS["task-r"] = {**_task("task-r", "running"), "task_type": "restore"}
+        TASKS["task-f"] = {**_task("task-f", "running"), "task_type": "verify"}
+        TASKS["task-n"] = _task("task-n", "running")
+
+        backup_catalog.fail_interrupted_tasks()
+
+        for task_id in ("task-r", "task-f", "task-n"):
+            self.assertEqual(TASKS[task_id]["result"]["message"], backup_catalog.INTERRUPTED_DISCARDED)
+            self.assertFalse(any(entry["level"] == "warn" for entry in TASKS[task_id].get("logs") or []))
+
+    @patch("python.srv.services.backup_catalog.remove_disk_tool_backup")
+    @patch("python.srv.services.backup_catalog.list_disk_tool_backups", side_effect=RuntimeError("offline"))
+    def test_a_local_folder_left_behind_is_named(self, list_mock, remove_mock) -> None:
+        TASKS["task-l"] = _task("task-l", "running")
+        folder = self._output_dir("task-l")
+
+        with self.assertLogs(backup_catalog.logger, "WARNING"):
+            backup_catalog.fail_interrupted_tasks()
+
+        self.assertIn(f"could not be removed from {folder} (see the server log)", TASKS["task-l"]["result"]["message"])
+
+    @patch("python.srv.services.backup_catalog.remove_disk_tool_backup")
+    @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value=set())
+    def test_a_session_with_recorded_disks_reads_being_removed_until_the_sweep_ends(self, list_mock, remove_mock) -> None:
+        REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "S3", "type": "s3", "metadata": {"s3": {"bucket": "abr-dev", "prefix": "chains"}}}
+        TASKS["task-p"] = {**_task("task-p", "running"), "result": {"written_backup_names": ["01-disk.vmdk"]}}
+        seen: list[str] = []
+
+        def _sweep(tasks):
+            seen.append(TASKS["task-p"]["result"]["message"])
+            backup_catalog._sweep_interrupted_tasks(tasks)
+
+        self._sweep_now.side_effect = _sweep
+        backup_catalog.fail_interrupted_tasks()
+
+        self.assertEqual(seen, ["The server stopped while this task was running, so it was abandoned; what it had written is being removed"])
+        self.assertEqual(TASKS["task-p"]["result"]["message"], backup_catalog.INTERRUPTED_DISCARDED)
+
+    @patch("python.srv.services.backup_catalog.release_task_access_lock")
+    @patch("python.srv.services.backup_catalog.remove_disk_tool_backup", side_effect=RuntimeError("offline"))
+    @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value=set())
+    def test_a_failing_outcome_note_does_not_stop_the_sweep(self, list_mock, remove_mock, release_mock) -> None:
+        REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "S3", "type": "s3", "metadata": {"s3": {"bucket": "abr-dev", "prefix": "chains"}}}
+        TASKS["task-x"] = {**_task("task-x", "running"), "result": {"written_backup_names": ["01-disk.vmdk"]}}
+        TASKS["task-y"] = {**_task("task-y", "running"), "result": {"written_backup_names": ["01-disk.vmdk"]}}
+
+        with (
+            patch("python.srv.services.backup_catalog._note_interrupted_outcome", side_effect=RuntimeError("db down")),
+            self.assertLogs(backup_catalog.logger, "WARNING"),
+        ):
+            backup_catalog._sweep_interrupted_tasks([dict(TASKS["task-x"]), dict(TASKS["task-y"])])
+
+        self.assertEqual(release_mock.call_count, 2)
+
     @patch("python.srv.services.backup_catalog.remove_disk_tool_backup", side_effect=RuntimeError("object is locked"))
     @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value={"01-disk.vmdk", "02-disk.vmdk"})
     def test_output_that_cannot_be_removed_still_fails_the_task(self, list_mock, remove_mock) -> None:
@@ -898,7 +994,7 @@ class InterruptedHyperVBackupTests(SweepTestCase):
         self.assertEqual(
             TASKS["hv-h"]["result"]["message"],
             "The server stopped while this task was running, so it was abandoned; some of what it had written could not be "
-            "removed from p/job-1/vm-1/hv-h (see the server log)",
+            "removed from p/job-1/vm-1/hv-h in bucket b (see the server log)",
         )
 
     def test_other_tasks_keep_their_own_sweep(self) -> None:

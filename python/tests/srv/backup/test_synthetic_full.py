@@ -395,6 +395,19 @@ class SyntheticFullRunTests(unittest.TestCase):
         self.assertTrue(result["synthetic_full"])
 
     @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
+    def test_the_disk_name_is_recorded_before_the_merge_writes_it(self, copy_mock) -> None:
+        updates: list[dict[str, object]] = []
+        recorded: list[list[str]] = []
+        copy_mock.side_effect = lambda **kwargs: (
+            recorded.append(next((update["written_backup_names"] for update in reversed(updates) if "written_backup_names" in update), []))
+            or {"raw_data_size": 1024, "stored_data_size": 512, "merged_from": 3}
+        )
+
+        synthetic_full.run_synthetic_full(self._task(), progress_callback=updates.append)
+
+        self.assertEqual(recorded, [["01-disk.vmdk"]])
+
+    @patch("python.srv.services.synthetic_full.copy_disk_tool_chain")
     def test_merge_produces_a_synthetic_full_result(self, copy_mock) -> None:
         copy_mock.return_value = {"raw_data_size": 1024, "stored_data_size": 512, "merged_from": 3}
         updates: list[dict[str, object]] = []

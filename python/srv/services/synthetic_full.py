@@ -567,10 +567,10 @@ def run_synthetic_full(
     logical_total = 0
     stored_total = 0
 
-    def _emit(progress: int, message: str) -> None:
+    def _emit(progress: int, message: str, **extra: Any) -> None:
         if progress_callback is not None:
             progress_callback(
-                {"progress": max(0, min(100, progress)), "message": message, "backup_root": str(task_root)}
+                {"progress": max(0, min(100, progress)), "message": message, "backup_root": str(task_root), **extra}
             )
 
     target_name = str(repository.get("name") or repository_id)
@@ -604,7 +604,7 @@ def run_synthetic_full(
             base = int(position * 100 / total)
             span = max(int(100 / total), 1)
             disk = merged_disk(position, total, template)
-            _emit(base, f"Merging {disk}")
+            _emit(base, f"Merging {disk}", written_backup_names=[*written_names, backup_name])
             in_flight = backup_name
 
             def _on_progress(percent: int, _block: int, base=base, span=span, disk=disk) -> None:

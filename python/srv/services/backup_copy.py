@@ -802,7 +802,7 @@ def _copy_once(
             backup_name = str(merge["template"].get("abr_backup_name") or "")
             base = int(position * 100 / total)
             span = max(int(100 / total), 1)
-            emit(base, f"Copying disk {position + 1}/{total}")
+            emit(base, f"Copying disk {position + 1}/{total}", written_backup_names=[*written, backup_name])
             in_flight = backup_name
 
             def _on_progress(percent: int, _block: int, base=base, span=span, position=position) -> None:

@@ -1055,6 +1055,21 @@ class CopiedDiskSetTests(_Catalog):
         self.assertEqual([disk["abr_backup_name"] for disk in result["disks"]], ["disk-0.vmdk"])
         self.assertEqual([call.kwargs["source_names"] for call in self.copied.call_args_list], [["f1/disk-0.vmdk", "i1/disk-0.vmdk"]])
 
+    def test_each_disk_name_is_recorded_before_its_copy_starts(self) -> None:
+        self._point("f1", "ActiveFull", **self._disks("f1", "disk-0.vmdk", "disk-1.vmdk", full=("disk-0.vmdk", "disk-1.vmdk")))
+        updates: list[dict] = []
+        recorded: list[list[str]] = []
+        self.copied.side_effect = lambda **kwargs: (
+            recorded.append(next((update["written_backup_names"] for update in reversed(updates) if "written_backup_names" in update), []))
+            or {"raw_data_size": 10, "stored_data_size": 4, "merged_from": 1}
+        )
+        self.copy = self._copy_job(retry_count=0)
+        task = backup_copy.create_copy_sessions(JOBS[self.copy["id"]], trigger="manual", include_idle=True)[0]
+
+        backup_copy.run_backup_copy(task, progress_callback=updates.append)
+
+        self.assertEqual(recorded, [["disk-0.vmdk"], ["disk-0.vmdk", "disk-1.vmdk"]])
+
     def test_a_disk_added_within_the_chain_is_copied_from_its_own_full(self) -> None:
         self._point("f1", "ActiveFull", **self._disks("f1", "disk-0.vmdk", full=("disk-0.vmdk",)))
         self._point("i1", "Incremental", **self._disks("i1", "disk-0.vmdk", "disk-1.vmdk", full=("disk-1.vmdk",)))
