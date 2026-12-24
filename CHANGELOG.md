@@ -376,6 +376,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Hyper-V: the reference point records of a VM deleted in Hyper-V were never dropped. After every deletion of a
+  Hyper-V job or backup, every inventory rescan and every server start the server looked for the VM on every node
+  again and logged a warning. When every node answers that the VM is not there, its records are now dropped; a
+  node that does not answer keeps them as before. [doc/HyperVBackup.md](doc/HyperVBackup.md) describes it.
 - abr repo add --type nfs added a repository that no backup could go into: repo verify answered success, even for
   an export that does not exist, and every backup failed at once with a message about a folder of the server itself.
   The type is no longer offered: repo add --type nfs and the API refuse it and say to mount the export on the server

@@ -284,6 +284,9 @@ inventory, and when the server starts. The first start of this version
 records the reference points that the existing restore points name, so those
 that earlier versions left go too. A reference point that another server or
 another product made is never touched, since the catalog does not name it.
+When every node of the inventory answers and none has the VM any more, its
+records are dropped, since its reference points went with it; while a node
+does not answer, they are kept for the next sweep.
 
 When the host loses its repository while a disk is written (an SMB share during
 a network outage, a file server failover or a Samba restart; an S3 storage that
