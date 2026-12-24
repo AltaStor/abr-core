@@ -376,6 +376,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A Proxmox VE backup that waited for the node's backup lock, held by another vzdump task such as a PVE backup job,
+  showed only "Started vzdump task" at 15 % until it got the lock, up to 55 minutes. The session now says that it
+  waits, names the vzdump task that holds the lock and when it gives up, and says how long it waited once it goes on.
+  [doc/ProxmoxBackup.md](doc/ProxmoxBackup.md) describes it.
 - `abr inventory edit --password` of a Proxmox VE inventory could lose the inventory's access and say it was "left as it
   was": when the API of the node at the inventory's address stopped during the setup, another node's answer passed for
   the cluster's, the API token was replaced, and the new one was dropped. The token is now replaced only once that node

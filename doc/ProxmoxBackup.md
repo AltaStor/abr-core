@@ -249,8 +249,14 @@ session that was being stopped when the server ended ends its task then.
 A backup waits for the node's lock at most `ALTASTOR_PVE_RUN_FILE_MINUTES` less 5 minutes, 55 minutes by default. A
 PVE backup job, for example a nightly one to Proxmox Backup Server, holds the lock for all its VMs on the node, and so
 does a backup of another backup server. Past that time vzdump gives up, before its run file expires, and the session
-fails and names the vzdump task that held the lock; the job's retries back the VM up later. ABR backups and PVE backup
-jobs of the same nodes are best scheduled apart.
+fails and names the vzdump task that held the lock; the job's retries back the VM up later. While it waits, the
+session says so: "vzdump of VM 103 waits for the backup lock of node pve-02, which vzdump task <UPID> of root@pam
+holds: Proxmox VE allows one VM backup at a time on a node. It goes on once that backup has ended, and gives up after 55
+minutes", with "another backup" in place of the task when the node's tasks cannot be listed or none of them is found.
+Once it has the lock, the session says how long it waited ("got the backup lock of node pve-02 after 3 min and goes
+on"). A session followed again after a restart says the same while its task still waits, counting from the task's start,
+and nothing of a wait that was over before the restart. ABR backups and PVE backup jobs of the same nodes are best
+scheduled apart.
 
 A backup is of the whole VM, with the disks [What a backup takes](#what-a-backup-takes) lists; disk-level backups are
 refused.

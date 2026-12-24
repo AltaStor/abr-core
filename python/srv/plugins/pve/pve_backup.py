@@ -1110,6 +1110,8 @@ PROVIDER_STOP_SECONDS = 300.0
 FREEZE_STOP_SECONDS = 3900.0
 
 _GLOBAL_LOCK_WAIT = "trying to get global lock - waiting"
+_GLOBAL_LOCK_GOT = "got global lock"
+_LOCK_LINES = 20
 # What vzdump says when it waited for its lock per node until lockwait ran out.
 _LOCK_TIMEOUT = "can't acquire lock '/var/run/vzdump.lock'"
 # vzdump gives up waiting for its lock this long before the run file expires.
@@ -1390,6 +1392,35 @@ def lock_holders(api: Any, node: str, upid: str) -> list[str]:
     return holders
 
 
+def lock_holders_or_none(api: Any, node: str, upid: str) -> list[str]:
+    try:
+        return lock_holders(api, node, upid)
+    except PveApiError as exc:
+        logger.warning("Could not list the vzdump tasks of node %s: %s", node, exc)
+        return []
+
+
+def lock_wait_message(vmid: str, node: str, holders: list[str]) -> str:
+    held = f"vzdump task {', '.join(holders)}" if holders else "another backup"
+    return (
+        f"vzdump of VM {vmid} waits for the backup lock of node {node}, which {held} holds: Proxmox VE allows one VM "
+        f"backup at a time on a node. It goes on once that backup has ended, and gives up after {lock_wait_minutes()} "
+        "minutes"
+    )
+
+
+def _task_started_at(upid: str) -> float:
+    try:
+        return float(Upid.parse(upid).starttime)
+    except ValueError:
+        return time.time()
+
+
+def lock_got_message(vmid: str, node: str, waited_seconds: float) -> str:
+    waited = f"{int(waited_seconds)} s" if waited_seconds < 120 else f"{int(waited_seconds // 60)} min"
+    return f"vzdump of VM {vmid} got the backup lock of node {node} after {waited} and goes on"
+
+
 def lock_timeout_message(vmid: str, node: str, holders: list[str]) -> str:
     held = f"vzdump task {', '.join(holders)}" if holders else "another backup"
     return (
@@ -1666,8 +1697,32 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                 # A task followed again after a restart has started on the VM: its early lines are behind.
                 task_stop.started = log_start > 0
 
+                lock_wait: dict[str, float] = {}
+
+                def lock_line(text: str) -> None:
+                    if _GLOBAL_LOCK_WAIT in text and "since" not in lock_wait:
+                        lock_wait["since"] = _task_started_at(upid) if resumed else time.time()
+                        holders = lock_holders_or_none(cluster.api, node, upid)
+                        emit("prepare", 15, lock_wait_message(vmid, node, holders))
+                    elif _GLOBAL_LOCK_GOT in text and "since" in lock_wait and "got" not in lock_wait:
+                        lock_wait["got"] = time.time()
+                        waited = max(0.0, lock_wait["got"] - lock_wait["since"])
+                        emit("prepare", 15, lock_got_message(vmid, node, waited))
+
+                if resumed:
+                    try:
+                        early = cluster.api.task_log(upid, 0, limit=_LOCK_LINES)
+                    except PveApiError as exc:
+                        logger.warning("Could not read the start of vzdump task %s again: %s", upid, exc)
+                        early = []
+                    if any(_GLOBAL_LOCK_GOT in line for line in early):
+                        lock_wait.update(since=0.0, got=0.0)
+                    elif any(_GLOBAL_LOCK_WAIT in line for line in early):
+                        lock_line(_GLOBAL_LOCK_WAIT)
+
                 def on_line(text: str) -> None:
                     task_stop.line(text)
+                    lock_line(text)
                     before = dict(quiesce)
                     freeze_failed = quiesce_line(quiesce, text)
                     if text.startswith(("ERROR:", "TASK ERROR:")) and not freeze_failed:
@@ -1847,12 +1902,7 @@ def _register(
             raise TaskStopRequested("Session stop requested")
         message = _failure(vmid, node, status, result, errors)
         if _LOCK_TIMEOUT in message:
-            try:
-                holders = lock_holders(cluster.api, node, upid)
-            except PveApiError as exc:
-                logger.warning("Could not list the vzdump tasks of node %s: %s", node, exc)
-                holders = []
-            raise PveBackupError(lock_timeout_message(vmid, node, holders))
+            raise PveBackupError(lock_timeout_message(vmid, node, lock_holders_or_none(cluster.api, node, upid)))
         message = lost_share_message(node, share, message) or lost_s3_message(node, repository, message) or message
         # In lock mode a refused share often shows only as a mount or write error: find the cause as the host.
         problem = session_lock.host_access_problem(repository, task_root)

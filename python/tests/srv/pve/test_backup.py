@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import re
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1372,6 +1373,102 @@ class SessionTests(unittest.TestCase):
             "root@pam held, and gave up: Proxmox VE allows one VM backup at a time on a node",
             str(raised.exception),
         )
+
+    def lock_wait_cluster(self) -> FakeCluster:
+        cluster = FakeCluster(self.full_result())
+        cluster.log = [
+            "INFO: starting new backup job: vzdump 9002",
+            "INFO: trying to get global lock - waiting...",
+            "INFO: got global lock",
+            "INFO: drive-scsi0: 100%",
+        ]
+        return cluster
+
+    def test_a_backup_waiting_for_the_nodes_lock_says_whose_backup_holds_it_and_when_it_goes_on(self):
+        cluster = self.lock_wait_cluster()
+        job = "UPID:node1:0000AA01:01C9F3E0:691F0A00:vzdump::root@pam:"
+        cluster.tasks = [{"upid": job, "status": "RUNNING"}]
+        self.run_session(cluster)
+        messages = self.messages()
+        self.assertIn(
+            f"vzdump of VM 9002 waits for the backup lock of node node1, which vzdump task {job} of root@pam holds: "
+            "Proxmox VE allows one VM backup at a time on a node. It goes on once that backup has ended, and gives up "
+            "after 55 minutes",
+            messages,
+        )
+        self.assertRegex(messages, r"vzdump of VM 9002 got the backup lock of node node1 after \d+ s and goes on")
+        self.assertLess(messages.index("waits for the backup lock"), messages.index("got the backup lock"))
+        self.assertEqual(messages.count("waits for the backup lock"), 1)
+
+    def test_a_backup_that_got_the_lock_at_once_says_nothing_of_it(self):
+        cluster = FakeCluster(self.full_result())
+        cluster.log = ["INFO: starting new backup job: vzdump 9002", "INFO: got global lock", "INFO: drive-scsi0: 100%"]
+        self.run_session(cluster)
+        self.assertNotIn("backup lock", self.messages())
+        self.assertNotIn({"typefilter": "vzdump", "source": "active"}, cluster.task_queries)
+
+    def test_a_backup_waiting_for_the_lock_of_a_node_whose_tasks_cannot_be_listed_names_another_backup(self):
+        cluster = self.lock_wait_cluster()
+        listed = cluster.api.tasks
+
+        def tasks(node, **filters):
+            if "vmid" not in filters:
+                raise PveApiError("Permission check failed", status=403, path="/nodes/node1/tasks")
+            return listed(node, **filters)
+
+        cluster.api.tasks = tasks
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING") as logged:
+            self.run_session(cluster)
+        self.assertIn("which another backup holds", self.messages())
+        self.assertIn("Could not list the vzdump tasks of node node1", "\n".join(logged.output))
+
+    def test_a_backup_followed_again_tells_only_a_lock_wait_that_still_runs(self):
+        waiting = ["INFO: starting new backup job: vzdump 9002", "INFO: trying to get global lock - waiting..."]
+        over = [*waiting, "INFO: got global lock", "INFO: Starting Backup of VM 9002 (qemu)"]
+        for early, log_lines, waits in (
+            (waiting, 0, True),
+            (waiting, 2, True),
+            (over, 0, False),
+            (over, 4, False),
+            (["INFO: starting new backup job: vzdump 9002"], 0, False),
+        ):
+            with self.subTest(early=early, log_lines=log_lines):
+                self.progress.clear()
+                cluster = FakeCluster(self.full_result())
+                cluster.log = [*over[log_lines:], "INFO: drive-scsi0: 100%"] if waits or early is over else []
+                cluster.task_logs[UPID] = early
+                cluster.shell_.files[RESULT_FILE] = json.dumps(cluster.result).encode()
+                run = {"upid": UPID, "node": "node1", "vmid": "9002", "run_id": "task-1", "log_lines": log_lines}
+                with patch.object(pve_backup, "_task_started_at", side_effect=lambda upid: time.time() - 75):
+                    self.run_session(cluster, result={"pve_run": run})
+                messages = self.messages()
+                self.assertEqual(messages.count("waits for the backup lock"), int(waits))
+                if waits:
+                    self.assertIn("vzdump of VM 9002 got the backup lock of node node1 after 75 s and goes on", messages)
+                else:
+                    self.assertNotIn("got the backup lock", messages)
+
+    def test_a_backup_followed_again_whose_log_cannot_be_read_tells_the_wait_from_the_lines_it_follows(self):
+        cluster = self.lock_wait_cluster()
+        cluster.shell_.files[RESULT_FILE] = json.dumps(cluster.result).encode()
+
+        def task_log(upid, start=0, limit=None):
+            raise PveApiError("Connection refused", status=595, path="/nodes/node1/tasks")
+
+        cluster.api.task_log = task_log
+        run = {"upid": UPID, "node": "node1", "vmid": "9002", "run_id": "task-1", "log_lines": 0}
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING") as logged:
+            self.run_session(cluster, result={"pve_run": run})
+        self.assertIn("Could not read the start of vzdump task", "\n".join(logged.output))
+        self.assertIn("waits for the backup lock", self.messages())
+
+    def test_the_wait_for_the_lock_is_told_in_seconds_and_then_in_minutes(self):
+        for seconds, said in ((0, "0 s"), (119.9, "119 s"), (120, "2 min"), (3599, "59 min")):
+            with self.subTest(seconds=seconds):
+                self.assertEqual(
+                    pve_backup.lock_got_message("9002", "node1", seconds),
+                    f"vzdump of VM 9002 got the backup lock of node node1 after {said} and goes on",
+                )
 
     def test_the_lock_is_held_by_the_other_running_vzdump_tasks_of_the_node(self):
         job = "UPID:node1:0000AA01:01C9F3E0:691F0A00:vzdump::root@pam:"
