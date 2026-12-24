@@ -31,6 +31,7 @@ from python.srv.core.utils import utc_now
 from python.srv.services.backup_mode import (
     object_lock_expiry,
     object_lock_generation_plan,
+    starts_disk_chain,
 )
 from python.srv.services.share_mount import unmounted_share_message
 
@@ -195,18 +196,6 @@ def merged_disk(position: int, total: int, template: dict[str, Any]) -> str:
 def disks_of_newest(points: list[dict[str, Any]], merges: list[dict[str, Any]]) -> list[dict[str, Any]]:
     order = {_disk_identity(disk, position): position for position, disk in enumerate(_artifact_disks(points[-1]))}
     return sorted((merge for merge in merges if merge["identity"] in order), key=lambda merge: order[merge["identity"]])
-
-
-def starts_disk_chain(disk: dict[str, Any]) -> bool:
-    """A disk backup that holds the whole disk, from which that disk's chain starts.
-
-    One session can hold a full backup of one disk among incrementals of the others: vCenter backs up a disk added
-    or resized since the previous backup in full, and Proxmox VE gives the TPM state a new dirty bitmap every time,
-    and any disk whose bitmap a restart or migration lost.
-    An entry without a store mode, from an older manifest, continues the chain as before.
-    """
-    mode = str(disk.get("store_mode") or "").strip().lower()
-    return mode.startswith("full") or mode == "synthetic-full"
 
 
 def build_disk_merges(points: list[dict[str, Any]]) -> list[dict[str, Any]]:

@@ -576,7 +576,7 @@ def load_backups() -> dict[str, dict[str, Any]]:
     return _load_with_encryption_keys(db, "backups", "restore points")
 
 
-BACKUP_DROPPABLE_FIELDS = ("manifest_pending", "manifest_error")
+BACKUP_DROPPABLE_FIELDS = ("manifest_pending", "manifest_error", "missing_ancestor_id")
 
 
 def persist_backup(record: dict[str, Any]) -> None:

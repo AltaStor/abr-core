@@ -376,6 +376,12 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- abr repo rescan set an incremental whose full backup is lost, which abr repo rebuild had registered as
+  chain_broken, back to available. A vSphere restore of it then ended successfully with empty disks, and the job's
+  next run built an incremental on it. The rescan now leaves such a point chain_broken until the point it builds on
+  is back, a vSphere restore refuses a disk whose chain holds no full backup before it creates the VM, as the
+  file-level, Hyper-V and Proxmox VE restores do, and the job's next run takes a full.
+  [doc/AltaStorCLI.md](doc/AltaStorCLI.md) describes it.
 - abr repo remove, repo edit and repo add --force of an SMB repository the server mounts itself were refused now
   and then with "is in use, so it is not unmounted" though nothing used the share: over a slow link MongoDB's
   diagnostics read the mounted share at that moment, and the unmount was tried only once. A busy unmount is now

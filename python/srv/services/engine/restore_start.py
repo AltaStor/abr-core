@@ -272,6 +272,8 @@ def _unavailable_reason(point: dict[str, Any]) -> str:
         if corruption.get("foreign_files"):
             return f"{found} found the files of another backup in its place"
         return f"{found} found its data damaged"
+    if status == POINT_CHAIN_BROKEN and not point.get("missing_ancestor_id"):
+        return "it is an incremental whose full backup is not in the repository"
     if status == POINT_CHAIN_BROKEN:
         return f"it builds on restore point {point.get('missing_ancestor_id')}, whose data is missing from the repository"
     if status == POINT_DELETING:
@@ -308,6 +310,9 @@ def ensure_restore_point_available(point: dict[str, Any]) -> None:
             "restore an earlier point"
         )
         if missing_ancestor
+        else "Restore point is not available for restore: it is an incremental whose full backup is not in the "
+        "repository. Restore another point"
+        if point.get("status") == POINT_CHAIN_BROKEN
         else chain_deletion._deleting_point_message(point)
         if point.get("status") == POINT_DELETING
         else deleted_backups.restore_refusal(point)
