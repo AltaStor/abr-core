@@ -519,6 +519,7 @@ class JobCommands:
                 "Start a job manually.\n\n"
                 "--full reads the whole VM again. --synthetic builds the same full backup by merging\n"
                 "the chain already in the repository, so the VM is never touched.\n\n"
+                "Starting an inventory-backup job also needs inventory_backup.open.\n\n"
                 "Examples:\n"
                 '  abr job start --name "Job-SQL-Server"\n'
                 '  abr job start --name "Job-SQL-Server" --full\n'
@@ -598,7 +599,8 @@ class JobCommands:
                 '  abr job delete --name "Job-SQL-Server"\n'
                 "  abr job delete --id <job-id> --yes\n"
                 '  abr job delete --name "Replica-SQL" --delete-replica\n\n'
-                "Deleting a replication job keeps its replica VM on the target unless --delete-replica is given."
+                "Deleting a replication job keeps its replica VM on the target unless --delete-replica is given. Deleting an "
+                "inventory-backup job also needs inventory_backup.open."
             ),
             formatter_class=CompactHelpFormatter,
         )

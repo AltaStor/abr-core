@@ -3,11 +3,15 @@
 
 from __future__ import annotations
 
-from fastapi import Body, Query
+from fastapi import Body, Depends, Query
 
+from python.srv.core.mongo_db_wrapper import TASKS
+from python.srv.services import rbac
 from python.srv.services.engine import constants, session_records
+from python.srv.services.inventory_backup import job_settings as inventory_backup_settings
 
 from ._routing import build_router, register
+from .auth_guard import require_session
 from .schemas import (
     SessionDTO,
     SessionList,
@@ -86,8 +90,13 @@ def get_session_log(session_id: str) -> SessionLogDTO:
 
 
 def stop_session(
-    session_id: str, payload: StopSessionRequest = Body(default_factory=StopSessionRequest)
+    session_id: str,
+    payload: StopSessionRequest = Body(default_factory=StopSessionRequest),
+    session: dict = Depends(require_session),
 ) -> StopSessionResult:
+    task = TASKS.get(session_id)
+    if isinstance(task, dict) and inventory_backup_settings.is_inventory_backup_task(task):
+        rbac.require(session, "inventory_backup.open")
     return session_records.stop_session(session_id, force=bool(unset_excluded(payload).get("force", False)))
 
 

@@ -98,12 +98,17 @@ def patch_job(
 ) -> JobDTO:
     """Changing a config-backup job needs system.export as well: it writes the whole catalog under its password.
     Changing an inventory-backup job needs inventory_backup.open as well: its backups hold a cluster's keys."""
-    job = job_records.resolve_job(record_id=job_id)
+    job = _inventory_backup_right(session, job_id)
     if config_backups.is_config_backup_job(job):
         rbac.require(session, "system.export")
+    return job_admin.edit_job_record(job_id, unset_excluded(payload))
+
+
+def _inventory_backup_right(session: dict, job_id: str) -> dict:
+    job = job_records.resolve_job(record_id=job_id)
     if inventory_backup_settings.is_inventory_backup_job(job):
         rbac.require(session, "inventory_backup.open")
-    return job_admin.edit_job_record(job_id, unset_excluded(payload))
+    return job
 
 
 def delete_job(
@@ -115,11 +120,18 @@ def delete_job(
             "the replica is powered on or the target cannot be reached; without it the replica VM is kept"
         ),
     ),
+    session: dict = Depends(require_session),
 ) -> JobDeletedResult:
+    _inventory_backup_right(session, job_id)
     return job_admin.delete_job_record(job_id, delete_replica=delete_replica)
 
 
-def start_job(job_id: str, payload: StartJobRequest = Body(default_factory=StartJobRequest)) -> JobStartResult:
+def start_job(
+    job_id: str,
+    payload: StartJobRequest = Body(default_factory=StartJobRequest),
+    session: dict = Depends(require_session),
+) -> JobStartResult:
+    _inventory_backup_right(session, job_id)
     body = unset_excluded(payload)
     return job_start.start_job_record(
         job_id,
@@ -129,16 +141,24 @@ def start_job(job_id: str, payload: StartJobRequest = Body(default_factory=Start
     )
 
 
-def run_retention(job_id: str, payload: RunRetentionRequest = Body(default_factory=RunRetentionRequest)) -> RetentionRunResult:
+def run_retention(
+    job_id: str,
+    payload: RunRetentionRequest = Body(default_factory=RunRetentionRequest),
+    session: dict = Depends(require_session),
+) -> RetentionRunResult:
+    _inventory_backup_right(session, job_id)
     body = unset_excluded(payload)
     return chain_retention.run_job_retention(job_id, dry_run=bool(body.get("dry_run", False)))
 
 
 def add_job_keys(
-    job_id: str, payload: AddEncryptionKeysRequest = Body(default_factory=AddEncryptionKeysRequest)
+    job_id: str,
+    payload: AddEncryptionKeysRequest = Body(default_factory=AddEncryptionKeysRequest),
+    session: dict = Depends(require_session),
 ) -> AddEncryptionKeysResult:
     """Try keys on the encrypted restore points of a job that have none, as after a rebuild of the catalog, and keep
     each key with the points it opens."""
+    _inventory_backup_right(session, job_id)
     return backup_keys.add_job_keys(job_id, unset_excluded(payload))
 
 

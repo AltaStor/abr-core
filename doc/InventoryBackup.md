@@ -80,7 +80,7 @@ keeps the password and recovery key it was made with.
 | Right | What it allows |
 | --- | --- |
 | `inventory_backup.view` | List the backups and read their envelopes |
-| `inventory_backup.open` | Open a backup: verify it, list its files, download them, compare two backups, read a restore guide; create or change an inventory-backup job |
+| `inventory_backup.open` | Open a backup: verify it, list its files, download them, compare two backups, read a restore guide; create, change, run, stop or delete an inventory-backup job |
 
 Only the Administrator holds them among the built-in roles. A backup holds the cluster's keys, so `inventory_backup.open`
 is as strong as root on the cluster: give it as you would root's password.

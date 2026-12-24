@@ -376,6 +376,9 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A Backup Administrator could run and delete an inventory-backup job, and a Backup Operator run one, without
+  `inventory_backup.open`, and both could stop its run. Starting, stopping, deleting and any other action on an
+  inventory-backup job now need that right too, as creating and changing one did.
 - `abr backup verify` and `abr repo verify` answered "valid" for a restore point whose manifest.abrm in the
   repository was damaged: the restore of it failed, and a value changed in it, such as the memory size, went into the
   restored VM. Both verifies now read the manifest of every point they check and compare it with the catalog's copy;

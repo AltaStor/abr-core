@@ -141,7 +141,7 @@ FUNCTIONS: tuple[Function, ...] = (
     _f(
         "inventory_backup.open",
         "Open inventory backups, which hold a cluster's keys: verify them, list, download and compare their files; "
-        "create and change inventory-backup jobs",
+        "create, change, run and delete inventory-backup jobs",
         ADMINISTER,
     ),
     _f("session.view", "List and view sessions and their logs", READ),
