@@ -376,6 +376,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- abr repo add --type nfs added a repository that no backup could go into: repo verify answered success, even for
+  an export that does not exist, and every backup failed at once with a message about a folder of the server itself.
+  The type is no longer offered: repo add --type nfs and the API refuse it and say to mount the export on the server
+  and add its folder as a local repository. [doc/AltaStorCLI.md](doc/AltaStorCLI.md) describes it.
 - abr repo rescan of a repository with a few hundred restore points, or of an SMB repository over a slow link, and
   abr repo add of an SMB share over a slow link ended after 30 s with "Read timed out" (exit code 1) while the server
   went on and finished, so what the rescan found was lost and the add looked failed. Both commands now wait as long

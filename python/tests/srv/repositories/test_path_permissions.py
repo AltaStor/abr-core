@@ -383,14 +383,6 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         self.assertEqual(result["status"], "error")
         self.assertIn("Mount the share with dir_mode=0750", result["message"])
 
-    def test_a_remote_repository_carries_no_local_permission_probe(self) -> None:
-        record = repository_admin.create_repository_record(
-            {"name": "Remote", "type": "nfs", "address": "fileserver:/export/backups"}
-        )
-
-        self.assertIsNone(record["storage"]["permissions"])
-        self.assertEqual(record["warnings"], [])
-
     def test_a_path_that_disappears_after_registration_does_not_break_listing(self) -> None:
         path = self._dir("vanishes", 0o750)
         self._add("Vanishes", path)

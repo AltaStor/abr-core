@@ -1346,9 +1346,9 @@ REPOSITORY_PATH = (
     "/run/altastor-backup-mounts/<repository id> (metadata.managed_mount is then true; address or server and share, "
     "username and password are needed); give it only for a share mounted by hand, as the folder it is mounted at"
 )
-REPOSITORY_ADDRESS = "smb: the share as //server/share or \\\\server\\share, optionally with a folder in it. nfs: host:/export"
-REPOSITORY_SERVER = "smb or nfs: the server of the share or export, instead of address"
-REPOSITORY_SHARE = "smb: the share (and a folder in it); nfs: the export, instead of address"
+REPOSITORY_ADDRESS = "smb: the share as //server/share or \\\\server\\share, optionally with a folder in it"
+REPOSITORY_SERVER = "smb: the server of the share, instead of address"
+REPOSITORY_SHARE = "smb: the share (and a folder in it), instead of address"
 REPOSITORY_USERNAME = (
     "smb: the account the share is opened with, user or DOMAIN\\user; required when this server mounts the share (no path)"
 )

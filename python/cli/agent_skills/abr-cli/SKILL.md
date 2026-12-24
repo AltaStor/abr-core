@@ -15,7 +15,7 @@ server allows only what that user's role allows.
 
 - **Inventory**: a hypervisor connection (vCenter or ESXi, a Hyper-V host or cluster, a Proxmox VE cluster) and the
   VMs found in it.
-- **Repository**: where backups are kept: a local folder, SMB, NFS or S3, with or without Object Lock (immutability).
+- **Repository**: where backups are kept: a local folder (an NFS export mounted on the server too), SMB or S3, with or without Object Lock (immutability).
 - **Job**: which VMs of one inventory to back up, when (schedules), how long to keep them (retention, GFS) and where
   (a repository). Types: backup, backup-copy, replication, config-backup, inventory-backup.
 - **Run**: one start of a job, by a schedule or by hand. It has one session for each VM.

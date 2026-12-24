@@ -39,7 +39,7 @@ from python.srv.services.engine import (
     repository_records,
     s3_probes,
 )
-from python.srv.services.engine.constants import REPO_TYPES
+from python.srv.services.engine.constants import NFS_UNSUPPORTED, REPO_TYPES
 from python.srv.services.engine.repository_records import REPOSITORY_TEXT_FIELDS
 from python.srv.services.share_mount import mount_if_managed
 
@@ -111,7 +111,8 @@ def create_repository_record(
     common._ensure_ascii_name(name, field="Repository name", code="invalid_repository")
     common._validate_text_fields(payload, REPOSITORY_TEXT_FIELDS, code="invalid_repository")
     common._ensure_description_text(common._description_value(payload), field="Repository description", code="invalid_repository")
-    common._ensure(repo_type in REPO_TYPES, 422, "invalid_repository", "Repository type must be one of: local, nfs, smb, s3", repo_type=repo_type)
+    common._ensure(repo_type != "nfs", 422, "invalid_repository", NFS_UNSUPPORTED, repo_type=repo_type)
+    common._ensure(repo_type in REPO_TYPES, 422, "invalid_repository", "Repository type must be one of: local, smb, s3", repo_type=repo_type)
     s3_config: dict[str, Any] | None = None
     if repo_type == "smb" and address and (not server or not share):
         parsed_server, parsed_share = repository_records._split_repository_address(repo_type, address)

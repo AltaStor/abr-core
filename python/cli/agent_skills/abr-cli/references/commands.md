@@ -141,7 +141,7 @@ Newest first. `total` is how many sessions match; `items[]`, one per session:
 
 `items[]`, one per repository:
 
-- `name`, `id`, `type` (local, smb, nfs, s3), `location`, `default`.
+- `name`, `id`, `type` (local, smb, s3), `location`, `default`.
 - `status` (available, unavailable) and `warnings`.
 - `capacity_bytes`, `used_bytes`, `free_bytes` of the storage under it.
 - `backup_chain_count`, `restore_point_count`, `jobs_count`.

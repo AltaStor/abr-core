@@ -46,12 +46,18 @@ SHARE_COLUMNS = [
 ]
 
 
+def _repository_type(value: str) -> str:
+    if value.strip().lower() == "nfs":
+        raise argparse.ArgumentTypeError(
+            "NFS repositories are not supported: mount the export on this server and add its folder as a local "
+            "repository with --type local --path <mount point>"
+        )
+    return value
+
+
 def _parse_remote_address(repo_type: str, address: str | None) -> dict[str, str]:
     if not address:
         return {}
-    if repo_type == "nfs" and ":" in address:
-        server, share = address.split(":", 1)
-        return {"server": server, "share": share}
     if repo_type == "smb":
         cleaned = address.replace("\\", "/").lstrip("/")
         parts = cleaned.split("/", 1)
@@ -480,15 +486,15 @@ class RepositoryCommands:
             formatter_class=CompactHelpFormatter,
         )
         add.add_argument("--name", required=True, help="Repository name")
-        add.add_argument("--type", required=True, choices=("local", "nfs", "smb", "s3"), help="Repository type")
+        add.add_argument("--type", required=True, type=_repository_type, choices=("local", "smb", "s3"), help="Repository type")
         add.add_argument(
             "--path",
             help="Folder of a local repository, or the folder an SMB repository's share is mounted at by hand "
             "(without it, this server mounts the share itself)",
         )
-        add.add_argument("--address", help="NFS host:/export, or the share of an SMB repository: \\\\server\\share")
-        add.add_argument("--server", help="Remote repository server, or the server of an SMB repository's share")
-        add.add_argument("--share", help="Remote repository share/export, or an SMB repository's share (and folder)")
+        add.add_argument("--address", help="The share of an SMB repository: \\\\server\\share")
+        add.add_argument("--server", help="The server of an SMB repository's share")
+        add.add_argument("--share", help="An SMB repository's share (and folder)")
         add.add_argument(
             "--username",
             help="Repository username; for an SMB repository, the account this server mounts its share with, which "
