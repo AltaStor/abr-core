@@ -376,6 +376,15 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- `abr inventory edit --password` of a Proxmox VE inventory could lose the inventory's access and say it was "left as it
+  was": when the API of the node at the inventory's address stopped during the setup, another node's answer passed for
+  the cluster's, the API token was replaced, and the new one was dropped. The token is now replaced only once that node
+  answers itself, and when the check of the new token still fails, the edit fails and the inventory keeps the new token,
+  shown as unavailable with the reason.
+- Proxmox VE's `pveproxy`, the API and web console of a node, could stay down after AltaStor installed its package there,
+  when the reload of Proxmox VE's services met another one, as from logrotate, and later backups failed with "Connection
+  refused" alone. The node helper (abr-pve-backup 1.0.28) starts the services again that ended so, the session says so,
+  and an error of a node whose API service has stopped names it and the command that starts it.
 - An inventory rescan that ran while `abr inventory edit` saved a wrong password set the inventory back to available
   and cleared the reason at its end. A rescan, the first scan after `abr inventory add` and `abr inventory test` now
   keep their result only while the connection settings are the ones they used; a rescan whose settings were changed

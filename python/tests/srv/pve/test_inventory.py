@@ -12,7 +12,7 @@ from python.srv.core.mongo_db_wrapper import HYPERVISORS, RESOURCES_BY_HV
 from python.srv.plugins import build_hypervisor_plugin
 from python.srv.plugins.pve import inventory as pve_inventory
 from python.srv.plugins.pve.pve import PveError, PveNode
-from python.srv.plugins.pve.pve_api import PveAuthError, PveUnreachableError
+from python.srv.plugins.pve.pve_api import PveApiError, PveAuthError, PveUnreachableError
 from python.srv.plugins.pve.node_helper import AptError
 from python.srv.plugins.pve.setup import PveSetupError, install_failure
 from python.srv.plugins.pve.ssh import (
@@ -312,6 +312,36 @@ class RegistrationTests(unittest.TestCase):
                 )
                 self.assertEqual(raised.exception.message, f"{failure}. Inventory PVE-Cluster is left as it was")
                 self.assertEqual(HYPERVISORS[created["id"]], before)
+
+    def test_an_edit_whose_new_token_fails_its_check_says_so_and_keeps_the_new_token(self):
+        created = self.add()
+        revision = HYPERVISORS[created["id"]].get("connection_revision")
+        cause = PveApiError("GET /nodes/node1/storage/abr-1/status: Connection refused", status=595)
+        self.set_up.failure = PveSetupError(f"The check of the new API token failed: {cause}", setup=_setup("token-new"))
+        self.set_up.failure.__cause__ = cause
+
+        with self.assertRaises(api_errors.ApiError) as raised:
+            engine_inventory_admin.edit_inventory_record(
+                created["id"], {"password": "root-secret", "description": "edited"}
+            )
+
+        error = raised.exception
+        self.assertEqual((error.status_code, error.code), (422, "inventory_unreachable"))
+        self.assertEqual(error.details["service"], "api")
+        self.assertEqual(
+            error.message,
+            f"{self.set_up.failure}. The cluster is set up again, and inventory PVE-Cluster is saved with the new API "
+            "token and shown as unavailable. Once the cause is fixed, abr inventory test shows it as available again",
+        )
+        saved = HYPERVISORS[created["id"]]
+        self.assertEqual((saved["status"], saved["status_error"]), ("unavailable", str(self.set_up.failure)))
+        self.assertEqual((saved["metadata"]["token"], saved["description"]), ("token-new", "edited"))
+        self.assertIsNone(saved["metadata"]["credentials"]["password"])
+        self.assertNotEqual(saved.get("connection_revision"), revision)
+
+        with patch.object(pve_inventory, "test_connection", return_value={"cluster": "cluster1", "computer": "node1"}):
+            engine_inventory_admin.test_inventory(created["id"])
+        self.assertEqual(HYPERVISORS[created["id"]]["status"], "available")
 
     def test_editing_with_the_password_does_not_swallow_an_unexpected_setup_failure(self):
         created = self.add()

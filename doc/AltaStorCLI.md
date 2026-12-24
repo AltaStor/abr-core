@@ -746,12 +746,17 @@ the reason. A proxmox-ve inventory edited with --password is set up again; a
 setup that cannot finish (a node SSH cannot reach, a node that refuses root's
 password, an API that does not answer) fails the edit with 422
 inventory_unreachable, the node and its error, and leaves the inventory as it
-was: the API token is replaced only once the nodes and the API have answered.
+was: the API token is replaced only once the nodes have answered, and the API of
+the node at the inventory's address answers after their setup. When the check of
+the new token fails after that, the edit fails too, but the old token is gone,
+so the inventory is saved with the new one and shown unavailable with the
+reason. Once the cause is fixed, abr inventory test shows it available again.
 A setup that reached the nodes and failed on one of them, such as a package apt
 could not install, fails with 422 inventory_setup_failed instead, without a
 service or port: details.node names the node, details.failure what failed there
-(package_install or package_missing), and details.apt apt's cause (lock,
-repositories, outdated, missing or other). A
+(package_install, package_missing, or api_stopped when the node's API service
+stopped in the install and does not start again), and details.apt apt's cause
+(lock, repositories, outdated, missing or other). A
 node that drops the SSH connection before its banner, as OpenSSH 10 does for a
 while after a few failed logins from this appliance, is tried again for about a
 minute. For a proxmox-ve inventory the refusal's details name the service that

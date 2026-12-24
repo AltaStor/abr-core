@@ -98,25 +98,36 @@ an earlier setup, stay. The package also stays when the cluster has a storage `a
 needs it for. What the take-back could not remove, such as a package on a node that cannot be reached or whose dpkg is
 locked, is named in the error with the command that removes it. A setup again that cannot finish, for example because a
 node cannot be reached over SSH, fails the edit with `inventory_unreachable`, naming the node and the error, and
-leaves the inventory as it was: the API token is replaced only once every online node and the cluster's API have
-answered. A node whose sshd drops the connection before its SSH banner is tried again every 5 seconds for about a
-minute: OpenSSH 10 holds back an address for a while after a few failed logins (`PerSourcePenalties`), as when the key
-was removed and the server kept trying it. A refused `abr inventory add` or `abr inventory edit` names in its details
-the service that failed, `ssh` or `api`, and its port (`details.service`, `details.port`). A setup that reached the
-nodes and failed on one of them, such as an install apt could not finish because dpkg's lock was held, is refused with
-`inventory_setup_failed` instead, without a service or port: `details.node` names the node, `details.failure` what
-failed there (`package_install` or `package_missing`) and `details.apt` apt's cause (`lock`, `repositories`,
-`outdated`, `missing` or `other`). Before it changes anything
-on the cluster, and before it signs in over SSH, the setup checks that the Proxmox VE API answers on the API port of the
-address it was given, with an HTTPS request PVE answers without a token (`401` from `pve-api-daemon`), and that the
-address answers over SSH: a port that is closed, or one where another service answers (a plain HTTP or SSH service,
-another web server), is refused with what answered there, without a sign-in and with nothing written to the nodes. So a
-closed API port is named even when the root password is wrong as well. In a cluster, add it through a node whose API
-answers. A refusal for a port lists in `details.unreachable` each service and port that did not answer: one, or both
-when neither SSH nor the API answers at the address (`[{"service": "ssh", "port": 22}, {"service": "api", "port":
-8006}]`), and the message names them too. Installing the package takes a while
-on a node that does not have it yet; `abr inventory add` and `abr inventory edit` wait for the whole setup, up to 15
-minutes as `abr inventory rescan` does.
+leaves the inventory as it was: the API token is replaced only once every online node has answered, and the API of the
+node at the inventory's address answers after their setup. An answer of another node does not count, since it says
+nothing about that one. When the check of the new token fails after that, the edit fails too, but the old token is gone,
+so the inventory is saved with the new one and shown as unavailable with the reason. Once the cause is fixed,
+`abr inventory test` shows it as available again. A node whose sshd drops the connection before its SSH banner is tried
+again every 5 seconds for about a minute: OpenSSH 10 holds back an address for a while after a few failed logins
+(`PerSourcePenalties`), as when the key was removed and the server kept trying it. A refused `abr inventory add` or
+`abr inventory edit` names in its details the service that failed, `ssh` or `api`, and its port (`details.service`,
+`details.port`). A setup that reached the nodes and failed on one of them, such as an install apt could not finish
+because dpkg's lock was held, is refused with `inventory_setup_failed` instead, without a service or port:
+`details.node` names the node, `details.failure` what failed there (`package_install`, `package_missing`, or
+`api_stopped` when the node's API service stopped in the install and does not start again) and `details.apt` apt's cause
+(`lock`, `repositories`, `outdated`, `missing` or `other`).
+
+Proxmox VE reloads its services after an install of the package. A service that gets another reload within moments, as
+from the node's daily logrotate, ends, and systemd does not start it again: without `pveproxy` the node's API and web
+console are down. The node helper starts the services again that ran before the install and ended, and the session or the
+server's log says so. `pveproxy` or `pvedaemon` that does not start again fails the setup, backup or restore, with the
+command that starts it. This needs abr-pve-backup 1.0.28.
+
+Before it changes anything on the cluster, and before it signs in over SSH, the setup checks that the Proxmox VE API
+answers on the API port of the address it was given, with an HTTPS request PVE answers without a token (`401` from
+`pve-api-daemon`), and that the address answers over SSH: a port that is closed, or one where another service answers (a
+plain HTTP or SSH service, another web server), is refused with what answered there, without a sign-in and with nothing
+written to the nodes. So a closed API port is named even when the root password is wrong as well. In a cluster, add it
+through a node whose API answers. A refusal for a port lists in `details.unreachable` each service and port that did not
+answer: one, or both when neither SSH nor the API answers at the address
+(`[{"service": "ssh", "port": 22}, {"service": "api", "port": 8006}]`), and the message names them too. Installing the
+package takes a while on a node that does not have it yet; `abr inventory add` and `abr inventory edit` wait for the
+whole setup, up to 15 minutes as `abr inventory rescan` does.
 
 `abr inventory rescan` reads the cluster's nodes and certificates over SSH from a node the inventory has pinned before
 it lists the VMs: a node that joined the cluster gets its address and host keys, a node that left is dropped, and a
@@ -595,6 +606,9 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | `apt could not install abr-pve-backup` otherwise | The errors of apt and dpkg the message gives |
 | `Node ... is not one AltaStor knows in this cluster` | Run `abr inventory rescan`, which reads the nodes that joined from the cluster |
 | `The TLS certificate of the PVE API ... is not the one AltaStor trusts` | Run `abr inventory rescan`, which reads renewed certificates over SSH |
+| `The node is up, but its API service has stopped`, or `A node that is up and refuses the connection has its API service stopped` | The node's API service, `pveproxy`, does not run, and its web console is down as well: start it on the node with `systemctl start pveproxy`, and see `journalctl -u pveproxy` for why it ended |
+| `pveproxy on node ... stopped in the reload of Proxmox VE's services`, or `pvedaemon on node ...` | The service ended after the install of abr-pve-backup and did not start again: see its journal on the node, start it as the message says, and run the session or the setup again |
+| `The check of the new API token failed` | The cluster is set up again and the inventory has the new token, but the API did not answer to it: once the cause the message gives is fixed, run `abr inventory test` |
 | `The PVE API refused AltaStor's API token` | The token was removed or replaced in PVE: set the cluster up again with `abr inventory edit --password` |
 | `<node> lost the repository share //<server>/<share> while writing scsi0: ...` | The node lost the SMB share while it wrote the backup (network, file server or share gone); the tool's own error follows. Check that the node reaches the file server on TCP 445 and run the backup again |
 | `<node> lost the connection to the S3 storage <endpoint> (bucket <bucket>) while writing scsi0: ...` | The node lost its connection to the S3 endpoint while it wrote the backup (network or S3 service gone); the tool's error follows, without its advice to remove the partial backup by hand, since AltaStor removes what the run wrote. Check that the node reaches the endpoint and run the backup again. A partial backup that AltaStor could not remove is named after the error, with an `aws s3 rm` command for the repository's endpoint, or, under Object Lock, as kept until its retention expires; when the backup server could not reach the storage either, the message says so and gives the same command for once it answers |

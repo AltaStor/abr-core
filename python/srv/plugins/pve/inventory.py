@@ -42,7 +42,8 @@ class PveRegistrationError(RuntimeError):
     """Why a cluster cannot be registered or reached; reason is auth, host_key, certificate, permission, unreachable
     or setup. service and port name the access that failed (ssh or api). A setup that reached the nodes and failed on
     one of them has no service, and names the node, what failed there (failure) and apt's cause (apt), as
-    PveSetupError has them."""
+    PveSetupError has them. proof is what register returns, when a setup again finished and only the check of its new
+    API token failed: the inventory has to keep that token."""
 
     def __init__(
         self,
@@ -55,6 +56,7 @@ class PveRegistrationError(RuntimeError):
         node: str | None = None,
         failure: str | None = None,
         apt: str | None = None,
+        proof: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.reason = reason
@@ -64,6 +66,7 @@ class PveRegistrationError(RuntimeError):
         self.node = node
         self.failure = failure
         self.apt = apt
+        self.proof = proof
 
 
 def failed_access(exc: BaseException | None) -> tuple[str | None, int | None]:
@@ -150,6 +153,7 @@ def _registration_error(exc: BaseException, address: str) -> PveRegistrationErro
         message, reason = str(exc), "setup"
     ports = list(getattr(exc, "ports", None) or [])
     setup = _failed_setup(exc)
+    finished = exc.setup if isinstance(exc, PveSetupError) else None
     return PveRegistrationError(
         message,
         reason=reason,
@@ -159,7 +163,16 @@ def _registration_error(exc: BaseException, address: str) -> PveRegistrationErro
         node=setup.node if setup else None,
         failure=setup.failure if setup else None,
         apt=setup.apt if setup else None,
+        proof=_proof(finished) if finished else None,
     )
+
+
+def _proof(setup: Mapping[str, Any]) -> dict[str, Any]:
+    nodes = list(setup["nodes"])
+    return {
+        "identity": {"cluster": setup["cluster_name"], "computer": nodes[0] if nodes else "", "nodes": nodes},
+        "setup": setup,
+    }
 
 
 def register(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -191,11 +204,7 @@ def register(record: Mapping[str, Any]) -> dict[str, Any]:
         raise _registration_error(exc, address) from exc
     for warning in setup["warnings"]:
         logger.warning("Proxmox VE inventory %s: %s", record.get("name"), warning)
-    nodes = list(setup["nodes"])
-    return {
-        "identity": {"cluster": setup["cluster_name"], "computer": nodes[0] if nodes else "", "nodes": nodes},
-        "setup": setup,
-    }
+    return _proof(setup)
 
 
 def apply_setup(record: Mapping[str, Any], proof: Mapping[str, Any]) -> dict[str, Any]:

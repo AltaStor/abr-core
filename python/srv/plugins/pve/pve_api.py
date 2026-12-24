@@ -29,7 +29,7 @@ import ssl
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 
@@ -46,6 +46,11 @@ TASK_UNREACHABLE_GRACE_SECONDS = 900.0
 # again, a timeout or a busy API.
 PASSING_STATUSES = frozenset({401, 403, 408, 429})
 LOG_PAGE_LINES = 500
+# What a node answers for another one whose API it cannot connect to.
+NOT_CONNECTED = 595
+# What stops the API of a node that is up: a daemon that gets a second reload within moments of the first ends, and
+# systemd does not start it again.
+START_API_SERVICE = "start it with: systemctl start pveproxy"
 
 
 class PveApiError(RuntimeError):
@@ -169,6 +174,11 @@ def passing_error(exc: PveApiError) -> bool:
     if isinstance(exc, PveCertificateError) or exc.status is None:
         return False
     return exc.status in PASSING_STATUSES or exc.status >= 500
+
+
+def _is_refusal(text: object) -> bool:
+    """Whether a connection was refused, which a node that is up does when nothing listens on the port."""
+    return "connection refused" in str(text).lower()
 
 
 def _is_certificate_failure(exc: BaseException) -> bool:
@@ -297,7 +307,14 @@ class PveApi:
                 path=path,
             )
         detail = "; ".join(f"{address}: {exc}" for address, exc in failures)
-        return PveUnreachableError(f"No node of the PVE cluster answers on port {self.port} ({detail})", path=path)
+        message = (
+            f"No node of the PVE cluster answers on port {self.port} ({detail})"
+            if len(failures) > 1
+            else f"The PVE API does not answer on port {self.port} ({detail})"
+        )
+        if any(_is_refusal(exc) for _address, exc in failures):
+            message += f". A node that is up and refuses the connection has its API service stopped; {START_API_SERVICE}"
+        return PveUnreachableError(message, path=path)
 
     def _answer(self, response: httpx.Response, method: str, path: str) -> Any:
         try:
@@ -324,6 +341,9 @@ class PveApi:
             )
         if response.status_code == 403:
             raise PvePermissionError(text, status=403, path=path)
+        if response.status_code == NOT_CONNECTED and path.startswith("/nodes/") and _is_refusal(message):
+            node = unquote(path.split("/")[2])
+            text += f". The node is up, but its API service has stopped: on node {node}, {START_API_SERVICE}"
         raise PveApiError(text, status=response.status_code, path=path)
 
     def get(self, path: str, **params: Any) -> Any:

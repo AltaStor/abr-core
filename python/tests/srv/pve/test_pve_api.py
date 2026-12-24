@@ -155,6 +155,38 @@ class RequestTests(unittest.TestCase):
                 client.get("/version")
         self.assertEqual(len(fake.requests), 1)
 
+    def test_a_node_whose_api_another_node_cannot_connect_to_is_named_with_how_to_start_it(self):
+        fake = FakePve(
+            {
+                ("GET", "/nodes/node1/tasks"): failure(595, "Connection refused"),
+                ("GET", "/nodes/node2/tasks"): failure(595, "No route to host"),
+            }
+        )
+        with api(fake) as client:
+            with self.assertRaises(PveApiError) as refused:
+                client.get("/nodes/node1/tasks")
+            with self.assertRaises(PveApiError) as away:
+                client.get("/nodes/node2/tasks")
+
+        self.assertEqual(
+            str(refused.exception),
+            "GET /nodes/node1/tasks: Connection refused. The node is up, but its API service has stopped: on node "
+            "node1, start it with: systemctl start pveproxy",
+        )
+        self.assertEqual(refused.exception.status, 595)
+        # A node that is down needs no service started.
+        self.assertEqual(str(away.exception), "GET /nodes/node2/tasks: No route to host")
+
+    def test_a_cluster_that_refuses_every_connection_says_how_to_start_its_api(self):
+        with api(FakePve(down={"pve1"}), ["pve1"]) as client, self.assertRaises(PveUnreachableError) as raised:
+            client.get("/version")
+
+        self.assertEqual(
+            str(raised.exception),
+            "The PVE API does not answer on port 8006 (pve1: connection refused). A node that is up and refuses the "
+            "connection has its API service stopped; start it with: systemctl start pveproxy",
+        )
+
     def test_no_node_answering_is_an_unreachable_cluster(self):
         fake = FakePve(down={"pve1", "pve2"})
         with api(fake, ["pve1", "pve2"]) as client, self.assertRaisesRegex(

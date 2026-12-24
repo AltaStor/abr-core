@@ -384,7 +384,8 @@ def _endpoint_reachable(host: str, port: int, timeout: float = 1.0) -> bool:
 
 class InventoryUnreachableError(RuntimeError):
     """An inventory that could not be reached, signed in to, or set up. A Proxmox VE setup that reached the nodes and
-    failed on one of them (reason setup, no service) names the node, what failed there and apt's cause."""
+    failed on one of them (reason setup, no service) names the node, what failed there and apt's cause. One that
+    replaced the inventory's API token before it failed carries in proof what the inventory has to keep."""
 
     def __init__(
         self,
@@ -397,6 +398,7 @@ class InventoryUnreachableError(RuntimeError):
         node: str | None = None,
         failure: str | None = None,
         apt: str | None = None,
+        proof: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.reason = reason
@@ -406,6 +408,7 @@ class InventoryUnreachableError(RuntimeError):
         self.node = node
         self.failure = failure
         self.apt = apt
+        self.proof = proof
 
     @property
     def reached(self) -> bool:
@@ -487,6 +490,7 @@ def assert_inventory_registrable(record: dict[str, Any]) -> dict[str, Any]:
                 node=exc.node,
                 failure=exc.failure,
                 apt=exc.apt,
+                proof=exc.proof,
             ) from exc
     if inventory_type not in ("vsphere", "hyper-v"):
         return {}

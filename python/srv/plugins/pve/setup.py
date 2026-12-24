@@ -18,8 +18,10 @@ The admin gives the address of one node and its root password. abr-core logs in 
 6. checks the token through the API.
 
 The password is not kept. Setting up again, with inventory edit and the root password, keeps the key and the pinned
-host keys, replaces the token, and brings the role, the package and the storage up to date. A first setup that fails
-takes back what it made and the cluster did not have before, and names in its error what it could not.
+host keys, replaces the token, and brings the role, the package and the storage up to date. The token is replaced last,
+once the API of the node at the given address answers. When its check fails all the same, the error carries what the
+inventory keeps, the new token included. A first setup that fails takes back what it made and the cluster did not have
+before, and names in its error what it could not.
 """
 
 from __future__ import annotations
@@ -73,6 +75,8 @@ ROLE = "AltaStorBackup"
 # PVE keeps a VM's dirty bitmaps per storage: servers that shared one took each other's vzdump runs for their own.
 SHARED_STORAGE = "abr"
 PACKAGE = "abr-pve-backup"
+# The daemons a node's API needs: without one of them no backup or restore runs there.
+API_SERVICES = ("pvedaemon", "pveproxy")
 SUPPORTED_MAJOR_VERSION = 9
 # What backups, restores, the inventory and the checks around them need, found the smallest set on PVE 9: restores
 # create VMs and edit their configuration and network, reading other users' tasks needs Sys.Audit, and the inventory
@@ -105,15 +109,24 @@ PACKAGE_NAME = re.compile(r"^abr-pve-backup_([0-9][A-Za-z0-9.+~-]*)_([a-z0-9]+)\
 class PveSetupError(RuntimeError):
     """A setup that could not finish. node names the node it failed on, when it failed on one; failure says what
     failed there: "package_install" when apt could not install the package, with apt's kind of failure (AptError.kind)
-    in apt, or "package_missing" when this appliance has no package to install."""
+    in apt, "package_missing" when this appliance has no package to install, or "api_stopped" when the node's API ended
+    in the install and does not start again. setup has what set_up_cluster returns when only the check of the new API
+    token failed: the old token is gone by then, so the inventory has to keep the new one."""
 
     def __init__(
-        self, message: str, *, node: str | None = None, failure: str | None = None, apt: str | None = None
+        self,
+        message: str,
+        *,
+        node: str | None = None,
+        failure: str | None = None,
+        apt: str | None = None,
+        setup: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.node = node
         self.failure = failure
         self.apt = apt
+        self.setup = setup
 
 
 Progress = Callable[[str], None]
@@ -358,13 +371,28 @@ def _install_package(
             failure="package_install",
             apt=exc.kind if isinstance(exc, AptError) else None,
         ) from exc
-    if now != version:
+    if now.version != version:
         raise PveSetupError(
-            f"Node {node} has {PACKAGE} {now or 'not installed'} after installing {version}",
+            f"Node {node} has {PACKAGE} {now.version or 'not installed'} after installing {version}",
             node=node,
             failure="package_install",
         )
-    return now
+    if now.started:
+        _say(
+            progress,
+            f"Started {' and '.join(now.started)} again on node {node}, stopped by the reload of Proxmox VE's services "
+            "that follows the install",
+        )
+    for service in now.stopped:
+        message = (
+            f"{service} on node {node} stopped in the reload of Proxmox VE's services that follows the install of "
+            f"{PACKAGE}, and does not start again. See journalctl -u {service} on the node, and start it with: "
+            f"systemctl start {service}"
+        )
+        if service in API_SERVICES:
+            raise PveSetupError(message, node=node, failure="api_stopped")
+        _say(progress, message)
+    return now.version
 
 
 # ---- setup ---------------------------------------------------------------------------------------------------------
@@ -778,13 +806,18 @@ def _refuse_closed_api(address: str, ssh_port: int, api_port: int, problem: str)
     )
 
 
-def _check_api_answers(addresses: list[str], *, port: int, token_id: str, certificates: list[str]) -> None:
+def _check_api_answers(address: str, *, port: int, token_id: str, certificates: list[str]) -> None:
+    """Checks, before the API token is replaced, that the node the new one is tried on answers itself: another node of
+    the cluster would answer for its own API only. A refused token is an answer."""
     try:
-        with PveApi(addresses, port=port, token_id=token_id, token_secret="-", trusted_certificates=certificates) as api:
+        with PveApi(address, port=port, token_id=token_id, token_secret="-", trusted_certificates=certificates) as api:
             api.get("/version")
     except PveApiError as exc:
-        if exc.status is None:
-            raise PveSetupError(f"{exc}; the API token was not replaced") from exc
+        if exc.status is None or exc.status >= 500:
+            raise PveSetupError(
+                f"No new API token was created, since the node at {address} does not answer any more after the setup "
+                f"of the nodes: {exc}"
+            ) from exc
 
 
 def _set_up(
@@ -850,17 +883,10 @@ def _set_up(
         _say(progress, f"Changed: {change}")
 
     addresses = [address] + [node["address"] for node in nodes if node["address"] and node["address"] != address]
-    _check_api_answers(addresses, port=api_port, token_id=f"{USER}!{token_name(inventory_id)}", certificates=certificates)
+    _check_api_answers(address, port=api_port, token_id=f"{USER}!{token_name(inventory_id)}", certificates=certificates)
     token_id, token_secret = _ensure_access(first, inventory_id, inventory_name, made)
     _say(progress, f"Created API token {token_id} with role {ROLE} on /")
-    try:
-        with PveApi(
-            addresses, port=api_port, token_id=token_id, token_secret=token_secret, trusted_certificates=certificates
-        ) as api:
-            api.get(f"/nodes/{nodes[0]['name']}/storage/{storage}/status")
-    except PveApiError as exc:
-        raise PveSetupError(f"The new API token does not work: {exc}") from exc
-    return {
+    result = {
         "pve": {
             "token_id": token_id,
             "ssh_key": ssh_key,
@@ -879,6 +905,16 @@ def _set_up(
         "nodes": [node["name"] for node in nodes],
         "warnings": warnings,
     }
+    try:
+        with PveApi(
+            addresses, port=api_port, token_id=token_id, token_secret=token_secret, trusted_certificates=certificates
+        ) as api:
+            api.get(f"/nodes/{nodes[0]['name']}/storage/{storage}/status")
+    except PveApiError as exc:
+        # A first setup is taken back, the new token included.
+        kept = result if previous.get("token_id") else None
+        raise PveSetupError(f"The check of the new API token failed: {exc}", setup=kept) from exc
+    return result
 
 
 def restrict_key(shell: NodeShell, *, ssh_key: str, source: str, inventory_id: str, package: Path | None) -> bool:

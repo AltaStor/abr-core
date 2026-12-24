@@ -45,7 +45,7 @@ from python.srv.plugins.pve.node_helper import (
     helper_version,
     version_key,
 )
-from python.srv.plugins.pve.pve_api import PveAuthError, PveUnreachableError
+from python.srv.plugins.pve.pve_api import PveApiError, PveAuthError, PveUnreachableError
 from python.srv.plugins.pve.ssh import NodeShell, SshHandshakeError, SshUnreachableError, generate_key_pair
 from python.tests.srv.pve.fake_helper import helper_text, make_package
 from python.tests.srv.pve.fake_ssh import FakeSshNode, key_line
@@ -67,6 +67,8 @@ class FakeCluster:
         self.installed: str | None = None
         self.architecture = "amd64"
         self.apt_fails = False
+        # What the helper answers about PVE's daemons after an install.
+        self.reloaded: dict[str, list[str]] = {}
         self.remove_fails: bytes | None = None
         self.created_tokens = 0
         self.helper_calls: list[list[str]] = []
@@ -205,7 +207,7 @@ class FakeCluster:
             package.write_bytes(stdin)
             self.installed = helper_version(helper_from_package(package))
             package.unlink()
-            answer = {"installed": self.installed}
+            answer = {"installed": self.installed, **self.reloaded}
         elif command == "remove-package":
             if any(options.get("type") == "abr" for options in self.storages.values()):
                 return 2, b"", b"abr-node-helper: the cluster has a storage of type abr in /etc/pve/storage.cfg\n"
@@ -251,6 +253,7 @@ class FakeApi:
     calls: list[tuple] = []
 
     def __init__(self, addresses, **options):
+        self.addresses = addresses
         self.options = options
 
     def __enter__(self):
@@ -416,9 +419,10 @@ class SetupTests(unittest.TestCase):
             return {"active": 1}
 
         with patch.object(FakeApi, "get", refused):
-            with self.assertRaisesRegex(PveSetupError, "The new API token does not work"):
+            with self.assertRaisesRegex(PveSetupError, "The check of the new API token failed") as raised:
                 self.set_up()
 
+        self.assertIsNone(raised.exception.setup)
         self.assertIsNone(self.cluster.installed)
         self.assertEqual((self.cluster.storages, self.cluster.tokens), ({}, {}))
         self.assertEqual((self.cluster.users, self.cluster.acl), ({"root@pam"}, []))
@@ -593,11 +597,111 @@ class SetupTests(unittest.TestCase):
             raise PveUnreachableError(f"The PVE API cannot be reached for GET {path}: 127.0.0.1: connection refused", path=path)
 
         with patch.object(FakeApi, "get", unreachable), self.assertRaisesRegex(
-            PveSetupError, "connection refused; the API token was not replaced"
+            PveSetupError,
+            "^No new API token was created, since the node at 127.0.0.1 does not answer .*connection refused$",
         ):
             self.set_up(previous=first["pve"])
 
         self.assertEqual(self.cluster.tokens, tokens)
+
+    def test_another_node_that_answers_does_not_vouch_for_the_one_the_token_is_tried_on(self):
+        first, _ = self.set_up()
+        tokens = dict(self.cluster.tokens)
+        # The address of the setup and the nodes' own addresses, of which only node2's answers.
+        first["pve"]["nodes"][1]["address"] = "192.0.2.12"
+
+        class OneNodeDown(FakeApi):
+            def get(self, path):
+                addresses = self.addresses if isinstance(self.addresses, list) else [self.addresses]
+                if all(address == "127.0.0.1" for address in addresses):
+                    raise PveUnreachableError("127.0.0.1: [Errno 111] Connection refused", path=path)
+                return super().get(path)
+
+        def cluster(shell, address):
+            return "cluster1", [
+                {"name": "node1", "address": "127.0.0.1", "online": True, "local": True},
+                {"name": "node2", "address": "192.0.2.12", "online": False, "local": False},
+            ]
+
+        with (
+            patch.object(setup, "PveApi", OneNodeDown),
+            patch.object(setup, "_cluster", cluster),
+            self.assertRaisesRegex(
+                PveSetupError,
+                "^No new API token was created, since the node at 127.0.0.1 does not answer .*Connection refused$",
+            ) as raised,
+        ):
+            self.set_up(previous=first["pve"])
+
+        self.assertEqual(self.cluster.tokens, tokens)
+        self.assertIsNone(raised.exception.setup)
+
+    def test_an_api_that_answers_with_a_server_error_keeps_the_token(self):
+        first, _ = self.set_up()
+        tokens = dict(self.cluster.tokens)
+        busy = PveApiError("GET /version: proxy timeout", status=504, path="/version")
+
+        with patch.object(FakeApi, "get", side_effect=busy), self.assertRaisesRegex(
+            PveSetupError, "^No new API token was created, .*proxy timeout$"
+        ):
+            self.set_up(previous=first["pve"])
+
+        self.assertEqual(self.cluster.tokens, tokens)
+
+    def test_a_setup_again_whose_new_token_fails_its_check_hands_the_new_token_over(self):
+        first, _ = self.set_up()
+
+        def stopped(api, path):
+            if path.startswith("/nodes/"):
+                raise PveApiError(f"GET {path}: Connection refused", status=595, path=path)
+            return {"active": 1}
+
+        with patch.object(FakeApi, "get", stopped), self.assertRaisesRegex(
+            PveSetupError, "The check of the new API token failed: GET /nodes/node1/storage/.*: Connection refused"
+        ) as raised:
+            self.set_up(previous=first["pve"])
+
+        kept = raised.exception.setup
+        self.assertEqual((kept["token"], self.cluster.tokens), ("secret-2", {"altastor-inv12345678": "secret-2"}))
+        self.assertEqual(kept["pve"]["ssh_key"], first["pve"]["ssh_key"])
+        self.assertEqual((kept["cluster_name"], kept["nodes"]), ("cluster1", ["node1", "node2"]))
+
+    def test_an_install_says_which_of_the_nodes_daemons_it_started_again(self):
+        self.cluster.reloaded = {"started_services": ["pvestatd", "pveproxy"]}
+
+        _result, messages = self.set_up()
+
+        self.assertIn(
+            "Started pvestatd and pveproxy again on node node1, stopped by the reload of Proxmox VE's services that "
+            "follows the install",
+            messages,
+        )
+
+    def test_a_node_whose_api_does_not_start_again_after_the_install_fails_the_setup_with_the_token_kept(self):
+        first, _ = self.set_up()
+        tokens = dict(self.cluster.tokens)
+        self.cluster.installed = "0.1.0"
+        self.cluster.reloaded = {"stopped_services": ["pveproxy"]}
+
+        with self.assertRaises(PveSetupError) as raised:
+            self.set_up(previous=first["pve"])
+
+        self.assertEqual((raised.exception.node, raised.exception.failure), ("node1", "api_stopped"))
+        self.assertEqual(
+            str(raised.exception),
+            "pveproxy on node node1 stopped in the reload of Proxmox VE's services that follows the install of "
+            "abr-pve-backup, and does not start again. See journalctl -u pveproxy on the node, and start it with: "
+            "systemctl start pveproxy",
+        )
+        self.assertEqual(self.cluster.tokens, tokens)
+
+    def test_a_stopped_daemon_the_api_does_not_need_is_named_and_fails_nothing(self):
+        self.cluster.reloaded = {"stopped_services": ["pvestatd"]}
+
+        result, messages = self.set_up()
+
+        self.assertEqual(result["token"], "secret-1")
+        self.assertTrue([text for text in messages if text.startswith("pvestatd on node node1 stopped in the reload")])
 
     def test_an_api_that_refuses_the_probe_is_an_api_that_answers(self):
         def refused(api, path):

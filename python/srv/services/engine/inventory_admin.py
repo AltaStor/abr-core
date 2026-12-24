@@ -449,6 +449,20 @@ def _inventory_left_as_it_was(record: dict[str, Any], exc: InventoryUnreachableE
     return _refused_access(exc, message, host, metadata, port)
 
 
+def _saved_with_the_new_token(record: dict[str, Any], exc: InventoryUnreachableError, checked_at: str) -> ApiError:
+    """Saves the inventory with the API token of a setup again whose check failed, since the old token is gone."""
+    proof = exc.proof or {}
+    saved = _apply_inventory_identity(pve_inventory.apply_setup(record, proof), proof.get("identity"))
+    saved.update(status="unavailable", status_error=str(exc), status_checked_at=checked_at, updated_at=checked_at)
+    persist_hypervisor({**saved, "connection_revision": uuid4().hex})
+    metadata = saved["metadata"]
+    message = (
+        f"{exc}. The cluster is set up again, and inventory {record.get('name')} is saved with the new API token and "
+        "shown as unavailable. Once the cause is fixed, abr inventory test shows it as available again"
+    )
+    return _refused_access(exc, message, str(metadata.get("host") or ""), metadata, int(metadata.get("port") or 443))
+
+
 def _refused_access(
     exc: InventoryUnreachableError, message: str, address: str, metadata: Any, api_port: int
 ) -> ApiError:
@@ -498,6 +512,8 @@ def _recheck_inventory_connection(record: dict[str, Any], *, refuse_untrusted_ce
         proof = {"identity": {}}
     except (EsxHostInClusterError, InventoryUnreachableError) as exc:
         if sets_up and isinstance(exc, InventoryUnreachableError):
+            if exc.proof:
+                raise _saved_with_the_new_token(updated, exc, checked_at) from exc
             raise _inventory_left_as_it_was(updated, exc) from exc
         if refuse_untrusted_certificate and getattr(exc, "reason", None) == "certificate":
             raise _inventory_left_as_it_was(updated, exc) from exc

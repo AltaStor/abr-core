@@ -24,6 +24,7 @@ import re
 import tarfile
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -57,6 +58,16 @@ _DEB_VERSION = re.compile(r"^[0-9][A-Za-z0-9.+~-]*$")
 
 class NodeHelperError(SshError):
     pass
+
+
+@dataclass(frozen=True)
+class InstalledPackage:
+    """A package install's outcome: the version the node has, and which of PVE's daemons ended when the install had them
+    reloaded, those the helper started again and those that do not start."""
+
+    version: str
+    started: tuple[str, ...] = ()
+    stopped: tuple[str, ...] = ()
 
 
 class NodeHelperMissing(NodeHelperError):
@@ -301,14 +312,19 @@ class NodeHelper:
         answer = self.answer("package-status", version)
         return (str(answer["installed"]) if answer.get("installed") else None), bool(answer.get("current"))
 
-    def install_package(self, package: Path) -> str:
+    def install_package(self, package: Path) -> InstalledPackage:
         """Installs the package with apt on the node, which takes its dependencies from the node's repositories."""
         result = self.call("install-package", input=package.read_bytes(), timeout=INSTALL_TIMEOUT_SECONDS, check=False)
         if result.status != 0:
             # apt's own errors say more than the helper's last line, which only gives apt's exit code.
             raise apt_failure(result.error_text) or self.failure("install-package", result)
         try:
-            return str(json.loads(result.text).get("installed") or "")
+            answer = json.loads(result.text)
+            return InstalledPackage(
+                version=str(answer.get("installed") or ""),
+                started=tuple(str(name) for name in answer.get("started_services") or []),
+                stopped=tuple(str(name) for name in answer.get("stopped_services") or []),
+            )
         except (ValueError, AttributeError) as exc:
             raise NodeHelperError(f"The node helper on {self.address} answered {result.text[:200]!r}") from exc
 
