@@ -31,6 +31,7 @@ DEFAULT = "system.posix_acl_default"
 VERSION = 2
 USER_OBJ, USER, GROUP_OBJ, GROUP, MASK, OTHER = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
 NO_ID = 0xFFFFFFFF
+LOST_AND_FOUND = "lost+found"
 READ, WRITE, EXECUTE = 4, 2, 1
 RWX, RX, R, X = 7, 5, 4, 1
 OPEN_MODE = 0o2770
@@ -188,11 +189,15 @@ def _write(path: Path, name: str, acl: Acl | None) -> None:
 
 
 def _items(top: Path) -> list[tuple[Path, bool]]:
-    """A folder and everything below it as (path, is a folder), parents first; symbolic links are left out."""
+    """A folder and everything below it as (path, is a folder), parents first; symbolic links are left out, and so is
+    the lost+found of a file system whose root the folder is when it belongs to another account and cannot be opened,
+    as the listing of the repository leaves it out."""
     found = [(top, True)]
     for folder, folders, files in os.walk(top, followlinks=False):
         base = Path(folder)
         folders.sort()
+        if base == Path(top) and LOST_AND_FOUND in folders and _file_system_folder(base / LOST_AND_FOUND):
+            folders.remove(LOST_AND_FOUND)
         for name in [*folders, *sorted(files)]:
             item = base / name
             try:
@@ -202,6 +207,16 @@ def _items(top: Path) -> list[tuple[Path, bool]]:
             if not stat.S_ISLNK(mode):
                 found.append((item, stat.S_ISDIR(mode)))
     return found
+
+
+def _file_system_folder(path: Path) -> bool:
+    try:
+        status = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(status.st_mode) or status.st_uid == os.geteuid() or os.access(path, os.R_OK | os.X_OK):
+        return False
+    return os.path.ismount(path.parent)
 
 
 def _limited(acl: Acl, uid: int, perm: int) -> Acl:

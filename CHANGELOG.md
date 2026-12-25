@@ -376,6 +376,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- abr repo share protect on was refused for a local repository at the root of an ext4 disk of its own: "cannot change
+  the ACL of <repo>/lost+found: it belongs to root", so its backup sessions could not be locked until lost+found was
+  given to the service account by hand. The lost+found of such a file system is now left out of the protection when
+  it belongs to another account and the service account cannot open it, as it is of the listing of the repository.
+  [doc/LockedSessions.md](doc/LockedSessions.md) describes it.
 - A refused abr repo share protect on, for example on a file in the repository that belongs to root, left the ACL
   entries it had given the share account on the folder, its files and the folders above it, and abr repo share del or
   abr repo remove of a share that was not protected removed the account but not its entries; a system account made

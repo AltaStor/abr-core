@@ -244,6 +244,86 @@ class RepositoryFolderTests(_AclCase):
         self.assertEqual(released.get(MASK).perm, RX)
         self.assertIsNone(released.get(USER, _uid()))
 
+    def lost_and_found(self, parent: Path) -> Path:
+        lost = parent / "lost+found"
+        lost.mkdir(mode=0o700)
+        (lost / "#12").write_bytes(b"x")
+        return lost
+
+    def mounted_at(self, *roots: Path):
+        return patch.object(posix_acl.os.path, "ismount", side_effect=lambda path: Path(path) in roots)
+
+    def refusing(self, name: str):
+        write = posix_acl._write
+
+        def refuse(path, which, acl):
+            if Path(path).name == name:
+                raise PosixAclError(f"cannot change the ACL of {path}: it belongs to root")
+            return write(path, which, acl)
+
+        return patch.object(posix_acl, "_write", side_effect=refuse)
+
+    def test_the_lost_and_found_of_a_file_system_whose_root_is_the_repository_is_left_out(self) -> None:
+        lost = self.lost_and_found(self.root)
+        (self.session / "disk0.abrd").write_bytes(b"x")
+
+        with (
+            self.mounted_at(self.root),
+            patch.object(posix_acl.os, "geteuid", return_value=os.geteuid() + 1),
+            patch.object(posix_acl.os, "access", side_effect=lambda path, mode: Path(path) != lost),
+            self.refusing("lost+found"),
+            self.refusing("#12"),
+        ):
+            items = [path for path, _folder in posix_acl._items(self.root)]
+            changed = posix_acl.protect_tree(self.root, SHARE)
+            released = posix_acl.release_tree(self.root, SHARE)
+
+        self.assertNotIn(lost, items)
+        self.assertNotIn(lost / "#12", items)
+        self.assertIn(self.session / "disk0.abrd", items)
+        self.assertEqual((changed, released), (4, 4))
+        self.assertIsNone(posix_acl.access_acl(lost).get(USER, _uid()))
+        self.assertIsNone(posix_acl.default_acl(lost))
+        self.assertEqual(_mode(lost), 0o700)
+
+    def test_a_lost_and_found_the_file_system_did_not_make_is_protected_like_any_folder(self) -> None:
+        cases = {
+            "repository not at the root of its file system": (self.root, (), True, False),
+            "lost+found of this server's account": (self.root, (self.root,), False, False),
+            "below the root of the file system": (self.chain, (self.root,), True, False),
+            "lost+found of another account this server may open": (self.root, (self.root,), True, True),
+        }
+        for case, (parent, roots, foreign, readable) in cases.items():
+            with self.subTest(case):
+                lost = self.lost_and_found(parent)
+                euid = os.geteuid() + 1 if foreign else os.geteuid()
+                with (
+                    self.mounted_at(*roots),
+                    patch.object(posix_acl.os, "geteuid", return_value=euid),
+                    patch.object(posix_acl.os, "access", side_effect=lambda path, mode, lost=lost, readable=readable: readable or Path(path) != lost),
+                ):
+                    items = [path for path, _folder in posix_acl._items(self.root)]
+                    with self.refusing("lost+found"), self.assertRaisesRegex(PosixAclError, "lost\\+found: it belongs to root"):
+                        posix_acl.protect_tree(self.root, SHARE)
+
+                self.assertIn(lost, items)
+                self.assertIn(lost / "#12", items)
+                posix_acl.release_tree(self.root, SHARE)
+                shutil.rmtree(lost)
+
+    def test_a_lost_and_found_that_is_a_link_or_a_file_is_no_folder_of_the_file_system(self) -> None:
+        target = self.base / "elsewhere"
+        target.mkdir()
+        for case, make in {"link": lambda lost: lost.symlink_to(target), "file": lambda lost: lost.write_bytes(b"x")}.items():
+            with self.subTest(case):
+                lost = self.root / "lost+found"
+                make(lost)
+                with self.mounted_at(self.root), patch.object(posix_acl.os, "geteuid", return_value=os.geteuid() + 1):
+                    self.assertFalse(posix_acl._file_system_folder(lost))
+                    items = [path for path, _folder in posix_acl._items(self.root)]
+                self.assertEqual(lost in items, case == "file")
+                lost.unlink()
+
     def test_a_file_system_without_acls_is_refused_by_name(self) -> None:
         refusal = OSError(errno.EOPNOTSUPP, "Operation not supported")
         with patch.object(posix_acl.os, "setxattr", side_effect=refusal), self.assertRaises(PosixAclError) as raised:

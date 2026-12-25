@@ -151,7 +151,9 @@ moves the share to the protected mode. Samba then serves it as the share account
 only`, `inherit acls = yes`, masks 0660 and 0770 and `map archive = no`: everything the share account writes still
 belongs to the service account, and POSIX ACLs decide what the share account may do.
 
-- It gets Read & execute on the folder and everything in it, which locks every session already there.
+- It gets Read & execute on the folder and everything in it, which locks every session already there. When the
+  repository is the root of a file system of its own, that file system's `lost+found` is left out when it belongs to
+  another account and the service account cannot open it, as in the listing of the repository: it holds no backups.
 - It may pass through each folder above the repository that belongs to the service account and lets other accounts
   nothing, such as `/var/lib/altastor-backup` above the Initial Repo, since Samba opens the share as that account.
   Such a folder of another owner is refused with the `setfacl` command that opens it.
