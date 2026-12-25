@@ -2,7 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
-## Unreleased
+## v26.12 (2026-12-25)
+
+This release backs up and recovers the VMs of Proxmox VE 9 clusters, and keeps the configuration of the cluster
+itself in inventory backups with restore guides.
+File-level restore opens a restore point of a vSphere, Hyper-V or Proxmox VE VM and downloads single files and
+folders.
+The backup sessions of SMB repositories can be locked against the hypervisors that wrote them.
+A server that lost its catalog gets it back from the repositories, by a rebuild or from a configuration backup.
 
 ### Added
 
@@ -20,18 +27,18 @@ All notable changes to this project are documented in this file.
   StatusText altastor-backup-server`), readable without a sign-in: waiting for it at the start, unavailable, or missing
   and to be restored, and empty while it answers. A running server checks the database every 10 seconds. The service
   needs `NotifyAccess=main`.
-- Inventory backups: the configuration of a Proxmox VE cluster, kept by an inventory-backup job in the repositories
-  that hold its VM backups, in their folder `.abr-inventory`. A backup holds a consistent copy of the cluster database, the files of `/etc/pve` and the
-  corosync key and configuration from a quorate node, and from every node a list of its files, each marked restore or
-  reference, with a report of its versions, disks, pools, network and accounts. The node helper collects them read-only
-  over SSH (abr-pve-backup's `collect-config`). The archive is encrypted with the job's password and an optional
-  recovery key, held under Object Lock where the repository holds backups so, and the newest 14 are kept; an envelope
-  in front names the inventory, cluster and nodes without a password. `abr job create-inventory-backup`, and
-  `abr inventory-backup list`, `show`, `verify`, `files`, `extract`, `diff` and `guide`; API under
-  `/api/v1/inventory-backups`. Two rights, `inventory_backup.view` and `inventory_backup.open`, the Administrator's.
-  `abr inventory-backup guide` writes the restore guide for a lost node, a lost cluster, a file changed by mistake or
-  a damaged database from the backup, with the cluster's own names, addresses, disks and files. A rebuild gives the
-  inventories it recreates their name, cluster and nodes from the envelope of their newest inventory backup.
+- Inventory backups: the configuration of a Proxmox VE cluster, kept by an inventory-backup job in the repositories that
+  hold its VM backups, in their folder `.abr-inventory`. A backup holds a consistent copy of the cluster database, the
+  files of `/etc/pve` and the corosync key and configuration from a quorate node, and from every node a list of its
+  files, each marked restore or reference, with a report of its versions, disks, pools, network and accounts. The node
+  helper collects them read-only over SSH (abr-pve-backup's `collect-config`). The archive is encrypted with the job's
+  password and an optional recovery key, held under Object Lock where the repository holds backups so, and the newest 14
+  are kept; an envelope in front names the inventory, cluster and nodes without a password. `abr job
+  create-inventory-backup`, and `abr inventory-backup list`, `show`, `verify`, `files`, `extract`, `diff` and `guide`;
+  API under `/api/v1/inventory-backups`. Two rights, `inventory_backup.view` and `inventory_backup.open`, the
+  Administrator's. `abr inventory-backup guide` writes the restore guide for a lost node, a lost cluster, a file changed
+  by mistake or a damaged database from the backup, with the cluster's own names, addresses, disks and files. A rebuild
+  gives the inventories it recreates their name, cluster and nodes from the envelope of their newest inventory backup.
   [doc/InventoryBackup.md](doc/InventoryBackup.md) describes them.
 - `abr backup key add --id <chain>` and `abr job key add` try the given encryption keys on every encrypted restore point
   that has none, as after a rebuild without a configuration backup, and keep each with the points it opens. Needs
@@ -76,7 +83,6 @@ All notable changes to this project are documented in this file.
   Hyper-V and Proxmox VE (VM, backup, encryption, sizes, disks, platform), and record `server_id`, `job_type` and the
   parent's session folder; the restore point API shows them with `session_id` and `recovered`. Points recorded before
   get them from the catalog's copy of their manifest at startup or when the manifest is next read.
-
 - Configuration backups in the repositories: `abr system export --repo <name>` stores the encrypted catalog export in
   the server's own folder of a repository as `.abr-catalog/<server ID>/config-<UTC time>`, through the disk tool, and
   keeps the newest 14 made so. Several servers can use one repository, and none touches the configuration backups of
@@ -230,7 +236,7 @@ All notable changes to this project are documented in this file.
   protected share is restored in its mode when the server starts.
   The ACLs are written through the kernel's extended attributes, so the `acl` package is not needed.
 - A repository's `storage` has `volume_id`, the device of the file system a local or SMB repository is on (null for S3
-  and for a folder that cannot be read), and `backup_bytes`, what its restore points take in the catalog (ABR-691).
+  and for a folder that cannot be read), and `backup_bytes`, what its restore points take in the catalog.
   `used_bytes` is the whole volume's, so two repositories on one disk each reported the disk: the web console counts a
   volume once in its totals and shows `backup_bytes` apart.
 - vSphere backups record each network adapter's model, MAC address and address type, the VM's cores per socket and
@@ -241,9 +247,26 @@ All notable changes to this project are documented in this file.
   `abr restore start --preserve-mac` (`preserve_mac_addresses` in the API) keeps the recorded MAC addresses, for
   VMware restore points that record them; `GET /restore/context` shows the models, the MAC source, `cores_per_socket`,
   `tpm_enabled` and whether the option is available.
+- `abr settings history show | set` and `GET`/`PUT /api/v1/system/history` limit how long finished sessions and audit
+  records are kept, by age and by count: 90 days or 10,000 sessions, and 365 days or 500,000 audit records by default.
+  A server upgraded from an earlier version removes what is beyond these limits after its start. `set` tells how many
+  records new limits remove and asks first.
+- `abr backup import --path` also takes the root of a repository or the folder of a job or VM and imports every session
+  under it, oldest first. Sessions already imported are skipped, one that fails is named with its reason, and the rest
+  still go in.
+- `abr inventory list-vms` shows the connection state of a vSphere VM. The backup of one that is orphaned, inaccessible
+  or invalid fails before a snapshot is taken and says what to do; the job's other VMs are backed up.
 
 ### Changed
 
+- The key of an encrypted backup is protected with Argon2id and a salt of each backup's own. Before, it was one SHA-256
+  of the key, so whoever had a copy of a repository could try keys fast, on all its backups at once. The disk tools do
+  it for vSphere, Hyper-V and Proxmox VE. Earlier backups restore as before.
+  - A server of an earlier version cannot restore the new encrypted backups and says that the key does not decrypt
+    them. Upgrade every server that uses the same repositories.
+  - Earlier backups keep the weaker protection, and a key guessed from one of them also opens later backups made with
+    the same key. Give each encrypted job a new key after the upgrade: `abr job edit --name <job> --set-encryption`.
+    Its next backup is then a full one.
 - A running session saves its progress faster: only what changed is written to the catalog database, and new log lines
   are added to the stored ones. One update of a session with 2,000 log lines takes 0.5 ms instead of 10, with 20 lines
   0.4 instead of 0.55. While the database is slow or does not answer, a session that saves its progress no longer
@@ -373,6 +396,15 @@ All notable changes to this project are documented in this file.
   `--read-threads` and `--read-ahead`, and a Proxmox VE restore passes them to nbdkit-abr-plugin on the node through
   its run file. More requests in flight hide the endpoint's latency; in the lab, 8 threads read a chain from MinIO in
   half the time 4 took. Tools and providers older than the options read with their own defaults.
+- A vCenter inventory is read with a few bulk requests: 41 on a vCenter with 98 VMs and 8 hosts, where a rescan made
+  about 840, one after the other.
+- `abr repo add`, `edit` and `verify` and the connection test of an S3 repository name what failed: the credentials, the
+  region with the one expected, TLS, the bucket, or the permission to read or delete. The connection test and `abr repo
+  verify` no longer create a missing bucket.
+- `--active-full-every` and `--verify-every` take one day or more, as `--synthetic-full-every` does. A job stored with a
+  shorter interval keeps it.
+- The descriptions of repositories and inventories may be written in any script, as those of jobs.
+- Removing the server package also removes the `abr-smb-*` accounts of its shares.
 
 ### Fixed
 
@@ -481,6 +513,16 @@ All notable changes to this project are documented in this file.
   `/run/altastor-backup-mounts/<repository id>.trial`, even after the repository was removed. A trial mount in use is
   now detached, and one left behind goes with the next such edit or with the repository. While it was there, a new
   password for the same share was not tried before the swap.
+- vSphere: a backup over the SOAP API of a VM whose quiesced snapshot keeps the disk in a delta of its own, as Windows
+  with VSS does, failed with "no disk matching the given selector".
+- vSphere: an incremental over the SOAP API reads through the whole disk, but got only the time its changed blocks
+  would take, and was stopped on a large disk. It now gets the time of a full backup.
+- vSphere: when vCenter's task to create the VM of a restore failed and the host finished the VM all the same, it stayed
+  behind, powered off. The restore now waits for such a VM and removes it, or names it in a warning.
+- Two restores onto the same new VM name could run at once, and the one that failed removed the VM of the other. The
+  second is now refused with 409 `restore_target_busy`.
+- The result of a disk tool could arrive damaged, because reading its progress moved the place it wrote at.
+- `abr repo edit` of an S3 repository refused an option given with the value it has.
 - A backup into a repository whose disk was not mounted was written to the system disk, into the folder the disk is
   mounted at, and hidden there once the disk was back. The server now remembers where the disk of a repository is
   mounted, and refuses backups, copies, verifications, rescans and deletes at once while its folder is gone, on another
@@ -516,10 +558,6 @@ All notable changes to this project are documented in this file.
   it in the VM's `disk_capacity_bytes`; when the storage tells none, the disk is still shown as 0 B.
 - `abr repo rebuild --output json` ended with exit code 0 when a session was unreadable or had no parent, while the
   table form ended with 4 as documented, so a script took an incomplete rebuild for a complete one. Both forms exit 4.
-- An NFS repository address was compared with the other repositories as a folder of the server's working
-  directory: abr repo add refused one with repository_path_overlaps when that directory lay inside a local repository,
-  and missed the same export written with the server name in capitals. An NFS address is now compared with the NFS
-  addresses of the same server only, and the unit tests no longer depend on the folder they run from.
 - Anybody who reaches the server could lock a user out with five wrong passwords, try passwords for many user names
   without a limit, and take the processor time from every other request by sending sign-ins at the same time, which also
   let more than five attempts through. Failed attempts are now counted for the user name together with the client's
@@ -1141,7 +1179,7 @@ All notable changes to this project are documented in this file.
   `abr inventory list-vms`, since PVE's cluster status lags by a few seconds; it now comes from the VM's own status,
   as backups and restores read it, and the guest agent of a VM that no longer runs is not asked for its address.
 - A Proxmox VE rescan right after a VM was made a template recorded it as an ordinary VM, so `proxmox.template` of
-  `GET /api/v1/inventories/vms/tree` was false and the Web UI did not mark it (ABR-741): PVE's cluster status lags here
+  `GET /api/v1/inventories/vms/tree` was false and the Web UI did not mark it: PVE's cluster status lags here
   too. The template mark now comes from the VM's configuration, as its disks do.
 - A verify of a repository saved the manifests it had not taken, but `POST /api/v1/repositories/{id}/verify` did not say
   so, and `abr repo verify` printed nothing about them; the answer now has `pending_manifests` and `migrated_manifests`,
@@ -1202,7 +1240,7 @@ All notable changes to this project are documented in this file.
   Needs abr-pve-backup 1.0.13.
 - A Proxmox VE backup stopped from AltaStor left its VM locked `backup` with its fleecing images, and the guest's file
   systems frozen when the stop came during the guest agent's freeze, so that every later backup of the VM failed with
-  "VM is locked (backup)" (ABR-769). PVE stops a task with SIGTERM and SIGKILL 5 s later, and vzdump takes the SIGTERM
+  "VM is locked (backup)". PVE stops a task with SIGTERM and SIGKILL 5 s later, and vzdump takes the SIGTERM
   during a freeze for a failed freeze and goes on until the SIGKILL ends it before its clean-up.
   A stop now goes to the provider through the node helper, and the provider fails the backup at its next step, so that
   vzdump's own error path thaws the guest, removes the snapshot access and the fleecing images and unlocks the VM.
@@ -1212,28 +1250,28 @@ All notable changes to this project are documented in this file.
   helper repairs what it left on the VM: snapshot access, fleecing images, frozen guest, a VM started for the backup,
   and the lock; the session log says what it did, and the session names what stays with the command that clears it.
   Needs abr-pve-backup 1.0.14.
-- A Proxmox VE backup in progress gave no `processed_bytes` or `transferred_bytes` until it ended (ABR-694).
+- A Proxmox VE backup in progress gave no `processed_bytes` or `transferred_bytes` until it ended.
   Its session now says what it has read and stored so far, as a VMware or Hyper-V one does: a disk in a full backup
   counts its percent of its size, a disk that is done the bytes the provider reported for it, and what is stored is
   measured in the session's folder when the backup server sees it (a local or SMB repository), every few seconds.
-- The inventory tree had no `ip_address` for a Proxmox VE VM and no `cpu_model` for its node (ABR-694).
+- The inventory tree had no `ip_address` for a Proxmox VE VM and no `cpu_model` for its node.
   A rescan now asks the QEMU guest agent of each running VM that turns it on for its address, and reads each node's
   CPU model. The agent needs the new privilege `VM.GuestAgent.Audit` of role `AltaStorBackup`: an inventory set up
   before shows no addresses until `abr inventory edit --password` sets the cluster up again.
 - The "Backup job failed" message of a run whose failed VMs the job retries came about half an hour after the first
   failure, after the last attempt (3 more, 10 minutes apart, by default), and said nothing of the attempts, so it looked
-  lost (ABR-705). It still comes once, after the last attempt, so a VM a retry backs up sends no failure; it now says
+  lost. It still comes once, after the last attempt, so a VM a retry backs up sends no failure; it now says
   how many attempts each VM had and that the job retries, and `doc/Notifications.md` says when it comes.
 - A backup that failed before it started on something another attempt cannot fix was retried all the same, so a run
   refused for every VM sent its "Backup job failed" message only after the last retry, half an hour later, and a wrong
-  password was tried four times (ABR-705, reopened). A VM whose hypervisor refused AltaStor's sign-in (vCenter's
+  password was tried four times. A VM whose hypervisor refused AltaStor's sign-in (vCenter's
   InvalidLogin, a Hyper-V host that rejects the credentials, a PVE API token refused with 401), whose stored password
   the server can no longer read, or whose repository folder refuses the service's writes (permission denied, operation
   not permitted, read-only) is no longer retried (`failure_kind` `refused`). Its run ends at once, and the message names
   such a VM "not retried" and says to fix the cause and run the job again.
 - `GET /inventories/vms/tree` did not tell a Proxmox VE VM with a disk marked `backup=0`, a physical disk passed through
   by its path, or a template from an ordinary one, so neither the console nor a script could say what a job would leave
-  out (ABR-741). A Proxmox VE VM node now carries `proxmox`: `template`, and per disk its storage, volume or device path,
+  out. A Proxmox VE VM node now carries `proxmox`: `template`, and per disk its storage, volume or device path,
   format, size, `backup` (false for a disk vzdump leaves out) and `passthrough`.
 - A certificate that could not be parsed was refused with the cryptography library's own words in the message ("error
   parsing asn1 value: ParseError { kind: UnexpectedTag ... }", or a link to its FAQ), which the console showed under the

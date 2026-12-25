@@ -50,7 +50,7 @@ normal use.
 
 ### Pointing the server at the data mover
 
-VMware and Hyper-V disks are moved by the tools of the `abr-disk-tools` repository.
+VMware, Hyper-V and Proxmox VE disks are moved by the tools of the `abr-disk-tools` repository.
 Its README covers the builds, the Windows one cross-built on Linux included.
 
 For VMware backup and restore, build `abr-vmdk-tool` with the `linux` preset and point this repository at the launcher:
@@ -80,6 +80,10 @@ Without it the server looks in `tools/abr-vhdx-tool/x64/`, where the `altastor-b
 and then in `tools/abr-vhdx-tool/`, as above.
 With none there each host must have the tool installed already, at `ALTASTOR_HYPERV_TOOL_PATH`
 (`C:\Program Files\AltaStor\abr-vhdx-tool.exe`).
+
+Proxmox VE disks are moved on the cluster's nodes, by the `abr-pve-backup` package of the repository of that name.
+The server installs it on the nodes, from `tools/abr-pve-backup/` in this checkout or the package file that
+`ALTASTOR_PVE_PACKAGE_PATH` names.
 
 ## Tests
 
