@@ -399,6 +399,7 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         with self.assertRaises(ApiError) as missing_ctx:
             self._add("Missing", missing)
         self.assertIn("does not exist", missing_ctx.exception.message)
+        self.assertEqual(missing_ctx.exception.details["checks"], [{"name": "exists", "status": "failed"}])
 
         a_file = Path(self._root) / "a-file"
         a_file.write_text("not a directory")
@@ -406,6 +407,28 @@ class LocalRepositoryPathPermissionTests(unittest.TestCase):
         with self.assertRaises(ApiError) as file_ctx:
             self._add("AFile", a_file)
         self.assertIn("not a directory", file_ctx.exception.message)
+
+    def test_a_folder_that_cannot_be_reached_is_refused_with_the_check_that_failed(self) -> None:
+        path = self._dir("host-down", 0o750)
+        for name, stat_result, reason in (
+            ("missing", (False, False, None), "Path does not exist"),
+            ("unreachable", (False, False, "[Errno 112] Host is down"), "Host is down"),
+        ):
+            for repo_type, share in (
+                ("local", {}),
+                ("smb", {"server": "nas.example.test", "share": "Backups", "username": "LAB\\abr", "password": "secret"}),
+            ):
+                with (
+                    self.subTest(name=name, repo_type=repo_type),
+                    patch.object(repository_checks, "_stat_operator_path", return_value=stat_result),
+                    self.assertRaises(ApiError) as ctx,
+                ):
+                    repository_admin.create_repository_record({"name": "NAS", "type": repo_type, "path": str(path), **share})
+                self.assertEqual((ctx.exception.status_code, ctx.exception.code), (422, "invalid_repository"))
+                self.assertIn(reason, ctx.exception.message)
+                self.assertEqual(ctx.exception.details["path"], str(path))
+                self.assertEqual(ctx.exception.details["checks"], [{"name": "exists", "status": "failed"}])
+        self.assertEqual(REPOSITORIES, {})
 
 
 if __name__ == "__main__":

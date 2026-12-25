@@ -376,6 +376,9 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- POST /api/v1/repositories refused a folder that does not exist or cannot be reached without naming the check that
+  failed, unlike the connection test and verify, so the console could not ask whether the share is mounted there. The
+  refusal now carries the failed check `exists`.
 - abr repo share protect on was refused for a local repository at the root of an ext4 disk of its own: "cannot change
   the ACL of <repo>/lost+found: it belongs to root", so its backup sessions could not be locked until lost+found was
   given to the service account by hand. The lost+found of such a file system is now left out of the protection when

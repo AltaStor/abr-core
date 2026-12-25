@@ -126,9 +126,11 @@ def create_repository_record(
         repository_checks._ensure_appliance_folder(repo_type, path or "")
         local_path = Path(path)
         exists, is_dir, access_error = repository_checks._stat_operator_path(local_path)
+        no_folder = [{"name": "exists", "status": "failed"}]
         if access_error is not None:
-            raise api_error(422, "invalid_repository", f"Path is not accessible: {local_path} ({access_error})", path=path)
-        common._ensure(exists, 422, "invalid_repository", f"Path does not exist: {local_path}", path=path)
+            message = f"Path is not accessible: {local_path} ({access_error})"
+            raise api_error(422, "invalid_repository", message, path=path, checks=no_folder)
+        common._ensure(exists, 422, "invalid_repository", f"Path does not exist: {local_path}", path=path, checks=no_folder)
         common._ensure(is_dir, 422, "invalid_repository", f"Path is not a directory: {local_path}", path=path)
         repository_checks._refuse_server_state_folder(local_path)
         repository_checks._reject_insecure_local_repository_path(local_path, mounted_by_server=bool((metadata_flags or {}).get("managed_mount")))
