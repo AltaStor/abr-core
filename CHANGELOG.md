@@ -376,6 +376,8 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- The help of abr repo edit --no-host-user said that locked sessions stay locked. It now says that they are no longer
+  protected: the hosts get the repository's account again, which may change and delete every backup.
 - POST /api/v1/repositories refused a folder that does not exist or cannot be reached without naming the check that
   failed, unlike the connection test and verify, so the console could not ask whether the share is mounted there. The
   refusal now carries the failed check `exists`.

@@ -812,8 +812,8 @@ class RepositoryCommands:
             dest="no_host_user",
             action="store_true",
             default=None,
-            help="SMB: remove the host account; the hosts get the repository's account again and new sessions are not "
-            "locked, while locked ones stay locked",
+            help="SMB: remove the host account; the hosts get the repository's account again, which may change and "
+            "delete every backup: new sessions are not locked, and those already locked are no longer protected",
         )
         add_secret_argument(
             edit, "--host-password", env_var=REPO_HOST_PASSWORD_ENV_VAR, help_text="SMB: the host account's password"
