@@ -256,6 +256,26 @@ def _disk_backups(session: FoundSession) -> list[tuple[str, dict[str, Any]]]:
     ]
 
 
+def object_lock_end(session: Any, infos: dict[str, dict[str, Any]]) -> str | None:
+    ends = [
+        str(infos[name]["retention_till"])
+        for name, _disk in _disk_backups(session)
+        if (infos.get(name) or {}).get("retention_till")
+    ]
+    return min(ends).replace("Z", "+00:00") if ends else None
+
+
+def locks_backups(repository: dict[str, Any]) -> bool:
+    if not is_s3_repository(repository):
+        return False
+    try:
+        folder = read_storage_folder_info(repository)
+    except StorageToolError as exc:
+        logger.warning("Could not ask repository %s about Object Lock: %s", repository.get("name"), exc)
+        return False
+    return str(folder.get("immutability_supported") or "none") != "none"
+
+
 def fill_disk_sizes(sessions: list[FoundSession], infos: dict[str, dict[str, Any]]) -> None:
     """Give the disks of older sessions the exact size their backups hold, which their manifests only round."""
     for session in sessions:
@@ -1231,14 +1251,7 @@ class Rebuild:
 
     def _locks_backups(self) -> bool:
         """Whether the points to register may be held under Object Lock. A dry run registers none."""
-        if self.dry_run or not is_s3_repository(self.repository):
-            return False
-        try:
-            folder = read_storage_folder_info(self.repository)
-        except StorageToolError as exc:
-            logger.warning("Could not ask repository %s about Object Lock: %s", self.repository.get("name"), exc)
-            return False
-        return str(folder.get("immutability_supported") or "none") != "none"
+        return not self.dry_run and locks_backups(self.repository)
 
     def _backup_infos(self, sessions: list[FoundSession]) -> dict[str, dict[str, Any]]:
         """What info says of the disk backups, from one run of the tool, by name: the exact sizes of older sessions
@@ -1263,13 +1276,9 @@ class Rebuild:
         for item in registered:
             if item.source != SOURCE_MANIFEST:
                 continue
-            ends = [
-                str(infos[name]["retention_till"])
-                for name, _disk in _disk_backups(item.session)
-                if (infos.get(name) or {}).get("retention_till")
-            ]
-            if ends:
-                item.point["immutability_expires_at"] = min(ends).replace("Z", "+00:00")
+            end = object_lock_end(item.session, infos)
+            if end:
+                item.point["immutability_expires_at"] = end
 
     def _skip(self, session: FoundSession, kind: str, reason: str) -> None:
         self.report["classes"][kind] += 1

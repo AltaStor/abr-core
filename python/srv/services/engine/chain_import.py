@@ -19,10 +19,12 @@ from python.srv.core.storage_tool import (
     INVENTORY_BACKUP_FOLDER,
     MANIFEST_BACKUP_NAME,
     StorageToolError,
+    disk_tool_reads_recursively,
     extract_s3_config,
     is_s3_repository,
     list_repository_names,
     normalize_s3_prefix,
+    read_backup_info_tree,
 )
 from python.srv.core.utils import utc_now
 from python.srv.services import session_lock
@@ -162,6 +164,20 @@ def _folder_key(repository: dict[str, Any], folder: str) -> str:
         return folder.rstrip("/")
 
 
+def _imported_folders(repository: dict[str, Any]) -> set[str]:
+    from python.srv.services.session_manifests import point_storage_folder
+
+    return {
+        _folder_key(repository, folder)
+        for folder in (
+            point_storage_folder(point, repository)
+            for point in point_records.normalized_backup_points()
+            if str(point.get("repository_id") or "") == str(repository.get("id") or "") and point.get("status") not in POINTS_LEAVING
+        )
+        if folder
+    }
+
+
 def _imported_point_at(repository: dict[str, Any], abr_path: str) -> dict[str, Any] | None:
     from python.srv.services.session_manifests import point_storage_folder
 
@@ -239,8 +255,22 @@ def _imported_parent_point(
     )
 
 
+def _lock_ends(repository: dict[str, Any], abr_path: str, sessions: list[_ImportSession]) -> dict[str, str]:
+    from python.srv.services import catalog_rebuild
+
+    if not sessions or not catalog_rebuild.locks_backups(repository) or not disk_tool_reads_recursively():
+        return {}
+    try:
+        infos = read_backup_info_tree(repository, abr_path)
+    except StorageToolError as exc:
+        LOGGER.warning("Could not read until when repository %s holds the backups under %s: %s", repository.get("name"), abr_path, exc)
+        return {}
+    ends = {session.abr_path: catalog_rebuild.object_lock_end(session, infos) for session in sessions}
+    return {path: end for path, end in ends.items() if end}
+
+
 def _import_session(
-    repository: dict[str, Any], session: _ImportSession, found: dict[str, _ImportSession]
+    repository: dict[str, Any], session: _ImportSession, found: dict[str, _ImportSession], lock_end: str | None = None
 ) -> dict[str, Any]:
     """Register one session folder as a restore point under the IDs its manifest names.
 
@@ -299,6 +329,8 @@ def _import_session(
         # The incremental continues the chain its parent is in, also one imported before jobs were kept
         point["chain_id"] = parent.get("chain_id") or point["chain_id"]
         catalog_rebuild.place_details(point, repository)
+    if lock_end:
+        point["immutability_expires_at"] = lock_end
     records = catalog_rebuild.recreate_missing_records([(point, payload)], repository, recovered)
     for job in records["jobs"]:
         point["job_name"] = job.get("name") or point.get("job_name")
@@ -341,8 +373,13 @@ def import_backup_request(*, path_value: str, repo_name: str | None = None, repo
         _read_import_manifest(repository, session, blobs)
     single = len(sessions) == 1 and sessions[0].relative == ""
     found = {session.abr_path: session for session in sessions}
+    imported = _imported_folders(repository)
+    new_sessions = [
+        session for session in sessions if session.manifest is not None and _folder_key(repository, session.abr_path) not in imported
+    ]
+    lock_ends = _lock_ends(repository, abr_path, new_sessions)
     if single:
-        point = _import_session(repository, sessions[0], found)
+        point = _import_session(repository, sessions[0], found, lock_ends.get(sessions[0].abr_path))
         return backup_tree.get_backup_chain(point["chain_id"])
 
     ordered = sorted(sessions, key=lambda session: (session.created_at, session.label))
@@ -350,7 +387,7 @@ def import_backup_request(*, path_value: str, repo_name: str | None = None, repo
     for session in ordered:
         entry: dict[str, Any] = {"path": session.label}
         try:
-            point = _import_session(repository, session, found)
+            point = _import_session(repository, session, found, lock_ends.get(session.abr_path))
             entry.update({"result": "imported", "restore_point_id": point.get("id"), "backup_id": point.get("chain_id")})
         except ApiError as exc:
             entry["result"] = "already_imported" if exc.code == "import_already_done" else "failed"
@@ -388,7 +425,8 @@ def import_backup_chain(*, path_value: str, repo_name: str | None = None, repo_i
     _read_import_manifest(repository, session)
     if session.manifest is None and "holds disk backups but no manifest" in session.error:
         raise api_error(404, "import_path_not_found", "Import path not found", path=label)
-    point = _import_session(repository, session, {session.abr_path: session})
+    lock_end = _lock_ends(repository, abr_path, [session]).get(session.abr_path) if session.manifest is not None else None
+    point = _import_session(repository, session, {session.abr_path: session}, lock_end)
     return backup_tree.get_backup_chain(point["chain_id"])
 
 

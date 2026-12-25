@@ -376,6 +376,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- abr backup import from an S3 repository with Object Lock registered the restore points without the date their data
+  is locked until: backup info showed no IMMUTABLE UNTIL, and a backup delete before the lock ended was tried again at
+  every start and every 15 minutes, with warnings, until it ended. The import now reads that date as abr repo rebuild
+  does. [doc/AltaStorCLI.md](doc/AltaStorCLI.md) describes it.
 - A notification queued while the server started, such as "Server clock jumped forward; retention is paused"
   after the server was off for more than a day, went out twice: the start took it for one left waiting from before
   the restart and queued it again, and its delivery history showed two attempts. The start now takes up only what

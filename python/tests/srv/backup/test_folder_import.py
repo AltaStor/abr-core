@@ -287,7 +287,7 @@ class FolderImportTests(unittest.TestCase):
 
         self.assertNotIn("details", point)
 
-    def test_an_s3_repository_is_imported_and_counted_through_the_tool_as_well(self) -> None:
+    def _s3_sessions(self) -> None:
         bucket = self.root / "bucket"
         self.tool.bucket_root = bucket
         REPOSITORIES["s3"] = {"id": "s3", "name": "S3", "type": "s3", "s3": {"bucket": "abr", "prefix": "lab"}}
@@ -307,6 +307,17 @@ class FolderImportTests(unittest.TestCase):
             }
             (session / "manifest.abrm").write_text(json.dumps(manifest), encoding="utf-8")
 
+    def _s3_points(self) -> list[dict]:
+        return sorted((point for point in BACKUPS.values() if point["repository_id"] == "s3"), key=lambda point: point["created_at"])
+
+    def _locked(self) -> None:
+        self._s3_sessions()
+        self.tool.object_lock = "governance"
+        self.tool.infos["job-1/vm-s/t1/scsi0"] = {"retention_till": "2027-01-01T00:00:00Z"}
+        self.tool.infos["job-1/vm-s/t2/scsi0"] = {"retention_till": "2027-01-02T00:00:00Z"}
+
+    def test_an_s3_repository_is_imported_and_counted_through_the_tool_as_well(self) -> None:
+        self._s3_sessions()
         self.assertEqual(len(engine_chain_import.sessions_not_in_catalog(REPOSITORIES["s3"])), 2)
         result = engine_chain_import.import_backup_request(path_value="", repo_id="s3")
 
@@ -318,6 +329,82 @@ class FolderImportTests(unittest.TestCase):
         self.assertEqual(incremental["artifact"]["disks"][0]["abr_path"], "lab/job-1/vm-s/t2")
         self.assertEqual(result["path"], "s3://abr/lab")
         self.assertEqual(engine_chain_import.sessions_not_in_catalog(REPOSITORIES["s3"]), [])
+
+    def test_points_imported_from_a_locked_s3_repository_learn_until_when_they_are_held(self) -> None:
+        self._locked()
+
+        engine_chain_import.import_backup_request(path_value="", repo_id="s3")
+
+        self.assertEqual(
+            [point["immutability_expires_at"] for point in self._s3_points()],
+            ["2027-01-01T00:00:00+00:00", "2027-01-02T00:00:00+00:00"],
+        )
+        self.assertEqual([tree for tree in self.tool.trees if tree[0] == "info"], [("info", str(self.root / "bucket" / "lab"))])
+
+    def test_a_second_import_asks_no_lock_for_the_sessions_it_already_holds(self) -> None:
+        self._locked()
+        engine_chain_import.import_backup_request(path_value="", repo_id="s3")
+
+        again = engine_chain_import.import_backup_request(path_value="", repo_id="s3")
+
+        self.assertEqual(again["already_imported"], 2)
+        self.assertEqual(len([tree for tree in self.tool.trees if tree[0] == "info"]), 1)
+
+    def test_one_session_imported_alone_learns_its_own_lock(self) -> None:
+        self._locked()
+        self.tool.infos["scsi0"] = {"retention_till": "2027-01-01T00:00:00Z"}
+
+        engine_chain_import.import_backup_request(path_value="job-1/vm-s/t1", repo_id="s3")
+
+        (point,) = self._s3_points()
+        self.assertEqual(point["immutability_expires_at"], "2027-01-01T00:00:00+00:00")
+
+    def test_a_backup_held_under_several_dates_is_held_until_the_first_ends(self) -> None:
+        self._locked()
+        (self.root / "bucket" / "lab" / "job-1" / "vm-s" / "t1" / "scsi1.abri").write_bytes(b"index")
+        path = self.root / "bucket" / "lab" / "job-1" / "vm-s" / "t1" / "manifest.abrm"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["disks"].append({"index": 2, "abr_path": "lab/job-1/vm-s/t1", "abr_backup_name": "scsi1"})
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.tool.infos["scsi0"] = {"retention_till": "2027-01-01T00:00:00Z"}
+        self.tool.infos["scsi1"] = {"retention_till": "2026-12-31T00:00:00Z"}
+
+        engine_chain_import.import_backup_request(path_value="job-1/vm-s/t1", repo_id="s3")
+
+        (point,) = self._s3_points()
+        self.assertEqual(point["immutability_expires_at"], "2026-12-31T00:00:00+00:00")
+
+    def test_a_repository_without_object_lock_is_not_asked_about_locks(self) -> None:
+        self._s3_sessions()
+        self.tool.infos["job-1/vm-s/t1/scsi0"] = {"retention_till": "2027-01-01T00:00:00Z"}
+
+        engine_chain_import.import_backup_request(path_value="", repo_id="s3")
+
+        self.assertEqual([point.get("immutability_expires_at") for point in self._s3_points()], [None, None])
+        self.assertNotIn("info", [tree[0] for tree in self.tool.trees])
+
+    def test_the_import_goes_on_when_the_locks_cannot_be_read(self) -> None:
+        self._locked()
+        refusal = StorageToolError("Access Denied")
+
+        with (
+            patch.object(chain_import, "read_backup_info_tree", side_effect=refusal),
+            self.assertLogs("python.srv.services.engine.chain_import", level="WARNING") as logged,
+        ):
+            result = engine_chain_import.import_backup_request(path_value="", repo_id="s3")
+
+        self.assertEqual(result["imported"], 2)
+        self.assertEqual([point.get("immutability_expires_at") for point in self._s3_points()], [None, None])
+        self.assertIn("Access Denied", logged.output[0])
+
+    def test_a_tool_without_recursive_reads_imports_without_the_locks(self) -> None:
+        self._locked()
+        self.tool.recursive = False
+
+        result = engine_chain_import.import_backup_request(path_value="", repo_id="s3")
+
+        self.assertEqual(result["imported"], 2)
+        self.assertEqual([point.get("immutability_expires_at") for point in self._s3_points()], [None, None])
 
 
 class FolderImportApiTests(unittest.TestCase):
