@@ -192,9 +192,18 @@ covers how to prepare the share for it.
 `--password` without a value reads `ABR_REPO_PASSWORD` or prompts for it, so the
 password never shows on the command line.
 
-The appliance creates every backup folder itself, owned by the user its server
-runs as and writable by nobody else (mode 0750), so the share must write as
-that user (Samba's `force user`), and every node needs TCP 445 to it.
+Every node needs TCP 445 to the share. The appliance creates every backup
+folder itself, so the hosts must be able to write into folders it made:
+
+- **A share on another server** is mounted on the appliance with the
+  repository's account, which the hosts use as well, so it needs no
+  `force user`.
+- **A share that Samba on the appliance itself serves** from `--path` must
+  write as the user the appliance's server runs as (Samba's `force user`): the
+  folders belong to that user and nobody else may write into them (mode 0750).
+- **A share for a host account** must not have `force user`. It keeps NT ACLs,
+  by which the server opens each session for the hosts and locks it again; see
+  `LockedSessions.md`.
 
 The encryption keys and the S3 secret key reach the tool on its standard
 input (`--stdin-keys`), never on its command line, where process-creation
