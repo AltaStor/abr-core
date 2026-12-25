@@ -376,6 +376,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A notification queued while the server started, such as "Server clock jumped forward; retention is paused"
+  after the server was off for more than a day, went out twice: the start took it for one left waiting from before
+  the restart and queued it again, and its delivery history showed two attempts. The start now takes up only what
+  waited before the server stopped. [doc/AltaStorCLI.md](doc/AltaStorCLI.md) describes it.
 - Hyper-V: the reference point records of a VM deleted in Hyper-V were never dropped. After every deletion of a
   Hyper-V job or backup, every inventory rescan and every server start the server looked for the VM on every node
   again and logged a warning. When every node answers that the VM is not there, its records are now dropped; a

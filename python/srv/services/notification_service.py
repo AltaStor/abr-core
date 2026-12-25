@@ -185,11 +185,15 @@ class _Channel:
         self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
         self._delivering = threading.Lock()
+        self._new_before_resume: set[str] | None = set()
 
     def submit(self, notification: Notification) -> bool:
         if not self.module.wants(notification):
             return False
         entry = new_entry(notification, self.module.describe(notification), status="queued", attempts=0)
+        new_ids = self._new_before_resume
+        if new_ids is not None:
+            new_ids.add(entry["id"])
         try:
             self._queue.put_nowait(_Delivery(notification, entry))
         except queue.Full:
@@ -217,10 +221,11 @@ class _Channel:
         self._finish(entry)
 
     def resume(self) -> int:
+        new_ids = self._new_before_resume if self._new_before_resume is not None else set()
         kept = self.waiting.items()
         resumed = 0
         for entry in reversed(self.history.items()):
-            if entry.get("status") not in WAITING_STATUSES:
+            if entry.get("status") not in WAITING_STATUSES or str(entry.get("id")) in new_ids:
                 continue
             stored = kept.pop(str(entry.get("id")), None)
             if stored is None:
@@ -234,7 +239,9 @@ class _Channel:
             self._schedule(_Delivery(_notification(stored), entry), delay)
             resumed += 1
         for entry_id in kept:
-            self.waiting.drop(entry_id)
+            if entry_id not in new_ids:
+                self.waiting.drop(entry_id)
+        self._new_before_resume = None
         if resumed:
             self._ensure_worker()
             LOGGER.info("%s: %d notification(s) waiting before the restart are taken up again.", self.module.LABEL, resumed)

@@ -228,6 +228,71 @@ class NoRestartTests(_RestartCase):
         self.assertNotIn("details", entry)
 
 
+class QueuedAtStartTests(_RestartCase):
+    def resumed(self, channel: notification_service._Channel) -> int:
+        with patch.object(channel, "_ensure_worker"):
+            return channel.resume()
+
+    def test_a_message_queued_at_start_is_not_taken_up_as_one_left_waiting(self) -> None:
+        channel = self.channel()
+        self.submit(channel)
+        self.assertEqual(self.resumed(channel), 0)
+        self.assertEqual(channel._queue.qsize(), 1)
+        self.drain(channel)
+        entry = self.only_entry(channel)
+        self.assertEqual((entry["status"], entry["attempts"]), ("sent", 1))
+        self.assertEqual(len(self.module.sent), 1)
+
+    def test_one_left_from_before_goes_beside_one_queued_at_start(self) -> None:
+        self.submit(self.channel())
+        after = self.channel()
+        self.submit(after)
+        self.assertEqual(self.resumed(after), 1)
+        self.drain(after)
+        self.assertEqual(len(self.module.sent), 2)
+        self.assertEqual([(item["status"], item["attempts"]) for item in after.history.items()], [("sent", 1), ("sent", 1)])
+        self.assertEqual(after.waiting.items(), {})
+
+    def test_a_message_queued_at_start_stays_kept_for_the_next_restart(self) -> None:
+        channel = self.channel()
+        entry_id = self.submit(channel)["id"]
+        self.assertEqual(self.resumed(channel), 0)
+        self.assertEqual(channel._queue.qsize(), 1)
+        self.assertIn(entry_id, channel.waiting.items())
+        after = self.restarted()
+        self.drain(after)
+        self.assertEqual(self.only_entry(after)["status"], "sent")
+        self.assertEqual(len(self.module.sent), 1)
+
+    def test_a_message_kept_before_it_reached_the_history_is_not_dropped(self) -> None:
+        channel = self.channel()
+        channel._new_before_resume.add("racing")
+        channel.waiting.keep("racing", NOTIFICATION)
+        self.resumed(channel)
+        self.assertIn("racing", channel.waiting.items())
+
+    def test_a_retry_set_before_the_start_ended_is_not_doubled(self) -> None:
+        channel = self.channel()
+        self.module.outcomes = [temporary()]
+        self.submit(channel)
+        self.drain(channel)
+        self.assertEqual(self.resumed(channel), 0)
+        self.assertEqual(len(self.timers), 1)
+        self.timers[0][1]()
+        self.drain(channel)
+        entry = self.only_entry(channel)
+        self.assertEqual((entry["status"], entry["attempts"]), ("sent", 2))
+        self.assertEqual(len(self.module.sent), 2)
+
+    def test_after_the_start_new_messages_are_no_longer_counted(self) -> None:
+        channel = self.channel()
+        self.resumed(channel)
+        self.submit(channel)
+        self.assertIsNone(channel._new_before_resume)
+        self.drain(channel)
+        self.assertEqual(self.only_entry(channel)["status"], "sent")
+
+
 class InterruptedAttemptTests(_RestartCase):
     def interrupted(self, repeat: bool) -> notification_service._Channel:
         self.module.REPEAT_AFTER_RESTART = repeat
