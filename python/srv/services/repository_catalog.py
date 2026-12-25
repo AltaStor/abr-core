@@ -25,6 +25,7 @@ import logging
 import os
 import threading
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any, Iterable
 from urllib.parse import urlsplit, urlunsplit
 
@@ -46,7 +47,6 @@ from python.srv.core.storage_tool import (
     apply_repository_immutability,
     disk_tool_lists_metadata,
     extract_s3_config,
-    immutability_is_enabled,
     is_abr_repository,
     is_s3_repository,
     list_repository_names,
@@ -67,6 +67,7 @@ from python.srv.services.catalog_folder import (
     no_folder,
     server_label,
 )
+from python.srv.services.object_holds import object_lock, refused_by_a_hold
 
 logger = logging.getLogger(__name__)
 
@@ -630,23 +631,36 @@ def load_definitions(repository: dict[str, Any], server_id: str, name: str) -> d
 
 def write_job_definitions(repository: dict[str, Any], document: dict[str, Any]) -> str:
     """Store a document of job definitions, hold it as the repository holds backups, and drop the oldest beyond those
-    kept. Answers its name."""
+    kept. Answers its name.
+
+    One that Object Lock still holds, by the time in its name and the retention of the repository, is not tried: it
+    goes at a write after its hold. A longer hold, as from before the retention was made shorter, shows only by the
+    refusal, which is no warning when the storage names the hold.
+    """
     name = f"{DEFINITIONS_PREFIX}{_now().strftime(STAMP_FORMAT)}"
     folder = catalog_path(repository, str(document["server_id"]))
     save_metadata(repository, folder, name, json.dumps(document, indent=1), timeout=300, create_folder=True)
-    if is_s3_repository(repository):
-        lock = normalize_immutability_config(extract_s3_config(repository).get("immutability"))
-        if immutability_is_enabled(lock):
-            apply_repository_immutability(
-                repository, folder, name, retention_days=int(lock["retention_days"]), timeout=300
-            )
-    for older in _definition_names(repository, str(document["server_id"]))[DEFINITIONS_KEPT:]:
+    lock = object_lock(repository)
+    if lock:
+        apply_repository_immutability(repository, folder, name, retention_days=int(lock["retention_days"]), timeout=300)
+    _remove_definitions(
+        repository, folder, _definition_names(repository, str(document["server_id"]))[DEFINITIONS_KEPT:], lock
+    )
+    return name
+
+
+def _remove_definitions(repository: dict[str, Any], folder: str, names: list[str], lock: dict[str, Any] | None) -> None:
+    now = _now()
+    names_a_hold = partial(refused_by_a_hold, repository, lock, None, now=now)
+    for name in names:
+        written = catalog_folder.definitions_time(name)
+        if lock and written and now < written + timedelta(days=int(lock["retention_days"])):
+            continue
         try:
-            remove_disk_tool_backup(repository, folder, older, timeout=120)
+            remove_disk_tool_backup(repository, folder, name, timeout=120, quiet_failure=names_a_hold)
         except StorageToolError as exc:
             # Held under Object Lock: it goes once its retention ends
-            logger.debug("Kept the job definitions %s of repository %s: %s", older, repository.get("name"), exc)
-    return name
+            logger.debug("Kept the job definitions %s of repository %s: %s", name, repository.get("name"), exc)
 
 
 def _backups_finished_since(moment: datetime, now: datetime) -> bool:

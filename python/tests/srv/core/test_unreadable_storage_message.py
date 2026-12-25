@@ -8,6 +8,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from python.srv.core import storage_tool
@@ -44,12 +45,12 @@ class UnreadableDirectoryMessageTests(unittest.TestCase):
         self.session = self.root / "repo" / "job" / "vm" / "session"
         self.session.mkdir(parents=True)
 
-    def _fail(self, args: list[str], stderr: str) -> StorageToolError:
+    def _fail(self, args: list[str], stderr: str, **options: Any) -> StorageToolError:
         completed = CompletedProcess(args=args, returncode=1, stdout="", stderr=stderr)
         with patch.object(storage_tool, "run_disk_tool_process", return_value=completed), self.assertRaises(
             StorageToolError
         ) as ctx:
-            run_disk_tool(args, tool_path=self.tool)
+            run_disk_tool(args, tool_path=self.tool, **options)
         return ctx.exception
 
     def test_a_folder_the_disk_cannot_read_is_named_as_a_read_error(self) -> None:
@@ -113,6 +114,16 @@ class UnreadableDirectoryMessageTests(unittest.TestCase):
         gone = self.root / "repo" / "gone"
         with self.assertNoLogs("python.srv.core.storage_tool", level="WARNING"):
             self._fail(["remove", "--name", "01-disk.vmdk", "--force"], _tool_says_missing(str(gone)))
+
+    def test_only_the_failure_a_caller_expects_is_no_warning(self) -> None:
+        args = ["remove", "--name", "jobs-1", "--force"]
+        expected = {"quiet_failure": lambda reason: "WORM" in reason}
+        with self.assertNoLogs("python.srv.core.storage_tool", level="WARNING"):
+            self._fail(args, "Object is WORM protected", **expected)
+        with self.assertLogs("python.srv.core.storage_tool", level="WARNING") as logs:
+            self._fail(args, "Access Denied", **expected)
+
+        self.assertIn("Storage operation remove jobs-1", logs.output[0])
 
 
 class VerifyArtifactReadErrorTests(unittest.TestCase):

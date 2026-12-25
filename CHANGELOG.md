@@ -379,6 +379,10 @@ All notable changes to this project are documented in this file.
 - POST /api/v1/repositories refused a folder that does not exist or cannot be reached without naming the check that
   failed, unlike the connection test and verify, so the console could not ask whether the share is mounted there. The
   refusal now carries the failed check `exists`.
+- In an S3 repository with Object Lock the server tried to delete every job definitions document beyond the newest 14
+  again at each write, also while Object Lock still held it, and logged each refusal as a warning: up to 2000 lines a
+  day with a retention of one day. A document still held is now not tried, a longer hold is no warning, and any other
+  refusal still is one. [doc/ServerStateRecovery.md](doc/ServerStateRecovery.md) describes it.
 - abr repo share protect on was refused for a local repository at the root of an ext4 disk of its own: "cannot change
   the ACL of <repo>/lost+found: it belongs to root", so its backup sessions could not be locked until lost+found was
   given to the service account by hand. The lost+found of such a file system is now left out of the protection when

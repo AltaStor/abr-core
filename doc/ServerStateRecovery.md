@@ -276,7 +276,8 @@ Besides the sessions, every repository holds under `.abr-catalog`:
   once a day; a last write dated later than the server's clock, as after the
   clock was set back, counts as long ago, so they are written at the next check,
   and documents dated later than the clock are read after the others. The
-  newest 14 are kept. `abr repo show-jobs` shows them. They
+  newest 14 are kept; under Object Lock an older one also stays until its hold
+  ends and goes at the first write after it. `abr repo show-jobs` shows them. They
   hold no key, credential or user name, but whoever can read the repository can
   read the server's host name, the job and VM names, the schedules and the
   inventory addresses.

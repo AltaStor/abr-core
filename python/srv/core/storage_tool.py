@@ -1228,8 +1228,10 @@ def remove_disk_tool_backup(
     backup_name: str,
     *,
     timeout: int | None = None,
+    quiet_failure: bool | Callable[[str], bool] = False,
 ) -> None:
-    """Delete one stored backup."""
+    """Delete one stored backup. quiet_failure, or its answer to the reason of a refusal, keeps an expected refusal out
+    of the warnings of the log."""
     run_disk_tool(
         [
             "remove",
@@ -1241,6 +1243,7 @@ def remove_disk_tool_backup(
             *disk_tool_storage_args(repository, abr_path=abr_path),
         ],
         timeout=timeout,
+        quiet_failure=quiet_failure,
     )
 
 
@@ -1893,7 +1896,7 @@ def run_disk_tool(
     on_progress: Callable[[int, int], None] | None = None,
     progress_poll_seconds: float | None = None,
     should_cancel: Callable[[], bool] | None = None,
-    quiet_failure: bool = False,
+    quiet_failure: bool | Callable[[str], bool] = False,
     input_text: str | None = None,
     max_capture_bytes: int | None = None,
 ) -> CompletedProcess:
@@ -1936,8 +1939,9 @@ def run_disk_tool(
         # Removing what was never written (cleanup after a failed run) is
         # not a storage problem worth a warning.
         absent = args[:1] == ["remove"] and _reports_absent_backup(stderr)
+        quiet = quiet_failure(stderr) if callable(quiet_failure) else quiet_failure
         logger.log(
-            logging.WARNING if mutating and not absent and not quiet_failure else logging.DEBUG,
+            logging.WARNING if mutating and not absent and not quiet else logging.DEBUG,
             "Storage operation %s failed after %.1fs: %s",
             operation,
             elapsed,

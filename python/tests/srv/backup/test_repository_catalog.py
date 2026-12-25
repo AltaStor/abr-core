@@ -20,6 +20,7 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
+from python.srv.core.storage_tool import StorageToolError
 from python.srv.services import catalog_folder, repository_catalog, session_manifests
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import job_records, repository_admin, session_records
@@ -187,6 +188,56 @@ class JobDefinitionsTests(_Catalog):
         names = [repository_catalog.write_job_definitions(REPOSITORIES["repo"], document) for _ in range(17)]
 
         self.assertEqual([path.stem for path in self.definitions_files()], sorted(names)[-14:])
+
+    def locked_bucket(self, days: int = 1) -> dict[str, Any]:
+        self.tool.bucket_root = self.root
+        self.enterContext(patch.object(repository_catalog, "apply_repository_immutability"))
+        REPOSITORIES["locked"] = {
+            "id": "locked",
+            "name": "Locked",
+            "type": "s3",
+            "s3": {"bucket": "backups", "immutability": {"mode": "governance", "retention_days": days}},
+        }
+        return REPOSITORIES["locked"]
+
+    def write_at(self, repository: dict[str, Any], *moments: datetime) -> list[str]:
+        document = repository_catalog.job_definitions()
+        names = []
+        for moment in moments:
+            with patch.object(repository_catalog, "_now", return_value=moment):
+                names.append(repository_catalog.write_job_definitions(repository, document))
+        return names
+
+    def test_one_object_lock_still_holds_is_not_tried_until_its_hold_ends(self) -> None:
+        self.catalog()
+        repository = self.locked_bucket(days=1)
+        start = datetime(2026, 12, 24, tzinfo=timezone.utc)
+        with patch.object(self.tool, "remove", wraps=self.tool.remove) as remove:
+            names = self.write_at(repository, *(start + timedelta(minutes=15 * index) for index in range(20)))
+            remove.assert_not_called()
+
+            names += self.write_at(repository, start + timedelta(days=1, minutes=30))
+
+        self.assertEqual(sorted(call.args[2] for call in remove.call_args_list), names[:3])
+        self.assertEqual([path.stem for path in self.definitions_files()], names[3:])
+
+    def test_only_a_refusal_by_a_hold_is_kept_out_of_the_warnings(self) -> None:
+        self.catalog()
+        start = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        worm = "deleteObject: InvalidRequest: Object is WORM protected and cannot be overwritten"
+        denied = "deleteObject: AccessDenied: Access Denied."
+        for repository, quiet in ((self.locked_bucket(), True), (REPOSITORIES["repo"], False)):
+            with self.subTest(repository["name"]):
+                for path in self.definitions_files():
+                    path.unlink()
+                moments = [start + timedelta(minutes=index) for index in range(14)]
+                with patch.object(self.tool, "remove", side_effect=StorageToolError(worm)) as remove:
+                    names = self.write_at(repository, *moments, start + timedelta(days=1, seconds=30))
+
+                self.assertEqual([call.args[2] for call in remove.call_args_list], names[:1])
+                self.assertEqual(len(self.definitions_files()), 15)
+                expected = remove.call_args.kwargs["quiet_failure"]
+                self.assertEqual((expected(worm), expected(denied)), (quiet, False))
 
     def test_they_are_written_at_once_after_a_backup_and_daily(self) -> None:
         self.catalog()
