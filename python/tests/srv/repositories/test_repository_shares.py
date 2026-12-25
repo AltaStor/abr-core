@@ -813,6 +813,139 @@ class ProtectTests(_SharesCase):
             self.assertIsNone(self.share_entry(Path(parent)))
         self.assertNotIn("share_protected", self.stored()["metadata"])
 
+    def held(self) -> list[str]:
+        items = [self.root, *(path for path in self.root.rglob("*") if not path.is_symlink())]
+        held = [str(path) for path in items if self.share_entry(path) is not None]
+        held += [f"default {path}" for path in items if path.is_dir() and (posix_acl.default_acl(path) or posix_acl.Acl.of_mode(0)).get(posix_acl.USER, self.uid) is not None]
+        return held
+
+    def refusing(self, name: str):
+        write = posix_acl._write
+
+        def refuse(path, which, acl):
+            if Path(path).name == name:
+                raise posix_acl.PosixAclError(f"cannot change the ACL of {path}: it belongs to root")
+            return write(path, which, acl)
+
+        return patch.object(posix_acl, "_write", side_effect=refuse)
+
+    def give_entries(self) -> None:
+        user = self.stored()["metadata"]["username"]
+        posix_acl.grant_passage(self.folder, user)
+        posix_acl.protect_tree(self.folder, user)
+
+    def test_a_refused_protection_takes_back_the_entries_it_gave(self) -> None:
+        session = self.folder / "job" / "task-1"
+        session.mkdir(parents=True)
+        (session / "disk0.abrd").write_bytes(b"x")
+        (self.folder / "zz-note.txt").write_text("root")
+
+        with self.refusing("zz-note.txt"):
+            error = self.refused(self.protect)
+
+        self.assertEqual((error.status_code, error.code), (409, "repository_share_not_protected"))
+        self.assertIn("Local-Repo-1 cannot be protected: cannot change the ACL of", error.message)
+        self.assertEqual(self.held(), [])
+        self.assertEqual(self.broker.calls, [])
+        self.assertNotIn("share_protected", self.stored()["metadata"])
+        self.assertNotIn("share_passage", self.stored()["metadata"])
+        self.lock_pass.assert_not_called()
+
+    def test_a_refused_protection_of_a_protected_share_keeps_its_entries(self) -> None:
+        self.protect()
+        (self.folder / "zz-note.txt").write_text("root")
+
+        with self.refusing("zz-note.txt"):
+            self.assertEqual(self.refused(self.protect).code, "repository_share_not_protected")
+
+        self.assertEqual(self.share_entry(self.folder).perm, posix_acl.RX)
+        self.assertIsNotNone(self.share_entry(self.root))
+        self.assertTrue(self.stored()["metadata"]["share_protected"])
+        self.assertEqual(self.stored()["metadata"]["share_passage"], [str(self.root)])
+
+    def test_removing_an_unprotected_share_takes_off_the_entries_its_account_holds(self) -> None:
+        (self.folder / "job").mkdir()
+        (self.folder / "job" / "disk0.abrd").write_bytes(b"x")
+        self.give_entries()
+        self.assertIn(str(self.root), self.held())
+
+        self.unshare()
+
+        self.assertEqual(self.held(), [])
+        self.assertEqual(self.broker.calls[-1][0], "remove-share")
+        self.assertFalse(repository_shares.is_shared(self.stored()))
+
+    def test_removing_a_shared_repository_takes_off_the_entries_of_its_account(self) -> None:
+        self.give_entries()
+
+        repository_admin.remove_repository_record(self.repository["id"])
+
+        self.assertEqual(self.held(), [])
+        self.assertEqual(self.broker.calls[-1][0], "remove-share")
+        self.assertNotIn(self.repository["id"], REPOSITORIES)
+
+    def test_entries_the_tree_keeps_do_not_keep_the_folders_above_from_being_freed(self) -> None:
+        self.protect()
+
+        with (
+            patch.object(posix_acl, "release_tree", side_effect=posix_acl.PosixAclError("Input/output error")),
+            self.assertLogs("python.srv", level=logging.WARNING) as logs,
+        ):
+            self.unshare()
+
+        self.assertIsNone(self.share_entry(self.root))
+        self.assertIn("could not all be removed: Input/output error", "\n".join(logs.output))
+        self.assertEqual(self.broker.calls[-1][0], "remove-share")
+
+    def test_a_share_whose_folder_is_gone_still_frees_the_folders_above(self) -> None:
+        self.protect()
+        self.folder.rmdir()
+
+        with self.assertNoLogs("python.srv", level=logging.WARNING):
+            self.unshare()
+
+        self.assertIsNone(self.share_entry(self.root))
+        self.assertEqual(self.broker.calls[-1][0], "remove-share")
+
+    def test_a_refused_protection_leaves_the_catalog_record_alone(self) -> None:
+        before = dict(self.stored())
+        (self.folder / "zz-note.txt").write_text("root")
+
+        with self.refusing("zz-note.txt"), patch.object(repository_shares, "persist_repository") as persist:
+            self.refused(self.protect)
+
+        persist.assert_not_called()
+        self.assertEqual(self.stored(), before)
+
+    def test_a_folder_that_cannot_be_reached_does_not_stop_the_removal(self) -> None:
+        self.protect()
+        self.root.chmod(0o600)
+        self.addCleanup(self.root.chmod, 0o700)
+
+        with self.assertLogs("python.srv", level=logging.WARNING) as logs:
+            self.unshare()
+
+        self.root.chmod(0o700)
+        self.assertIn("could not all be removed: [Errno 13] Permission denied", "\n".join(logs.output))
+        self.assertIsNone(self.share_entry(self.root))
+        self.assertEqual(self.broker.calls[-1][0], "remove-share")
+        self.assertFalse(repository_shares.is_shared(self.stored()))
+
+    def test_an_item_that_cannot_be_looked_at_is_named_and_the_removal_goes_on(self) -> None:
+        (self.folder / "job").mkdir()
+        (self.folder / "job" / "disk0.abrd").write_bytes(b"x")
+        self.give_entries()
+        (self.folder / "job").chmod(0o600)
+        self.addCleanup((self.folder / "job").chmod, 0o700)
+
+        with self.assertLogs("python.srv", level=logging.WARNING) as logs:
+            self.unshare()
+
+        self.assertIsNone(self.share_entry(self.root))
+        self.assertIn("could not all be removed", "\n".join(logs.output))
+        self.assertEqual(self.broker.calls[-1][0], "remove-share")
+        self.assertFalse(repository_shares.is_shared(self.stored()))
+
     def test_a_protected_share_is_restored_in_its_mode(self) -> None:
         self.protect()
         self.broker.calls.clear()

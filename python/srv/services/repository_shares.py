@@ -298,15 +298,26 @@ def _release_left_behind_account(folder: str, user: str) -> None:
         return
     if not held:
         return
+    _release_account(folder, user, [])
+
+
+def _release_account(folder: str, user: str, passage: list[str]) -> None:
     try:
-        posix_acl.release_tree(Path(folder), user)
+        posix_acl.account_id(user)
     except posix_acl.PosixAclError as exc:
+        logger.warning("The ACL entries of %s on %s and the folders above it could not be looked for: %s", user, folder, exc)
+        return
+    try:
+        if Path(folder).is_dir():
+            posix_acl.release_tree(Path(folder), user)
+    except (posix_acl.PosixAclError, OSError) as exc:
         logger.warning("The ACL entries of %s on %s could not all be removed: %s", user, folder, exc)
     own = os.geteuid()
     parents = [str(parent) for parent in Path(folder).parents if _owned_by(parent, own)]
+    parents += [name for name in passage if name not in parents]
     try:
         posix_acl.revoke_passage(parents, user)
-    except posix_acl.PosixAclError as exc:
+    except (posix_acl.PosixAclError, OSError) as exc:
         logger.warning("The entries of %s on the folders above %s could not all be removed: %s", user, folder, exc)
 
 
@@ -458,9 +469,9 @@ def unshare_repository(record: dict[str, Any]) -> dict[str, Any]:
 def _remove_share(record: dict[str, Any]) -> dict[str, Any]:
     metadata = _metadata(record)
     share, user = str(metadata.get("share") or ""), str(metadata.get("username") or "")
-    if is_protected(record):
+    if user:
         # Before the account goes: a system account made later could get its uid, and with it Read on the backups.
-        _release_folder(record, keep_going=True)
+        _release_folder(record)
     if share and user:
         result = _call_broker("remove-share", {"share": share, "user": user}, what=f"The share of {_name(record)} could not be removed")
         if isinstance(result, dict) and result.get("account_error"):
@@ -668,11 +679,16 @@ def _protect(record: dict[str, Any]) -> dict[str, Any]:
     was_protected = is_protected(record)
     user = str(metadata.get("username") or "")
     folder = Path(_folder(record))
+    started = False
+    passage: list[str] = []
     try:
         posix_acl.check_support(folder)
+        started = True
         passage = posix_acl.grant_passage(folder, user)
         changed = posix_acl.protect_tree(folder, user)
     except posix_acl.PosixAclError as exc:
+        if started and not was_protected:
+            _release_account(str(folder), user, passage)
         raise api_error(409, "repository_share_not_protected", f"{_name(record)} cannot be protected: {exc}") from exc
     passage = sorted({*(metadata.get(PASSAGE_MARK) or []), *passage})
     updated = {**record, "metadata": {**metadata, PROTECTED_MARK: True, PASSAGE_MARK: passage}, "updated_at": utc_now()}
@@ -702,7 +718,7 @@ def _protect(record: dict[str, Any]) -> dict[str, Any]:
 
 def _unprotect(record: dict[str, Any]) -> dict[str, Any]:
     _set_mode(record, protected=False)
-    updated = _release_folder(record, keep_going=True)
+    updated = _release_folder(record)
     user = _metadata(record).get("username")
     return {
         **share_view(updated),
@@ -731,22 +747,15 @@ def _put_back(record: dict[str, Any], what: str) -> None:
         _set_mode(record, protected=False)
     except ApiError as exc:
         logger.warning("%s, and its share could not be moved back: %s", what, exc.message)
-    _release_folder(record, keep_going=True)
+    _release_folder(record)
 
 
-def _release_folder(record: dict[str, Any], *, keep_going: bool) -> dict[str, Any]:
+def _release_folder(record: dict[str, Any]) -> dict[str, Any]:
     """Take the share account's ACL entries off the folder and the folders above it, and record the share as not
     protected.
-    A failure is logged when keep_going, since the share account then acts as this server's account anyway."""
+    A failure is logged, since the share account then acts as this server's account anyway."""
     metadata = _metadata(record)
-    user = str(metadata.get("username") or "")
-    try:
-        posix_acl.release_tree(Path(_folder(record)), user)
-        posix_acl.revoke_passage(metadata.get(PASSAGE_MARK) or [], user)
-    except posix_acl.PosixAclError as exc:
-        if not keep_going:
-            raise
-        logger.warning("The ACL entries of %s on %s could not all be removed: %s", user, _name(record), exc)
+    _release_account(_folder(record), str(metadata.get("username") or ""), list(metadata.get(PASSAGE_MARK) or []))
     updated = dict(record)
     updated["metadata"] = {key: value for key, value in metadata.items() if key not in (PROTECTED_MARK, PASSAGE_MARK)}
     updated["updated_at"] = utc_now()

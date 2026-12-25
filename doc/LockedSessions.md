@@ -163,13 +163,16 @@ belongs to the service account, and POSIX ACLs decide what the share account may
   server writes itself (a VMware backup, a backup copy, a synthetic full) is locked the same way.
 
 `protect on` first checks that the file system keeps POSIX ACLs, and after the move runs the share check below; a share
-that fails it is put back as it was. `protect off` moves the share back and takes every entry of the share account off
-the folders, with a warning that the account may change and delete every backup again, and the restore points no longer
-show a lock state until `protect on` locks the sessions again. The folders are left no wider than 0750 and the files
-than 0640, so the backups written while the share was protected still verify and restore. Both are refused while a
-session uses the repository. `abr repo share show` has a PROTECTED column, `abr repo share del` and removing the package
-take the account's entries off before the account goes, leaving the same modes, and the server puts a protected share
-back in its mode when it starts.
+that fails it is put back as it was. A `protect on` refused before the move, for example on a file that belongs to root,
+takes back the entries it has given the account as well; the items it reached keep the narrower modes below.
+`protect off` moves the share back and takes every entry of the share account off the folders, with a warning that the
+account may change and delete every backup again, and the restore points no longer show a lock state until `protect on`
+locks the sessions again. The folders are left no wider than 0750 and the files than 0640, so the backups written while
+the share was protected still verify and restore. Both are refused while a session uses the repository.
+`abr repo share show` has a PROTECTED column, `abr repo share del` (of a share protected or not), `abr repo remove` of a
+shared repository and removing the package take the account's entries off the folder, everything in it and the folders
+above it that belong to the service user before the account goes, leaving the same modes, and the server puts a
+protected share back in its mode when it starts.
 
 ### The share check
 

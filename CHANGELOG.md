@@ -376,6 +376,12 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A refused abr repo share protect on, for example on a file in the repository that belongs to root, left the ACL
+  entries it had given the share account on the folder, its files and the folders above it, and abr repo share del or
+  abr repo remove of a share that was not protected removed the account but not its entries; a system account made
+  later with the same user id could read the backups. A refused protect on now takes its entries back, and del and
+  remove take the account's entries off whether the share is protected or not.
+  [doc/LockedSessions.md](doc/LockedSessions.md) describes it.
 - abr backup import from an S3 repository with Object Lock registered the restore points without the date their data
   is locked until: backup info showed no IMMUTABLE UNTIL, and a backup delete before the lock ended was tried again at
   every start and every 15 minutes, with warnings, until it ended. The import now reads that date as abr repo rebuild
