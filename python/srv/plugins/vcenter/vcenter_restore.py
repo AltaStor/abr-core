@@ -580,6 +580,17 @@ def _load_manifest_for_point(point: dict[str, Any], repository: dict[str, Any] |
     return _load_point_manifest(point, repository=repository)
 
 
+def _manifests_read_already(
+    parameters: dict[str, Any], selected_point: dict[str, Any] | None, manifest: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    if selected_point is None:
+        return {}
+    given_path = str(parameters.get("manifest_path") or "").strip()
+    if given_path and given_path != _manifest_path_for_point(selected_point):
+        return {}
+    return {str(selected_point.get("id") or "").strip(): manifest}
+
+
 def _resolve_chain_disk_entry(
     manifest: dict[str, Any],
     *,
@@ -626,17 +637,24 @@ def _resolve_abr_restore_layers(
     selected_disk: dict[str, Any],
     disk_index: int,
     repository: dict[str, Any] | None,
+    manifests: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve the full -> incremental chain of .abr layers to replay.
 
     Works for both local-file and S3 repositories; the mover applies each layer
-    in order onto the same restore target.
+    in order onto the same restore target. manifests holds the manifests read so
+    far, by restore point ID: those it lacks are read and added, so the disks of
+    one restore share them.
     """
+    manifests = {} if manifests is None else manifests
     repository_type = str((repository or {}).get("type") or "").strip().lower()
     layers: list[dict[str, Any]] = []
     base: dict[str, Any] = {}
     for point in _resolve_point_chain(selected_point):
-        manifest = _load_manifest_for_point(point, repository)
+        point_id = str(point.get("id") or "").strip()
+        if point_id not in manifests:
+            manifests[point_id] = _load_manifest_for_point(point, repository)
+        manifest = manifests[point_id]
         disk_entry = _resolve_chain_disk_entry(
             manifest,
             selected_disk=selected_disk,
@@ -1308,6 +1326,8 @@ def run_vcenter_restore(
                         worker_mode="vcenter-abr-vmdk-tool",
                     )
             disk_provisioning: list[dict[str, Any]] = []
+            disk_layers: list[list[dict[str, Any]]] = []
+            chain_manifests = _manifests_read_already(parameters, selected_point, manifest)
             for index, disk in enumerate(disk_entries, start=1):
                 if not isinstance(disk, dict):
                     raise VCenterBackupError("Backup manifest contains an invalid disk entry")
@@ -1320,9 +1340,11 @@ def run_vcenter_restore(
                     selected_disk=disk,
                     disk_index=index,
                     repository=repository,
+                    manifests=chain_manifests,
                 )
                 if not layers:
                     raise VCenterBackupError(f"No .abr restore layers resolved for disk index {index}")
+                disk_layers.append(layers)
                 _fill_exact_capacity(disk, layers, repository)
                 disk_provisioning.append(
                     _resolve_disk_provisioning(
@@ -1415,20 +1437,8 @@ def run_vcenter_restore(
                 # is the full decompressed size written to the datastore.
                 total_read_bytes = 0
                 total_sent_bytes = 0
-                for index, disk in enumerate(disk_entries, start=1):
+                for index, (disk, abr_layers) in enumerate(zip(disk_entries, disk_layers, strict=True), start=1):
                     disk_start_time = time.time()
-                    if not isinstance(disk, dict):
-                        raise VCenterBackupError("Backup manifest contains an invalid disk entry")
-                    if _disk_storage_mode(disk, repository) == "s3" and repository_type != "s3":
-                        raise VCenterBackupError("Restore point requires an S3 repository selection")
-                    if selected_point is None:
-                        raise VCenterBackupError("Restore session is missing point_id for .abr restore")
-                    abr_layers = _resolve_abr_restore_layers(
-                        selected_point=selected_point,
-                        selected_disk=disk,
-                        disk_index=index,
-                        repository=repository,
-                    )
                     disk_capacity_gb = _disk_capacity_gb(disk)
                     # What THIS disk contributes, kept separate from the running
                     # totals so the per-layer reporter below can interpolate
@@ -1878,6 +1888,7 @@ def run_vcenter_restore(
             selected_disk=manifest_disk_entry,
             disk_index=int(manifest_disk_entry.get("index") or 1),
             repository=repository,
+            manifests=_manifests_read_already(parameters, selected_point, manifest),
         )
         if not abr_layers:
             raise VCenterBackupError(f"No .abr restore layers resolved for disk {original_datastore_path}")

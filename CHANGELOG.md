@@ -12,6 +12,9 @@ All notable changes to this project are documented in this file.
   with the VM it created when that is renamed meanwhile, and never takes another VM of the same name for it.
 - vSphere: a replication job finds the replicas that an interrupted run left with one request for the notes of all VMs,
   where the configuration of each VM was read by itself. On a vCenter with 259 VMs that takes 6 requests in place of 265.
+- vSphere: a restore reads the manifest of each restore point of its chain once and uses it for every disk. A VM with 3
+  disks restored from a chain of 5 restore points read them 31 times, each a run of the disk tool and, in an S3
+  repository, a request to the bucket.
 
 ### Fixed
 

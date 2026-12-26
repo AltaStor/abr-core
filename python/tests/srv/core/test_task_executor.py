@@ -6155,6 +6155,120 @@ class TaskExecutorTests(unittest.TestCase):
             self.assertIn("No .abr restore layers resolved for disk", result["result"]["message"])
         self.assertEqual((FakeVCenterNode.created_vms, FakeVCenterNode.created_managed_disks), ([], []))
 
+    def _chain_restore_task(self, folder: pathlib.Path, task_id: str, *, in_place: bool = False) -> dict[str, object]:
+        task = self._in_place_restore_task(str(folder), point_id="chain-1", task_id=task_id)
+        written = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+        for number in range(1, 6):
+            session = folder / f"session-{number}"
+            session.mkdir()
+            disks = [
+                {
+                    **written["disks"][0],
+                    "index": index,
+                    "uuid": f"disk-uuid-{index}",
+                    "disk_label": f"Hard disk {index}",
+                    "datastore_path": f"[datastore1] demo-vm/demo-vm_{index}.vmdk",
+                    "abr_path": str(session),
+                    "abr_backup_name": f"0{index}-demo-vm.vmdk",
+                    "controller_type": "paravirtual",
+                    "controller_bus": 0,
+                    "unit_number": index - 1,
+                    "store_mode": "full" if number == 1 or (number, index) == (3, 3) else "incremental",
+                }
+                for index in range(1, 4)
+            ]
+            (session / "manifest.json").write_text(json.dumps({**written, "disks": disks}), encoding="utf-8")
+            self._register_backup_point(
+                f"chain-{number}", session / "manifest.json", parent_point_id=f"chain-{number - 1}" if number > 1 else None
+            )
+        task["parameters"].update(point_id="chain-5", manifest_path=str(folder / "session-5" / "manifest.json"))
+        if not in_place:
+            del task["parameters"]["restore_mode"]
+            task["parameters"]["target_vm_name"] = "demo-vm-restored"
+        return task
+
+    def _run_counting_manifest_reads(self, task: dict[str, object]) -> tuple[dict[str, object], list[str]]:
+        from python.srv.services import session_manifests
+
+        read: list[str] = []
+        original = session_manifests.restore_manifest
+
+        def counted(point: dict[str, object], **kwargs) -> dict[str, object]:
+            read.append(str(point["id"]))
+            return original(point, **kwargs)
+
+        with (
+            patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": types.SimpleNamespace(VCenterNode=FakeVCenterNode)}),
+            patch(
+                "python.srv.plugins.vcenter.vcenter_restore.run_capped",
+                side_effect=lambda command, **kwargs: FakeCompletedProcess(returncode=0, stdout="ok"),
+            ),
+            patch.object(session_manifests, "restore_manifest", counted),
+        ):
+            return run_task(task), sorted(read)
+
+    def test_a_vm_restore_reads_each_manifest_of_its_chain_once(self) -> None:
+        self._register_vcenter_hypervisor()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result, read = self._run_counting_manifest_reads(self._chain_restore_task(pathlib.Path(temp_dir), "task-chain"))
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(
+            [[layer["point_id"] for layer in disk["restore_layers"]] for disk in result["result"]["disks"]],
+            [[f"chain-{number}" for number in range(1, 6)]] * 2 + [[f"chain-{number}" for number in range(3, 6)]],
+        )
+        self.assertEqual(read, [f"chain-{number}" for number in range(1, 6)])
+
+    def test_an_in_place_restore_reads_each_manifest_of_its_chain_once(self) -> None:
+        self._register_vcenter_hypervisor()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result, read = self._run_counting_manifest_reads(
+                self._chain_restore_task(pathlib.Path(temp_dir), "task-chain-in-place", in_place=True)
+            )
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(read, [f"chain-{number}" for number in range(1, 6)])
+
+    def test_a_disk_restore_reads_each_manifest_of_its_chain_once(self) -> None:
+        self._register_vcenter_hypervisor()
+        RESOURCES_BY_HV["hv-vc"][("disk", "vm-uuid-1-disk-3")] = {
+            "resource_type": "disk",
+            "external_id": "vm-uuid-1-disk-3",
+            "name": "Hard disk 3",
+            "payload": {"vm_id": "vm-uuid-1", "datastore_path": "[datastore1] demo-vm/demo-vm_3.vmdk", "uuid": "disk-uuid-3"},
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            task = self._chain_restore_task(pathlib.Path(temp_dir), "task-chain-disk")
+            task.update(resource_type="disk", resource_external_id="vm-uuid-1-disk-3")
+            result, read = self._run_counting_manifest_reads(task)
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual([layer["point_id"] for layer in result["result"]["restore_layers"]], ["chain-3", "chain-4", "chain-5"])
+        self.assertEqual(read, [f"chain-{number}" for number in range(1, 6)])
+
+    def test_a_manifest_named_outright_does_not_stand_in_for_the_one_of_the_restore_point(self) -> None:
+        self._register_vcenter_hypervisor()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            task = self._chain_restore_task(pathlib.Path(temp_dir), "task-chain-other-path")
+            moved = pathlib.Path(temp_dir) / "moved.json"
+            shutil.copy(str(task["parameters"]["manifest_path"]), moved)
+            task["parameters"]["manifest_path"] = str(moved)
+            result, read = self._run_counting_manifest_reads(task)
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(read, [*(f"chain-{number}" for number in range(1, 6)), "chain-5"])
+
+    def test_a_chain_with_an_unreadable_manifest_is_refused_before_a_vm_is_created(self) -> None:
+        self._register_vcenter_hypervisor()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            task = self._chain_restore_task(pathlib.Path(temp_dir), "task-chain-unreadable")
+            (pathlib.Path(temp_dir) / "session-2" / "manifest.json").unlink()
+            result, _read = self._run_counting_manifest_reads(task)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("The manifest of restore point chain-2 cannot be read", result["result"]["message"])
+        self.assertEqual(FakeVCenterNode.created_vms, [])
+
     def test_a_stop_after_the_last_disk_keeps_the_vm_and_does_not_start_it(self) -> None:
         TASKS["task-late-restore-stop"] = {"id": "task-late-restore-stop"}
         self.addCleanup(TASKS.clear)
