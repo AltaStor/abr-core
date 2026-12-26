@@ -16,6 +16,9 @@ from python.srv.services.audit_service import AuditContext, auth_session_ref, is
 
 _bearer_scheme = HTTPBearer(auto_error=False, description="Session token from POST /api/v1/auth/login")
 
+# The request scope key under which a call made inside the process, as by the MCP layer, names itself.
+INNER_CALL_KEY = "abr.inner_call"
+
 
 def require_session(
     request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme)
@@ -47,6 +50,12 @@ def authorize(function_id: str) -> Callable[..., dict]:
             target=target_from_path(dict(request.path_params)),
         )
         rbac.require(session, function_id)
+        # An interface that serves fewer functions than the role allows, as MCP does, names them in the scope.
+        inner = request.scope.get(INNER_CALL_KEY) or {}
+        if inner.get("functions") is not None and function_id not in inner["functions"]:
+            raise api_error(
+                403, "permission_denied", f"{function_id} is not served through the {inner.get('interface')} interface."
+            )
         return session
 
     dependency.__name__ = f"authorize_{function_id.replace('.', '_')}"

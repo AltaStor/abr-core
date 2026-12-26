@@ -337,8 +337,10 @@ def record_request(
     response_body: bytes | None,
     exc: BaseException | None,
     method: str | None = None,
+    interface: str | None = None,
 ) -> dict[str, Any] | None:
     """The audit record of one API request, from what the request handler saw.
+    interface names the interface when the server itself knows it, as for a call the MCP layer makes in-process.
     Requests without a signed-in user are not recorded, except sign-ins.
     Only a read can be a background refresh: a POST is recorded whatever its headers say."""
     function = rbac.FUNCTIONS_BY_ID.get(function_id)
@@ -408,7 +410,7 @@ def record_request(
         target=target,
         session_id=session_ids[0] if session_ids else None,
         auth_session_id=context.auth_session_id,
-        interface=interface_of(headers.get("x-client-type")),
+        interface=interface or interface_of(headers.get("x-client-type")),
         command=command if _COMMAND_PATTERN.fullmatch(command) else None,
         client=client,
         status=status,

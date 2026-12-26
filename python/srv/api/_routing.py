@@ -13,7 +13,7 @@ from fastapi.routing import APIRoute
 
 from python.srv.services import audit_service, rbac
 
-from .auth_guard import authorize, require_session
+from .auth_guard import INNER_CALL_KEY, authorize, require_session
 
 # path, handler, methods, function ID
 RouteSpec = tuple[str, Callable, list[str], str] | tuple[str, Callable, list[str], str, dict[int | str, dict]]
@@ -60,10 +60,17 @@ class AuditedRoute(APIRoute):
                     body = await request.body()
                 except Exception:
                     body = b""
+                context = getattr(request.state, "audit", None)
+                # A call the MCP layer makes in-process names its interface, tool and client in the request scope.
+                # A remote client cannot set the scope, so it cannot fake them.
+                inner = request.scope.get(INNER_CALL_KEY) or {}
+                if context is not None and inner.get("details"):
+                    context.details.update(inner["details"])
                 await run_in_threadpool(
                     audit_service.record_request,
                     function_id=function_id,
-                    context=getattr(request.state, "audit", None),
+                    context=context,
+                    interface=inner.get("interface"),
                     headers=request.headers,
                     client=client_address(request),
                     query=dict(request.query_params),

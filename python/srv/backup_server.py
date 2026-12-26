@@ -666,6 +666,11 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+if os.environ.get("ABR_MCP_ENABLED") == "1":
+    from python.srv.mcp.endpoint import mount as mount_mcp
+
+    MCP_ENDPOINT = mount_mcp(app)
+
 configure_docs(app)
 configure_web_ui(app)
 
