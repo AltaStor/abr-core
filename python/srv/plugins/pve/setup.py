@@ -251,6 +251,13 @@ def ensure_helper(shell: NodeShell, package: Path | None) -> dict[str, Any]:
         text = helper_from_package(package)
         if version_key(helper_version(text)) > version_key(str(state.get("helper") or "0")):
             helper.update(text)
+            logger.info(
+                "Replaced the node helper %s in %s by %s through %s",
+                state.get("helper") or "of an unknown version",
+                HELPER_PATH,
+                helper_version(text),
+                shell.address,
+            )
             state = helper.version()
     return state
 
@@ -515,6 +522,9 @@ def cluster_view(shell: NodeShell, known: Sequence[Mapping[str, Any]]) -> tuple[
 
     /etc/pve is the cluster's shared file system, so a node AltaStor has pinned vouches for what it says of the others.
     A node AltaStor knows keeps its pinned keys, with any the cluster lists for it added. The node helper reads it all.
+
+    A node that is not in a cluster has no list of members in /etc/pve/.members, so the nodes AltaStor has pinned stay.
+    The helper names that node alone then, with its host keys and certificate; a helper before 1.0.29 names none.
     """
     info = shell.helper.cluster_info()
     try:

@@ -11,12 +11,22 @@ key. The password is not kept.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any, Mapping
 
 from ...core.mongo_db_wrapper import HYPERVISORS, catalog_records
 from .pve import PLATFORM, PveError, PveNode, access_from_record
 from .pve_api import PveApiError, PveAuthError, PveCertificateError, PvePermissionError, PveUnreachableError
-from .setup import PveSetupError, cluster_view, package_path, restrict_key, set_up_cluster, tear_down, token_name
+from .setup import (
+    PveSetupError,
+    cluster_view,
+    ensure_helper,
+    package_path,
+    restrict_key,
+    set_up_cluster,
+    tear_down,
+    token_name,
+)
 from .node_helper import NodeHelperError
 from .ssh import NodeShell, SshAuthError, SshCommandError, SshError, SshHostKeyError, SshUnreachableError
 
@@ -266,11 +276,23 @@ def check_node_access(node: PveNode) -> None:
     raise PveError(f"SSH to the cluster's nodes fails, so no backup or restore can run on them: {detail}{fix}")
 
 
+def _bring_helper_up_to_date(shell: NodeShell, package: Path | None, inventory_name: str) -> None:
+    """Replaces a node helper older than this appliance's before a rescan asks it for the nodes and certificates.
+    An older helper may tell less: one before 1.0.29 names no certificate of a node that is not in a cluster.
+    A helper that cannot be replaced, as on a cluster without quorum, answers as it is."""
+    try:
+        ensure_helper(shell, package)
+    except NodeHelperError as exc:
+        logger.warning(
+            "Proxmox VE inventory %s: the node helper on %s stays as it is: %s", inventory_name, shell.address, exc
+        )
+
+
 def refresh_access(record: dict[str, Any]) -> list[str]:
     """Brings the inventory's nodes and API certificates up to date, read over SSH from the first node AltaStor has
     pinned that answers: a node that joined gets its address and host keys, a node that left goes, and renewed
-    certificates replace the old ones. No password is needed. Changes the record's metadata in place, for the caller
-    to save; returns what changed."""
+    certificates replace the old ones. No password is needed. An older node helper is replaced by this appliance's
+    first. Changes the record's metadata in place, for the caller to save; returns what changed."""
     access = access_from_record(record)
     failures = []
     for node in access.nodes:
@@ -283,13 +305,15 @@ def refresh_access(record: dict[str, Any]) -> list[str]:
                 host_keys=[str(key) for key in node.get("host_keys") or []],
             ) as shell:
                 pve = _metadata(record).get("pve") or {}
+                package = package_path()
                 restricted = restrict_key(
                     shell,
                     ssh_key=access.ssh_key,
                     source=str(pve.get("key_source") or ""),
                     inventory_id=str(record.get("id") or ""),
-                    package=package_path(),
+                    package=package,
                 )
+                _bring_helper_up_to_date(shell, package, str(record.get("name") or ""))
                 nodes, certificates = cluster_view(shell, access.nodes)
             break
         except (SshError, PveSetupError, ValueError) as exc:

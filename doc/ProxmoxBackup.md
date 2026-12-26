@@ -132,7 +132,11 @@ whole setup, up to 15 minutes as `abr inventory rescan` does.
 `abr inventory rescan` reads the cluster's nodes and certificates over SSH from a node the inventory has pinned before
 it lists the VMs: a node that joined the cluster gets its address and host keys, a node that left is dropped, and a
 renewed API certificate replaces the old one. No password is needed for that, since `/etc/pve` is the cluster's own
-file system. A node that joined is given the package before its first backup or restore. An inventory set up before
+file system. A node that is not in a cluster is read the same way: the certificate it serves its API with in place of
+the default one, `/etc/pve/nodes/<node>/pveproxy-ssl.pem`, is taken in by the next rescan. The rescan first replaces
+a node helper in `/etc/pve/priv` that is older than the appliance's, as backups and restores do, since an older one
+may tell less: a helper before abr-pve-backup 1.0.29 names no certificate of a node outside a cluster. A node that
+joined is given the package before its first backup or restore. An inventory set up before
 the node helper is moved onto it by the rescan: its key, which can still run any command, writes the helper and gives
 itself the helper as its forced command.
 

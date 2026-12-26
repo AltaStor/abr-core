@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from python.srv.core import mongo_db_wrapper
@@ -13,7 +14,8 @@ from python.srv.plugins import build_hypervisor_plugin
 from python.srv.plugins.pve import inventory as pve_inventory
 from python.srv.plugins.pve.pve import PveError, PveNode
 from python.srv.plugins.pve.pve_api import PveApiError, PveAuthError, PveUnreachableError
-from python.srv.plugins.pve.node_helper import AptError
+from python.srv.plugins.pve import setup as pve_setup
+from python.srv.plugins.pve.node_helper import AptError, NodeHelperError, version_key
 from python.srv.plugins.pve.setup import PveSetupError, install_failure
 from python.srv.plugins.pve.ssh import (
     SshAuthError,
@@ -422,6 +424,10 @@ MEMBERS = {
 }
 
 
+# What pmxcfs writes on a node that is not in a cluster.
+SINGLE_NODE = json.dumps({"nodename": "node1", "version": 0})
+
+
 class ClusterShell:
     """A node's /etc/pve as seen over SSH; refuses connections to the addresses given."""
 
@@ -452,16 +458,29 @@ class ClusterShell:
 
 
 class ClusterHelper:
-    """abr-node-helper on a node whose key runs it already, answering from the cluster's files."""
+    """abr-node-helper on a node whose key runs it already, answering from the cluster's files. A node that is not in
+    a cluster has no list of members, and a helper before 1.0.29 names no node then."""
+
+    installed = "1.0.29"
+    update_failure: Exception | None = None
 
     def __init__(self, files: dict[str, str]) -> None:
         self.files = files
 
     def version(self) -> dict:
-        return {"helper": "0.1.5", "package": "0.1.5", "restricted": True}
+        return {"helper": ClusterHelper.installed, "package": ClusterHelper.installed, "restricted": True}
+
+    def update(self, text: bytes) -> str:
+        if ClusterHelper.update_failure is not None:
+            raise ClusterHelper.update_failure
+        ClusterHelper.installed = pve_setup.helper_version(text)
+        return ClusterHelper.installed
 
     def cluster_info(self) -> dict:
         members = json.loads(self.files.get("/etc/pve/.members") or "{}")
+        names = sorted(members.get("nodelist") or {})
+        if not names and version_key(ClusterHelper.installed) >= version_key("1.0.29"):
+            names = [members["nodename"]]
         return {
             "members": self.files.get("/etc/pve/.members"),
             "root_ca": self.files.get("/etc/pve/pve-root-ca.pem"),
@@ -470,7 +489,7 @@ class ClusterHelper:
                     "ssh_known_hosts": self.files.get(f"/etc/pve/nodes/{name}/ssh_known_hosts"),
                     "pveproxy_ssl_pem": self.files.get(f"/etc/pve/nodes/{name}/pveproxy-ssl.pem"),
                 }
-                for name in sorted(members.get("nodelist") or {})
+                for name in names
             },
             "host_keys": "",
         }
@@ -498,10 +517,25 @@ class AccessRefreshTests(unittest.TestCase):
             "metadata": {"host": "pve1.example.com", "token": setup["token"], "pve": setup["pve"]},
         }
 
-    def refresh(self, record: dict, files: dict[str, str], unreachable=()) -> list[str]:
+    def setUp(self) -> None:
+        ClusterHelper.installed, ClusterHelper.update_failure = "1.0.29", None
+
+    def refresh(self, record: dict, files: dict[str, str], unreachable=(), package: str | None = None) -> list[str]:
+        """A rescan's refresh; package is the version of the node helper this appliance's package carries."""
         ClusterShell.files, ClusterShell.unreachable, ClusterShell.reached = files, set(unreachable), []
-        with patch.object(pve_inventory, "NodeShell", ClusterShell):
+        path = Path(f"abr-pve-backup_{package}_amd64.deb") if package else None
+        carried = f"our $VERSION = '{package}';\n".encode()
+        with patch.object(pve_inventory, "NodeShell", ClusterShell), patch.object(
+            pve_inventory, "package_path", return_value=path
+        ), patch.object(pve_setup, "helper_from_package", return_value=carried):
             return pve_inventory.refresh_access(record)
+
+    def single_node(self, certificates: list[str]) -> dict:
+        """The inventory of node1 alone, which is not in a cluster."""
+        record = self.record()
+        record["metadata"]["pve"]["nodes"] = record["metadata"]["pve"]["nodes"][:1]
+        record["metadata"]["pve"]["certificates"] = certificates
+        return record
 
     def test_a_node_that_joined_is_added_with_the_keys_the_cluster_lists_for_it(self):
         record = self.record()
@@ -529,6 +563,58 @@ class AccessRefreshTests(unittest.TestCase):
         self.assertEqual(changes, ["node node2 left", "the API certificates changed"])
         self.assertEqual(record["metadata"]["pve"]["certificates"], ["CA", "OWN"])
         self.assertEqual([node["name"] for node in record["metadata"]["pve"]["nodes"]], ["node1"])
+
+    def test_a_node_outside_a_cluster_keeps_the_certificate_of_its_own(self):
+        record = self.single_node(["CA", "OWN"])
+        before = json.loads(json.dumps(record))
+        files = _cluster_files(**{"/etc/pve/.members": SINGLE_NODE, "/etc/pve/nodes/node1/pveproxy-ssl.pem": "OWN"})
+        self.assertEqual((self.refresh(record, files), record), ([], before))
+
+    def test_a_node_outside_a_cluster_has_its_new_certificate_taken_in(self):
+        record = self.single_node(["CA"])
+        files = _cluster_files(**{"/etc/pve/.members": SINGLE_NODE, "/etc/pve/nodes/node1/pveproxy-ssl.pem": "OWN"})
+        self.assertEqual(self.refresh(record, files), ["the API certificates changed"])
+        self.assertEqual(record["metadata"]["pve"]["certificates"], ["CA", "OWN"])
+        self.assertEqual(
+            record["metadata"]["pve"]["nodes"],
+            [{"name": "node1", "address": "pve1.example.com", "host_keys": ["ssh-ed25519 AAAA1"]}],
+        )
+
+    def test_an_older_helper_is_replaced_before_it_is_asked(self):
+        # A helper before 1.0.29 names no certificate of a node outside a cluster, so the rescan would drop it.
+        ClusterHelper.installed = "1.0.28"
+        record = self.single_node(["CA", "OWN"])
+        before = json.loads(json.dumps(record))
+        files = _cluster_files(**{"/etc/pve/.members": SINGLE_NODE, "/etc/pve/nodes/node1/pveproxy-ssl.pem": "OWN"})
+        with self.assertLogs(pve_setup.logger, "INFO") as logged:
+            changes = self.refresh(record, files, package="1.0.29+70.gabcdef0")
+        self.assertEqual((changes, record), ([], before))
+        self.assertEqual(ClusterHelper.installed, "1.0.29+70.gabcdef0")
+        self.assertIn(
+            "Replaced the node helper 1.0.28 in /etc/pve/priv/abr-node-helper by 1.0.29+70.gabcdef0 through "
+            "pve1.example.com",
+            logged.output[0],
+        )
+
+    def test_a_newer_helper_stays(self):
+        ClusterHelper.installed = "1.0.30"
+        self.refresh(self.record(), _cluster_files(), package="1.0.29+70.gabcdef0")
+        self.assertEqual(ClusterHelper.installed, "1.0.30")
+
+    def test_a_helper_that_cannot_be_replaced_answers_as_it_is(self):
+        ClusterHelper.installed = "1.0.28"
+        ClusterHelper.update_failure = NodeHelperError(
+            "The node helper on pve1.example.com could not carry out update-helper: Permission denied"
+        )
+        record = self.record()
+        with self.assertLogs(pve_inventory.logger, "WARNING") as logged:
+            changes = self.refresh(record, _cluster_files(), package="1.0.29+70.gabcdef0")
+        self.assertEqual(changes, ["node node3 at pve3.example.com joined"])
+        self.assertIn(
+            "Proxmox VE inventory PVE-Cluster: the node helper on pve1.example.com stays as it is: The node helper on "
+            "pve1.example.com could not carry out update-helper: Permission denied",
+            logged.output[0],
+        )
 
     def test_the_next_pinned_node_answers_when_the_first_does_not(self):
         record = self.record()

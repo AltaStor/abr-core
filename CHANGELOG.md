@@ -408,6 +408,13 @@ A server that lost its catalog gets it back from the repositories, by a rebuild 
 
 ### Fixed
 
+- A Proxmox VE node that is not in a cluster could not be used once it served its API with a certificate of its own
+  (`/etc/pve/nodes/<node>/pveproxy-ssl.pem`) in place of the default one. Every rescan, the first one after
+  `abr inventory add` included, dropped the certificate the setup had pinned and failed with "The TLS certificate of
+  the PVE API ... is not the one AltaStor trusts", so the inventory listed no VMs while `abr inventory add` reported it
+  available. The node helper named the certificates of a cluster's members only. The helper of abr-pve-backup 1.0.29
+  names such a node too, and a rescan now replaces an older helper in `/etc/pve/priv` by the appliance's before it asks
+  for the nodes and certificates, as backups and restores do.
 - The help of abr repo edit --no-host-user said that locked sessions stay locked. It now says that they are no longer
   protected: the hosts get the repository's account again, which may change and delete every backup.
 - POST /api/v1/repositories refused a folder that does not exist or cannot be reached without naming the check that
