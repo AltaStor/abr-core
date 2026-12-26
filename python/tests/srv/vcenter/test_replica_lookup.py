@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 from pyVmomi import vim, vmodl
@@ -15,16 +16,17 @@ MARKER = "AltaStor replica of job job-1"
 
 
 class _Vm:
-    def __init__(self, moref: str, annotation: str = "", fault: Exception | None = None) -> None:
+    def __init__(self, moref: str, annotation: str = "", fault: Exception | None = None, unreadable: bool = False) -> None:
         self._moId = moref
-        self._annotation = annotation
+        self.annotation = annotation
+        self.unreadable = unreadable
         self._fault = fault
 
     @property
     def config(self):
         if self._fault is not None:
             raise self._fault
-        return SimpleNamespace(annotation=self._annotation)
+        return SimpleNamespace(annotation=self.annotation)
 
 
 class _Node:
@@ -34,8 +36,9 @@ class _Node:
         self.vms = vms
         self.reauthenticated = 0
 
-    def _list_vms(self) -> list[_Vm]:
-        return list(self.vms)
+    def _retrieve_properties(self, object_type: Any, paths: list[str]) -> list[tuple[_Vm, dict[str, str]]]:
+        assert (object_type, paths) == (vim.VirtualMachine, ["config.annotation"])
+        return [(vm, {} if vm.unreadable else {"config.annotation": vm.annotation}) for vm in self.vms]
 
     def _get_vm_by_moref(self, moref: str):
         return next((vm for vm in self.vms if vm._moId == moref), None)
@@ -60,14 +63,12 @@ class ReplicaWalkTests(unittest.TestCase):
         state.start()
         self.addCleanup(state.stop)
 
-    def test_a_vm_deleted_while_the_walk_reads_it_is_skipped_and_the_walk_goes_on(self) -> None:
-        node = _Node([_Vm("vm-1"), _Vm("vm-15000", fault=_gone("vm-15000")), _Vm("vm-7", MARKER)])
+    def test_the_marked_vms_are_found_without_reading_the_others_one_by_one(self) -> None:
+        node = _Node([_Vm("vm-1", "a note", fault=AssertionError("read by itself")), _Vm("vm-2", unreadable=True), _Vm("vm-7", MARKER)])
 
-        with self.assertLogs(vcenter_replica.logger, "INFO") as logs:
-            found = vcenter_replica.replicas_with_marker(node, MARKER)
+        found = vcenter_replica.replicas_with_marker(node, MARKER)
 
         self.assertEqual([state["vm_id"] for state in found], ["vm-7"])
-        self.assertIn("Skipping VM vm-15000: it was deleted from vCenter vc01.example.test", "\n".join(logs.output))
 
     def test_a_marked_vm_deleted_while_its_state_is_read_is_skipped_too(self) -> None:
         node = _Node([_Vm("vm-7", MARKER), _Vm("vm-8", MARKER)])
@@ -77,15 +78,19 @@ class ReplicaWalkTests(unittest.TestCase):
                 raise _gone("vm-7")
             return _state(vm)
 
-        with patch.object(vcenter_replica, "_state", side_effect=state), self.assertLogs(vcenter_replica.logger, "INFO"):
+        with patch.object(vcenter_replica, "_state", side_effect=state), self.assertLogs(vcenter_replica.logger, "INFO") as logs:
             found = vcenter_replica.replicas_with_marker(node, MARKER)
 
         self.assertEqual([state["vm_id"] for state in found], ["vm-8"])
+        self.assertIn("Skipping VM vm-7: it was deleted from vCenter vc01.example.test", "\n".join(logs.output))
 
     def test_another_fault_says_what_was_being_done_instead_of_the_raw_object(self) -> None:
-        node = _Node([_Vm("vm-1", fault=vim.fault.NoPermission(msg="Permission to perform this operation was denied."))])
+        node = _Node([])
 
-        with self.assertRaises(vcenter_replica.VCenterReplicaError) as caught:
+        with (
+            patch.object(node, "_retrieve_properties", side_effect=vim.fault.NoPermission(msg="Permission to perform this operation was denied.")),
+            self.assertRaises(vcenter_replica.VCenterReplicaError) as caught,
+        ):
             vcenter_replica.replicas_with_marker(node, MARKER)
 
         message = str(caught.exception)
@@ -95,15 +100,15 @@ class ReplicaWalkTests(unittest.TestCase):
     def test_an_expired_session_still_signs_in_again_and_retries(self) -> None:
         node = _Node([_Vm("vm-7", MARKER)])
         calls = []
-        original = node._list_vms
+        original = node._retrieve_properties
 
-        def listing():
+        def listing(*args):
             calls.append(1)
             if len(calls) == 1:
                 raise vim.fault.NotAuthenticated()
-            return original()
+            return original(*args)
 
-        node._list_vms = listing
+        node._retrieve_properties = listing
 
         with self.assertLogs(vcenter_replica.logger, "WARNING"):
             found = vcenter_replica.replicas_with_marker(node, MARKER)

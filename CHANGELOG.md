@@ -10,6 +10,8 @@ All notable changes to this project are documented in this file.
   and no longer list every VM of vCenter to find it again at each step. On a vCenter with about 210 VMs a restore in
   place listed them 16 times and now once, an update of a replica 14 times and now twice. A restore as a new VM goes on
   with the VM it created when that is renamed meanwhile, and never takes another VM of the same name for it.
+- vSphere: a replication job finds the replicas that an interrupted run left with one request for the notes of all VMs,
+  where the configuration of each VM was read by itself. On a vCenter with 259 VMs that takes 6 requests in place of 265.
 
 ### Fixed
 
