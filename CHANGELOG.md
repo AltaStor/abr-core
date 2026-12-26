@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- vSphere: a restore in place, a restore as a new VM and an update of a replica settle on their VM once, by its MoRef,
+  and no longer list every VM of vCenter to find it again at each step. On a vCenter with about 210 VMs a restore in
+  place listed them 16 times and now once, an update of a replica 14 times and now twice. A restore as a new VM goes on
+  with the VM it created when that is renamed meanwhile, and never takes another VM of the same name for it.
+
 ### Fixed
 
 - vSphere: a backup whose vCenter took a request and never answered it, as after a crash of vCenter or with a hung

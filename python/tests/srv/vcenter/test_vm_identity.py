@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from pyVmomi import vim, vmodl
 
 from python.srv.core.mongo_db_wrapper import RESOURCES_BY_HV
+from python.srv.plugins.vcenter import vcenter_replica
 from python.srv.plugins.vcenter.vcenter import VCenterNode
 from python.srv.plugins.vcenter.vcenter_identity import FoundVm, inventory_ids, recorded_identity
 from python.srv.services.discovery import build_vcenter_resources
@@ -95,6 +96,8 @@ class _Vcenter:
 
     def __init__(self, *vms: FoundVm) -> None:
         self.vms = {vm.moref: vm for vm in vms}
+        self.faults: list[Exception] = []
+        self.properties: dict[str, object] = {}
         self.searchIndex = types.SimpleNamespace(FindByUuid=self.find_one, FindAllByUuid=self.find_all)
 
     def RetrieveContent(self) -> _Vcenter:
@@ -105,11 +108,13 @@ class _Vcenter:
         return self
 
     def InvokeAccessor(self, managed: object, info: object) -> object:
+        if self.faults:
+            raise self.faults.pop(0)
         vm = self.vms.get(managed._moId)
         if vm is None:
             raise vmodl.fault.ManagedObjectNotFound()
         config = types.SimpleNamespace(uuid=vm.bios_uuid, instanceUuid=vm.instance_uuid, name=vm.name)
-        return {"name": vm.name, "summary": types.SimpleNamespace(config=config)}[info.name]
+        return {"name": vm.name, "summary": types.SimpleNamespace(config=config), **self.properties}[info.name]
 
     def find_all(self, *, datacenter: object, uuid: str, vmSearch: bool, instanceUuid: bool) -> list[object]:
         return [
@@ -168,6 +173,70 @@ class SessionVmTests(unittest.TestCase):
         del node.si.vms["vm-10"]
 
         self.assertIsNone(node._get_vm("web"))
+
+    def test_a_vm_is_found_by_its_moref_without_a_listing_of_all_vms(self) -> None:
+        node = self.node(SOURCE, CLONE)
+        node._named_objects = Mock(side_effect=AssertionError("listed all VMs"))  # type: ignore[method-assign]
+
+        self.assertEqual(node._get_vm_by_moref("vm-20").name, "web-clone")
+        self.assertIsNone(node._get_vm_by_moref("vm-404"))
+        self.assertIsNone(node._get_vm_by_moref(""))
+
+    def test_a_vm_the_account_may_not_see_is_not_found_by_its_moref(self) -> None:
+        node = self.node(SOURCE)
+        node.si.faults = [vim.fault.NoPermission()]
+
+        self.assertIsNone(node._get_vm_by_moref("vm-10"))
+
+    def test_an_expired_session_signs_in_again_for_a_lookup_by_moref(self) -> None:
+        node = self.node(SOURCE)
+        node.si.faults = [vim.fault.NotAuthenticated()]
+        node.reauthenticate = Mock()  # type: ignore[method-assign]
+
+        self.assertEqual(node._get_vm_by_moref("vm-10")._moId, "vm-10")
+        node.reauthenticate.assert_called_once_with()
+
+    def test_an_expired_session_does_not_pass_for_a_vm_that_is_gone(self) -> None:
+        node = self.node(SOURCE)
+        node.reauthenticate = Mock()  # type: ignore[method-assign]
+        node.get_service_type = lambda: "VirtualCenter"  # type: ignore[method-assign]
+        node._wait_for_task = Mock()  # type: ignore[method-assign]
+        destroy = Mock()
+
+        node.si.faults = [vim.fault.NotAuthenticated()]
+        with patch.object(vcenter_replica, "_state", side_effect=lambda vm: {"vm_id": vm._moId}):
+            node.si.properties["config"] = types.SimpleNamespace()
+            self.assertEqual(vcenter_replica.find_replica(node, "vm-10"), {"vm_id": "vm-10"})
+        node.si.faults = [vim.fault.NotAuthenticated()]
+        node.si.properties["runtime"] = types.SimpleNamespace(powerState="poweredOff")
+        with patch.object(vim.VirtualMachine, "Destroy_Task", destroy, create=True):
+            node.destroy_vm("web", vm_moref="vm-10")
+
+        destroy.assert_called_once_with()
+        self.assertEqual(node.reauthenticate.call_count, 2)
+
+    def test_the_vm_a_restore_created_is_the_one_its_later_calls_work_on(self) -> None:
+        node = self.node(FoundVm("vm-5", "bios-5", "instance-5", "web"), SOURCE)
+
+        with patch.object(node, "_create_vm_shell", return_value={"vm_moref": "vm-10"}):
+            node.create_vm_shell(vm_name="web")
+        node._named_objects = Mock(side_effect=AssertionError("listed all VMs"))  # type: ignore[method-assign]
+
+        self.assertEqual(node._get_vm("web")._moId, "vm-10")
+        del node.si.vms["vm-10"]
+        self.assertIsNone(node._get_vm("web"))
+
+    def test_a_creation_looks_for_the_name_among_all_vms_again(self) -> None:
+        node = self.node(SOURCE, FoundVm("vm-5", "bios-5", "instance-5", "web"))
+        node.use_vm("web", moref="vm-10", instance_uuid="instance-10")
+        del node.si.vms["vm-10"]
+
+        def create(**_kwargs: object) -> dict[str, object]:
+            raise ValueError(f"taken by {node._get_vm('web')._moId}")
+
+        with patch.object(node, "_create_vm_shell", create), self.assertRaisesRegex(ValueError, "taken by vm-5"):
+            node.create_vm_shell(vm_name="web")
+        self.assertEqual(node._get_vm("web")._moId, "vm-5")
 
     def test_an_old_record_finds_its_vm_by_bios_uuid_and_then_by_name(self) -> None:
         namesake = FoundVm("vm-5", "bios-5", "instance-5", "web")

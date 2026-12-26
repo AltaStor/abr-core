@@ -1004,13 +1004,16 @@ class VCenterNode(Hypervisor):
             )
         return found[0]
 
+    @_retry_on_expired_session
     def _get_vm_by_moref(self, vm_moref: str) -> Optional[Any]:
         if not vm_moref:
             return None
-        for vm in self._list_vms():
-            if getattr(vm, "_moId", None) == vm_moref:
-                return vm
-        return None
+        try:
+            return self._vm_object(vm_moref)
+        except vim.fault.NotAuthenticated:
+            raise
+        except vim.fault.NoPermission:
+            return None
 
     @_retry_on_expired_session
     def _get_host(self, host_name: str) -> Optional[Any]:
@@ -1774,8 +1777,12 @@ class VCenterNode(Hypervisor):
         return any(str(getattr(item, "path", "")) == folder for item in getattr(found, "file", None) or [])
 
     def create_vm_shell(self, *, vm_name: str, **kwargs: Any) -> dict[str, Any]:
+        self._session_vm = None
         with vm_name_being_created(self.host, vm_name):
-            return self._create_vm_shell(vm_name=vm_name, **kwargs)
+            created = self._create_vm_shell(vm_name=vm_name, **kwargs)
+        if created.get("vm_moref"):
+            self._session_vm = (vm_name, str(created["vm_moref"]))
+        return created
 
     def _create_vm_shell(
         self,
