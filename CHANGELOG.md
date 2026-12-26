@@ -15,6 +15,8 @@ All notable changes to this project are documented in this file.
 - vSphere: a restore reads the manifest of each restore point of its chain once and uses it for every disk. A VM with 3
   disks restored from a chain of 5 restore points read them 31 times, each a run of the disk tool and, in an S3
   repository, a request to the bucket.
+- vSphere: an inventory scan asks vCenter only for the fields of each VM that it records, not for the whole summary and
+  configuration. On a vCenter with 264 VMs that read takes about 0.55 seconds in place of 1.0 and finds the same.
 - The server keeps only the sessions that are open or left something to clean up, and the newest 1,000 ended ones without
   their logs, in memory, and reads the others from the catalog database when they are asked for. With 10,000 sessions it
   starts with 28 MB for them in place of 278 MB and loads them in 0.3 seconds in place of 1.7; 100,000 sessions take
