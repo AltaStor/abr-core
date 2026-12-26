@@ -500,6 +500,13 @@ A server that lost its catalog gets it back from the repositories, by a rebuild 
   output was discarded. A vSphere or Hyper-V backup, a backup copy and a synthetic full now record each disk's name
   before writing it, the clean-up removes it by that name, which aborts the upload, and a session whose output could
   not all be removed says where it is.
+- A disk backup in a file or SMB repository whose disk tool was killed outright, as by a crash, a power loss or a
+  host that restarts, left an empty index beside a part of its data. A listing of the repository showed it as a
+  backup that could not be opened. The disk tools now write the index as `<name>.abri.tmp` and give it its name only
+  when the backup is complete and flushed to stable storage, so a listing shows no backup that was not finished, and
+  they flush the data and the index themselves, which only the server did for its sessions before. The clean-up after
+  a server that was killed removes such a disk by the name the session recorded, as it does in an S3 repository;
+  `abr repo cleanup` removes the folders of sessions older than a day as before.
 - A Backup Administrator could run and delete an inventory-backup job, and a Backup Operator run one, without
   `inventory_backup.open`, and both could stop its run. Starting, stopping, deleting and any other action on an
   inventory-backup job now need that right too, as creating and changing one did.

@@ -1185,6 +1185,8 @@ def discard_unregistered_output(task: dict[str, Any]) -> bool:
         return False
     if is_s3_repository(repository):
         names = [*names, *_started_uploads(task, names)]
+    else:
+        names = [*names, *_unfinished_files(task, names, Path(abr_path))]
     removed_all = True
     for name in sorted(names):
         try:
@@ -1220,6 +1222,20 @@ def discard_unregistered_output(task: dict[str, Any]) -> bool:
 
 def _started_uploads(task: dict[str, Any], listed: list[str]) -> list[str]:
     return [name for name in _recorded_disk_names(task) if name not in listed]
+
+
+# What the disk tool leaves in a folder when it is killed: a part of the data, and the index under its temporary name
+_UNFINISHED_ENDINGS = (".abrd", ".abri.tmp")
+
+
+def _unfinished_files(task: dict[str, Any], listed: list[str], folder: Path) -> list[str]:
+    """The disks the session began in a file repository and never finished. The tool lists a backup only once it is
+    complete, so these are found by the names the session recorded, and only where their files are."""
+    return [
+        name
+        for name in _recorded_disk_names(task)
+        if name not in listed and any((folder / f"{name}{ending}").exists() for ending in _UNFINISHED_ENDINGS)
+    ]
 
 
 def _recorded_disk_names(task: dict[str, Any]) -> list[str]:

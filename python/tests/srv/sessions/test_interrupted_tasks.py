@@ -291,6 +291,29 @@ class InterruptedTaskReconciliationTests(SweepTestCase):
 
         self.assertEqual(_removed_names(remove_mock), ["01-disk.vmdk", "manifest"])
 
+    @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value={"01-disk.vmdk"})
+    def test_a_local_disk_whose_tool_was_killed_is_removed_by_the_name_the_session_recorded(self, list_mock) -> None:
+        recorded = ["01-disk.vmdk", "02-disk.vmdk", "03-disk.vmdk", "04-disk.vmdk"]
+        TASKS["task-k"] = {**_task("task-k", "running"), "result": {"written_backup_names": recorded}}
+        folder = self._output_dir("task-k")
+        # The tool lists a backup once it is complete: the second disk was being written, the third had only begun
+        (folder / "02-disk.vmdk.abrd").write_bytes(b"a part of the data")
+        (folder / "02-disk.vmdk.abri.tmp").write_bytes(b"")
+        (folder / "03-disk.vmdk.abri.tmp").write_bytes(b"")
+        removed = []
+
+        def tool_remove(repository, abr_path, name, timeout=None):
+            removed.append(name)
+            for path in pathlib.Path(abr_path).glob(f"{name}.*"):
+                path.unlink()
+
+        with patch("python.srv.services.backup_catalog.remove_disk_tool_backup", side_effect=tool_remove):
+            backup_catalog.fail_interrupted_tasks()
+
+        self.assertEqual(removed, ["01-disk.vmdk", "02-disk.vmdk", "03-disk.vmdk", "manifest"])
+        self.assertFalse(folder.exists())
+        self.assertEqual(TASKS["task-k"]["result"]["message"], backup_catalog.INTERRUPTED_DISCARDED)
+
     @patch("python.srv.services.backup_catalog.remove_disk_tool_backup")
     @patch("python.srv.services.backup_catalog.list_disk_tool_backups", side_effect=RuntimeError("Directory does not exist"))
     def test_sessions_that_wrote_nothing_keep_the_discarded_message_when_listing_fails(self, list_mock, remove_mock) -> None:
