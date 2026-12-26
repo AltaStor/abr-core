@@ -273,6 +273,16 @@ A session that still runs then is left as it is, and the next start ends it and 
 session that follows a Proxmox VE task is not asked to stop: the task runs on at the node, and the next start follows it
 again.
 
+Before the next start removes what a backup session left in the repository, it reads the session's folder there
+(`finished_sessions.py`). A folder that holds the session's manifest and every disk backup the manifest names holds a
+finished backup: the manifest is written last, once all disks are stored. The start then removes nothing, registers the
+restore point from the manifest, as a rebuild of the repository does, and completes the session. The catalog holds such
+a session as running when the server stopped between the manifest and the registration of the restore point, and when
+the server was restored from a snapshot or an image backup taken during the backup (see
+[ServerStateRecovery.md](ServerStateRecovery.md#a-server-restored-from-a-snapshot-or-an-image-backup)). A folder without
+a manifest, or without a disk backup the manifest names, holds an unfinished backup and is removed. When the repository
+cannot be read, nothing is removed, and the session says that its backup could not be checked.
+
 Verifications run outside the pool, so the server asks them itself (`RUNNING_CHECKS` in `chain_verify.py`) and waits for
 them within the same time. The disk tools of a verify session end at once, the session is `failed` in the same way, and
 the verify run of a job is `stopped` and does not go on with its next VM. A check of a whole repository has no session:

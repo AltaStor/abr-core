@@ -976,7 +976,8 @@ class RestorePointDTO(_LenientModel):
     recovered: DocObject = Field(
         default=None,
         description=(
-            "Restore points registered from the repository instead of by their backup: by (rebuild or import), at, "
+            "Restore points registered from the repository instead of by their backup: by (rebuild, import, or "
+            "start for a session the server found finished in the repository when it started), at, "
             "source (manifest or config-backup) and, from a manifest, point_id_from: manifest when the manifest "
             "named the point's ID, derived when it was derived from the repository and session IDs, new otherwise"
         ),

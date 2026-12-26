@@ -68,7 +68,7 @@ from ...core.storage_tool import (
 )
 from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...core.utils import utc_now
-from ...services import session_lock, session_manifests
+from ...services import catalog_events, session_lock, session_manifests
 from ...services.backup_mode import (
     continues_chain_message,
     encryption_changed_since_last_backup,
@@ -1529,6 +1529,31 @@ def _resumed_chain(task: dict[str, Any], repository: dict[str, Any], vm_name: st
     return Path(*recorded) if recorded else _by_name_chain(repository, vm_name, vmid)
 
 
+def _taken_from_repository(
+    task_id: str, reported: dict[str, Any], run: dict[str, Any], progress_callback: ProgressCallback
+) -> dict[str, Any]:
+    """What a session reports once its restore point is registered from the finished backup the repository holds.
+
+    Its vzdump task is not followed again: the run that wrote the manifest saw it end.
+    """
+    from ...services.backup_catalog import finished_backup_message
+
+    message = finished_backup_message(reported)
+    logger.warning("Proxmox VE backup session %s: %s", task_id, message)
+    try:
+        _emit(progress_callback, "finalize", 98, message)
+    except TaskStopRequested:
+        pass
+    return {**reported, "worker_mode": WORKER_MODE, "snapshot_removed": True, "pve_run": dict(run), "warnings": []}
+
+
+def _left_unchecked(repository: dict[str, Any], abr_path: str, reason: str) -> str:
+    from ...services.backup_catalog import unchecked_backup_message
+
+    said = unchecked_backup_message(repository, abr_path, reason)
+    return f"After the server restarted, {said}"
+
+
 def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = None) -> dict[str, Any]:
     start_time = time.time()
     hypervisor = _hypervisor(task)
@@ -1579,6 +1604,16 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
             progress_callback({"updated_at": utc_now(), "log_entry": False, "backup_root": str(task_root)})
         except TaskStopRequested:
             pass
+    # The server lost how this session ended. The repository tells whether its backup is finished there, and when it
+    # cannot tell, nothing the session wrote is removed.
+    unchecked = ""
+    if resumed is not None or unrecorded:
+        finished = catalog_events.session_left_open({**task, "result": {**existing, "backup_root": str(task_root)}})
+        if finished is not None and isinstance(finished.get("result"), dict):
+            return _taken_from_repository(task_id, finished["result"], earlier_run, progress_callback)
+        if finished is not None:
+            unchecked = _left_unchecked(repository, abr_path, str(finished.get("unknown") or ""))
+            logger.warning("Proxmox VE backup session %s: %s", task_id, unchecked)
     if resumed is None and not unrecorded:
         _remove_left_session_data(task, repository, progress_callback)
     previous_point, previous = _previous_manifest(parameters=parameters, vm_name=vm_name, vm_id=vmid)
@@ -1861,6 +1896,8 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
             "finished_at": utc_now(),
         }
     except TaskStopRequested:
+        if unchecked:
+            raise TaskStopRequested(f"Session stop requested. {unchecked}") from None
         logger.info("Proxmox VE backup session %s of VM %s stopped; discarding what it had written", task_id, vm_name)
         message = _stopped(progress_callback, repository, abr_path, written, task_root, destination_root)
         raise TaskStopRequested(message + (f". {left_on_node}" if left_on_node else "")) from None
@@ -1872,6 +1909,8 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
             vmid,
             time.time() - start_time,
         )
+        if unchecked:
+            raise PveBackupError(f"{str(exc).rstrip('. ')}. {unchecked}") from exc
         if isinstance(exc, PveRepositoryUnusable):
             written = []
         stranded, reason = _discard_session(repository, abr_path, written, task_root, destination_root)

@@ -514,6 +514,17 @@ A server that lost its catalog gets it back from the repositories, by a rebuild 
   they flush the data and the index themselves, which only the server did for its sessions before. The clean-up after
   a server that was killed removes such a disk by the name the session recorded, as it does in an S3 repository;
   `abr repo cleanup` removes the folders of sessions older than a day as before.
+- A backup that is finished in the repository is no longer removed when the server starts with a catalog that holds its
+  session as running. That is the catalog of a server restored from a snapshot or an image backup of its VM taken
+  during the backup, the backup that took that image included, and of a server that stopped right after the session
+  wrote its manifest. The start took the disk backups and the manifest for what an interrupted session left and
+  deleted them, so the restore point was lost with the incrementals on it, and a rebuild could not bring it back. Now
+  the start reads the session's folder first: when the manifest and every disk backup it names are there, it removes
+  nothing, registers the restore point from the manifest, as a rebuild does, and completes the session. A Proxmox VE
+  session does the same before it follows its vzdump task again. A folder without a manifest is removed as before.
+  When the repository cannot be read, nothing is removed, and the session says that its backup could not be checked.
+  [doc/ServerStateRecovery.md](doc/ServerStateRecovery.md#a-server-restored-from-a-snapshot-or-an-image-backup)
+  describes it.
 - A Backup Administrator could run and delete an inventory-backup job, and a Backup Operator run one, without
   `inventory_backup.open`, and both could stop its run. Starting, stopping, deleting and any other action on an
   inventory-backup job now need that right too, as creating and changing one did.

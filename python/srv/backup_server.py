@@ -96,6 +96,7 @@ from .services import (
     auth_service,
     backup_catalog,
     clock_guard,
+    finished_sessions,
     flr_sessions,
     initial_repository,
     local_console,
@@ -341,6 +342,9 @@ async def lifespan(_: FastAPI):
         except Exception:
             logger.exception("Could not link the backup sessions an earlier run left to their restore points; continuing startup.")
         try:
+            # Before the interrupted tasks: one whose finished backup the repository holds is completed, not swept.
+            reference_points.install()
+            finished_sessions.install()
             abandoned = backup_catalog.fail_interrupted_tasks()
             if abandoned:
                 logger.warning(
@@ -350,7 +354,6 @@ async def lifespan(_: FastAPI):
         except Exception:
             logger.exception("Could not reconcile tasks left running by an earlier run; continuing startup.")
         try:
-            reference_points.install()
             # Once: the reference points that earlier versions left are known only from the restore points.
             seeded = reference_points.seed_from_catalog()
             if seeded:

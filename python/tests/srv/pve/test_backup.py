@@ -40,7 +40,7 @@ from python.srv.plugins.pve.pve_backup import (
     session_kind,
     unseen_runs,
 )
-from python.srv.services import backup_catalog
+from python.srv.services import backup_catalog, catalog_events
 from python.tests.srv.pve.fake_helper import FakeHelper
 
 UPID = "UPID:node1:0004B3A2:01C9F3E1:691F0A2B:vzdump:9002:abr@pve!altastor-inv1:"
@@ -2402,6 +2402,98 @@ class SessionFolderTests(SessionTests):
                 self.run_session(self._cluster(), result=json.loads(json.dumps(earlier)))
 
                 self.assertEqual(self.layouts[0]["chain"], folder)
+
+
+class FinishedBeforeRestartTests(SessionTests):
+    """A session that follows its vzdump task again asks first whether the repository holds its finished backup."""
+
+    EARLIER = {"pve_run": {"upid": UPID, "node": "node1", "vmid": "9002", "run_id": "task-1", "log_lines": 120}}
+    REPORTED = {"operation": "backup", "progress": 100, "point_id": "point-1", "restore_point_id": "point-1"}
+
+    def setUp(self):
+        super().setUp()
+        self.asked: list[dict] = []
+        self.answer: dict | None = None
+        self.addCleanup(catalog_events.remove_handlers)
+        catalog_events.on_session_left_open(lambda task: self.asked.append(task) or self.answer)
+
+    def _cluster(self) -> FakeCluster:
+        cluster = FakeCluster(_result({"scsi0": ("new", "new", "full"), "efidisk0": ("new", "new", "full"), "tpmstate0": ("new", "new", "full")}))
+        cluster.shell_.files[RESULT_FILE] = json.dumps(cluster.result).encode()
+        return cluster
+
+    def test_a_finished_backup_is_reported_and_its_task_is_not_followed_again(self):
+        self.answer = {"result": dict(self.REPORTED), "point": {"id": "point-1"}}
+        cluster = FakeCluster(None)
+
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING"):
+            outcome = self.run_session(cluster, result=json.loads(json.dumps(self.EARLIER)))
+
+        self.assertEqual(self.asked[0]["result"]["backup_root"], str(self.task_root))
+        self.assertEqual((cluster.api.started, cluster.api.followed), ([], []))
+        self.assertEqual(self.discarded, [])
+        self.assertEqual(outcome["restore_point_id"], "point-1")
+        self.assertEqual(outcome["pve_run"], self.EARLIER["pve_run"])
+        self.assertEqual(
+            self.progress[-1]["message"],
+            "The server stopped while this backup ran, and the repository holds its finished backup: restore point "
+            "point-1 was registered from the manifest of the session, and nothing was removed",
+        )
+
+    def test_a_run_the_server_lost_while_starting_it_is_asked_about_too(self):
+        self.answer = {"result": dict(self.REPORTED), "point": {"id": "point-1"}}
+        earlier = {"pve_run": {"state": "starting", "node": "node1", "vmid": "9002", "run_id": "task-1"}}
+
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING"):
+            outcome = self.run_session(FakeCluster(None), result=earlier)
+
+        self.assertEqual(outcome["point_id"], "point-1")
+
+    def test_a_backup_that_is_not_finished_follows_its_task_as_before(self):
+        cluster = self._cluster()
+
+        outcome = self.run_session(cluster, result=json.loads(json.dumps(self.EARLIER)))
+
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(cluster.api.followed, [{"upid": UPID, "log_start": 120}])
+        self.assertEqual(outcome["pve_run"]["log_lines"], 121)
+
+    def test_a_new_session_is_not_asked_about(self):
+        self.run_session(self._cluster())
+
+        self.assertEqual(self.asked, [])
+
+    def test_a_run_that_fails_removes_nothing_when_the_repository_could_not_tell(self):
+        self.answer = {"unknown": "its manifest cannot be read: Connection timed out"}
+
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING"):
+            with self.assertRaises(PveBackupError) as raised:
+                self.run_session(FakeCluster(None), result=json.loads(json.dumps(self.EARLIER)))
+
+        self.assertEqual(self.discarded, [])
+        self.assertEqual(
+            str(raised.exception),
+            "vzdump of VM 9002 on node node1 failed: the provider left no result file for this run. After the server "
+            "restarted, whether the backup of this session is finished in pve/web/task-1 in bucket backups could not "
+            "be checked (its manifest cannot be read: Connection timed out), so what it had written was left there. A "
+            "rebuild of the repository registers it when it is finished",
+        )
+
+    def test_a_stop_removes_nothing_when_the_repository_could_not_tell(self):
+        self.answer = {"unknown": "Connection timed out"}
+        cluster = FakeCluster(
+            _result({"scsi0": ("new", "new", "full")}, status="error"),
+            {"status": "stopped", "exitstatus": "interrupted by signal"},
+        )
+        cluster.stop_during_task = True
+
+        with self.assertLogs("python.srv.plugins.pve.pve_backup", "WARNING"):
+            with patch.object(pve_backup, "cancel_requested", lambda _session_id: True):
+                with self.assertRaisesRegex(TaskStopRequested, "could not be checked \\(Connection timed out\\)"):
+                    self.run_session(cluster, result=json.loads(json.dumps(self.EARLIER)))
+
+        self.assertTrue(cluster.stopped_by_task)
+        self.assertEqual(self.discarded, [])
 
 
 class UnchangedReasonTests(unittest.TestCase):

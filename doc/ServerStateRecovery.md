@@ -263,6 +263,31 @@ read-only, run it while the file system can be written and mount it read-only
 again, or copy the repository into a folder the server can write and add the
 copy.
 
+### A server restored from a snapshot or an image backup
+
+A backup server whose VM was brought back from a snapshot or an image backup
+starts with the catalog of the moment the copy was taken. Its repositories on
+other storage hold everything written since, so the catalog is older than they
+are:
+
+- A backup that ran when the copy was taken is `running` in the catalog. When
+  it finished afterwards, its session folder holds the manifest and all its
+  disk backups: the start registers its restore point from the manifest and
+  completes the session, and removes nothing. The restore point says so in
+  `recovered` (`by` is `start`). This holds for the backup that took the image
+  the server was restored from, too. A session folder without a manifest holds
+  an unfinished backup, which the start removes, as after a crash.
+- When a repository cannot be read at that start, the server cannot tell the
+  two apart: it removes nothing, and the session, `failed`, says that its backup
+  could not be checked. `abr repo rebuild` registers it when it is finished.
+- The sessions taken after the copy are not in the catalog.
+  `abr repo rebuild --all` adds them.
+- Restore points that retention removed after the copy are still in the
+  catalog. `abr repo rescan` marks them missing.
+
+Do not start the restored server beside the one it replaces: both have the
+same server ID and take the same sessions for their own.
+
 ### What the server keeps in a repository
 
 Besides the sessions, every repository holds under `.abr-catalog`:

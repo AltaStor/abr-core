@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 _POINT_REGISTERED: list[Callable[[dict[str, Any], dict[str, Any]], None]] = []
 _CHAIN_OR_JOB_GONE: list[Callable[[str], None]] = []
+_SESSION_LEFT_OPEN: list[Callable[[dict[str, Any]], dict[str, Any] | None]] = []
 
 
 def on_point_registered(handler: Callable[[dict[str, Any], dict[str, Any]], None]) -> None:
@@ -31,10 +32,18 @@ def on_protection_changed(handler: Callable[[str], None]) -> None:
         _CHAIN_OR_JOB_GONE.append(handler)
 
 
+def on_session_left_open(handler: Callable[[dict[str, Any]], dict[str, Any] | None]) -> None:
+    """Calls the handler with a backup session that an earlier run of the server left open, before anything the
+    session wrote is removed."""
+    if handler not in _SESSION_LEFT_OPEN:
+        _SESSION_LEFT_OPEN.append(handler)
+
+
 def remove_handlers() -> None:
     """Forgets every handler, for tests."""
     _POINT_REGISTERED.clear()
     _CHAIN_OR_JOB_GONE.clear()
+    _SESSION_LEFT_OPEN.clear()
 
 
 def point_registered(task: dict[str, Any], point: dict[str, Any]) -> None:
@@ -43,6 +52,24 @@ def point_registered(task: dict[str, Any], point: dict[str, Any]) -> None:
             handler(task, point)
         except Exception:
             logger.exception("A handler of the registration of restore point %s failed", point.get("id"))
+
+
+def session_left_open(task: dict[str, Any]) -> dict[str, Any] | None:
+    """Asks whether the repository holds the finished backup of a session an earlier run of the server left open.
+
+    Answers what the first handler that knows says: the session's result under result once its restore point is
+    registered, or the reason under unknown when the repository could not tell. None means the backup is not
+    finished there, and what the session wrote may go. A handler that fails counts as unknown, so nothing is removed.
+    """
+    for handler in list(_SESSION_LEFT_OPEN):
+        try:
+            answer = handler(task)
+        except Exception as exc:
+            logger.exception("A handler of session %s, which the server left open, failed", task.get("id"))
+            return {"unknown": str(exc).rstrip(". ") or type(exc).__name__}
+        if answer is not None:
+            return answer
+    return None
 
 
 def protection_changed(inventory_id: str) -> None:

@@ -1574,8 +1574,79 @@ def _start_interrupted_task_sweep(tasks: list[dict[str, Any]]) -> None:
     ).start()
 
 
+def finished_backup_message(reported: dict[str, Any]) -> str:
+    """What a session says that was left open and is completed with the finished backup the repository holds."""
+    return (
+        "The server stopped while this backup ran, and the repository holds its finished backup: restore point "
+        f"{reported.get('point_id')} was registered from the manifest of the session, and nothing was removed"
+    )
+
+
+def unchecked_backup_message(repository: dict[str, Any], abr_path: str, reason: str) -> str:
+    """What a session says that was left open while the repository could not tell whether its backup is finished."""
+    return (
+        f"whether the backup of this session is finished in {_output_place(repository, abr_path)} could not be checked "
+        f"({reason.rstrip('. ') or 'unknown error'}), so what it had written was left there. A rebuild of the "
+        "repository registers it when it is finished"
+    )
+
+
+def _complete_finished_backup(task_id: str, reported: dict[str, Any], point: dict[str, Any] | None) -> None:
+    message = finished_backup_message(reported)
+    with TASK_LOCK:
+        stored = TASKS.get(task_id)
+        if not isinstance(stored, dict):
+            return
+        record = dict(stored)
+        result = dict(record.get("result") if isinstance(record.get("result"), dict) else {})
+        result.pop("failure_kind", None)
+        result.update(reported, message=message)
+        record.update(status="completed", result=result, updated_at=utc_now())
+        session_records._append_task_log(record, level="info", message=message, component="catalog")
+        persist_task(dict(record))
+    if point is None:
+        return
+    # What follows a registration may add to the session, as it does when a backup registers its own point
+    said = (len(record.get("logs") or []), len(record.get("warnings") or []))
+    catalog_events.point_registered(record, point)
+    if said != (len(record.get("logs") or []), len(record.get("warnings") or [])):
+        _update_finished_task(
+            task_id, lambda current: current.update(logs=record["logs"], warnings=record.get("warnings") or [])
+        )
+
+
+def _settle_finished_backup(task: dict[str, Any]) -> bool:
+    """Asks the repository about a backup session left open, before anything it wrote is removed.
+
+    A session whose finished backup the repository holds is completed with the restore point registered for it.
+    Answers whether what the session wrote has to stay because the repository could not tell.
+    """
+    if str(task.get("task_type") or "") != "backup":
+        return False
+    answer = catalog_events.session_left_open(task)
+    if answer is None:
+        return False
+    task_id = str(task.get("id") or "")
+    if isinstance(answer.get("result"), dict):
+        point = answer.get("point")
+        _complete_finished_backup(task_id, answer["result"], point if isinstance(point, dict) else None)
+        return False
+    location = _interrupted_task_output_location(task)
+    if location is None:
+        return True
+    message = f"{_interrupted(task)}; {unchecked_backup_message(*location, str(answer.get('unknown') or ''))}"
+    logger.warning("Task %s: %s", task_id, message)
+    _note_interrupted_outcome(task_id, message, log=("warn", message))
+    return True
+
+
 def _sweep_interrupted_tasks(tasks: list[dict[str, Any]]) -> None:
     for task in tasks:
+        unchecked = False
+        try:
+            unchecked = _settle_finished_backup(task)
+        except Exception:
+            logger.exception("Could not look for the finished backup of interrupted task %s", task.get("id"))
         hyperv = _hyperv_backup_inventory(task)
         if hyperv is not None and not _task_output_is_registered(str(task.get("id") or "")):
             try:
@@ -1595,17 +1666,17 @@ def _sweep_interrupted_tasks(tasks: list[dict[str, Any]]) -> None:
             _note_in_place_unsettled(str(task.get("id") or ""), exc)
         discarded = False
         try:
-            discarded = discard_unregistered_output(task)
+            discarded = False if unchecked else discard_unregistered_output(task)
         except Exception:
             logger.exception(
                 "Could not discard what interrupted task %s left behind", task.get("id")
             )
-        if hyperv is None:
+        if hyperv is None and not unchecked:
             try:
                 _note_output_outcome(task, discarded)
             except Exception:
                 logger.exception("Could not record what interrupted task %s left behind", task.get("id"))
-        if hyperv is not None:
+        if hyperv is not None and not unchecked:
             try:
                 _settle_interrupted_hyperv_folder(task, discarded)
             except Exception as exc:
