@@ -387,12 +387,33 @@ def _pve_run(record: Mapping[str, Any]) -> dict[str, Any]:
     return result.get("pve_run") if isinstance(result.get("pve_run"), dict) else {}
 
 
+def task_runs(api: Any, upid: str) -> bool:
+    """Whether a task that a node's task list gives as RUNNING does run.
+
+    The list gives every task without a recorded end so, and does not look at the task.
+    The end is recorded at once only by the pvedaemon worker that started the task.
+    When PVE has replaced that worker meanwhile, pvestatd records the end, up to 10 s later.
+    The task's own status looks at its process.
+    """
+    runs = api.task_status(upid).get("status") == "running"
+    if not runs:
+        logger.info("PVE task %s has ended, though the task list of its node still gives it as running", upid)
+    return runs
+
+
 def _listed_end(entry: Mapping[str, Any]) -> str:
     """How a task of a node's task list stands, when that may have moved a VM's bitmaps on."""
     status = str(entry.get("status") or "")
     if status == "RUNNING" or not entry.get("endtime"):
         return "still runs"
     return "ended OK" if status == "OK" or status.startswith("WARNINGS") else ""
+
+
+def _asked_end(status: Mapping[str, Any]) -> str:
+    """How a task stands by its own status, when that may have moved a VM's bitmaps on."""
+    if status.get("status") == "running":
+        return "still runs"
+    return "ended OK" if task_succeeded(status) else ""
 
 
 def unseen_runs(
@@ -404,6 +425,7 @@ def unseen_runs(
     run, or are no longer in PVE's history; and successful runs of an AltaStor token that it never recorded, of
     token_user alone when given, as for a server whose storage, and so whose bitmaps, are its own. Each is named by its
     UPID and how it stands. A chain whose own run was not recorded has nothing to compare with.
+    A run the task list gives as running is asked for its own status, since the list may not know its end yet.
     """
     chained_run: dict[str, Any] = {}
     runs: dict[str, dict[str, Any]] = {}
@@ -442,26 +464,26 @@ def unseen_runs(
             if run is None and (user != token_user if token_user else not user.startswith(f"{PVE_USER}!")):
                 continue
             how = _listed_end(entry)
+            if how == "still runs":
+                how = _asked_end(api.task_status(upid))
             if how:
                 found[upid] = how if run is not None else f"{how}, a run this server did not start"
     for upid, run in runs.items():
         if "vzdump_ok" in run or upid in listed or not after_chain(upid):
             continue
         try:
-            status = api.task_status(upid)
+            how = _asked_end(api.task_status(upid))
         except PveApiError as exc:
-            found[upid] = f"PVE no longer tells how it ended: {exc}"
-            continue
-        if status.get("status") == "running":
-            found[upid] = "still runs"
-        elif task_succeeded(status):
-            found[upid] = "ended OK"
+            how = f"PVE no longer tells how it ended: {exc}"
+        if how:
+            found[upid] = how
     return [f"{upid} ({how})" for upid, how in found.items()]
 
 
 def running_vzdump(api: Any, node: str, vmid: str, token_user: str = "") -> str:
     """An AltaStor vzdump task of the VM that runs on the node, of token_user alone when given: one a session lost, or
-    on the shared storage another backup server's. Its run files have the names a new run's would get."""
+    on the shared storage another backup server's. Its run files have the names a new run's would get.
+    A task the list gives as running counts only when its own status says so too."""
     for entry in api.tasks(node, vmid=vmid, typefilter="vzdump", source="active"):
         try:
             upid = Upid.parse(str(entry.get("upid") or ""))
@@ -471,6 +493,7 @@ def running_vzdump(api: Any, node: str, vmid: str, token_user: str = "") -> str:
             str(entry.get("status") or "") == "RUNNING"
             and (upid.type, upid.id) == ("vzdump", vmid)
             and (upid.user == token_user if token_user else upid.user.startswith(f"{PVE_USER}!"))
+            and task_runs(api, upid.text)
         ):
             return upid.text
     return ""
@@ -1386,9 +1409,12 @@ def lock_holders(api: Any, node: str, upid: str) -> list[str]:
         if not other or other == upid or str(entry.get("status") or "") != "RUNNING":
             continue
         try:
-            holders.append(f"{other} of {Upid.parse(other).user}")
+            user = Upid.parse(other).user
         except ValueError:
             holders.append(other)
+            continue
+        if task_runs(api, other):
+            holders.append(f"{other} of {user}")
     return holders
 
 

@@ -622,12 +622,14 @@ class UnseenRunTests(unittest.TestCase):
             self.listed = listed
             self.statuses = statuses or {}
             self.asked: list[tuple[str, dict]] = []
+            self.status_asked: list[str] = []
 
         def tasks(self, node, **filters):
             self.asked.append((node, filters))
             return [dict(entry) for entry in self.listed if entry["node"] == node]
 
         def task_status(self, upid):
+            self.status_asked.append(upid)
             status = self.statuses[upid]
             if isinstance(status, Exception):
                 raise status
@@ -655,7 +657,10 @@ class UnseenRunTests(unittest.TestCase):
         return ("task-0", {"upid": self.upid(0), "vzdump_ok": True})
 
     def test_a_lost_run_that_ended_ok_or_still_runs_is_named_and_one_that_failed_is_not(self):
-        api = self.Api([self.listed(0, "OK"), self.listed(1, "OK"), self.listed(2, None), self.listed(3, "job errors")])
+        api = self.Api(
+            [self.listed(0, "OK"), self.listed(1, "OK"), self.listed(2, None), self.listed(3, "job errors")],
+            {self.upid(2): {"status": "running"}},
+        )
         found = self.unseen(
             api,
             self.chained(),
@@ -668,6 +673,26 @@ class UnseenRunTests(unittest.TestCase):
             api.asked,
             [("node1", {"vmid": "9002", "typefilter": "vzdump", "since": 0x6B000000, "source": "all", "limit": 500})],
         )
+        self.assertEqual(api.status_asked, [self.upid(2)])
+
+    def test_a_lost_run_that_pve_still_lists_as_running_after_its_end_is_named_by_how_it_ended(self):
+        other = self.upid(5, "abr@pve!altastor-other")
+        api = self.Api(
+            [self.listed(0, "OK"), self.listed(1, None), self.listed(2, None), {**self.listed(5, None), "upid": other}],
+            {
+                self.upid(1): {"status": "stopped", "exitstatus": "OK"},
+                self.upid(2): {"status": "stopped", "exitstatus": "job errors"},
+                other: {"status": "stopped", "exitstatus": "WARNINGS: 1"},
+            },
+        )
+        found = self.unseen(api, self.chained(), ("task-1", {"upid": self.upid(1)}), ("task-2", {"upid": self.upid(2)}))
+        self.assertEqual(found, [f"{self.upid(1)} (ended OK)", f"{other} (ended OK, a run this server did not start)"])
+
+    def test_a_listed_run_whose_status_pve_does_not_tell_fails_the_check(self):
+        refused = PveApiError("GET /nodes/node1/tasks/x/status: Connection refused", status=595)
+        api = self.Api([self.listed(0, "OK"), self.listed(1, None)], {self.upid(1): refused})
+        with self.assertRaises(PveApiError):
+            self.unseen(api, self.chained(), ("task-1", {"upid": self.upid(1)}))
 
     def test_a_lost_run_pve_no_longer_lists_is_asked_for_by_its_id(self):
         api = self.Api(
@@ -774,6 +799,10 @@ class FakeApi:
 
     def task_log(self, upid, start=0, limit=None):
         return list(self.cluster.task_logs.get(upid, []))
+
+    def task_status(self, upid):
+        self.cluster.status_queries.append(upid)
+        return dict(self.cluster.task_statuses.get(upid, {"status": "running"}))
 
     def start_task(self, path, **params):
         """The provider writes the result file once vzdump runs."""
@@ -895,6 +924,8 @@ class FakeCluster:
         self.tasks: list[dict] = []
         self.task_queries: list[dict] = []
         self.task_logs: dict[str, list[str]] = {}
+        self.task_statuses: dict[str, dict] = {}
+        self.status_queries: list[str] = []
         self.storages: list[dict] = [{"storage": "local-lvm", "active": 1}]
         self.storage_configs: list[dict] = []
         self.cluster_name: str | None = "pve-lab"
@@ -1353,6 +1384,17 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(cluster.api.started, [])
         self.assertEqual(cluster.shell_.written, {})
         self.assertIn({"vmid": "9002", "typefilter": "vzdump", "source": "active"}, cluster.task_queries)
+        self.assertEqual(cluster.status_queries, [other])
+
+    def test_a_vzdump_run_of_the_vm_that_pve_still_lists_as_running_after_its_end_does_not_stop_the_backup(self):
+        cluster = FakeCluster(self.full_result())
+        other = UPID.replace("0004B3A2", "0004B3A1")
+        cluster.tasks = [{"upid": other, "status": "RUNNING"}]
+        cluster.task_statuses[other] = {"status": "stopped", "exitstatus": "OK"}
+        outcome = self.run_session(cluster)
+        self.assertEqual(outcome["resolved_backup_type"], "ActiveFull")
+        self.assertEqual(len(cluster.api.started), 1)
+        self.assertEqual(cluster.status_queries, [other])
 
     def test_vzdump_waits_for_the_nodes_lock_less_than_the_run_file_lives(self):
         for minutes, wait in (("60", 55), ("240", 235), ("3", 2), ("1", 1)):
@@ -1399,6 +1441,16 @@ class SessionTests(unittest.TestCase):
         self.assertRegex(messages, r"vzdump of VM 9002 got the backup lock of node node1 after \d+ s and goes on")
         self.assertLess(messages.index("waits for the backup lock"), messages.index("got the backup lock"))
         self.assertEqual(messages.count("waits for the backup lock"), 1)
+
+    def test_a_backup_waiting_for_the_nodes_lock_does_not_name_a_backup_that_has_ended(self):
+        cluster = self.lock_wait_cluster()
+        ended = "UPID:node1:0000AA01:01C9F3E0:691F0A00:vzdump:9001:root@pam:"
+        job = ended.replace("AA01", "AA02")
+        cluster.tasks = [{"upid": ended, "status": "RUNNING"}, {"upid": job, "status": "RUNNING"}]
+        cluster.task_statuses[ended] = {"status": "stopped", "exitstatus": "OK"}
+        self.run_session(cluster)
+        self.assertIn(f"which vzdump task {job} of root@pam holds", self.messages())
+        self.assertNotIn(ended, self.messages())
 
     def test_a_backup_that_got_the_lock_at_once_says_nothing_of_it(self):
         cluster = FakeCluster(self.full_result())
@@ -1479,8 +1531,11 @@ class SessionTests(unittest.TestCase):
                 {"node": "node1", "upid": job.replace("AA01", "AA02"), "status": "OK"},
             ]
         )
+        api.statuses[job] = {"status": "running"}
         self.assertEqual(pve_backup.lock_holders(api, "node1", UPID), [f"{job} of root@pam"])
         self.assertEqual(api.asked, [("node1", {"typefilter": "vzdump", "source": "active"})])
+        api.statuses[job] = {"status": "stopped", "exitstatus": "OK"}
+        self.assertEqual(pve_backup.lock_holders(api, "node1", UPID), [])
 
     @staticmethod
     def full_result() -> dict:
@@ -1556,9 +1611,21 @@ class SessionTests(unittest.TestCase):
 
     def test_on_its_own_storage_only_the_servers_own_runs_count(self):
         other = UPID.replace("altastor-inv1", "altastor-other")
-        api = UnseenRunTests.Api([{"node": "node1", "upid": other, "status": "RUNNING"}])
+        listed = [{"node": "node1", "upid": other, "status": "RUNNING"}]
+        api = UnseenRunTests.Api(listed, {other: {"status": "running"}})
         self.assertEqual(pve_backup.running_vzdump(api, "node1", "9002"), other)
         self.assertEqual(pve_backup.running_vzdump(api, "node1", "9002", "abr@pve!altastor-inv1"), "")
+        self.assertEqual(api.status_asked, [other])
+
+    def test_a_run_that_pve_lists_as_running_counts_only_while_its_own_status_says_so(self):
+        api = UnseenRunTests.Api([{"node": "node1", "upid": UPID, "status": "RUNNING"}], {UPID: {"status": "running"}})
+        self.assertEqual(pve_backup.running_vzdump(api, "node1", "9002"), UPID)
+        for exit_status in ("OK", "job errors", "unexpected status"):
+            api.statuses[UPID] = {"status": "stopped", "exitstatus": exit_status}
+            self.assertEqual(pve_backup.running_vzdump(api, "node1", "9002"), "")
+        api.statuses[UPID] = PveApiError("GET /nodes/node1/tasks/x/status: Connection refused", status=595)
+        with self.assertRaises(PveApiError):
+            pve_backup.running_vzdump(api, "node1", "9002")
 
     def test_a_session_that_lost_its_task_asks_the_provider_to_end_it_and_records_its_end_unknown(self):
         cluster = FakeCluster(_result({"scsi0": ("new", "new", "full")}))

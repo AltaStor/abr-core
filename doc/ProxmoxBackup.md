@@ -337,7 +337,8 @@ run and records the run's end as unknown, which the next backup of the VM checks
 asks PVE how its task stands: it leaves the VM to a task that still runs or ended OK and names the task, and removes a
 new VM only when its task failed. A backup does not start while an AltaStor vzdump run of the same VM still runs on its
 node, since that run's files have the names its own would get: it fails and names the task, and the job's retries back
-the VM up later.
+the VM up later. Whether the run still runs is PVE's answer for the task itself: the node's task list can give a task as
+running for up to 10 s after it has ended.
 
 ## What a backup takes
 

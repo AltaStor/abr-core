@@ -408,6 +408,13 @@ A server that lost its catalog gets it back from the repositories, by a rebuild 
 
 ### Fixed
 
+- A Proxmox VE backup that started within seconds after another backup of the same VM could fail at once with "vzdump
+  task ... still runs on node ...", although that task had ended: a VM in two jobs whose times meet, or a run started by
+  hand right after another one. The server took the node's list of active tasks at its word, and Proxmox VE gives a task
+  as running there until its end is recorded, up to 10 s later when it has replaced the pvedaemon worker that started
+  the task, as it does after 1000 requests and on a reload. The server now asks for the state of the task it found and
+  refuses only beside a run that still runs. Such a task is no longer named as the holder of a node's backup lock
+  either, and a lost run of the VM that has ended is named by how it ended, not as "still runs".
 - A Proxmox VE node that is not in a cluster could not be used once it served its API with a certificate of its own
   (`/etc/pve/nodes/<node>/pveproxy-ssl.pem`) in place of the default one. Every rescan, the first one after
   `abr inventory add` included, dropped the certificate the setup had pinned and failed with "The TLS certificate of
