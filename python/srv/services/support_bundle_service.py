@@ -442,7 +442,7 @@ def _collect_catalog(warnings: list[str]) -> list[tuple[str, bytes]]:
     files: list[tuple[str, bytes]] = []
 
     sources: list[tuple[str, Any]] = [
-        ("sessions", lambda: session_records.list_sessions()[:_SESSION_HISTORY_LIMIT]),
+        ("sessions", lambda: session_records.list_sessions(limit=_SESSION_HISTORY_LIMIT)),
         ("jobs", job_views.list_jobs),
         ("repositories", repository_records.list_repository_records),
         ("inventories", inventory_records.list_inventory_records),

@@ -35,9 +35,12 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 from urllib.parse import quote
 
+from pymongo.errors import PyMongoError
+
+from ...core import task_history
 from ...core.credential_encryption import decrypt_secret, is_encrypted
 from ...core.s3_diagnosis import CONNECTIVITY, CREDENTIALS, describe_s3_failure, without_create_hint
 from ...core.mongo_db_wrapper import (
@@ -45,7 +48,6 @@ from ...core.mongo_db_wrapper import (
     HYPERVISORS,
     REPOSITORIES,
     RESOURCES_BY_HV,
-    TASKS,
     catalog_records,
     update_hypervisor_fields,
 )
@@ -363,10 +365,19 @@ def immutability_option(repository: dict[str, Any]) -> dict[str, Any] | None:
 # ---- full or incremental -------------------------------------------------------------------------------------------
 
 
+PVE_RUN_FIELDS = {"id": 1, "task_type": 1, "hypervisor_id": 1, "created_at": 1, "result.pve_run": 1}
+
+
+def _runs_of_vm(hypervisor_id: str, vmid: str) -> Iterator[dict[str, Any]]:
+    noted_as = [vmid, int(vmid)] if vmid.isdecimal() else [vmid]
+    query = {"result.pve_run.vmid": {"$in": noted_as}, "hypervisor_id": hypervisor_id}
+    return task_history.candidates(query, PVE_RUN_FIELDS)
+
+
 def last_vzdump_task(hypervisor_id: str, vmid: str, exclude_task_id: str) -> str | None:
     """The newest session whose vzdump run of this VM succeeded: PVE moved the VM's bitmaps on with it."""
     newest: tuple[str, str] | None = None
-    for record in catalog_records(TASKS):
+    for record in _runs_of_vm(hypervisor_id, vmid):
         result = record.get("result") if isinstance(record.get("result"), dict) else {}
         run = result.get("pve_run") if isinstance(result.get("pve_run"), dict) else {}
         if (
@@ -430,7 +441,7 @@ def unseen_runs(
     chained_run: dict[str, Any] = {}
     runs: dict[str, dict[str, Any]] = {}
     own: set[str] = set()
-    for record in catalog_records(TASKS):
+    for record in _runs_of_vm(hypervisor_id, vmid):
         run = _pve_run(record)
         if str(record.get("hypervisor_id") or "") != hypervisor_id or str(run.get("vmid") or "") != vmid:
             continue
@@ -2381,7 +2392,12 @@ def _start(
         # The vzdump run the previous point rests on: a point without changes keeps the details of that run.
         previous_pve = previous.get("pve") if isinstance(previous.get("pve"), dict) else {}
         chained = str(previous_pve.get("task_id") or previous.get("task_id") or "")
-        last = last_vzdump_task(str(task.get("hypervisor_id") or ""), vmid, task_id)
+        unread = "could not be checked against the earlier sessions of the VM: the catalog database did not answer"
+        why = ""
+        try:
+            last = last_vzdump_task(str(task.get("hypervisor_id") or ""), vmid, task_id)
+        except PyMongoError:
+            last, why = None, unread
         # A point made before servers had storages of their own went to the shared one.
         chained_storage = str(previous_pve.get("storage") or SHARED_STORAGE)
         if chained and chained_storage != cluster.access.storage:
@@ -2403,14 +2419,13 @@ def _start(
             )
         elif chained:
             try:
-                unseen = unseen_runs(
+                unseen = [] if why else unseen_runs(
                     cluster.api, str(task.get("hypervisor_id") or ""), vmid, chained, task_id, node, own_user
                 )
-                why = (
-                    f"may have moved on with vzdump runs this server did not see end: {'; '.join(unseen)}"
-                    if unseen
-                    else ""
-                )
+                if unseen:
+                    why = f"may have moved on with vzdump runs this server did not see end: {'; '.join(unseen)}"
+            except PyMongoError:
+                why = unread
             except PveApiError as exc:
                 why = f"could not be checked against the vzdump runs of the VM since this chain's last one: {exc}"
             if why:

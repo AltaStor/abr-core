@@ -209,7 +209,7 @@ def get_dashboard_summary():
     now = datetime.now(timezone.utc)
     recent_backups_size_bytes = _recent_backups_size_bytes(now)
     recent_jobs_list = []
-    recent_tasks = nlargest(RECENT_SESSIONS, catalog_records(TASKS), key=common._sort_key)
+    recent_tasks = session_records.with_needed_logs(nlargest(RECENT_SESSIONS, TASKS.all_known(), key=common._sort_key))
 
     for idx, t in enumerate(recent_tasks):
         session = session_records.session_to_dto(t, include_logs=False)

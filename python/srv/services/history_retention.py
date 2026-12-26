@@ -6,10 +6,12 @@ from __future__ import annotations
 import logging
 import re
 import threading
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from python.srv.core import task_history
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     JOBS,
@@ -178,33 +180,63 @@ def _restore_point_sessions() -> tuple[set[str], set[tuple[str, str]]]:
     return sessions, chains
 
 
-def _newest_sessions(tasks: list[dict[str, Any]]) -> set[str]:
-    newest: dict[tuple[str, ...], tuple[str, str]] = {}
-    newest_finished: dict[tuple[str, ...], tuple[str, str]] = {}
-    newest_vzdump: dict[tuple[str, str], tuple[str, str]] = {}
-    replication: dict[str, list[tuple[str, str]]] = {}
-    for task in tasks:
+_OVERVIEW_FIELDS = dict.fromkeys(
+    (
+        "id", "status", "task_type", "job_id", "hypervisor_id", "resource_external_id", "created_at", "finished_at",
+        "result.finished_at", "result.pve_run.vmid", "result.pve_run.vzdump_ok", "result.pve_run.finished_at",
+        "retried_by", "parameters.retry_of", "parameters.requires_task_id",
+    ),
+    1,
+)
+
+
+class _Overview:
+    def __init__(self, tasks: Iterable[dict[str, Any]]) -> None:
+        self.ended: dict[str, datetime | None] = {}
+        self.links: dict[str, list[str]] = {}
+        self._newest: dict[tuple[str, ...], tuple[str, str]] = {}
+        self._newest_finished: dict[tuple[str, ...], tuple[str, str]] = {}
+        self._newest_vzdump: dict[tuple[str, str], tuple[str, str]] = {}
+        self._replication: dict[str, list[tuple[str, str]]] = {}
+        for task in tasks:
+            self._add(task)
+
+    def _add(self, task: dict[str, Any]) -> None:
         task_id = str(task.get("id") or "")
+        self.ended[task_id] = session_ended_at(task)
+        links = _linked_sessions(task)
+        if links:
+            self.links[task_id] = links
         key = tuple(
             str(task.get(field) or "") for field in ("task_type", "job_id", "hypervisor_id", "resource_external_id")
         )
         created = str(task.get("created_at") or "")
-        if key not in newest or created > newest[key][0]:
-            newest[key] = (created, task_id)
-        if str(task.get("status") or "") in FINISHED_STATES and (key not in newest_finished or created > newest_finished[key][0]):
-            newest_finished[key] = (created, task_id)
+        if key not in self._newest or created > self._newest[key][0]:
+            self._newest[key] = (created, task_id)
+        if str(task.get("status") or "") in FINISHED_STATES and (
+            key not in self._newest_finished or created > self._newest_finished[key][0]
+        ):
+            self._newest_finished[key] = (created, task_id)
         if key[0] == "replication":
-            replication.setdefault(key[1], []).append((created, task_id))
+            self._replication[key[1]] = sorted([*self._replication.get(key[1], []), (created, task_id)])[-2:]
         run = _result(task).get("pve_run")
         if isinstance(run, dict) and run.get("vzdump_ok"):
             vm_key = (str(task.get("hypervisor_id") or ""), str(run.get("vmid") or ""))
             finished = str(run.get("finished_at") or "")
-            if vm_key not in newest_vzdump or finished > newest_vzdump[vm_key][0]:
-                newest_vzdump[vm_key] = (finished, task_id)
-    kept = {task_id for _moment_text, task_id in [*newest.values(), *newest_finished.values(), *newest_vzdump.values()]}
-    for runs in replication.values():
-        kept.update(task_id for _created, task_id in sorted(runs)[-2:])
-    return kept
+            if vm_key not in self._newest_vzdump or finished > self._newest_vzdump[vm_key][0]:
+                self._newest_vzdump[vm_key] = (finished, task_id)
+
+    def newest_sessions(self) -> set[str]:
+        newest = [*self._newest.values(), *self._newest_finished.values(), *self._newest_vzdump.values()]
+        for runs in self._replication.values():
+            newest.extend(runs)
+        return {task_id for _moment_text, task_id in newest}
+
+    def over_count(self, count: int) -> set[str]:
+        if not count:
+            return set()
+        dated = sorted(((ended, task_id) for task_id, ended in self.ended.items() if ended is not None), reverse=True)
+        return {task_id for _ended, task_id in dated[count:]}
 
 
 def _linked_sessions(task: dict[str, Any]) -> list[str]:
@@ -213,41 +245,40 @@ def _linked_sessions(task: dict[str, Any]) -> list[str]:
     return [str(value) for value in links if value]
 
 
-def _over_count(tasks: list[dict[str, Any]], count: int) -> set[str]:
-    if not count:
-        return set()
-    dated = [(ended, str(task.get("id") or "")) for task in tasks if (ended := session_ended_at(task)) is not None]
-    dated.sort(reverse=True)
-    return {task_id for _ended, task_id in dated[count:]}
+def _as_chosen(task: dict[str, Any]) -> dict[str, Any]:
+    return task if TASKS.in_memory(str(task["id"])) is task else {"updated_at": task.get("updated_at")}
 
 
 def sessions_to_remove(
-    tasks: list[dict[str, Any]], cutoff: datetime | None, count: int = 0
+    tasks: Iterable[dict[str, Any]], cutoff: datetime | None, count: int = 0
 ) -> dict[str, dict[str, Any]]:
-    over_count = _over_count(tasks, count)
+    if cutoff is None and not count:
+        return {}
+    overview = _Overview(tasks)
+    over_count = overview.over_count(count)
     if cutoff is None and not over_count:
         return {}
     point_sessions, chains = _restore_point_sessions()
-    kept = _referenced_by_jobs() | point_sessions | _newest_sessions(tasks)
-    registered: set[str] | None = None
+    kept = _referenced_by_jobs() | point_sessions | overview.newest_sessions()
+    due = [
+        task_id
+        for task_id, ended in overview.ended.items()
+        if task_id and task_id not in kept and ended is not None and (task_id in over_count or (cutoff is not None and ended < cutoff))
+    ]
+    if not due:
+        return {}
+    registered = _registered_folders()
     readable: dict[str, bool] = {}
-    chosen: dict[str, dict[str, Any]] = {}
-    for task in tasks:
-        task_id = str(task.get("id") or "")
-        ended = session_ended_at(task)
-        if not task_id or task_id in kept or ended is None:
-            continue
-        if task_id not in over_count and (cutoff is None or ended >= cutoff):
-            continue
-        if registered is None:
-            registered = _registered_folders()
-        if not _owes_work(task, chains, registered, readable):
-            chosen[task_id] = task
-    pending = [task for task in tasks if str(task.get("id") or "") not in chosen]
+    chosen = {
+        str(task["id"]): _as_chosen(task)
+        for task in task_history.whole(due)
+        if not _owes_work(task, chains, registered, readable)
+    }
+    pending = [task_id for task_id in overview.links if task_id not in chosen]
     while pending:
-        for linked in _linked_sessions(pending.pop()):
-            if linked in chosen:
-                pending.append(chosen.pop(linked))
+        for linked in overview.links.get(pending.pop(), []):
+            if chosen.pop(linked, None) is not None:
+                pending.append(linked)
     return chosen
 
 
@@ -308,7 +339,7 @@ def _validated(body: dict[str, Any], current: dict[str, int]) -> dict[str, int]:
         values[name] = int(value)
     if not values["session_days"] and not values["session_count"]:
         _refuse(
-            "session_days and session_count cannot both be 0: sessions are kept in the server's memory, so one of "
+            "session_days and session_count cannot both be 0: sessions are kept in the catalog database, so one of "
             "the two limits must stay on",
             session_days=values["session_days"],
             session_count=values["session_count"],
@@ -338,7 +369,7 @@ def _clock_blocked() -> str | None:
 
 def _sessions_plan(values: dict[str, int], now: datetime, blocked: bool) -> dict[str, dict[str, Any]]:
     cutoff = None if blocked else _cutoff(now, values["session_days"])
-    return sessions_to_remove(catalog_records(TASKS), cutoff, values["session_count"])
+    return sessions_to_remove(task_history.candidates({}, _OVERVIEW_FIELDS), cutoff, values["session_count"])
 
 
 def _expired_login(now: datetime) -> Any:
@@ -496,8 +527,8 @@ def settings_view() -> dict[str, Any]:
         "last_sweep_at": last,
         "collections": {
             "sessions": {
-                "records": len(TASKS),
-                "oldest_at": _oldest(catalog_records(TASKS)),
+                "records": task_history.count(),
+                "oldest_at": _oldest(task_history.oldest()),
                 "last_sweep_at": last,
                 "last_removed": sweep.get("sessions_removed"),
             },

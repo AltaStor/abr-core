@@ -80,6 +80,11 @@ class FakeDatabase:
     def find(self, collection: str, query: dict) -> list[dict]:
         return [dict(item) for item in self.sessions] if collection == "sessions" else []
 
+    def select(self, _collection: str, _query: dict, **_options) -> list[dict]:
+        return []
+
+    stream = select
+
     def get(self, collection: str, id_field: str, doc_id: str) -> dict | None:
         record = SYSTEM_STATE.get(doc_id)
         return dict(record) if record else None

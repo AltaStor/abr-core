@@ -12,13 +12,13 @@ import socket
 from pathlib import Path
 from typing import Any
 
+from python.srv.core import task_history
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     DATABASE_NOT_CONFIGURED,
     HYPERVISORS,
     JOBS,
     REPOSITORIES,
-    TASKS,
     database_status,
 )
 from python.srv.core.storage_tool import SECRET_MASK
@@ -209,7 +209,7 @@ def system_health() -> dict[str, Any]:
             "repositories": len(REPOSITORIES),
             "inventories": len(HYPERVISORS),
             "jobs": len(JOBS),
-            "sessions": len(TASKS),
+            "sessions": task_history.count(),
             "restore_points": len(BACKUPS),
         },
     }

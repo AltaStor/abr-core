@@ -12,10 +12,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from pymongo.errors import ServerSelectionTimeoutError
+
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     HYPERVISORS,
     RESOURCES_BY_HV,
+    TASKS,
 )
 from python.srv.core.s3_diagnosis import S3Reply
 from python.srv.core.task_executor import TaskStopRequested
@@ -595,7 +598,7 @@ class ResultTests(unittest.TestCase):
             task("c", "2026-11-20T02:00:00Z", True),
             task("d", "2026-11-20T04:00:00Z", True, "9003"),
         ]
-        with patch.object(pve_backup, "catalog_records", return_value=records):
+        with patch.dict(TASKS, {record["id"]: record for record in records}, clear=True):
             self.assertEqual(last_vzdump_task("inv-1", "9002", "now"), "c")
             self.assertEqual(last_vzdump_task("inv-1", "9002", "c"), "a")
             self.assertIsNone(last_vzdump_task("inv-2", "9002", "now"))
@@ -610,7 +613,7 @@ class ResultTests(unittest.TestCase):
             {"id": "a", "hypervisor_id": "inv-1", "result": {"pve_run": {**run, "finished_at": "2026-11-20T01:00:00Z"}}},
             {"id": "lost", "hypervisor_id": "inv-1", "status": "failed", "result": failed},
         ]
-        with patch.object(pve_backup, "catalog_records", return_value=records):
+        with patch.dict(TASKS, {record["id"]: record for record in records}, clear=True):
             self.assertEqual(last_vzdump_task("inv-1", "9002", "now"), "lost")
 
 
@@ -650,7 +653,7 @@ class UnseenRunTests(unittest.TestCase):
             {"id": task_id, "hypervisor_id": "inv-1", "result": {"pve_run": {"vmid": "9002", "node": "node1", **run}}}
             for task_id, run in runs
         ]
-        with patch.object(pve_backup, "catalog_records", return_value=records):
+        with patch.dict(TASKS, {record["id"]: record for record in records}, clear=True):
             return unseen_runs(api, "inv-1", "9002", "task-0", "task-now", "node1")
 
     def chained(self) -> tuple[str, dict]:
@@ -721,10 +724,10 @@ class UnseenRunTests(unittest.TestCase):
     def test_on_its_own_storage_a_run_of_another_server_is_not_counted(self):
         api = self.Api([self.listed(0, "OK"), self.listed(5, "OK", user="abr@pve!altastor-other"), self.listed(6, "OK")])
         records = [("task-0", {"upid": self.upid(0), "vzdump_ok": True})]
-        with patch.object(pve_backup, "catalog_records", return_value=[
-            {"id": task_id, "hypervisor_id": "inv-1", "result": {"pve_run": {"vmid": "9002", "node": "node1", **run}}}
+        with patch.dict(TASKS, {
+            task_id: {"id": task_id, "hypervisor_id": "inv-1", "result": {"pve_run": {"vmid": "9002", "node": "node1", **run}}}
             for task_id, run in records
-        ]):
+        }, clear=True):
             found = unseen_runs(api, "inv-1", "9002", "task-0", "task-now", "node1", "abr@pve!altastor-inv1")
         self.assertEqual(found, [f"{self.upid(6)} (ended OK, a run this server did not start)"])
 
@@ -1356,6 +1359,22 @@ class SessionTests(unittest.TestCase):
             any("could not be checked against the vzdump runs of the VM since this chain's last one" in warning
                 for warning in outcome["warnings"])
         )
+
+    def test_a_catalog_that_does_not_answer_makes_every_disk_new_and_the_backup_goes_on(self):
+        def away(*args):
+            raise ServerSelectionTimeoutError("refused")
+
+        for lookup in ("last_vzdump_task", "unseen_runs"):
+            cluster = self.all_new()
+            with self.subTest(lookup=lookup), patch.object(pve_backup, lookup, away):
+                outcome = self.run_session(cluster, {"resolved_backup_type": "Incremental"})
+                run = cluster.shell_.written["/run/abr/backup-9002.json"]
+                self.assertEqual({disk["bitmap"] for disk in run["disks"].values()}, {"new"})
+                self.assertIn(
+                    "The dirty bitmaps of VM web could not be checked against the earlier sessions of the VM: the "
+                    "catalog database did not answer. So every disk is backed up in full",
+                    outcome["warnings"],
+                )
 
     def test_without_unseen_runs_an_incremental_keeps_its_bitmaps(self):
         self.previous = {"task_id": "task-0", "disks": [{"drive": "scsi0", "capacity_bytes": 5 << 30}]}

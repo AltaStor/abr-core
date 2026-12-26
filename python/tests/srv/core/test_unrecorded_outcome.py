@@ -7,8 +7,10 @@ import unittest
 from concurrent.futures import Future
 from unittest.mock import patch
 
+from python.srv.core import mongo_db_wrapper
 from python.srv.core import task_pool as tp_mod
 from python.srv.services.api_errors import api_error
+from python.tests.srv.fake_catalog import FakeCatalog
 
 TASK_ID = "task-1"
 
@@ -127,6 +129,37 @@ class UnrecordedOutcomeTests(unittest.TestCase):
         self.assertEqual((task["status"], task["result"]["restore_point_id"]), ("completed", "point-1"))
         self.discard.assert_not_called()
         self.assertEqual(self.pool._unrecorded, {TASK_ID})
+
+    def test_a_database_lost_during_retention_loses_neither_the_follow_ups_nor_the_warning(self) -> None:
+        db = FakeCatalog()
+        warning = {"message": "Retention pass failed"}
+
+        def register(task, on_recorded=None):
+            on_recorded({"id": "point-1", "chain_id": "chain-1"})
+            db.away = True
+            self.assertIsNone(tp_mod.TASKS.in_memory(TASK_ID))
+            self.assertEqual(self.pool.ask_sessions_to_stop(), {TASK_ID})
+            task["warnings"] = [warning]
+            return {"id": "point-1", "chain_id": "chain-1"}
+
+        self.register.side_effect = register
+        self.addCleanup(tp_mod.TASKS.clear)
+        with (
+            patch.object(mongo_db_wrapper, "get_database", lambda: db),
+            patch.object(tp_mod.notification_detectors, "task_finished") as notified,
+            patch.object(tp_mod.backup_copy, "on_session_finished") as copied,
+            patch.object(tp_mod.replication_session, "on_backup_session_finished") as replicated,
+        ):
+            mongo_db_wrapper.persist_task(tp_mod.TASKS[TASK_ID])
+            self._finish()
+            for follow_up in (notified, copied, replicated):
+                follow_up.assert_called_once()
+            self.assertEqual(self.pool._unrecorded, {TASK_ID})
+            db.away = False
+            self.pool._record_unrecorded_outcomes()
+
+            self.assertEqual((db.tasks[TASK_ID]["status"], db.tasks[TASK_ID]["warnings"]), ("completed", [warning]))
+            self.assertIsNone(tp_mod.TASKS.in_memory(TASK_ID))
 
     def test_a_backup_that_had_already_failed_keeps_its_own_failure(self) -> None:
         with patch.object(tp_mod, "persist_task", side_effect=_catalog_down):

@@ -16,6 +16,7 @@ from python.srv.core.mongo_db_wrapper import (
     HYPERVISORS,
     REPOSITORIES,
     RESOURCES_BY_HV,
+    TASKS,
 )
 from python.srv.core.s3_diagnosis import S3Reply
 from python.srv.core.storage_tool import MetadataNotFound
@@ -1539,7 +1540,7 @@ class SessionTests(unittest.TestCase):
         cluster = FakeCluster({"status": "stopped", "exitstatus": "command failed"})
         cluster.state = "stopped"
         cluster.config = {"memory": "128", "meta": "rtime=1"}
-        with patch.object(pve_restore, "catalog_records", lambda collection: [earlier]), self.assertRaises(PveRestoreError) as caught:
+        with patch.dict(TASKS, {"first": earlier}), self.assertRaises(PveRestoreError) as caught:
             self.run_session(cluster, {"restore_mode": "in_place", "force": True})
 
         self.assertEqual((cluster.config.get("name"), cluster.config.get("cores"), cluster.config.get("memory")), ("web", 2, "2048"))

@@ -15,6 +15,13 @@ All notable changes to this project are documented in this file.
 - vSphere: a restore reads the manifest of each restore point of its chain once and uses it for every disk. A VM with 3
   disks restored from a chain of 5 restore points read them 31 times, each a run of the disk tool and, in an S3
   repository, a request to the bucket.
+- The server keeps only the sessions that are open or left something to clean up, and the newest 1,000 ended ones without
+  their logs, in memory, and reads the others from the catalog database when they are asked for. With 10,000 sessions it
+  starts with 28 MB for them in place of 278 MB and loads them in 0.3 seconds in place of 1.7; 100,000 sessions take
+  77 MB. The session list, its filters, the logs, retries and the history clean-up answer as before. The first start
+  adds the indexes this needs, which takes about 3 seconds with 100,000 sessions. While the database does not answer,
+  the session list shows the sessions in memory. [doc/TaskProcessing.md](doc/TaskProcessing.md#what-stays-in-memory)
+  describes it.
 
 ### Fixed
 

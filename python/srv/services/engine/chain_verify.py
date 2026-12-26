@@ -491,7 +491,7 @@ def _verify_in_session(
         )
         from python.srv.services import notification_detectors
 
-        notification_detectors.verify_refused(dict(TASKS.get(task_id) or {"id": task_id}), backup_id, exc.code, str(exc.message))
+        notification_detectors.verify_refused(dict(TASKS.known(task_id) or {"id": task_id}), backup_id, exc.code, str(exc.message))
         raise
     except Exception as exc:
         LOGGER.exception("Verification of backup '%s' failed", backup_id)
@@ -520,7 +520,7 @@ def _verify_in_session(
     session_records._update_session_result(task_id, result, status=status)
     from python.srv.services import notification_detectors
 
-    notification_detectors.verify_finished(dict(TASKS.get(task_id) or {"id": task_id}), report)
+    notification_detectors.verify_finished(dict(TASKS.known(task_id) or {"id": task_id}), report)
     return report
 
 

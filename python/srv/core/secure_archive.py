@@ -8,7 +8,7 @@ import json
 import os
 import struct
 import zlib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
@@ -46,7 +46,7 @@ _PIECE_DEPTH = 3
 
 def _json_pieces(value: Any, depth: int = _PIECE_DEPTH) -> Iterator[str]:
     """The JSON of a large value in pieces. The encoder lets no other thread run until its piece is done."""
-    if not depth or not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+    if not depth or not isinstance(value, Mapping) or not all(isinstance(key, str) for key in value):
         yield json.dumps(value)
         return
     yield "{"

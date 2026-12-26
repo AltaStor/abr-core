@@ -9,7 +9,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
-from pymongo.errors import ConnectionFailure
+from pymongo.errors import ConnectionFailure, PyMongoError
 
 from python.srv.services.engine import replication_session, session_records
 
@@ -597,7 +597,10 @@ class TaskProcessPool:
         if (len(finished["logs"]), len(finished.get("warnings") or [])) == (saved["logs"], saved["warnings"]):
             return None
         with TASK_LOCK:
-            stored = TASKS.get(task_id)
+            try:
+                stored = TASKS.get(task_id)
+            except PyMongoError:
+                stored = {**finished, "logs": finished["logs"][:saved["logs"]]}
             if not isinstance(stored, dict):
                 return None
             updated = {**stored, "logs": [*(stored.get("logs") or []), *finished["logs"][saved["logs"]:]]}

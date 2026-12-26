@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
+from python.srv.core import task_history
 from python.srv.core.credential_encryption import (
     is_encrypted,
     unreadable_encryption_key_message,
@@ -540,8 +541,8 @@ def _run_finished(task: dict[str, Any]) -> bool:
         return True
     return all(
         str(item.get("status") or "") in FINISHED_STATUSES
-        for item in catalog_records(TASKS)
-        if str(item.get("run_id") or "") == run_id and str(item.get("job_id") or "") == str(task.get("job_id") or "")
+        for item in task_history.of_run(run_id)
+        if str(item.get("job_id") or "") == str(task.get("job_id") or "")
     )
 
 

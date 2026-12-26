@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from python.srv.core import task_history
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     HYPERVISORS,
@@ -1491,7 +1492,15 @@ def link_recorded_points() -> int:
         if isinstance(point.get("origin"), dict) and point["origin"].get("task_id")
     }
     linked = 0
-    for record in catalog_records(TASKS):
+    without_point = {
+        "task_type": "backup",
+        "status": "completed",
+        "result.restore_point_id": {"$in": [None, ""]},
+        "result.recovered": {"$ne": True},
+    }
+    fields = {"id": 1, "result.recovered": 1}
+    listed = [str(record.get("id") or "") for record in task_history.candidates(without_point, fields)]
+    for record in (TASKS.get(task_id) or {} for task_id in listed if task_id in recorded):
         point = recorded.get(str(record.get("id") or ""))
         status = str(record.get("status") or "")
         result = dict(record.get("result") if isinstance(record.get("result"), dict) else {})

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from python.srv.core import task_history
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     CATALOG_LOCK,
@@ -224,7 +225,7 @@ def _chain_leftover_sessions(job_id: str, vm_id: str, repository: dict[str, Any]
     )
 
     leftovers: list[dict[str, Any]] = []
-    for task in catalog_records(TASKS):
+    for task in task_history.candidates_or_known({"job_id": job_id, "resource_external_id": vm_id, "task_type": "backup"}):
         parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
         result = task.get("result") if isinstance(task.get("result"), dict) else {}
         if (

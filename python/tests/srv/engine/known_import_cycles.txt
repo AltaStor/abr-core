@@ -1,3 +1,4 @@
+srv.core.mongo_db_wrapper -> srv.core.task_history
 srv.core.mongo_db_wrapper -> srv.services.rbac
 srv.core.mongo_db_wrapper -> srv.services.session_manifests
 srv.core.task_executor -> srv.core.mongo_db_wrapper
@@ -9,6 +10,7 @@ srv.core.task_executor -> srv.services.engine.replica_update
 srv.core.task_executor -> srv.services.engine.replication_session
 srv.core.task_executor -> srv.services.inventory_backup.job
 srv.core.task_executor -> srv.services.synthetic_full
+srv.core.task_history -> srv.core.mongo_db_wrapper
 srv.plugins -> srv.plugins.hyperv.hyperv
 srv.plugins -> srv.plugins.mock
 srv.plugins -> srv.plugins.pve.pve
@@ -45,6 +47,7 @@ srv.plugins.pve.pve -> srv.plugins.pve.pve_backup
 srv.plugins.pve.pve -> srv.plugins.pve.pve_restore
 srv.plugins.pve.pve_backup -> srv.core.mongo_db_wrapper
 srv.plugins.pve.pve_backup -> srv.core.task_executor
+srv.plugins.pve.pve_backup -> srv.core.task_history
 srv.plugins.pve.pve_backup -> srv.plugins.hyperv.hyperv_backup
 srv.plugins.pve.pve_backup -> srv.plugins.pve.pve
 srv.plugins.pve.pve_backup -> srv.plugins.vcenter.vcenter_backup
@@ -55,6 +58,7 @@ srv.plugins.pve.pve_backup -> srv.services.session_lock
 srv.plugins.pve.pve_backup -> srv.services.session_manifests
 srv.plugins.pve.pve_restore -> srv.core.mongo_db_wrapper
 srv.plugins.pve.pve_restore -> srv.core.task_executor
+srv.plugins.pve.pve_restore -> srv.core.task_history
 srv.plugins.pve.pve_restore -> srv.plugins.pve.pve
 srv.plugins.pve.pve_restore -> srv.plugins.pve.pve_backup
 srv.plugins.pve.pve_restore -> srv.plugins.vcenter.vcenter_backup
@@ -100,6 +104,7 @@ srv.services.auth_service -> srv.services.rbac
 srv.services.auth_service -> srv.services.role_service
 srv.services.auth_service -> srv.services.two_factor
 srv.services.backup_catalog -> srv.core.mongo_db_wrapper
+srv.services.backup_catalog -> srv.core.task_history
 srv.services.backup_catalog -> srv.plugins
 srv.services.backup_catalog -> srv.plugins.vcenter.vcenter_backup
 srv.services.backup_catalog -> srv.plugins.vcenter.vcenter_restore
@@ -113,6 +118,7 @@ srv.services.backup_catalog -> srv.services.session_lock
 srv.services.backup_catalog -> srv.services.session_manifests
 srv.services.backup_copy -> srv.core.mongo_db_wrapper
 srv.services.backup_copy -> srv.core.task_executor
+srv.services.backup_copy -> srv.core.task_history
 srv.services.backup_copy -> srv.plugins.vcenter.vcenter_backup
 srv.services.backup_copy -> srv.services.audit_service
 srv.services.backup_copy -> srv.services.backup_mode
@@ -172,6 +178,7 @@ srv.services.engine.catalog_snapshots -> srv.services.engine.repository_records
 srv.services.engine.catalog_snapshots -> srv.services.engine.system_info
 srv.services.engine.catalog_snapshots -> srv.services.server_identity
 srv.services.engine.chain_deletion -> srv.core.mongo_db_wrapper
+srv.services.engine.chain_deletion -> srv.core.task_history
 srv.services.engine.chain_deletion -> srv.services.audit_service
 srv.services.engine.chain_deletion -> srv.services.backup_catalog
 srv.services.engine.chain_deletion -> srv.services.clock_guard
@@ -214,6 +221,7 @@ srv.services.engine.encryption_keys -> srv.core.mongo_db_wrapper
 srv.services.engine.encryption_keys -> srv.services.engine.common
 srv.services.engine.encryption_keys -> srv.services.engine.job_records
 srv.services.engine.inventory_admin -> srv.core.mongo_db_wrapper
+srv.services.engine.inventory_admin -> srv.core.task_history
 srv.services.engine.inventory_admin -> srv.plugins.hyperv.hyperv
 srv.services.engine.inventory_admin -> srv.plugins.pve.inventory
 srv.services.engine.inventory_admin -> srv.plugins.vcenter.disk_transport
@@ -263,6 +271,7 @@ srv.services.engine.job_start -> srv.services.inventory_management
 srv.services.engine.job_start -> srv.services.session_manifests
 srv.services.engine.job_start -> srv.services.synthetic_full
 srv.services.engine.job_views -> srv.core.mongo_db_wrapper
+srv.services.engine.job_views -> srv.core.task_history
 srv.services.engine.job_views -> srv.plugins.vcenter.disk_transport
 srv.services.engine.job_views -> srv.plugins.vcenter.vcenter_backup
 srv.services.engine.job_views -> srv.services.backup_copy
@@ -336,6 +345,7 @@ srv.services.engine.replica_update -> srv.services.engine.replication_settings
 srv.services.engine.replica_update -> srv.services.engine.restore_start
 srv.services.engine.replication_session -> srv.core.mongo_db_wrapper
 srv.services.engine.replication_session -> srv.core.task_executor
+srv.services.engine.replication_session -> srv.core.task_history
 srv.services.engine.replication_session -> srv.services.engine.job_records
 srv.services.engine.replication_session -> srv.services.engine.replication_settings
 srv.services.engine.replication_session -> srv.services.engine.session_records
@@ -397,9 +407,11 @@ srv.services.engine.restore_targets -> srv.services.engine.vm_platforms
 srv.services.engine.restore_targets -> srv.services.session_manifests
 srv.services.engine.schedules -> srv.services.engine.common
 srv.services.engine.session_records -> srv.core.mongo_db_wrapper
+srv.services.engine.session_records -> srv.core.task_history
 srv.services.engine.session_records -> srv.services.engine.common
 srv.services.engine.session_records -> srv.services.engine.job_records
 srv.services.engine.system_info -> srv.core.mongo_db_wrapper
+srv.services.engine.system_info -> srv.core.task_history
 srv.services.engine.system_info -> srv.services.clock_guard
 srv.services.engine.vm_platforms -> srv.services.engine.common
 srv.services.engine.vm_platforms -> srv.services.inventory_management
@@ -421,6 +433,7 @@ srv.services.inventory_management -> srv.plugins.vcenter.vcenter
 srv.services.inventory_management -> srv.services.discovery
 srv.services.mock_backup_emulator -> srv.services.backup_mode
 srv.services.notification_detectors -> srv.core.mongo_db_wrapper
+srv.services.notification_detectors -> srv.core.task_history
 srv.services.notification_detectors -> srv.services.backup_retries
 srv.services.notification_detectors -> srv.services.email_channel
 srv.services.notification_detectors -> srv.services.engine.job_views

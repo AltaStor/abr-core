@@ -8,7 +8,7 @@ import os
 import re
 import threading
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timezone
 from typing import Any, TypeVar
 
@@ -31,12 +31,20 @@ from .credential_encryption import (
 )
 from .server_defaults import env_int
 from .storage_tool import with_smb_type
+from .task_catalog import (
+    ENDED_STATUSES,
+    NEWEST_KEPT_BY,
+    RECENT_SESSIONS_KEPT,
+    TaskCatalog,
+    stays_whole,
+    stays_whole_query,
+)
 from .utils import utc_now
 
 HYPERVISORS: dict[str, dict[str, Any]] = {}
 RESOURCES_BY_HV: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
 JOBS: dict[str, dict[str, Any]] = {}
-TASKS: dict[str, dict[str, Any]] = {}
+TASKS = TaskCatalog(lambda task_id: _stored_task(task_id))
 REPOSITORIES: dict[str, dict[str, Any]] = {}
 BACKUPS: dict[str, dict[str, Any]] = {}
 USERS: dict[str, dict[str, Any]] = {}
@@ -365,12 +373,17 @@ def _job_for_storage(normalized: dict[str, Any], previous: dict[str, Any] | None
 
 
 def _load_with_encryption_keys(db: Database, collection: str, label: str) -> dict[str, dict[str, Any]]:
+    return dict(_read_with_encryption_keys(db, collection, label, db.find(collection, {})))
+
+
+def _read_with_encryption_keys(
+    db: Database, collection: str, label: str, records: Iterable[dict[str, Any]]
+) -> Iterator[tuple[str, dict[str, Any]]]:
     key_problem = credential_key_problem()
-    loaded: dict[str, dict[str, Any]] = {}
     encrypted = 0
     left_clear = 0
     unreadable: list[str] = []
-    for item in db.find(collection, {}):
+    for item in records:
         if not isinstance(item, dict) or not isinstance(item.get("id"), str):
             continue
         record = _normalize_record(item)
@@ -381,9 +394,10 @@ def _load_with_encryption_keys(db: Database, collection: str, label: str) -> dic
                 encrypted += 1
             else:
                 left_clear += 1
-        loaded[record["id"]] = _with_encryption_keys(record, decrypt_secret)
-        if any(is_encrypted(holder[key]) for holder, key in _encryption_key_holders(loaded[record["id"]])):
+        readable = _with_encryption_keys(record, decrypt_secret)
+        if any(is_encrypted(holder[key]) for holder, key in _encryption_key_holders(readable)):
             unreadable.append(str(record.get("name") or record["id"]))
+        yield record["id"], readable
     if encrypted:
         LOGGER.info("Encrypted the stored encryption keys of %d %s.", encrypted, label)
     if left_clear:
@@ -411,7 +425,6 @@ def _load_with_encryption_keys(db: Database, collection: str, label: str) -> dic
             label,
             credential_key_path(),
         )
-    return loaded
 
 
 def load_jobs() -> dict[str, dict[str, Any]]:
@@ -893,16 +906,25 @@ def remove_tasks(chosen: dict[str, dict[str, Any]]) -> int:
     ids = list(chosen)
     for start in range(0, len(ids), REMOVAL_BATCH):
         with CATALOG_LOCK:
-            batch = [task_id for task_id in ids[start : start + REMOVAL_BATCH] if TASKS.get(task_id) is chosen[task_id]]
+            db = get_database()
+            batch = _unchanged_tasks(db, chosen, ids[start : start + REMOVAL_BATCH])
             if not batch:
                 continue
-            db = get_database()
             if db is not None:
                 _run_db_write(lambda db=db, batch=batch: db.delete_many("tasks", {"id": {"$in": batch}}))
-            for task_id in batch:
-                TASKS.pop(task_id, None)
+            TASKS.forget(batch)
             removed += len(batch)
     return removed
+
+
+def _unchanged_tasks(db: Database | None, chosen: dict[str, dict[str, Any]], task_ids: list[str]) -> list[str]:
+    unchanged = [task_id for task_id in task_ids if TASKS.in_memory(task_id) is chosen[task_id]]
+    stored = [task_id for task_id in task_ids if TASKS.in_memory(task_id) is None]
+    if db is not None and stored:
+        for record in db.select("tasks", {"id": {"$in": stored}}, fields={"id": 1, "updated_at": 1}):
+            if _normalize_value(record.get("updated_at")) == chosen[record["id"]].get("updated_at"):
+                unchanged.append(record["id"])
+    return unchanged
 
 
 def remove_audit_records_before(cutoff: str) -> int:
@@ -1012,13 +1034,52 @@ _GROWING_LISTS = ("logs", "warnings")
 _FIELDS_LEFT_OUT = ("id", "created_at", "updated_at")
 
 
-def load_tasks() -> dict[str, dict[str, Any]]:
+_STORED_KEYS_QUERY = {
+    "$or": [
+        {"parameters.encryption_key": {"$gt": ""}},
+        {"parameters.source_encryption_key": {"$gt": ""}},
+        {"parameters.encryption_keys": {"$gt": []}},
+    ]
+}
+
+
+def readable_task(record: dict[str, Any]) -> dict[str, Any]:
+    return _with_encryption_keys(record, decrypt_secret)
+
+
+def _stored_task(task_id: str) -> dict[str, Any] | None:
+    db = get_database()
+    record = db.get("tasks", "id", task_id) if db is not None else None
+    return readable_task(record) if isinstance(record, dict) else None
+
+
+def load_tasks() -> None:
     _SAVED_SESSIONS.clear()
+    TASKS.clear()
     db = get_database()
     if db is None:
-        return {}
+        return
 
-    return _load_with_encryption_keys(db, "tasks", "sessions")
+    for _session in _read_with_encryption_keys(db, "tasks", "sessions", db.stream("tasks", _STORED_KEYS_QUERY)):
+        pass
+    whole = map(readable_task, db.stream("tasks", stays_whole_query()))
+    TASKS.update((task["id"], task) for task in whole if stays_whole(task))
+    newest_first = [("created_at", pymongo.DESCENDING), ("id", pymongo.DESCENDING)]
+    recent = db.select("tasks", {}, fields={"logs": 0}, sort=newest_first, limit=RECENT_SESSIONS_KEPT)
+    known = {record["id"] for record in recent}
+    ended = {"status": {"$in": list(ENDED_STATUSES)}}
+    newest_of_vms = [task_id for task_id in db.newest_ids("tasks", ended, NEWEST_KEPT_BY) if task_id not in known]
+    for start in range(0, len(newest_of_vms), REMOVAL_BATCH):
+        chosen = {"id": {"$in": newest_of_vms[start : start + REMOVAL_BATCH]}}
+        recent.extend(db.select("tasks", chosen, fields={"logs": 0}))
+    TASKS.add_recent(readable_task(record) for record in recent if TASKS.in_memory(record["id"]) is None)
+
+
+def name_job_on_stored_tasks(job_id: str, name: str) -> None:
+    db = get_database()
+    if db is not None:
+        query = {"job_id": job_id, "parameters": {"$type": "object"}, "parameters.job_name": {"$ne": name}}
+        _run_db_write(lambda: db.set_where("tasks", query, {"parameters.job_name": name}))
 
 
 def persist_task(record: dict[str, Any]) -> None:
@@ -1038,6 +1099,7 @@ def persist_task(record: dict[str, Any]) -> None:
             TASKS[task_id] = normalized
         if normalized.get("status") not in _RUNNING_STATES:
             _SAVED_SESSIONS.pop(task_id, None)
+            TASKS.settle(task_id, normalized)
 
 
 def _write_session_changes(db: Database, saved: _SavedSession, task: dict[str, Any]) -> bool:
@@ -1083,6 +1145,8 @@ def save_progress(task_id: str) -> None:
     if written:
         if task is None or task.get("status") not in _RUNNING_STATES:
             _SAVED_SESSIONS.pop(task_id, None)
+            if task is not None:
+                TASKS.settle(task_id, task)
         return
     with TASK_LOCK:
         task = TASKS.get(task_id)
@@ -1101,10 +1165,8 @@ def load_queued_tasks(limit: int | None = None) -> list[dict[str, Any]]:
                 if not isinstance(item, dict) or not isinstance(item.get("id"), str):
                     continue
                 task = TASKS.get(item["id"])
-                if task is None:
-                    task = _with_encryption_keys(item, decrypt_secret)
+                if task is not None and task.get("status") == "queued":
                     TASKS[item["id"]] = task
-                if task.get("status") == "queued":
                     queued.append(task)
         return queued
 
@@ -1176,13 +1238,16 @@ def replace_resources_for_hypervisor(
 
 def snapshot_catalog() -> dict[str, Any]:
     """The catalog as it is now. Its records are the stored ones, which later changes replace, so only read them."""
+    from python.srv.core.task_history import AllTasks
+
     with CATALOG_LOCK:
+        db = get_database()
         return {
             "hypervisors": dict(HYPERVISORS),
             "repositories": dict(REPOSITORIES),
             "jobs": dict(JOBS),
             "backups": dict(BACKUPS),
-            "tasks": dict(TASKS),
+            "tasks": dict(TASKS) if db is None else AllTasks(db),
             "users": dict(USERS),
             "roles": dict(CUSTOM_ROLES),
             "resources": {hypervisor_id: list(bucket.values()) for hypervisor_id, bucket in RESOURCES_BY_HV.items()},

@@ -44,7 +44,7 @@ class _StoppedDatabase:
     def _refused(self, *_args, **_kwargs):
         raise ServerSelectionTimeoutError("localhost:27017: [Errno 111] Connection refused")
 
-    upsert = find = get = delete = ping = _refused
+    upsert = find = get = delete = ping = count = _refused
 
     def close(self) -> None:
         pass
@@ -59,6 +59,9 @@ class _RunningDatabase:
 
     def find(self, *_args, **_kwargs) -> list:
         return []
+
+    def count(self, *_args, **_kwargs) -> int:
+        return 0
 
     def get(self, *_args, **_kwargs):
         return None
@@ -85,6 +88,9 @@ class _SlowDatabase:
 
     def find(self, *_args, **_kwargs) -> list:
         return []
+
+    def count(self, *_args, **_kwargs) -> int:
+        return 0
 
     def get(self, *_args, **_kwargs):
         return None

@@ -6,10 +6,10 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-from python.srv.core import task_pool
+from python.srv.core import task_history, task_pool
 from python.srv.core.mongo_db_wrapper import JOBS, REPOSITORIES, TASKS
 from python.srv.core.repository_failure import describe_repository_failure
-from python.srv.services.engine import job_records, session_records
+from python.srv.services.engine import job_records
 from python.srv.services.engine import session_records as engine_session_records
 
 REPO = {"id": "repo-1", "name": "nightly-repo", "type": "local", "path": "/data/repos/nightly-repo"}
@@ -175,7 +175,7 @@ class DeletedJobSessionTests(unittest.TestCase):
         TASKS["run-1"] = _task(logs=[])
         TASKS["run-2"] = _task(id="run-2", logs=[], parameters={**PARAMETERS, "job_name": "nightly"})
         TASKS["other"] = _task(id="other", job_id="job-9", logs=[])
-        with patch.object(session_records, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)) as persisted:
+        with patch.object(task_history, "persist_task", side_effect=lambda task: TASKS.__setitem__(task["id"], task)) as persisted:
             engine_session_records._keep_job_name_on_sessions({"id": "job-1", "name": "nightly"})
 
         self.assertEqual(TASKS["run-1"]["parameters"]["job_name"], "nightly")

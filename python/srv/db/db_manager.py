@@ -7,7 +7,7 @@ import copy
 import logging
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from typing import Any
 from functools import wraps
@@ -185,6 +185,17 @@ class Database:
         self._db["users"].create_index([("name", ASCENDING)], unique=True, name="uq_name")
         # The task pool looks for the queued sessions, oldest first, twice a second
         self._db["tasks"].create_index([("status", ASCENDING), ("created_at", ASCENDING)], name="ix_status_created_at")
+        newest_first = [("created_at", DESCENDING), ("id", DESCENDING)]
+        self._db["tasks"].create_index(newest_first, name="ix_created_at_id")
+        for field in ("job_id", "task_type"):
+            self._db["tasks"].create_index([(field, ASCENDING), *newest_first], name=f"ix_{field}_created_at_id")
+        self._db["tasks"].create_index(
+            [("job_id", ASCENDING), ("resource_external_id", ASCENDING), ("task_type", ASCENDING), ("created_at", DESCENDING)],
+            name="ix_job_vm_type_created_at",
+        )
+        self._db["tasks"].create_index([("run_id", ASCENDING)], name="ix_run_id")
+        self._db["tasks"].create_index([("result.finished_at", ASCENDING)], name="ix_finished_at")
+        self._db["tasks"].create_index([("result.pve_run.vmid", ASCENDING)], name="ix_pve_vmid", sparse=True)
         self._db["sessions"].create_index([("user_id", ASCENDING)], name="ix_user_id")
         self._db["vms"].create_index("node_id")
         self._db["disks"].create_index("vm_id")
@@ -239,6 +250,51 @@ class Database:
     @_retry()
     def find(self, collection: str, query: dict[str, Any]) -> list[dict[str, Any]]:
         return list(self._db[collection].find(query, {"_id": 0}))
+
+    @_retry()
+    def select(
+        self,
+        collection: str,
+        query: dict[str, Any],
+        *,
+        fields: dict[str, int] | None = None,
+        sort: list[tuple[str, int]] | None = None,
+        skip: int = 0,
+        limit: int = 0,
+    ) -> list[dict[str, Any]]:
+        cursor = self._db[collection].find(query, {**(fields or {}), "_id": 0}, skip=skip, limit=limit)
+        return list(cursor.sort(sort) if sort else cursor)
+
+    def stream(
+        self,
+        collection: str,
+        query: dict[str, Any],
+        *,
+        fields: dict[str, int] | None = None,
+        sort: list[tuple[str, int]] | None = None,
+        skip: int = 0,
+        limit: int = 0,
+    ) -> Iterator[dict[str, Any]]:
+        cursor = self._db[collection].find(query, {**(fields or {}), "_id": 0}, skip=skip, limit=limit)
+        try:
+            with cursor.sort(sort) if sort else cursor as records:
+                yield from records
+        except _RETRYABLE as exc:
+            _note_outage("stream", exc)
+            raise
+
+    @_retry()
+    def newest_ids(self, collection: str, query: dict[str, Any], group_by: tuple[str, ...]) -> list[str]:
+        pipeline: list[dict[str, Any]] = [
+            {"$match": {**query, group_by[0]: {"$gt": ""}}},
+            {"$sort": {**dict.fromkeys(group_by, ASCENDING), "created_at": DESCENDING}},
+            {"$group": {"_id": [f"${field}" for field in group_by], "id": {"$first": "$id"}}},
+        ]
+        return [str(group["id"]) for group in self._db[collection].aggregate(pipeline)]
+
+    @_retry()
+    def set_where(self, collection: str, query: dict[str, Any], fields: dict[str, Any]) -> int:
+        return int(self._db[collection].update_many(query, {"$set": fields}).modified_count)
 
     @_retry()
     def rehash_legacy_session_tokens(self, digest: Callable[[str], str]) -> int:

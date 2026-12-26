@@ -33,6 +33,7 @@ from python.srv.services.api_errors import ApiError
 
 from .test_auth import AuthApiTestCase
 from python.tests.cheap_passwords import set_up_module
+from python.tests.srv.fake_catalog import FakeCatalog
 
 
 def setUpModule() -> None:
@@ -578,17 +579,10 @@ class AuditTests(_TwoFactorCase):
         self.assertEqual(self._logins()[0]["details"], {"recovery_codes_left": 9})
 
 
-class _RecordingDatabase:
-    def __init__(self) -> None:
-        self.users: dict[str, dict] = {}
-
-    def find(self, collection: str, query: dict) -> list[dict]:
-        return [dict(row) for row in self.users.values()] if collection == "users" else []
-
-    def upsert(self, collection: str, id_field: str, document: dict) -> None:
-        # As the real one: sets what the document holds and removes nothing.
-        if collection == "users":
-            self.users.setdefault(document[id_field], {}).update(document)
+class _RecordingDatabase(FakeCatalog):
+    @property
+    def users(self) -> dict[str, dict]:
+        return self.collections.setdefault("users", {})
 
 
 class StorageTests(_TwoFactorCase):

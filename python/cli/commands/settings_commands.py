@@ -32,7 +32,7 @@ HISTORY_COLUMNS = [
 HISTORY_LIMITS = (
     "Defaults: sessions 90 days or 10,000 sessions, audit records 365 days or 500,000 records. A record is removed "
     "when it breaks either limit of its kind; 0 turns a limit off. Sessions take 0 or 7-3650 days and 0 or "
-    "1,000-100,000 sessions, and keep at least one limit, since the server holds them in memory. Audit records take "
+    "1,000-100,000 sessions, and keep at least one limit, or their history would grow without end. Audit records take "
     "0 or 30-3650 days and 0 or 10,000-10,000,000 records; both 0 keeps the audit log for good."
 )
 LIB64_NOTE = (

@@ -90,8 +90,9 @@ Important methods:
 This method:
 
 - normalizes the task record
-- saves it in the in-memory `TASKS` dictionary
 - writes it to MongoDB if database persistence is enabled
+- saves it in the in-memory `TASKS` catalog, or lets it go from there when the session has ended, see
+  [What stays in memory](#what-stays-in-memory)
 
 ### `load_queued_tasks()`
 
@@ -113,6 +114,29 @@ Without claiming, two workers might accidentally pick the same task.
 
 A stop of a session takes the same lock as `claim_task()`, so a session is either stopped in the queue or it runs and is
 asked to stop, never both.
+
+### What stays in memory
+
+`TASKS` is a `TaskCatalog` ([task_catalog.py](/path/to/backup-server/python/srv/core/task_catalog.py)). With a database
+it holds:
+
+- whole, with their logs: the sessions that have not ended, those that left something to take back (an access lock, a
+  snapshot or checkpoint, data in the repository, an unfinished in-place restore or replica switch), and those whose
+  end could not be saved because the database was away
+- without their logs: the newest 1,000 ended sessions and the newest one of each job, VM and type
+
+Every other session is only in the database. `TASKS[id]`, `TASKS.get(id)` and `id in TASKS` read it from there, with its
+log, so they answer for every session, and fail when the database does not answer. A loop over `TASKS` sees only the
+whole ones: use it for what concerns open sessions and leftovers. Code that needs ended sessions asks
+[task_history.py](/path/to/backup-server/python/srv/core/task_history.py), which finds them in the database by an
+indexed query and takes a record the memory holds in place of the stored one.
+
+The session list, its filters and the export read the database page by page. While the database does not answer, the
+session list shows the sessions in memory, the runs of a job and their notifications go on from memory, and an older
+session is answered with the database error, not as missing. A backup on Proxmox VE that cannot look up the earlier
+sessions of its VM backs every disk up in full.
+
+Without a database all sessions stay in memory, with their logs.
 
 ### Records are replaced, not changed
 

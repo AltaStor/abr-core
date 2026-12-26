@@ -8,12 +8,12 @@ import threading
 from typing import Any
 from uuid import uuid4
 
+from python.srv.core import task_history
 from python.srv.core.mongo_db_wrapper import (
     CATALOG_LOCK,
     HYPERVISORS,
     JOBS,
     RESOURCES_BY_HV,
-    TASKS,
     catalog_entries,
     catalog_records,
     delete_hypervisor,
@@ -746,14 +746,8 @@ def note_vm_reassignment(task: dict[str, Any]) -> dict[str, Any]:
         return task
     reassigned_at = str(entry.get("reassigned_at") or "")
     created_at = str(task.get("created_at") or "")
-    if any(
-        str(other.get("task_type") or "") == "backup"
-        and str(other.get("job_id") or "") == job_id
-        and str(other.get("resource_external_id") or "") == vm_id
-        and str(other.get("id") or "") != str(task.get("id") or "")
-        and reassigned_at < str(other.get("created_at") or "") < created_at
-        for other in catalog_records(TASKS)
-    ):
+    earlier = task_history.backups_between(job_id, vm_id, reassigned_at, created_at)
+    if any(other_id != str(task.get("id") or "") for other_id in earlier):
         return task
     task["warnings"] = [
         *warnings,
