@@ -220,8 +220,8 @@ instance metadata service for a region first, and on a host outside EC2 that
 question takes 21 seconds to time out, in every run of the tool.
 
 Supported disks are VHDX, VHD and differencing disks (a VM with checkpoints of
-its own). Pass-through physical disks and shared VHD Sets (`.vhds`) are skipped
-with a warning in the session. A VM with no supported disk fails.
+its own). Pass-through physical disks, shared VHD Sets (`.vhds`) and drives
+without a disk file are skipped with a warning in the session. A VM with no supported disk fails.
 
 ## How a backup runs
 

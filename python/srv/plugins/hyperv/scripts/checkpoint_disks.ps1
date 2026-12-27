@@ -12,6 +12,11 @@ if (-not $checkpoint) {
     }
     throw "ABR_CHECKPOINT_NOT_FOUND: recovery checkpoint $($AbrArgs.checkpoint_id) is not on VM $($vm.Name): $why"
 }
-foreach ($drive in @($checkpoint.HardDrives)) {
+$drives = $checkpoint.HardDrives
+if ($null -eq $drives) {
+    $null = Get-AbrVm $AbrArgs.vm_id
+    throw "ABR_CHECKPOINT_NOT_FOUND: recovery checkpoint $($AbrArgs.checkpoint_id) is not on VM $($vm.Name): it was removed while its disks were read"
+}
+foreach ($drive in $drives) {
     Get-AbrDriveInfo $drive
 }

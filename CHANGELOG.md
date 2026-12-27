@@ -42,6 +42,9 @@ All notable changes to this project are documented in this file.
   updates and inventory scans, and for an ESXi host.
 - vSphere: a backup that lost its connection to vCenter while the snapshot was created forgot that snapshot, so it could
   stay on the VM. The backup now removes it, or the next backup of the VM does.
+- Hyper-V: a backup whose VM is removed from the host right after its checkpoint was taken fails with "Virtual machine
+  ... is not on any node of ..." and no longer with "has no disk this backup can read (pass-through physical disk)". A
+  drive without a disk file is skipped as "the drive has no disk file", not as a pass-through disk.
 
 ## v26.12 (2026-12-25)
 
