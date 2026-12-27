@@ -10,6 +10,9 @@ All notable changes to this project are documented in this file.
   repository, ran while it was written. The server read the finished index as zeros, recorded a wrong fingerprint of
   it, and refused the good restore point and its incrementals as the files of another backup. Points already affected
   can be restored again, and `abr backup verify` clears their corrupt mark.
+- `abr backup verify` no longer marks a good restore point corrupt when the file server of an SMB repository, or the
+  disk of a local one, gives read errors during the check: the verify fails, names the read error and marks nothing.
+  Damage is only a range that was read and fails its checksum, or a data file that ends too early.
 
 ## v26.12 (2026-12-25)
 

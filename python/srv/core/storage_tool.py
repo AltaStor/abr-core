@@ -66,6 +66,8 @@ _CORRUPT_RANGE_LINE = re.compile(r"^(?:error:\s*)?data range \d+ at offset \d+ \
 _DATA_READ_FAILURE = "failed to read from data file!"
 _S3_READ_ERROR = re.compile(r"^error getting object:\s*(?P<reason>.+)$", re.IGNORECASE)
 _NO_SUCH_KEY = "the specified key does not exist."
+_FILE_READ_ERROR = re.compile(r"^(?:error:\s*)?reading \d+ bytes at \d+ of '.*' failed, after \d+ bytes:\s*(?P<reason>.+)$", re.IGNORECASE)
+_FILE_ENDS_THERE = "the file ends there"
 _RETENTION_REFUSAL = re.compile(r"^(?:error:\s*)?putObjectRetention: '(?P<key>[^']*)': (?P<code>[A-Za-z]+):", re.IGNORECASE)
 _RETENTION_SUMMARY = re.compile(r"^(?:error:\s*)?failed to update the retention of backup ", re.IGNORECASE)
 STORAGE_LAYOUT_BY_NAME = "by_name"
@@ -82,6 +84,10 @@ class DiskToolCorruptBackup(StorageToolError):
         self.corrupt_ranges = corrupt_ranges
         self.data_ranges = data_ranges
         self.unread_object = unread_object
+
+
+class DiskToolUnreadData(StorageToolError):
+    pass
 
 
 def _coerce_bool(value: Any, *, default: bool) -> bool:
@@ -1163,9 +1169,12 @@ def verify_disk_tool_backup(
         if document.get("intact") is False:
             corrupt_ranges = int(document.get("corrupt_ranges") or 0)
             data_ranges = int(document.get("data_ranges") or 0)
-            unread = _unread_data_object(repository, abr_path, backup_name, str(exc), corrupt_ranges, data_ranges)
+            message = str(exc)
+            unread = _unread_data_object(repository, abr_path, backup_name, message, corrupt_ranges, data_ranges)
+            if not is_s3_repository(repository):
+                message, corrupt_ranges = _damage_that_was_read(abr_path, backup_name, message, corrupt_ranges, data_ranges)
             raise DiskToolCorruptBackup(
-                unread or str(exc),
+                unread or message,
                 corrupt_ranges=corrupt_ranges,
                 data_ranges=data_ranges,
                 unread_object=unread is not None,
@@ -1181,9 +1190,51 @@ def verify_disk_tool_backup(
                     corrupt_ranges=damaged.corrupt_ranges,
                     data_ranges=damaged.data_ranges,
                 ) from exc
+            except DiskToolUnreadData as unread_data:
+                if _file_read_error(str(exc).splitlines()):
+                    raise unread_data from exc
             except StorageToolError:
                 pass
         raise
+
+
+def _failed_ranges(message: str) -> list[list[str]]:
+    ranges: list[list[str]] = []
+    lines: list[str] = []
+    for raw_line in message.splitlines():
+        line = raw_line.strip()
+        if line:
+            lines.append(line)
+        if _CORRUPT_RANGE_LINE.match(line):
+            ranges.append(lines)
+            lines = []
+    return ranges
+
+
+def _file_read_error(lines: list[str]) -> str | None:
+    reasons = [match.group("reason").strip() for match in (_FILE_READ_ERROR.match(line.strip()) for line in lines) if match]
+    return next((reason for reason in reasons if reason.lower() != _FILE_ENDS_THERE), None)
+
+
+def _damage_that_was_read(
+    abr_path: str | None, backup_name: str, message: str, failed: int, data_ranges: int
+) -> tuple[str, int]:
+    ranges = _failed_ranges(message)
+    at_least = ""
+    if len(ranges) < failed:
+        ranges = ranges[1:]
+        at_least = "at least "
+    read_errors = [error for error in map(_file_read_error, ranges) if error]
+    if not read_errors:
+        return message, failed
+    unread = f"{at_least}{len(read_errors)} of its {data_ranges} data ranges could not be read ({'; '.join(dict.fromkeys(read_errors))})"
+    damaged = [lines for lines in ranges if not _file_read_error(lines)]
+    if not damaged:
+        raise DiskToolUnreadData(
+            f"The data file {backup_name}.abrd in {abr_path or 'the repository'} was not checked in full: {unread}. "
+            "Verify it again once the file server or the disk that holds it reads the file"
+        )
+    return "\n".join([f"Besides the damage, {unread}", *(line for lines in damaged for line in lines)]), len(damaged)
 
 
 def _unread_data_object(
@@ -1196,15 +1247,7 @@ def _unread_data_object(
 ) -> str | None:
     if not is_s3_repository(repository) or data_ranges <= 0 or corrupt_ranges != data_ranges:
         return None
-    ranges: list[list[str]] = []
-    reasons: list[str] = []
-    for raw_line in message.splitlines():
-        line = raw_line.strip()
-        if _CORRUPT_RANGE_LINE.match(line):
-            ranges.append(reasons)
-            reasons = []
-        elif line:
-            reasons.append(line)
+    ranges = _failed_ranges(message)
     if len(ranges) < data_ranges:
         ranges = ranges[1:]
     if not ranges or not all(_DATA_READ_FAILURE in (line.lower() for line in lines) for lines in ranges):

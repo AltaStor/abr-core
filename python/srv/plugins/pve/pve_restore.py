@@ -44,6 +44,7 @@ from ...core.s3_diagnosis import without_create_hint
 from ...core.server_defaults import env_int
 from ...core.storage_tool import (
     DiskToolCorruptBackup,
+    DiskToolUnreadData,
     StorageToolError,
     chain_source_names,
     condense_disk_tool_message,
@@ -655,6 +656,11 @@ def damaged_layer(
                     + (f"; {check}" if check else "")
                     + ")"
                     + (f". Run abr backup verify --id {chain_id} to mark the damaged restore points" if chain_id else "")
+                ), False
+            except DiskToolUnreadData as exc:
+                return (
+                    f"the backup data cannot be read: backup {layer['abr_backup_name']} of disk {drive}, in restore point "
+                    f"{layer['point_id']}: {exc}"
                 ), False
             except StorageToolError as exc:
                 whole = False

@@ -967,6 +967,16 @@ class SessionTests(unittest.TestCase):
         self.assertIn(missing, message)
         self.assertNotIn("CRC32C", message)
 
+    def test_a_copy_that_failed_on_data_the_repository_did_not_give_names_the_read_error(self):
+        cluster = self._copy_failure()
+        unread = pve_restore.DiskToolUnreadData("3 of its 8 data ranges could not be read (Host is down)")
+        with patch.object(pve_restore, "verify_disk_tool_backup", side_effect=unread), self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster)
+        message = str(caught.exception)
+        self.assertIn("failed: the backup data cannot be read: backup", message)
+        self.assertIn("could not be read (Host is down)", message)
+        self.assertNotIn("damaged", message)
+
     def test_a_copy_that_failed_on_intact_data_keeps_pves_reason(self):
         cluster = self._copy_failure()
         with patch.object(pve_restore, "verify_disk_tool_backup") as verified, self.assertRaises(PveRestoreError) as caught:
