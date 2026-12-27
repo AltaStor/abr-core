@@ -2164,17 +2164,36 @@ class VCenterNode(Hypervisor):
         return self._vm_object(vm_moref) if vm_moref else self._get_vm(vm_name)
 
     def _enable_methods(self, entity: Any, methods: List[str]) -> None:
+        self._change_methods(
+            "EnableMethods",
+            entity,
+            "".join(f"<method>{escape(method)}</method>" for method in methods),
+            refused=f"vCenter refused to re-enable {', '.join(methods)}",
+        )
+
+    def _disable_methods(self, entity: Any, methods: List[str]) -> None:
+        self._change_methods(
+            "DisableMethods",
+            entity,
+            "".join(
+                f"<method><method>{escape(method)}</method><reasonId>{escape(ACCESS_LOCK_SOURCE)}</reasonId></method>"
+                for method in methods
+            ),
+            scope="<sessionScope>true</sessionScope>",
+            refused=f"vCenter refused to disable {', '.join(methods)}",
+        )
+
+    def _change_methods(self, request: str, entity: Any, methods: str, *, refused: str, scope: str = "") -> None:
         stub = self.si._stub
         content = self.si.RetrieveContent()
         body = (
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body>'
-            '<EnableMethods xmlns="urn:vim25">'
+            f'<{request} xmlns="urn:vim25">'
             f'<_this type="AuthorizationManager">{escape(content.authorizationManager._moId)}</_this>'
             f'<entity type="{escape(entity._wsdlName)}">{escape(entity._moId)}</entity>'
-            + "".join(f"<method>{escape(method)}</method>" for method in methods)
-            + f"<sourceId>{escape(ACCESS_LOCK_SOURCE)}</sourceId>"
-            "</EnableMethods></soapenv:Body></soapenv:Envelope>"
+            f"{methods}<sourceId>{escape(ACCESS_LOCK_SOURCE)}</sourceId>{scope}"
+            f"</{request}></soapenv:Body></soapenv:Envelope>"
         ).encode("utf-8")
         headers = {
             "Cookie": stub.cookie,
@@ -2192,10 +2211,15 @@ class VCenterNode(Hypervisor):
         stub.ReturnConnection(connection)
         if response.status != 200:
             fault = re.search(r"<faultstring>(.*?)</faultstring>", payload, re.S)
-            raise RuntimeError(
-                f"vCenter refused to re-enable {', '.join(methods)}: "
-                f"{fault.group(1).strip() if fault else f'HTTP {response.status}'}"
-            )
+            raise RuntimeError(f"{refused}: {fault.group(1).strip() if fault else f'HTTP {response.status}'}")
+
+    @_retry_on_expired_session
+    def block_relocation(self, vm_moref: str) -> None:
+        if self.get_service_type() == "HostAgent":
+            return
+        vm = self._vm_object(vm_moref)
+        if vm is not None and ACCESS_LOCK_METHOD not in list(vm.disabledMethod or []):
+            self._disable_methods(vm, [ACCESS_LOCK_METHOD])
 
     @_retry_on_expired_session
     def release_access_lock(self, vm_name: str, vm_moref: str | None = None) -> bool:

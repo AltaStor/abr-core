@@ -237,9 +237,9 @@ It mirrors the VMware backup step for step:
 The work is done on the hosts and the server only follows it, so Hyper-V
 backups do not count against `MAX_CONCURRENT_BACKUPS`. Up to
 `ALTASTOR_HYPERV_BACKUPS_PER_HOST` of them (2 by default) run at a time on each
-node, counted by the node that owned the VM at the inventory's last scan, and
-together they leave one of the `BACKUP_WORKER_COUNT` workers free for restores
-and other tasks. Two backups of the same VM never run at once. A backup copy
+node, counted by the node that owned the VM at the inventory's last scan.
+Together with the backups of the other platforms and backup copies they leave
+one of the `BACKUP_WORKER_COUNT` workers free for restores and other tasks. Two backups of the same VM never run at once. A backup copy
 counts against `MAX_CONCURRENT_BACKUPS`, since its data moves through the
 server.
 

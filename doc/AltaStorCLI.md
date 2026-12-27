@@ -661,6 +661,31 @@ Over soap:
 - a replication rebuilds the replica from each new restore point (SOAP cannot
   write into a disk that has a snapshot), and its session says so.
 
+Several disks of vSphere VMs move at once, each with its own abr-vmdk-tool on
+the backup server, within these limits (python/srv/defaults.env has the
+defaults; set others in the server's environment and restart it):
+- ALTASTOR_VSPHERE_PARALLEL_DISKS (2): disks of one VM at a time, in a backup, a
+  restore or a run that writes a whole replica; 1 moves them one after another.
+  A restore over soap and an update of a replica with incrementals always write
+  one disk after another;
+- ALTASTOR_VSPHERE_BACKUPS_PER_HOST (2): backups at a time on one ESXi host,
+  counted by the host that ran the VM at the inventory's last scan. They do not
+  count against MAX_CONCURRENT_BACKUPS, which is for backup copies;
+- ALTASTOR_VSPHERE_DISKS_PER_DATASTORE (4): disks at a time on one datastore,
+  over all backups, restores and replications;
+- ALTASTOR_VSPHERE_DISKS_PER_SERVER (0, the number of CPU cores): disks at a
+  time through the backup server, over all of them. Each takes up to a core and
+  about 150 MB of memory.
+A restore or a replication always has one disk moving, also while backups have
+reached the last two limits; its further disks wait like the others.
+The backups of all platforms and backup copies together leave one of the
+BACKUP_WORKER_COUNT workers (4) free for restores and other tasks. A disk that
+waits for one of the limits says so in its session ("Disk 2/3 waits for its turn:
+4 disk(s) already move on datastore ds-01"). The session shows the progress of
+every disk that moves; a stop, or a disk that fails, ends them all. While they
+move, the VM stays blocked from vMotion as with one disk, except for about a
+second when one disk ends before the others.
+
 A vsphere inventory can be a vCenter Server or a standalone ESXi host. An ESXi
 host that a vCenter manages is reached only through that vCenter, in a cluster
 or not and whether that vCenter is registered here or not: through a direct
@@ -845,7 +870,7 @@ Notes & Behavior:
 --verify-schedule = when the job's backups are verified, set like a full schedule (--verify-time, --verify-days, --verify-day-of-month, --verify-every, --verify-enabled / --verify-disabled; none removes it). Each run checks the newest restore point of every chain the job wrote (each VM in each repository) together with the points it builds on - its full and the incrementals between them, the data a restore of it reads - so damage in that full is found on the next run; every --verify-whole-chain-every-th run (4 by default, 1 for every run) checks every restore point of each chain, older chains included. A run waits while the job backs up, and a backup the job is due to take waits while it verifies. Each chain gets a verify session of its own in the job's history (abr session list --job <name>), and job info shows the next run (verify_next_run_at) and the last one (last_verify: its number, scope, result and sessions). Like the full schedules it rides along with the job: a disabled job verifies nothing. A backup copy job takes the same options for its own chains; job create-copy copies the source job's verify schedule. A new job has none until one is set. 
 A job carries three independent schedules: the base --schedule produces incrementals, --active-full-schedule reads the full VM again, and --synthetic-full-schedule takes an incremental and merges it into a new full on the repository. When more than one is due at the same moment the job runs a single session, with active full taking priority over synthetic full and synthetic full over the incremental. Each full schedule takes either form of switch-off: --active-full-schedule none / --synthetic-full-schedule none removes it and forgets its settings, while --active-full-disabled / --synthetic-full-disabled suspends it and keeps them for a later --active-full-enabled / --synthetic-full-enabled. A periodic active full, synthetic full or verify runs at most once a day: --active-full-every, --synthetic-full-every and --verify-every under 1d are refused on job create, create-backup-copy and job edit, since each of them makes a whole new full, rewrites the whole chain or reads it (a daily, weekly or monthly one has no such limit, and the base --schedule periodic --every for incrementals keeps any interval). 
 
-Each disk gets the same time limit whether it is backed up, merged into a synthetic full or copied by a backup copy job: BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS (900 s by default) is a floor, scaled by the disk's capacity at BACKUPSERVER_VCENTER_MIN_TRANSFER_MBPS (10 MB/s), so a disk that can be backed up can also be merged and copied; a disk of unknown size keeps the floor. An incremental over VDDK is budgeted on its changed blocks; over the vSphere SOAP API it reads the whole disk and gets the budget of a full. An incremental that runs out of time fails with "Incremental disk backup failed for <disk>: the backup tool did not finish in <N> seconds and was stopped". When a disk does run out of time, the session says how far the tool got: "Merging disk 1/2 (scsi0) failed: backup tool timed out after 5420s with the disk 28% done". 
+Each disk gets the same time limit whether it is backed up, merged into a synthetic full or copied by a backup copy job: BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS (900 s by default) is a floor, scaled by the disk's capacity at BACKUPSERVER_VCENTER_MIN_TRANSFER_MBPS (10 MB/s), so a disk that can be backed up can also be merged and copied; a disk of unknown size keeps the floor. A backup of a vSphere VM scales it further by the number of disks that may move through the server at once, since they share the link. An incremental over VDDK is budgeted on its changed blocks; over the vSphere SOAP API it reads the whole disk and gets the budget of a full. An incremental that runs out of time fails with "Incremental disk backup failed for <disk>: the backup tool did not finish in <N> seconds and was stopped". When a disk does run out of time, the session says how far the tool got: "Merging disk 1/2 (scsi0) failed: backup tool timed out after 5420s with the disk 28% done". 
 A backup job cannot be created without at least one enabled full backup schedule - an active full, a synthetic full, or the legacy day lists - because operational retention can only free a chain once a newer full starts the next one, and a job that only ever takes incrementals keeps a chain that retention can never prune. The same check runs on edit whenever retention or a full schedule is touched, so the last remaining full schedule cannot be removed or suspended. 
 The full schedules ride along with the job: a job whose base schedule is disabled, or which has no base schedule at all, runs nothing until it is enabled again. 
 Jobs that already use --active-full-days or --synthetic-full-days keep working: those day lists are read as weekly full schedules at the job's own schedule time. 

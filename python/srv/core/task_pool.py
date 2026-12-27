@@ -90,21 +90,23 @@ def vm_key_for_task(task: dict[str, object]) -> tuple[str, str] | None:
     return (str(task.get("hypervisor_id") or ""), external_id)
 
 
-# Platforms whose backups run their data mover on the node that holds the VM.
-HOST_SIDE_KINDS = ("hyper-v", "proxmox-ve")
+# Platforms whose backups are counted by the host that holds the VM.
+COUNTED_PER_HOST_KINDS = ("hyper-v", "proxmox-ve", "vcenter")
 
 
 def host_key_for_task(task: dict[str, object]) -> tuple[str, str] | None:
-    """The host whose data mover a backup keeps busy, or ``None`` when the data moves through this server.
+    """The host a backup keeps busy, or ``None`` when it counts against MAX_CONCURRENT_BACKUPS.
 
     A Hyper-V backup runs abr-vhdx-tool on the node that owns the VM, and a Proxmox VE backup runs vzdump and its data
-    mover on the VM's node, so the server only follows them. Such backups are counted per node, as the inventory's last
-    scan placed the VM, against backups_per_host instead of MAX_CONCURRENT_BACKUPS. A VM the scan placed on no node is
-    counted with the inventory as its host. A backup copy moves its data through this server.
+    mover on the VM's node, so the server only follows them. A vSphere backup reads the disks through the VM's ESXi
+    host, which limits the memory of such transfers, and the disks that move through this server at a time have a limit
+    of their own (ALTASTOR_VSPHERE_DISKS_PER_SERVER). Such backups are counted per host, as the inventory's last scan
+    placed the VM, against backups_per_host. A VM the scan placed on no host is counted with the inventory as its host.
+    A backup copy moves its data through this server.
     """
     inventory_id = str(task.get("hypervisor_id") or "")
     kind = str((HYPERVISORS.get(inventory_id) or {}).get("kind") or "")
-    if not inventory_id or kind not in HOST_SIDE_KINDS or backup_copy.is_backup_copy_task(task):
+    if not inventory_id or kind not in COUNTED_PER_HOST_KINDS or backup_copy.is_backup_copy_task(task):
         return None
     vm = (RESOURCES_BY_HV.get(inventory_id) or {}).get(("virtual_machine", str(task.get("resource_external_id") or "")))
     payload = (vm or {}).get("payload") or {}
@@ -113,9 +115,10 @@ def host_key_for_task(task: dict[str, object]) -> tuple[str, str] | None:
 
 def backups_per_host(host_key: tuple[str, str]) -> int:
     """How many backups run at a time on one host: Proxmox VE allows one VM backup at a time on a node."""
-    if str((HYPERVISORS.get(host_key[0]) or {}).get("kind") or "") == "proxmox-ve":
+    kind = str((HYPERVISORS.get(host_key[0]) or {}).get("kind") or "")
+    if kind == "proxmox-ve":
         return 1
-    return env_int("ALTASTOR_HYPERV_BACKUPS_PER_HOST")
+    return env_int("ALTASTOR_VSPHERE_BACKUPS_PER_HOST" if kind == "vcenter" else "ALTASTOR_HYPERV_BACKUPS_PER_HOST")
 
 
 def _keep_unfinished_run_facts(result: dict[str, object], previous_result: dict[str, object], task: dict[str, object]) -> None:
@@ -302,8 +305,8 @@ class TaskProcessPool:
         available_slots, running_backups, busy_vm_keys, busy_hosts = self._capacity_snapshot()
         if available_slots <= 0:
             return
-        # Backups that run on their hosts leave a worker free for restores and other tasks.
-        host_side_cap = max(1, self._worker_count - 1)
+        # Backups counted per host leave a worker free for restores and other tasks, together with the others.
+        backups_cap = max(1, self._worker_count - 1)
         # Pull a window wide enough to skip over backups that are at the cap (or
         # whose VM is busy) and still reach any queued restores/light tasks behind
         # them.
@@ -326,10 +329,11 @@ class TaskProcessPool:
                     continue
                 if host_key is not None:
                     per_host = backups_per_host(host_key)
-                    if busy_hosts.get(host_key, 0) >= per_host or sum(busy_hosts.values()) >= host_side_cap:
+                    if busy_hosts.get(host_key, 0) >= per_host or sum(busy_hosts.values()) + running_backups >= backups_cap:
                         logger.debug(
-                            "Backup task '%s' held: %d backup(s) already run on host %s, %d on all hosts.",
+                            "Backup task '%s' held: %d backup(s) already run on host %s, %d on all hosts and %d others.",
                             task_id, busy_hosts.get(host_key, 0), host_key[1] or host_key[0], sum(busy_hosts.values()),
+                            running_backups,
                         )
                         continue
                 elif running_backups >= self._max_concurrent_backups:
@@ -338,6 +342,9 @@ class TaskProcessPool:
                         "Backup task '%s' held: %d/%d backups already running.",
                         task_id, running_backups, self._max_concurrent_backups,
                     )
+                    continue
+                elif busy_hosts and sum(busy_hosts.values()) + running_backups >= backups_cap:
+                    logger.debug("Backup task '%s' held: %d backup(s) already run on hosts.", task_id, sum(busy_hosts.values()))
                     continue
                 if vm_key is not None and vm_key in busy_vm_keys:
                     # Another backup of this VM is already in flight. Running both

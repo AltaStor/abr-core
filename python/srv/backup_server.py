@@ -118,8 +118,8 @@ from .services.api_errors import (
 )
 from .services.engine import chain_verify
 
-# Total worker threads in the task pool. Backups among them are further capped by
-# MAX_CONCURRENT_BACKUPS so a small, MongoDB-co-located host stays responsive.
+# Total worker threads in the task pool. Backup copies among them are further capped by
+# MAX_CONCURRENT_BACKUPS, and the backups of VMs by how many may run on one host.
 WORKER_COUNT = env_int("BACKUP_WORKER_COUNT")
 MAX_CONCURRENT_BACKUPS = env_int("MAX_CONCURRENT_BACKUPS")
 TASK_POOL: TaskProcessPool | None = None

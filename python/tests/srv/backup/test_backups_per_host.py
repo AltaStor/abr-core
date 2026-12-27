@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 
-"""Hyper-V and Proxmox VE backups run on their hosts, so the task pool counts them per host instead of against
-MAX_CONCURRENT_BACKUPS."""
+"""The task pool counts the backups of VMs per host instead of against MAX_CONCURRENT_BACKUPS, which is for backup
+copies."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ VMS = {
         for node in "ab"
         for number in range(1, 5)
     }
-    for inventory in ("hv", "pve")
+    for inventory in ("hv", "pve", "vc")
 }
 
 
@@ -36,7 +36,9 @@ class BackupsPerHostTest(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(patch.dict(tp_mod.HYPERVISORS, INVENTORIES, clear=True))
         self.enterContext(patch.dict(tp_mod.RESOURCES_BY_HV, VMS, clear=True))
-        self.enterContext(patch.dict("os.environ", {"ALTASTOR_HYPERV_BACKUPS_PER_HOST": "2"}))
+        self.enterContext(
+            patch.dict("os.environ", {"ALTASTOR_HYPERV_BACKUPS_PER_HOST": "2", "ALTASTOR_VSPHERE_BACKUPS_PER_HOST": "2"})
+        )
 
     def _dispatch(self, queued: list[dict], *, workers: int = 4, running: list[dict] | None = None) -> list[str]:
         by_id = {task["id"]: task for task in queued}
@@ -72,11 +74,31 @@ class BackupsPerHostTest(unittest.TestCase):
 
         self.assertEqual(self._dispatch([_backup("b3", "vm-a3"), _backup("b4", "vm-b1")], running=running), ["b4"])
 
-    def test_hyperv_backups_do_not_hold_a_backup_that_runs_through_the_server(self) -> None:
+    def test_hyperv_backups_do_not_hold_a_backup_copy(self) -> None:
         running = [_backup("b1", "vm-a1"), _backup("b2", "vm-b1")]
-        queued = [_backup("v1", "vm-1", inventory="vc"), _backup("v2", "vm-2", inventory="vc")]
+        queued = [_backup("c1", "vm-a2", copy_job=True), _backup("c2", "vm-a3", copy_job=True)]
 
-        self.assertEqual(self._dispatch(queued, running=running), ["v1"])
+        self.assertEqual(self._dispatch(queued, running=running), ["c1"])
+
+    def test_two_vsphere_backups_run_on_each_esxi_host(self) -> None:
+        queued = [_backup(f"{node}{number}", f"vm-{node}{number}", "vc") for node in "ab" for number in (1, 2, 3)]
+
+        self.assertEqual(tp_mod.host_key_for_task(queued[0]), ("vc", "node-a"))
+        self.assertEqual(self._dispatch(queued, workers=6), ["a1", "a2", "b1", "b2"])
+
+    def test_the_vsphere_setting_sets_how_many_run_on_one_esxi_host(self) -> None:
+        queued = [_backup("v1", "vm-a1", "vc"), _backup("v2", "vm-a2", "vc"), _backup("v3", "vm-b1", "vc")]
+
+        with patch.dict("os.environ", {"ALTASTOR_VSPHERE_BACKUPS_PER_HOST": "1"}):
+            self.assertEqual(self._dispatch(queued), ["v1", "v3"])
+
+    def test_backups_on_hosts_and_a_backup_copy_together_leave_a_worker_free(self) -> None:
+        copy = _backup("c1", "vm-a4", copy_job=True)
+        restore = {"id": "r1", "task_type": "restore"}
+        running = [_backup("v1", "vm-a1", "vc"), _backup("v2", "vm-b1", "vc"), _backup("v3", "vm-a2", "vc")]
+
+        self.assertEqual(self._dispatch([copy, restore], running=running), ["r1"])
+        self.assertEqual(self._dispatch([_backup("v4", "vm-b2", "vc"), restore], running=[copy, *running[:2]]), ["r1"])
 
     def test_backups_on_hosts_leave_a_worker_for_restores(self) -> None:
         queued = [
@@ -95,7 +117,7 @@ class BackupsPerHostTest(unittest.TestCase):
     def test_a_vm_the_scan_placed_on_no_node_counts_with_its_inventory(self) -> None:
         self.assertEqual(tp_mod.host_key_for_task(_backup("b1", "vm-new")), ("hv", ""))
         self.assertEqual(tp_mod.host_key_for_task(_backup("b2", "vm-a1")), ("hv", "node-a"))
-        self.assertIsNone(tp_mod.host_key_for_task(_backup("v1", "vm-1", inventory="vc")))
+        self.assertEqual(tp_mod.host_key_for_task(_backup("v1", "vm-1", inventory="vc")), ("vc", ""))
 
     def test_the_setting_sets_how_many_run_on_one_host(self) -> None:
         queued = [_backup("b1", "vm-a1"), _backup("b2", "vm-a2"), _backup("b3", "vm-a3")]
@@ -115,11 +137,12 @@ class BackupsPerHostTest(unittest.TestCase):
         with patch.dict("os.environ", {"ALTASTOR_HYPERV_BACKUPS_PER_HOST": "3"}):
             self.assertEqual(self._dispatch(queued), ["p1"])
 
-    def test_proxmox_ve_backups_do_not_hold_a_backup_that_runs_through_the_server(self) -> None:
+    def test_proxmox_ve_backups_do_not_hold_a_backup_copy(self) -> None:
         running = [_backup("p1", "vm-a1", "pve")]
-        queued = [_backup("v1", "vm-1", inventory="vc"), _backup("p2", "vm-b1", "pve"), _backup("v2", "vm-2", "vc")]
+        copies = [_backup(f"c{number}", f"vm-a{number}", "pve", copy_job=True) for number in (2, 3)]
+        queued = [copies[0], _backup("p2", "vm-b1", "pve"), copies[1]]
 
-        self.assertEqual(self._dispatch(queued, running=running), ["v1", "p2"])
+        self.assertEqual(self._dispatch(queued, running=running), ["c2", "p2"])
 
     def test_a_backup_copy_counts_against_the_servers_backups(self) -> None:
         copies = [_backup("c1", "vm-a1", "pve", copy_job=True), _backup("c2", "vm-b1", "hv", copy_job=True)]

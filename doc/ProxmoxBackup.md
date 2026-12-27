@@ -315,8 +315,8 @@ to `ALTASTOR_PVE_PARALLEL_DISKS` at a time again.
 **Backups at once.** A backup runs vzdump and the data mover on the VM's node, and the backup server only follows it, so
 Proxmox VE backups do not count against `MAX_CONCURRENT_BACKUPS`. Proxmox VE allows one VM backup at a time on a node,
 so one runs at a time on each node, counted by the node that held the VM at the inventory's last scan; the backups of a
-job whose VMs are spread over several nodes run side by side. Together with Hyper-V backups they leave one of the
-`BACKUP_WORKER_COUNT` workers free for restores and other tasks. Two backups of the same VM never run at once, and a
+job whose VMs are spread over several nodes run side by side. Together with the backups of the other
+platforms and backup copies they leave one of the `BACKUP_WORKER_COUNT` workers free for restores and other tasks. Two backups of the same VM never run at once, and a
 backup copy counts against `MAX_CONCURRENT_BACKUPS`, since its data moves through the backup server.
 
 A stop from AltaStor goes to the provider, which fails the backup at its next step: at once while it reads the disks,
