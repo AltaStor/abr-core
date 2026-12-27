@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- Hyper-V: a backup into an SMB repository can be restored when a repository rescan, or anything else that lists the
+  repository, ran while it was written. The server read the finished index as zeros, recorded a wrong fingerprint of
+  it, and refused the good restore point and its incrementals as the files of another backup. Points already affected
+  can be restored again, and `abr backup verify` clears their corrupt mark.
+
 ## v26.12 (2026-12-25)
 
 This release backs up and recovers the VMs of Proxmox VE 9 clusters, and keeps the configuration of the cluster

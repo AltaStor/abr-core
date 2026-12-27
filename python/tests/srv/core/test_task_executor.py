@@ -501,6 +501,7 @@ class TaskExecutorTests(unittest.TestCase):
         )
         self.run_disk_tool_mock = run_disk_tool_patcher.start()
         self.addCleanup(run_disk_tool_patcher.stop)
+        self.enterContext(patch("python.srv.services.session_manifests.INDEX_READ_PAUSE_SECONDS", 0))
 
         HYPERVISORS.clear()
         RESOURCES_BY_HV.clear()
@@ -4132,7 +4133,7 @@ class TaskExecutorTests(unittest.TestCase):
                 with data_file.open("ab") as handle:
                     handle.truncate(stored)
                 kwargs["on_progress"](percent, 0)
-            (folder / f"{name}.abri").write_bytes(b"i" * 6144)
+            (folder / f"{name}.abri").write_bytes(b"abrindex".ljust(6144, b"i"))
             document = {"status": "ok", "raw_data_size": size["raw"], "stored_data_size": size["stored"]} if size else {}
             return FakeCompletedProcess(returncode=0, stdout=TOOL_PROGRESS + json.dumps(document))
 

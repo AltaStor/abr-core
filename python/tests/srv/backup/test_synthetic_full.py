@@ -323,6 +323,7 @@ class SyntheticFullDiskMergeTests(unittest.TestCase):
 
 class SyntheticFullRunTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(patch("python.srv.services.session_manifests.INDEX_READ_PAUSE_SECONDS", 0))
         for store in (BACKUPS, JOBS, REPOSITORIES, TASKS):
             store.clear()
         self._root = tempfile.mkdtemp(prefix="abr-synthetic-test-")

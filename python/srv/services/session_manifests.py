@@ -18,7 +18,9 @@ import errno
 import hashlib
 import json
 import logging
+import os
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -67,6 +69,10 @@ MANIFESTS_COLLECTION = "manifests"
 LEGACY_PATH_KEYS = ("manifest_path", "parent_manifest_path")
 DISK_FINGERPRINT_KEY = "index_sha256"
 INDEX_HEADER_BYTES = 4096
+INDEX_SIGNATURE = b"abrindex"
+INDEX_READ_TRIES = 3
+INDEX_READ_PAUSE_SECONDS = 1.5
+EMPTY_INDEX_FINGERPRINT = hashlib.sha256(bytes(INDEX_HEADER_BYTES)).hexdigest()
 
 # The manifests of a server without a catalog database, as in tests
 _MEMORY: dict[str, dict[str, Any]] = {}
@@ -388,13 +394,26 @@ def save_manifest(
     return None
 
 
+def _index_header(folder: str, backup_name: str) -> bytes | None:
+    path = Path(folder) / f"{backup_name}.abri"
+    header = b""
+    for attempt in range(INDEX_READ_TRIES):
+        if attempt:
+            time.sleep(INDEX_READ_PAUSE_SECONDS)
+        try:
+            os.stat(path)
+            with open(path, "rb") as handle:
+                header = handle.read(INDEX_HEADER_BYTES)
+        except OSError:
+            return None
+        if len(header) == INDEX_HEADER_BYTES and header.startswith(INDEX_SIGNATURE):
+            break
+    return header if len(header) == INDEX_HEADER_BYTES else None
+
+
 def disk_fingerprint(folder: str, backup_name: str) -> str | None:
-    try:
-        with open(Path(folder) / f"{backup_name}.abri", "rb") as handle:
-            header = handle.read(INDEX_HEADER_BYTES)
-    except OSError:
-        return None
-    return hashlib.sha256(header).hexdigest() if len(header) == INDEX_HEADER_BYTES else None
+    header = _index_header(folder, backup_name)
+    return hashlib.sha256(header).hexdigest() if header else None
 
 
 def _with_fingerprint(repository: dict[str, Any], abr_path: str, disk: dict[str, Any]) -> dict[str, Any]:
@@ -403,11 +422,16 @@ def _with_fingerprint(repository: dict[str, Any], abr_path: str, disk: dict[str,
     folder = str(disk.get("abr_path") or abr_path or "").strip()
     if not name or is_s3_repository(repository) or not Path(folder).is_absolute():
         return disk
-    fingerprint = disk_fingerprint(folder, name)
-    if fingerprint is None:
+    header = _index_header(folder, name)
+    if header is None or not header.startswith(INDEX_SIGNATURE):
         logger.warning("Could not read the index of backup %s in %s, so its manifest records no fingerprint", name, folder)
         return disk
-    return {**disk, DISK_FINGERPRINT_KEY: fingerprint}
+    return {**disk, DISK_FINGERPRINT_KEY: hashlib.sha256(header).hexdigest()}
+
+
+def _manifest_fingerprint(disk: dict[str, Any]) -> str:
+    recorded = str(disk.get(DISK_FINGERPRINT_KEY) or "")
+    return "" if recorded == EMPTY_INDEX_FINGERPRINT else recorded
 
 
 def _record_disk_fingerprints(repository: dict[str, Any], abr_path: str, manifest: dict[str, Any]) -> None:
@@ -427,7 +451,7 @@ def recorded_disk_fingerprint(point: dict[str, Any], disk: dict[str, Any]) -> st
         (item for item in manifest.get("disks") or [] if isinstance(item, dict) and item.get("abr_backup_name") == name),
         {},
     )
-    return str(entry.get(DISK_FINGERPRINT_KEY) or "")
+    return _manifest_fingerprint(entry)
 
 
 def foreign_disk_files(folder: str, backup_name: str, recorded: str) -> bool:
@@ -457,10 +481,11 @@ def foreign_chain_files(points: list[dict[str, Any]]) -> list[str]:
         manifest = stored_manifest(point_id) or {}
         for disk in manifest.get("disks") or []:
             name = str(disk.get("abr_backup_name") or "").strip() if isinstance(disk, dict) else ""
-            if not name or not disk.get(DISK_FINGERPRINT_KEY):
+            recorded = _manifest_fingerprint(disk) if name else ""
+            if not recorded:
                 continue
             folder = relocated_disk_folder(manifest, current, str(disk.get("abr_path") or ""), repository)
-            if foreign_disk_files(folder, name, str(disk[DISK_FINGERPRINT_KEY])):
+            if foreign_disk_files(folder, name, recorded):
                 found.append(foreign_files_message(_disk_label(disk, name), folder, name, point_id))
     return found
 

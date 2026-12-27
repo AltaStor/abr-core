@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -15,6 +17,7 @@ from python.srv.core.mongo_db_wrapper import BACKUPS, JOBS, REPOSITORIES
 from python.srv.core.storage_tool import StorageToolError
 from python.srv.services import session_manifests
 from python.srv.services.engine import repository_admin
+from python.srv.services.session_manifests import INDEX_SIGNATURE
 from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 
 
@@ -547,7 +550,7 @@ class ForeignDiskFilesTests(_Repository):
     def written(self, point_id: str, session: str, data: bytes, *, parent: str | None = None, **extra) -> Path:
         folder = self.root / "job-1" / "vm-1" / session
         folder.mkdir(parents=True)
-        (folder / "scsi0.abri").write_bytes(data.ljust(4096, b"\0") + b"records of " + data)
+        (folder / "scsi0.abri").write_bytes(INDEX_SIGNATURE + data.ljust(4088, b"\0") + b"records of " + data)
         (folder / "scsi0.abrd").write_bytes(data * 100)
         disk = {"disk_key": "d1", "disk_label": "Hard disk 1", "abr_path": str(folder), "abr_backup_name": "scsi0"}
         session_manifests.write_session_manifest(self.repository, str(folder), {"point_id": point_id, "disks": [dict(disk)]}, [])
@@ -596,6 +599,80 @@ class ForeignDiskFilesTests(_Repository):
         with self.assertLogs("python.srv.services.session_manifests", "WARNING"):
             session_manifests._record_disk_fingerprints(self.repository, str(self.second), manifest)
         self.assertNotIn("index_sha256", manifest["disks"][0])
+
+    def entry(self, folder: Path) -> dict:
+        manifest = {"disks": [{"abr_path": str(folder), "abr_backup_name": "scsi0"}]}
+        session_manifests._record_disk_fingerprints(self.repository, str(folder), manifest)
+        return manifest["disks"][0]
+
+    def test_an_index_an_smb_client_still_knows_as_empty_is_looked_up_before_it_is_read(self) -> None:
+        index = self.second / "scsi0.abri"
+        looked_up: list[Path] = []
+        real_stat = os.stat
+
+        def stat(path, *args, **kwargs):
+            looked_up.append(Path(path))
+            return real_stat(path, *args, **kwargs)
+
+        def read(path, mode):
+            return io.BytesIO(index.read_bytes() if index in looked_up else bytes(6144))
+
+        with patch.object(session_manifests.os, "stat", stat), patch.object(session_manifests, "open", read, create=True), patch.object(
+            session_manifests.time, "sleep"
+        ) as sleep:
+            entry = self.entry(self.second)
+
+        self.assertEqual(entry["index_sha256"], hashlib.sha256(index.read_bytes()[:4096]).hexdigest())
+        sleep.assert_not_called()
+
+    def test_an_index_that_reads_as_zeros_at_first_is_read_again(self) -> None:
+        index = self.second / "scsi0.abri"
+        header = index.read_bytes()
+        own = hashlib.sha256(header[:4096]).hexdigest()
+        for first in (bytes(6144), b""):
+            with self.subTest(first=len(first)), patch.object(session_manifests.time, "sleep") as sleep:
+                with patch.object(session_manifests, "open", create=True) as opened:
+                    opened.side_effect = [io.BytesIO(first), io.BytesIO(header)]
+                    self.assertEqual(self.entry(self.second)["index_sha256"], own)
+                    sleep.assert_called_once()
+                    opened.side_effect = [io.BytesIO(first), io.BytesIO(header)]
+                    self.assertFalse(session_manifests.foreign_disk_files(str(self.second), "scsi0", own))
+
+    def test_a_header_without_the_signature_of_an_index_is_not_recorded(self) -> None:
+        for header in (bytes(6144), b"x" * 6144):
+            (self.second / "scsi0.abri").write_bytes(header)
+            with patch.object(session_manifests.time, "sleep"), self.assertLogs(
+                "python.srv.services.session_manifests", "WARNING"
+            ) as logs:
+                self.assertNotIn("index_sha256", self.entry(self.second))
+            self.assertIn("so its manifest records no fingerprint", logs.output[0])
+
+    def test_an_index_whose_header_was_overwritten_is_still_found(self) -> None:
+        (self.second / "scsi0.abri").write_bytes(bytes(6144))
+        with patch.object(session_manifests.time, "sleep"):
+            report = self.chain_verify.verify_backup_chain("chain-1")
+        self.assertEqual([error["point_id"] for error in report["errors"]], ["p2"])
+        self.assertEqual(BACKUPS["p2"]["status"], "corrupt")
+
+    def test_a_point_whose_manifest_holds_the_fingerprint_of_an_unread_index_can_be_restored_and_loses_its_mark(self) -> None:
+        from python.srv.services.engine import restore_start
+
+        self.written("p3", "t3", b"third", parent="p2", execution_type="Incremental")
+        manifest = session_manifests.stored_manifest("p2")
+        manifest["disks"][0]["index_sha256"] = hashlib.sha256(bytes(4096)).hexdigest()
+        session_manifests.store_manifest("p2", manifest)
+        (self.second / "manifest.abrm").write_text(json.dumps(manifest))
+        self.assertEqual(session_manifests.foreign_chain_files([BACKUPS["p2"], BACKUPS["p3"]]), [])
+        restore_start.ensure_restore_point_available(BACKUPS["p3"])
+        mark = {"kind": "damaged", "foreign_files": True, "message": "not the ones restore point p2 wrote"}
+        BACKUPS["p2"] = {**BACKUPS["p2"], "status": "corrupt", "corruption": mark}
+        BACKUPS["p3"] = {
+            **BACKUPS["p3"], "status": "corrupt", "corruption": {"kind": "dependent", "damaged_point_id": "p2"}
+        }
+
+        self.assertEqual(self.chain_verify.verify_backup_chain("chain-1")["errors"], [])
+
+        self.assertEqual([BACKUPS[point]["status"] for point in ("p2", "p3")], ["available", "available"])
 
     def test_verify_marks_a_point_that_holds_another_fulls_files_and_clears_it_once_they_are_back(self) -> None:
         kept = self.root / "kept"
