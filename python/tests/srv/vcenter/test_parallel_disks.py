@@ -370,6 +370,69 @@ class ToolRunTests(unittest.TestCase):
         self.assertEqual(shared, vcenter_backup._disk_timeout_seconds(900, 400))
 
 
+class LostWhileOpeningTests(unittest.TestCase):
+    LOST = "Error: failed to open disk '[ds-1] vm/vm.vmdk': The TCP connection was lost\n"
+
+    def setUp(self) -> None:
+        self.enterContext(patch.object(vcenter_backup, "_OPEN_CONNECTION_RETRY_SECONDS", 0.01))
+
+    def _run(self, *answers: str, run: str = "backup", shared_vm=None, should_cancel=None) -> tuple[subprocess.CompletedProcess, int]:
+        left, started = list(answers), []
+
+        def tool(command, **_kwargs):
+            started.append(command)
+            text = left.pop(0)
+            return subprocess.CompletedProcess(command, 1 if text else 0, "", text)
+
+        ended = vcenter_backup._run_watched_disk_tool(
+            list(ToolRunTests.COMMAND),
+            data_host="esx",
+            disk_label="disk 1/2",
+            datastore_path="[ds-1] vm/vm.vmdk",
+            progress_callback=None,
+            run=run,
+            should_cancel=should_cancel,
+            runner=tool,
+            shared_vm=shared_vm,
+        )
+        return ended, len(started)
+
+    def test_the_disk_is_opened_again(self) -> None:
+        for run in ("backup", "restore", "update"):
+            with self.subTest(run=run):
+                ended, runs = self._run(self.LOST, "", run=run)
+                self.assertEqual((ended.returncode, runs), (0, 2))
+
+    def test_a_connection_that_stays_lost_fails_as_before(self) -> None:
+        ended, runs = self._run(self.LOST, self.LOST, self.LOST)
+        self.assertEqual((ended.returncode, ended.stderr, runs), (1, self.LOST, 3))
+
+    def test_other_failures_are_not_tried_again(self) -> None:
+        for text in (
+            "Error: failed to read disk '[ds-1] vm/vm.vmdk': The TCP connection was lost",
+            "Error: failed to open disk '[ds-1] vm/vm.vmdk': The server refused connection",
+            "Error: failed to open disk '[ds-1] vm/vm.vmdk': You do not have access rights to this file",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self._run(text)[1], 1)
+
+    def test_a_stop_ends_the_wait(self) -> None:
+        with self.assertRaises(ProcessCancelled):
+            self._run(self.LOST, "", should_cancel=lambda: True)
+
+    def test_the_other_disks_of_the_vm_keep_their_turns_and_the_block(self) -> None:
+        held: list[str] = []
+        shared = disk_lanes.SharedVm(lambda: held.append("held"), lambda: held.append("released"))
+        with shared.run(never) as opened:
+            opened()
+            self.assertEqual(self._run(self.LOST, "", shared_vm=shared)[1], 2)
+        shared.settle()
+
+        self.assertEqual(held[-1], "released")
+        self.assertEqual((shared._running, shared._opening), (0, 0))
+        self.assertEqual(disk_lanes.DISK_SLOTS._running.total(), 0)
+
+
 class RelocationBlockTests(unittest.TestCase):
     def _block(self, *, disabled: tuple[str, ...] = (), api_type: str = "VirtualCenter", status: int = 200):
         requests: list[str] = []

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -93,11 +94,12 @@ class VCenterDataPathTests(unittest.TestCase):
     def test_the_watch_reports_waiting_into_the_session(self) -> None:
         def stall_once(command, *, stall_seconds, on_stall, **kwargs):
             on_stall(30.4)
-            return "done"
+            return done
 
+        done = subprocess.CompletedProcess([], 0, "", "")
         run, events, result = self._run(stall_once)
 
-        self.assertEqual(result, "done")
+        self.assertIs(result, done)
         self.assertEqual(run.call_args.kwargs["stall_seconds"], 180)
         self.assertEqual(events[-1]["message"], "No data from ESXi host 198.51.100.52 for 30s while backing up disk 1/5; waiting up to 180s for the connection to come back")
         self.assertNotIn("progress", events[-1])

@@ -7,6 +7,7 @@ import os
 import re
 import json
 import logging
+import random
 import shutil
 import signal
 import time
@@ -29,6 +30,7 @@ from . import disk_lanes
 from .host_cluster import EsxHostClusterUnknownError, direct_host_cluster
 from .host_silence import HostSilence
 from .disk_transport import (
+    CONNECTION_FAILURES,
     SOAP,
     VDDK,
     describe_access,
@@ -897,6 +899,12 @@ def _redact_command_for_logging(command: list[str]) -> list[str]:
 # problem, which keeps failing past the retry budget below.
 _TRANSIENT_DISK_ACCESS_RETRIES = 2
 _TRANSIENT_DISK_ACCESS_RETRY_DELAY_SECONDS = 4.0
+_OPEN_CONNECTION_LOST = re.compile(
+    r"failed to open disk .*: (?:" + "|".join(re.escape(text) for text in CONNECTION_FAILURES["VIX_E_HOST_TCP_CONN_LOST"]) + ")",
+    re.IGNORECASE,
+)
+_OPEN_CONNECTION_RETRIES = 2
+_OPEN_CONNECTION_RETRY_SECONDS = 2.0
 
 
 def _is_transient_disk_access_error(output: str) -> bool:
@@ -1520,6 +1528,20 @@ def _disk_place(command: list[str], datastore_path: str) -> tuple[str, str]:
     return host, datastore_path.partition("]")[0].lstrip("[").strip()
 
 
+def _lost_connection_at_open(completed: Any) -> bool:
+    if completed.returncode == 0:
+        return False
+    return any(isinstance(text, str) and _OPEN_CONNECTION_LOST.search(text) for text in (completed.stderr, completed.stdout))
+
+
+def _wait_unless_stopped(seconds: float, stopped: Callable[[], bool]) -> None:
+    until = time.monotonic() + seconds
+    while (left := until - time.monotonic()) > 0:
+        if stopped():
+            raise ProcessCancelled("cancellation requested")
+        time.sleep(min(left, 0.5))
+
+
 def _run_watched_disk_tool(
     command: list[str],
     *,
@@ -1586,6 +1608,12 @@ def _run_watched_disk_tool(
             completed.stderr = completed.stderr.replace(_ACCESS_LOCK_WARNING, "")
         return completed
 
+    def run_once() -> Any:
+        if shared_vm is None:
+            return run_tool(lambda: None)
+        with shared_vm.run(stopped) as opened:
+            return run_tool(opened)
+
     try:
         with disk_lanes.DISK_SLOTS.taken(
             _disk_place(command, datastore_path),
@@ -1593,10 +1621,21 @@ def _run_watched_disk_tool(
             on_wait,
             restore=None if run == "backup" else shared_vm or object(),
         ):
-            if shared_vm is None:
-                return run_tool(lambda: None)
-            with shared_vm.run(stopped) as opened:
-                return run_tool(opened)
+            completed = run_once()
+            for attempt in range(1, _OPEN_CONNECTION_RETRIES + 1):
+                if not _lost_connection_at_open(completed):
+                    break
+                logger.warning(
+                    "The connection to %s was lost while %s (%s) was opened; opening it again (%d of %d)",
+                    host_text,
+                    disk_label,
+                    datastore_path,
+                    attempt,
+                    _OPEN_CONNECTION_RETRIES,
+                )
+                _wait_unless_stopped(_OPEN_CONNECTION_RETRY_SECONDS * attempt * random.uniform(0.5, 1.0), stopped)
+                completed = run_once()
+            return completed
     except DataPathStalled as exc:
         logger.error(
             "Data path to %s lost while %s %s (%s): no data for %ds; stopped the data mover. %s",

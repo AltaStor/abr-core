@@ -12,6 +12,8 @@ All notable changes to this project are documented in this file.
   `ALTASTOR_VSPHERE_PARALLEL_DISKS`, `ALTASTOR_VSPHERE_BACKUPS_PER_HOST`, `ALTASTOR_VSPHERE_DISKS_PER_DATASTORE` and
   `ALTASTOR_VSPHERE_DISKS_PER_SERVER`. `MAX_CONCURRENT_BACKUPS` is now for backup copies only, and backups and copies
   together leave one worker free for restores. A restore over the vSphere SOAP API still writes one disk after another.
+  When ESXi drops the connection while a disk is opened, as happens now and then when two disks are opened there in the
+  same instant, the disk is opened again, up to two times.
   [doc/AltaStorCLI.md](doc/AltaStorCLI.md) describes them.
 - vSphere: a restore in place, a restore as a new VM and an update of a replica settle on their VM once, by its MoRef,
   and no longer list every VM of vCenter to find it again at each step. On a vCenter with about 210 VMs a restore in
