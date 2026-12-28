@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- `abr backup verify --quick` checks a chain without reading its data: the index of each disk backup, the size of its
+  data file and, on S3 storage that keeps CRC32C checksums, that the storage was given the data the index describes. It
+  finds a data object replaced by another backup's with one request for each disk. It does not tell whether the storage
+  still holds the data intact, and clears no corrupt mark. Needs the disk tools of this version; the data of backups
+  written by earlier versions, and of folders, is listed as not compared. API `POST /api/v1/backups/{id}/verify` with
+  `{"quick": true}`.
+
 ### Changed
 
 - vSphere: backups, restores and the first run of a replication move two disks of a VM at a time, and two backups run at
@@ -36,6 +45,13 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A backup whose index was changed passed a verify, and a restore wrote wrong data without an error: the checksums that
+  the disk tools check are part of the index itself, and the server compared only its first 4096 bytes, and nothing at
+  all in S3 repositories. The manifest now records the SHA-256 of the whole index for every kind of repository
+  (`index_digest`), as the disk tool reported it with the backup. A verify, a restore, a file-level restore, a synthetic
+  full and a backup copy compare it before they start, and refuse a point whose index was changed or replaced, naming the
+  disk. The disk tools and the Proxmox VE provider get the digests too, and compare them before they open a target.
+  Points of earlier versions are compared as before.
 - vSphere: a backup whose vCenter took a request and never answered it, as after a crash of vCenter or with a hung
   service, stayed running without an end. A stop did not end it, and the other vSphere backups waited in the queue
   until the server was restarted. A request now fails after `BACKUPSERVER_VSPHERE_ANSWER_SECONDS` (5 minutes) without an

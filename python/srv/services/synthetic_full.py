@@ -24,6 +24,7 @@ from python.srv.core.storage_tool import (
     make_durable,
     remove_disk_tool_backup,
     remove_empty_parents,
+    reported_index_digest,
     s3_block_generation_days,
 )
 from python.srv.core.subprocess_util import ProcessCancelled
@@ -48,7 +49,7 @@ class SyntheticFullValidationError(SyntheticFullError):
     pass
 
 
-DAMAGED_DATA = re.compile(r"crc32c mismatch|\bis corrupt\b", re.IGNORECASE)
+DAMAGED_DATA = re.compile(r"crc32c mismatch|\bis corrupt\b|its index was changed or replaced", re.IGNORECASE)
 
 
 def damaged_chain_note(points: list[dict[str, Any]], session_id: str) -> str:
@@ -199,12 +200,16 @@ def disks_of_newest(points: list[dict[str, Any]], merges: list[dict[str, Any]]) 
 
 
 def build_disk_merges(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from python.srv.services import session_manifests
+
     ordered: dict[str, list[dict[str, Any]]] = {}
+    digests: dict[str, list[str]] = {}
     template: dict[str, dict[str, Any]] = {}
     for point in points:
         for position, disk in enumerate(_artifact_disks(point)):
             identity = _disk_identity(disk, position)
             ordered.setdefault(identity, []).append(disk)
+            digests.setdefault(identity, []).append(session_manifests.recorded_index(point, disk).digest)
             merged = dict(template.get(identity) or {})
             merged.update({key: value for key, value in disk.items() if value not in (None, "")})
             template[identity] = merged
@@ -226,6 +231,7 @@ def build_disk_merges(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "identity": identity,
                 "source_path": source_path,
                 "source_names": qualified,
+                "source_digests": digests[identity][start:],
                 "template": template[identity],
                 "newest": disks[-1],
                 "starts_full": starts_disk_chain(disks[0]),
@@ -609,6 +615,7 @@ def run_synthetic_full(
                     source_repository=source_repository,
                     source_abr_path=merge["source_path"],
                     source_names=merge["source_names"],
+                    source_digests=merge.get("source_digests"),
                     destination_repository=repository,
                     destination_abr_path=destination_path,
                     backup_name=backup_name,
@@ -662,6 +669,7 @@ def run_synthetic_full(
                     "change_id": _merged_change_id(merge["newest"]),
                     "previous_change_id": "",
                     "utility_change_id": "",
+                    **reported_index_digest(result),
                 }
             )
             disk_outputs.append(entry)

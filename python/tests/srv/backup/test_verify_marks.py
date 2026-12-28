@@ -34,6 +34,7 @@ from python.srv.services.engine import (
     point_storage,
     repository_records,
     restore_start,
+    verify_marks,
 )
 from python.srv.services.engine import chain_verify as engine_chain_verify
 
@@ -97,7 +98,7 @@ class _Catalog(unittest.TestCase):
         return {point_id: str(point.get("status")) for point_id, point in BACKUPS.items()}
 
     def mark(self, outcomes: dict[str, str]) -> dict:
-        return engine_chain_verify.apply_verify_marks(
+        return verify_marks.apply_verify_marks(
             {point_id: [{"status": status, "message": f"{point_id} {status}"}] for point_id, status in outcomes.items()},
             session_id="session-1",
             found_by="backup verify",

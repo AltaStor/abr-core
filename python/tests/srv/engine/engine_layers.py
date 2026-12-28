@@ -24,6 +24,7 @@ ENGINE_LAYERS: tuple[tuple[str, int], ...] = (
     ("s3_probes", 2),
     ("object_lock", 2),
     ("point_storage", 2),
+    ("verify_marks", 2),
     ("backup_tree", 3),
     ("chain_deletion", 3),
     ("chain_retention", 3),

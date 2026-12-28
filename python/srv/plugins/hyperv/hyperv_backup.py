@@ -48,6 +48,7 @@ from ...core.storage_tool import (
     is_s3_repository,
     make_durable,
     remove_disk_tool_backup,
+    reported_index_digest,
     remove_empty_parents,
 )
 from ...core.server_defaults import env_int
@@ -1541,6 +1542,7 @@ def _back_up_disks(
             "repository_id": str(repository.get("id") or ""),
             "abr_path": abr_path,
             "abr_backup_name": backup_name,
+            **reported_index_digest(result),
         }
         _emit(
             progress_callback,

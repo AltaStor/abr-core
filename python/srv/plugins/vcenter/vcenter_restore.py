@@ -23,8 +23,10 @@ from ...core.storage_tool import (
     chain_source_names,
     disk_tool_reads_with_threads,
     disk_tool_restores_chains,
+    disk_tool_takes_index_digests,
     disk_tool_storage_args,
     extract_s3_config,
+    index_digest_args,
     is_s3_repository,
     read_storage_backup_info,
     redact_disk_tool_command,
@@ -699,6 +701,7 @@ def _resolve_abr_restore_layers(
                 "source": source,
                 "logical_bytes": disk_entry.get("logical_bytes"),
                 "stored_bytes": disk_entry.get("stored_bytes"),
+                "index_digest": session_manifests.recorded_index_digest(manifest, disk_entry),
             }
         )
     if layers and (layers[0]["store_mode"] == "incremental" or _incremental_without_mode(base)):
@@ -723,6 +726,11 @@ def layers_bytes(abr_layers: list[dict[str, Any]], field: str, default: int) -> 
     return sum(sizes)
 
 
+def layer_digests(layer: dict[str, Any]) -> list[str | None]:
+    """The digests of the indexes a run restores from: those of its chain, or of its one backup."""
+    return layer.get("index_digests") or [layer.get("index_digest")]
+
+
 def _abr_restore_runs(
     abr_layers: list[dict[str, Any]], *, tool_path: Path, repository: dict[str, Any] | None
 ) -> list[dict[str, Any]]:
@@ -737,6 +745,7 @@ def _abr_restore_runs(
             "abr_path": source_path,
             "abr_backup_name": "",
             "source_names": source_names,
+            "index_digests": [layer.get("index_digest") for layer in abr_layers],
             "store_mode": abr_layers[0]["store_mode"],
             "source": f"{abr_layers[0]['source']} and {len(abr_layers) - 1} incremental(s) on it",
         }
@@ -760,6 +769,7 @@ def _build_abr_restore_command(
     encryption_key: str = "",
     force: bool = False,
     source_names: list[str] | None = None,
+    index_digests: list[str | None] | None = None,
     api: str | None = None,
     cluster: str | None = None,
 ) -> list[str]:
@@ -767,6 +777,7 @@ def _build_abr_restore_command(
         str(tool_path),
         "restore",
         *(["--source-names", ",".join(source_names)] if source_names else ["--name", backup_name]),
+        *index_digest_args(index_digests, supported=disk_tool_takes_index_digests(tool_path)),
         *disk_tool_storage_args(repository, abr_path=abr_path),
         *chain_read_args(repository, supported=disk_tool_reads_with_threads(tool_path)),
     ]
@@ -1579,6 +1590,7 @@ def run_vcenter_restore(
                                 encryption_key=encryption_key,
                                 force=str(layer.get("store_mode") or "").strip().lower() != "full",
                                 source_names=layer.get("source_names"),
+                                index_digests=layer_digests(layer),
                                 api=vsphere_transport,
                                 cluster=soap_cluster,
                             )
@@ -2088,6 +2100,7 @@ def run_vcenter_restore(
                         encryption_key=encryption_key,
                         force=str(layer.get("store_mode") or "").strip().lower() != "full",
                         source_names=layer.get("source_names"),
+                        index_digests=layer_digests(layer),
                         api=vsphere_transport,
                         cluster=soap_cluster,
                     )

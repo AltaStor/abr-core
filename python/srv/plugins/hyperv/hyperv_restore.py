@@ -296,6 +296,7 @@ def _restore_disk_layers(
                     if layer.get("source_names")
                     else ["--name", layer["abr_backup_name"]]
                 ),
+                *vhdx_tool.index_digest_invocation(layer),
                 *storage_args,
                 *vhdx_tool.chain_read_invocation(repository),
                 "--vhdx",
@@ -404,6 +405,7 @@ def _restore_runs(layers: list[dict[str, Any]], repository: dict[str, Any]) -> l
             "abr_path": source_path,
             "abr_backup_name": f"{names[0]} and {len(layers) - 1} incremental(s) on it",
             "source_names": source_names,
+            "index_digests": [layer.get("index_digest") for layer in layers],
         }
     ]
 

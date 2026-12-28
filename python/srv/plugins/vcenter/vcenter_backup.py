@@ -61,6 +61,7 @@ from ...core.storage_tool import (
     read_storage_backup_info,
     redact_disk_tool_command,
     remove_disk_tool_backup,
+    reported_index_digest,
     repository_cache_root,
     run_disk_tool_process,
     s3_block_generation_days,
@@ -3124,6 +3125,7 @@ def run_vcenter_backup(
                         "abr_backup_name": (
                             disk_backup_name if disk_store_mode != "metadata-fallback" else ""
                         ),
+                        **reported_index_digest(_parse_tool_result(disk_tool_stdout)),
                         "query_changed_areas_only": query_changed_areas_only,
                         "changed_area_count": len(changed_areas),
                         "changed_bytes": changed_bytes,
@@ -3448,6 +3450,7 @@ def run_vcenter_backup(
                         "repository_id": str(repository.get("id") or "") if isinstance(repository, dict) else "",
                         "abr_path": repository_abr_path,
                         "abr_backup_name": disk_backup_name,
+                        **reported_index_digest(_parse_tool_result(completed.stdout)),
                     }
                     _emit_progress(
                         disk_progress,

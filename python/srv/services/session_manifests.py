@@ -21,6 +21,8 @@ import logging
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -38,12 +40,16 @@ from python.srv.core.mongo_db_wrapper import (
     get_database,
 )
 from python.srv.core.storage_tool import (
+    INDEX_DIGEST_KEY,
+    INDEX_DIGEST_POINT_KEY,
     MANIFEST_BACKUP_NAME,
     MetadataNotFound,
     StorageToolError,
     apply_repository_immutability,
+    build_s3_location,
     disk_tool_lists_metadata,
     disk_tool_reads_recursively,
+    disk_tool_takes_index_digests,
     extract_s3_config,
     is_abr_repository,
     is_s3_repository,
@@ -53,6 +59,7 @@ from python.srv.core.storage_tool import (
     load_metadata_tree,
     normalize_s3_prefix,
     read_only_now,
+    read_storage_backup_info,
     retention_till_text,
     save_metadata,
 )
@@ -72,6 +79,9 @@ INDEX_HEADER_BYTES = 4096
 INDEX_SIGNATURE = b"abrindex"
 INDEX_READ_TRIES = 3
 INDEX_READ_PAUSE_SECONDS = 1.5
+# How many indexes of a chain are read at once to compare them, and how long the tool may take for one in S3
+INDEX_CHECK_CONCURRENCY = 8
+INDEX_CHECK_TIMEOUT_SECONDS = 60
 EMPTY_INDEX_FINGERPRINT = hashlib.sha256(bytes(INDEX_HEADER_BYTES)).hexdigest()
 
 # The manifests of a server without a catalog database, as in tests
@@ -416,8 +426,20 @@ def disk_fingerprint(folder: str, backup_name: str) -> str | None:
     return hashlib.sha256(header).hexdigest() if header else None
 
 
-def _with_fingerprint(repository: dict[str, Any], abr_path: str, disk: dict[str, Any]) -> dict[str, Any]:
-    disk = {key: value for key, value in disk.items() if key != DISK_FINGERPRINT_KEY}
+def _own_digest(manifest: dict[str, Any], disk: dict[str, Any]) -> dict[str, str]:
+    """The index digest a session's tool reported for a disk, bound to the restore point the manifest is of."""
+    point_id = str(manifest.get("point_id") or "")
+    digest = str(disk.get(INDEX_DIGEST_KEY) or "")
+    if not digest or not point_id or str(disk.get(INDEX_DIGEST_POINT_KEY) or point_id) != point_id:
+        return {}
+    return {INDEX_DIGEST_KEY: digest, INDEX_DIGEST_POINT_KEY: point_id}
+
+
+def _with_fingerprint(
+    repository: dict[str, Any], abr_path: str, disk: dict[str, Any], digest: dict[str, str]
+) -> dict[str, Any]:
+    left_out = {DISK_FINGERPRINT_KEY, INDEX_DIGEST_KEY, INDEX_DIGEST_POINT_KEY}
+    disk = {**{key: value for key, value in disk.items() if key not in left_out}, **digest}
     name = str(disk.get("abr_backup_name") or "").strip()
     folder = str(disk.get("abr_path") or abr_path or "").strip()
     if not name or is_s3_repository(repository) or not Path(folder).is_absolute():
@@ -429,65 +451,151 @@ def _with_fingerprint(repository: dict[str, Any], abr_path: str, disk: dict[str,
     return {**disk, DISK_FINGERPRINT_KEY: hashlib.sha256(header).hexdigest()}
 
 
-def _manifest_fingerprint(disk: dict[str, Any]) -> str:
-    recorded = str(disk.get(DISK_FINGERPRINT_KEY) or "")
-    return "" if recorded == EMPTY_INDEX_FINGERPRINT else recorded
-
-
 def _record_disk_fingerprints(repository: dict[str, Any], abr_path: str, manifest: dict[str, Any]) -> None:
     if isinstance(manifest.get("disks"), list):
         manifest["disks"] = [
-            _with_fingerprint(repository, abr_path, disk) if isinstance(disk, dict) else disk
+            _with_fingerprint(repository, abr_path, disk, _own_digest(manifest, disk)) if isinstance(disk, dict) else disk
             for disk in manifest["disks"]
         ]
 
 
-def recorded_disk_fingerprint(point: dict[str, Any], disk: dict[str, Any]) -> str:
+# ---- the files of a restore point --------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RecordedIndex:
+    """What a manifest records of the index of a disk's backup: the digest of the whole index, which the tool that
+    wrote it reported, and for a file repository the fingerprint of its header, all that v26.12 recorded."""
+
+    digest: str = ""
+    header: str = ""
+
+    def __bool__(self) -> bool:
+        return bool(self.digest or self.header)
+
+
+def recorded_index_digest(manifest: dict[str, Any], disk: dict[str, Any]) -> str:
+    """The digest a manifest records for the index of a disk's backup, or an empty string.
+
+    One recorded for another restore point does not count: a server of v26.12 that merges or copies points takes
+    the fields of their entries over into the new one.
+    """
+    point_id = str(manifest.get("point_id") or "")
+    own = bool(point_id) and str(disk.get(INDEX_DIGEST_POINT_KEY) or "") == point_id
+    return str(disk.get(INDEX_DIGEST_KEY) or "") if own else ""
+
+
+def _recorded(manifest: dict[str, Any], disk: dict[str, Any]) -> RecordedIndex:
+    header = str(disk.get(DISK_FINGERPRINT_KEY) or "")
+    return RecordedIndex(
+        digest=recorded_index_digest(manifest, disk), header="" if header == EMPTY_INDEX_FINGERPRINT else header
+    )
+
+
+def recorded_index(point: dict[str, Any], disk: dict[str, Any]) -> RecordedIndex:
+    """What the catalog's manifest of a restore point records of the index of a disk's backup."""
     name = str(disk.get("abr_backup_name") or "").strip()
-    if not name:
-        return ""
-    manifest = stored_manifest(str(point.get("id") or "")) or {}
+    manifest = (stored_manifest(str(point.get("id") or "")) or {}) if name else {}
     entry = next(
         (item for item in manifest.get("disks") or [] if isinstance(item, dict) and item.get("abr_backup_name") == name),
         {},
     )
-    return _manifest_fingerprint(entry)
+    return _recorded(manifest, entry)
 
 
-def foreign_disk_files(folder: str, backup_name: str, recorded: str) -> bool:
-    found = disk_fingerprint(folder, backup_name) if recorded else None
-    return found is not None and found != recorded
+def _file_index_digest(folder: str, backup_name: str, expected: str) -> str | None:
+    """The digest of an index file, or None when it cannot be read. One that is not the expected one is read again:
+    an SMB client can hold pages of a file from before a Hyper-V host wrote it."""
+    path = Path(folder) / f"{backup_name}.abri"
+    found = None
+    for attempt in range(INDEX_READ_TRIES):
+        if attempt:
+            time.sleep(INDEX_READ_PAUSE_SECONDS)
+        try:
+            os.stat(path)
+            with open(path, "rb") as handle:
+                found = hashlib.file_digest(handle, "sha256").hexdigest()
+        except OSError:
+            return None
+        if found == expected:
+            break
+    return found
+
+
+def foreign_disk_files(repository: dict[str, Any], folder: str, backup_name: str, recorded: RecordedIndex) -> bool:
+    """Whether the index of a stored backup is not the one its manifest records. An index that cannot be read, or of
+    which nothing is recorded, is not called foreign; StorageToolError is raised when S3 does not answer for it."""
+    if is_s3_repository(repository):
+        if not recorded.digest or not disk_tool_takes_index_digests():
+            return False
+        info = read_storage_backup_info(repository, folder, backup_name, timeout=INDEX_CHECK_TIMEOUT_SECONDS)
+        found, expected = str(info.get(INDEX_DIGEST_KEY) or ""), recorded.digest
+    elif recorded.digest:
+        found, expected = _file_index_digest(folder, backup_name, recorded.digest), recorded.digest
+    elif recorded.header:
+        found, expected = disk_fingerprint(folder, backup_name), recorded.header
+    else:
+        return False
+    return bool(found) and found != expected
 
 
 def _disk_label(disk: dict[str, Any], backup_name: str) -> str:
     return str(disk.get("disk_label") or disk.get("drive") or disk.get("slot") or backup_name)
 
 
-def foreign_files_finding(point: dict[str, Any], disk: dict[str, Any], folder: str) -> dict[str, Any] | None:
+def foreign_files_finding(
+    repository: dict[str, Any], point: dict[str, Any], disk: dict[str, Any], folder: str
+) -> dict[str, Any] | None:
+    """What a verify finds of a disk whose files are not the ones its restore point wrote, or None."""
     name = str(disk.get("abr_backup_name") or "").strip()
-    if not name or not foreign_disk_files(folder, name, recorded_disk_fingerprint(point, disk)):
+    try:
+        if not name or not foreign_disk_files(repository, folder, name, recorded_index(point, disk)):
+            return None
+    except StorageToolError as exc:
+        # The verify that follows reads the same index, and says what is wrong with it
+        logger.info("Could not compare the index of backup %s in %s: %s", name, folder, exc)
         return None
-    message = foreign_files_message(_disk_label(disk, name), folder, name, str(point.get("id") or ""))
+    message = foreign_files_message(repository, _disk_label(disk, name), folder, name, str(point.get("id") or ""))
     return {"status": "corrupt", "message": message, "foreign_files": True}
 
 
 def foreign_chain_files(points: list[dict[str, Any]]) -> list[str]:
+    """The disks of these restore points whose files are not the ones the points wrote, each as a message.
+
+    The indexes are read a few at a time. S3 that fails to answer for one is not asked for the rest: whatever reads
+    the chain next reports it.
+    """
     repository = point_repository(points[0]) if points else None
-    if repository is None or is_s3_repository(repository):
+    if repository is None:
         return []
-    found: list[str] = []
+    wanted: list[tuple[str, dict[str, Any], str, str, RecordedIndex]] = []
     for current in points:
         point_id = str(current.get("id") or "")
         manifest = stored_manifest(point_id) or {}
         for disk in manifest.get("disks") or []:
             name = str(disk.get("abr_backup_name") or "").strip() if isinstance(disk, dict) else ""
-            recorded = _manifest_fingerprint(disk) if name else ""
-            if not recorded:
-                continue
-            folder = relocated_disk_folder(manifest, current, str(disk.get("abr_path") or ""), repository)
-            if foreign_disk_files(folder, name, recorded):
-                found.append(foreign_files_message(_disk_label(disk, name), folder, name, point_id))
-    return found
+            recorded = _recorded(manifest, disk) if name else RecordedIndex()
+            if recorded:
+                folder = relocated_disk_folder(manifest, current, str(disk.get("abr_path") or ""), repository)
+                wanted.append((point_id, disk, folder, name, recorded))
+    unanswered = threading.Event()
+
+    def check(item: tuple[str, dict[str, Any], str, str, RecordedIndex]) -> str | None:
+        point_id, disk, folder, name, recorded = item
+        if unanswered.is_set():
+            return None
+        try:
+            if foreign_disk_files(repository, folder, name, recorded):
+                return foreign_files_message(repository, _disk_label(disk, name), folder, name, point_id)
+        except StorageToolError as exc:
+            unanswered.set()
+            logger.warning("Could not compare the index of backup %s in %s: %s", name, folder, exc)
+        return None
+
+    if not wanted:
+        return []
+    with ThreadPoolExecutor(max_workers=min(INDEX_CHECK_CONCURRENCY, len(wanted))) as pool:
+        return [message for message in pool.map(check, wanted) if message]
 
 
 def foreign_restore_files(point: dict[str, Any]) -> list[str]:
@@ -502,12 +610,17 @@ def foreign_restore_files(point: dict[str, Any]) -> list[str]:
     return foreign_chain_files(chain)
 
 
-def foreign_files_message(disk_name: str, folder: str, backup_name: str, point_id: str) -> str:
+def foreign_files_message(
+    repository: dict[str, Any], disk_name: str, folder: str, backup_name: str, point_id: str
+) -> str:
+    where = folder
+    if is_s3_repository(repository):
+        where = build_s3_location(str(extract_s3_config(repository).get("bucket") or ""), folder)
     return (
-        f"The backup files of disk {disk_name} ({backup_name}.abri and .abrd in {folder}) are not the ones restore "
-        f"point {point_id} wrote: their index differs from the one its manifest records, so they hold the data of "
-        "another backup, for example of another full copied into this folder. Put the point's own files back and "
-        "verify it again"
+        f"The backup files of disk {disk_name} ({backup_name}.abri and .abrd in {where}) are not the ones restore "
+        f"point {point_id} wrote: their index differs from the one its manifest records, so it was changed, or they "
+        "hold the data of another backup, for example of another full copied into this folder. Put the point's own "
+        "files back and verify it again"
     )
 
 

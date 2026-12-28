@@ -212,6 +212,7 @@ srv.services.engine.chain_verify -> srv.services.engine.encryption_keys
 srv.services.engine.chain_verify -> srv.services.engine.job_records
 srv.services.engine.chain_verify -> srv.services.engine.point_records
 srv.services.engine.chain_verify -> srv.services.engine.session_records
+srv.services.engine.chain_verify -> srv.services.engine.verify_marks
 srv.services.engine.chain_verify -> srv.services.notification_detectors
 srv.services.engine.chain_verify -> srv.services.session_manifests
 srv.services.engine.common -> srv.core.mongo_db_wrapper
@@ -413,6 +414,9 @@ srv.services.engine.session_records -> srv.services.engine.job_records
 srv.services.engine.system_info -> srv.core.mongo_db_wrapper
 srv.services.engine.system_info -> srv.core.task_history
 srv.services.engine.system_info -> srv.services.clock_guard
+srv.services.engine.verify_marks -> srv.core.mongo_db_wrapper
+srv.services.engine.verify_marks -> srv.services.engine.constants
+srv.services.engine.verify_marks -> srv.services.engine.point_records
 srv.services.engine.vm_platforms -> srv.services.engine.common
 srv.services.engine.vm_platforms -> srv.services.inventory_management
 srv.services.inventory_backup.job -> srv.core.mongo_db_wrapper

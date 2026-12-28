@@ -184,6 +184,7 @@ def write_increments(
             "restore",
             "--json",
             *(["--source-names", ",".join(layer["source_names"])] if layer.get("source_names") else ["--name", layer["abr_backup_name"]]),
+            *vhdx_tool.index_digest_invocation(layer),
             *storage_args,
             *vhdx_tool.chain_read_invocation(repository),
             "--vhdx",

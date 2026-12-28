@@ -114,7 +114,7 @@ def corrupt_point_message(point: dict[str, Any]) -> str:
         )
     if corruption.get("foreign_files"):
         return (
-            f"Restore point is not available for restore: {found} found the files of another backup in its place. "
+            f"Restore point is not available for restore: {found} found a changed index, or the files of another backup, in its place. "
             f"{corruption.get('message')}"
         )
     return (

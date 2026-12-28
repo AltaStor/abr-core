@@ -28,8 +28,10 @@ from python.srv.core.storage_tool import (
     DiskToolCorruptBackup,
     StorageToolError,
     condense_disk_tool_message,
+    disk_tool_verifies_quickly,
     is_s3_repository,
     list_disk_tool_backups,
+    quick_verify_disk_tool_backup,
     verify_disk_tool_backup,
 )
 from python.srv.core.subprocess_util import ProcessCancelled
@@ -43,6 +45,7 @@ from python.srv.services.engine import (
     job_records,
     point_records,
     session_records,
+    verify_marks,
 )
 from python.srv.services.engine.constants import (
     BACKUP_KEEPING_JOB_TYPES,
@@ -55,8 +58,8 @@ LOGGER = logging.getLogger(__name__)
 
 VERIFY_ARTIFACT_TIMEOUT_SECONDS = env_int("ALTASTOR_VERIFY_TIMEOUT_SECONDS")
 VERIFY_CONCURRENCY = env_int("ALTASTOR_VERIFY_CONCURRENCY")
-
-HEALTHY_POINT_STATUSES = {"available", "completed", "healthy"}
+# A quick check of a disk reads its index alone
+QUICK_VERIFY_TIMEOUT_SECONDS = 300
 
 _VERIFY_RUNS: set[str] = set()
 _VERIFY_RUNS_LOCK = threading.Lock()
@@ -148,7 +151,9 @@ def verify_backup_chain(
     point_ids: set[str] | None = None,
     session_id: str | None = None,
     found_by: str = "backup verify",
+    quick: bool = False,
 ) -> dict[str, Any]:
+    """Check the backups of a chain. A quick check reads no data: see quick_verify_disk_tool_backup."""
     points = point_records.grouped_backup_points().get(backup_id)
     if not points:
         raise api_error(404, "backup_not_found", "Backup chain not found", backup_id=backup_id)
@@ -200,6 +205,7 @@ def verify_backup_chain(
     checked_artifacts = 0
     canceled = False
     outcomes: dict[str, list[dict[str, Any]]] = {}
+    not_compared: list[dict[str, Any]] = []
     _emit(0, f"Verifying {total_items} backup artifact(s)")
 
     if work_items:
@@ -216,6 +222,7 @@ def verify_backup_chain(
                     encryption_key=point_key,
                     on_progress=_verify_artifact_progress_reporter(tracker, index),
                     should_cancel=should_cancel,
+                    quick=quick,
                 ): (point, index)
                 for index, (point, disk, point_key) in enumerate(work_items)
             }
@@ -240,6 +247,14 @@ def verify_backup_chain(
                 checked_artifacts += 1
                 outcomes.setdefault(str(point["id"]), []).append(result)
 
+                if result.get("data_not_compared"):
+                    not_compared.append(
+                        {
+                            "point_id": point["id"],
+                            "disk_key": result.get("disk_key"),
+                            "message": result["data_not_compared"],
+                        }
+                    )
                 if result["status"] != "ok":
                     errors.append(
                         {
@@ -267,114 +282,13 @@ def verify_backup_chain(
         "errors": errors,
         "checked_restore_points": sum(1 for point in points if point.get("status") not in POINTS_LEAVING),
         "checked_artifacts": checked_artifacts,
-        "corrupt": apply_verify_marks(outcomes, session_id=session_id, found_by=found_by),
+        "corrupt": verify_marks.apply_verify_marks(outcomes, session_id=session_id, found_by=found_by, quick=quick),
+        **({"quick": True, "data_not_compared": not_compared} if quick else {}),
     }
     if canceled:
         report["canceled"] = True
     _emit(100, _verify_report_summary(report))
     return report
-
-
-def _damaged_ancestor(point: dict[str, Any], by_id: dict[str, dict[str, Any]], damaged: set[str]) -> str | None:
-    seen: set[str] = set()
-    parent_id = str(point.get("parent_point_id") or "")
-    while parent_id and parent_id in by_id and parent_id not in seen:
-        if parent_id in damaged:
-            return parent_id
-        seen.add(parent_id)
-        parent_id = str(by_id[parent_id].get("parent_point_id") or "")
-    return None
-
-
-def apply_verify_marks(
-    outcomes: dict[str, list[dict[str, Any]]],
-    *,
-    session_id: str | None,
-    found_by: str,
-) -> dict[str, list[str]]:
-    summary: dict[str, list[str]] = {"damaged": [], "dependent": [], "cleared": [], "corrupt_now": []}
-    if not outcomes:
-        return summary
-    now = utc_now()
-    chains = {
-        str(point.get("chain_id") or "")
-        for point in point_records.normalized_backup_points()
-        if str(point.get("id") or "") in outcomes
-    }
-    for chain_id in chains:
-        points = point_records.grouped_backup_points().get(chain_id, [])
-        by_id = {str(point.get("id") or ""): point for point in points}
-        cleared_by_check = {
-            point_id
-            for point_id, results in outcomes.items()
-            if point_id in by_id and results and all(result.get("status") == "ok" for result in results)
-        }
-        found: dict[str, dict[str, Any]] = {}
-        damaged: set[str] = set()
-        for point_id, point in by_id.items():
-            corrupt = [result for result in outcomes.get(point_id) or [] if result.get("status") == "corrupt"]
-            corruption = point.get("corruption") if isinstance(point.get("corruption"), dict) else {}
-            if corrupt:
-                found[point_id] = corrupt[0]
-                damaged.add(point_id)
-            elif point.get("status") == POINT_CORRUPT and corruption.get("kind") == "damaged" and point_id not in cleared_by_check:
-                damaged.add(point_id)
-        for point_id, point in by_id.items():
-            status = str(point.get("status") or "available")
-            corruption = point.get("corruption") if isinstance(point.get("corruption"), dict) else {}
-            if point_id in damaged:
-                if point_id not in found or (status not in HEALTHY_POINT_STATUSES and status != POINT_CORRUPT):
-                    continue
-                result = found[point_id]
-                point["status"] = POINT_CORRUPT
-                point["corruption"] = {
-                    "kind": "damaged",
-                    "found_at": now,
-                    "found_by": found_by,
-                    "session_id": session_id,
-                    "message": str(result.get("message") or ""),
-                    "corrupt_ranges": result.get("corrupt_ranges"),
-                    "data_ranges": result.get("data_ranges"),
-                    **({"foreign_files": True} if result.get("foreign_files") else {}),
-                }
-                persist_backup(point)
-                summary["damaged"].append(point_id)
-                LOGGER.warning(
-                    "Verification found damaged data in restore point %s of chain %s (%s); it and the restore points "
-                    "that build on it are marked corrupt and are not offered for restore",
-                    point_id,
-                    chain_id,
-                    condense_disk_tool_message(str(result.get("message") or "")) or "damaged data",
-                )
-                continue
-            ancestor = _damaged_ancestor(point, by_id, damaged)
-            if ancestor:
-                if status not in HEALTHY_POINT_STATUSES and status != POINT_CORRUPT:
-                    continue
-                if status == POINT_CORRUPT and corruption.get("damaged_point_id") == ancestor:
-                    continue
-                point["status"] = POINT_CORRUPT
-                point["corruption"] = {
-                    "kind": "dependent",
-                    "damaged_point_id": ancestor,
-                    "found_at": now,
-                    "found_by": found_by,
-                    "session_id": session_id,
-                }
-                persist_backup(point)
-                summary["dependent"].append(point_id)
-                continue
-            if status != POINT_CORRUPT:
-                continue
-            if corruption.get("kind") == "damaged" and point_id not in cleared_by_check:
-                continue
-            point["status"] = "available"
-            point["corruption"] = None
-            persist_backup(point)
-            summary["cleared"].append(point_id)
-            LOGGER.info("Verification found restore point %s of chain %s intact again; it is no longer marked corrupt", point_id, chain_id)
-        summary["corrupt_now"].extend(point_id for point_id, point in by_id.items() if point.get("status") == POINT_CORRUPT)
-    return summary
 
 
 def _verify_report_summary(report: dict[str, Any]) -> str:
@@ -389,6 +303,13 @@ def _verify_report_summary(report: dict[str, Any]) -> str:
         return f"{len(errors) - manifests} of {checked} backup artifact(s) failed verification" + (f", and the manifest of {manifests} restore point(s) cannot be used" if manifests else "")
     warnings = report.get("warnings") if isinstance(report.get("warnings"), list) else []
     suffix = f" with {len(warnings)} warning(s)" if warnings else ""
+    if report.get("quick"):
+        compared = checked - len(report.get("data_not_compared") or [])
+        return (
+            f"Quick check of {checked} backup artifact(s) across {report.get('checked_restore_points')} restore "
+            f"point(s){suffix}: every index is in order, and the storage was given the right data for {compared} of "
+            "them. The data was not read, so whether the storage still holds it intact is not known"
+        )
     return f"Verified {checked} backup artifact(s) across {report.get('checked_restore_points')} restore point(s){suffix}"
 
 
@@ -409,6 +330,7 @@ def _create_verify_session(
     trigger: str | None = None,
     scope: str | None = None,
     run_id: str | None = None,
+    quick: bool = False,
 ) -> dict[str, Any]:
     latest = points[-1] if points else {}
     task = {
@@ -429,6 +351,7 @@ def _create_verify_session(
             "job_name": latest.get("job_name"),
             **({"trigger": trigger} if trigger else {}),
             **({"scope": scope} if scope else {}),
+            **({"quick": True} if quick else {}),
         },
         "result": {"progress": 0},
         "created_at": utc_now(),
@@ -442,7 +365,7 @@ def _create_verify_session(
     session_records._append_task_log(
         task,
         level="info",
-        message=f"Started verification of backup {backup_id}" + (f": {what}, {trigger} run of its job's verify schedule" if what else ""),
+        message=f"Started {'quick check' if quick else 'verification'} of backup {backup_id}" + (f": {what}, {trigger} run of its job's verify schedule" if what else ""),
         component="session",
     )
     persist_task(task)
@@ -462,13 +385,22 @@ def _run_verify_session(
     encryption_key: str | None = None,
     point_ids: set[str] | None = None,
     found_by: str = "backup verify",
+    quick: bool = False,
 ) -> dict[str, Any]:
     with RUNNING_CHECKS.running(task_id):
-        return _verify_in_session(backup_id, task_id, encryption_key=encryption_key, point_ids=point_ids, found_by=found_by)
+        return _verify_in_session(
+            backup_id, task_id, encryption_key=encryption_key, point_ids=point_ids, found_by=found_by, quick=quick
+        )
 
 
 def _verify_in_session(
-    backup_id: str, task_id: str, *, encryption_key: str | None, point_ids: set[str] | None, found_by: str
+    backup_id: str,
+    task_id: str,
+    *,
+    encryption_key: str | None,
+    point_ids: set[str] | None,
+    found_by: str,
+    quick: bool = False,
 ) -> dict[str, Any]:
     try:
         report = verify_backup_chain(
@@ -482,6 +414,7 @@ def _verify_in_session(
             point_ids=point_ids,
             session_id=task_id,
             found_by=found_by,
+            quick=quick,
         )
     except ApiError as exc:
         session_records._update_session_result(
@@ -669,24 +602,28 @@ def _verify_job_chains(job_id: str, run: dict[str, Any]) -> None:
 
 
 def verify_backup_chain_request(
-    backup_id: str, *, wait: bool = True, encryption_key: str | None = None
+    backup_id: str, *, wait: bool = True, encryption_key: str | None = None, quick: bool = False
 ) -> dict[str, Any]:
     points = point_records.grouped_backup_points().get(backup_id)
     if not points:
         raise api_error(404, "backup_not_found", "Backup chain not found", backup_id=backup_id)
+    if quick and not disk_tool_verifies_quickly():
+        raise api_error(
+            409, "disk_tool_too_old", "A quick check needs a newer abr-vmdk-tool, one whose verify takes --quick"
+        )
 
     chain_retention.ensure_points_mounted(points)
-    task = _create_verify_session(backup_id, points)
+    task = _create_verify_session(backup_id, points, quick=quick)
     task_id = str(task["id"])
 
     if wait:
-        report = _run_verify_session(backup_id, task_id, encryption_key=encryption_key)
+        report = _run_verify_session(backup_id, task_id, encryption_key=encryption_key, quick=quick)
         return {**report, "session_id": task_id}
 
     thread = threading.Thread(
         target=_run_verify_session,
         args=(backup_id, task_id),
-        kwargs={"encryption_key": encryption_key},
+        kwargs={"encryption_key": encryption_key, "quick": quick},
         name=f"verify-{task_id}",
         daemon=True,
     )
@@ -717,6 +654,7 @@ def _verify_disk_artifact(
     encryption_key: str = "",
     on_progress: Callable[[int, int], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    quick: bool = False,
 ) -> dict[str, Any]:
     if should_cancel is not None and should_cancel():
         raise ProcessCancelled("cancellation requested")
@@ -753,10 +691,20 @@ def _verify_disk_artifact(
         names = None
     if names is not None and abr_backup_name not in names:
         return {"disk_key": disk_key, "status": "failed", "message": "Backup artifact not found in storage"}
-    if not is_s3_repository(repository) and (found := session_manifests.foreign_files_finding(point, disk, abr_path)):
+    if found := session_manifests.foreign_files_finding(repository, point, disk, abr_path):
         return {"disk_key": disk_key, **found}
 
     try:
+        if quick:
+            not_compared = quick_verify_disk_tool_backup(
+                repository, abr_path, abr_backup_name, encryption_key=encryption_key, timeout=QUICK_VERIFY_TIMEOUT_SECONDS
+            )
+            return {
+                "disk_key": disk_key,
+                "status": "ok",
+                "message": "Index in order" if not_compared else "Index in order, and the storage was given its data",
+                **({"data_not_compared": not_compared} if not_compared else {}),
+            }
         verify_disk_tool_backup(
             repository,
             abr_path,
@@ -873,7 +821,7 @@ def _check_repository_backups(repository_id: str, *, whole_chains: bool) -> dict
                         "damaged": result["status"] == "corrupt",
                     }
                 )
-    corrupt = apply_verify_marks(outcomes, session_id=None, found_by="repo verify")
+    corrupt = verify_marks.apply_verify_marks(outcomes, session_id=None, found_by="repo verify")
 
     status = "failed" if errors else "ok"
     covered = f"{len(checked_points)} restore point(s) across {chain_count} chain(s)"

@@ -48,6 +48,21 @@ def _chain_status(chain: dict[str, Any]) -> str:
     return f"{status}, {', '.join(notes)}"
 
 
+def _print_quick_check(result: dict[str, Any]) -> None:
+    """What a quick check leaves open, so that nobody takes its verdict for that of a verify."""
+    if not result.get("quick"):
+        return
+    skipped = [item for item in result.get("data_not_compared") or [] if isinstance(item, dict)]
+    if skipped:
+        reasons = "; ".join(dict.fromkeys(str(item.get("message") or "") for item in skipped))
+        print(f"The data of {len(skipped)} disk backup(s) was not compared: {reasons}", file=sys.stderr)
+    print(
+        "Quick check: the data was not read, so whether the storage still holds it intact is not known; "
+        "abr backup verify without --quick reads it",
+        file=sys.stderr,
+    )
+
+
 def _print_corruption_marks(marks: object) -> None:
     if not isinstance(marks, dict):
         return
@@ -123,6 +138,10 @@ class BackupCommands:
                 description += (
                     "\n\nVerify follows the check to the end, drawing the same live progress "
                     "bar as `job start --wait`."
+                    "\n\nWith --quick it reads no data: it checks the index of each disk's backup and, on S3 storage "
+                    "that keeps CRC32C checksums, that the storage was given the data the index describes. That does "
+                    "not tell whether the storage still holds the data intact, so it does not replace a verify."
+                    "\n  abr backup verify --id <backup-id> --quick"
                 )
             parser = commands.add_parser(name, help=help_text, description=description, formatter_class=CompactHelpFormatter)
             parser.add_argument("--id", required=True, help="Backup chain ID")
@@ -135,6 +154,11 @@ class BackupCommands:
                         "Decryption key to check against the chain. Overrides the key stored with the job and with "
                         "the restore points; the data checksums are verified either way"
                     ),
+                )
+                parser.add_argument(
+                    "--quick",
+                    action="store_true",
+                    help="Check the indexes and what S3 storage knows of the data, without reading the data",
                 )
             if name == "delete":
                 parser.add_argument(
@@ -313,9 +337,11 @@ class BackupCommands:
             resolve_secret(getattr(args, "encryption_key", None), env_var=ENCRYPTION_KEY_ENV_VAR, prompt="Encryption key")
             or ""
         ).strip()
+        quick = bool(getattr(args, "quick", False))
+        body = {**({"encryption_key": encryption_key} if encryption_key else {}), **({"quick": True} if quick else {})}
         started = deps.context.api_client.post(
             f"api/v1/backups/{args.id}/verify",
-            json={"encryption_key": encryption_key} if encryption_key else None,
+            json=body or None,
             params={"wait": "false"},
             timeout=21600,
         )
@@ -334,6 +360,7 @@ class BackupCommands:
 
         deps.context.print_output(result, [("id", "ID"), ("result", "RESULT"), ("checked_restore_points", "POINTS"), ("checked_artifacts", "ARTIFACTS"), ("warnings", "WARNINGS"), ("errors", "ERRORS")])
         _print_corruption_marks(result.get("corrupt"))
+        _print_quick_check(result)
         if result.get("result") != "valid":
             return INVALID_STATE
         if session is not None and not session_watch_succeeded(session):

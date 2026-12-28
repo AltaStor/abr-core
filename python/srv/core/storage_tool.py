@@ -15,7 +15,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -56,6 +56,17 @@ RETENTION_TILL_OPTION = "--retention-till"
 GROUP_WRITE_OPTION = "--group-write"
 RETENTION_TILL_KEY = "immutability_retention_till"
 SOURCE_NAMES_OPTION = "--source-names"
+
+QUICK_OPTION = "--quick"
+
+INDEX_DIGEST_OPTION = "--index-digest"
+# What stands in that option for a backup whose digest is not recorded
+UNKNOWN_INDEX_DIGEST = "-"
+
+# A disk's manifest entry: the digest the tool reported for the index of its backup, and the restore point whose entry
+# it was recorded in, since a merge or a copy starts from the entries of the points it reads.
+INDEX_DIGEST_KEY = "index_digest"
+INDEX_DIGEST_POINT_KEY = "index_digest_point"
 MANIFEST_BACKUP_NAME = "manifest"
 # Room for the names of some 200,000 sessions in one listing
 LISTING_CAPTURE_BYTES = 64 * 1024 * 1024
@@ -635,6 +646,32 @@ def disk_tool_takes_group_write(tool_path: Path | None = None) -> bool:
     return _disk_tool_help_mentions(tool_path, "list", GROUP_WRITE_OPTION)
 
 
+def disk_tool_takes_index_digests(tool_path: Path | None = None) -> bool:
+    """Whether the tools report the digest of a backup's index and compare it with the one they are given.
+    nbdkit-abr-plugin comes from the same build."""
+    return _disk_tool_help_mentions(tool_path, "restore", INDEX_DIGEST_OPTION)
+
+
+def reported_index_digest(result: dict[str, Any] | None) -> dict[str, Any]:
+    """The fields of a disk's manifest entry for the index digest a tool reported with its backup, copy or empty.
+
+    Both are always there, so that they replace those of an entry the new one starts from. The manifest binds the
+    digest to its restore point when it is written.
+    """
+    digest = str((result or {}).get(INDEX_DIGEST_KEY) or "").strip().lower()
+    known = re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+    return {INDEX_DIGEST_KEY: digest if known else None, INDEX_DIGEST_POINT_KEY: None}
+
+
+def index_digest_args(digests: Iterable[str | None] | None, *, supported: bool) -> list[str]:
+    """--index-digest for the backups a tool reads, in their order. Nothing when none of them has a digest, or when
+    the tool is older than the option."""
+    wanted = [str(digest or "") or UNKNOWN_INDEX_DIGEST for digest in digests or []]
+    if not supported or all(digest == UNKNOWN_INDEX_DIGEST for digest in wanted):
+        return []
+    return [INDEX_DIGEST_OPTION, ",".join(wanted)]
+
+
 def group_may_write(repository: dict[str, Any] | None, folder: str | None = None) -> bool:
     """Whether the disk tool is told to open a folder of a repository although the group may write into it.
     Only the repository's own folder, where its objects are stored, is one: the folders of its backups are read by the
@@ -720,6 +757,7 @@ def copy_disk_tool_chain(
     source_repository: dict[str, Any],
     source_abr_path: str | None,
     source_names: list[str],
+    source_digests: list[str] | None = None,
     destination_repository: dict[str, Any],
     destination_abr_path: str | None,
     backup_name: str,
@@ -747,6 +785,7 @@ def copy_disk_tool_chain(
         *disk_tool_source_storage_args(source_repository, abr_path=source_abr_path),
         "--source-names",
         ",".join(source_names),
+        *index_digest_args(source_digests, supported=disk_tool_takes_index_digests()),
         *chain_read_args(source_repository, supported=disk_tool_reads_with_threads()),
     ]
     if compression_level is not None:
@@ -1196,6 +1235,51 @@ def verify_disk_tool_backup(
             except StorageToolError:
                 pass
         raise
+
+
+def disk_tool_verifies_quickly(tool_path: Path | None = None) -> bool:
+    return _disk_tool_help_mentions(tool_path, "verify", QUICK_OPTION)
+
+
+def quick_verify_disk_tool_backup(
+    repository: dict[str, Any],
+    abr_path: str | None,
+    backup_name: str,
+    *,
+    encryption_key: str = "",
+    timeout: int | None = None,
+) -> str | None:
+    """Check a stored backup without reading its data: the index, and with the checksum an S3 storage took when the
+    data was uploaded, that it was given the data the index describes. That does not tell whether it still holds the
+    data intact.
+
+    Answers None when the data was compared, or why it was not. Raises DiskToolCorruptBackup when the storage holds
+    other data.
+    """
+    command = [
+        "verify",
+        QUICK_OPTION,
+        "--name",
+        backup_name,
+        *(["--key", encryption_key] if encryption_key else []),
+        *disk_tool_storage_args(repository, abr_path=abr_path),
+        "--json",
+    ]
+    try:
+        document = parse_disk_tool_result(run_disk_tool(command, timeout=timeout), command)
+    except StorageToolError as exc:
+        try:
+            document = parse_disk_tool_json(exc.result_stdout)
+        except StorageToolError:
+            raise exc from None
+        if document.get("data_file") != "differs":
+            raise
+        raise DiskToolCorruptBackup(
+            str(document.get("error") or exc), corrupt_ranges=0, data_ranges=0, unread_object=False
+        ) from exc
+    if document.get("data_file") == "matches":
+        return None
+    return str(document.get("reason") or "the storage keeps no checksum of it")
 
 
 def _failed_ranges(message: str) -> list[list[str]]:

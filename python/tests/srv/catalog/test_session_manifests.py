@@ -629,6 +629,7 @@ class ForeignDiskFilesTests(_Repository):
         index = self.second / "scsi0.abri"
         header = index.read_bytes()
         own = hashlib.sha256(header[:4096]).hexdigest()
+        header_alone = session_manifests.RecordedIndex(header=own)
         for first in (bytes(6144), b""):
             with self.subTest(first=len(first)), patch.object(session_manifests.time, "sleep") as sleep:
                 with patch.object(session_manifests, "open", create=True) as opened:
@@ -636,7 +637,7 @@ class ForeignDiskFilesTests(_Repository):
                     self.assertEqual(self.entry(self.second)["index_sha256"], own)
                     sleep.assert_called_once()
                     opened.side_effect = [io.BytesIO(first), io.BytesIO(header)]
-                    self.assertFalse(session_manifests.foreign_disk_files(str(self.second), "scsi0", own))
+                    self.assertFalse(session_manifests.foreign_disk_files(self.repository, str(self.second), "scsi0", header_alone))
 
     def test_a_header_without_the_signature_of_an_index_is_not_recorded(self) -> None:
         for header in (bytes(6144), b"x" * 6144):
@@ -695,8 +696,8 @@ class ForeignDiskFilesTests(_Repository):
 
         self.assertIn("backup verify on ", backup_tree.corrupt_point_message(marked))
         refusal = backup_tree.corrupt_point_message(marked)
-        self.assertIn("found the files of another backup in its place. The backup files of disk Hard disk 1", refusal)
-        self.assertIn("found the files of another backup in its place", restore_start._unavailable_reason(marked))
+        self.assertIn("found a changed index, or the files of another backup, in its place. The backup files of disk Hard disk 1", refusal)
+        self.assertIn("found a changed index, or the files of another backup, in its place", restore_start._unavailable_reason(marked))
         self.assertEqual(BACKUPS["p1"]["status"], "available")
 
         self.swap(kept, self.second)
@@ -726,7 +727,7 @@ class ForeignDiskFilesTests(_Repository):
 
     def test_repo_verify_finds_the_newest_point_holding_another_fulls_files(self) -> None:
         self.swap(self.first, self.second)
-        with self.assertLogs("python.srv.services.engine.chain_verify", "WARNING"):
+        with self.assertLogs("python.srv.services.engine.verify_marks", "WARNING"):
             health = self.chain_verify._check_repository_backups("repo-1", whole_chains=False)
         self.assertEqual(health["status"], "failed")
         self.assertIn("are not the ones restore point p2 wrote", health["errors"][0]["message"])

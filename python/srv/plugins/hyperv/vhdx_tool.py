@@ -34,12 +34,14 @@ from ...core.credential_encryption import decrypt_secret, is_encrypted
 from ...core.share_accounts import hosts_account, missing_hosts_account
 from ...core.storage_tool import (
     APP_ROOT,
+    INDEX_DIGEST_OPTION,
     READ_THREADS_OPTION,
     REPO_ROOT,
     RETENTION_TILL_OPTION,
     chain_read_args,
     disk_tool_storage_args,
     extract_s3_config,
+    index_digest_args,
     is_s3_repository,
 )
 
@@ -184,6 +186,12 @@ def created_disk_layout(provisioning: str, block_size: Any) -> tuple[list[str], 
 def chain_read_invocation(repository: dict[str, Any]) -> list[str]:
     """How the tool reads a chain from the repository, for a tool that takes --read-threads."""
     return chain_read_args(repository, supported=_local_tool_mentions(READ_THREADS_OPTION))
+
+
+def index_digest_invocation(layer: dict[str, Any]) -> list[str]:
+    """The digests of the indexes a run restores from, one backup or a whole chain, for a tool that compares them."""
+    digests = layer.get("index_digests") or [layer.get("index_digest")]
+    return index_digest_args(digests, supported=_local_tool_mentions(INDEX_DIGEST_OPTION))
 
 
 def remote_work_dir() -> str:

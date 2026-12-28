@@ -1041,6 +1041,11 @@ class SessionVerifyDTO(_LenientModel):
     errors: list[Any] = []
     checked_restore_points: DocInt = None
     checked_artifacts: DocInt = None
+    quick: bool | None = Field(default=None, description="true for a quick check, which read no data")
+    data_not_compared: list[Any] | None = Field(
+        default=None,
+        description="Quick check: the disks (point_id, disk_key) whose data was not compared, with the reason in message",
+    )
 
 
 class CatalogCountsDTO(_LenientModel):
@@ -1785,6 +1790,14 @@ class StartRestoreNetworkMapping(_LenientModel):
 
 class VerifyBackupRequest(_LenientModel):
     encryption_key: LaxStr | None = None
+    quick: bool | None = Field(
+        default=None,
+        description=(
+            "Check without reading the data: each backup's index, and on S3 storage that keeps CRC32C checksums, that "
+            "it was given the data the index describes. It does not tell whether the storage still holds the data "
+            "intact, and clears no corrupt mark. 409 disk_tool_too_old when the server's disk tool cannot do it"
+        ),
+    )
 
 
 class AddEncryptionKeysRequest(_LenientModel):
@@ -2667,6 +2680,11 @@ class BackupVerifyResult(_LenientModel):
     checked_artifacts: DocInt = None
     warnings: DocArray = None
     errors: DocArray = None
+    quick: bool | None = Field(default=None, description="true for a quick check, which read no data")
+    data_not_compared: list[Any] | None = Field(
+        default=None,
+        description="Quick check: the disks (point_id, disk_key) whose data was not compared, with the reason in message",
+    )
 
 
 

@@ -65,6 +65,7 @@ from ...core.storage_tool import (
     is_s3_repository,
     list_disk_tool_backups,
     make_durable,
+    reported_index_digest,
     run_disk_tool_json,
     safe_path_component,
 )
@@ -1013,6 +1014,7 @@ def disk_outputs(
                 "repository_id": str(repository.get("id") or ""),
                 "abr_path": abr_path,
                 "abr_backup_name": str(entry.get("name") or backup_name(disk["drive"])),
+                **reported_index_digest(tool),
             }
         )
     return outputs
@@ -2248,6 +2250,7 @@ def _unchanged_session(
                 "logical_bytes": 0,
                 "stored_bytes": stored,
                 "compression_ratio": None,
+                **reported_index_digest(outcome),
             }
         )
         emit(

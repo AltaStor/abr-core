@@ -270,7 +270,7 @@ def _unavailable_reason(point: dict[str, Any]) -> str:
     if status == POINT_CORRUPT:
         found = f"{corruption.get('found_by') or 'verification'} on {corruption.get('found_at')}" if corruption.get("found_at") else "verification"
         if corruption.get("foreign_files"):
-            return f"{found} found the files of another backup in its place"
+            return f"{found} found a changed index, or the files of another backup, in its place"
         return f"{found} found its data damaged"
     if status == POINT_CHAIN_BROKEN and not point.get("missing_ancestor_id"):
         return "it is an incremental whose full backup is not in the repository"

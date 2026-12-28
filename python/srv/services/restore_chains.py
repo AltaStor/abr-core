@@ -27,7 +27,9 @@ from typing import Any, Mapping
 from python.srv.core.mongo_db_wrapper import BACKUPS, catalog_records
 from python.srv.core.storage_tool import (
     chain_source_names,
+    disk_tool_takes_index_digests,
     extract_s3_config,
+    index_digest_args,
     is_file_repository,
     is_s3_repository,
     s3_chain_read_settings,
@@ -49,12 +51,13 @@ class RestoreChainError(RuntimeError):
 @dataclass(frozen=True)
 class ChainLayer:
     """One backup of a disk's chain: the session folder that holds it, a folder of this server or a prefix in the
-    bucket, and its name there."""
+    bucket, its name there, and the digest of its index when the point's manifest records one."""
 
     point_id: str
     folder: str
     name: str
     store_mode: str
+    index_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -218,7 +221,13 @@ def _layer(
         folder = session_data_folder(dict(manifest), manifest_path, folder)
     elif not manifest_path:
         folder = session_manifests.relocated_disk_folder(dict(manifest), dict(point), folder, dict(repository))
-    return ChainLayer(point_id=point_id, folder=folder, name=backup_name, store_mode=store_mode)
+    return ChainLayer(
+        point_id=point_id,
+        folder=folder,
+        name=backup_name,
+        store_mode=store_mode,
+        index_digest=session_manifests.recorded_index_digest(dict(manifest), dict(entry)),
+    )
 
 
 def disk_chains(point: dict[str, Any], repository: Mapping[str, Any], *, manifest_path: str = "") -> list[DiskChain]:
@@ -328,6 +337,7 @@ def plugin_arguments(
     if key:
         secrets = {**secrets, "key": key}
 
+    compares_digests = disk_tool_takes_index_digests()
     arguments: list[PluginArguments] = []
     for chain in chains:
         folder, names = chain.source()
@@ -341,5 +351,8 @@ def plugin_arguments(
                 f"{', '.join(sorted({layer.folder for layer in chain.layers}))}, and the plugin reads a chain from one"
             )
         parameters.append(_chain_parameter(chain, names))
+        digests = index_digest_args([layer.index_digest for layer in chain.layers], supported=compares_digests)
+        if digests:
+            parameters.append(f"index-digest={digests[1]}")
         arguments.append(PluginArguments(parameters=tuple(parameters), secrets=dict(secrets)))
     return arguments

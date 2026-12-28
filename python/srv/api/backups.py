@@ -109,6 +109,7 @@ def verify_backup(
         backup_id,
         wait=wait,
         encryption_key=str(body.get("encryption_key") or "").strip() or None,
+        quick=bool(body.get("quick")),
     )
 
 

@@ -180,6 +180,7 @@ def disk_chain(
             "store_mode": str(entry.get("store_mode") or ""),
             "logical_bytes": entry.get("logical_bytes"),
             "stored_bytes": entry.get("stored_bytes"),
+            "index_digest": session_manifests.recorded_index_digest(manifest, entry),
         }
         layers = [layer] if starts_disk_chain(entry) else [*layers, layer]
     if not layers or not starts_disk_chain({"store_mode": layers[0]["store_mode"]}):
@@ -207,6 +208,12 @@ def qualified_chains(chains: dict[str, list[dict[str, Any]]]) -> tuple[str, dict
         result[drive] = qualified[position : position + len(layers)]
         position += len(layers)
     return common, result
+
+
+def chain_digests(chains: dict[str, list[dict[str, Any]]]) -> dict[str, list[str | None]]:
+    """The digests of the indexes of each disk's chain for the run file, for the disks that have any recorded."""
+    recorded = {drive: [layer.get("index_digest") or None for layer in layers] for drive, layers in chains.items()}
+    return {drive: digests for drive, digests in recorded.items() if any(digests)}
 
 
 # ---- the guest configuration ---------------------------------------------------------------------------------------
@@ -371,6 +378,7 @@ def build_run_file(
     secrets: dict[str, str],
     disks: list[dict[str, Any]],
     chains: dict[str, list[str]],
+    digests: dict[str, list[str | None]] | None = None,
     now: datetime,
 ) -> dict[str, Any]:
     stamp = "%Y-%m-%dT%H:%M:%SZ"
@@ -389,7 +397,11 @@ def build_run_file(
         "firewall_config": firewall_config or None,
         "repository": restore_repository(repository),
         "disks": {
-            drive_device(disk["drive"]): {"size": int(disk["capacity_bytes"]), "chain": chains[disk["drive"]]}
+            drive_device(disk["drive"]): {
+                "size": int(disk["capacity_bytes"]),
+                "chain": chains[disk["drive"]],
+                **({"index_digests": digests[disk["drive"]]} if disk["drive"] in (digests or {}) else {}),
+            }
             for disk in disks
         },
         "secrets": {key: value for key, value in secrets.items() if value},
@@ -1388,6 +1400,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                             secrets=secrets,
                             disks=disks,
                             chains=qualified,
+                            digests=chain_digests(chains),
                             now=datetime.now(timezone.utc),
                         )
                         # The secrets stay out of the run file: the node helper keeps them for the task of this target

@@ -31,6 +31,7 @@ from .vcenter_restore import (
     _build_abr_restore_command,
     _redact_restore_command,
     _run_restore_layer,
+    layer_digests,
 )
 
 PLATFORM = "vsphere"
@@ -330,6 +331,7 @@ def write_increments(
             encryption_key=encryption_key,
             force=True,
             source_names=layer.get("source_names"),
+            index_digests=layer_digests(layer),
         )
         completed = _run_restore_layer(
             command,

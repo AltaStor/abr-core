@@ -39,6 +39,7 @@ from python.srv.core.storage_tool import (
     is_abr_repository,
     is_s3_repository,
     make_durable,
+    reported_index_digest,
     s3_block_generation_days,
 )
 from python.srv.core.subprocess_util import ProcessCancelled
@@ -673,6 +674,7 @@ def _disk_entry(merge: dict[str, Any], result: dict[str, Any], **extra: Any) -> 
                 "" if merge.get("starts_full") else str(first.get("previous_change_id") or "").strip()
             ),
             "utility_change_id": "",
+            **reported_index_digest(result),
         }
     )
     entry.update(extra)
@@ -819,6 +821,7 @@ def _copy_once(
                     source_repository=source_repository,
                     source_abr_path=merge["source_path"],
                     source_names=merge["source_names"],
+                    source_digests=merge.get("source_digests"),
                     destination_repository=repository,
                     destination_abr_path=destination_path,
                     backup_name=backup_name,
