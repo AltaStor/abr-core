@@ -34,7 +34,12 @@ from python.srv.core.tls_bootstrap import _dev_tls_dir
 from python.srv.core.utils import utc_now
 from python.srv.services import session_lock
 from python.srv.services.api_errors import ApiError, api_error
-from python.srv.services.engine import common, job_records, point_records
+from python.srv.services.engine import (
+    common,
+    job_records,
+    point_records,
+    repository_storage,
+)
 from python.srv.services.engine.common import MAX_LONG_TEXT_LENGTH, MAX_TEXT_LENGTH
 from python.srv.services.engine.constants import (
     BACKUP_READER_FOLDER_MODE,
@@ -46,6 +51,7 @@ from python.srv.services.engine.constants import (
 from python.srv.services.share_mount import (
     SMB_FILESYSTEMS,
     mount_holding,
+    mount_id,
     read_mounts,
     unmounted_share_message,
 )
@@ -149,8 +155,61 @@ def _jobs_referencing_repository_id(repository_id: str, jobs: list[dict[str, Any
     return linked_jobs
 
 
+def start_folder_reading(record: dict[str, Any]) -> repository_storage.StorageReading | None:
+    path_value = str(record.get("path") or "").strip()
+    if not path_value or str(record.get("type") or "").strip().lower() == "s3":
+        return None
+    return repository_storage.start_reading(
+        "folder", str(record.get("id") or ""), path_value, mount_id(path_value), lambda: _read_folder(record, path_value)
+    )
+
+
+def _read_folder(record: dict[str, Any], path_value: str) -> tuple[dict[str, Any], list[str]]:
+    found: dict[str, Any] = {}
+    warnings: list[str] = []
+    if is_file_repository(record):
+        permissions = _local_path_permissions(Path(path_value))
+        found["permissions"] = permissions
+        warnings.extend(
+            _local_repository_permission_warnings(
+                Path(path_value), permissions, group_write=group_may_write(record), read_only=added_read_only(record)
+            )
+        )
+
+    try:
+        usage = shutil.disk_usage(path_value)
+        found.update(
+            {
+                "capacity_bytes": int(usage.total),
+                "used_bytes": int(usage.used),
+                "free_bytes": int(usage.free),
+                "available": True,
+                "volume_id": str(os.stat(path_value).st_dev),
+            }
+        )
+    except OSError as exc:
+        found["error"] = str(exc)
+    unmounted = unmounted_share_message(record)
+    if unmounted:
+        found.update(
+            {
+                "available": False,
+                "error": unmounted,
+                "capacity_bytes": None,
+                "used_bytes": None,
+                "free_bytes": None,
+                "volume_id": None,
+            }
+        )
+    return found, warnings
+
+
 def normalize_repository_record(
-    record: dict[str, Any], *, use: dict[str, dict[str, int]] | None = None, jobs: list[dict[str, Any]] | None = None
+    record: dict[str, Any],
+    *,
+    use: dict[str, dict[str, int]] | None = None,
+    jobs: list[dict[str, Any]] | None = None,
+    folder: repository_storage.StorageReading | None = None,
 ) -> dict[str, Any]:
     """A stored repository with its storage, its use and the jobs that name it.
 
@@ -230,43 +289,15 @@ def normalize_repository_record(
         storage["available"] = True
         storage["used_bytes"] = catalog["used_bytes"]
     else:
-        path_value = str(item.get("path") or "").strip()
-        if path_value and is_file_repository(item):
-            permissions = _local_path_permissions(Path(path_value))
-            storage["permissions"] = permissions
-            warnings.extend(
-                _local_repository_permission_warnings(
-                    Path(path_value), permissions, group_write=group_may_write(item), read_only=added_read_only(item)
-                )
-            )
-        if path_value:
-            try:
-                usage = shutil.disk_usage(path_value)
-                storage.update(
-                    {
-                        "capacity_bytes": int(usage.total),
-                        "used_bytes": int(usage.used),
-                        "free_bytes": int(usage.free),
-                        "available": True,
-                        "volume_id": str(os.stat(path_value).st_dev),
-                    }
-                )
-            except OSError as exc:
-                storage["error"] = str(exc)
-            unmounted = unmounted_share_message(item)
-            if unmounted:
-                storage.update(
-                    {
-                        "available": False,
-                        "error": unmounted,
-                        "capacity_bytes": None,
-                        "used_bytes": None,
-                        "free_bytes": None,
-                        "volume_id": None,
-                    }
-                )
-        else:
+        folder = folder or start_folder_reading(record)
+        if folder is None:
             storage["error"] = "Repository path is empty"
+        else:
+            try:
+                found, warnings = folder.result()
+                storage.update(found)
+            except repository_storage.StorageNotAnswering as exc:
+                storage["error"] = str(exc)
         if not storage["available"]:
             item["status"] = "unavailable"
             item["health"] = "unavailable"
@@ -730,7 +761,8 @@ def _share_folder_mode_problem(path: Path) -> str | None:
 def list_repository_records() -> list[dict[str, Any]]:
     use = point_records.catalog_use_by_repository()
     jobs = job_records.normalized_job_records()
-    items = [normalize_repository_record(item, use=use, jobs=jobs) for item in catalog_records(REPOSITORIES)]
+    folders = [(record, start_folder_reading(record)) for record in catalog_records(REPOSITORIES)]
+    items = [normalize_repository_record(record, use=use, jobs=jobs, folder=folder) for record, folder in folders]
     items.sort(key=lambda entry: (str(entry.get("name") or "").lower(), str(entry.get("id") or "")))
     return items
 

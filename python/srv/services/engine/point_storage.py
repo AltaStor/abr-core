@@ -23,8 +23,8 @@ from python.srv.core.storage_tool import (
 )
 from python.srv.services import repository_disk
 from python.srv.services.api_errors import api_error
-from python.srv.services.engine import common, repository_records
-from python.srv.services.share_mount import mount_if_managed, unmounted_share_message
+from python.srv.services.engine import common, repository_records, repository_storage
+from python.srv.services.share_mount import mount_id, mount_if_managed, unmounted_share_message
 
 LOGGER = logging.getLogger(__name__)
 DATA_FILE_ENDING = ".abrd"
@@ -89,6 +89,24 @@ def _repository_storage_roots(repository: dict[str, Any] | None) -> list[Path]:
     return roots
 
 
+def _start_resolving(repository: dict[str, Any]) -> repository_storage.StorageReading | None:
+    path = repository.get("path")
+    if not isinstance(path, str) or not path or str(repository.get("type") or "").strip().lower() == "s3":
+        return None
+    return repository_storage.start_reading(
+        "root", str(repository.get("id") or ""), path, mount_id(path), lambda: _repository_storage_roots(repository)
+    )
+
+
+def _roots_or_path(repository: dict[str, Any], resolving: repository_storage.StorageReading | None) -> list[Path]:
+    if resolving is None:
+        return []
+    try:
+        return resolving.result()
+    except repository_storage.StorageNotAnswering:
+        return [Path(os.path.abspath(Path(repository["path"]).expanduser()))]
+
+
 def _nfs_export(repository_type: str, path: str) -> tuple[str, tuple[str, ...]] | None:
     if str(repository_type or "").strip().lower() != "nfs":
         return None
@@ -110,6 +128,7 @@ def _find_overlapping_repository(
         except OSError:
             return None
 
+    resolving = {} if export else {repo_id: _start_resolving(repo) for repo_id, repo in catalog_entries(REPOSITORIES)}
     for repo_id, repo in catalog_entries(REPOSITORIES):
         if repo_id == exclude_id or str(repo.get("type") or "").strip().lower() == "s3":
             continue
@@ -122,7 +141,7 @@ def _find_overlapping_repository(
                     return repo
             continue
 
-        for root in _repository_storage_roots(repo):
+        for root in _roots_or_path(repo, resolving.get(repo_id)):
             if candidate == root or root in candidate.parents or candidate in root.parents:
                 return repo
     return None
@@ -182,8 +201,9 @@ def _resolve_owning_repository_id(path: Path) -> str | None:
     best_id: str | None = None
     best_depth = -1
 
-    for repo_id, repo in catalog_entries(REPOSITORIES):
-        for root in _repository_storage_roots(repo):
+    entries = [(repo_id, repo, _start_resolving(repo)) for repo_id, repo in catalog_entries(REPOSITORIES)]
+    for repo_id, repo, resolving in entries:
+        for root in _roots_or_path(repo, resolving):
             if path == root or root in path.parents:
                 depth = len(root.parts)
 

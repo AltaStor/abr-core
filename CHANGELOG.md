@@ -48,6 +48,10 @@ All notable changes to this project are documented in this file.
 - `abr repo add` and `repo edit` with `--create-bucket` say when the access key may not create the bucket and give the
   storage's reason, such as "not entitled" of Backblaze B2. They said that the bucket does not exist and advised to pass
   `--create-bucket`, which was passed.
+- A repository whose storage does not answer, as on an NFS server that is down, no longer stops `abr repo list` and
+  `repo info` for every repository, nor the whole API after about 40 such requests. It is shown as unavailable after at
+  most 10 seconds, with the reason in `repo info`, and the other repositories are listed and used as usual, also when a
+  repository is added, a backup chain is deleted or the inventory backups are listed.
 
 ## v26.12 (2026-12-25)
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import difflib
 import json
+import os
 import shutil
 import tempfile
 import threading
@@ -34,9 +35,11 @@ from python.srv.core.storage_tool import (
     StorageToolError,
     inventory_backup_folder,
     is_abr_repository,
+    is_s3_repository,
     load_metadata_to_file,
 )
 from python.srv.services.api_errors import ApiError, api_error
+from python.srv.services.share_mount import mount_id
 
 from . import envelope as envelopes
 from . import sealing, service, store
@@ -235,17 +238,34 @@ def describe(repository: dict[str, Any], name: str, *, details: bool = True, str
     return item
 
 
+def _start_opening(repository: dict[str, Any]) -> Any:
+    from python.srv.services.engine import repository_storage
+
+    path = str(repository.get("path") or "")
+    if not path or is_s3_repository(repository):
+        return None
+    folder = Path(inventory_backup_folder(repository))
+    return repository_storage.start_reading(
+        "inventory-backups", str(repository.get("id") or ""), path, mount_id(path), lambda: (os.statvfs(path), folder.is_dir())
+    )
+
+
 def list_backups(payload: dict[str, Any]) -> dict[str, Any]:
     """The inventory backups in the repositories, newest first, with the outcome of listing each repository."""
+    from python.srv.services.engine import repository_storage
+
     inventory_id = _inventory_filter(payload)
     details = payload.get("details") is not False
     items: list[dict[str, Any]] = []
     repositories: list[dict[str, Any]] = []
-    for repository in _repositories(payload):
+    chosen = [(repository, _start_opening(repository)) for repository in _repositories(payload)]
+    for repository, folder in chosen:
         entry = {"id": str(repository.get("id") or ""), "name": repository.get("name")}
         try:
+            if folder is not None:
+                folder.wait()
             names = store.stored_names(repository, inventory_id)
-        except StorageToolError as exc:
+        except (StorageToolError, repository_storage.StorageNotAnswering) as exc:
             repositories.append({**entry, "status": "unavailable", "error": str(exc)})
             continue
         repositories.append({**entry, "status": "ok", "backups": len(names)})
