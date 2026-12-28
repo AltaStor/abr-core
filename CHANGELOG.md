@@ -6,6 +6,14 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- vSphere: a backup whose vCenter took a request and never answered it, as after a crash of vCenter or with a hung
+  service, stayed running without an end. A stop did not end it, and the other vSphere backups waited in the queue
+  until the server was restarted. A request now fails after `BACKUPSERVER_VSPHERE_ANSWER_SECONDS` (5 minutes) without an
+  answer, also while the server signs in, and the session names vCenter as the cause. After such a failure, and on a
+  stop request, a request waits for at most 30 s, so the session ends soon. The same limits hold for restores, replica
+  updates and inventory scans, and for an ESXi host.
+- vSphere: a backup that lost its connection to vCenter while the snapshot was created forgot that snapshot, so it could
+  stay on the VM. The backup now removes it, or the next backup of the VM does.
 - Hyper-V: a backup into an SMB repository can be restored when a repository rescan, or anything else that lists the
   repository, ran while it was written. The server read the finished index as zeros, recorded a wrong fingerprint of
   it, and refused the good restore point and its incrementals as the files of another backup. Points already affected

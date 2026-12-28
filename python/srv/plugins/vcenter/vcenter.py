@@ -12,7 +12,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, TypeVar
+from typing import Any, Callable, Dict, Iterator, List, NoReturn, Optional, TypeVar
 from xml.sax.saxutils import escape
 
 from pyVim.connect import Disconnect, SmartConnect
@@ -20,6 +20,7 @@ from pyVmomi import vim, vmodl
 from ...core.credential_encryption import StoredCredentialUnreadable, is_encrypted, unreadable_credential_message
 from ...core.server_defaults import env_int
 from ..hypervisor import Hypervisor, QuiesceFailedError, guest_ip_address
+from .host_silence import HostSilence
 from .vcenter_disk_types import (
     VddkDiskType,
     classify_vmware_disk_eager_zeroed,
@@ -57,6 +58,7 @@ ACCESS_LOCK_METHOD = "RelocateVM_Task"
 ACCESS_LOCK_SOURCE = "abr-vmdk-tool"
 CONSOLIDATION_RETRY_SECONDS = 5
 TASK_POLL_SECONDS = 2
+ANSWER_POLL_SECONDS = 1
 STOPPED_TASK_GRACE_SECONDS = 20
 
 
@@ -72,6 +74,10 @@ def _unanswered_seconds() -> int:
     return env_int("BACKUPSERVER_VSPHERE_UNANSWERED_SECONDS")
 
 
+def _answer_seconds() -> int:
+    return env_int("BACKUPSERVER_VSPHERE_ANSWER_SECONDS")
+
+
 def disk_task_seconds() -> int:
     """How long vCenter may take for a task that moves or erases disk data, which grows with the disks."""
     return env_int("BACKUPSERVER_VSPHERE_DISK_TASK_SECONDS")
@@ -85,34 +91,41 @@ def _task_name(task: Any) -> str:
     return str(getattr(task.info, "descriptionId", None) or getattr(task.info, "name", None) or "without a name")
 
 
-def _give_up_when_unanswered(sock: Any, seconds: float) -> None:
-    sock.settimeout(None)
-    option = getattr(socket, "TCP_USER_TIMEOUT", None)
-    if option is not None:
-        sock.setsockopt(socket.IPPROTO_TCP, option, int(seconds * 1000))
+def _answer_bound_socket(node: "VCenterNode") -> type[ssl.SSLSocket]:
+    """The TLS connections of a node, on which no wait for the host is endless.
 
+    The limits are on the connection because pyVmomi has none for the first request of a sign-in.
+    """
 
-def _bounded_scheme(scheme: type, connect_seconds: float, unanswered_seconds: float) -> type:
-    class BoundedConnection(scheme):
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            kwargs["timeout"] = connect_seconds
-            super().__init__(*args, **kwargs)
+    class AnswerBoundSocket(ssl.SSLSocket):
+        def do_handshake(self, block: bool = False) -> None:
+            option = getattr(socket, "TCP_USER_TIMEOUT", None)
+            if option is not None:
+                self.setsockopt(socket.IPPROTO_TCP, option, int(_unanswered_seconds() * 1000))
+            limit = _connect_seconds()
+            self.settimeout(limit)
+            try:
+                super().do_handshake(block)
+            except TimeoutError as exc:
+                node.give_up_request(limit, exc)
+            self.settimeout(None)
 
-        def connect(self) -> None:
-            super().connect()
-            _give_up_when_unanswered(self.sock, unanswered_seconds)
+        def recv_into(self, buffer: Any, nbytes: int | None = None, flags: int = 0) -> int:
+            asked = time.monotonic()
+            while True:
+                self.settimeout(ANSWER_POLL_SECONDS)
+                try:
+                    received = super().recv_into(buffer, nbytes, flags)
+                except TimeoutError as exc:
+                    if exc.errno is not None:
+                        # The kernel closed the connection: what was sent on it stayed unacknowledged
+                        node.give_up_request(_unanswered_seconds(), exc)
+                    node.check_unanswered(time.monotonic() - asked)
+                else:
+                    self.settimeout(None)
+                    return received
 
-    return BoundedConnection
-
-
-def _bound_waits(stub: Any, connect_seconds: float, unanswered_seconds: float) -> None:
-    if not isinstance(getattr(stub, "scheme", None), type):
-        return
-    for connection, _used in list(getattr(stub, "pool", None) or []):
-        if getattr(connection, "sock", None) is not None:
-            _give_up_when_unanswered(connection.sock, unanswered_seconds)
-    stub.schemeArgs.pop("timeout", None)
-    stub.scheme = _bounded_scheme(stub.scheme, connect_seconds, unanswered_seconds)
+    return AnswerBoundSocket
 
 
 def _thumbprint_of(certificate: bytes | None) -> str:
@@ -567,6 +580,9 @@ class VCenterNode(Hypervisor):
         password: str,
         port: int = 443,
         verify_ssl: bool = False,
+        *,
+        stop_check: Callable[[], None] | None = None,
+        silence: HostSilence | None = None,
     ) -> None:
         self.host = host
         self.user = user
@@ -577,8 +593,9 @@ class VCenterNode(Hypervisor):
         # Guards the connection itself (re-login / reconnect), so the keepalive
         # thread below can never swap self.si out from under a caller.
         self._session_lock = threading.RLock()
-        # Asked while this node waits for a vCenter task; it raises when the session was told to stop
-        self.stop_check: Callable[[], None] | None = None
+        # Asked while this node waits for an answer or a task of vCenter; it raises when the session was told to stop
+        self.stop_check = stop_check
+        self.silence = silence or HostSilence()
         self._thumbprint = ""
         self._carried_alarms: dict[str, list[Any]] = {}
         # The VM this session means by a name, as (name, MoRef)
@@ -646,6 +663,30 @@ class VCenterNode(Hypervisor):
     def _list_vms(self) -> List[Any]:
         return [vm for vm, _name in self._list_named_vms()]
 
+    def give_up_request(self, limit: float, cause: Exception | None = None) -> NoReturn:
+        """Fails a request whose answer is lost: as a stop when the session was told to stop, else naming the host."""
+        self.silence.noted = True
+        if self.stop_check is not None:
+            self.stop_check()
+        raise TimeoutError(f"{self.host}:{self.port} did not answer within {limit:g}s") from cause
+
+    def check_unanswered(self, waited: float) -> None:
+        """Gives up a request that has waited too long. A stop request and an earlier lost answer shorten the wait."""
+        limit = _answer_seconds()
+        if self.silence.noted or self._told_to_stop():
+            limit = min(limit, _unanswered_seconds())
+        if waited >= limit:
+            self.give_up_request(limit)
+
+    def _told_to_stop(self) -> bool:
+        if self.stop_check is None:
+            return False
+        try:
+            self.stop_check()
+        except Exception:
+            return True
+        return False
+
     def connect(self) -> None:
         if is_encrypted(self.password):
             raise StoredCredentialUnreadable(unreadable_credential_message(f"for vCenter {self.host}"))
@@ -654,15 +695,26 @@ class VCenterNode(Hypervisor):
         try:
             socket.create_connection((self.host, int(self.port)), timeout=connect_seconds).close()
         except TimeoutError as exc:
-            raise TimeoutError(f"{self.host}:{self.port} did not answer within {connect_seconds}s") from exc
-        si = SmartConnect(host=self.host, port=self.port, user=self.user, pwd=self.password, sslContext=context)
+            self.give_up_request(connect_seconds, exc)
         try:
-            self._thumbprint = _session_thumbprint(si._stub)
-            _bound_waits(si._stub, connect_seconds, _unanswered_seconds())
-        except Exception:
-            Disconnect(si)
+            si = SmartConnect(
+                host=self.host,
+                port=self.port,
+                user=self.user,
+                pwd=self.password,
+                sslContext=context,
+                httpConnectionTimeout=connect_seconds,
+            )
+        except vim.fault.HostConnectFault as exc:
+            # pyVmomi wraps what ended the second request of a sign-in in a fault of its own
+            if self.stop_check is not None:
+                self.stop_check()
+            if isinstance(exc.__context__, TimeoutError):
+                raise exc.__context__ from None
             raise
+        self._thumbprint = _session_thumbprint(si._stub)
         self.si = si
+        self.silence.noted = False
         logger.info("Connected to vCenter: %s:%s", self.host, self.port)
 
     def disconnect(self) -> None:
@@ -713,6 +765,7 @@ class VCenterNode(Hypervisor):
                 self.si.CurrentTime()
             except vim.fault.NotAuthenticated:
                 self.reauthenticate()
+            self.silence.noted = False
 
     @contextmanager
     def session_keepalive(self, interval_seconds: float | None = None) -> Iterator[None]:
@@ -786,7 +839,9 @@ class VCenterNode(Hypervisor):
         return self._thumbprint
 
     def _ssl_context(self) -> ssl.SSLContext:
-        return ssl.create_default_context() if self.verify_ssl else ssl._create_unverified_context()
+        context = ssl.create_default_context() if self.verify_ssl else ssl._create_unverified_context()
+        context.sslsocket_class = _answer_bound_socket(self)
+        return context
 
     def _presented_certificate(self) -> bytes | None:
         """Reads the certificate on a connection of its own, checked as the session's is."""

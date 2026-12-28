@@ -1256,7 +1256,11 @@ def run_vcenter_restore(
             target_datastore_name=target_datastore_name,
         )
 
-        with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl) as node, node.session_keepalive():
+        with VCenterNode(
+            host, username, password, port=port, verify_ssl=verify_ssl, stop_check=stop_check_for(task_id)
+        ) as node, node.session_keepalive():
+            # From the sign-in to the creation of the VM a stop request ends no wait, see below
+            node.stop_check = None
             service_type = node.get_service_type()
             is_virtual_center = service_type == "VirtualCenter"
             original: dict[str, Any] = {}
@@ -1923,7 +1927,10 @@ def run_vcenter_restore(
         restore_target=restored_datastore_path,
     )
 
-    with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl) as node, node.session_keepalive():
+    stop_check = stop_check_for(str(task.get("id") or ""))
+    with VCenterNode(
+        host, username, password, port=port, verify_ssl=verify_ssl, stop_check=stop_check
+    ) as node, node.session_keepalive():
         disk_start_time = time.time()
         service_type = node.get_service_type()
         is_virtual_center = service_type == "VirtualCenter"
@@ -1933,7 +1940,6 @@ def run_vcenter_restore(
             raise VCenterBackupError(str(exc)) from exc
         vm = node._get_vm(vm_name)
         vm_host_name = str(getattr(getattr(getattr(vm, "runtime", None), "host", None), "name", "") or "")
-        node.stop_check = stop_check_for(str(task.get("id") or ""))
         thumbprint = node.get_thumbprint()
         logger.debug("Found VM %s with MoRef %s", vm_name, vm_moref)
 

@@ -12,6 +12,7 @@ import signal
 import time
 import subprocess
 from datetime import datetime, timezone
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Callable
 
@@ -24,6 +25,7 @@ from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...services import session_lock, session_manifests
 from ...services.share_mount import ensure_share_mounted
 from .host_cluster import EsxHostClusterUnknownError, direct_host_cluster
+from .host_silence import HostSilence
 from .disk_transport import (
     SOAP,
     VDDK,
@@ -1382,13 +1384,14 @@ def _vm_changes_during_backup(
     vm_name: str,
     vm_moref: str,
     since: Any,
+    silence: HostSilence | None = None,
 ) -> tuple[list[tuple[str, str, Any]], str]:
     if since is None:
         return [], "in vCenter"
     from .vcenter import VCenterNode
 
     try:
-        with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl) as node:
+        with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl, silence=silence) as node:
             place = f"on ESXi host {host}" if node.get_service_type() == "HostAgent" else "in vCenter"
             return node.vm_changes_since(vm_name, vm_moref or None, since), place
     except Exception:
@@ -2022,6 +2025,7 @@ def run_vcenter_backup(
     watch_since: Any = None
     watch_moref = ""
     session_moref = ""
+    silence = HostSilence()
 
     try:
         # The data mover carries the disk over its own VDDK connection, so this
@@ -2029,8 +2033,9 @@ def run_vcenter_backup(
         # session timeout on a large VM, which is what left snapshot removal
         # below failing with "The session is not authenticated". Keep it warm
         # for as long as we hold the node.
-        with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl) as node, node.session_keepalive():
-            node.stop_check = stop_check_for(task_id)
+        with VCenterNode(
+            host, username, password, port=port, verify_ssl=verify_ssl, stop_check=stop_check_for(task_id), silence=silence
+        ) as node, node.session_keepalive():
             service_type = node.get_service_type()
             is_virtual_center = service_type == "VirtualCenter"
             if vsphere_transport == SOAP and not is_virtual_center and not query_changed_areas_only:
@@ -2115,8 +2120,9 @@ def run_vcenter_backup(
                 snapshot_name, snapshot_consistency = _take_backup_snapshot(
                     node, task, vm_name, progress_callback, planned_snapshot
                 )
-            except TaskStopRequested:
-                # vCenter may still be making the snapshot: the cleanup waits for it and removes it
+            except (TaskStopRequested, OSError, HTTPException):
+                # The session was stopped or lost its connection, and vCenter may still be making the snapshot: the
+                # cleanup waits for it and removes it
                 snapshot_name, snapshot_unfinished = planned_snapshot, True
                 raise
             except Exception:
@@ -3624,7 +3630,7 @@ def run_vcenter_backup(
                 logger.debug("Could not announce the cleanup of task %s", task.get("id"), exc_info=True)
         _discard_task_backups(repository, repository_abr_path, written_backup_names, task_root, destination_root)
         changes, place = _vm_changes_during_backup(
-            host, username, password, port, verify_ssl, vm_name, watch_moref, watch_since
+            host, username, password, port, verify_ssl, vm_name, watch_moref, watch_since, silence
         )
         if changes:
             raise VCenterBackupError(_vm_changes_message(vm_name, changes, exc, place)) from exc
@@ -3642,7 +3648,7 @@ def run_vcenter_backup(
                     )
                 except TaskStopRequested:
                     pass
-                with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl) as node:
+                with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl, silence=silence) as node:
                     node.use_vm(vm_name, **{**vm_identity, "moref": session_moref})
                     if snapshot_unfinished:
                         node.wait_for_snapshot_creation(vm_name)
@@ -3675,7 +3681,7 @@ def run_vcenter_backup(
                     pass
         if access_lock_moref:
             try:
-                with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl) as node:
+                with VCenterNode(host, username, password, port=port, verify_ssl=verify_ssl, silence=silence) as node:
                     _release_access_lock(node, task, progress_callback, vm_name, access_lock_moref, _endpoint_name(service_type))
             except Exception as exc:
                 _access_lock_not_released(task, progress_callback, vm_name, access_lock_moref, exc, _endpoint_name(service_type))

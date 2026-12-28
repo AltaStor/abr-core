@@ -14,7 +14,7 @@ import subprocess
 import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
-from typing import ClassVar
+from typing import Callable, ClassVar
 
 try:
     from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, RESOURCES_BY_HV, TASKS
@@ -144,12 +144,16 @@ class FakeVCenterNode:
         password: str,
         port: int = 443,
         verify_ssl: bool = False,
+        stop_check: Callable[[], None] | None = None,
+        silence: object | None = None,
     ) -> None:
         self.host = host
         self.user = user
         self.password = password
         self.port = port
         self.verify_ssl = verify_ssl
+        self.stop_check = stop_check
+        self.silence = silence
 
     def __enter__(self) -> "FakeVCenterNode":
         return self
@@ -1943,6 +1947,65 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(result["status"], "stopped")
         self.assertEqual(FakeVCenterNode.snapshot_creations_awaited, ["demo-vm"])
         self.assertEqual(FakeVCenterNode.snapshots_removed, ["demo-vm-snapshot"])
+
+    def _lose_the_answer_to_the_snapshot(self, silences: list[object]) -> Callable[..., str]:
+        def create(node, vm_name: str, *, quiesce: bool = True, snapshot_name: str | None = None) -> str:
+            silences.append(node.silence)
+            raise TimeoutError("vcsa.local:443 did not answer within 300s")
+
+        return create
+
+    def test_a_backup_that_loses_the_answer_while_its_snapshot_is_created_waits_for_it_and_removes_it(self) -> None:
+        self._register_vcenter_hypervisor()
+        silences: list[object] = []
+
+        def remove(node, vm_name: str, snapshot_name: str) -> None:
+            silences.append(node.silence)
+            FakeVCenterNode.snapshots_removed.append(snapshot_name)
+
+        with (
+            patch.object(FakeVCenterNode, "create_backup_snapshot", self._lose_the_answer_to_the_snapshot(silences)),
+            patch.object(FakeVCenterNode, "remove_snapshot", remove),
+        ):
+            result = self._run_backup("task-lost-answer", lambda update: None)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["result"]["message"], "vcsa.local:443 did not answer within 300s")
+        self.assertEqual(FakeVCenterNode.snapshot_creations_awaited, ["demo-vm"])
+        self.assertEqual(FakeVCenterNode.snapshots_removed, ["demo-vm-snapshot"])
+        # The cleanup knows of the lost answer, so that it does not wait as long for each of its own
+        creation, removal = silences
+        self.assertIsNotNone(creation)
+        self.assertIs(removal, creation)
+
+    def test_a_snapshot_whose_creation_was_not_answered_stays_noted_until_it_is_removed(self) -> None:
+        self._register_vcenter_hypervisor()
+        updates: list[dict[str, object]] = []
+        still_silent = TimeoutError("vcsa.local:443 did not answer within 10s")
+
+        with (
+            patch.object(FakeVCenterNode, "create_backup_snapshot", self._lose_the_answer_to_the_snapshot([])),
+            patch.object(FakeVCenterNode, "wait_for_snapshot_creation", side_effect=still_silent),
+        ):
+            result = self._run_backup("task-lost-snapshot", updates.append)
+
+        self.assertEqual(result["status"], "failed")
+        noted = [update["backup_snapshot"] for update in updates if "backup_snapshot" in update]
+        self.assertEqual([snapshot and snapshot["name"] for snapshot in noted], ["demo-vm-snapshot"])
+        warning = next(update["warning"] for update in updates if "warning" in update)
+        self.assertEqual(warning["code"], "snapshot_left")
+        self.assertIn("did not answer within 10s", warning["message"])
+
+    def test_a_session_can_be_stopped_while_it_signs_in(self) -> None:
+        self._register_vcenter_hypervisor()
+        TASKS["task-stop-sign-in"] = {"id": "task-stop-sign-in", "cancel_requested": True}
+        self.addCleanup(TASKS.clear)
+
+        with patch.object(FakeVCenterNode, "__enter__", lambda node: node.stop_check()):
+            result = self._run_backup("task-stop-sign-in", lambda update: None)
+
+        self.assertEqual(result["status"], "stopped")
+        self.assertEqual(FakeVCenterNode.snapshots_created, [])
 
     def test_a_stopped_backup_says_which_snapshot_it_could_not_remove(self) -> None:
         self._register_vcenter_hypervisor()
