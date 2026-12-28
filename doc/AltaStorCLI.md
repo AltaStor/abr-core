@@ -421,7 +421,9 @@ is refused. Object Lock can only be turned on while a bucket is being created an
 does not turn it on, so a bucket created this way can never hold immutable backups, and 
 --create-bucket is refused together with --immutable. Outside of --create-bucket a bucket is 
 never created: a backup written to a repository whose bucket has disappeared fails instead of 
-silently starting a new empty one. 
+silently starting a new empty one. When the storage refuses to create the bucket, the message gives the 
+storage's own reason: a key that may not create buckets fails bucket_access and needs that permission 
+(s3:CreateBucket), or the bucket is created in the storage's console and --create-bucket left out. 
 
 S3 OBJECT STORAGE IMMUTABILITY 
 

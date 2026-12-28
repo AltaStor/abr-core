@@ -45,6 +45,9 @@ All notable changes to this project are documented in this file.
 - Hyper-V: a backup whose VM is removed from the host right after its checkpoint was taken fails with "Virtual machine
   ... is not on any node of ..." and no longer with "has no disk this backup can read (pass-through physical disk)". A
   drive without a disk file is skipped as "the drive has no disk file", not as a pass-through disk.
+- `abr repo add` and `repo edit` with `--create-bucket` say when the access key may not create the bucket and give the
+  storage's reason, such as "not entitled" of Backblaze B2. They said that the bucket does not exist and advised to pass
+  `--create-bucket`, which was passed.
 
 ## v26.12 (2026-12-25)
 

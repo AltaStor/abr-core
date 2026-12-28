@@ -13,7 +13,7 @@ from unittest.mock import patch
 from python.srv.core.credential_encryption import decrypt_secret
 from python.srv.core.mongo_db_wrapper import REPOSITORIES
 from python.srv.core.s3_diagnosis import S3Reply
-from python.srv.core.storage_tool import StorageToolError, with_smb_type
+from python.srv.core.storage_tool import ProbeStepError, StorageToolError, with_smb_type
 from python.srv.services import share_mount
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import (
@@ -337,6 +337,26 @@ class BucketProvisioningTests(unittest.TestCase):
         self.assertIn("--create-bucket", caught.exception.message)
         self.assertNotIn("AltaStor", caught.exception.message)
         probe.assert_not_called()
+        self.assertEqual(list(REPOSITORIES), [])
+
+    def test_a_storage_that_refuses_to_create_the_bucket_is_quoted(self) -> None:
+        refused = ProbeStepError(
+            "write",
+            "repo-probe-0123",
+            StorageToolError(
+                "Failed to create S3 bucket 'altastor-backups' at endpoint http://minio.local:9000: not entitled\n"
+                "Failed to initialize backup manager!"
+            ),
+        )
+        with patch.object(s3_probes, "s3_bucket_is_reachable", return_value=False), patch.object(
+            s3_probes, "probe_repository_access", side_effect=refused
+        ), patch("python.srv.core.s3_diagnosis.ask_bucket", return_value=S3Reply(404, "NoSuchBucket", "", "")):
+            with self.assertRaises(ApiError) as caught:
+                repository_admin.create_repository_record(dict(S3_PAYLOAD, create_bucket=True))
+
+        self.assertEqual(caught.exception.code, "repository_validation_failed")
+        self.assertIn("the access key 'MINIOACCESS' may not create it: not entitled", caught.exception.message)
+        self.assertNotIn("pass --create-bucket", caught.exception.message)
         self.assertEqual(list(REPOSITORIES), [])
 
     def test_the_flag_provisions_the_bucket_and_says_so(self) -> None:

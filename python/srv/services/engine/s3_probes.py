@@ -95,7 +95,7 @@ def _s3_connectivity_checks(
             create_folder=create_bucket,
         )
     except StorageToolError as exc:
-        failure = describe_probe_failure(config, exc)
+        failure = describe_probe_failure(config, exc, create_bucket=create_bucket)
         checks.append(failure.as_check())
         return checks, failure.message
 
