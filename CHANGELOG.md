@@ -14,13 +14,6 @@ All notable changes to this project are documented in this file.
   updates and inventory scans, and for an ESXi host.
 - vSphere: a backup that lost its connection to vCenter while the snapshot was created forgot that snapshot, so it could
   stay on the VM. The backup now removes it, or the next backup of the VM does.
-- Hyper-V: a backup into an SMB repository can be restored when a repository rescan, or anything else that lists the
-  repository, ran while it was written. The server read the finished index as zeros, recorded a wrong fingerprint of
-  it, and refused the good restore point and its incrementals as the files of another backup. Points already affected
-  can be restored again, and `abr backup verify` clears their corrupt mark.
-- `abr backup verify` no longer marks a good restore point corrupt when the file server of an SMB repository, or the
-  disk of a local one, gives read errors during the check: the verify fails, names the read error and marks nothing.
-  Damage is only a range that was read and fails its checksum, or a data file that ends too early.
 
 ## v26.12 (2026-12-25)
 
@@ -428,6 +421,13 @@ A server that lost its catalog gets it back from the repositories, by a rebuild 
 
 ### Fixed
 
+- Hyper-V: a backup into an SMB repository can be restored when a repository rescan, or anything else that lists the
+  repository, ran while it was written. The server read the finished index as zeros, recorded a wrong fingerprint of
+  it, and refused the good restore point and its incrementals as the files of another backup. Points already affected
+  can be restored again, and `abr backup verify` clears their corrupt mark.
+- `abr backup verify` no longer marks a good restore point corrupt when the file server of an SMB repository, or the
+  disk of a local one, gives read errors during the check: the verify fails, names the read error and marks nothing.
+  Damage is only a range that was read and fails its checksum, or a data file that ends too early.
 - A Proxmox VE backup that started within seconds after another backup of the same VM could fail at once with "vzdump
   task ... still runs on node ...", although that task had ended: a VM in two jobs whose times meet, or a run started by
   hand right after another one. The server took the node's list of active tasks at its word, and Proxmox VE gives a task
