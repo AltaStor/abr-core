@@ -1676,6 +1676,85 @@ class VCenterNodeGetInventoryTests(unittest.TestCase):
         self.assertEqual(len(inventory["virtual_machines"]), 20)
         self.assertLessEqual(content.propertyCollector.calls, 4)
 
+    def test_get_inventory_asks_only_for_the_fields_it_uses(self) -> None:
+        node = VCenterNode("vc.local", "administrator", "secret")
+        asked: list[list[str]] = []
+        node.si = _FakeServiceInstance([_fake_healthy_vm(name="web-01", uuid="uuid-web-01")])
+        retrieve = node._retrieve_properties
+
+        def recording(object_types, paths, root=None):
+            if object_types is vim.VirtualMachine:
+                asked.append(list(paths))
+            return retrieve(object_types, paths, root)
+
+        node._retrieve_properties = recording  # type: ignore[method-assign]
+
+        node.get_inventory()
+
+        self.assertEqual(
+            asked,
+            [
+                [
+                    "name",
+                    "summary.config",
+                    "summary.runtime",
+                    "summary.guest",
+                    "config.firmware",
+                    "config.hardware.device",
+                    "network",
+                    "guest.net",
+                ]
+            ],
+        )
+
+    def test_get_inventory_fills_every_field_of_a_vm(self) -> None:
+        node = VCenterNode("vc.local", "administrator", "secret")
+        vm = _fake_healthy_vm(name="web-01", uuid="uuid-web-01")
+        vm._moId = "vm-101"
+        vm.summary.config.instanceUuid = "instance-web-01"
+        vm.summary.runtime = types.SimpleNamespace(
+            powerState="poweredOn", connectionState="connected", host=types.SimpleNamespace(_moId="host-9", name="esx-01.local")
+        )
+        vm.summary.guest = types.SimpleNamespace(ipAddress=None, toolsRunningStatus="guestToolsRunning")
+        vm.guest = types.SimpleNamespace(net=[types.SimpleNamespace(ipAddress=["fe80::1", "192.0.2.44"])])
+        vm.config.firmware = "efi"
+        node.si = _FakeServiceInstance([vm])
+
+        inventory = node.get_inventory()
+
+        self.assertEqual(
+            inventory["virtual_machines"],
+            [
+                {
+                    "vm_id": "uuid-web-01",
+                    "instance_uuid": "instance-web-01",
+                    "moref": "vm-101",
+                    "name": "web-01",
+                    "power_state": "poweredOn",
+                    "num_cpu": 2,
+                    "memory_mb": 4096,
+                    "guest_os": "Ubuntu Linux (64-bit)",
+                    "ip_address": "192.0.2.44",
+                    "firmware": "efi",
+                    "host": "esx-01.local",
+                    "connection_state": "connected",
+                }
+            ],
+        )
+
+    def test_get_inventory_keeps_a_vm_that_names_no_firmware_or_no_device(self) -> None:
+        node = VCenterNode("vc.local", "administrator", "secret")
+        no_firmware = _fake_healthy_vm(name="web-01", uuid="uuid-web-01")
+        no_firmware.config.firmware = None
+        no_device = _fake_healthy_vm(name="web-02", uuid="uuid-web-02")
+        no_device.config.hardware.device = None
+        node.si = _FakeServiceInstance([no_firmware, no_device])
+
+        inventory = node.get_inventory()
+
+        self.assertEqual([(vm["name"], vm["firmware"]) for vm in inventory["virtual_machines"]], [("web-01", None), ("web-02", "bios")])
+        self.assertEqual([disk["vm_id"] for disk in inventory["disks"]], ["uuid-web-01"])
+
 
 class LeftVmAfterFailedCreationTests(unittest.TestCase):
     def _node(self, sightings: list, *, destroy_fails: bool = False):

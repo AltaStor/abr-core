@@ -12,13 +12,13 @@ import socket
 from pathlib import Path
 from typing import Any
 
+from python.srv.core import task_history
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     DATABASE_NOT_CONFIGURED,
     HYPERVISORS,
     JOBS,
     REPOSITORIES,
-    TASKS,
     database_status,
 )
 from python.srv.core.storage_tool import SECRET_MASK
@@ -51,6 +51,10 @@ CONFIGURATION_EXPORT_ALLOWLIST: tuple[str, ...] = (
     "BACKUPSERVER_VCENTER_SESSION_KEEPALIVE_SECONDS",
     "BACKUP_WORKER_COUNT",
     "MAX_CONCURRENT_BACKUPS",
+    "ALTASTOR_VSPHERE_PARALLEL_DISKS",
+    "ALTASTOR_VSPHERE_BACKUPS_PER_HOST",
+    "ALTASTOR_VSPHERE_DISKS_PER_DATASTORE",
+    "ALTASTOR_VSPHERE_DISKS_PER_SERVER",
     "BACKUP_TOOL_MAX_CAPTURE_BYTES",
     "BACKUP_TOOL_NICE",
     "BACKUP_TOOL_IONICE_CLASS",
@@ -209,7 +213,7 @@ def system_health() -> dict[str, Any]:
             "repositories": len(REPOSITORIES),
             "inventories": len(HYPERVISORS),
             "jobs": len(JOBS),
-            "sessions": len(TASKS),
+            "sessions": task_history.count(),
             "restore_points": len(BACKUPS),
         },
     }

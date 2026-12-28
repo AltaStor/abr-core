@@ -56,6 +56,9 @@ class FakeDatabase:
     def upsert(self, _collection: str, _key: str, record: dict) -> None:
         self.task = copy.deepcopy(record)
 
+    def get(self, _collection: str, _key: str, task_id: str) -> dict | None:
+        return copy.deepcopy(self.task) if self.task["id"] == task_id else None
+
 
 class StopRaceTests(unittest.TestCase):
     def setUp(self) -> None:

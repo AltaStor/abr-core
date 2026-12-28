@@ -33,12 +33,11 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Mapping
 from urllib.parse import quote
 
+from ...core import task_history
 from ...core.mongo_db_wrapper import (
     BACKUPS,
     HYPERVISORS,
     REPOSITORIES,
-    TASKS,
-    catalog_records,
 )
 from ...core.s3_diagnosis import without_create_hint
 from ...core.server_defaults import env_int
@@ -75,6 +74,7 @@ from .pve import (
 )
 from .pve_api import PveApiError, task_error, task_succeeded
 from .pve_backup import (
+    PVE_RUN_FIELDS,
     RUN_FOLDER,
     STARTING,
     WORKER_MODE,
@@ -898,7 +898,8 @@ def put_back_config(
 
 def earlier_saved_config(hypervisor_id: str, vmid: str) -> dict[str, Any] | None:
     found: tuple[str, dict[str, Any]] | None = None
-    for record in catalog_records(TASKS):
+    query = {"task_type": "restore", "hypervisor_id": hypervisor_id, "result.pve_run.original_config": {"$type": "object"}}
+    for record in task_history.candidates_or_known(query, PVE_RUN_FIELDS):
         result = record.get("result") if isinstance(record.get("result"), dict) else {}
         run = result.get("pve_run") if isinstance(result.get("pve_run"), dict) else {}
         saved = run.get("original_config")

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import os
 import tempfile
@@ -36,34 +35,15 @@ from python.srv.services.engine import (
     repository_admin,
     restore_start,
 )
+from python.tests.srv.fake_catalog import FakeCatalog
 
 KEY_1 = "placeholder-key-one-1234"
 KEY_2 = "placeholder-key-two-5678"
 
 
-class _RecordingDatabase:
-    def __init__(self) -> None:
-        self.collections: dict[str, dict[str, dict]] = {}
-
-    def find(self, collection: str, query: dict) -> list[dict]:
-        return [copy.deepcopy(row) for row in self.collections.setdefault(collection, {}).values()]
-
-    def upsert(self, collection: str, id_field: str, document: dict) -> None:
-        self.collections.setdefault(collection, {})[document[id_field]] = copy.deepcopy(document)
-
-    def get_queued_tasks(self, limit: int | None = None) -> list[dict]:
-        rows = self.collections.get("tasks", {}).values()
-        return [copy.deepcopy(row) for row in rows if row.get("status") == "queued"]
-
-    def claim_task(self, task_id: str) -> dict | None:
-        row = self.collections.get("tasks", {}).get(task_id)
-        if not row or row.get("status") != "queued":
-            return None
-        row["status"] = "running"
-        return copy.deepcopy(row)
-
+class _RecordingDatabase(FakeCatalog):
     def everything_written(self) -> str:
-        return json.dumps(self.collections)
+        return json.dumps(self.collections, default=str)
 
 
 def _job(key: str = KEY_1, keys: list[str] | None = None) -> dict:
@@ -122,6 +102,10 @@ class _CatalogTestCase(_KeyFileTestCase):
         handle.start()
         self.addCleanup(handle.stop)
 
+    def _loaded_task(self, task_id: str) -> dict:
+        mongo_db_wrapper.load_tasks()
+        return TASKS[task_id]
+
     def _break_the_key_file(self) -> None:
         self.key_path.write_bytes(b"")
         credential_encryption.reset_cipher()
@@ -153,7 +137,7 @@ class EncryptionKeysAtRestTests(_CatalogTestCase):
         keys = [entry["key"] for entry in jobs["job-1"]["task_parameters"]["encryption_keys"]]
         self.assertEqual(keys, [KEY_1, KEY_2])
         self.assertEqual(mongo_db_wrapper.load_backups()["rp-1"]["encryption_key"], KEY_1)
-        self.assertEqual(mongo_db_wrapper.load_tasks()["task-1"]["parameters"]["encryption_key"], KEY_1)
+        self.assertEqual(self._loaded_task("task-1")["parameters"]["encryption_key"], KEY_1)
 
     def test_a_queued_session_is_handed_to_its_worker_with_the_key_itself(self) -> None:
         mongo_db_wrapper.persist_task(_task())

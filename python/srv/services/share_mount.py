@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import socket
@@ -22,6 +23,7 @@ class Mount:
     point: Path
     fstype: str
     source: str
+    id: str = ""
 
 
 def _unescape(value: str) -> str:
@@ -37,7 +39,7 @@ def read_mounts(mountinfo: Path | None = None) -> list[Mount]:
         separator = fields.index("-")
         if len(fields) < separator + 3 or len(fields) < 5:
             continue
-        mounts.append(Mount(Path(_unescape(fields[4])), fields[separator + 1], _unescape(fields[separator + 2])))
+        mounts.append(Mount(Path(_unescape(fields[4])), fields[separator + 1], _unescape(fields[separator + 2]), fields[0]))
     return mounts
 
 
@@ -49,6 +51,14 @@ def mount_holding(path: Path, mounts: list[Mount]) -> Mount | None:
         if best is None or len(mount.point.parts) >= len(best.point.parts):
             best = mount
     return best
+
+
+def mount_id(path: str) -> str:
+    try:
+        holding = mount_holding(Path(os.path.abspath(path)), read_mounts())
+    except OSError:
+        return ""
+    return holding.id if holding else ""
 
 
 def unc_parts(value: str) -> list[str]:

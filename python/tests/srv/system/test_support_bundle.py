@@ -912,7 +912,7 @@ class CatalogCollectionTests(unittest.TestCase):
             patch.object(
                 owner,
                 name,
-                overrides.get(name, list),
+                overrides.get(name, lambda **_options: []),
             )
             for owner, name in self._SOURCES
         ]
@@ -945,7 +945,7 @@ class CatalogCollectionTests(unittest.TestCase):
     def test_session_history_is_capped_so_the_bundle_stays_bounded(self) -> None:
         sessions = [{"id": f"session-{index}"} for index in range(250)]
 
-        files, _ = self._collect(list_sessions=lambda: sessions)
+        files, _ = self._collect(list_sessions=lambda limit: sessions[:limit])
 
         collected = json.loads(files["catalog/sessions.json"])
         self.assertEqual(len(collected), support_bundle_service._SESSION_HISTORY_LIMIT)
@@ -960,7 +960,7 @@ class CatalogCollectionTests(unittest.TestCase):
             "logs": [{"level": "error", "message": "connect timed out"}],
         }
 
-        files, _ = self._collect(list_sessions=lambda: [session])
+        files, _ = self._collect(list_sessions=lambda limit: [session])
 
         collected = json.loads(files["catalog/sessions.json"])[0]
         self.assertEqual(collected["errors"][0]["message"], "repository unreachable")
@@ -968,7 +968,7 @@ class CatalogCollectionTests(unittest.TestCase):
         self.assertEqual(collected["triggered_by"], "schedule")
 
     def test_one_unreachable_source_is_warned_and_the_rest_still_collected(self) -> None:
-        def exploding():
+        def exploding(limit):
             raise RuntimeError("catalog database is down")
 
         files, warnings = self._collect(list_sessions=exploding)

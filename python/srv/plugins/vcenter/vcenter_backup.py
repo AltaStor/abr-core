@@ -7,10 +7,12 @@ import os
 import re
 import json
 import logging
+import random
 import shutil
 import signal
 import time
 import subprocess
+import threading
 from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
@@ -24,9 +26,11 @@ from ...core.server_defaults import env_int
 from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...services import session_lock, session_manifests
 from ...services.share_mount import ensure_share_mounted
+from . import disk_lanes
 from .host_cluster import EsxHostClusterUnknownError, direct_host_cluster
 from .host_silence import HostSilence
 from .disk_transport import (
+    CONNECTION_FAILURES,
     SOAP,
     VDDK,
     describe_access,
@@ -895,6 +899,12 @@ def _redact_command_for_logging(command: list[str]) -> list[str]:
 # problem, which keeps failing past the retry budget below.
 _TRANSIENT_DISK_ACCESS_RETRIES = 2
 _TRANSIENT_DISK_ACCESS_RETRY_DELAY_SECONDS = 4.0
+_OPEN_CONNECTION_LOST = re.compile(
+    r"failed to open disk .*: (?:" + "|".join(re.escape(text) for text in CONNECTION_FAILURES["VIX_E_HOST_TCP_CONN_LOST"]) + ")",
+    re.IGNORECASE,
+)
+_OPEN_CONNECTION_RETRIES = 2
+_OPEN_CONNECTION_RETRY_SECONDS = 2.0
 
 
 def _is_transient_disk_access_error(output: str) -> bool:
@@ -1245,6 +1255,14 @@ def _disk_timeout_seconds(base_timeout_seconds: int, capacity_gb: Any) -> int:
     return max(base_timeout_seconds, needed_seconds)
 
 
+def _shared_timeout_seconds(base_timeout_seconds: int, capacity_gb: Any) -> int:
+    try:
+        shared_gb = float(capacity_gb) * disk_lanes.disks_at_once()
+    except (TypeError, ValueError):
+        return base_timeout_seconds
+    return _disk_timeout_seconds(base_timeout_seconds, shared_gb)
+
+
 SOAP_INCREMENTAL_NOTE = (
     "Over the vSphere SOAP API an incremental reads through the whole disk to reach its changed blocks, so it "
     "takes about as long as a full and has the same time budget; VDDK reads only the changed blocks"
@@ -1256,7 +1274,7 @@ def incremental_timeout_seconds(
 ) -> int:
     if vsphere_transport == SOAP:
         return full_disk_timeout_seconds
-    return _disk_timeout_seconds(base_timeout_seconds, changed_bytes / 1024**3)
+    return _shared_timeout_seconds(base_timeout_seconds, changed_bytes / 1024**3)
 
 
 def tool_timeout_error(exc: subprocess.TimeoutExpired, *, failure: str, timeout_seconds: int) -> VCenterBackupError:
@@ -1502,6 +1520,28 @@ def _cleanup_message(exc: BaseException) -> str:
     return f"The backup failed ({reason.rstrip('.')}); cleaning up before the session ends"
 
 
+_ACCESS_LOCK_WARNING = "Warning: clearing an access lock left behind by an earlier run\n"
+
+
+def _disk_place(command: list[str], datastore_path: str) -> tuple[str, str]:
+    host = command[command.index("--host") + 1] if "--host" in command[:-1] else ""
+    return host, datastore_path.partition("]")[0].lstrip("[").strip()
+
+
+def _lost_connection_at_open(completed: Any) -> bool:
+    if completed.returncode == 0:
+        return False
+    return any(isinstance(text, str) and _OPEN_CONNECTION_LOST.search(text) for text in (completed.stderr, completed.stdout))
+
+
+def _wait_unless_stopped(seconds: float, stopped: Callable[[], bool]) -> None:
+    until = time.monotonic() + seconds
+    while (left := until - time.monotonic()) > 0:
+        if stopped():
+            raise ProcessCancelled("cancellation requested")
+        time.sleep(min(left, 0.5))
+
+
 def _run_watched_disk_tool(
     command: list[str],
     *,
@@ -1512,11 +1552,26 @@ def _run_watched_disk_tool(
     activity: str = "backing up",
     run: str = "backup",
     runner: Callable[..., Any] | None = None,
+    shared_vm: disk_lanes.SharedVm | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
     **kwargs: Any,
 ):
     """Runs the data mover and gives up on it when no data moves for BACKUPSERVER_DATA_PATH_STALL_SECONDS."""
     limit = env_int("BACKUPSERVER_DATA_PATH_STALL_SECONDS")
     host_text = f"ESXi host {data_host}" if data_host else "the ESXi host"
+    stopped = should_cancel or (lambda: False)
+
+    def on_wait(reason: str) -> None:
+        if progress_callback is not None:
+            progress_callback(
+                {
+                    "stage": "transfer",
+                    "message": f"{disk_label[:1].upper()}{disk_label[1:]} waits for its turn: {reason}",
+                    "updated_at": utc_now(),
+                    "worker_mode": "vcenter-abr-vmdk-tool",
+                }
+            )
 
     def on_stall(idle_seconds: float) -> None:
         if progress_callback is None:
@@ -1534,8 +1589,53 @@ def _run_watched_disk_tool(
             }
         )
 
+    def run_tool(opened: Callable[[], None]) -> Any:
+        def report(percent: int, block_index: int) -> None:
+            opened()
+            if on_progress is not None:
+                on_progress(percent, block_index)
+
+        completed = run_disk_tool_process(
+            runner or run_capped,
+            command,
+            stall_seconds=limit,
+            on_stall=on_stall,
+            should_cancel=should_cancel,
+            on_progress=report,
+            **kwargs,
+        )
+        if shared_vm is not None and isinstance(completed.stderr, str):
+            completed.stderr = completed.stderr.replace(_ACCESS_LOCK_WARNING, "")
+        return completed
+
+    def run_once() -> Any:
+        if shared_vm is None:
+            return run_tool(lambda: None)
+        with shared_vm.run(stopped) as opened:
+            return run_tool(opened)
+
     try:
-        return run_disk_tool_process(runner or run_capped, command, stall_seconds=limit, on_stall=on_stall, **kwargs)
+        with disk_lanes.DISK_SLOTS.taken(
+            _disk_place(command, datastore_path),
+            stopped,
+            on_wait,
+            restore=None if run == "backup" else shared_vm or object(),
+        ):
+            completed = run_once()
+            for attempt in range(1, _OPEN_CONNECTION_RETRIES + 1):
+                if not _lost_connection_at_open(completed):
+                    break
+                logger.warning(
+                    "The connection to %s was lost while %s (%s) was opened; opening it again (%d of %d)",
+                    host_text,
+                    disk_label,
+                    datastore_path,
+                    attempt,
+                    _OPEN_CONNECTION_RETRIES,
+                )
+                _wait_unless_stopped(_OPEN_CONNECTION_RETRY_SECONDS * attempt * random.uniform(0.5, 1.0), stopped)
+                completed = run_once()
+            return completed
     except DataPathStalled as exc:
         logger.error(
             "Data path to %s lost while %s %s (%s): no data for %ds; stopped the data mover. %s",
@@ -1835,6 +1935,10 @@ def _all_disks_independent_message(vm_name: str, skipped_disks: list[dict[str, A
         f"{_INDEPENDENT_DISK_REASON[0].upper()}{_INDEPENDENT_DISK_REASON[1:]}. To back the VM up, "
         "switch its disks to dependent mode in the VM settings."
     )
+
+
+class _RestartAsFull(Exception):
+    pass
 
 
 def run_vcenter_backup(
@@ -2353,12 +2457,53 @@ def run_vcenter_backup(
             # disk capacity (full), and "transferred" from the actual bytes written
             # into the local .abr repository directory (S3 has no cheap equivalent,
             # so it falls back to the read estimate).
-            total_read_bytes = 0
-            total_transferred_bytes = 0
+            read_by_disk: dict[int, int] = {}
             # What abr-vmdk-tool itself counted, summed over the disks it
             # stored. "complete" drops the moment one disk doesn't report, so
             # a partial total never gets published as if it were the whole run.
             tool_sizes: dict[str, Any] = {"logical": 0, "stored": 0, "complete": True}
+            tool_sizes_lock = threading.Lock()
+
+            def count_tool_sizes(stdout: str | None) -> tuple[int | None, int | None]:
+                with tool_sizes_lock:
+                    return _accumulate_tool_sizes(tool_sizes, stdout)
+
+            def stored_so_far() -> int:
+                stored = int(tool_sizes["stored"] or 0)
+                return stored if repository_type == "s3" else max(_data_files_bytes(task_root), stored)
+
+            def disks_progress() -> disk_lanes.DisksProgress:
+                return disk_lanes.DisksProgress(
+                    progress_callback, base=25, end=85, count=len(disks), summed=("processed_bytes",)
+                )
+
+            shared_vm = (
+                disk_lanes.SharedVm(
+                    hold=lambda: node.block_relocation(str(vm_moref or "")),
+                    release=lambda: node.release_access_lock(vm_name, vm_moref),
+                )
+                if vsphere_transport != SOAP
+                else None
+            )
+
+            def move_disks(
+                work: Callable[[tuple[int, dict[str, Any]], Callable[[], bool]], dict[str, Any]],
+            ) -> list[dict[str, Any]]:
+                lanes = 1 if query_changed_areas_only else disk_lanes.parallel_disks(len(disks))
+                if lanes > 1:
+                    _emit_progress(
+                        progress_callback,
+                        "transfer",
+                        25,
+                        f"Backing up {lanes} of the {len(disks)} disks of {vm_name} at a time",
+                        worker_mode="vcenter-abr-vmdk-tool",
+                    )
+                try:
+                    return disk_lanes.run_in_lanes(list(enumerate(disks, start=1)), work, lanes=lanes)
+                finally:
+                    if shared_vm is not None:
+                        shared_vm.settle()
+
             snapshot_change_ids = node.get_snapshot_change_ids(vm_name, snapshot_name)
             change_id_by_datastore_path = {
                 str(entry.get("datastore_path") or ""): entry
@@ -2475,7 +2620,11 @@ def run_vcenter_backup(
                     vm_name=vm_name,
                 )
             if use_changed_block_backup:
-                for index, disk in enumerate(disks, start=1):
+                meter = disks_progress()
+
+                def back_up_changes(item: tuple[int, dict[str, Any]], halted: Callable[[], bool]) -> dict[str, Any]:
+                    nonlocal incremental_full_fallback_used, incremental_metadata_fallback_used
+                    index, disk = item
                     free_before_disk = _repository_free_bytes(repository)
                     payload = disk.get("payload", {})
                     if not isinstance(payload, dict):
@@ -2580,11 +2729,7 @@ def run_vcenter_backup(
                             )
                             missing_cbt_change_id = True
                     changed_bytes = sum(int(area.get("length", 0) or 0) for area in changed_areas)
-                    # Bytes read by earlier disks: the baseline this disk's live
-                    # progress interpolates from, so the counter climbs during
-                    # the transfer instead of jumping before it starts.
-                    base_read_bytes = total_read_bytes
-                    total_read_bytes += changed_bytes
+                    disk_read_bytes = changed_bytes
                     # An incremental moves only the changed extents, so size its
                     # budget on those -- except on the no-CBT-baseline and
                     # utility-failure paths below, which fall back to storing the
@@ -2592,7 +2737,7 @@ def run_vcenter_backup(
                     disk_capacity_gb = payload.get("capacity_gb") or disk.get("capacity_gb")
                     full_disk_bytes = capacity_bytes(_disk_size(payload, disk))
                     full_data_bytes = full_disk_bytes
-                    full_disk_timeout_seconds = _disk_timeout_seconds(tool_timeout_seconds, disk_capacity_gb)
+                    full_disk_timeout_seconds = _shared_timeout_seconds(tool_timeout_seconds, disk_capacity_gb)
                     disk_timeout_seconds = incremental_timeout_seconds(
                         vsphere_transport, tool_timeout_seconds, changed_bytes, full_disk_timeout_seconds
                     )
@@ -2606,8 +2751,9 @@ def run_vcenter_backup(
                     written_backup_names.append(disk_backup_name)
                     progress = min(25 + int((index - 1) * 60 / max(len(disks), 1)), 85)
                     progress_span = max(1, min(25 + int(index * 60 / max(len(disks), 1)), 85) - progress)
+                    disk_progress = meter.disk(index, progress)
                     _emit_progress(
-                        progress_callback,
+                        disk_progress,
                         "transfer",
                         progress,
                         (
@@ -2620,7 +2766,7 @@ def run_vcenter_backup(
                         written_backup_names=list(written_backup_names),
                         changed_area_count=len(changed_areas),
                         changed_bytes=changed_bytes,
-                        processed_bytes=base_read_bytes,
+                        processed_bytes=0,
                     )
                     command: list[str] = []
                     utility_change_id = _format_utility_change_id(
@@ -2673,7 +2819,7 @@ def run_vcenter_backup(
                                     vm_name,
                                 )
                             _emit_progress(
-                                progress_callback,
+                                disk_progress,
                                 "transfer",
                                 progress,
                                 (
@@ -2721,18 +2867,18 @@ def run_vcenter_backup(
                                     data_host=data_host,
                                     disk_label=f"disk {index}/{len(disks)}",
                                     datastore_path=datastore_path,
-                                    progress_callback=progress_callback,
+                                    progress_callback=disk_progress,
                                     check=False,
                                     capture_output=True,
                                     text=True,
-                                    should_cancel=lambda: cancel_requested(task_id),
+                                    should_cancel=lambda: halted() or cancel_requested(task_id),
+                                    shared_vm=shared_vm,
                                     timeout=full_disk_timeout_seconds,
                                     on_progress=_disk_tool_progress_reporter(
-                                        progress_callback,
+                                        disk_progress,
                                         base_progress=progress,
                                         progress_span=progress_span,
                                         message_prefix=f"Storing changed blocks for disk {index}/{len(disks)}",
-                                        base_read_bytes=base_read_bytes,
                                         measure_read=measure_found(disk_backup_name),
                                         measure_transferred=measure_transferred,
                                     ),
@@ -2811,18 +2957,18 @@ def run_vcenter_backup(
                                     data_host=data_host,
                                     disk_label=f"disk {index}/{len(disks)}",
                                     datastore_path=datastore_path,
-                                    progress_callback=progress_callback,
+                                    progress_callback=disk_progress,
                                     check=False,
                                     capture_output=True,
                                     text=True,
-                                    should_cancel=lambda: cancel_requested(task_id),
+                                    should_cancel=lambda: halted() or cancel_requested(task_id),
+                                    shared_vm=shared_vm,
                                     timeout=disk_timeout_seconds,
                                     on_progress=_disk_tool_progress_reporter(
-                                        progress_callback,
+                                        disk_progress,
                                         base_progress=progress,
                                         progress_span=progress_span,
                                         message_prefix=f"Storing changed blocks for disk {index}/{len(disks)}",
-                                        base_read_bytes=base_read_bytes,
                                         disk_total_bytes=changed_bytes,
                                         measure_transferred=measure_transferred,
                                     ),
@@ -2875,7 +3021,7 @@ def run_vcenter_backup(
                                     )
 
                                 if incremental_fallback_full:
-                                    restart_as_full_reason = (
+                                    raise _RestartAsFull(
                                         f"the incremental of disk {datastore_path} failed: "
                                         + _disk_tool_failure(
                                             completed,
@@ -2886,7 +3032,6 @@ def run_vcenter_backup(
                                             data_host=data_host,
                                         )
                                     )
-                                    break
 
                                 if not incremental_full_fallback_used:
                                     if not incremental_fallback_metadata:
@@ -2922,85 +3067,82 @@ def run_vcenter_backup(
                         len(changed_areas),
                         changed_bytes,
                     )
-                    disk_logical_bytes, disk_stored_bytes = _accumulate_tool_sizes(
-                        tool_sizes, disk_tool_stdout
-                    )
+                    disk_logical_bytes, disk_stored_bytes = count_tool_sizes(disk_tool_stdout)
                     if disk_store_mode.startswith("full-"):
-                        total_read_bytes = base_read_bytes + (
-                            disk_logical_bytes if disk_logical_bytes is not None else full_data_bytes
-                        )
-                    disk_outputs.append(
-                        {
-                            "index": index,
-                            "disk_label": disk.get("name") or disk.get("disk_label"),
-                            "datastore_path": datastore_path,
-                            "uuid": uuid or None,
-                            "logical_bytes": disk_logical_bytes,
-                            "stored_bytes": disk_stored_bytes,
-                            "compression_ratio": _compression_ratio(disk_logical_bytes, disk_stored_bytes),
-                            **_disk_size(payload, disk),
-                            "source_disk_type_code": (
-                                payload.get("source_disk_type_code")
-                                if payload.get("source_disk_type_code") is not None
-                                else disk.get("source_disk_type_code")
-                            ),
-                            "source_disk_type_name": (
-                                payload.get("source_disk_type_name")
-                                or disk.get("source_disk_type_name")
-                            ),
-                            "source_disk_eager_zeroed": (
-                                payload.get("source_disk_eager_zeroed")
-                                if payload.get("source_disk_eager_zeroed") is not None
-                                else disk.get("source_disk_eager_zeroed")
-                            ),
-                            **_disk_placement_fields(payload, disk),
-                            "change_id": change_id,
-                            "previous_change_id": query_change_id,
-                            "utility_change_id": utility_change_id,
-                            "utility_change_id_format": utility_change_id_format,
-                            "utility_datastore_path": utility_datastore_path,
-                            "store_mode": disk_store_mode,
-                            "incremental_fallback_full": incremental_fallback_full,
-                            "incremental_fallback_metadata": incremental_fallback_metadata,
-                            "fallback_error": fallback_error,
-                            "disk_key": disk_key,
-                            "snapshot_datastore_path": (
-                                str(change_entry.get("datastore_path") or "")
-                                if change_entry is not None
-                                else ""
-                            ),
-                            # .abr backups chain by backup name; there is no parent
-                            # .vmdk nor a single destination file to record.
-                            "parent_path": "",
-                            "destination_path": "",
-                            "parent_session": session_manifests.point_session(parent_point) if parent_point else "",
-                            "storage_mode": "s3" if repository_type == "s3" else "local",
-                            "repository_type": repository_type or "local",
-                            "repository_id": str(repository.get("id") or "") if isinstance(repository, dict) else "",
-                            "abr_path": (
-                                repository_abr_path if disk_store_mode != "metadata-fallback" else ""
-                            ),
-                            "abr_backup_name": (
-                                disk_backup_name if disk_store_mode != "metadata-fallback" else ""
-                            ),
-                            "query_changed_areas_only": query_changed_areas_only,
-                            "changed_area_count": len(changed_areas),
-                            "changed_bytes": changed_bytes,
-                        }
-                    )
-                    if repository_type != "s3":
-                        total_transferred_bytes = max(_data_files_bytes(task_root), int(tool_sizes["stored"] or 0))
-                    else:
-                        total_transferred_bytes = int(tool_sizes["stored"] or 0)
+                        disk_read_bytes = disk_logical_bytes if disk_logical_bytes is not None else full_data_bytes
+                    read_by_disk[index] = disk_read_bytes
+                    output = {
+                        "index": index,
+                        "disk_label": disk.get("name") or disk.get("disk_label"),
+                        "datastore_path": datastore_path,
+                        "uuid": uuid or None,
+                        "logical_bytes": disk_logical_bytes,
+                        "stored_bytes": disk_stored_bytes,
+                        "compression_ratio": _compression_ratio(disk_logical_bytes, disk_stored_bytes),
+                        **_disk_size(payload, disk),
+                        "source_disk_type_code": (
+                            payload.get("source_disk_type_code")
+                            if payload.get("source_disk_type_code") is not None
+                            else disk.get("source_disk_type_code")
+                        ),
+                        "source_disk_type_name": (
+                            payload.get("source_disk_type_name")
+                            or disk.get("source_disk_type_name")
+                        ),
+                        "source_disk_eager_zeroed": (
+                            payload.get("source_disk_eager_zeroed")
+                            if payload.get("source_disk_eager_zeroed") is not None
+                            else disk.get("source_disk_eager_zeroed")
+                        ),
+                        **_disk_placement_fields(payload, disk),
+                        "change_id": change_id,
+                        "previous_change_id": query_change_id,
+                        "utility_change_id": utility_change_id,
+                        "utility_change_id_format": utility_change_id_format,
+                        "utility_datastore_path": utility_datastore_path,
+                        "store_mode": disk_store_mode,
+                        "incremental_fallback_full": incremental_fallback_full,
+                        "incremental_fallback_metadata": incremental_fallback_metadata,
+                        "fallback_error": fallback_error,
+                        "disk_key": disk_key,
+                        "snapshot_datastore_path": (
+                            str(change_entry.get("datastore_path") or "")
+                            if change_entry is not None
+                            else ""
+                        ),
+                        # .abr backups chain by backup name; there is no parent
+                        # .vmdk nor a single destination file to record.
+                        "parent_path": "",
+                        "destination_path": "",
+                        "parent_session": session_manifests.point_session(parent_point) if parent_point else "",
+                        "storage_mode": "s3" if repository_type == "s3" else "local",
+                        "repository_type": repository_type or "local",
+                        "repository_id": str(repository.get("id") or "") if isinstance(repository, dict) else "",
+                        "abr_path": (
+                            repository_abr_path if disk_store_mode != "metadata-fallback" else ""
+                        ),
+                        "abr_backup_name": (
+                            disk_backup_name if disk_store_mode != "metadata-fallback" else ""
+                        ),
+                        "query_changed_areas_only": query_changed_areas_only,
+                        "changed_area_count": len(changed_areas),
+                        "changed_bytes": changed_bytes,
+                    }
                     _emit_progress(
-                        progress_callback,
+                        disk_progress,
                         "transfer",
                         progress + progress_span,
                         f"Stored disk {index}/{len(disks)} to repository",
                         worker_mode="vcenter-abr-vmdk-tool",
-                        processed_bytes=total_read_bytes,
-                        transferred_bytes=total_transferred_bytes,
+                        processed_bytes=read_by_disk[index],
+                        transferred_bytes=stored_so_far(),
                     )
+                    return output
+
+                try:
+                    disk_outputs = move_disks(back_up_changes)
+                except _RestartAsFull as exc:
+                    restart_as_full_reason = str(exc)
 
             if restart_as_full_reason:
                 stranded = _discard_task_backups(repository, repository_abr_path, written_backup_names, task_root)
@@ -3011,9 +3153,7 @@ def run_vcenter_backup(
                     )
                 ensure_private_directory(task_root)
                 written_backup_names.clear()
-                disk_outputs.clear()
-                total_read_bytes = 0
-                total_transferred_bytes = 0
+                read_by_disk.clear()
                 tool_sizes.update({"logical": 0, "stored": 0, "complete": True})
                 use_changed_block_backup = False
                 incremental = False
@@ -3036,7 +3176,10 @@ def run_vcenter_backup(
                 )
 
             if not use_changed_block_backup:
-                for index, disk in enumerate(disks, start=1):
+                meter = disks_progress()
+
+                def back_up_disk(item: tuple[int, dict[str, Any]], halted: Callable[[], bool]) -> dict[str, Any]:
+                    index, disk = item
                     disk_start_time = time.time()
                     free_before_disk = _repository_free_bytes(repository)
                     payload = disk.get("payload", {})
@@ -3077,28 +3220,23 @@ def run_vcenter_backup(
                         disk_backup_name,
                     )
                     disk_capacity_gb = payload.get("capacity_gb") or disk.get("capacity_gb")
-                    # Bytes read by the disks BEFORE this one -- the baseline the
-                    # progress reporter interpolates this disk's reads on top of.
-                    # total_read_bytes only takes this disk's own figure once
-                    # the transfer is done, so the interpolated figure never
-                    # double-counts and never jumps to the total up front.
-                    base_read_bytes = total_read_bytes
                     disk_total_bytes = capacity_bytes(_disk_size(payload, disk))
                     # A full backup moves the whole disk, so its budget scales
                     # with capacity -- a flat 900s killed a healthy 94GB transfer
                     # mid-flight.
-                    disk_timeout_seconds = _disk_timeout_seconds(tool_timeout_seconds, disk_capacity_gb)
+                    disk_timeout_seconds = _shared_timeout_seconds(tool_timeout_seconds, disk_capacity_gb)
                     progress = min(25 + int((index - 1) * 60 / max(len(disks), 1)), 85)
                     progress_span = max(1, min(25 + int(index * 60 / max(len(disks), 1)), 85) - progress)
+                    disk_progress = meter.disk(index, progress)
                     _emit_progress(
-                        progress_callback,
+                        disk_progress,
                         "transfer",
                         progress,
                         f"Backing up disk {index}/{len(disks)} from {transfer_datastore_path}",
                         worker_mode="vcenter-abr-vmdk-tool",
                         current_disk=transfer_datastore_path,
                         written_backup_names=list(written_backup_names),
-                        processed_bytes=total_read_bytes,
+                        processed_bytes=0,
                     )
 
                     if repository_abr_path is None:
@@ -3151,18 +3289,18 @@ def run_vcenter_backup(
                             data_host=data_host,
                             disk_label=f"disk {index}/{len(disks)}",
                             datastore_path=datastore_path,
-                            progress_callback=progress_callback,
+                            progress_callback=disk_progress,
                             check=False,
                             capture_output=True,
                             text=True,
-                            should_cancel=lambda: cancel_requested(task_id),
+                            should_cancel=lambda: halted() or cancel_requested(task_id),
+                            shared_vm=shared_vm,
                             timeout=disk_timeout_seconds,
                             on_progress=_disk_tool_progress_reporter(
-                                progress_callback,
+                                disk_progress,
                                 base_progress=progress,
                                 progress_span=progress_span,
                                 message_prefix=f"Backing up disk {index}/{len(disks)}",
-                                base_read_bytes=base_read_bytes,
                                 measure_read=measure_found(disk_backup_name),
                                 measure_transferred=measure_transferred,
                             ),
@@ -3221,18 +3359,18 @@ def run_vcenter_backup(
                             data_host=data_host,
                             disk_label=f"disk {index}/{len(disks)}",
                             datastore_path=datastore_path,
-                            progress_callback=progress_callback,
+                            progress_callback=disk_progress,
                             check=False,
                             capture_output=True,
                             text=True,
-                            should_cancel=lambda: cancel_requested(task_id),
+                            should_cancel=lambda: halted() or cancel_requested(task_id),
+                            shared_vm=shared_vm,
                             timeout=disk_timeout_seconds,
                             on_progress=_disk_tool_progress_reporter(
-                                progress_callback,
+                                disk_progress,
                                 base_progress=progress,
                                 progress_span=progress_span,
                                 message_prefix=f"Backing up disk {index}/{len(disks)}",
-                                base_read_bytes=base_read_bytes,
                                 measure_read=measure_found(disk_backup_name),
                                 measure_transferred=measure_transferred,
                             ),
@@ -3269,68 +3407,63 @@ def run_vcenter_backup(
                     disk_duration = time.time() - disk_start_time
                     logger.info("Successfully backed up disk %d in %.2f seconds.", index, disk_duration)
 
-                    disk_logical_bytes, disk_stored_bytes = _accumulate_tool_sizes(
-                        tool_sizes, completed.stdout
-                    )
-                    total_read_bytes = base_read_bytes + (
-                        disk_logical_bytes if disk_logical_bytes is not None else disk_total_bytes
-                    )
-                    disk_outputs.append(
-                        {
-                            "index": index,
-                            "disk_label": disk.get("name") or disk.get("disk_label"),
-                            "datastore_path": datastore_path,
-                            "transfer_datastore_path": transfer_datastore_path,
-                            "logical_bytes": disk_logical_bytes,
-                            "stored_bytes": disk_stored_bytes,
-                            "compression_ratio": _compression_ratio(disk_logical_bytes, disk_stored_bytes),
-                            "uuid": payload.get("uuid") or disk.get("uuid"),
-                            **_disk_size(payload, disk),
-                            "source_disk_type_code": (
-                                payload.get("source_disk_type_code")
-                                if payload.get("source_disk_type_code") is not None
-                                else disk.get("source_disk_type_code")
-                            ),
-                            "source_disk_type_name": (
-                                payload.get("source_disk_type_name")
-                                or disk.get("source_disk_type_name")
-                            ),
-                            "source_disk_eager_zeroed": (
-                                payload.get("source_disk_eager_zeroed")
-                                if payload.get("source_disk_eager_zeroed") is not None
-                                else disk.get("source_disk_eager_zeroed")
-                            ),
-                            **_disk_placement_fields(payload, disk),
-                            "change_id": str(
-                                (
-                                    change_id_by_uuid.get(str(payload.get("uuid") or disk.get("uuid") or ""))
-                                    or change_id_by_datastore_path.get(datastore_path)
-                                    or {}
-                                ).get("change_id")
-                                or ""
-                            ),
-                            "destination_path": "",
-                            "storage_mode": "s3" if repository_type == "s3" else "local",
-                            "repository_type": repository_type or "local",
-                            "repository_id": str(repository.get("id") or "") if isinstance(repository, dict) else "",
-                            "abr_path": repository_abr_path,
-                            "abr_backup_name": disk_backup_name,
-                        }
-                    )
-                    if repository_type != "s3":
-                        total_transferred_bytes = max(_data_files_bytes(task_root), int(tool_sizes["stored"] or 0))
-                    else:
-                        total_transferred_bytes = int(tool_sizes["stored"] or 0)
+                    disk_logical_bytes, disk_stored_bytes = count_tool_sizes(completed.stdout)
+                    read_by_disk[index] = disk_logical_bytes if disk_logical_bytes is not None else disk_total_bytes
+                    output = {
+                        "index": index,
+                        "disk_label": disk.get("name") or disk.get("disk_label"),
+                        "datastore_path": datastore_path,
+                        "transfer_datastore_path": transfer_datastore_path,
+                        "logical_bytes": disk_logical_bytes,
+                        "stored_bytes": disk_stored_bytes,
+                        "compression_ratio": _compression_ratio(disk_logical_bytes, disk_stored_bytes),
+                        "uuid": payload.get("uuid") or disk.get("uuid"),
+                        **_disk_size(payload, disk),
+                        "source_disk_type_code": (
+                            payload.get("source_disk_type_code")
+                            if payload.get("source_disk_type_code") is not None
+                            else disk.get("source_disk_type_code")
+                        ),
+                        "source_disk_type_name": (
+                            payload.get("source_disk_type_name")
+                            or disk.get("source_disk_type_name")
+                        ),
+                        "source_disk_eager_zeroed": (
+                            payload.get("source_disk_eager_zeroed")
+                            if payload.get("source_disk_eager_zeroed") is not None
+                            else disk.get("source_disk_eager_zeroed")
+                        ),
+                        **_disk_placement_fields(payload, disk),
+                        "change_id": str(
+                            (
+                                change_id_by_uuid.get(str(payload.get("uuid") or disk.get("uuid") or ""))
+                                or change_id_by_datastore_path.get(datastore_path)
+                                or {}
+                            ).get("change_id")
+                            or ""
+                        ),
+                        "destination_path": "",
+                        "storage_mode": "s3" if repository_type == "s3" else "local",
+                        "repository_type": repository_type or "local",
+                        "repository_id": str(repository.get("id") or "") if isinstance(repository, dict) else "",
+                        "abr_path": repository_abr_path,
+                        "abr_backup_name": disk_backup_name,
+                    }
                     _emit_progress(
-                        progress_callback,
+                        disk_progress,
                         "transfer",
                         progress + progress_span,
                         f"Stored disk {index}/{len(disks)} to repository",
                         worker_mode="vcenter-abr-vmdk-tool",
-                        processed_bytes=total_read_bytes,
-                        transferred_bytes=total_transferred_bytes,
+                        processed_bytes=read_by_disk[index],
+                        transferred_bytes=stored_so_far(),
                     )
+                    return output
 
+                disk_outputs = move_disks(back_up_disk)
+
+            total_read_bytes = sum(read_by_disk.values())
+            total_transferred_bytes = stored_so_far()
             # S3 repositories stream straight to the bucket, so there is no local
             # directory to measure -- fall back to the read-side estimate.
             if repository_type == "s3":

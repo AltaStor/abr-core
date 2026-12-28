@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from python.srv.core.mongo_db_wrapper import HYPERVISORS, TASKS
+from python.srv.core import task_history
+from python.srv.core.mongo_db_wrapper import HYPERVISORS
 from python.srv.core.storage_tool import (
     SECRET_MASK,
     STORAGE_LAYOUT_BY_NAME,
@@ -165,7 +166,9 @@ def _worse(first: str, second: str) -> str:
 
 def _run_sessions(run: dict[str, Any]) -> list[tuple[str, dict[str, Any], str]]:
     """The ID, the stored record and the result of each session of a run. A retried session counts with its retry."""
-    sessions = [(str(session_id), TASKS.get(str(session_id))) for session_id in run.get("session_ids") or []]
+    session_ids = [str(session_id) for session_id in run.get("session_ids") or []]
+    known = task_history.by_id(session_ids)
+    sessions = [(session_id, known.get(session_id)) for session_id in session_ids]
     return [
         (session_id, task, "running" if backup_retries.retry_pending(task) else _session_run_result(task))
         for session_id, task in sessions

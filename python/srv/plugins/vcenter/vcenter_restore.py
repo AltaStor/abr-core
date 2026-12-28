@@ -44,7 +44,7 @@ from .disk_transport import (
 )
 
 logger = logging.getLogger(__name__)
-from . import vcenter_inplace
+from . import disk_lanes, vcenter_inplace
 from .vcenter_backup import (
     VCenterBackupError,
     _build_vddk_args,
@@ -580,6 +580,17 @@ def _load_manifest_for_point(point: dict[str, Any], repository: dict[str, Any] |
     return _load_point_manifest(point, repository=repository)
 
 
+def _manifests_read_already(
+    parameters: dict[str, Any], selected_point: dict[str, Any] | None, manifest: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    if selected_point is None:
+        return {}
+    given_path = str(parameters.get("manifest_path") or "").strip()
+    if given_path and given_path != _manifest_path_for_point(selected_point):
+        return {}
+    return {str(selected_point.get("id") or "").strip(): manifest}
+
+
 def _resolve_chain_disk_entry(
     manifest: dict[str, Any],
     *,
@@ -626,17 +637,24 @@ def _resolve_abr_restore_layers(
     selected_disk: dict[str, Any],
     disk_index: int,
     repository: dict[str, Any] | None,
+    manifests: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve the full -> incremental chain of .abr layers to replay.
 
     Works for both local-file and S3 repositories; the mover applies each layer
-    in order onto the same restore target.
+    in order onto the same restore target. manifests holds the manifests read so
+    far, by restore point ID: those it lacks are read and added, so the disks of
+    one restore share them.
     """
+    manifests = {} if manifests is None else manifests
     repository_type = str((repository or {}).get("type") or "").strip().lower()
     layers: list[dict[str, Any]] = []
     base: dict[str, Any] = {}
     for point in _resolve_point_chain(selected_point):
-        manifest = _load_manifest_for_point(point, repository)
+        point_id = str(point.get("id") or "").strip()
+        if point_id not in manifests:
+            manifests[point_id] = _load_manifest_for_point(point, repository)
+        manifest = manifests[point_id]
         disk_entry = _resolve_chain_disk_entry(
             manifest,
             selected_disk=selected_disk,
@@ -1308,6 +1326,8 @@ def run_vcenter_restore(
                         worker_mode="vcenter-abr-vmdk-tool",
                     )
             disk_provisioning: list[dict[str, Any]] = []
+            disk_layers: list[list[dict[str, Any]]] = []
+            chain_manifests = _manifests_read_already(parameters, selected_point, manifest)
             for index, disk in enumerate(disk_entries, start=1):
                 if not isinstance(disk, dict):
                     raise VCenterBackupError("Backup manifest contains an invalid disk entry")
@@ -1320,9 +1340,11 @@ def run_vcenter_restore(
                     selected_disk=disk,
                     disk_index=index,
                     repository=repository,
+                    manifests=chain_manifests,
                 )
                 if not layers:
                     raise VCenterBackupError(f"No .abr restore layers resolved for disk index {index}")
+                disk_layers.append(layers)
                 _fill_exact_capacity(disk, layers, repository)
                 disk_provisioning.append(
                     _resolve_disk_provisioning(
@@ -1407,51 +1429,8 @@ def run_vcenter_restore(
                 if not isinstance(created_disk_paths, list):
                     created_disk_paths = []
 
-                restored_disks: list[dict[str, Any]] = []
-                # Best-effort byte counters surfaced to the Activity page's Read/Sent
-                # columns, mirroring run_vcenter_backup's approach in reverse: READ is
-                # the .abr layer files' actual size in the repository (or, for S3 where
-                # that's not cheap to measure, the target capacity estimate), and SENT
-                # is the full decompressed size written to the datastore.
-                total_read_bytes = 0
-                total_sent_bytes = 0
+                disk_targets_ready: list[tuple[str, dict[str, Any] | None]] = []
                 for index, disk in enumerate(disk_entries, start=1):
-                    disk_start_time = time.time()
-                    if not isinstance(disk, dict):
-                        raise VCenterBackupError("Backup manifest contains an invalid disk entry")
-                    if _disk_storage_mode(disk, repository) == "s3" and repository_type != "s3":
-                        raise VCenterBackupError("Restore point requires an S3 repository selection")
-                    if selected_point is None:
-                        raise VCenterBackupError("Restore session is missing point_id for .abr restore")
-                    abr_layers = _resolve_abr_restore_layers(
-                        selected_point=selected_point,
-                        selected_disk=disk,
-                        disk_index=index,
-                        repository=repository,
-                    )
-                    disk_capacity_gb = _disk_capacity_gb(disk)
-                    # What THIS disk contributes, kept separate from the running
-                    # totals so the per-layer reporter below can interpolate
-                    # across it live. The totals are banked only once the disk is
-                    # actually written (see "Successfully restored disk") --
-                    # adding them up front made both counters jump to their
-                    # finished value before a single block moved, which left the
-                    # console with two samples for the whole run and so no rate
-                    # to derive: the restore showed no throughput at all.
-                    base_read_bytes = total_read_bytes
-                    base_sent_bytes = total_sent_bytes
-                    disk_sent_bytes = int(disk_capacity_gb * 1024**3)
-                    disk_read_bytes = 0
-                    if abr_layers:
-                        disk_sent_bytes = layers_bytes(abr_layers, "logical_bytes", disk_sent_bytes)
-                        if repository_type != "s3":
-                            disk_read_bytes = sum(
-                                _abr_backup_files_size_bytes(str(layer["abr_path"]), str(layer["abr_backup_name"]))
-                                for layer in abr_layers
-                            )
-                        else:
-                            disk_read_bytes = layers_bytes(abr_layers, "stored_bytes", int(disk_capacity_gb * 1024**3))
-
                     source_datastore_path = str(disk.get("datastore_path") or "")
                     disk_datastore_name = _disk_target_datastore_name(disk, datastore_map, target_datastore_name, disk_targets, index)
                     restore_target = (
@@ -1467,17 +1446,7 @@ def run_vcenter_restore(
                     if is_in_place and not over_soap:
                         restore_target = in_place_disks[index - 1]["new_path"]
                         disk_datastore_name = in_place_disks[index - 1]["datastore"]
-                    logger.info(
-                        "Restoring VM disk %d/%d from %s to %s",
-                        index,
-                        len(disk_entries),
-                        abr_layers[-1]["source"] if abr_layers else "(none)",
-                        restore_target,
-                    )
                     provisioning = disk_provisioning[index - 1]
-                    requested_disk_type = provisioning["requested"]
-                    resolved_disk_type_code = provisioning["code"]
-
                     attachment: dict[str, Any] | None = None
                     if over_soap and not provisioning["thin_provisioned"]:
                         thick_kept_thin.append(index)
@@ -1485,8 +1454,8 @@ def run_vcenter_restore(
                         node.create_managed_disk(
                             datastore_name=disk_datastore_name,
                             disk_path=restore_target,
-                            capacity_gb=disk_capacity_gb,
-                            disk_type_code=resolved_disk_type_code,
+                            capacity_gb=_disk_capacity_gb(disk),
+                            disk_type_code=provisioning["code"],
                             eager_zeroed=provisioning["eager_zeroed"],
                         )
                         if is_in_place:
@@ -1500,17 +1469,70 @@ def run_vcenter_restore(
                             eager_zeroed=provisioning["eager_zeroed"],
                             placement=disk_placements[index - 1] if disk_placements else None,
                         )
+                    disk_targets_ready.append((restore_target, attachment))
+
+                # Best-effort byte counters surfaced to the Activity page's Read/Sent
+                # columns, mirroring run_vcenter_backup's approach in reverse: READ is
+                # the .abr layer files' actual size in the repository (or, for S3 where
+                # that's not cheap to measure, the target capacity estimate), and SENT
+                # is the full decompressed size written to the datastore.
+                moved_bytes: dict[int, tuple[int, int]] = {}
+                meter = disk_lanes.DisksProgress(
+                    progress_callback,
+                    base=20,
+                    end=80,
+                    count=len(disk_entries),
+                    summed=("processed_bytes", "transferred_bytes"),
+                )
+                shared_vm = (
+                    disk_lanes.SharedVm(
+                        hold=lambda: node.block_relocation(str(created_vm.get("vm_moref") or "")),
+                        release=lambda: node.release_access_lock(create_vm_name, str(created_vm.get("vm_moref") or "")),
+                    )
+                    if not over_soap
+                    else None
+                )
+
+                def restore_disk(item: tuple[int, dict[str, Any]], halted: Callable[[], bool]) -> dict[str, Any]:
+                    index, disk = item
+                    abr_layers = disk_layers[index - 1]
+                    disk_start_time = time.time()
+                    disk_capacity_gb = _disk_capacity_gb(disk)
+                    disk_sent_bytes = int(disk_capacity_gb * 1024**3)
+                    disk_read_bytes = 0
+                    if abr_layers:
+                        disk_sent_bytes = layers_bytes(abr_layers, "logical_bytes", disk_sent_bytes)
+                        if repository_type != "s3":
+                            disk_read_bytes = sum(
+                                _abr_backup_files_size_bytes(str(layer["abr_path"]), str(layer["abr_backup_name"]))
+                                for layer in abr_layers
+                            )
+                        else:
+                            disk_read_bytes = layers_bytes(abr_layers, "stored_bytes", int(disk_capacity_gb * 1024**3))
+
+                    restore_target, attachment = disk_targets_ready[index - 1]
+                    provisioning = disk_provisioning[index - 1]
+                    requested_disk_type = provisioning["requested"]
+                    resolved_disk_type_code = provisioning["code"]
+                    logger.info(
+                        "Restoring VM disk %d/%d from %s to %s",
+                        index,
+                        len(disk_entries),
+                        abr_layers[-1]["source"] if abr_layers else "(none)",
+                        restore_target,
+                    )
                     progress = min(20 + int((index - 1) * 55 / max(len(disk_entries), 1)), 80)
                     progress_span = max(1, min(20 + int(index * 55 / max(len(disk_entries), 1)), 80) - progress)
+                    disk_progress = meter.disk(index, progress)
                     _emit_progress(
-                        progress_callback,
+                        disk_progress,
                         "transfer",
                         progress,
                         f"Restoring disk {index}/{len(disk_entries)} to {restore_target}",
                         worker_mode="vcenter-abr-vmdk-tool",
                         current_disk=restore_target,
-                        processed_bytes=base_read_bytes,
-                        transferred_bytes=base_sent_bytes,
+                        processed_bytes=0,
+                        transferred_bytes=0,
                     )
                     if abr_layers:
                         restore_runs = _abr_restore_runs(abr_layers, tool_path=tool_path, repository=repository)
@@ -1537,14 +1559,10 @@ def run_vcenter_restore(
                             # same way its progress band is split, so the counters
                             # and the bar advance together instead of each layer
                             # replaying the whole disk's bytes from the start.
-                            layer_read_base = base_read_bytes + int((layer_index - 1) * disk_read_bytes / layer_count)
-                            layer_read_bytes = (
-                                base_read_bytes + int(layer_index * disk_read_bytes / layer_count) - layer_read_base
-                            )
-                            layer_sent_base = base_sent_bytes + int((layer_index - 1) * disk_sent_bytes / layer_count)
-                            layer_sent_bytes = (
-                                base_sent_bytes + int(layer_index * disk_sent_bytes / layer_count) - layer_sent_base
-                            )
+                            layer_read_base = int((layer_index - 1) * disk_read_bytes / layer_count)
+                            layer_read_bytes = int(layer_index * disk_read_bytes / layer_count) - layer_read_base
+                            layer_sent_base = int((layer_index - 1) * disk_sent_bytes / layer_count)
+                            layer_sent_bytes = int(layer_index * disk_sent_bytes / layer_count) - layer_sent_base
                             command = _build_abr_restore_command(
                                 tool_path=tool_path,
                                 repository=repository,
@@ -1578,14 +1596,15 @@ def run_vcenter_restore(
                                 data_host=target_host_name,
                                 disk_label=f"disk {index}/{len(disk_entries)}",
                                 datastore_path=restore_target,
-                                progress_callback=progress_callback,
+                                progress_callback=disk_progress,
                                 env=tool_env,
                                 check=False,
                                 capture_output=True,
                                 text=True,
-                                should_cancel=lambda: cancel_requested(task_id),
+                                should_cancel=lambda: halted() or cancel_requested(task_id),
+                                shared_vm=shared_vm,
                                 on_progress=_disk_tool_progress_reporter(
-                                    progress_callback,
+                                    disk_progress,
                                     base_progress=layer_base,
                                     progress_span=layer_span,
                                     message_prefix=f"Restoring disk {index}/{len(disk_entries)}",
@@ -1612,37 +1631,59 @@ def run_vcenter_restore(
                         attachment = node.adopt_restored_disk(
                             create_vm_name, created_vm["planned_disks"][index - 1], vm_moref=str(created_vm.get("vm_moref") or "")
                         )
-                        _emit_progress(
-                            progress_callback,
-                            "transfer",
-                            min(20 + int(index * 55 / max(len(disk_entries), 1)), 80),
-                            f"Disk {index}/{len(disk_entries)} attached to {attachment['controller']} unit {attachment['unit']}",
-                            worker_mode="vcenter-abr-vmdk-tool",
-                        )
                     disk_duration = time.time() - disk_start_time
                     logger.info("Successfully restored disk %d in %.2f seconds.", index, disk_duration)
-                    total_read_bytes = base_read_bytes + disk_read_bytes
-                    total_sent_bytes = base_sent_bytes + disk_sent_bytes
-
-                    restored_disks.append(
-                        {
-                            "index": index,
-                            "source_backup_path": abr_layers[-1]["source"],
-                            "storage_mode": _disk_storage_mode(disk, repository),
-                            "restore_layers": abr_layers,
-                            "restored_datastore_path": restore_target,
-                            "backup_mode": manifest.get("backup_mode"),
-                            "source_disk_type_code": disk.get("source_disk_type_code"),
-                            "source_disk_type_name": disk.get("source_disk_type_name"),
-                            "source_disk_eager_zeroed": disk.get("source_disk_eager_zeroed"),
-                            "attachment": attachment,
-                            **_disk_type_details(
-                                requested_disk_type,
-                                resolved_disk_type_code,
-                                provisioning["eager_zeroed"],
-                            ),
-                        }
+                    moved_bytes[index] = (disk_read_bytes, disk_sent_bytes)
+                    report_end = _emit_progress if over_soap else _note_after_swap
+                    report_end(
+                        disk_progress,
+                        "transfer",
+                        progress + progress_span,
+                        (
+                            f"Disk {index}/{len(disk_entries)} attached to {attachment['controller']} unit {attachment['unit']}"
+                            if over_soap
+                            else f"Restored disk {index}/{len(disk_entries)} to {restore_target}"
+                        ),
+                        worker_mode="vcenter-abr-vmdk-tool",
+                        processed_bytes=disk_read_bytes,
+                        transferred_bytes=disk_sent_bytes,
                     )
+                    return {
+                        "index": index,
+                        "source_backup_path": abr_layers[-1]["source"],
+                        "storage_mode": _disk_storage_mode(disk, repository),
+                        "restore_layers": abr_layers,
+                        "restored_datastore_path": restore_target,
+                        "backup_mode": manifest.get("backup_mode"),
+                        "source_disk_type_code": disk.get("source_disk_type_code"),
+                        "source_disk_type_name": disk.get("source_disk_type_name"),
+                        "source_disk_eager_zeroed": disk.get("source_disk_eager_zeroed"),
+                        "attachment": attachment,
+                        **_disk_type_details(
+                            requested_disk_type,
+                            resolved_disk_type_code,
+                            provisioning["eager_zeroed"],
+                        ),
+                    }
+
+                lanes = 1 if over_soap else disk_lanes.parallel_disks(len(disk_entries))
+                if lanes > 1:
+                    _emit_progress(
+                        progress_callback,
+                        "transfer",
+                        20,
+                        f"Restoring {lanes} of the {len(disk_entries)} disks of {target_vm_name} at a time",
+                        worker_mode="vcenter-abr-vmdk-tool",
+                    )
+                try:
+                    restored_disks = disk_lanes.run_in_lanes(
+                        list(enumerate(disk_entries, start=1)), restore_disk, lanes=lanes
+                    )
+                finally:
+                    if shared_vm is not None:
+                        shared_vm.settle()
+                total_read_bytes = sum(read for read, _sent in moved_bytes.values())
+                total_sent_bytes = sum(sent for _read, sent in moved_bytes.values())
 
                 # Every disk of a new VM is written, so nothing below may destroy it: what still fails is a warning, and a
                 # stop request leaves the VM as it is
@@ -1878,6 +1919,7 @@ def run_vcenter_restore(
             selected_disk=manifest_disk_entry,
             disk_index=int(manifest_disk_entry.get("index") or 1),
             repository=repository,
+            manifests=_manifests_read_already(parameters, selected_point, manifest),
         )
         if not abr_layers:
             raise VCenterBackupError(f"No .abr restore layers resolved for disk {original_datastore_path}")

@@ -163,11 +163,11 @@ def find_replica(node: VCenterNode, vm_id: str) -> dict[str, Any] | None:
 @_looking_up("the replicas of the job")
 def replicas_with_marker(node: VCenterNode, marker_prefix: str) -> list[dict[str, Any]]:
     found = []
-    for vm in node._list_vms():
+    for vm, properties in node._retrieve_properties(vim.VirtualMachine, ["config.annotation"]):
+        if marker_prefix not in str(properties.get("config.annotation") or ""):
+            continue
         try:
-            config = getattr(vm, "config", None)
-            if config is not None and marker_prefix in str(getattr(config, "annotation", "") or ""):
-                found.append(_state(vm))
+            found.append(_state(vm))
         except vmodl.fault.ManagedObjectNotFound:
             logger.info(
                 "Skipping VM %s: it was deleted from vCenter %s while the replicas of the job were looked up",

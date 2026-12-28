@@ -15,7 +15,8 @@ from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from python.srv.core.mongo_db_wrapper import JOBS, REPOSITORIES, TASKS, catalog_entries
+from python.srv.core import task_history
+from python.srv.core.mongo_db_wrapper import JOBS, REPOSITORIES
 
 from . import email_channel
 from .notification_events import CERTIFICATE_WARNING_DAYS
@@ -82,15 +83,16 @@ def _attempts(vm: dict[str, Any]) -> int:
     """How many times the run tried to back the VM up: the attempt of its last session (ABR-705)."""
     from . import backup_retries
 
-    sessions = [TASKS.get(session_id) for session_id in vm.get("session_ids") or []]
-    return max((backup_retries.attempt_of(task) for task in sessions if isinstance(task, dict)), default=1)
+    sessions = task_history.by_id(vm.get("session_ids") or [])
+    return max((backup_retries.attempt_of(task) for task in sessions.values()), default=1)
 
 
 def _not_retried(vm: dict[str, Any]) -> bool:
     """A failed VM whose last session failed on something a retry cannot fix, so it was not retried (ABR-705)."""
     from . import backup_retries
 
-    last = TASKS.get(str((vm.get("session_ids") or [""])[-1]))
+    last_id = str((vm.get("session_ids") or [""])[-1])
+    last = task_history.by_id([last_id]).get(last_id)
     return vm.get("result") == "failed" and isinstance(last, dict) and backup_retries.not_retried(last)
 
 
@@ -103,8 +105,9 @@ def _backup_finished(task: dict[str, Any]) -> None:
     if not isinstance(job, dict):
         return
     run_id = str(task.get("run_id") or task.get("id"))
-    session_ids = [task_id for task_id, item in catalog_entries(TASKS) if str(item.get("run_id") or "") == run_id] if task.get("run_id") else [str(task["id"])]
-    first = min((TASKS.get(task_id) or {}).get("created_at") or "" for task_id in session_ids) if session_ids else task.get("created_at")
+    sessions = task_history.of_run(run_id) if task.get("run_id") else [task]
+    session_ids = [str(item["id"]) for item in sessions]
+    first = min((str(item.get("created_at") or "") for item in sessions), default=task.get("created_at"))
     summary = job_views.job_run_summary(
         {"last_run": {"id": run_id, "trigger": task.get("trigger") or "manual", "started_at": first, "session_ids": session_ids}}
     )

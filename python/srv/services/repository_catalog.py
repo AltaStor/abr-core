@@ -29,13 +29,13 @@ from functools import partial
 from typing import Any, Iterable
 from urllib.parse import urlsplit, urlunsplit
 
+from python.srv.core import task_history
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     HYPERVISORS,
     JOBS,
     REPOSITORIES,
     RESOURCES_BY_HV,
-    TASKS,
     catalog_records,
     load_system_state,
     persist_system_state,
@@ -664,7 +664,10 @@ def _remove_definitions(repository: dict[str, Any], folder: str, names: list[str
 
 
 def _backups_finished_since(moment: datetime, now: datetime) -> bool:
-    for task in catalog_records(TASKS):
+    a_day_before = (moment - timedelta(days=1)).isoformat()
+    ended_lately = [{"result.finished_at": {"$gt": a_day_before}}, {"result.finished_at": None}]
+    fields = {"id": 1, "finished_at": 1, "updated_at": 1, "result.finished_at": 1, "result.point_id": 1}
+    for task in task_history.candidates({"result.point_id": {"$gt": ""}, "$or": ended_lately}, fields):
         result = task.get("result") if isinstance(task.get("result"), dict) else {}
         if not result.get("point_id"):
             continue

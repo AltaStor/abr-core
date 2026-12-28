@@ -14,10 +14,10 @@ from python.srv.core.mongo_db_wrapper import (
     JOBS,
     TASK_LOCK,
     TASKS,
-    catalog_records,
     persist_task,
     update_job,
 )
+from python.srv.core.task_catalog import created_and_id
 from python.srv.core.utils import utc_now
 
 LOGGER = logging.getLogger(__name__)
@@ -114,7 +114,7 @@ def _job_and_vm(task: dict[str, Any]) -> tuple[str, str]:
 def _newest_backups() -> dict[tuple[str, str], str]:
     """When the newest backup of each VM in each job was created."""
     newest: dict[tuple[str, str], str] = {}
-    for task in catalog_records(TASKS):
+    for task in TASKS.all_known():
         if task.get("task_type") == "backup":
             key, created = _job_and_vm(task), str(task.get("created_at") or "")
             if created > newest.get(key, ""):
@@ -130,7 +130,7 @@ def _superseded(task: dict[str, Any], newest: dict[tuple[str, str], str] | None 
         _job_and_vm(other) == _job_and_vm(task)
         and str(other.get("task_type") or "") == "backup"
         and str(other.get("created_at") or "") > created
-        for other in catalog_records(TASKS)
+        for other in TASKS.all_known()
     )
 
 
@@ -212,7 +212,7 @@ def start_due_retries(now: datetime | None = None) -> list[dict[str, Any]]:
     started: list[dict[str, Any]] = []
     with _LOCK:
         newest = _newest_backups()
-        for task in catalog_records(TASKS):
+        for task in sorted(TASKS.all_known(), key=created_and_id):
             due = retry_due_at(task, newest)
             if due is None or due > moment:
                 continue

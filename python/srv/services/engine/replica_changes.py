@@ -7,7 +7,7 @@ import logging
 from typing import Any
 
 from python.srv.core.disk_sizes import matches_recorded_size
-from python.srv.core.mongo_db_wrapper import HYPERVISORS, TASKS, catalog_records
+from python.srv.core.mongo_db_wrapper import HYPERVISORS, TASKS
 from python.srv.core.utils import utc_now
 from python.srv.plugins import build_hypervisor_plugin
 from python.srv.plugins.vcenter import vcenter_replica
@@ -110,7 +110,7 @@ def _snapshot_name(job_id: str, session_id: str) -> str:
 def _previous_session(job_id: str, session_id: str) -> dict[str, Any] | None:
     earlier = [
         task
-        for task in catalog_records(TASKS)
+        for task in TASKS.all_known()
         if isinstance(task, dict)
         and str(task.get("job_id") or "") == job_id
         and str(task.get("id") or "") != session_id

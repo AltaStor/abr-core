@@ -25,6 +25,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pymongo.errors import PyMongoError
 
+from python.srv.core import task_history
 from python.srv.core.logger_conf import close_crash_reporting, setup_logging
 
 setup_logging(component="srv", file_level="INFO")
@@ -76,7 +77,6 @@ from .core.mongo_db_wrapper import (
     REPOSITORIES,
     RESOURCES_BY_HV,
     SESSIONS,
-    TASKS,
     USERS,
     close_database,
     database_answers,
@@ -118,8 +118,8 @@ from .services.api_errors import (
 )
 from .services.engine import chain_verify
 
-# Total worker threads in the task pool. Backups among them are further capped by
-# MAX_CONCURRENT_BACKUPS so a small, MongoDB-co-located host stays responsive.
+# Total worker threads in the task pool. Backup copies among them are further capped by
+# MAX_CONCURRENT_BACKUPS, and the backups of VMs by how many may run on one host.
 WORKER_COUNT = env_int("BACKUP_WORKER_COUNT")
 MAX_CONCURRENT_BACKUPS = env_int("MAX_CONCURRENT_BACKUPS")
 TASK_POOL: TaskProcessPool | None = None
@@ -326,8 +326,7 @@ async def lifespan(_: FastAPI):
                 logger.info("Recorded the encryption key id on %d backup point(s).", identified)
         except Exception:
             logger.exception("Encryption key id backfill failed; continuing startup without it.")
-        TASKS.clear()
-        TASKS.update(load_tasks())
+        load_tasks()
         try:
             # Before the interrupted tasks: a file-level restore session left open ends, it is not retried or swept.
             ended = flr_sessions.recover_at_startup()
@@ -391,7 +390,7 @@ async def lifespan(_: FastAPI):
             len(REPOSITORIES),
             len(BACKUPS),
             len(JOBS),
-            len(TASKS),
+            task_history.count(),
             len(USERS),
             len(CUSTOM_ROLES),
         )

@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 from uuid import uuid4
 
+from python.srv.core import task_history
 from python.srv.core.mongo_db_wrapper import (
     REPOSITORIES,
     TASK_LOCK,
@@ -557,7 +558,7 @@ def list_sessions(user: Mapping[str, Any], *, active_only: bool = True) -> list[
     """The user's sessions, every user's for an administrator, newest first."""
     tasks = [
         task
-        for task in catalog_records(TASKS)
+        for task in (catalog_records(TASKS) if active_only else task_history.candidates({"task_type": SESSION_TYPE}))
         if task.get("task_type") == SESSION_TYPE
         and _may_use(task, user)
         and (not active_only or str(task.get("status") or "") in ACTIVE_STATUSES)

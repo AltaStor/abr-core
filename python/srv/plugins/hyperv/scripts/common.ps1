@@ -115,7 +115,11 @@ function Get-AbrDriveInfo($Drive) {
     }
     $extension = ''
     if ($path) { $extension = [System.IO.Path]::GetExtension($path).ToLowerInvariant() }
-    if ($null -ne $Drive.DiskNumber -or -not $path -or
+    if ($null -eq $Drive.DiskNumber -and -not $path) {
+        $info.unsupported_reason = 'the drive has no disk file'
+        return [pscustomobject]$info
+    }
+    if ($null -ne $Drive.DiskNumber -or
         @('.vhdx', '.avhdx', '.vhd', '.avhd', '.vhds') -notcontains $extension) {
         $info.unsupported_reason = 'pass-through physical disk'
         return [pscustomobject]$info

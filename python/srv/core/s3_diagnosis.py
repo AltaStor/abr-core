@@ -53,6 +53,8 @@ _UNKNOWN_KEY = re.compile(r"InvalidAccessKeyId|Access Key Id you provided does n
 _BAD_SIGNATURE = re.compile(r"SignatureDoesNotMatch|signature we calculated does not match|Invalid signature", re.IGNORECASE)
 _NO_BUCKET = re.compile(r"NoSuchBucket|specified bucket does not exist|bucket does not exist", re.IGNORECASE)
 _DENIED = re.compile(r"AccessDenied|Access Denied|\bForbidden\b", re.IGNORECASE)
+_MAY_NOT_CREATE = re.compile(rf"{_DENIED.pattern}|not entitled|not authorized|not allowed to create", re.IGNORECASE)
+_NOT_CREATED = re.compile(r"^(?:error:\s*)?Failed to create S3 bucket '", re.IGNORECASE | re.MULTILINE)
 _LOCKED = re.compile(r"WORM|retention|locked|legal hold", re.IGNORECASE)
 _TOOL_NOISE = (
     re.compile(r"^Failed to create S3 bucket '[^']*'(?: at endpoint \S+)?: ", re.IGNORECASE),
@@ -100,25 +102,38 @@ def without_create_hint(text: Any) -> str:
     return _CREATE_HINT.sub(".", str(text or ""))
 
 
-def describe_s3_failure(config: dict[str, Any], tool_text: Any, *, ask_server: bool = True) -> S3Failure:
+def describe_s3_failure(
+    config: dict[str, Any], tool_text: Any, *, ask_server: bool = True, create_bucket: bool = False
+) -> S3Failure:
+    failure = _s3_failure(config, tool_text, ask_server=ask_server)
+    if not create_bucket:
+        return failure
+    return S3Failure(failure.check, failure.message.replace(f"; {CREATE_BUCKET_ADVICE}", "."))
+
+
+def _s3_failure(config: dict[str, Any], tool_text: Any, *, ask_server: bool) -> S3Failure:
     detail = tool_detail(tool_text)
+    not_created = _NOT_CREATED.search(str(tool_text or "")) is not None
+    explained_by_creation = (BUCKET_EXISTS, BUCKET_ACCESS) if not_created else ()
     found = failure_from_text(config, detail)
-    if found is not None:
+    if found is not None and found.check not in explained_by_creation:
         return found
-    if ask_server:
-        reply = ask_bucket(config)
-        if isinstance(reply, S3Failure):
-            return reply
-        if reply is not None:
-            found = failure_from_reply(config, reply)
-            if found is not None:
-                return found
+
+    reply = ask_bucket(config) if ask_server else None
+    if isinstance(reply, S3Failure):
+        return reply
+    found = failure_from_reply(config, reply) if reply is not None else None
+    if found is not None and found.check not in explained_by_creation:
+        return found
+
+    if not_created and (reply is None or found is not None):
+        return _uncreated_bucket(config, detail, missing=found is not None and found.check == BUCKET_EXISTS)
     shown = detail or "the S3 server gave no reason"
     return S3Failure(CONNECTIVITY, f"S3 bucket '{_bucket(config)}' could not be used at {_where(config)}: {shown}")
 
 
-def describe_probe_failure(config: dict[str, Any], error: Any) -> S3Failure:
-    failure = describe_s3_failure(config, error)
+def describe_probe_failure(config: dict[str, Any], error: Any, *, create_bucket: bool = False) -> S3Failure:
+    failure = describe_s3_failure(config, error, create_bucket=create_bucket)
     step = str(getattr(error, "step", "") or "")
     detail = tool_detail(error)
     if step not in ("read", "delete") or failure.check not in (BUCKET_ACCESS, CONNECTIVITY) or _LOCKED.search(detail):
@@ -295,6 +310,21 @@ def _missing_bucket(config: dict[str, Any]) -> S3Failure:
     return S3Failure(
         BUCKET_EXISTS,
         f"S3 bucket '{_bucket(config)}' does not exist at {_where(config)}. Check its name; {CREATE_BUCKET_ADVICE}",
+    )
+
+
+def _uncreated_bucket(config: dict[str, Any], reason: str, *, missing: bool) -> S3Failure:
+    key = f"the access key '{config.get('access_key') or ''}'"
+    state = f"S3 bucket '{_bucket(config)}' does not exist at {_where(config)}"
+    if not missing:
+        state += f" or {key} may not use it"
+    shown = reason or "the S3 server gave no reason"
+    if not _MAY_NOT_CREATE.search(reason):
+        return S3Failure(BUCKET_EXISTS if missing else BUCKET_ACCESS, f"{state}, and it could not be created: {shown}.")
+    return S3Failure(
+        BUCKET_ACCESS,
+        f"{state}, and {key if missing else 'the key'} may not create it: {shown}. Check the bucket's name, and give the "
+        "key permission to create buckets (s3:CreateBucket) or create the bucket yourself and leave out --create-bucket.",
     )
 
 

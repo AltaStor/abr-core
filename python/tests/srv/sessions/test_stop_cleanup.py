@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import pathlib
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -192,11 +193,12 @@ class RestoreLayerCancellationTests(unittest.TestCase):
                 _run_restore_layer(["abr-vmdk-tool", "restore"], check=False, **self.TARGET)
 
     def test_an_uninterrupted_layer_returns_the_completed_process(self) -> None:
+        completed = subprocess.CompletedProcess([], 0, "", "")
         with patch(
             "python.srv.plugins.vcenter.vcenter_restore.run_capped",
-            return_value="completed",
+            return_value=completed,
         ):
-            self.assertEqual(_run_restore_layer(["abr-vmdk-tool", "restore"], **self.TARGET), "completed")
+            self.assertEqual(_run_restore_layer(["abr-vmdk-tool", "restore"], **self.TARGET), completed)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,36 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- vSphere: backups, restores and the first run of a replication move two disks of a VM at a time, and two backups run at
+  a time on each ESXi host, where one disk moved after another and one backup ran at a time on the whole server. A full backup of a VM
+  with two disks of 1.5 GB data took 20 seconds in place of 23 in a test lab. New settings hold the limits:
+  `ALTASTOR_VSPHERE_PARALLEL_DISKS`, `ALTASTOR_VSPHERE_BACKUPS_PER_HOST`, `ALTASTOR_VSPHERE_DISKS_PER_DATASTORE` and
+  `ALTASTOR_VSPHERE_DISKS_PER_SERVER`. `MAX_CONCURRENT_BACKUPS` is now for backup copies only, and backups and copies
+  together leave one worker free for restores. A restore over the vSphere SOAP API still writes one disk after another.
+  When ESXi drops the connection while a disk is opened, as happens now and then when two disks are opened there in the
+  same instant, the disk is opened again, up to two times.
+  [doc/AltaStorCLI.md](doc/AltaStorCLI.md) describes them.
+- vSphere: a restore in place, a restore as a new VM and an update of a replica settle on their VM once, by its MoRef,
+  and no longer list every VM of vCenter to find it again at each step. On a vCenter with about 210 VMs a restore in
+  place listed them 16 times and now once, an update of a replica 14 times and now twice. A restore as a new VM goes on
+  with the VM it created when that is renamed meanwhile, and never takes another VM of the same name for it.
+- vSphere: a replication job finds the replicas that an interrupted run left with one request for the notes of all VMs,
+  where the configuration of each VM was read by itself. On a vCenter with 259 VMs that takes 6 requests in place of 265.
+- vSphere: a restore reads the manifest of each restore point of its chain once and uses it for every disk. A VM with 3
+  disks restored from a chain of 5 restore points read them 31 times, each a run of the disk tool and, in an S3
+  repository, a request to the bucket.
+- vSphere: an inventory scan asks vCenter only for the fields of each VM that it records, not for the whole summary and
+  configuration. On a vCenter with 264 VMs that read takes about 0.55 seconds in place of 1.0 and finds the same.
+- The server keeps only the sessions that are open or left something to clean up, and the newest 1,000 ended ones without
+  their logs, in memory, and reads the others from the catalog database when they are asked for. With 10,000 sessions it
+  starts with 28 MB for them in place of 278 MB and loads them in 0.3 seconds in place of 1.7; 100,000 sessions take
+  77 MB. The session list, its filters, the logs, retries and the history clean-up answer as before. The first start
+  adds the indexes this needs, which takes about 3 seconds with 100,000 sessions. While the database does not answer,
+  the session list shows the sessions in memory. [doc/TaskProcessing.md](doc/TaskProcessing.md#what-stays-in-memory)
+  describes it.
+
 ### Fixed
 
 - vSphere: a backup whose vCenter took a request and never answered it, as after a crash of vCenter or with a hung
@@ -14,6 +44,16 @@ All notable changes to this project are documented in this file.
   updates and inventory scans, and for an ESXi host.
 - vSphere: a backup that lost its connection to vCenter while the snapshot was created forgot that snapshot, so it could
   stay on the VM. The backup now removes it, or the next backup of the VM does.
+- Hyper-V: a backup whose VM is removed from the host right after its checkpoint was taken fails with "Virtual machine
+  ... is not on any node of ..." and no longer with "has no disk this backup can read (pass-through physical disk)". A
+  drive without a disk file is skipped as "the drive has no disk file", not as a pass-through disk.
+- `abr repo add` and `repo edit` with `--create-bucket` say when the access key may not create the bucket and give the
+  storage's reason, such as "not entitled" of Backblaze B2. They said that the bucket does not exist and advised to pass
+  `--create-bucket`, which was passed.
+- A repository whose storage does not answer, as on an NFS server that is down, no longer stops `abr repo list` and
+  `repo info` for every repository, nor the whole API after about 40 such requests. It is shown as unavailable after at
+  most 10 seconds, with the reason in `repo info`, and the other repositories are listed and used as usual, also when a
+  repository is added, a backup chain is deleted or the inventory backups are listed.
 
 ## v26.12 (2026-12-25)
 

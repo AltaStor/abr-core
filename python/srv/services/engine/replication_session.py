@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Any
 from uuid import uuid4
 
+from python.srv.core import task_history
 from python.srv.core.mongo_db_wrapper import (
     CATALOG_LOCK,
     HYPERVISORS,
@@ -277,8 +278,8 @@ def _run_of(task: dict[str, Any]) -> list[dict[str, Any]]:
         return [task]
     return [
         item
-        for item in catalog_records(TASKS)
-        if isinstance(item, dict) and str(item.get("run_id") or "") == run_id and str(item.get("job_id") or "") == job_id
+        for item in task_history.of_run(run_id)
+        if str(item.get("job_id") or "") == job_id
     ] or [task]
 
 

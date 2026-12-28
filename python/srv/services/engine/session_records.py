@@ -6,10 +6,12 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlencode
 
+from python.srv.core import task_history
 from python.srv.core.mongo_db_wrapper import (
     JOBS,
     REPOSITORIES,
@@ -38,6 +40,7 @@ SESSION_TYPES = (
 SESSIONS_PATH = "/api/v1/sessions"
 
 STOPPED_BEFORE_START_MESSAGE = "Stopped before execution started"
+_STOPPED_BEFORE_START_LINE = "Session stopped before execution started"
 _TERMINAL_SESSION_STATES = {"completed", "failed", "stopped", "canceled"}
 
 
@@ -147,13 +150,7 @@ def _keep_job_name_on_sessions(job: dict[str, Any]) -> None:
     name = str(job.get("name") or "")
     if not job_id or not name:
         return
-    with TASK_LOCK:
-        for task in catalog_records(TASKS):
-            if str(task.get("job_id") or "") != job_id:
-                continue
-            parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
-            if parameters.get("job_name") != name:
-                persist_task({**task, "parameters": {**parameters, "job_name": name}})
+    task_history.keep_job_name(job_id, name)
 
 
 def _session_job(task: dict[str, Any]) -> dict[str, Any] | None:
@@ -255,19 +252,26 @@ def session_to_dto(task: dict[str, Any], *, include_logs: bool = True) -> dict[s
     return dto
 
 
+_COPY_MARKS = ("copy_job", "copy_mode")
+
+
 def session_type_of(task: dict[str, Any]) -> str | None:
     task_type = task.get("task_type")
     parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
-    if task_type == "backup" and (parameters.get("copy_job") or parameters.get("copy_mode")):
+    if task_type == "backup" and any(parameters.get(name) for name in _COPY_MARKS):
         return "backup-copy"
     return task_type
 
 
-def _matching_tasks(
-    *, job_name: str | None = None, session_type: str | None = None, run_id: str | None = None
-) -> list[dict[str, Any]]:
-    """The stored records of the sessions that match, newest first. No session is built for the answer yet."""
-    tasks = catalog_records(TASKS)
+_UNSET = [None, False, "", 0]
+_NOT_LISTED = {"result.disks": 0, "result.vm_config": 0}
+
+
+def _session_filters(
+    *, job_name: str | None, session_type: str | None, run_id: str | None, since: str | None = None
+) -> tuple[dict[str, Any], Callable[[dict[str, Any]], bool]]:
+    query: dict[str, Any] = {}
+    checks: list[Callable[[dict[str, Any]], bool]] = []
     if session_type:
         common._ensure(
             session_type in SESSION_TYPES,
@@ -276,15 +280,64 @@ def _matching_tasks(
             f"type must be one of: {', '.join(SESSION_TYPES)}",
             type=session_type,
         )
-        tasks = [task for task in tasks if session_type_of(task) == session_type]
+        query["task_type"] = session_type
+        if session_type == "backup":
+            query.update({f"parameters.{name}": {"$in": _UNSET} for name in _COPY_MARKS})
+        elif session_type == "backup-copy":
+            query["task_type"] = "backup"
+            query["$or"] = [{f"parameters.{name}": {"$nin": _UNSET}} for name in _COPY_MARKS]
+        checks.append(lambda task: session_type_of(task) == session_type)
     if run_id:
-        tasks = [task for task in tasks if str(task.get("run_id") or "") == run_id]
+        query["run_id"] = run_id
+        checks.append(lambda task: str(task.get("run_id") or "") == run_id)
     if job_name:
         lowered = job_name.lower()
         job_ids = {job_id for job_id, job in catalog_entries(JOBS) if job_records.stored_job_name(job).lower() == lowered}
-        tasks = [task for task in tasks if str(task.get("job_id") or "") in job_ids]
-    tasks.sort(key=common._sort_key, reverse=True)
-    return tasks
+        query["job_id"] = {"$in": sorted(job_ids)}
+        checks.append(lambda task: str(task.get("job_id") or "") in job_ids)
+    if since:
+        cutoff = server_time._parse_dt(since)
+        query["created_at"] = {"$gte": cutoff.isoformat()}
+        checks.append(lambda task: _started_after(task, cutoff))
+    return query, lambda task: all(check(task) for check in checks)
+
+
+def _name_only_in_log(task: dict[str, Any]) -> bool:
+    parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+    return bool(task.get("job_id")) and str(task["job_id"]) not in JOBS and not parameters.get("job_name")
+
+
+def _without_message(task: dict[str, Any]) -> bool:
+    result = task.get("result") if isinstance(task.get("result"), dict) else {}
+    return not result.get("message") and common._session_state(task) in _TERMINAL_SESSION_STATES
+
+
+def with_needed_logs(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    bare = [task for task in tasks if "logs" not in task]
+    logs = {
+        **task_history.logs_of([str(task["id"]) for task in bare if _without_message(task)], with_message=_STOPPED_BEFORE_START_LINE),
+        **task_history.logs_of([str(task["id"]) for task in bare if _name_only_in_log(task)]),
+    }
+    return [{**task, "logs": logs[str(task["id"])]} if str(task.get("id") or "") in logs else task for task in tasks]
+
+
+def _sessions(
+    query: dict[str, Any],
+    matches: Callable[[dict[str, Any]], bool],
+    *,
+    skip: int = 0,
+    limit: int | None = None,
+    include_logs: bool = False,
+) -> tuple[list[dict[str, Any]], int]:
+    def build(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [session_to_dto(task, include_logs=include_logs) for task in with_needed_logs(tasks)]
+
+    def from_memory() -> tuple[list[dict[str, Any]], int]:
+        tasks = sorted(filter(matches, TASKS.all_known()), key=common._sort_key, reverse=True)
+        return build(tasks[skip:] if limit is None else tasks[skip : skip + limit]), len(tasks)
+
+    fields = _NOT_LISTED if include_logs else {**_NOT_LISTED, **task_history.NO_LOGS}
+    return task_history.page(query, skip=skip, limit=limit, fields=fields, build=build, otherwise=from_memory)
 
 
 def list_sessions(
@@ -293,9 +346,10 @@ def list_sessions(
     session_type: str | None = None,
     run_id: str | None = None,
     include_logs: bool = True,
+    limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    tasks = _matching_tasks(job_name=job_name, session_type=session_type, run_id=run_id)
-    return [session_to_dto(task, include_logs=include_logs) for task in tasks]
+    query, matches = _session_filters(job_name=job_name, session_type=session_type, run_id=run_id)
+    return _sessions(query, matches, limit=limit, include_logs=include_logs)[0]
 
 
 def _sessions_link(path_params: dict[str, Any], limit: int, offset: int) -> str:
@@ -330,10 +384,11 @@ def list_sessions_page(
 ) -> dict[str, Any]:
     """One newest-first page of the session list, with the unpaged match count.
 
-    The whole task catalog lives in memory (see mongo_db_wrapper.TASKS), so the
-    page is a slice, not a query. The stored records are filtered and sorted,
-    and only the sessions of the page are built. Items here carry no ``logs``
-    (GET /sessions/{id}/log serves those per session).
+    The page comes from the database, with the records the memory holds in place
+    of the stored ones, and only its sessions are built. Without a database, or
+    while it does not answer, the sessions in the memory are filtered and sorted
+    instead. Items here carry no ``logs`` (GET /sessions/{id}/log serves those
+    per session).
 
     The envelope is what lets a client fetch only what it needs rather than
     walking the whole history in chunks: ``total`` is the unpaged match count,
@@ -342,15 +397,9 @@ def list_sessions_page(
     match set itself -- the console asks for the window it actually renders
     instead of paging back through years of runs to build a 14-day chart.
     """
-    tasks = _matching_tasks(job_name=job_name, session_type=session_type, run_id=run_id)
-    if since:
-        cutoff = server_time._parse_dt(since)
-        tasks = [task for task in tasks if _started_after(task, cutoff)]
-
-    total = len(tasks)
+    query, matches = _session_filters(job_name=job_name, session_type=session_type, run_id=run_id, since=since)
     start = max(0, offset)
-    page_tasks = tasks[start:] if limit is None else tasks[start : start + limit]
-    items = [session_to_dto(task, include_logs=False) for task in page_tasks]
+    items, total = _sessions(query, matches, skip=start, limit=limit)
 
     # With no limit the whole match set is one page -- saying "page 1 of 1" is
     # truer than reporting a page size the caller never asked for.
@@ -401,7 +450,7 @@ def _session_end(task: dict[str, Any], result: dict[str, Any]) -> tuple[Any, Any
             finished_at = task.get("updated_at")
     logs = task.get("logs") if isinstance(task.get("logs"), list) else []
     if not message and any(
-        isinstance(entry, dict) and entry.get("message") == "Session stopped before execution started" for entry in logs
+        isinstance(entry, dict) and entry.get("message") == _STOPPED_BEFORE_START_LINE for entry in logs
     ):
         message = STOPPED_BEFORE_START_MESSAGE
     return finished_at, message
@@ -416,17 +465,21 @@ def follows_platform_task(task: dict[str, Any]) -> bool:
     return str(task.get("task_type") or "") in ("backup", "restore") and started
 
 
+def _already_finished(task: dict[str, Any]) -> dict[str, Any]:
+    return {"id": task["id"], "state": common._session_state(task), "message": "Session is already finished"}
+
+
 def stop_session(session_id: str, *, force: bool = False) -> dict[str, Any]:
+    if TASKS.in_memory(session_id) is None:
+        ended = common.stored_record(TASKS, session_id, label="Session")
+        if common._session_state(ended) in _TERMINAL_SESSION_STATES:
+            return _already_finished(ended)
     # Under the lock the pool claims sessions with: a session is stopped in the queue or it runs, never both
     with TASK_LOCK:
         stored = common.stored_record(TASKS, session_id, label="Session")
         current_state = common._session_state(stored)
         if current_state in _TERMINAL_SESSION_STATES:
-            return {
-                "id": stored["id"],
-                "state": current_state,
-                "message": "Session is already finished",
-            }
+            return _already_finished(stored)
         task = dict(stored)
         task["logs"] = list(stored["logs"]) if isinstance(stored.get("logs"), list) else []
         task["updated_at"] = utc_now()
@@ -435,7 +488,7 @@ def stop_session(session_id: str, *, force: bool = False) -> dict[str, Any]:
             task["status"] = "stopped"
             result = task.get("result") if isinstance(task.get("result"), dict) else {}
             task["result"] = {**result, "message": STOPPED_BEFORE_START_MESSAGE, "finished_at": utc_now()}
-            _append_task_log(task, level="warn", message="Session stopped before execution started", component="session")
+            _append_task_log(task, level="warn", message=_STOPPED_BEFORE_START_LINE, component="session")
         else:
             # A queued session whose PVE task still runs has to start once more, to end that task
             task["status"] = "queued" if waits else "stopping"
@@ -467,7 +520,7 @@ def stop_with_server(session_id: str) -> bool:
     One that follows a Proxmox VE task is left alone: the task runs on without the server, and the next start follows
     it again."""
     with TASK_LOCK:
-        stored = TASKS.get(session_id)
+        stored = TASKS.known(session_id)
         if not isinstance(stored, dict):
             return False
         if stored.get("cancel_requested") or common._session_state(stored) in _TERMINAL_SESSION_STATES:

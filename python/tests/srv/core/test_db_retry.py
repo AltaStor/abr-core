@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from pymongo.errors import ConnectionFailure, OperationFailure
 
@@ -97,6 +97,15 @@ class CatalogOutageRetryTests(unittest.TestCase):
                 catalog.upsert()
 
         self.assertEqual(catalog.calls, 3)
+
+    def test_a_streamed_read_that_fails_starts_the_outage_at_once(self) -> None:
+        client = MagicMock()
+        client["catalog"]["tasks"].find.return_value.__enter__.side_effect = ConnectionFailure("refused")
+        database = db_manager.Database(client, "catalog", uri="mongodb://127.0.0.1")
+
+        with self.assertLogs(db_manager.logger, "ERROR"), self.assertRaises(ConnectionFailure):
+            list(database.stream("tasks", {}))
+        self.assertFalse(db_manager.catalog_answers())
 
     def test_an_error_that_is_not_a_lost_connection_is_not_retried_and_starts_no_outage(self) -> None:
         catalog = _FlakyCatalog(failures=100, error=OperationFailure("bad query"))

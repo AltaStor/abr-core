@@ -12,6 +12,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, List, NoReturn, Optional, TypeVar
 from xml.sax.saxutils import escape
 
@@ -467,18 +468,34 @@ class _FetchedNetwork:
         self.name = name
 
 
-class _FetchedGuest:
-    def __init__(self, net: Any) -> None:
-        self.net = net
+_INVENTORY_VM_PATHS = [
+    "name",
+    "summary.config",
+    "summary.runtime",
+    "summary.guest",
+    "config.firmware",
+    "config.hardware.device",
+    "network",
+    "guest.net",
+]
 
 
 class _FetchedVm:
     def __init__(self, obj: Any, props: dict[str, Any], networks: dict[str, _FetchedNetwork]) -> None:
         self._moId = getattr(obj, "_moId", None)
         self.name = props.get("name")
-        self.summary = props.get("summary")
-        self.config = props.get("config")
-        self.guest = _FetchedGuest(props.get("guest.net") or [])
+        self.summary = SimpleNamespace(
+            config=props.get("summary.config"),
+            runtime=props.get("summary.runtime"),
+            guest=props.get("summary.guest"),
+        )
+        self.config = None
+        if any(path.startswith("config.") for path in props):
+            self.config = SimpleNamespace(
+                firmware=props.get("config.firmware"),
+                hardware=SimpleNamespace(device=props.get("config.hardware.device") or []),
+            )
+        self.guest = SimpleNamespace(net=props.get("guest.net") or [])
         self.network = [
             networks.get(str(getattr(ref, "_moId", "")))
             or _FetchedNetwork(str(getattr(ref, "_moId", "")), None, None)
@@ -487,7 +504,7 @@ class _FetchedVm:
 
 
 def _found_vm(obj: Any, props: dict[str, Any]) -> FoundVm:
-    config = getattr(props.get("summary"), "config", None)
+    config = props.get("summary.config")
     return FoundVm(
         moref=str(getattr(obj, "_moId", "") or ""),
         bios_uuid=str(getattr(config, "uuid", "") or ""),
@@ -1004,13 +1021,16 @@ class VCenterNode(Hypervisor):
             )
         return found[0]
 
+    @_retry_on_expired_session
     def _get_vm_by_moref(self, vm_moref: str) -> Optional[Any]:
         if not vm_moref:
             return None
-        for vm in self._list_vms():
-            if getattr(vm, "_moId", None) == vm_moref:
-                return vm
-        return None
+        try:
+            return self._vm_object(vm_moref)
+        except vim.fault.NotAuthenticated:
+            raise
+        except vim.fault.NoPermission:
+            return None
 
     @_retry_on_expired_session
     def _get_host(self, host_name: str) -> Optional[Any]:
@@ -1774,8 +1794,12 @@ class VCenterNode(Hypervisor):
         return any(str(getattr(item, "path", "")) == folder for item in getattr(found, "file", None) or [])
 
     def create_vm_shell(self, *, vm_name: str, **kwargs: Any) -> dict[str, Any]:
+        self._session_vm = None
         with vm_name_being_created(self.host, vm_name):
-            return self._create_vm_shell(vm_name=vm_name, **kwargs)
+            created = self._create_vm_shell(vm_name=vm_name, **kwargs)
+        if created.get("vm_moref"):
+            self._session_vm = (vm_name, str(created["vm_moref"]))
+        return created
 
     def _create_vm_shell(
         self,
@@ -2140,17 +2164,36 @@ class VCenterNode(Hypervisor):
         return self._vm_object(vm_moref) if vm_moref else self._get_vm(vm_name)
 
     def _enable_methods(self, entity: Any, methods: List[str]) -> None:
+        self._change_methods(
+            "EnableMethods",
+            entity,
+            "".join(f"<method>{escape(method)}</method>" for method in methods),
+            refused=f"vCenter refused to re-enable {', '.join(methods)}",
+        )
+
+    def _disable_methods(self, entity: Any, methods: List[str]) -> None:
+        self._change_methods(
+            "DisableMethods",
+            entity,
+            "".join(
+                f"<method><method>{escape(method)}</method><reasonId>{escape(ACCESS_LOCK_SOURCE)}</reasonId></method>"
+                for method in methods
+            ),
+            scope="<sessionScope>true</sessionScope>",
+            refused=f"vCenter refused to disable {', '.join(methods)}",
+        )
+
+    def _change_methods(self, request: str, entity: Any, methods: str, *, refused: str, scope: str = "") -> None:
         stub = self.si._stub
         content = self.si.RetrieveContent()
         body = (
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body>'
-            '<EnableMethods xmlns="urn:vim25">'
+            f'<{request} xmlns="urn:vim25">'
             f'<_this type="AuthorizationManager">{escape(content.authorizationManager._moId)}</_this>'
             f'<entity type="{escape(entity._wsdlName)}">{escape(entity._moId)}</entity>'
-            + "".join(f"<method>{escape(method)}</method>" for method in methods)
-            + f"<sourceId>{escape(ACCESS_LOCK_SOURCE)}</sourceId>"
-            "</EnableMethods></soapenv:Body></soapenv:Envelope>"
+            f"{methods}<sourceId>{escape(ACCESS_LOCK_SOURCE)}</sourceId>{scope}"
+            f"</{request}></soapenv:Body></soapenv:Envelope>"
         ).encode("utf-8")
         headers = {
             "Cookie": stub.cookie,
@@ -2168,10 +2211,15 @@ class VCenterNode(Hypervisor):
         stub.ReturnConnection(connection)
         if response.status != 200:
             fault = re.search(r"<faultstring>(.*?)</faultstring>", payload, re.S)
-            raise RuntimeError(
-                f"vCenter refused to re-enable {', '.join(methods)}: "
-                f"{fault.group(1).strip() if fault else f'HTTP {response.status}'}"
-            )
+            raise RuntimeError(f"{refused}: {fault.group(1).strip() if fault else f'HTTP {response.status}'}")
+
+    @_retry_on_expired_session
+    def block_relocation(self, vm_moref: str) -> None:
+        if self.get_service_type() == "HostAgent":
+            return
+        vm = self._vm_object(vm_moref)
+        if vm is not None and ACCESS_LOCK_METHOD not in list(vm.disabledMethod or []):
+            self._disable_methods(vm, [ACCESS_LOCK_METHOD])
 
     @_retry_on_expired_session
     def release_access_lock(self, vm_name: str, vm_moref: str | None = None) -> bool:
@@ -2961,9 +3009,7 @@ class VCenterNode(Hypervisor):
 
         fetched = [
             (obj, props)
-            for obj, props in self._retrieve_properties(
-                vim.VirtualMachine, ["name", "summary", "config", "network", "guest.net"]
-            )
+            for obj, props in self._retrieve_properties(vim.VirtualMachine, _INVENTORY_VM_PATHS)
             if isinstance(props.get("name"), str) and not props["name"].startswith("vCLS-")
         ]
         identities = [_found_vm(obj, props) for obj, props in fetched]

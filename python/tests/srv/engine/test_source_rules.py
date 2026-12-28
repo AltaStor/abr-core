@@ -20,6 +20,7 @@ ENGINE_STATE = {
     "chain_verify": {"_VERIFY_RUNS", "_VERIFY_RUNS_LOCK"},
     "chain_deletion": {"_RECYCLE_BIN_LOCK"},
     "restore_start": {"_RESTORE_START_LOCK"},
+    "repository_storage": {"_LOCK", "_RUNNING"},
 }
 FOREIGN_MODULE_WRITES = {
     ("python/srv/backup_server.py", "python.srv.services.engine.inventory_admin", "AUTO_DISCOVER_ON_INVENTORY_ADD"): 2,

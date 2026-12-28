@@ -11,6 +11,8 @@ import types
 import json
 from datetime import datetime, timezone
 import subprocess
+import threading
+import time
 import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
@@ -53,6 +55,27 @@ except ModuleNotFoundError:
 
 # Progress the mover prints before its --json result document.
 TOOL_PROGRESS = "2%\n50%\n100%\n"
+ONE_DISK_AT_A_TIME = {"ALTASTOR_VSPHERE_PARALLEL_DISKS": "1", "ALTASTOR_VSPHERE_DISKS_PER_SERVER": "1"}
+TWO_DISKS_AT_A_TIME = {"ALTASTOR_VSPHERE_PARALLEL_DISKS": "2", "ALTASTOR_VSPHERE_DISKS_PER_SERVER": "2"}
+
+
+class ToolsTogether:
+    def __init__(self, count: int = 2) -> None:
+        self.barrier = threading.Barrier(count)
+        self.most = 0
+        self.running = 0
+        self.lock = threading.Lock()
+
+    def __call__(self, command: list[str], kwargs: dict) -> None:
+        with self.lock:
+            self.running += 1
+            self.most = max(self.most, self.running)
+        try:
+            kwargs["on_progress"](40, 0)
+            self.barrier.wait(10)
+        finally:
+            with self.lock:
+                self.running -= 1
 
 
 class FakeLocalizableMessage:
@@ -119,6 +142,7 @@ class FakeVCenterNode:
     keepalive_windows: int = 0
     access_lock_held: bool = False
     access_lock_releases: list[dict[str, object]] = []
+    relocation_blocks: list[str] = []
     raise_on_release_access_lock: Exception | None = None
     consolidation_needed: bool = False
     raise_on_consolidate: Exception | None = None
@@ -317,6 +341,9 @@ class FakeVCenterNode:
         FakeVCenterNode.consolidation_needed = False
         return needed
 
+    def block_relocation(self, vm_moref: str) -> None:
+        FakeVCenterNode.relocation_blocks.append(vm_moref)
+
     def release_access_lock(self, vm_name: str, vm_moref: str | None = None) -> bool:
         FakeVCenterNode.access_lock_releases.append({"vm_name": vm_name, "vm_moref": vm_moref})
         if FakeVCenterNode.raise_on_release_access_lock is not None:
@@ -506,6 +533,7 @@ class TaskExecutorTests(unittest.TestCase):
         self.run_disk_tool_mock = run_disk_tool_patcher.start()
         self.addCleanup(run_disk_tool_patcher.stop)
         self.enterContext(patch("python.srv.services.session_manifests.INDEX_READ_PAUSE_SECONDS", 0))
+        self.enterContext(patch.dict("os.environ", ONE_DISK_AT_A_TIME))
 
         HYPERVISORS.clear()
         RESOURCES_BY_HV.clear()
@@ -550,6 +578,7 @@ class TaskExecutorTests(unittest.TestCase):
         FakeVCenterNode.host_connected = True
         FakeVCenterNode.access_lock_held = False
         FakeVCenterNode.access_lock_releases.clear()
+        FakeVCenterNode.relocation_blocks.clear()
         FakeVCenterNode.raise_on_release_access_lock = None
         FakeVCenterNode.consolidation_needed = False
         FakeVCenterNode.raise_on_consolidate = None
@@ -3337,6 +3366,9 @@ class TaskExecutorTests(unittest.TestCase):
         *,
         fail_tool_for: str | None = None,
         remove_side_effect: Exception | None = None,
+        during_tool=None,
+        progress_callback=None,
+        **parameters,
     ) -> tuple[dict[str, object], list[list[str]], object]:
         HYPERVISORS["hv-vc"] = {
             "id": "hv-vc",
@@ -3443,11 +3475,14 @@ class TaskExecutorTests(unittest.TestCase):
                     "parent_manifest_path": str(parent_manifest),
                     "parent_point_id": "point-full",
                     "tool_path": EXISTING_TOOL_PATH,
+                    **parameters,
                 },
             }
 
             def fake_run(command: list[str], **kwargs) -> FakeCompletedProcess:
                 recorded_commands.append(command)
+                if during_tool is not None:
+                    during_tool(command, kwargs)
                 if fail_tool_for and "--type" in command and any(fail_tool_for in part for part in command):
                     return FakeCompletedProcess(returncode=1, stderr="Error: failed to open parent backup")
                 return FakeCompletedProcess(returncode=0, stdout="Done")
@@ -3461,8 +3496,100 @@ class TaskExecutorTests(unittest.TestCase):
                 ) as remove,
                 patch("python.srv.plugins.vcenter.vcenter_backup._backup_still_stored", return_value=True),
             ):
-                result = run_task(task)
+                result = run_task(task, progress_callback=progress_callback)
         return result, recorded_commands, remove
+
+    def test_two_disks_of_a_backup_are_read_at_the_same_time(self) -> None:
+        for incremental in (True, False):
+            with self.subTest(incremental=incremental), patch.dict("os.environ", TWO_DISKS_AT_A_TIME):
+                tools, events = ToolsTogether(), []
+
+                result, commands, _ = self._two_disk_incremental(
+                    during_tool=tools,
+                    progress_callback=events.append,
+                    incremental=incremental,
+                    incremental_fallback_full=incremental,
+                )
+
+                self.assertEqual(result["status"], "completed", result)
+                self.assertEqual((tools.most, len(commands)), (2, 2))
+                disks = result["result"]["disks"]
+                self.assertEqual([disk["index"] for disk in disks], [1, 2])
+                self.assertEqual([disk["disk_label"] for disk in disks], ["Hard disk 1", "Hard disk 2"])
+                messages = [str(event.get("message")) for event in events]
+                self.assertIn("Backing up 2 of the 2 disks of demo-vm at a time", messages)
+                self.assertTrue([text for text in messages if "disk 1/2: 40%, disk 2/2: 40%" in text], messages)
+                shown = [event["progress"] for event in events if isinstance(event.get("progress"), int)]
+                self.assertEqual(shown, sorted(shown))
+
+    def test_a_backup_blocks_the_relocation_of_the_vm_again_while_a_second_disk_is_still_read(self) -> None:
+        both, first_ended = threading.Barrier(2), threading.Event()
+
+        def during(command: list[str], kwargs: dict) -> None:
+            kwargs["on_progress"](5, 0)
+            both.wait(10)
+            if "01-demo-vm.vmdk" not in command:
+                self.assertTrue(first_ended.wait(10))
+
+        def blocked(node, vm_moref: str) -> None:
+            FakeVCenterNode.relocation_blocks.append(vm_moref)
+            first_ended.set()
+
+        with patch.dict("os.environ", TWO_DISKS_AT_A_TIME), patch.object(FakeVCenterNode, "block_relocation", blocked):
+            result, _, _ = self._two_disk_incremental(during_tool=during)
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(FakeVCenterNode.relocation_blocks, ["vm-123"])
+        self.assertIn({"vm_name": "demo-vm", "vm_moref": "vm-123"}, FakeVCenterNode.access_lock_releases)
+
+    def test_a_disk_that_fails_stops_the_disk_read_beside_it(self) -> None:
+        both, stopped = threading.Barrier(2), []
+
+        def during(command: list[str], kwargs: dict) -> None:
+            kwargs["on_progress"](5, 0)
+            both.wait(10)
+            if "01-demo-vm.vmdk" in command:
+                raise OSError("the first disk failed")
+            for _ in range(200):
+                if kwargs["should_cancel"]():
+                    stopped.append(command)
+                    raise ProcessCancelled("cancellation requested")
+                time.sleep(0.05)
+
+        with patch.dict("os.environ", TWO_DISKS_AT_A_TIME):
+            result, _, _ = self._two_disk_incremental(during_tool=during, incremental=False, incremental_fallback_full=False)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("the first disk failed", result["result"]["message"])
+        self.assertEqual(len(stopped), 1)
+
+    def test_a_stop_ends_both_disks_of_a_backup(self) -> None:
+        both, stopped = threading.Barrier(2), []
+
+        def during(command: list[str], kwargs: dict) -> None:
+            kwargs["on_progress"](5, 0)
+            both.wait(10)
+            with patch.dict(TASKS, {"task-vcenter-two-disks": {"cancel_requested": True}}):
+                self.assertTrue(kwargs["should_cancel"]())
+                both.wait(10)
+            stopped.append(command)
+            raise ProcessCancelled("cancellation requested")
+
+        with patch.dict("os.environ", TWO_DISKS_AT_A_TIME):
+            result, _, _ = self._two_disk_incremental(during_tool=during, incremental=False, incremental_fallback_full=False)
+
+        self.assertEqual(result["status"], "stopped", result)
+        self.assertEqual(len(stopped), 2)
+        self.assertEqual(FakeVCenterNode.snapshots_created, FakeVCenterNode.snapshots_removed)
+
+    def test_two_disks_read_at_once_are_both_retaken_when_one_cannot_be_stored_as_an_incremental(self) -> None:
+        with patch.dict("os.environ", TWO_DISKS_AT_A_TIME):
+            result, commands, _ = self._two_disk_incremental(fail_tool_for="02-demo-vm_1.vmdk")
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(result["result"]["resolved_backup_type"], "ActiveFull")
+        self.assertEqual(["--type" in command for command in commands[-2:]], [False, False])
+        self.assertEqual([disk["index"] for disk in result["result"]["disks"]], [1, 2])
 
     def test_a_disk_whose_cbt_restarted_makes_the_run_a_full_of_every_disk(self) -> None:
         FakeVCenterNode.raise_on_query_for_disk_keys = {
@@ -6155,6 +6282,120 @@ class TaskExecutorTests(unittest.TestCase):
             self.assertIn("No .abr restore layers resolved for disk", result["result"]["message"])
         self.assertEqual((FakeVCenterNode.created_vms, FakeVCenterNode.created_managed_disks), ([], []))
 
+    def _chain_restore_task(self, folder: pathlib.Path, task_id: str, *, in_place: bool = False) -> dict[str, object]:
+        task = self._in_place_restore_task(str(folder), point_id="chain-1", task_id=task_id)
+        written = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+        for number in range(1, 6):
+            session = folder / f"session-{number}"
+            session.mkdir()
+            disks = [
+                {
+                    **written["disks"][0],
+                    "index": index,
+                    "uuid": f"disk-uuid-{index}",
+                    "disk_label": f"Hard disk {index}",
+                    "datastore_path": f"[datastore1] demo-vm/demo-vm_{index}.vmdk",
+                    "abr_path": str(session),
+                    "abr_backup_name": f"0{index}-demo-vm.vmdk",
+                    "controller_type": "paravirtual",
+                    "controller_bus": 0,
+                    "unit_number": index - 1,
+                    "store_mode": "full" if number == 1 or (number, index) == (3, 3) else "incremental",
+                }
+                for index in range(1, 4)
+            ]
+            (session / "manifest.json").write_text(json.dumps({**written, "disks": disks}), encoding="utf-8")
+            self._register_backup_point(
+                f"chain-{number}", session / "manifest.json", parent_point_id=f"chain-{number - 1}" if number > 1 else None
+            )
+        task["parameters"].update(point_id="chain-5", manifest_path=str(folder / "session-5" / "manifest.json"))
+        if not in_place:
+            del task["parameters"]["restore_mode"]
+            task["parameters"]["target_vm_name"] = "demo-vm-restored"
+        return task
+
+    def _run_counting_manifest_reads(self, task: dict[str, object]) -> tuple[dict[str, object], list[str]]:
+        from python.srv.services import session_manifests
+
+        read: list[str] = []
+        original = session_manifests.restore_manifest
+
+        def counted(point: dict[str, object], **kwargs) -> dict[str, object]:
+            read.append(str(point["id"]))
+            return original(point, **kwargs)
+
+        with (
+            patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": types.SimpleNamespace(VCenterNode=FakeVCenterNode)}),
+            patch(
+                "python.srv.plugins.vcenter.vcenter_restore.run_capped",
+                side_effect=lambda command, **kwargs: FakeCompletedProcess(returncode=0, stdout="ok"),
+            ),
+            patch.object(session_manifests, "restore_manifest", counted),
+        ):
+            return run_task(task), sorted(read)
+
+    def test_a_vm_restore_reads_each_manifest_of_its_chain_once(self) -> None:
+        self._register_vcenter_hypervisor()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result, read = self._run_counting_manifest_reads(self._chain_restore_task(pathlib.Path(temp_dir), "task-chain"))
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(
+            [[layer["point_id"] for layer in disk["restore_layers"]] for disk in result["result"]["disks"]],
+            [[f"chain-{number}" for number in range(1, 6)]] * 2 + [[f"chain-{number}" for number in range(3, 6)]],
+        )
+        self.assertEqual(read, [f"chain-{number}" for number in range(1, 6)])
+
+    def test_an_in_place_restore_reads_each_manifest_of_its_chain_once(self) -> None:
+        self._register_vcenter_hypervisor()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result, read = self._run_counting_manifest_reads(
+                self._chain_restore_task(pathlib.Path(temp_dir), "task-chain-in-place", in_place=True)
+            )
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(read, [f"chain-{number}" for number in range(1, 6)])
+
+    def test_a_disk_restore_reads_each_manifest_of_its_chain_once(self) -> None:
+        self._register_vcenter_hypervisor()
+        RESOURCES_BY_HV["hv-vc"][("disk", "vm-uuid-1-disk-3")] = {
+            "resource_type": "disk",
+            "external_id": "vm-uuid-1-disk-3",
+            "name": "Hard disk 3",
+            "payload": {"vm_id": "vm-uuid-1", "datastore_path": "[datastore1] demo-vm/demo-vm_3.vmdk", "uuid": "disk-uuid-3"},
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            task = self._chain_restore_task(pathlib.Path(temp_dir), "task-chain-disk")
+            task.update(resource_type="disk", resource_external_id="vm-uuid-1-disk-3")
+            result, read = self._run_counting_manifest_reads(task)
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual([layer["point_id"] for layer in result["result"]["restore_layers"]], ["chain-3", "chain-4", "chain-5"])
+        self.assertEqual(read, [f"chain-{number}" for number in range(1, 6)])
+
+    def test_a_manifest_named_outright_does_not_stand_in_for_the_one_of_the_restore_point(self) -> None:
+        self._register_vcenter_hypervisor()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            task = self._chain_restore_task(pathlib.Path(temp_dir), "task-chain-other-path")
+            moved = pathlib.Path(temp_dir) / "moved.json"
+            shutil.copy(str(task["parameters"]["manifest_path"]), moved)
+            task["parameters"]["manifest_path"] = str(moved)
+            result, read = self._run_counting_manifest_reads(task)
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(read, [*(f"chain-{number}" for number in range(1, 6)), "chain-5"])
+
+    def test_a_chain_with_an_unreadable_manifest_is_refused_before_a_vm_is_created(self) -> None:
+        self._register_vcenter_hypervisor()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            task = self._chain_restore_task(pathlib.Path(temp_dir), "task-chain-unreadable")
+            (pathlib.Path(temp_dir) / "session-2" / "manifest.json").unlink()
+            result, _read = self._run_counting_manifest_reads(task)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("The manifest of restore point chain-2 cannot be read", result["result"]["message"])
+        self.assertEqual(FakeVCenterNode.created_vms, [])
+
     def test_a_stop_after_the_last_disk_keeps_the_vm_and_does_not_start_it(self) -> None:
         TASKS["task-late-restore-stop"] = {"id": "task-late-restore-stop"}
         self.addCleanup(TASKS.clear)
@@ -7525,7 +7766,11 @@ class TaskExecutorTests(unittest.TestCase):
                 self.assertIsNone(result["result"]["boot_order"])
 
     def _restore_two_disks(
-        self, placements: list[dict[str, object]], boot_order: list[dict[str, object]] | None = None
+        self,
+        placements: list[dict[str, object]],
+        boot_order: list[dict[str, object]] | None = None,
+        during_tool=None,
+        **parameters,
     ) -> tuple[dict[str, object], list[dict[str, object]]]:
         HYPERVISORS["hv-vc"] = {
             "id": "hv-vc",
@@ -7598,17 +7843,67 @@ class TaskExecutorTests(unittest.TestCase):
                     "target_datastore_name": "ds-01",
                     "disk_type": "thin-provisioned",
                     "tool_path": EXISTING_TOOL_PATH,
+                    **parameters,
                 },
             }
+
+            def run_tool(command: list[str], **kwargs) -> FakeCompletedProcess:
+                if during_tool is not None and "restore" in command:
+                    during_tool(command, kwargs)
+                return FakeCompletedProcess(returncode=0, stdout="ok")
+
             with (
                 patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}),
                 patch(
                     "python.srv.plugins.vcenter.vcenter_restore.run_capped",
-                    return_value=FakeCompletedProcess(returncode=0, stdout="ok"),
+                    side_effect=run_tool,
                 ),
             ):
                 result = run_task(task, progress_callback=progress.append)
         return result, progress
+
+    def test_two_disks_of_a_restore_are_written_at_the_same_time(self) -> None:
+        tools = ToolsTogether()
+
+        with patch.dict("os.environ", TWO_DISKS_AT_A_TIME):
+            result, progress = self._restore_two_disks([{}, {}], during_tool=tools)
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(tools.most, 2)
+        self.assertEqual([disk["index"] for disk in result["result"]["disks"]], [1, 2])
+        messages = [str(event.get("message")) for event in progress]
+        self.assertIn("Restoring 2 of the 2 disks of demo-vm-restored at a time", messages)
+        self.assertTrue([text for text in messages if "disk 1/2: 40%, disk 2/2: 40%" in text], messages)
+
+    def test_a_restore_over_soap_writes_one_disk_after_another(self) -> None:
+        tools = ToolsTogether(1)
+
+        with patch.dict("os.environ", TWO_DISKS_AT_A_TIME):
+            result, progress = self._restore_two_disks([{}, {}], during_tool=tools, vsphere_transport="soap")
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(tools.most, 1)
+        self.assertFalse([event for event in progress if "at a time" in str(event.get("message"))])
+
+    def test_a_disk_that_fails_to_restore_stops_the_other_and_removes_the_vm(self) -> None:
+        both = threading.Barrier(2)
+
+        def during(command: list[str], kwargs: dict) -> None:
+            kwargs["on_progress"](5, 0)
+            both.wait(10)
+            if any("02-" in part for part in command):
+                raise OSError("the second disk failed")
+            for _ in range(200):
+                if kwargs["should_cancel"]():
+                    raise ProcessCancelled("cancellation requested")
+                time.sleep(0.05)
+
+        with patch.dict("os.environ", TWO_DISKS_AT_A_TIME):
+            result, _ = self._restore_two_disks([{}, {}], during_tool=during)
+
+        self.assertEqual(result["status"], "failed", result)
+        self.assertIn("the second disk failed", result["result"]["message"])
+        self.assertEqual(FakeVCenterNode.destroyed_vms, ["demo-vm-restored"])
 
     def test_hostagent_vm_restore_recreates_an_eager_zeroed_source_disk(self) -> None:
         FakeVCenterNode.service_type = "HostAgent"

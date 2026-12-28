@@ -137,6 +137,85 @@ class ToolTextTests(unittest.TestCase):
         self.assertIn("Timeout was reached", failure.message)
 
 
+class UncreatedBucketTests(unittest.TestCase):
+    MISSING = S3Reply(404, "NoSuchBucket", "The specified bucket does not exist", "")
+    DENIED = S3Reply(403, "AccessDenied", "Access Denied", "")
+
+    def _refused(self, reason: str, reply: S3Reply | S3Failure | None = MISSING) -> S3Failure:
+        text = (
+            f"Failed to create S3 bucket 'backups' at endpoint http://s3.example:3900: {reason}\n"
+            "Failed to initialize backup manager!\nError: failed to initialize 's3' backup storage at 'backups'"
+        )
+        with patch.object(s3_diagnosis, "ask_bucket", return_value=reply):
+            return describe_probe_failure(
+                CONFIG, ProbeStepError("write", "repo-probe-0123", StorageToolError(text)), create_bucket=True
+            )
+
+    def test_a_key_that_may_not_create_buckets_is_named_with_the_reason_of_each_storage(self) -> None:
+        for reason in (
+            "not entitled",
+            "Access Denied",
+            "User: arn:aws:iam::000000000000:user/backup is not authorized to perform: s3:CreateBucket",
+            "Forbidden: Access key PLACEHOLDERKEY is not allowed to create buckets",
+        ):
+            with self.subTest(reason=reason):
+                failure = self._refused(reason)
+                self.assertEqual(failure.check, BUCKET_ACCESS)
+                self.assertIn(
+                    "S3 bucket 'backups' does not exist at http://s3.example:3900, and the access key 'PLACEHOLDERKEY' may "
+                    f"not create it: {reason}. ",
+                    failure.message,
+                )
+                self.assertIn("leave out --create-bucket", failure.message)
+                self.assertNotIn("pass --create-bucket", failure.message)
+
+    def test_a_bucket_that_may_exist_for_someone_else_is_not_said_to_be_missing(self) -> None:
+        for reply in (self.DENIED, None):
+            with self.subTest(reply=reply):
+                failure = self._refused("not entitled", reply)
+                self.assertEqual(failure.check, BUCKET_ACCESS)
+                self.assertIn(
+                    "or the access key 'PLACEHOLDERKEY' may not use it, and the key may not create it: not entitled",
+                    failure.message,
+                )
+
+    def test_another_reason_is_shown_without_blaming_the_key(self) -> None:
+        failure = self._refused("You have attempted to create more buckets than allowed")
+
+        self.assertEqual(failure.check, BUCKET_EXISTS)
+        self.assertTrue(
+            failure.message.endswith("and it could not be created: You have attempted to create more buckets than allowed.")
+        )
+        self.assertEqual(self._refused("Slow down", self.DENIED).check, BUCKET_ACCESS)
+
+    def test_a_wrong_key_region_or_certificate_wins_over_the_creation(self) -> None:
+        tls = S3Failure(ENDPOINT_TLS, "TLS with https://s3.example failed.")
+        for failure, check in (
+            (self._refused("SignatureDoesNotMatch"), CREDENTIALS),
+            (self._refused("not entitled", S3Reply(403, "InvalidAccessKeyId", "", "")), CREDENTIALS),
+            (self._refused("not entitled", S3Reply(400, "AuthorizationHeaderMalformed", "", "garage")), REGION),
+            (self._refused("not entitled", tls), ENDPOINT_TLS),
+        ):
+            with self.subTest(check=check):
+                self.assertEqual(failure.check, check)
+
+    def test_a_bucket_that_answers_meanwhile_is_not_said_to_be_missing(self) -> None:
+        failure = self._refused("not entitled", S3Reply(200, "", "", ""))
+
+        self.assertEqual(failure.check, CONNECTIVITY)
+        self.assertIn("could not be used at http://s3.example:3900: not entitled", failure.message)
+
+    def test_create_bucket_is_not_advised_when_it_was_passed(self) -> None:
+        for text, end in (
+            ("NoSuchBucket", "Check its name."),
+            ("Error: putObject: Access Denied", "Check the bucket's name and the key's permissions."),
+        ):
+            with self.subTest(text=text):
+                failure = describe_s3_failure(CONFIG, text, ask_server=False, create_bucket=True)
+                self.assertTrue(failure.message.endswith(end), failure.message)
+                self.assertIn("pass --create-bucket", _from_tool(text).message)
+
+
 class CreateHintTests(unittest.TestCase):
     def test_the_tools_advice_to_create_the_bucket_is_taken_out_and_the_rest_kept(self):
         self.assertEqual(
