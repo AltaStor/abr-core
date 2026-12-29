@@ -68,6 +68,10 @@ All notable changes to this project are documented in this file.
   full and a backup copy compare it before they start, and refuse a point whose index was changed or replaced, naming the
   disk. The disk tools and the Proxmox VE provider get the digests too, and compare them before they open a target.
   Points of earlier versions are compared as before.
+- An S3 storage that was busy or out of reach for a few seconds failed the backup, restore, copy or verify that ran, and
+  a verify marked the restore points corrupt whose data it could not read meanwhile. The disk tools now try reads and
+  uploads again for about 45 seconds. When the storage gives out no data after that, a verify fails without marking
+  anything. Needs the disk tools of this version.
 - vSphere: a backup whose vCenter took a request and never answered it, as after a crash of vCenter or with a hung
   service, stayed running without an end. A stop did not end it, and the other vSphere backups waited in the queue
   until the server was restarted. A request now fails after `BACKUPSERVER_VSPHERE_ANSWER_SECONDS` (5 minutes) without an
