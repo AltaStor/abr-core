@@ -555,7 +555,7 @@ class InventoryEditTlsTests(unittest.TestCase):
 
         self.assertEqual((caught.exception.status_code, caught.exception.code), (422, "inventory_unreachable"))
         self.assertEqual(caught.exception.details["reason"], "certificate")
-        self.assertIn("is not trusted by this appliance", caught.exception.message)
+        self.assertIn("is not trusted by this backup server", caught.exception.message)
         self.assertIn("is left as it was", caught.exception.message)
         self.assertNotIn("register", caught.exception.message)
         self.assertEqual(HYPERVISORS[created["id"]], before)

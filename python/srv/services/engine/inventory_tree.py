@@ -304,7 +304,7 @@ def _ensure_hosts_reach_repository(inventory_id: Any, repository: dict[str, Any]
                 422,
                 "hyperv_repository_unreachable",
                 f"Hyper-V VMs need an S3 or SMB repository: abr-vhdx-tool writes their disks from the Hyper-V host, "
-                f"which cannot reach {repository.get('name')}, a folder of this appliance. Use an S3 repository, or "
+                f"which cannot reach {repository.get('name')}, a folder of this backup server. Use an S3 repository, or "
                 f"an SMB repository (abr repo add --type smb --path --server --share){switch}",
                 repository=repository.get("name"),
                 repository_id=repository.get("id"),

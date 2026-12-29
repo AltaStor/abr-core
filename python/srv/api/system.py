@@ -91,7 +91,7 @@ def system_logs(
         description="Lowest level returned: debug, info, warn or error (warn answers warnings and errors)",
     ),
 ) -> SystemLogsDTO:
-    """Newest-first tail of the appliance's own server log.
+    """Newest-first tail of the backup server's own server log.
 
     This is the server's log (`server.log`), not a session's: a session's lines
     come from GET /sessions/{id}/log. `level` is a floor, so `warn` answers
@@ -129,11 +129,11 @@ def get_support_bundle() -> SupportBundleResult:
 def get_tls_certificate() -> TlsCertificateDTO:
     """The certificate the console and API are served over HTTPS with.
 
-    `source` is "generated" for the appliance's own self-signed certificate
+    `source` is "generated" for the backup server's own self-signed certificate
     (renewed automatically) or "administrator" for one installed with PUT or
     placed over the certificate files by hand (never renewed or replaced by the
-    appliance). `warnings` lists what a browser would object to, such as an
-    approaching expiry or none of the appliance's names being in the certificate.
+    backup server). `warnings` lists what a browser would object to, such as an
+    approaching expiry or none of the backup server's names being in the certificate.
     """
     return tls_certificate_service.get_certificate()
 
@@ -165,7 +165,7 @@ def revert_tls_certificate(request: Request) -> TlsCertificateChangeDTO:
 
     A new key and self-signed certificate are generated and loaded into the
     running server. Answers with the current certificate unchanged when it is
-    already the appliance's own.
+    already the backup server's own.
     """
     return tls_certificate_service.revert_to_generated_certificate(
         requested_by=getattr(request.state, "user_name", None),

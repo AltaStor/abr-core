@@ -12,6 +12,9 @@ All notable changes to this project are documented in this file.
   still holds the data intact, and clears no corrupt mark. Needs the disk tools of this version; the data of backups
   written by earlier versions, and of folders, is listed as not compared. API `POST /api/v1/backups/{id}/verify` with
   `{"quick": true}`.
+- The system information (`GET /api/v1/system/info`) says how the server was installed: `installation` is `appliance`
+  when it runs from the appliance image, which marks itself with the file `/etc/altastor-backup/appliance`, and
+  `package` otherwise.
 
 ### Changed
 
@@ -60,6 +63,8 @@ All notable changes to this project are documented in this file.
   than before, up to what one with large files took already.
 - The session log says in words what a backup takes and why, for example "full backup (the first of this VM by the job)",
   and no longer "ActiveFull (FirstRun)". The API, the manifests and `abr job start` keep the names.
+- Messages, e-mails, the help and the documentation call the host of the server "backup server" instead of "appliance",
+  which only an installation from the appliance image is. The codes of the API keep their names.
 
 ### Fixed
 

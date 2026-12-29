@@ -32,13 +32,13 @@ removes it.
 The backup server keeps the catalog, the manifests and the keys, merges chains, applies retention and verifies, as for
 the other platforms.
 
-The appliance carries its own copy of the package and installs it with `apt` on every node that lacks it or has an
+The backup server carries its own copy of the package and installs it with `apt` on every node that lacks it or has an
 older one, when the cluster is set up and before each backup or restore on a node, so its dependencies come from the
 node's Debian repositories. `ALTASTOR_PVE_PACKAGE_PATH` names the package; unset, the server takes the newest
 `abr-pve-backup_<version>_<arch>.deb` in `tools/abr-pve-backup/` whose `<arch>` is the node's Debian architecture, as
 the node helper reports it, so packages of several architectures can lie side by side there. AltaStor builds the
-package for amd64 only so far. A node of an architecture the appliance has no package for keeps a package installed
-on it by hand, and is refused without one. With no package on the appliance, each node must have it installed already.
+package for amd64 only so far. A node of an architecture the backup server has no package for keeps a package installed
+on it by hand, and is refused without one. With no package on the backup server, each node must have it installed already.
 
 ## What it needs
 
@@ -47,7 +47,7 @@ on it by hand, and is refused without one. With no package on the appliance, eac
 | Every node | PVE 9, the PVE API on TCP 8006 and SSH on TCP 22 from the backup server | Inventory and tasks through the API; run files, secrets, package installs and the one-time setup over SSH, through the node helper |
 | The cluster | Root's password, once, when the inventory is added or set up again | The setup creates AltaStor's own credentials; the password is not kept |
 | Every node | Its Debian repositories, or a mirror | `apt` installs the package's dependencies: nbdkit, nbd-client, cifs-utils, libnbd0 |
-| The repository | **S3**, or an **SMB** repository, reachable from every node and from the backup server; a local repository the appliance shares over SMB works too | The nodes write and read the backups; the backup server keeps manifests, merges chains and applies retention. Both reach the same storage |
+| The repository | **S3**, or an **SMB** repository, reachable from every node and from the backup server; a local repository the backup server shares over SMB works too | The nodes write and read the backups; the backup server keeps manifests, merges chains and applies retention. Both reach the same storage |
 | The VM | A storage for VM disks on its node | vzdump keeps its fleecing images there while a backup runs |
 | The nodes and the backup server | DNS for the names of nodes, repositories and S3 endpoints, where names are used | Both sides reach each other and the repository by name |
 | The nodes and the backup server | A common time source (NTP) | A run file expires by the node's clock, `ALTASTOR_PVE_RUN_FILE_MINUTES` after the backup server wrote it; clocks far apart make runs fail as expired |
@@ -134,7 +134,7 @@ it lists the VMs: a node that joined the cluster gets its address and host keys,
 renewed API certificate replaces the old one. No password is needed for that, since `/etc/pve` is the cluster's own
 file system. A node that is not in a cluster is read the same way: the certificate it serves its API with in place of
 the default one, `/etc/pve/nodes/<node>/pveproxy-ssl.pem`, is taken in by the next rescan. The rescan first replaces
-a node helper in `/etc/pve/priv` that is older than the appliance's, as backups and restores do, since an older one
+a node helper in `/etc/pve/priv` that is older than the backup server's, as backups and restores do, since an older one
 may tell less: a helper before abr-pve-backup 1.0.29 names no certificate of a node outside a cluster. A node that
 joined is given the package before its first backup or restore. An inventory set up before
 the node helper is moved onto it by the rescan: its key, which can still run any command, writes the helper and gives
@@ -179,10 +179,10 @@ the one in `/etc/pve` and replaces an older one; a command already running keeps
 cluster's quorum, like every write to `/etc/pve`. The previous helper stays as `abr-node-helper.previous`. If the
 helper cannot be used, setting the cluster up again with `abr inventory edit --password` writes it anew.
 
-A newer helper stays, since another appliance with a newer build may have put it there for its own sessions. The helper
+A newer helper stays, since another backup server with a newer build may have put it there for its own sessions. The helper
 and the package come from one build when their versions are the same. When they differ on a node, a backup or a restore
 there warns of it in its session before the run, with code `helper_mismatch`, names both versions and goes on with the
-helper as it is; a setup writes the same warning to the server's log. An appliance with the helper's build installs its
+helper as it is; a setup writes the same warning to the server's log. A backup server with the helper's build installs its
 package on the node, and one with the package's build replaces an older helper.
 
 **Logging.** Every request the helper grants or refuses is logged on the node: `journalctl -t abr-node-helper`.
@@ -193,7 +193,7 @@ the node's architecture, not who built it: whoever holds the backup server's key
 through a crafted package. The key stays limited to the backup server's address.
 
 `abr inventory remove` takes the API token and the SSH key back from the first node that answers. The user, the role,
-the package and the storage stay, for other inventories and appliances; [Removing AltaStor from a
+the package and the storage stay, for other inventories and backup servers; [Removing AltaStor from a
 cluster](#removing-altastor-from-a-cluster) tells how to remove them. When no node answers, the result names what to
 remove by hand in `warnings`, and the CLI prints each as a "Warning:" line on standard error.
 
@@ -476,7 +476,7 @@ killer, `kill -9`) runs none of the provider's cleanup and leaves the kernel NBD
 VM locked `create`, which the inventory's token cannot remove; the node helper releases the devices of that run and
 unlocks the VM first, the session log says so, and the session names a device it could not release with the
 `nbd-client -d` command that does. When PVE cannot copy a disk (`copy failed`, `qemu-img convert ... failed`), the
-backup server checks the backups of that restore point's chain on the appliance, as `abr backup verify` does, and when
+backup server itself checks the backups of that restore point's chain, as `abr backup verify` does, and when
 one fails its CRC32C check the session says the backup data is damaged, names the backup, the disk and the restore
 point, and gives PVE's own message after it. Before that check the server asks the node whether it still reaches the
 repository; when it does not, the session says the node lost the repository during the copy with the node's reason,
@@ -549,7 +549,7 @@ of their own.
 ## Encryption keys
 
 A job's encryption key is set with `abr job create` or `abr job edit --set-encryption`, from `ABR_ENCRYPTION_KEY` or a
-prompt. The backup server keeps it with the job, encrypted at rest with the appliance's credential key, together with
+prompt. The backup server keeps it with the job, encrypted at rest with the backup server's credential key, together with
 every earlier key of the job, and each restore point records which key it was written with.
 
 - **Backup.** For each run the key goes to the node helper over SSH and from there to the run's task, which hands it
@@ -559,7 +559,7 @@ every earlier key of the job, and each restore point records which key it was wr
   reason `EncryptionKeyChanged`, so each chain is written with one key; earlier restore points keep theirs.
 - **Restore.** A restore takes the key the restore point was written with from the job, and hands it to `nbdkit` the
   same way. `abr restore start --encryption-key` gives it by hand, for a point whose job is gone.
-- **Losing the key.** Backups cannot be read without their key, and PVE has no copy. Keep the appliance's database and
+- **Losing the key.** Backups cannot be read without their key, and PVE has no copy. Keep the backup server's database and
   credential key backed up, or keep the job's keys elsewhere.
 
 ## Tested releases and storages
@@ -578,7 +578,7 @@ so every storage that holds VM disk images is expected to work.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `ALTASTOR_PVE_PACKAGE_PATH` | empty | The abr-pve-backup package the appliance installs on the nodes of its architecture; empty takes the newest for each node's architecture in `tools/abr-pve-backup/` |
+| `ALTASTOR_PVE_PACKAGE_PATH` | empty | The abr-pve-backup package the backup server installs on the nodes of its architecture; empty takes the newest for each node's architecture in `tools/abr-pve-backup/` |
 | `ALTASTOR_PVE_PARALLEL_DISKS` | 4 | How many disks of one VM the provider backs up at a time |
 | `ALTASTOR_PVE_RUN_FILE_MINUTES` | 60 | How long a run file is valid after the backup server writes it |
 | `ALTASTOR_PVE_FLEECING_MIN_FREE_MIB` | 1024 | The least free space a thin fleecing storage needs for a backup to start |
@@ -612,7 +612,7 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | `mounting //server/share failed: mount error(13): Permission denied. The cause: the file server refuses the host account ...` | The host account's password was changed on the file server: give the repository the current one with `abr repo edit --name <repo> --host-password` |
 | `unsupported type 'abr'` in the output of `pvesm` or `pvesh` on a node | The node has no abr-pve-backup package while the cluster has a storage of type abr: a backup on that node installs the package, or remove the package from every node, which removes the storage with the last of them |
 | `storage 'abr' does not exist` | The cluster has no abr storage, as after abr-pve-backup was removed from every node: set it up again with `abr inventory edit --password` |
-| `does not have the abr-pve-backup package, and this appliance has none` | Put the package on the appliance (`ALTASTOR_PVE_PACKAGE_PATH`), or install it on the node |
+| `does not have the abr-pve-backup package, and this backup server has none` | Put the package on the backup server (`ALTASTOR_PVE_PACKAGE_PATH`), or install it on the node |
 | `apt could not install abr-pve-backup ..., since the node could not reach its package repositories` | The node's network to its Debian repositories, or the proxy apt is set to use there: the message names each download that failed and apt's reason, such as `Unable to connect` or `Could not resolve` |
 | `apt could not install abr-pve-backup ..., since the node's package lists are older than its repositories` | Run `apt-get update` on the node, then the session again |
 | `apt could not install abr-pve-backup ..., since another process held dpkg's lock` | Another apt or dpkg command ran on the node for more than 5 minutes, such as an upgrade; the message names it. Run the session again once it has ended |
@@ -645,7 +645,7 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | `would land on bridge ..., which AltaStor may not use: its Proxmox VE user ... has no SDN.Use on ...` or `Bridge ... is not in inventory ... because AltaStor may not use it` | A PVE ACL takes the bridge away from `abr@pve`: give it `SDN.Use` on that path (for example by removing the ACL entry that restricts it), then rescan the inventory, or map the adapter to another bridge |
 | `VM ... is not the VM this job backed up: its SMBIOS UUID is ...` | The job's VM was deleted and another created under its VMID; back the new VM up with a job of its own and remove it from this job |
 | `In-place recovery replaces VM ..., which is now named ...` | The VMID belongs to another VM now; restore as a new VM, or rename the VM back if it is the same one |
-| `node ... lost repository ... during the copy: ...`, after `the backup data is whole;` when the check on the appliance found it so | The node lost the repository while PVE copied a disk (network, file server or S3 service gone); the node's own reason is named, and the share, or the bucket with its endpoint or region, when that reason does not name it. Check that the node reaches the file server on TCP 445 or the S3 endpoint, then restore again |
+| `node ... lost repository ... during the copy: ...`, after `the backup data is whole;` when the check on the backup server found it so | The node lost the repository while PVE copied a disk (network, file server or S3 service gone); the node's own reason is named, and the share, or the bucket with its endpoint or region, when that reason does not name it. Check that the node reaches the file server on TCP 445 or the S3 endpoint, then restore again |
 | `the backup data is damaged: backup ... fails its CRC32C check` | The restore point's backup data is damaged on the repository; run `abr backup verify --id <chain>` to mark the damaged points, and restore from an earlier intact point |
 | `PVE had removed the disks of ... before the restore failed` | Restore the VM again from the same restore point once the cause is fixed |
 | `start backups of this storage from AltaStor`, `AltaStor restore points are restored from AltaStor` (PVE task log) | The backup or restore was started in PVE; start it from AltaStor |

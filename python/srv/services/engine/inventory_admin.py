@@ -440,9 +440,9 @@ def _inventory_left_as_it_was(record: dict[str, Any], exc: InventoryUnreachableE
     host = str(metadata.get("host") or "")
     port = int(metadata.get("port", 443) or 443)
     message = (
-        f"The TLS certificate of {host}:{port} is not trusted by this appliance, so certificate verification is not "
+        f"The TLS certificate of {host}:{port} is not trusted by this backup server, so certificate verification is not "
         f"turned on, and inventory {record.get('name')} is left as it was. Keep it --insecure, or give {host} a "
-        "certificate this appliance trusts"
+        "certificate this backup server trusts"
         if inventory_type_from_record(record) == "vsphere"
         else f"{exc}. Inventory {record.get('name')} is left as it was"
     )

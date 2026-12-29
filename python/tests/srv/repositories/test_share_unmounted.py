@@ -28,7 +28,7 @@ from python.srv.services.engine import repository_records as engine_repository_r
 
 UNMOUNTED = (
     "The share \\\\nas.example.test\\backups of repository Shared is not mounted at /mnt/hv: it is a folder on this "
-    "appliance's own ext4 filesystem at /. Mount it there, then try again"
+    "backup server's own ext4 filesystem at /. Mount it there, then try again"
 )
 
 

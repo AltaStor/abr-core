@@ -645,7 +645,7 @@ def damaged_layer(
     encryption_key: str,
     emit: Callable[..., None],
 ) -> tuple[str | None, bool]:
-    emit("finalize", 90, "PVE could not copy the backup data; checking that data on this appliance")
+    emit("finalize", 90, "PVE could not copy the backup data; checking that data on this backup server")
     whole = True
     for drive, layers in chains.items():
         for layer in layers:

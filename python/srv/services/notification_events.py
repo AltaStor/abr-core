@@ -80,7 +80,7 @@ EVENTS: tuple[Event, ...] = (
         "tls.certificate_expiring",
         "HTTPS certificate expiring",
         f"The HTTPS certificate an administrator installed expires within {CERTIFICATE_WARNING_DAYS} days, or has "
-        "expired (checked daily; the appliance renews its own certificate by itself).",
+        "expired (checked daily; the backup server renews its own certificate by itself).",
         True,
     ),
 )

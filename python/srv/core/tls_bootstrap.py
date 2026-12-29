@@ -160,7 +160,7 @@ def _warn_if_administrator_cert_expiring(cert_path: Path, cert: x509.Certificate
         logger.error(
             "The administrator-provided TLS certificate %s expired on %s. It is not "
             "renewed automatically; install a new one from Settings > Security or "
-            "revert to the appliance's self-signed certificate.",
+            "revert to the backup server's self-signed certificate.",
             cert_path,
             cert.not_valid_after_utc.isoformat(),
         )

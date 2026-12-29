@@ -154,7 +154,7 @@ def share_mount_check(repository: dict[str, Any], mountinfo: Path | None = None,
             problem = repository_shares.samba_serving_problem(repository)
             if problem:
                 return _check("failed", problem)
-        return _check("ok", "The share is this appliance's own share of the folder")
+        return _check("ok", "The share is this backup server's own share of the folder")
     if metadata.get("managed_mount"):
         return _managed_check(repository, mountinfo)
     server = str(repository.get("server") or metadata.get("server") or "").strip().strip("\\/")
@@ -211,37 +211,37 @@ def share_mount_check(repository: dict[str, Any], mountinfo: Path | None = None,
         except (OSError, subprocess.SubprocessError) as exc:
             return _check(
                 "warning",
-                f"The share {unc} is on this appliance, but its Samba configuration could not be read ({exc}), "
+                f"The share {unc} is on this backup server, but its Samba configuration could not be read ({exc}), "
                 f"so it is not known to share {path}",
             )
         if exported is None:
             return _check(
                 "failed",
-                f"This appliance has no Samba share named {share[0]}, so {unc} does not exist",
+                f"This backup server has no Samba share named {share[0]}, so {unc} does not exist",
                 share=unc,
                 path=str(path),
-                found=f"this appliance has no Samba share named {share[0]}",
+                found=f"this backup server has no Samba share named {share[0]}",
             )
         served = Path(exported).expanduser().resolve().joinpath(*share[1:])
         if served == path:
-            return _check("ok", f"The share {unc} is served by this appliance from {path}")
+            return _check("ok", f"The share {unc} is served by this backup server from {path}")
         return _check(
             "failed",
-            f"{path} is not the share {unc}: this appliance shares {served} under that name. Give {served} as the "
+            f"{path} is not the share {unc}: this backup server shares {served} under that name. Give {served} as the "
             "folder, or the share of this folder",
             share=unc,
             path=str(path),
-            found=f"this appliance shares {served} under that name",
+            found=f"this backup server shares {served} under that name",
         )
     return _check(
         "failed",
-        f"{path} is not the share {unc}: it is a folder on this appliance's own {mount.fstype} filesystem at "
-        f"{mount.point}, so the Hyper-V hosts would write to the share and this appliance to its own disk. "
+        f"{path} is not the share {unc}: it is a folder on this backup server's own {mount.fstype} filesystem at "
+        f"{mount.point}, so the Hyper-V hosts would write to the share and this backup server to its own disk. "
         f"Mount the share at {path} first (for example mount -t cifs //{server}/{'/'.join(share)} {path}), "
         "then add the repository",
         share=unc,
         path=str(path),
-        found=f"it is a folder on this appliance's own {mount.fstype} filesystem at {mount.point}",
+        found=f"it is a folder on this backup server's own {mount.fstype} filesystem at {mount.point}",
     )
 
 

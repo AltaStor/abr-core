@@ -33,6 +33,9 @@ PRODUCT_VERSION = "26.11"
 SERVER_PACKAGE_NAME = "altastor-backup-server"
 PACKAGE_QUERY_TIMEOUT_SECONDS = 10
 
+# The build of the appliance image adds this empty file. No package owns it, so a server installed from packages has none.
+APPLIANCE_MARK = Path("/etc/altastor-backup/appliance")
+
 CATALOG_SNAPSHOT_FORMAT_VERSION = 1
 CONFIGURATION_EXPORT_ALLOWLIST: tuple[str, ...] = (
     "ALTASTOR_BACKUP_APP",
@@ -164,6 +167,14 @@ def _system_memory_gb() -> float | None:
     return None
 
 
+def installation_kind() -> str:
+    """How this server was installed: "appliance" from the appliance image, "package" from packages on a host."""
+    try:
+        return "appliance" if APPLIANCE_MARK.exists() else "package"
+    except OSError:
+        return "package"
+
+
 def system_info() -> dict[str, Any]:
     """Live identity/hardware facts for the About tab — read from the host the
     server process is actually running on, not stored configuration. A field
@@ -172,6 +183,7 @@ def system_info() -> dict[str, Any]:
     return {
         "product": PRODUCT_NAME,
         "version": product_version(),
+        "installation": installation_kind(),
         "hostname": socket.gethostname() or None,
         "os": _linux_os_pretty_name(),
         "kernel": platform.release() or None,

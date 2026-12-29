@@ -378,7 +378,7 @@ def _connect(settings: dict[str, Any]) -> smtplib.SMTP:
         raise DeliveryError(
             "smtp_tls_failed",
             f"The certificate of {where} is not trusted: {exc.verify_message or exc}. Install a certificate the "
-            "appliance trusts on the SMTP server, or switch certificate verification off",
+            "backup server trusts on the SMTP server, or switch certificate verification off",
             stage="tls",
             retryable=False,
         ) from exc
@@ -520,7 +520,7 @@ def test_message(settings: dict[str, Any], recipients: list[str]) -> tuple[str, 
     return (
         "[AltaStor] Test e-mail",
         "This is a test message from AltaStor Backup & Replication.\n\n"
-        "It reached you, so the appliance can send notifications with these settings:\n"
+        "It reached you, so the backup server can send notifications with these settings:\n"
         f"  SMTP server:  {smtp['host']}:{smtp['port']} ({smtp['security']}, {auth})\n"
         f"  Sender:       {settings['sender']['address']}\n"
         f"  Recipients:   {', '.join(recipients)}\n" + _footer(),

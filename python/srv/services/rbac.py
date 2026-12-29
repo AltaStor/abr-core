@@ -84,8 +84,8 @@ FUNCTIONS: tuple[Function, ...] = (
     _f("auth.totp_disable", "Turn off one's own two-factor sign-in", SELF_SERVICE),
     _f("auth.totp_recovery_codes", "Make new recovery codes for one's own two-factor sign-in", SELF_SERVICE),
     _f("dashboard.view", "View the dashboard summary", READ),
-    _f("system.view", "View version, appliance information and health", READ),
-    _f("system.logs", "Read the appliance's server log", READ),
+    _f("system.view", "View version, server information and health", READ),
+    _f("system.logs", "Read the server log", READ),
     _f("system.support_bundle", "Generate a support bundle", ADMINISTER),
     _f("system.export", "Export the catalog and configuration", ADMINISTER),
     _f("system.import", "Import a catalog export over the current catalog", ADMINISTER),
@@ -175,7 +175,7 @@ RESTORE_OPERATOR = "restore_operator"
 AUDITOR = "auditor"
 
 ROLES: tuple[Role, ...] = (
-    Role(ADMINISTRATOR, "Administrator", "Full access to every function, including users, roles and the appliance."),
+    Role(ADMINISTRATOR, "Administrator", "Full access to every function, including users, roles and the backup server."),
     Role(
         BACKUP_ADMINISTRATOR,
         "Backup Administrator",

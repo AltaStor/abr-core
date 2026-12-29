@@ -94,7 +94,7 @@ class HyperVRepositoryRuleTests(unittest.TestCase):
         self.assertEqual(error.status_code, 422)
         self.assertEqual(error.code, "hyperv_repository_unreachable")
         self.assertIn("Hyper-V VMs need an S3 or SMB repository", error.message)
-        self.assertIn("cannot reach Local, a folder of this appliance", error.message)
+        self.assertIn("cannot reach Local, a folder of this backup server", error.message)
         self.assertEqual(JOBS, {})
 
     def test_an_smb_repository_without_its_share_is_refused_like_a_local_one(self) -> None:

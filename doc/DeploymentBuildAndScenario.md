@@ -248,6 +248,14 @@ Then add `--base-url https://127.0.0.1:8001` to every CLI command, or export:
 export BACKUP_SERVER_URL=https://127.0.0.1:8001
 ```
 
+### Appliance or package installation
+
+The server says how it was installed in `installation` of `GET /api/v1/system/info`: `appliance` when the empty file
+`/etc/altastor-backup/appliance` exists, else `package`. The build of the appliance image creates that file. No package
+owns it, so an update does not remove it and an installation from packages never gets it. The web console names a
+server without a name of its own by it: AltaStor Appliance, or AltaStor Backup Server. Messages say "backup server",
+which is right for both.
+
 ### Terminal 3: CLI shell
 
 ```bash
@@ -270,7 +278,7 @@ from the web console (Settings > Security > HTTPS certificate) or with
 first then intermediates; `private_key`: PEM; optional `passphrase` for an
 encrypted key). The pair is validated before anything is replaced and loaded
 into the running server without a restart. It is never renewed or regenerated
-by the appliance -- that only happens to the self-signed certificate it created
+by the backup server -- that only happens to the self-signed certificate it created
 itself -- so replace it before it expires; `DELETE` on the same path goes back
 to a freshly generated self-signed one. If the server certificate is
 installed without its intermediate CA certificates, the console and the API
@@ -317,7 +325,7 @@ is. `PATCH /api/v1/repositories/{id}` with `{"default": true}` (`abr repo edit
 leaves no default, and deleting the default repository leaves none. Every
 repository reports `default`, `initial` and `support_hyperv`.
 
-Hyper-V hosts cannot reach a folder of the appliance, so every local repository
+Hyper-V hosts cannot reach a folder of the backup server, so every local repository
 is shared when it is added (`POST /api/v1/repositories` with type `local`; `"shared":
 false`, or `abr repo add --no-share`, adds it unshared): its folder is shared
 through Samba as a hidden share with a generated name (`abr-xxxxxxxx$`), open
@@ -326,7 +334,7 @@ a generated 40-character password, encrypted with the credential key in the
 catalog and never logged or shown. When that fails the repository is added
 unshared, and the answer has the reason in `share_error` and `warnings`.
 Backups and restores give each Hyper-V host the share at the address this
-appliance reaches that host from, with that account. Removing the share, or the
+backup server reaches that host from, with that account. Removing the share, or the
 repository, removes the account and keeps the backups. While a repository is
 shared, its share, account and password cannot be edited by hand.
 

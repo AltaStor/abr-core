@@ -245,7 +245,7 @@ def node_repository(
     if str(reached.get("type") or "").lower() != "smb" or not server or not share:
         raise PveBackupError(
             f"PVE VMs need an S3 or SMB repository: the nodes write the backups themselves and cannot reach "
-            f"{name}, a folder of this appliance. Use an S3 repository, an SMB repository, or share {name} over SMB "
+            f"{name}, a folder of this backup server. Use an S3 repository, an SMB repository, or share {name} over SMB "
             f'(abr repo share add --name "{name}")'
         )
     root = Path(str(reached.get("path") or "")).expanduser().resolve()
@@ -268,7 +268,7 @@ def node_repository(
     if is_encrypted(password):
         raise PveBackupError(
             f"The stored password of {account}, the account the nodes open the share of repository {name} with, "
-            "cannot be decrypted with this appliance's credential key"
+            "cannot be decrypted with this backup server's credential key"
         )
     if password:
         secrets["smb_password"] = str(password)

@@ -108,7 +108,7 @@ def _platform_payload(channel: notification_service._Channel) -> dict:
 
 
 def list_messaging() -> MessagingList:
-    """Every messaging platform the appliance can notify through (Telegram,
+    """Every messaging platform the backup server can notify through (Telegram,
     Slack, Discord, ntfy) with its settings, events and latest
     deliveries, and whether Apprise, which sends them, is installed. `added`
     says which ones were set up."""

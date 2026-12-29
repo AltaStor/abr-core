@@ -265,7 +265,7 @@ def start_redirect_listener(
     except OSError as exc:
         logger.warning(
             "Could not bind the plain-HTTP redirect listener on %s:%s (%s). HTTPS "
-            "is unaffected; browsers that reach the appliance over http:// simply "
+            "is unaffected; browsers that reach the backup server over http:// simply "
             "will not be redirected. A port below 1024 needs "
             "AmbientCapabilities=CAP_NET_BIND_SERVICE in the systemd unit.",
             host, port, exc,

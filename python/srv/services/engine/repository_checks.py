@@ -248,7 +248,7 @@ def _ensure_appliance_folder(repo_type: str, path: str) -> None:
         repo_type != "smb" or not SMB_PATTERN.fullmatch(path.replace("\\", "/")),
         422,
         "invalid_repository",
-        "An SMB repository's path is the folder this appliance mounts the share at; "
+        "An SMB repository's path is the folder this backup server mounts the share at; "
         "give the share itself as address, or as server and share",
         path=path,
     )

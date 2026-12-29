@@ -1451,7 +1451,7 @@ def validate_copy_job(
                 422,
                 "hyperv_repository_unreachable",
                 f"The sources hold Hyper-V VMs, and a Hyper-V restore reads its disks from the Hyper-V host, which "
-                f"cannot reach {destination_name}, a folder of this appliance. Copy them to an S3 repository, or an "
+                f"cannot reach {destination_name}, a folder of this backup server. Copy them to an S3 repository, or an "
                 "SMB repository with its share",
                 repository=destination_name,
             ) from None

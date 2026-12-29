@@ -16,18 +16,18 @@ and differencing chains alike. The backup server starts it there over WinRM,
 one run for each disk and two disks at a time by default, and follows its
 progress.
 
-At the start of each backup or restore the appliance makes sure the host holds
+At the start of each backup or restore the backup server makes sure the host holds
 its copy of the tool and of its PowerShell scripts, in a folder named by their
 SHA-256 under `ALTASTOR_HYPERV_WORK_DIR` (by default
 `C:\ProgramData\AltaStor\abr-hyperv`). When that folder is there with every
 file intact, nothing is uploaded; otherwise the files go to a staging folder,
-are checked, and are moved into place. Another build of the appliance gets a
-folder of its own, so several appliances can share a host without replacing
+are checked, and are moved into place. Another build of the backup server gets a
+folder of its own, so several backup servers can share a host without replacing
 each other's files. For the rest of the run the scripts are read from that
 folder instead of being sent with every command.
 
 The tool and the scripts run as the inventory account, an administrator of the
-host, so nobody else may be able to change them. Before every run the appliance
+host, so nobody else may be able to change them. Before every run the backup server
 closes the work folder to every account but SYSTEM and the Administrators group,
 with inheritance off, and removes from it what other accounts put there while
 it was open, links and junctions included. A folder of a build that holds a
@@ -36,24 +36,24 @@ copy. What had to be put right is a warning of the session. The run is refused
 when the work folder, or a folder above it, is a link or a junction, or when a
 folder above it lets another account replace the folders in it: then set
 `ALTASTOR_HYPERV_WORK_DIR` to a folder that only administrators can change.
-Old folders of the appliance stay usable, since every appliance connects as an
+Old folders of the backup server stay usable, since every backup server connects as an
 administrator.
 
 Every run marks the folder it runs from with the time. When a new build is
 uploaded, the folders of other builds that were not used for
 `ALTASTOR_HYPERV_BUNDLE_KEEP_DAYS` (30 days; 0 keeps them all) are removed,
-unless their tool is running or a file in them is open. An appliance that
+unless their tool is running or a file in them is open. A backup server that
 still needs a removed folder uploads it again at its next run; one of a
 version that does not mark its folder yet counts from the day of its upload.
 
 abr-vhdx-tool itself takes the Windows libraries it needs from
 System32 alone, never from the folder it lies in, and its OpenSSL reads no
 configuration file. `ALTASTOR_VHDX_TOOL_PATH` names
-the appliance's copy of `abr-vhdx-tool.exe`. Unset, the server takes the one the
+the backup server's copy of `abr-vhdx-tool.exe`. Unset, the server takes the one the
 `altastor-backup-vhdx-tools` package installs,
 `/opt/altastor-backup/tools/abr-vhdx-tool/x64/abr-vhdx-tool.exe`, or a copy placed
 in `tools/abr-vhdx-tool/` without the `x64/` folder. With no copy on
-the appliance, each host must have the tool installed at
+the backup server, each host must have the tool installed at
 `ALTASTOR_HYPERV_TOOL_PATH` (by default `C:\Program Files\AltaStor\abr-vhdx-tool.exe`).
 
 ## What it needs
@@ -63,7 +63,7 @@ the appliance, each host must have the tool installed at
 | Every Hyper-V host (every node of a cluster) | Windows Server 2022 or 2025 | The supported versions. The server does not check the version, so an older host is not refused, but it is not supported |
 | Every Hyper-V host (every node of a cluster) | WinRM over HTTPS, TCP 5986 (or HTTP, TCP 5985, when the inventory is set to HTTP) | Inventory, checkpoints, VM configuration, running abr-vhdx-tool, building and changing VMs on restore |
 | The registered account | Local administrator on every node, best a domain account (see *The account* below) | Hyper-V WMI, and the elevated token abr-vhdx-tool needs to attach virtual disks |
-| The repository | **S3** (or S3-compatible), reachable from every host and from the backup server; or an **SMB** repository, a share every host reaches and the appliance mounts (see below) | The host writes and reads the disks; the server keeps the manifests, merges chains, applies retention and verifies. Both have to reach the same storage |
+| The repository | **S3** (or S3-compatible), reachable from every host and from the backup server; or an **SMB** repository, a share every host reaches and the backup server mounts (see below) | The host writes and reads the disks; the server keeps the manifests, merges chains, applies retention and verifies. Both have to reach the same storage |
 | The VM | Configuration version 8.0 or later for incremental backups | Resilient change tracking (RCT) starts with version 8.0; older VMs get a full backup every time |
 
 ### The account
@@ -157,7 +157,7 @@ The quickest repository for Hyper-V is a local one: the server shares every
 local repository it adds, the Initial Repo it creates itself included, as a
 hidden SMB share with a generated account, and gives the hosts its address and
 the account on every run; nothing is set up on the hosts. Every host needs TCP
-445 to the appliance. A local repository added unshared (`--no-share`), or one
+445 to the backup server. A local repository added unshared (`--no-share`), or one
 whose share could not be made, is shared later with `abr repo share add` or the
 "Share over SMB" switch in its settings. `DeploymentBuildAndScenario.md` covers
 how the share is made. `abr repo share protect on` locks each backup session
@@ -165,10 +165,10 @@ against the hosts once it is written (`LockedSessions.md`).
 
 ### An SMB repository
 
-A local repository is a folder of the appliance, which Windows cannot see. For
+A local repository is a folder of the backup server, which Windows cannot see. For
 Hyper-V, use an SMB repository: a share every Hyper-V host reaches, which the
-appliance mounts as a folder of its own (Samba on the appliance sharing that
-folder, or a NAS share the appliance mounts):
+backup server mounts as a folder of its own (Samba on the backup server sharing that
+folder, or a NAS share the backup server mounts):
 
 ```bash
 abr repo add --name "HV-SMB" --type smb --path /mnt/hv --address '\\backup01\hv' --username 'CORP\backupsvc' --password
@@ -177,7 +177,7 @@ abr repo add --name "HV-SMB" --type smb --path /mnt/hv --address '\\backup01\hv'
 `--address` (or `--server` and `--share`) names `\\backup01\hv`, which must be
 the same storage as `--path` (the share may go on into a folder of it,
 `\\backup01\hv\altastor`). abr-vhdx-tool then writes each backup to that folder
-through the share, and the appliance reads it at `--path`. The appliance does
+through the share, and the backup server reads it at `--path`. The backup server does
 not mount the share itself; `--path` must already be mounted.
 Local repositories that named a share before SMB repositories existed become
 SMB repositories when the server starts. A WinRM session has no network credentials
@@ -192,14 +192,14 @@ covers how to prepare the share for it.
 `--password` without a value reads `ABR_REPO_PASSWORD` or prompts for it, so the
 password never shows on the command line.
 
-Every node needs TCP 445 to the share. The appliance creates every backup
+Every node needs TCP 445 to the share. The backup server creates every backup
 folder itself, so the hosts must be able to write into folders it made:
 
-- **A share on another server** is mounted on the appliance with the
+- **A share on another server** is mounted on the backup server with the
   repository's account, which the hosts use as well, so it needs no
   `force user`.
-- **A share that Samba on the appliance itself serves** from `--path` must
-  write as the user the appliance's server runs as (Samba's `force user`): the
+- **A share that Samba on the backup server itself serves** from `--path` must
+  write as the user the server runs as (Samba's `force user`): the
   folders belong to that user and nobody else may write into them (mode 0750).
 - **A share for a host account** must not have `force user`. It keeps NT ACLs,
   by which the server opens each session for the hosts and locks it again; see
@@ -211,7 +211,7 @@ auditing (event 4688) would keep them. They travel to the host as PSRP secure
 strings, parameters of the remote command rather than script text, so they
 also stay out of PowerShell's script block logging. The S3 access key, an
 identifier rather than a secret but half of the credentials, goes the same
-way when the appliance's abr-vhdx-tool reads it from its standard input; with
+way when the backup server's abr-vhdx-tool reads it from its standard input; with
 an older tool it stays on the command line.
 
 For an S3 repository the tool is started with
@@ -640,7 +640,7 @@ Lock validation. Credentials and encryption keys are never written to either.
 | `rejected the credentials for ...: Failed to authenticate the user ... with ntlm` | The host refused a sign-in with NTLM: the username or the password is wrong, or it is a local account whose rights Windows filters (see *The account* above), or the account may not use NTLM (it is in *Protected Users*, or the domain has NTLM switched off) while Kerberos could not be used for this connection. See *Signing in* above for what Kerberos needs |
 | `rejected the credentials for ...: the password is wrong` | The domain refused the account (also `has expired`, `is disabled or locked out`): set the password with `abr inventory edit --password` |
 | `may sign in to ... but lacks the rights this needs` | The account is not a local administrator of that host, or it is a local account whose rights Windows filters. See *The account* above |
-| `abr-vhdx-tool is not installed on ...` | Install the `altastor-backup-vhdx-tools` package on the appliance, set `ALTASTOR_VHDX_TOOL_PATH`, or install the tool on the host at `ALTASTOR_HYPERV_TOOL_PATH` |
+| `abr-vhdx-tool is not installed on ...` | Install the `altastor-backup-vhdx-tools` package on the backup server, set `ALTASTOR_VHDX_TOOL_PATH`, or install the tool on the host at `ALTASTOR_HYPERV_TOOL_PATH` |
 | `needs an elevated (administrator) process` | The registered account is not a local administrator of that node |
 | `may not boot: its source booted from the loader file` | A warning of a restore as a new VM: the guest boots only with the fallback loader `\EFI\BOOT\BOOTX64.EFI` on its EFI partition (see *Recovery*) |
 | `is in the OffCritical state` | The host lost the VM's storage or configuration |

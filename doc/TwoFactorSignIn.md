@@ -3,7 +3,7 @@
 A user can add a second step to signing in: after the password, a 6-digit code
 from an authenticator app on their phone. Any app that does standard TOTP
 (RFC 6238) works, such as Google Authenticator or Microsoft Authenticator. The
-appliance needs no internet access: the phone makes the codes from a secret it
+backup server needs no internet access: the phone makes the codes from a secret it
 got when the QR code was scanned, and its clock.
 
 It is optional and per user, and set up and managed in the Web UI: Settings ->
@@ -19,10 +19,10 @@ the secret. Until then sign-in does not change. Turning it on signs the user out
 everywhere else.
 
 Keep the ten recovery codes that come back. They are shown only then. Each signs
-in once, in place of a code from the app; the appliance keeps only their
+in once, in place of a code from the app; the backup server keeps only their
 digests, never the codes.
 
-If one person signs in to several appliances, set `ABR_TOTP_ISSUER` differently
+If one person signs in to several backup servers, set `ABR_TOTP_ISSUER` differently
 on each: it is the name the app shows. It applies to setups made after the
 change.
 
@@ -50,7 +50,7 @@ exits with code 5 (`UNAUTHORIZED`) and says why.
   refused as already used (`totp_code_used`). Wait for the next one.
 - A code from before the window, up to five minutes old, is refused as expired
   (`totp_code_expired`). If that keeps happening, check the clocks on the phone
-  and the appliance; the phone should set its time automatically.
+  and the backup server; the phone should set its time automatically.
 - Anything else is invalid (`invalid_totp_code`), and an unknown or used
   recovery code too (`invalid_recovery_code`).
 
@@ -78,7 +78,7 @@ guesses of a code a day.
 - Wrong attempts from one address do not keep the user out at another one,
   until the 100 for the user name are used up.
 - On the server itself only the first limit applies, so an administrator can
-  always sign in there, with `abr auth login` in a shell of the appliance.
+  always sign in there, with `abr auth login` in a shell of the backup server.
 - A successful sign-in clears the failed attempts of that user name from that
   address, and no others.
 - The password asked for in the settings, to change it or to set up two-factor
@@ -123,7 +123,7 @@ sessions. Nobody resets their own.
 ## The last Administrator
 
 If no other Administrator can reset it and the recovery codes are gone, reset it
-on the appliance itself. This needs shell access and the catalog database,
+on the backup server itself. This needs shell access and the catalog database,
 which is the point: stop the server, run this with `MONGODB_URI`,
 `MONGODB_DB_NAME` and `ABR_USER` set from the server's configuration, and start
 the server again. It answers how many users it changed, which must be 1.

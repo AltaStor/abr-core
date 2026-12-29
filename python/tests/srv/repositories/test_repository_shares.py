@@ -1120,7 +1120,7 @@ class ServerAddressTests(_SharesCase):
 
     def toward(self, host: str) -> str:
         if host not in self.routes:
-            raise repository_shares.VhdxToolError(f"This appliance has no route to Hyper-V host {host}")
+            raise repository_shares.VhdxToolError(f"This backup server has no route to Hyper-V host {host}")
         return self.routes[host]
 
     def test_the_share_is_shown_stored_and_checked_by_the_address_the_hosts_are_given(self) -> None:
@@ -1394,7 +1394,7 @@ class SambaServingTests(_SharesCase):
     def test_verify_of_a_share_samba_serves_is_ok_as_before(self) -> None:
         check = share_mount.share_mount_check(self.stored(), samba=True)
 
-        self.assertEqual((check["status"], check["message"]), ("ok", "The share is this appliance's own share of the folder"))
+        self.assertEqual((check["status"], check["message"]), ("ok", "The share is this backup server's own share of the folder"))
 
     def test_a_lost_line_does_not_make_the_repository_unavailable_to_the_server(self) -> None:
         self.lose_include()

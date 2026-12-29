@@ -57,7 +57,7 @@ S3_ENVIRONMENT = {"AWS_EC2_METADATA_DISABLED": "true"}
 
 HYPERV_REPOSITORY_MESSAGE = (
     "Hyper-V disks are written and read by abr-vhdx-tool on the Hyper-V host, which reaches S3 "
-    "and SMB repositories only, not a folder of the appliance. Use an S3 repository, or an SMB "
+    "and SMB repositories only, not a folder of the backup server. Use an S3 repository, or an SMB "
     "repository (abr repo add --type smb --path --server --share)"
 )
 
@@ -274,7 +274,7 @@ def appliance_address_toward(host: str) -> str:
             return str(probe.getsockname()[0])
     except OSError as exc:
         raise VhdxToolError(
-            f"This appliance has no route to Hyper-V host {host}, so it cannot tell the host where its share is: {exc}"
+            f"This backup server has no route to Hyper-V host {host}, so it cannot tell the host where its share is: {exc}"
         ) from exc
 
 
@@ -327,7 +327,7 @@ def _share_invocation(
     if is_encrypted(password):
         raise VhdxToolError(
             f"The stored password of {username}, the account the hosts open the share of repository "
-            f"{repository.get('name')} with, cannot be decrypted with this appliance's credential key"
+            f"{repository.get('name')} with, cannot be decrypted with this backup server's credential key"
         )
     env["ABR_SMB_USER"] = username
     env["ABR_SMB_PASSWORD"] = str(password or "")

@@ -546,7 +546,7 @@ class VerifyCheckDTO(_LenientModel):
     status: DocStr = Field(default=None, description="ok, warning (the check passed with a caveat, said in message), failed or skipped")
     message: DocStr = Field(default=None, description="What the check found, when it says more than its status")
     share: DocStr = Field(default=None, description="share_mount: the share the repository names, \\\\server\\share")
-    path: DocStr = Field(default=None, description="share_mount: the folder of this appliance that should be that share")
+    path: DocStr = Field(default=None, description="share_mount: the folder of this backup server that should be that share")
     found: DocStr = Field(default=None, description="share_mount, when it failed: what the folder is instead")
 
 
@@ -608,8 +608,8 @@ _SMB_MOUNT_EXAMPLES = {
 }
 
 _NOT_THE_SHARE = (
-    "/mnt/backups is not the share \\\\files01\\backups: it is a folder on this appliance's own ext4 filesystem at /, so "
-    "the Hyper-V hosts would write to the share and this appliance to its own disk. Mount the share at /mnt/backups "
+    "/mnt/backups is not the share \\\\files01\\backups: it is a folder on this backup server's own ext4 filesystem at /, so "
+    "the Hyper-V hosts would write to the share and this backup server to its own disk. Mount the share at /mnt/backups "
     "first (for example mount -t cifs //files01/backups /mnt/backups), then add the repository"
 )
 
@@ -668,7 +668,7 @@ REPOSITORY_REFUSALS = {
                         "message": _NOT_THE_SHARE,
                         "share": "\\\\files01\\backups",
                         "path": "/mnt/backups",
-                        "found": "it is a folder on this appliance's own ext4 filesystem at /",
+                        "found": "it is a folder on this backup server's own ext4 filesystem at /",
                     },
                 ]},
             ),
@@ -2171,6 +2171,14 @@ class SystemVersionDTO(_LenientModel):
 class SystemInfoDTO(_LenientModel):
     product: DocStr = None
     version: DocStr = None
+    installation: DocStr = Field(
+        default=None,
+        description=(
+            "How the server was installed: appliance when it runs from the appliance image, package when it was "
+            "installed from packages on a host"
+        ),
+        json_schema_extra={"enum": ["appliance", "package"]},
+    )
     hostname: DocStr = None
     os: DocStr = None
     kernel: DocStr = None
@@ -2223,7 +2231,7 @@ DocTlsWarningArray = Annotated[
                         "type": "array",
                         "items": {"type": "string"},
                         "description": (
-                            'Only on "appliance_names_not_covered": this appliance\'s own host '
+                            'Only on "appliance_names_not_covered": this backup server\'s own host '
                             "names and addresses, none of which the certificate lists."
                         ),
                     },
@@ -3058,7 +3066,7 @@ class EmailTestResult(_LenientModel):
 # ------------------------------------------------ messaging notifications --
 
 class MessagingSettingsRequest(_LenientModel):
-    enabled: SkipValidation[bool] | None = Field(default=None, description="Send notifications; true requires every setting the platform needs and Apprise on the appliance, and is refused when Apprise cannot read them")
+    enabled: SkipValidation[bool] | None = Field(default=None, description="Send notifications; true requires every setting the platform needs and Apprise on the backup server, and is refused when Apprise cannot read them")
     bot_token: SkipValidation[str] | None = Field(default=None, description=f"Telegram: the bot's token from @BotFather, 123456789:AAE.... {SECRET_KEPT}")
     chat_ids: SkipValidation[list[str]] | None = Field(default=None, description="Telegram: the whole list of chats to post to (at most 10): a number such as -1001234567890, or a public channel's @name; a forum topic after a colon. The bot must be a member")
     webhook_url: SkipValidation[str] | None = Field(default=None, description=f"Slack: an incoming webhook URL, https://hooks.slack.com/services/.... Discord: a channel's webhook URL, https://discord.com/api/webhooks/.... ntfy: the topic's URL, https://ntfy.sh/<topic> or https://<your server>/<topic>. {SECRET_KEPT}")

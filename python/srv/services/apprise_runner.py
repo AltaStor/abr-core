@@ -116,7 +116,7 @@ def availability() -> dict[str, object]:
 def missing_error() -> DeliveryError:
     return DeliveryError(
         "apprise_missing",
-        f"Apprise is not installed on the appliance ({DEFAULT_PROGRAM} from the apprise package): ask for it to be installed",
+        f"Apprise is not installed on the backup server ({DEFAULT_PROGRAM} from the apprise package): ask for it to be installed",
         stage="start",
         retryable=False,
     )
@@ -352,7 +352,7 @@ def _connection_failure(exception: str, reason: str, target: Target, service: st
             "tls_failed",
             f"The certificate of {where} is not trusted"
             + (f": {detail.group(1).strip()}" if detail else "")
-            + ". A proxy or firewall that inspects TLS needs its certificate in the appliance's trust store",
+            + ". A proxy or firewall that inspects TLS needs its certificate in the backup server's trust store",
             stage="tls",
             retryable=False,
         )
@@ -361,7 +361,7 @@ def _connection_failure(exception: str, reason: str, target: Target, service: st
     if any(marker in exception for marker in ("NameResolutionError", "Failed to resolve", "Name or service not known", "name resolution")):
         return DeliveryError(
             "connection_failed",
-            f"The name of {where} does not resolve: check the appliance's DNS settings",
+            f"The name of {where} does not resolve: check the backup server's DNS settings",
             stage="connect",
             retryable=True,
         )
@@ -372,7 +372,7 @@ def _connection_failure(exception: str, reason: str, target: Target, service: st
     if "Network is unreachable" in exception or "No route to host" in exception:
         return DeliveryError(
             "connection_failed",
-            f"The appliance cannot reach {where}: no route to it. Outgoing HTTPS (port 443) must be allowed",
+            f"The backup server cannot reach {where}: no route to it. Outgoing HTTPS (port 443) must be allowed",
             stage="connect",
             retryable=True,
         )

@@ -202,7 +202,7 @@ def _warnings(dns_names: list[str], ip_addresses: list[str], days_remaining: int
             {
                 "code": "appliance_names_not_covered",
                 "message": (
-                    "None of this appliance's own host names or addresses are in the certificate. "
+                    "None of this backup server's own host names or addresses are in the certificate. "
                     "That is fine if the console is reached through a DNS name the certificate "
                     "lists; otherwise browsers will show a name-mismatch warning."
                 ),
@@ -433,7 +433,7 @@ def _validate_pair(chain: list[x509.Certificate], key: Any) -> None:
         raise _invalid(
             "certificate_not_yet_valid",
             f"The certificate is not valid until {leaf.not_valid_before_utc.isoformat()}. "
-            "Check this appliance's clock if that looks wrong.",
+            "Check this backup server's clock if that looks wrong.",
             field="certificate",
             not_before=leaf.not_valid_before_utc.isoformat(),
         )
@@ -706,7 +706,7 @@ def revert_to_generated_certificate(*, requested_by: str | None = None) -> dict[
         result = _describe(tls)
 
     logger.warning(
-        "TLS certificate reverted to the appliance's self-signed certificate by %s (SHA-256 %s, %s).",
+        "TLS certificate reverted to the backup server's self-signed certificate by %s (SHA-256 %s, %s).",
         requested_by or "an unknown user",
         result["fingerprint_sha256"],
         "loaded into the running server" if reloaded else "used from the next start",

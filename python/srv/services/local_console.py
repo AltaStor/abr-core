@@ -132,19 +132,19 @@ class LocalConsole:
         if self._listener is not None:
             return
         if not path.parent.is_dir():
-            LOGGER.info("The Appliance console has no socket: the folder %s does not exist", path.parent)
+            LOGGER.info("The local console has no socket: the folder %s does not exist", path.parent)
             return
         try:
             _remove_socket(path)
             self._listener = _Listener(str(path), _RequestHandler)
         except OSError as exc:
-            LOGGER.warning("The Appliance console has no socket, %s could not be opened: %s", path, exc)
+            LOGGER.warning("The local console has no socket, %s could not be opened: %s", path, exc)
             return
         self._thread = threading.Thread(
             target=self._listener.serve_forever, args=(STOP_POLL_SECONDS,), name="local-console", daemon=True
         )
         self._thread.start()
-        LOGGER.info("The Appliance console is served on %s", path)
+        LOGGER.info("The local console is served on %s", path)
 
     def stop(self) -> None:
         if self._listener is None:

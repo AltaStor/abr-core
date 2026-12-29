@@ -4052,6 +4052,7 @@ class SystemInfoTests(unittest.TestCase):
         self.assertGreater(info["cpu_cores"], 0)
         self.assertIsInstance(info["uptime_sec"], float)
         self.assertGreaterEqual(info["uptime_sec"], 0)
+        self.assertEqual(info["installation"], "package")
         self.assertIsInstance(info["memory_gb"], float)
         self.assertGreater(info["memory_gb"], 0)
 

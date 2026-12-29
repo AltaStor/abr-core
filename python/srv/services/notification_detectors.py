@@ -56,7 +56,7 @@ def when(iso: Any) -> str:
     if zone is None:
         return utc
     local = moment.astimezone(zone)
-    return f"{utc} ({local.strftime('%Y-%m-%d %H:%M:%S')} {zone.key}, appliance time)"
+    return f"{utc} ({local.strftime('%Y-%m-%d %H:%M:%S')} {zone.key}, server time)"
 
 
 # --------------------------------------------------------------- detectors --
@@ -427,10 +427,10 @@ def check_certificate() -> None:
         "tls.certificate_expiring",
         "The HTTPS certificate has expired" if expired else f"The HTTPS certificate expires in {cert.get('days_remaining')} day(s)",
         (
-            f"The HTTPS certificate of the appliance {'expired' if expired else 'expires'} on {when(cert.get('not_after'))}.\n\n"
+            f"The HTTPS certificate of the backup server {'expired' if expired else 'expires'} on {when(cert.get('not_after'))}.\n\n"
             f"Subject: {cert.get('subject')}\n"
             f"Issuer:  {cert.get('issuer')}\n\n"
-            "It was installed by an administrator, so the appliance does not renew it. Install a new one in "
+            "It was installed by an administrator, so the backup server does not renew it. Install a new one in "
             "the web console (Settings > Security), or with PUT /api/v1/system/tls-certificate.\n"
         ),
         severity="error" if expired else "warning",

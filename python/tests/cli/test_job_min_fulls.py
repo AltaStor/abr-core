@@ -88,7 +88,7 @@ class RetentionMinFullsFlagTests(unittest.TestCase):
 
 
     def test_job_retention_fails_naming_a_share_that_is_not_mounted(self) -> None:
-        reason = "The share \\\\nas\\backups of repository Shared is not mounted at /mnt/hv: it is a folder on this appliance's own ext4 filesystem at /. Mount it there, then try again"
+        reason = "The share \\\\nas\\backups of repository Shared is not mounted at /mnt/hv: it is a folder on this backup server's own ext4 filesystem at /. Mount it there, then try again"
         chain = {
             "vm_name": "demo-vm", "repository_name": "Shared", "points": 2, "removed": [], "held": [], "failed": [],
             "kept_for_chain": [], "kept_min_fulls": [], "skipped_reason": reason, "repository_unavailable": reason,

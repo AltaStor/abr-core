@@ -94,7 +94,7 @@ class ShareMountCheckTests(unittest.TestCase):
 
         self.assertEqual(ok["status"], "ok")
         self.assertEqual(elsewhere["status"], "failed")
-        self.assertIn("this appliance shares /srv/hv under that name", elsewhere["message"])
+        self.assertIn("this backup server shares /srv/hv under that name", elsewhere["message"])
         self.assertEqual(missing["status"], "failed")
         self.assertIn("has no Samba share named nosuch", missing["message"])
         self.assertEqual(unknown["status"], "warning")

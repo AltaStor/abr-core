@@ -755,7 +755,7 @@ class SetupTests(unittest.TestCase):
 
     def test_a_node_without_the_package_and_no_package_here_fails(self):
         with self.assertRaisesRegex(
-            PveSetupError, "127.0.0.1 has no abr-pve-backup package, and this appliance has none either"
+            PveSetupError, "127.0.0.1 has no abr-pve-backup package, and this backup server has none either"
         ):
             self.set_up(package=None)
         self.assertEqual(self.cluster.authorized_keys(), ROOT_KEYS)
@@ -1029,7 +1029,7 @@ class HelperMismatchTests(unittest.TestCase):
             helper_mismatch("pve1", "1.0.24+60.gabcdef0", "1.0.20+50.g8c4eddd"),
             "Node pve1 has abr-pve-backup 1.0.20+50.g8c4eddd, but the node helper in /etc/pve/priv/abr-node-helper, "
             "which serves the whole cluster, is 1.0.24+60.gabcdef0, of another build. AltaStor keeps a newer helper "
-            "there, as another appliance with a newer build may have put it, and runs with it as it is. An appliance "
+            "there, as another backup server with a newer build may have put it, and runs with it as it is. A backup server "
             "with that build installs its package on the node",
         )
 
@@ -1037,8 +1037,8 @@ class HelperMismatchTests(unittest.TestCase):
         self.assertEqual(
             helper_mismatch("pve1", "1.0.20+50.g8c4eddd", "1.0.24+60.gabcdef0"),
             "Node pve1 has abr-pve-backup 1.0.24+60.gabcdef0, but the node helper in /etc/pve/priv/abr-node-helper, "
-            "which serves the whole cluster, is 1.0.20+50.g8c4eddd, of another build. This appliance has no newer "
-            "helper to put in its place and runs with it as it is. An appliance with the package's build replaces it",
+            "which serves the whole cluster, is 1.0.20+50.g8c4eddd, of another build. This backup server has no newer "
+            "helper to put in its place and runs with it as it is. A backup server with the package's build replaces it",
         )
 
     def test_one_build_or_an_unknown_version_gives_no_warning(self):

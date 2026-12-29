@@ -304,12 +304,12 @@ def helper_mismatch(node: str, helper: str, package: str) -> str | None:
         return None
     if version_key(helper) > version_key(package):
         cause = (
-            "AltaStor keeps a newer helper there, as another appliance with a newer build may have put it, and runs "
-            "with it as it is. An appliance with that build installs its package on the node"
+            "AltaStor keeps a newer helper there, as another backup server with a newer build may have put it, and runs "
+            "with it as it is. A backup server with that build installs its package on the node"
         )
     else:
         cause = (
-            "This appliance has no newer helper to put in its place and runs with it as it is. An appliance with the "
+            "This backup server has no newer helper to put in its place and runs with it as it is. A backup server with the "
             "package's build replaces it"
         )
     return (
@@ -349,15 +349,15 @@ def _install_package(
             return str(state["package"])
         if offered is not None:
             raise PveSetupError(
-                f"Node {node} is {architecture}, and this appliance has no {PACKAGE} package for {architecture}: "
+                f"Node {node} is {architecture}, and this backup server has no {PACKAGE} package for {architecture}: "
                 f"AltaStor does not support Proxmox VE on {architecture} yet. Install {PACKAGE} on the node, or put "
-                f"{PACKAGE}_<version>_{architecture}.deb on this appliance in tools/abr-pve-backup/",
+                f"{PACKAGE}_<version>_{architecture}.deb on this backup server in tools/abr-pve-backup/",
                 node=node,
                 failure="package_missing",
             )
         raise PveSetupError(
-            f"Node {node} does not have the {PACKAGE} package, and this appliance has none to install. Install "
-            f"{PACKAGE} on every node, or put it on this appliance in tools/abr-pve-backup/ or at "
+            f"Node {node} does not have the {PACKAGE} package, and this backup server has none to install. Install "
+            f"{PACKAGE} on every node, or put it on this backup server in tools/abr-pve-backup/ or at "
             "ALTASTOR_PVE_PACKAGE_PATH",
             node=node,
             failure="package_missing",
@@ -577,8 +577,8 @@ def _install_helper(shell: NodeShell, package: Path | None) -> tuple[str, bool]:
         text = shell.read_file(INSTALLED_HELPER) or b""
         if not text:
             raise PveSetupError(
-                f"{shell.address} has no {PACKAGE} package, and this appliance has none either: AltaStor needs it for "
-                "its node helper. Put the package on this appliance in tools/abr-pve-backup/ or at "
+                f"{shell.address} has no {PACKAGE} package, and this backup server has none either: AltaStor needs it for "
+                "its node helper. Put the package on this backup server in tools/abr-pve-backup/ or at "
                 "ALTASTOR_PVE_PACKAGE_PATH"
             )
     current = shell.read_file(HELPER_PATH)

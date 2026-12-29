@@ -1,7 +1,7 @@
 # Notifications
 
 When an event an Administrator chose happens (a backup job's run failed, a
-repository is filling up, the server clock jumped), the appliance tells people
+repository is filling up, the server clock jumped), the backup server tells people
 by e-mail and on the messaging platforms an Administrator adds:
 
 - **E-mail**, to a list of recipients, through the organisation's own SMTP
@@ -79,7 +79,7 @@ nothing.
 | `restore.succeeded` | off | A VM restore finished. |
 | `repository.low_space` | on | After a run, the disk of the job's local or SMB repository is filled to `repository_space_threshold_percent` (85 by default) or beyond. Object storage has no fixed size and is not checked. Sent again only after the disk has dropped below the threshold and filled up again (kept in memory: a restart may send it once more). |
 | `system.clock_jump` | on | The server clock jumped forward, so retention is paused until an Administrator confirms the time. |
-| `tls.certificate_expiring` | on | An HTTPS certificate an administrator installed expires within 14 days or has expired (checked a minute after start and then daily). The appliance's own certificate renews itself and is not reported. |
+| `tls.certificate_expiring` | on | An HTTPS certificate an administrator installed expires within 14 days or has expired (checked a minute after start and then daily). The backup server's own certificate renews itself and is not reported. |
 | `backup.deleted` | off | A user deleted a backup chain or a segment of it (abr backup delete, the Web UI). Names the user, their role, the interface and address, the chain, and the time. |
 | `repository.removed` | off | A user removed a repository. |
 | `user.created` | off | A user created a user account; names the account and its role. |
@@ -90,8 +90,8 @@ nothing.
 them. An event a channel's settings do not mention takes its default.
 
 E-mail messages are plain text. The subject starts `[AltaStor]`, then `FAILED:` or
-`WARNING:` for those severities. Times are given in UTC and, when the appliance
-runs on another zone, also in the appliance's zone, labelled. Each message ends
+`WARNING:` for those severities. Times are given in UTC and, when the backup server
+runs on another zone, also in the backup server's zone, labelled. Each message ends
 with the host name and version, and how to change which events send e-mail.
 `Auto-Submitted: auto-generated` keeps out-of-office replies away.
 
@@ -109,10 +109,10 @@ sending in the clear.
 
 ## Authentication
 
-| Method | What the appliance does |
+| Method | What the backup server does |
 |---|---|
 | `password` | SMTP AUTH (CRAM-MD5, PLAIN or LOGIN, the first the server offers) with the user name and password. |
-| `none` | Sends without signing in, for a relay that trusts the appliance's address. |
+| `none` | Sends without signing in, for a relay that trusts the backup server's address. |
 
 Signing in over `security: none` is allowed but logged as a warning.
 
@@ -412,10 +412,10 @@ reason.
 
 ## Limitations
 
-- The appliance connects to the SMTP server and the messaging platforms
+- The backup server connects to the SMTP server and the messaging platforms
   directly; there is no proxy setting.
 - The settings and the histories are not part of `abr system export`; set them
-  again after importing a catalog onto a new appliance.
+  again after importing a catalog onto a new backup server.
 - One recipient list for every event; no per-event recipients, no HTML body.
 - Microsoft Teams is not offered: Apprise 1.9.3, Debian 13's, cannot read
   the workflow URLs Teams gives now (they need Apprise 1.13.0 or later).

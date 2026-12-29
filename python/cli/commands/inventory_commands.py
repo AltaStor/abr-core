@@ -189,7 +189,7 @@ class InventoryCommands:
         edit.add_argument(
             "--secure",
             action="store_true",
-            help="Enable SSL verification; refused, and the inventory left as it is, when this appliance does not trust "
+            help="Enable SSL verification; refused, and the inventory left as it is, when this backup server does not trust "
             "the endpoint's certificate",
         )
         edit.set_defaults(handler=self.edit)

@@ -303,7 +303,7 @@ def work_folder_notices(node: str, folder: str, state: Dict[str, Any]) -> List[s
 
 def _bundle_difference(state: Dict[str, Any]) -> str:
     if state.get("unexpected") or state.get("foreign"):
-        return "it holds files that are not this appliance's"
+        return "it holds files that are not this backup server's"
     return "some differ there"
 
 
@@ -1451,7 +1451,7 @@ class HyperVNode(Hypervisor):
             with self._lock:
                 self._host_notices.setdefault(key, []).append(notice)
         if state.get("complete"):
-            logger.info("Hyper-V node %s already holds this appliance's files in %s", node, folder)
+            logger.info("Hyper-V node %s already holds this backup server's files in %s", node, folder)
         else:
             self._deploy_bundle(node, bundle, folder, expected, state)
         with self._lock:
@@ -1482,7 +1482,7 @@ class HyperVNode(Hypervisor):
             if name.startswith("scripts\\")
         ]
         logger.info(
-            "Uploading this appliance's files to %s on Hyper-V node %s (%s)",
+            "Uploading this backup server's files to %s on Hyper-V node %s (%s)",
             folder,
             node,
             _bundle_difference(state) if state.get("exists") else "it is not there",
@@ -1534,7 +1534,7 @@ class HyperVNode(Hypervisor):
         if not info.get("exists"):
             raise HyperVError(
                 f"abr-vhdx-tool is not installed on {node} at {remote}. Install the altastor-backup-vhdx-tools "
-                "package on this appliance so the tool is copied to every host, set ALTASTOR_VHDX_TOOL_PATH "
+                "package on this backup server so the tool is copied to every host, set ALTASTOR_VHDX_TOOL_PATH "
                 "to the .exe, or install it on the host there"
             )
         logger.info("abr-vhdx-tool %s is ready on Hyper-V node %s at %s", info.get("version") or "", node, remote)

@@ -333,7 +333,7 @@ class _AppriseChannel:
         """The subject (``describe`` adds the [AltaStor] prefix) and text of a test message."""
         return (
             "Test notification",
-            f"This is a test message from {PRODUCT_NAME}. It reached you, so the appliance can send "
+            f"This is a test message from {PRODUCT_NAME}. It reached you, so the backup server can send "
             f"notifications here with these settings." + _footer(),
         )
 

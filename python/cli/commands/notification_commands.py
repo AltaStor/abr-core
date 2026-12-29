@@ -252,7 +252,7 @@ class NotificationCommands:
             "notification",
             help="E-mail and messaging (Telegram, Slack, Discord, ntfy) notifications",
             description=(
-                "Notification commands: the SMTP server, how the appliance signs in to it, the sender and "
+                "Notification commands: the SMTP server, how the backup server signs in to it, the sender and "
                 "recipients, the events that send e-mail, a test e-mail and the delivery history; and the "
                 "messaging platforms, Telegram, Slack, Discord and ntfy, sent through Apprise (abr "
                 "notification platforms lists them; abr notification telegram|slack|discord|ntfy). The web "
