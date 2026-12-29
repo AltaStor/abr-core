@@ -48,6 +48,7 @@ from python.srv.core.utils import utc_now
 from python.srv.services import audit_service
 from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.backup_mode import (
+    describe_backup_kind,
     object_lock_expiry,
     object_lock_generation_plan,
     restore_point_taken_at,
@@ -495,7 +496,10 @@ def create_copy_sessions(
             announced_type, announced_reason = _announced_phase(phase_type, phase_reason, plan)
             idle = chain_unchanged and _nothing_to_do(normalized, vm_id, phase_type, plan if execution_type == "Incremental" else None)
             chain_unchanged = idle
-            announced = "" if idle else f" ({announced_type}, {announced_reason})"
+            kind = describe_backup_kind(announced_type, announced_reason)
+            if synthetic:  # The sentence begins with what it takes
+                kind = kind.removeprefix("synthetic full backup").strip()
+            announced = "" if idle or not kind else f" {kind}" if kind.startswith("(") else f", {kind}"
             task["result"].update(
                 resolved_backup_type=None if idle else announced_type,
                 resolved_backup_reason=None if idle else announced_reason,

@@ -66,7 +66,7 @@ class AnnouncedTypeTests(_Catalog):
 
         line, result = self.first_line()
 
-        self.assertTrue(line.endswith("(ActiveFull, SourceNewChain)"), line)
+        self.assertTrue(line.endswith(", full backup (the source has started a new chain)"), line)
         self.assertEqual((result["resolved_backup_type"], result["resolved_backup_reason"]), ("ActiveFull", "SourceNewChain"))
 
     def test_a_copy_of_new_increments_is_still_announced_as_an_incremental(self) -> None:
@@ -74,7 +74,7 @@ class AnnouncedTypeTests(_Catalog):
 
         line, result = self.first_line()
 
-        self.assertIn("(Incremental, ", line)
+        self.assertTrue(line.endswith(", incremental backup"), line)
         self.assertEqual(result["resolved_backup_type"], "Incremental")
 
     def _announcement(self, **start) -> tuple[str, dict]:
@@ -93,7 +93,7 @@ class AnnouncedTypeTests(_Catalog):
         line, result = self._announcement(force_synthetic=True)
 
         self.assertIn("synthetic full of the copied chain", line)
-        self.assertNotIn("(SyntheticFull", line)
+        self.assertNotIn("(", line)
         self.assertIsNone(result["resolved_backup_type"])
 
     def test_a_synthetic_full_with_increments_to_merge_still_names_its_type(self) -> None:
@@ -102,7 +102,7 @@ class AnnouncedTypeTests(_Catalog):
 
         line, result = self._announcement(force_synthetic=True)
 
-        self.assertTrue(line.endswith("(SyntheticFull, ForceSynthetic)"), line)
+        self.assertTrue(line.endswith("into repository Offsite (asked for at the start)"), line)
         self.assertEqual(result["resolved_backup_type"], "SyntheticFull")
 
     def test_the_announced_phase_rule(self) -> None:

@@ -27,7 +27,7 @@ from python.srv.services.backup_copy import (
     missing_copy_sources,
     no_source_left_message,
 )
-from python.srv.services.backup_mode import continues_chain_message
+from python.srv.services.backup_mode import continues_chain_message, describe_backup_kind
 from python.srv.services.engine import (
     chain_retention,
     common,
@@ -237,8 +237,8 @@ def _record_refreshed_decision(
         task,
         level="info",
         message=(
-            f"Runs as {execution_type} ({execution_reason}), decided when it started: it was queued as "
-            f"{queued_type} ({queued_reason}), and the backup chain has changed since"
+            f"Decided when it started: {describe_backup_kind(execution_type, execution_reason)}. It was queued as: "
+            f"{describe_backup_kind(queued_type, queued_reason)}, and the backup chain has changed since"
         ),
         component="session",
     )
@@ -349,7 +349,7 @@ def _create_backup_session(
         task,
         level="info",
         message=(
-            f"Job {job.get('name')}: {execution_type} ({execution_reason}) of {vm_name} from inventory "
+            f"Job {job.get('name')}: {describe_backup_kind(execution_type, execution_reason)} of {vm_name} from inventory "
             f"{job.get('inventory_name')} to repository {parameters.get('repository_name')}"
         ),
         component="session",

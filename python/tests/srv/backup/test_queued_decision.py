@@ -98,7 +98,7 @@ class RefreshQueuedBackupDecisionTests(unittest.TestCase):
             (True, False, False, "auto"),
         )
         self.assertEqual(task["result"]["resolved_backup_type"], "Incremental")
-        self.assertIn("queued as ActiveFull (FirstRun)", task["logs"][-1]["message"])
+        self.assertIn("queued as: full backup (the first of this VM by the job)", task["logs"][-1]["message"])
 
     def test_it_follows_the_full_backup_schedule_of_the_day_it_starts(self) -> None:
         self._seed_full()
@@ -150,7 +150,7 @@ class RefreshQueuedBackupDecisionTests(unittest.TestCase):
             (task["parameters"]["resolved_backup_type"], task["parameters"]["resolved_backup_reason"], task["parameters"]["backup_mode_request"]),
             ("Incremental", "StandardIncremental", "auto"),
         )
-        self.assertIn("it was queued as ActiveFull (FirstRun)", task["logs"][0]["message"])
+        self.assertIn("It was queued as: full backup (the first of this VM by the job)", task["logs"][0]["message"])
 
     def test_a_copy_session_keeps_every_other_decision(self) -> None:
         self._seed_full()

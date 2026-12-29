@@ -56,7 +56,11 @@ from ...core.subprocess_util import ProcessCancelled
 from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...core.utils import utc_now
 from ...services import session_lock, session_manifests
-from ...services.backup_mode import encryption_changed_since_last_backup, resolve_job_backup_mode
+from ...services.backup_mode import (
+    describe_backup_kind,
+    encryption_changed_since_last_backup,
+    resolve_job_backup_mode,
+)
 from ..vcenter.vcenter_backup import (
     VCenterBackupError,
     _compression_ratio,
@@ -765,7 +769,7 @@ def run_hyperv_backup(
         "prepare",
         5,
         f"Hyper-V backup of {vm_name} ({vm_id}) from inventory {inventory_name}: "
-        f"{'incremental' if incremental else 'full'} backup ({resolved_backup_type}, {resolved_backup_reason}) "
+        f"{describe_backup_kind('Incremental' if incremental else 'ActiveFull', resolved_backup_reason)} "
         f"to {repository_label}",
         vm_name=vm_name,
         backup_root=str(task_root),

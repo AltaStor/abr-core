@@ -261,3 +261,33 @@ def starts_disk_chain(disk: dict[str, Any]) -> bool:
     """
     mode = str(disk.get("store_mode") or "").strip().lower()
     return mode.startswith("full") or mode == "synthetic-full"
+
+
+_BACKUP_KINDS = {"ActiveFull": "full backup", "SyntheticFull": "synthetic full backup", "Incremental": "incremental backup"}
+# Why a run is what it is, for the session log. The standard cases need no words.
+_BACKUP_REASONS = {
+    "FirstRun": "the first of this VM by the job",
+    "ForceFull": "asked for at the start",
+    "ForceSynthetic": "asked for at the start",
+    "ActiveFullSchedule": "on schedule",
+    "SyntheticFullSchedule": "on schedule",
+    "ActiveFullWindow": "due today",
+    "SyntheticFullWindow": "due today",
+    "ActiveOverridesSynthetic": "due today, and takes the place of the synthetic full of the same day",
+    "RepositorySyntheticUnsupportedEscalatedToActive": "the repository cannot merge a synthetic full",
+    "SyntheticFullSourceIncrement": "the newest changes for the synthetic full that follows",
+    "EncryptionKeyChanged": "the encryption of the job has changed",
+    "IncrementalFallbackToFull": "an incremental was not possible",
+    "VmConfigurationChanged": "the configuration of the VM has changed",
+    "ChainBaseMismatch": "the chain holds incrementals taken on another job's backup",
+    "DamagedChain": "the chain has damaged data",
+    "MissingBackups": "the files of the earlier backups are gone",
+    "SourceNewChain": "the source has started a new chain",
+}
+
+
+def describe_backup_kind(execution_type: str, execution_reason: str) -> str:
+    """What a run takes and why, in words: the API keeps the names (resolved_backup_type, resolved_backup_reason)."""
+    kind = _BACKUP_KINDS.get(execution_type, "backup")
+    reason = _BACKUP_REASONS.get(execution_reason)
+    return f"{kind} ({reason})" if reason else kind

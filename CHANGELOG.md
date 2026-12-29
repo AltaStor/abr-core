@@ -58,6 +58,8 @@ All notable changes to this project are documented in this file.
   most 256 MiB. A disk with NTFS can have many small blocks, and a session read the same ones from the repository again
   and again: 101 MiB in place of 407 in a test with small files and one of 250 MiB. Such a session takes more memory
   than before, up to what one with large files took already.
+- The session log says in words what a backup takes and why, for example "full backup (the first of this VM by the job)",
+  and no longer "ActiveFull (FirstRun)". The API, the manifests and `abr job start` keep the names.
 
 ### Fixed
 
