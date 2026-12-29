@@ -95,6 +95,8 @@ All notable changes to this project are documented in this file.
   `repo info` for every repository, nor the whole API after about 40 such requests. It is shown as unavailable after at
   most 10 seconds, with the reason in `repo info`, and the other repositories are listed and used as usual, also when a
   repository is added, a backup chain is deleted or the inventory backups are listed.
+- A network adapter of a Hyper-V VM that never ran is listed for a restore without a MAC address, in place of
+  `000000000000`, and the reason why a restore point cannot keep its MAC addresses no longer names it by its ID.
 
 ## v26.12 (2026-12-25)
 

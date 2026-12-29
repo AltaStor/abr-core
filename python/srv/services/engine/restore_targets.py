@@ -189,6 +189,12 @@ def _source_nic_id(vm_id: str | None, index: int, adapter: dict[str, Any], disco
     return f"{str(vm_id or 'vm').strip() or 'vm'}::nic::{index}"
 
 
+def _mac_address(value: Any) -> str:
+    """The MAC address of an adapter; empty for the zeros Hyper-V gives one with a dynamic address that never ran."""
+    text = str(value or "").strip()
+    return text if re.sub(r"[^0-9A-Fa-f]", "", text).strip("0") else ""
+
+
 def _source_network_fallbacks(manifest_vm_config: dict[str, Any], discovered_nics: list[dict[str, Any]]) -> list[dict[str, Any]]:
     manifest_adapters = manifest_vm_config.get("network_adapters") if isinstance(manifest_vm_config.get("network_adapters"), list) else []
     nic_count = max(len(manifest_adapters), len(discovered_nics))
@@ -197,8 +203,8 @@ def _source_network_fallbacks(manifest_vm_config: dict[str, Any], discovered_nic
         manifest_adapter = manifest_adapters[index] if index < len(manifest_adapters) and isinstance(manifest_adapters[index], dict) else {}
         discovered = discovered_nics[index] if index < len(discovered_nics) else None
         payload = discovered.get("payload") if isinstance(discovered, dict) and isinstance(discovered.get("payload"), dict) else {}
-        recorded_mac = str(manifest_adapter.get("mac_address") or manifest_adapter.get("mac") or "").strip()
-        inventory_mac = str(payload.get("mac") or "").strip()
+        recorded_mac = _mac_address(manifest_adapter.get("mac_address") or manifest_adapter.get("mac"))
+        inventory_mac = _mac_address(payload.get("mac"))
         adapters.append(
             {
                 "id": _source_nic_id(manifest_vm_config.get("instance_uuid") or manifest_vm_config.get("name"), index + 1, manifest_adapter, discovered),
@@ -214,36 +220,35 @@ def _source_network_fallbacks(manifest_vm_config: dict[str, Any], discovered_nic
 
 
 def _preserve_mac_problem(point: dict[str, Any], manifest: dict[str, Any]) -> str | None:
-    point_id = str(point.get("id") or "")
     platform = vm_platforms._point_inventory_type(point)
     if platform not in ("vsphere", "hyper-v"):
         return f"Keeping the MAC addresses is not supported for {vm_platforms._point_platform_label(point)} restore points yet"
     vm_config = manifest.get("vm_config") if isinstance(manifest.get("vm_config"), dict) else {}
     adapters = [adapter for adapter in vm_config.get("network_adapters") or [] if isinstance(adapter, dict)]
     if not adapters:
-        return f"Restore point {point_id} records no network adapters, so there are no MAC addresses to keep"
+        return "This restore point records no network adapters, so there are no MAC addresses to keep"
     if platform == "hyper-v":
         # Hyper-V gives an adapter with a dynamic address one only when the VM first runs; until then it has zeros.
         unset = [
             str(adapter.get("label") or f"Network adapter {index}")
             for index, adapter in enumerate(adapters, 1)
-            if re.sub(r"[^0-9A-Fa-f]", "", str(adapter.get("mac") or "")).strip("0") == ""
+            if not _mac_address(adapter.get("mac"))
         ]
         if unset:
             return (
-                f"Restore point {point_id} records no MAC address for {', '.join(unset)} (the VM had not run with it), "
+                f"This restore point records no MAC address for {', '.join(unset)} (the VM had not run with it), "
                 "so it cannot keep them; restore it without keeping the MAC addresses"
             )
         return None
     without = [str(adapter.get("label") or f"Network adapter {index}") for index, adapter in enumerate(adapters, start=1) if not str(adapter.get("mac") or "").strip()]
     if without and any("model" in adapter for adapter in adapters):
         return (
-            f"Restore point {point_id} records no MAC address for {', '.join(without)} (the VM had not been powered on "
+            f"This restore point records no MAC address for {', '.join(without)} (the VM had not been powered on "
             "with it), so it cannot keep them; restore it without keeping the MAC addresses"
         )
     if without:
         return (
-            f"Restore point {point_id} was made before MAC addresses were recorded in backups, so it cannot keep "
+            "This restore point was made before MAC addresses were recorded in backups, so it cannot keep "
             "them; restore it without keeping the MAC addresses"
         )
     return None
