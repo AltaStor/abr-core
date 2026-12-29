@@ -47,6 +47,7 @@ from .disk_transport import (
 
 logger = logging.getLogger(__name__)
 from . import disk_lanes, vcenter_inplace
+from .vcenter import _fault_message
 from .vcenter_backup import (
     VCenterBackupError,
     _build_vddk_args,
@@ -161,6 +162,52 @@ def _remove_vm_left_by_failed_creation(node: Any, failure: Exception, progress_c
         worker_mode="vcenter-abr-vmdk-tool",
         warning={"code": "restore_vm_left", "message": message, "vm_name": name},
     )
+
+
+def _cleanup_failure(node: Any, exc: Exception) -> str:
+    if isinstance(exc, OSError) and not isinstance(exc, TimeoutError):
+        return f"the connection to {node.host} failed: {exc.strerror or exc}"
+    return _fault_message(exc) or type(exc).__name__
+
+
+def _warn_left_over(progress_callback: ProgressCallback, code: str, vm_name: str, message: str) -> None:
+    if progress_callback is None:
+        return
+    try:
+        progress_callback({"message": message, "updated_at": utc_now(), "warning": {"code": code, "message": message, "vm_name": vm_name}})
+    except TaskStopRequested:
+        pass
+
+
+def _remove_created_vm(
+    node: Any, vm_name: str, vm_moref: str, host_name: str, progress_callback: ProgressCallback, *, for_replication: bool
+) -> None:
+    try:
+        node.destroy_vm(vm_name, vm_moref=vm_moref)
+    except Exception as exc:
+        logger.exception("Failed to destroy VM %s during restore cleanup.", vm_name)
+        remedy = "the next attempt or run of the replication job removes it" if for_replication else "remove it by hand"
+        _warn_left_over(
+            progress_callback,
+            "restore_vm_left",
+            vm_name,
+            f"VM {vm_name} the restore created on {host_name} could not be removed ({_cleanup_failure(node, exc)}); {remedy}",
+        )
+
+
+def _remove_new_disks(node: Any, vm_name: str, paths: list[str], progress_callback: ProgressCallback) -> None:
+    left: list[str] = []
+    for number, path in enumerate(paths):
+        try:
+            left += vcenter_inplace.delete_disks(node, [path])
+        except Exception:
+            logger.exception("Failed to delete the disk file %s during restore cleanup.", path)
+            left += paths[number:]
+            break
+    if left:
+        message = f"In-place restore of {vm_name}: the new disk file(s) {', '.join(left)} could not be removed and may be left; delete them by hand"
+        logger.warning("%s", message)
+        _warn_left_over(progress_callback, "in_place_cleanup_incomplete", vm_name, message)
 
 
 def _finish_in_place(
@@ -1838,14 +1885,11 @@ def run_vcenter_restore(
                     create_vm_name,
                     created_moref,
                 )
-                try:
-                    node.destroy_vm(create_vm_name, vm_moref=created_moref)
-                except Exception:
-                    logger.exception("Failed to destroy VM %s during restore cleanup.", create_vm_name)
+                _remove_created_vm(
+                    node, create_vm_name, created_moref, target_host_name, progress_callback, for_replication=bool(replica_marker)
+                )
                 if is_in_place:
-                    left = vcenter_inplace.delete_disks(node, [disk["new_path"] for disk in in_place_disks])
-                    if left:
-                        logger.warning("Restore %s left the disk file(s) %s; delete them by hand", outcome, ", ".join(left))
+                    _remove_new_disks(node, target_vm_name, [disk["new_path"] for disk in in_place_disks], progress_callback)
                 raise
 
         total_duration = time.time() - start_time

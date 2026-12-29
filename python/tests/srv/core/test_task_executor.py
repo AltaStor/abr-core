@@ -6029,7 +6029,7 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertTrue(result["result"]["placement_preserved"])
         self.assertEqual(FakeVCenterNode.renamed_vms, [])
 
-    def _run_in_place_restore(self, task_id: str, progress=None) -> tuple[dict, list[dict]]:
+    def _run_in_place_restore(self, task_id: str, progress=None, run=None) -> tuple[dict, list[dict]]:
         HYPERVISORS["hv-vc"] = {
             "id": "hv-vc",
             "kind": "vcenter",
@@ -6057,7 +6057,7 @@ class TaskExecutorTests(unittest.TestCase):
                 patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}),
                 patch(
                     "python.srv.plugins.vcenter.vcenter_restore.run_capped",
-                    side_effect=lambda command, **kwargs: FakeCompletedProcess(returncode=0, stdout="ok"),
+                    side_effect=run or (lambda command, **kwargs: FakeCompletedProcess(returncode=0, stdout="ok")),
                 ),
             ):
                 result = run_task(task, progress_callback=progress or updates.append)
@@ -6360,6 +6360,8 @@ class TaskExecutorTests(unittest.TestCase):
         recorded = [update["swap_plan"] for update in updates if "swap_plan" in update]
         self.assertEqual([bool(item) for item in recorded], [True, False])
 
+    new_vm_parameters: ClassVar[dict[str, object]] = {}
+
     def _run_new_vm_restore(
         self, task_id: str, progress_callback=None, *, power_on: bool = True, run=None
     ) -> dict[str, object]:
@@ -6368,7 +6370,7 @@ class TaskExecutorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             task = self._in_place_restore_task(temp_dir, point_id=f"point-{task_id}", task_id=task_id, power_on=power_on)
             del task["parameters"]["restore_mode"]
-            task["parameters"]["target_vm_name"] = "demo-vm-restored"
+            task["parameters"].update(self.new_vm_parameters, target_vm_name="demo-vm-restored")
             manifest_path = pathlib.Path(temp_dir) / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest["vm_config"]["boot_order"] = [{"type": "cdrom"}]
@@ -6436,14 +6438,122 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(watched, [180, 180])
 
     def test_a_stalled_restore_fails_and_removes_its_vm(self) -> None:
+        updates: list[dict[str, object]] = []
+
         def fake_run(command: list[str], **kwargs) -> FakeCompletedProcess:
             raise DataPathStalled(181.0)
 
-        result = self._run_new_vm_restore("task-stalled", run=fake_run)
+        result = self._run_new_vm_restore("task-stalled", updates.append, run=fake_run)
 
         self.assertEqual(result["status"], "failed")
         self.assertIn("No data moved for 181s while restoring disk 1/1", result["result"]["message"])
         self.assertEqual(FakeVCenterNode.destroyed_vms, ["demo-vm-restored"])
+        self.assertFalse([update for update in updates if update.get("warning")])
+
+    def _restore_whose_cleanup_fails(self, failure: Exception, run_failure: Exception, *, in_place: bool = False, disks_too: bool = False):
+        updates: list[dict[str, object]] = []
+
+        def progress(update: dict[str, object]) -> None:
+            updates.append(update)
+            if update.get("warning") and isinstance(run_failure, ProcessCancelled):
+                raise TaskStopRequested("Session stop requested")
+
+        def refuse(node, *args, **kwargs) -> None:
+            raise failure
+
+        def fake_run(command: list[str], **kwargs) -> FakeCompletedProcess:
+            raise run_failure
+
+        with (
+            patch.object(FakeVCenterNode, "destroy_vm", refuse),
+            patch.object(FakeVCenterNode, "delete_managed_disk", refuse if disks_too else FakeVCenterNode.delete_managed_disk),
+        ):
+            if in_place:
+                result, _ = self._run_in_place_restore("task-cleanup-fails", progress, run=fake_run)
+            else:
+                result = self._run_new_vm_restore("task-cleanup-fails", progress, run=fake_run)
+        return result, [update for update in updates if update.get("warning")]
+
+    def test_a_stopped_restore_that_cannot_remove_its_vm_names_it(self) -> None:
+        result, warned = self._restore_whose_cleanup_fails(
+            TimeoutError("vc.local:443 did not answer within 30s"), ProcessCancelled("cancellation requested")
+        )
+
+        self.assertEqual((result["status"], result["result"]["message"]), ("stopped", "Session stop requested"))
+        message = (
+            f"VM demo-vm-restored the restore created on {FakeVCenterNode.created_vms[0]['host_name']} could not be removed "
+            "(vc.local:443 did not answer within 30s); remove it by hand"
+        )
+        self.assertEqual(
+            [update["warning"] for update in warned], [{"code": "restore_vm_left", "message": message, "vm_name": "demo-vm-restored"}]
+        )
+        self.assertEqual(warned[0]["message"], message)
+        self.assertNotIn("progress", warned[0])
+
+    def test_a_failed_restore_that_cannot_remove_its_vm_keeps_its_own_cause(self) -> None:
+        from pyVmomi import vim
+
+        reasons = {
+            "the connection to vc.local failed: Connection refused": ConnectionRefusedError(111, "Connection refused"),
+            "vCenter task failed: The operation is not allowed in the current state": RuntimeError(
+                "vCenter task failed: The operation is not allowed in the current state"
+            ),
+            "Permission to perform this operation was denied.": vim.fault.NoPermission(msg="Permission to perform this operation was denied."),
+            "TimeoutError": TimeoutError(),
+        }
+        for reason, failure in reasons.items():
+            with self.subTest(reason=reason):
+                result, warned = self._restore_whose_cleanup_fails(failure, DataPathStalled(181.0))
+
+                self.assertEqual(result["status"], "failed")
+                self.assertIn("No data moved for 181s while restoring disk 1/1", result["result"]["message"])
+                self.assertEqual([update["warning"]["code"] for update in warned], ["restore_vm_left"])
+                self.assertIn(f"could not be removed ({reason}); remove it by hand", warned[0]["message"])
+
+    def test_an_in_place_restore_stays_stopped_when_nothing_of_it_can_be_removed(self) -> None:
+        result, warned = self._restore_whose_cleanup_fails(
+            OSError(22, "Invalid argument"), ProcessCancelled("cancellation requested"), in_place=True, disks_too=True
+        )
+
+        self.assertEqual((result["status"], result["result"]["message"]), ("stopped", "Session stop requested"))
+        self.assertEqual([update["warning"]["code"] for update in warned], ["restore_vm_left", "in_place_cleanup_incomplete"])
+        self.assertIn("VM demo-vm-restoring-", warned[0]["message"])
+        self.assertIn("[datastore1] demo-vm/demo-vm-rtask-cle.vmdk could not be removed and may be left; delete them by hand", warned[1]["message"])
+
+    def test_an_in_place_restore_that_deletes_its_disks_names_only_the_vm(self) -> None:
+        result, warned = self._restore_whose_cleanup_fails(RuntimeError("busy"), DataPathStalled(181.0), in_place=True)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("No data moved for 181s", result["result"]["message"])
+        self.assertEqual([update["warning"]["code"] for update in warned], ["restore_vm_left"])
+        self.assertEqual(FakeVCenterNode.deleted_managed_disks, ["[datastore1] demo-vm/demo-vm-rtask-cle.vmdk"])
+
+    def test_a_replica_that_cannot_be_removed_is_left_to_the_replication_job(self) -> None:
+        with patch.dict(self.new_vm_parameters, {"replica_marker": "marker of the job"}):
+            result, warned = self._restore_whose_cleanup_fails(TimeoutError("no answer"), DataPathStalled(181.0))
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("could not be removed (no answer); the next attempt or run of the replication job removes it", warned[0]["message"])
+        self.assertNotIn("by hand", warned[0]["message"])
+
+    def test_disks_after_the_one_that_lost_the_host_are_named_without_more_waits(self) -> None:
+        from python.srv.plugins.vcenter import vcenter_restore
+
+        asked: list[str] = []
+        updates: list[dict[str, object]] = []
+
+        class LostHost:
+            host = "vc.local"
+
+            def delete_managed_disk(self, path: str) -> None:
+                asked.append(path)
+                if path != "[ds] a.vmdk":
+                    raise TimeoutError("vc.local:443 did not answer within 30s")
+
+        vcenter_restore._remove_new_disks(LostHost(), "demo-vm", ["[ds] a.vmdk", "[ds] b.vmdk", "[ds] c.vmdk"], updates.append)
+
+        self.assertEqual(asked, ["[ds] a.vmdk", "[ds] b.vmdk"])
+        self.assertIn("disk file(s) [ds] b.vmdk, [ds] c.vmdk could not", updates[0]["warning"]["message"])
 
     def test_a_point_without_data_for_a_disk_is_refused_before_anything_is_created(self) -> None:
         with patch("python.srv.plugins.vcenter.vcenter_restore._resolve_abr_restore_layers", return_value=[]):

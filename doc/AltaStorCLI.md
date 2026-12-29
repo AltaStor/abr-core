@@ -1166,7 +1166,7 @@ Notes:
 
 abr session stop 
 
-Description: Stop a running session. A stopped backup discards the data it had written; a stopped restore removes the VM or disk it had created. 
+Description: Stop a running session. A stopped backup discards the data it had written; a stopped restore removes the VM or disk it had created. When a VMware restore that is stopped or fails cannot remove its VM, as while vCenter does not answer, the VM stays on the host powered off, and the session has a restore_vm_left warning that names it and says why, so that you can remove it by hand; one a replication job was creating is removed by the next attempt or run of that job. An in-place restore also names the new disk files it may have left (in_place_cleanup_incomplete); the VM it was restoring keeps its own disks. 
 
 abr session stop --id <id> [--force] 
 

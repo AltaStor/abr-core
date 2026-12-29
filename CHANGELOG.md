@@ -87,6 +87,10 @@ All notable changes to this project are documented in this file.
   updates and inventory scans, and for an ESXi host.
 - vSphere: a backup that lost its connection to vCenter while the snapshot was created forgot that snapshot, so it could
   stay on the VM. The backup now removes it, or the next backup of the VM does.
+- vSphere: a restore that was stopped or failed while vCenter did not answer left the VM it had created on the host,
+  and only the server log said so. The session now has a warning that names the VM and the reason. An in-place restore
+  names its temporary VM and new disk files in the same way, and it stays stopped, or keeps the cause of its failure,
+  where the failed clean-up had made it fail with an error such as `[Errno 22] Invalid argument`.
 - vSphere: a backup from an ESXi host whose license does not allow backups, such as the free one, fails at once and is
   not retried: every attempt failed in the same way. The session and the notification say that the license of the host
   is the cause. They showed the raw fault `vim.fault.RestrictedVersion`.
