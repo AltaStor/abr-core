@@ -299,7 +299,7 @@ def verify_finished(task: dict[str, Any], report: dict[str, Any]) -> None:
 
 
 def verify_refused(task: dict[str, Any], backup_id: str, code: str, message: str) -> None:
-    if code not in {"repository_disk_not_mounted", "repository_share_not_mounted"}:
+    if code not in {"repository_disk_not_mounted", "repository_share_not_mounted", "repository_without_keys"}:
         return
     report = {"id": backup_id, "result": "invalid", "checked_artifacts": 0, "checked_restore_points": 0}
     verify_finished(task, {**report, "errors": [{"point_id": "-", "message": message}]})

@@ -18,6 +18,7 @@ from python.srv.services import backup_catalog, session_manifests
 from python.srv.services.engine import backup_tree, point_records, point_storage, repository_records
 from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
 from python.tests.srv.backup.test_repository_rebuild import JOB_DAILY, _Rebuild
+from python.tests.srv.s3_keys import S3_KEYS
 
 
 class _Older(_Rebuild):
@@ -98,7 +99,7 @@ class MigrationTests(_Older):
             "id": "s3",
             "name": "Bucket",
             "type": "s3",
-            "metadata": {"s3": {"bucket": "b", "prefix": "abr"}},
+            "metadata": {"s3": {"bucket": "b", **S3_KEYS, "prefix": "abr"}},
         }
         BACKUPS["p-s3"] = {
             "id": "p-s3",

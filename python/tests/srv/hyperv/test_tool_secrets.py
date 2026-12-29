@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from python.srv.core.storage_tool import StorageToolError
 from python.srv.plugins.hyperv import vhdx_tool
 from python.srv.plugins.hyperv.hyperv import HyperVError, HyperVNode
 from python.tests.srv.hyperv.test_repository_share import _FakePool, _FakeShell
@@ -35,17 +36,16 @@ class S3RepositoryInvocationTests(unittest.TestCase):
         self.assertEqual(args[args.index("--secret-key") + 1], "s3-secret-value")
         self.assertNotIn("MINIOACCESS", repr(env))
 
-    def test_a_repository_with_its_own_keys_spares_the_host_the_wait_for_the_ec2_metadata_service(self) -> None:
+    def test_the_host_is_spared_the_wait_for_the_ec2_metadata_service(self) -> None:
         _args, env = vhdx_tool.storage_invocation(S3_REPOSITORY, abr_path="lab/vm")
 
         self.assertEqual(env, {"AWS_EC2_METADATA_DISABLED": "true"})
 
-    def test_a_repository_without_keys_leaves_the_metadata_service_to_the_tool(self) -> None:
-        keyless = {**S3_REPOSITORY, "s3": {key: value for key, value in S3_REPOSITORY["s3"].items() if "key" not in key}}
+    def test_a_repository_without_keys_starts_no_tool_on_the_host(self) -> None:
+        keyless = {**S3_REPOSITORY, "s3": {**S3_REPOSITORY["s3"], "access_key": "", "secret_key": "", "profile": "backup"}}
 
-        _args, env = vhdx_tool.storage_invocation(keyless, abr_path="lab/vm")
-
-        self.assertEqual(env, {})
+        with self.assertRaisesRegex(StorageToolError, "S3 repository ObjectRepo has no access key and secret key"):
+            vhdx_tool.storage_invocation(keyless, abr_path="lab/vm")
 
 
 class RunDiskToolSendsSecretsSecurelyTests(unittest.TestCase):

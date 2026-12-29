@@ -15,6 +15,7 @@ from python.srv.core.storage_tool import StorageToolError, retention_till_text
 from python.srv.core.subprocess_util import CompletedProcess
 from python.srv.services.engine import object_lock, server_time
 from python.srv.services.engine import object_lock as engine_object_lock
+from python.tests.srv.s3_keys import S3_KEYS
 
 MANIFEST_DATA_OBJECTS_ABSENT = (
     "Error: putObjectRetention: 'lab/p1/manifest.abrd': NoSuchKey: The specified key does not exist.\n"
@@ -37,7 +38,12 @@ def _repository(mode: str = "governance") -> dict:
         "id": "repo-1",
         "name": "Locked",
         "type": "s3",
-        "s3": {"bucket": "bucket", "region": "us-east-1", "immutability": {"mode": mode, "retention_days": 5}},
+        "s3": {
+            "bucket": "bucket",
+            "region": "us-east-1",
+            "immutability": {"mode": mode, "retention_days": 5},
+            **S3_KEYS,
+        },
     }
 
 

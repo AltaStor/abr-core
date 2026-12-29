@@ -15,6 +15,13 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- S3 repositories sign in with their access key and secret key only. `abr repo add` requires both, the option
+  `--profile` is gone from `repo add` and `repo edit`, and the API refuses `profile`. The sign-in without any key, which
+  took what the server's host had (environment variables, the default AWS profile or an EC2 role), is gone too. Neither
+  worked in every place: a file-level restore did not open with a profile, and Proxmox VE jobs were refused. **Before
+  the upgrade, or after it, give each S3 repository without keys both of them**: `abr repo edit --name <repository>
+  --access-key <key> --secret-key`. Until then it is shown as unavailable with this command, its jobs fail before they
+  touch a VM, and its restore points stay in the catalog. The keys leave its backups as they are.
 - vSphere: backups, restores and the first run of a replication move two disks of a VM at a time, and two backups run at
   a time on each ESXi host, where one disk moved after another and one backup ran at a time on the whole server. A full backup of a VM
   with two disks of 1.5 GB data took 20 seconds in place of 23 in a test lab. New settings hold the limits:

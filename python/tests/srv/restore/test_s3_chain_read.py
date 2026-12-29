@@ -12,8 +12,9 @@ from unittest.mock import patch
 
 from python.srv.plugins.hyperv import vhdx_tool
 from python.srv.plugins.vcenter import vcenter_restore
+from python.tests.srv.s3_keys import S3_KEYS
 
-S3 = {"type": "s3", "s3": {"bucket": "abr", "endpoint_url": "http://minio:9000"}}
+S3 = {"type": "s3", "s3": {"bucket": "abr", **S3_KEYS, "endpoint_url": "http://minio:9000"}}
 LOCAL = {"type": "local", "path": "/srv/abr"}
 SETTINGS = {"ALTASTOR_S3_READ_THREADS": "8", "ALTASTOR_S3_READ_AHEAD": "16"}
 

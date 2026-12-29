@@ -13,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, catalog_records
+from python.srv.core.s3_diagnosis import CREDENTIALS
 from python.srv.core.storage_tool import (
     added_read_only,
     extract_s3_config,
@@ -20,6 +21,7 @@ from python.srv.core.storage_tool import (
     immutability_is_enabled,
     is_file_repository,
     keeps_group_write,
+    missing_s3_keys,
     normalize_immutability_config,
 )
 from python.srv.core.utils import utc_now
@@ -418,6 +420,13 @@ def _verify_remote_repository(repository: dict[str, Any]) -> dict[str, Any]:
 
 
 def _verify_s3_repository(repository: dict[str, Any], *, whole_chains: bool = False) -> dict[str, Any]:
+    without_keys = missing_s3_keys(repository)
+    if without_keys:
+        return {
+            "status": "error",
+            "checks": [{"name": CREDENTIALS, "status": "failed", "message": without_keys}],
+            "message": without_keys,
+        }
     config = extract_s3_config(repository)
     checks, error = s3_probes._s3_connectivity_checks(config)
     if error is not None and checks and checks[-1].get("name") == "bucket_exists":
@@ -599,7 +608,6 @@ def _repository_connection_identity(record: dict[str, Any]) -> tuple[str, ...]:
                 "endpoint_url",
                 "access_key",
                 "secret_key",
-                "profile",
                 "path_style",
                 "verify_tls",
             )

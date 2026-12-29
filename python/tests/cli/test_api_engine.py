@@ -42,6 +42,7 @@ from python.srv.services.engine import (
     schedules,
     system_info,
 )
+from python.tests.srv.s3_keys import S3_KEYS
 
 
 class _FakeCliResponse:
@@ -274,7 +275,6 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
             endpoint_url="http://minio.local:9000",
             access_key="MINIOACCESS",
             secret_key="super-secret-key",
-            profile=None,
             path_style=True,
             verify_tls=False,
         )
@@ -332,7 +332,6 @@ class AbrV41RepositoryCommandTests(unittest.TestCase):
             endpoint_url="minio.local:9000",
             access_key=None,
             secret_key=None,
-            profile=None,
             path_style=True,
             verify_tls=False,
         )
@@ -2746,7 +2745,7 @@ class AbrV41EngineTests(unittest.TestCase):
         REPOSITORIES.clear()
         BACKUPS.clear()
         repository = repository_admin.create_repository_record(
-            {"name": "aqa-s3", "type": "s3", "bucket": "old-bucket", "region": "us-east-1"}
+            {"name": "aqa-s3", "type": "s3", "bucket": "old-bucket", "region": "us-east-1", **S3_KEYS}
         )
         BACKUPS["p1"] = point_records.normalize_backup_point(
             {"id": "p1", "vm_id": "vm-1", "repository_id": repository["id"], "execution_type": "ActiveFull"}

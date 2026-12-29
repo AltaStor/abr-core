@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from python.srv.core.storage_tool import missing_s3_keys
+
 MOUNTINFO = Path("/proc/self/mountinfo")
 SMB_FILESYSTEMS = frozenset({"cifs", "smb3", "smbfs"})
 NFS_FILESYSTEMS = frozenset({"nfs", "nfs4"})
@@ -248,9 +250,13 @@ class ShareNotMountedError(RuntimeError):
 
 
 def unmounted_share_message(repository: dict[str, Any], mountinfo: Path | None = None) -> str | None:
-    """Why a repository cannot be used: its share is not mounted, or the disk its folder lies on is not."""
+    """Why a repository cannot be used: its share is not mounted, the disk its folder lies on is not, or an S3
+    repository has no keys to sign in with."""
     from python.srv.services import repository_disk
 
+    without_keys = missing_s3_keys(repository)
+    if without_keys:
+        return without_keys
     check = share_mount_check(repository, mountinfo)
     if not check or check.get("status") != "failed":
         return repository_disk.missing_disk_message(repository, mountinfo)
@@ -280,7 +286,8 @@ def mount_if_managed(repository: dict[str, Any]) -> str | None:
 
 
 def ensure_share_mounted(repository: dict[str, Any] | None) -> None:
-    """Refuse a repository whose share or disk is not mounted, before anything is written into its folder."""
+    """Refuse a repository that cannot be used, such as one whose share or disk is not mounted, before anything is
+    written into its folder."""
     from python.srv.services import repository_disk
 
     if not isinstance(repository, dict):

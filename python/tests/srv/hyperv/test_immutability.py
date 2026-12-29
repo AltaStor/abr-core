@@ -18,6 +18,7 @@ from python.srv.services.engine import (
     point_storage,
 )
 from python.srv.services.engine import chain_retention as engine_chain_retention
+from python.tests.srv.s3_keys import S3_KEYS
 
 DISK = {
     "slot": "SCSI0:0",
@@ -59,7 +60,7 @@ def _s3_repository(immutability: dict | None) -> dict:
         "id": "repo-1",
         "name": "Repo",
         "type": "s3",
-        "s3": {"bucket": "bucket", "region": "us-east-1", "immutability": immutability},
+        "s3": {"bucket": "bucket", **S3_KEYS, "region": "us-east-1", "immutability": immutability},
     }
 
 

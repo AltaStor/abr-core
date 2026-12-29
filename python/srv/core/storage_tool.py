@@ -193,7 +193,6 @@ def extract_s3_config(record: dict[str, Any]) -> dict[str, Any]:
     region = str(raw.get("region") or record.get("region") or "").strip() or None
     access_key = str(raw.get("access_key") or "").strip() or None
     secret_key = str(raw.get("secret_key") or "") or None
-    profile = str(raw.get("profile") or record.get("profile") or "").strip() or None
     path_style = _coerce_bool(
         raw.get("path_style") if "path_style" in raw else record.get("path_style"),
         default=bool(endpoint_url),
@@ -214,7 +213,6 @@ def extract_s3_config(record: dict[str, Any]) -> dict[str, Any]:
         "endpoint_url": endpoint_url,
         "access_key": access_key,
         "secret_key": secret_key,
-        "profile": profile,
         "path_style": path_style,
         "verify_tls": verify_tls,
         "description": description,
@@ -229,7 +227,6 @@ def sanitize_s3_config(config: dict[str, Any]) -> dict[str, Any]:
         "prefix": normalize_s3_prefix(config.get("prefix")),
         "region": config.get("region"),
         "endpoint_url": config.get("endpoint_url"),
-        "profile": config.get("profile"),
         "path_style": bool(config.get("path_style")),
         "verify_tls": bool(config.get("verify_tls", True)),
         "description": config.get("description"),
@@ -248,6 +245,22 @@ def is_s3_repository(repository: dict[str, Any] | None) -> bool:
     if not isinstance(repository, dict):
         return False
     return str(repository.get("type") or "").strip().lower() == "s3"
+
+
+def missing_s3_keys(repository: dict[str, Any] | None) -> str | None:
+    """Why an S3 repository cannot be used: this server signs in to S3 storage with the access key and secret key of
+    the repository, and with nothing else. None when it has both, and for other repositories."""
+    if not isinstance(repository, dict) or not is_s3_repository(repository):
+        return None
+    config = extract_s3_config(repository)
+    if config["access_key"] and config["secret_key"]:
+        return None
+    name = str(repository.get("name") or repository.get("id") or "").strip()
+    return (
+        f"S3 repository {name} has no access key and secret key, and an AWS profile or the AWS sign-in of this server's "
+        f'host is not used in their place: give it both with abr repo edit --name "{name}" --access-key <key> '
+        "--secret-key"
+    )
 
 
 def repository_root(repository: dict[str, Any]) -> str:
@@ -542,6 +555,9 @@ def disk_tool_storage_args(
     bucket = str(config.get("bucket") or "").strip()
     if not bucket:
         raise StorageToolError("S3 repository is missing bucket configuration")
+    without_keys = missing_s3_keys(repository)
+    if without_keys:
+        raise StorageToolError(without_keys)
 
     effective_path = normalize_s3_prefix(abr_path if abr_path is not None else config.get("prefix"))
     args = ["--mode", "s3", "--folder", bucket, "--path", effective_path]
@@ -551,12 +567,7 @@ def disk_tool_storage_args(
         args.extend(["--region", str(config["region"])])
     if config.get("endpoint_url"):
         args.extend(["--endpoint", str(config["endpoint_url"])])
-    if config.get("access_key"):
-        args.extend(["--access-key", str(config["access_key"])])
-    if config.get("secret_key"):
-        args.extend(["--secret-key", str(config["secret_key"])])
-    if config.get("profile"):
-        args.extend(["--aws-profile", str(config["profile"])])
+    args.extend(["--access-key", str(config["access_key"]), "--secret-key", str(config["secret_key"])])
     if bool(config.get("path_style")):
         args.append("--path-style")
     if not bool(config.get("verify_tls", True)):
@@ -726,7 +737,6 @@ _SOURCE_STORAGE_FLAGS = {
     "--endpoint": "--source-endpoint",
     "--access-key": "--source-access-key",
     "--secret-key": "--source-secret-key",
-    "--aws-profile": "--source-aws-profile",
     "--path-style": "--source-path-style",
     "--no-verify-tls": "--source-no-verify-tls",
 }

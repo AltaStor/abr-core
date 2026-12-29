@@ -130,12 +130,12 @@ class RepositoryTests(unittest.TestCase):
         )
         self.assertEqual(secrets, {"secret_key": "s3-secret"})
 
-    def test_an_s3_repository_without_its_own_key_cannot_be_used_from_a_node(self):
+    def test_an_s3_repository_without_keys_cannot_be_used_from_a_node(self):
         profile_only = {
             **S3,
             "metadata": {"s3": {**S3["metadata"]["s3"], "access_key": "", "secret_key": "", "profile": "s3"}},
         }
-        with self.assertRaisesRegex(PveBackupError, "cannot use this appliance's AWS profile"):
+        with self.assertRaisesRegex(PveBackupError, "S3 repository .* has no access key and secret key"):
             node_repository(profile_only, "pve/web/task-1", "pve1.example.com")
 
     def test_an_smb_repository_is_its_share_the_chain_folder_and_the_session(self):

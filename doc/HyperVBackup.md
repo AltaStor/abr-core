@@ -214,7 +214,7 @@ identifier rather than a secret but half of the credentials, goes the same
 way when the appliance's abr-vhdx-tool reads it from its standard input; with
 an older tool it stays on the command line.
 
-For a repository with keys of its own the tool is started with
+For an S3 repository the tool is started with
 `AWS_EC2_METADATA_DISABLED=true`. Its S3 client would otherwise ask the EC2
 instance metadata service for a region first, and on a host outside EC2 that
 question takes 21 seconds to time out, in every run of the tool.

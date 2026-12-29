@@ -53,6 +53,8 @@ except ModuleNotFoundError:
         _parse_tool_result,
     )
 
+from python.tests.srv.s3_keys import S3_KEYS
+
 # Progress the mover prints before its --json result document.
 TOOL_PROGRESS = "2%\n50%\n100%\n"
 ONE_DISK_AT_A_TIME = {"ALTASTOR_VSPHERE_PARALLEL_DISKS": "1", "ALTASTOR_VSPHERE_DISKS_PER_SERVER": "1"}
@@ -3933,7 +3935,7 @@ class TaskExecutorTests(unittest.TestCase):
             ):
                 _root, _s3_root, s3_path = _resolve_backup_storage_layout(
                     task=task, vm_name="demo vm", parameters={"destination_dir": temp_dir},
-                    repository={"id": "repo-s3", "type": "s3"}, vm_external_id="vm-uuid-1",
+                    repository={"id": "repo-s3", "type": "s3", "s3": S3_KEYS}, vm_external_id="vm-uuid-1",
                 )
             self.assertEqual(s3_path, "tenant/job-1/vm-uuid-1/task-1")
 
@@ -3985,7 +3987,7 @@ class TaskExecutorTests(unittest.TestCase):
             ):
                 _root, task_root, abr_path = _resolve_backup_storage_layout(
                     task={"id": "task-inc", "job_id": "job-1"}, vm_name="demo-vm-renamed",
-                    parameters={"destination_dir": temp_dir}, repository={"id": "repo-s3", "type": "s3"},
+                    parameters={"destination_dir": temp_dir}, repository={"id": "repo-s3", "type": "s3", "s3": S3_KEYS},
                     vm_external_id="vm-uuid-1", parent=parent,
                 )
         self.assertEqual(task_root.parent.name, "demo-vm")

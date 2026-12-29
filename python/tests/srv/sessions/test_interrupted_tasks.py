@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, TASKS
 from python.srv.services import backup_catalog
+from python.tests.srv.s3_keys import S3_KEYS
 
 REPO_ID = "repo-1"
 HV_ID = "hv-1"
@@ -243,7 +244,7 @@ class InterruptedTaskReconciliationTests(SweepTestCase):
             "id": REPO_ID,
             "name": "S3",
             "type": "s3",
-            "metadata": {"s3": {"bucket": "abr-dev", "prefix": "chains"}},
+            "metadata": {"s3": {"bucket": "abr-dev", "prefix": "chains", **S3_KEYS}},
         }
         TASKS["task-d"] = _task("task-d", "running")
 
@@ -255,7 +256,12 @@ class InterruptedTaskReconciliationTests(SweepTestCase):
     @patch("python.srv.services.backup_catalog.remove_disk_tool_backup")
     @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value={"01-disk.vmdk"})
     def test_an_s3_disk_whose_upload_was_cut_is_removed_by_the_name_the_session_recorded(self, list_mock, remove_mock) -> None:
-        REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "S3", "type": "s3", "metadata": {"s3": {"bucket": "abr-dev", "prefix": "chains"}}}
+        REPOSITORIES[REPO_ID] = {
+            "id": REPO_ID,
+            "name": "S3",
+            "type": "s3",
+            "metadata": {"s3": {"bucket": "abr-dev", "prefix": "chains", **S3_KEYS}},
+        }
         TASKS["task-u"] = {**_task("task-u", "running"), "result": {"written_backup_names": ["01-disk.vmdk", "02-disk.vmdk", "../x", "a/b", ""]}}
 
         backup_catalog.fail_interrupted_tasks()
@@ -268,7 +274,12 @@ class InterruptedTaskReconciliationTests(SweepTestCase):
     @patch("python.srv.services.backup_catalog.remove_disk_tool_backup", side_effect=RuntimeError("upload not aborted"))
     @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value=set())
     def test_an_s3_upload_that_could_not_be_removed_is_named_with_its_place(self, list_mock, remove_mock) -> None:
-        REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "S3", "type": "s3", "metadata": {"s3": {"bucket": "abr-dev", "prefix": "chains"}}}
+        REPOSITORIES[REPO_ID] = {
+            "id": REPO_ID,
+            "name": "S3",
+            "type": "s3",
+            "metadata": {"s3": {"bucket": "abr-dev", "prefix": "chains", **S3_KEYS}},
+        }
         TASKS["task-v"] = {**_task("task-v", "running"), "result": {"written_backup_names": ["01-disk.vmdk"]}}
 
         with self.assertLogs(backup_catalog.logger, "WARNING"):
@@ -341,7 +352,12 @@ class InterruptedTaskReconciliationTests(SweepTestCase):
     @patch("python.srv.services.backup_catalog.remove_disk_tool_backup")
     @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value=set())
     def test_a_session_with_recorded_disks_reads_being_removed_until_the_sweep_ends(self, list_mock, remove_mock) -> None:
-        REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "S3", "type": "s3", "metadata": {"s3": {"bucket": "abr-dev", "prefix": "chains"}}}
+        REPOSITORIES[REPO_ID] = {
+            "id": REPO_ID,
+            "name": "S3",
+            "type": "s3",
+            "metadata": {"s3": {"bucket": "abr-dev", "prefix": "chains", **S3_KEYS}},
+        }
         TASKS["task-p"] = {**_task("task-p", "running"), "result": {"written_backup_names": ["01-disk.vmdk"]}}
         seen: list[str] = []
 
@@ -359,7 +375,12 @@ class InterruptedTaskReconciliationTests(SweepTestCase):
     @patch("python.srv.services.backup_catalog.remove_disk_tool_backup", side_effect=RuntimeError("offline"))
     @patch("python.srv.services.backup_catalog.list_disk_tool_backups", return_value=set())
     def test_a_failing_outcome_note_does_not_stop_the_sweep(self, list_mock, remove_mock, release_mock) -> None:
-        REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "S3", "type": "s3", "metadata": {"s3": {"bucket": "abr-dev", "prefix": "chains"}}}
+        REPOSITORIES[REPO_ID] = {
+            "id": REPO_ID,
+            "name": "S3",
+            "type": "s3",
+            "metadata": {"s3": {"bucket": "abr-dev", "prefix": "chains", **S3_KEYS}},
+        }
         TASKS["task-x"] = {**_task("task-x", "running"), "result": {"written_backup_names": ["01-disk.vmdk"]}}
         TASKS["task-y"] = {**_task("task-y", "running"), "result": {"written_backup_names": ["01-disk.vmdk"]}}
 
@@ -993,7 +1014,12 @@ class InterruptedHyperVBackupTests(SweepTestCase):
         )
 
     def test_an_s3_repository_is_swept_by_its_prefix_after_the_tool_is_ended(self) -> None:
-        REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "S3", "type": "s3", "metadata": {"s3": {"bucket": "b", "prefix": "p"}}}
+        REPOSITORIES[REPO_ID] = {
+            "id": REPO_ID,
+            "name": "S3",
+            "type": "s3",
+            "metadata": {"s3": {"bucket": "b", "prefix": "p", **S3_KEYS}},
+        }
         TASKS["hv-g"] = _task("hv-g", "running")
 
         with patch.object(backup_catalog, "_remove_session_folder") as remove:
@@ -1004,7 +1030,12 @@ class InterruptedHyperVBackupTests(SweepTestCase):
         self.assertEqual(TASKS["hv-g"]["result"]["message"], backup_catalog.INTERRUPTED_DISCARDED)
 
     def test_s3_objects_that_could_not_be_removed_are_not_called_discarded(self) -> None:
-        REPOSITORIES[REPO_ID] = {"id": REPO_ID, "name": "S3", "type": "s3", "metadata": {"s3": {"bucket": "b", "prefix": "p"}}}
+        REPOSITORIES[REPO_ID] = {
+            "id": REPO_ID,
+            "name": "S3",
+            "type": "s3",
+            "metadata": {"s3": {"bucket": "b", "prefix": "p", **S3_KEYS}},
+        }
         TASKS["hv-h"] = _task("hv-h", "running")
 
         with (
@@ -1170,8 +1201,12 @@ class InterruptedOutputLocationTests(SweepTestCase):
         )
 
     def test_an_id_layout_s3_task_keeps_both_levels_in_its_prefix(self) -> None:
-        REPOSITORIES["repo-s3"] = {"id": "repo-s3", "name": "S3", "type": "s3",
-                                   "metadata": {"s3": {"bucket": "b", "prefix": "tenant", "region": "us-east-1"}}}
+        REPOSITORIES["repo-s3"] = {
+            "id": "repo-s3",
+            "name": "S3",
+            "type": "s3",
+            "metadata": {"s3": {"bucket": "b", "prefix": "tenant", "region": "us-east-1", **S3_KEYS}},
+        }
         cache_root = pathlib.Path(self._root) / "cache"
         task = _task("task-r6", "running", vm_name="web01", repository_id="repo-s3")
         task["result"] = {"backup_root": str(cache_root / ".catalog" / "repositories" / "repo-s3" / "job-1" / "vm-1" / "task-r6")}
@@ -1182,8 +1217,12 @@ class InterruptedOutputLocationTests(SweepTestCase):
         self.assertEqual(location[1], "tenant/job-1/vm-1/task-r6")
 
     def test_an_s3_task_uses_the_folder_it_recorded_in_its_prefix(self) -> None:
-        REPOSITORIES["repo-s3"] = {"id": "repo-s3", "name": "S3", "type": "s3",
-                                   "metadata": {"s3": {"bucket": "b", "prefix": "tenant", "region": "us-east-1"}}}
+        REPOSITORIES["repo-s3"] = {
+            "id": "repo-s3",
+            "name": "S3",
+            "type": "s3",
+            "metadata": {"s3": {"bucket": "b", "prefix": "tenant", "region": "us-east-1", **S3_KEYS}},
+        }
         task = _task("task-r4", "running", vm_name="web01-renamed", repository_id="repo-s3")
         task["result"] = {"backup_root": "/var/cache/abr/repo-s3/web01/task-r4"}
         with patch("python.srv.services.backup_catalog.is_s3_repository", return_value=True), patch(
@@ -1318,8 +1357,12 @@ class ChainDeleteLeftoverTests(SweepTestCase):
     def test_an_s3_chain_only_sweeps_the_sessions_a_crash_abandoned(self) -> None:
         from python.srv.services.engine import chain_deletion
 
-        REPOSITORIES["repo-s3"] = {"id": "repo-s3", "name": "S3", "type": "s3",
-                                   "metadata": {"s3": {"bucket": "b", "prefix": "tenant", "region": "us-east-1"}}}
+        REPOSITORIES["repo-s3"] = {
+            "id": "repo-s3",
+            "name": "S3",
+            "type": "s3",
+            "metadata": {"s3": {"bucket": "b", "prefix": "tenant", "region": "us-east-1", **S3_KEYS}},
+        }
         BACKUPS["point-s3"] = {
             "id": "point-s3", "job_id": "job-1", "vm_id": "vm-1", "repository_id": "repo-s3", "execution_type": "ActiveFull",
             "status": "available", "created_at": "2026-10-26T09:00:00+00:00", "artifact": {"disks": []},

@@ -13,6 +13,7 @@ from python.srv.core.mongo_db_wrapper import REPOSITORIES
 from python.srv.core.storage_tool import DiskToolCorruptBackup, verify_disk_tool_backup
 from python.srv.core.subprocess_util import CompletedProcess
 from python.srv.services.engine import chain_verify
+from python.tests.srv.s3_keys import S3_KEYS
 
 S3_REPOSITORY = {
     "id": "repo-s3",
@@ -21,8 +22,7 @@ S3_REPOSITORY = {
     "prefix": "site-a",
     "region": "us-east-1",
     "endpoint_url": "http://s3.example.test:9000",
-    "access_key": "placeholder-access",
-    "secret_key": "placeholder-secret",
+    "s3": S3_KEYS,
 }
 FOLDER = "site-a/job-1/vm-1/task-1"
 NAME = "01-vm-1-1.vhdx"

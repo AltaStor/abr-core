@@ -26,6 +26,7 @@ from python.srv.plugins.vcenter import vcenter_backup
 from python.srv.services.backup_mode import object_lock_expiry
 from python.srv.services.engine import object_lock, server_time
 from python.srv.services.engine import object_lock as engine_object_lock
+from python.tests.srv.s3_keys import S3_KEYS
 
 FULL_STARTED = "2026-10-19T23:56:27Z"
 INCREMENTAL_STARTED = "2026-10-20T00:00:14Z"
@@ -39,6 +40,7 @@ def _repository(scope: str = "job_retention", days: int = 1) -> dict:
         "type": "s3",
         "s3": {
             "bucket": "bucket",
+            **S3_KEYS,
             "region": "us-east-1",
             "immutability": {"mode": "governance", "retention_days": days, "retention_scope": scope},
         },

@@ -42,6 +42,7 @@ from python.srv.services.engine import (
     restore_targets,
     s3_probes,
 )
+from python.tests.srv.s3_keys import S3_KEYS
 
 
 def _disk_tool_stub(*backup_names: str):
@@ -218,6 +219,7 @@ class S3RepositorySupportTests(unittest.TestCase):
                 "type": "s3",
                 "s3": {
                     "bucket": "altastor-backups",
+                    **S3_KEYS,
                     "prefix": "lab",
                     "region": "us-east-1",
                     "endpoint_url": "http://minio.local:9000",
@@ -254,6 +256,7 @@ class S3RepositorySupportTests(unittest.TestCase):
                 "type": "s3",
                 "s3": {
                     "bucket": "altastor-backups",
+                    **S3_KEYS,
                     "prefix": "lab",
                     "region": "us-east-1",
                 },
@@ -363,6 +366,7 @@ class S3RepositorySupportTests(unittest.TestCase):
             "type": "s3",
             "s3": {
                 "bucket": "altastor-backups",
+                **S3_KEYS,
                 "prefix": "lab",
                 "region": "us-east-1",
             },
@@ -846,6 +850,7 @@ class S3RepositorySupportTests(unittest.TestCase):
                 "type": "s3",
                 "s3": {
                     "bucket": "altastor-backups",
+                    **S3_KEYS,
                     "prefix": "lab",
                     "region": "us-east-1",
                 },
@@ -1079,7 +1084,7 @@ class S3EndpointReachabilityTests(unittest.TestCase):
             {
                 "name": "AwsRepo",
                 "type": "s3",
-                "s3": {"bucket": "altastor-backups", "region": "us-east-1"},
+                "s3": {"bucket": "altastor-backups", **S3_KEYS, "region": "us-east-1"},
             }
         )
 
@@ -1124,7 +1129,7 @@ class S3BackupStorageLayoutTests(unittest.TestCase):
             _resolve_backup_storage_layout,
         )
 
-        repository = {"type": "s3", "id": "repo-1", "s3": {"bucket": "altastor-backups", "prefix": prefix}}
+        repository = {"type": "s3", "id": "repo-1", "s3": {"bucket": "altastor-backups", **S3_KEYS, "prefix": prefix}}
         _, _, abr_path = _resolve_backup_storage_layout(
             task={"id": "task-1"}, vm_name="web01", parameters={}, repository=repository
         )

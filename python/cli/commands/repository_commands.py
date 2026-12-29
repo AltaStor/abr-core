@@ -96,7 +96,6 @@ def _build_s3_payload(args: argparse.Namespace) -> dict[str, object]:
         ("endpoint_url", "endpoint_url"),
         ("access_key", "access_key"),
         ("secret_key", "secret_key"),
-        ("profile", "profile"),
         ("description", "description"),
     ):
         value = getattr(args, source_name, None)
@@ -188,8 +187,8 @@ def _validate_create_args(args: argparse.Namespace) -> None:
                 raise ValueError("s3 repositories require a valid --endpoint-url")
         access_key = str(s3_payload.get("access_key") or "").strip()
         secret_key = str(s3_payload.get("secret_key") or "")
-        if bool(access_key) != bool(secret_key):
-            raise ValueError("s3 repositories require both --access-key and --secret-key, or neither")
+        if not access_key or not secret_key:
+            raise ValueError("s3 repositories require --access-key and --secret-key")
         return
 
     address = getattr(args, "address", None)
@@ -523,7 +522,6 @@ class RepositoryCommands:
         add.add_argument("--endpoint-url", dest="endpoint_url", help="Custom S3-compatible endpoint URL")
         add.add_argument("--access-key", dest="access_key", help="S3 access key")
         add_secret_argument(add, "--secret-key", env_var=REPO_SECRET_KEY_ENV_VAR, help_text="S3 secret key")
-        add.add_argument("--profile", help="AWS profile name")
         add_path_style = add.add_mutually_exclusive_group()
         add_path_style.add_argument("--path-style", dest="path_style", action="store_true", default=None, help="Use path-style S3 addressing")
         add_path_style.add_argument("--virtual-host-style", dest="path_style", action="store_false", help="Use virtual-hosted style S3 addressing")
@@ -825,7 +823,6 @@ class RepositoryCommands:
         edit.add_argument("--endpoint-url", dest="endpoint_url", help="Updated custom S3 endpoint URL")
         edit.add_argument("--access-key", dest="access_key", help="Updated S3 access key")
         add_secret_argument(edit, "--secret-key", env_var=REPO_SECRET_KEY_ENV_VAR, help_text="Updated S3 secret key")
-        edit.add_argument("--profile", help="Updated AWS profile name")
         edit_path_style = edit.add_mutually_exclusive_group()
         edit_path_style.add_argument("--path-style", dest="path_style", action="store_true", default=None, help="Use path-style S3 addressing")
         edit_path_style.add_argument("--virtual-host-style", dest="path_style", action="store_false", help="Use virtual-hosted style S3 addressing")

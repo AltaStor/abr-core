@@ -24,6 +24,7 @@ from python.srv.services.engine import (
 )
 from python.srv.services.engine import point_records as engine_point_records
 from python.srv.services.engine import point_storage as engine_point_storage
+from python.tests.srv.s3_keys import S3_KEYS
 
 IMMUTABLE = {"mode": "governance", "retention_days": 30}
 REFUSED_KEY = (
@@ -47,7 +48,7 @@ class ImmutableChainDeletionTests(unittest.TestCase):
     def _repository(self, *, repo_type: str = "s3", immutability: dict | None = None) -> None:
         record = {"id": "repo-1", "name": "Repo", "type": repo_type}
         if repo_type == "s3":
-            record["s3"] = {"bucket": "bucket", "region": "us-east-1", "immutability": immutability}
+            record["s3"] = {"bucket": "bucket", **S3_KEYS, "region": "us-east-1", "immutability": immutability}
         else:
             record["path"] = str(self.root)
         REPOSITORIES["repo-1"] = record

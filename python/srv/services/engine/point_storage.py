@@ -40,7 +40,7 @@ class StorageRefusal:
 
 
 def _ensure_share_mounted(repository: dict[str, Any] | None) -> None:
-    """Refuse a request for a repository whose share or disk is not mounted."""
+    """Refuse a request for a repository whose share or disk is not mounted, or an S3 one without its keys."""
     failure = mount_if_managed(repository) if isinstance(repository, dict) else None
     common._ensure(
         not failure,
@@ -54,7 +54,11 @@ def _ensure_share_mounted(repository: dict[str, Any] | None) -> None:
     common._ensure(
         not message,
         409,
-        "repository_disk_not_mounted" if repository_disk.is_own_folder(repository) else "repository_share_not_mounted",
+        "repository_without_keys"
+        if is_s3_repository(repository)
+        else "repository_disk_not_mounted"
+        if repository_disk.is_own_folder(repository)
+        else "repository_share_not_mounted",
         str(message),
         repository=(repository or {}).get("name"),
         path=(repository or {}).get("path"),

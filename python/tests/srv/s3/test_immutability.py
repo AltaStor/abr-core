@@ -52,6 +52,7 @@ from python.srv.services.engine import (
     session_records,
 )
 from python.srv.services.engine import object_lock as engine_object_lock
+from python.tests.srv.s3_keys import S3_KEYS
 
 WORM_REFUSAL = "deleteObject: InvalidRequest: Object is WORM protected and cannot be overwritten"
 
@@ -259,7 +260,12 @@ class S3ImmutabilityRepositoryTests(unittest.TestCase):
         for days in (999, 1000, 36500):
             with self.subTest(days=days):
                 repository_records._validate_s3_configuration(
-                    {"bucket": "bucket-b", "region": "us-east-1", "immutability": {"mode": "governance", "retention_days": days}}
+                    {
+                        "bucket": "bucket-b",
+                        "region": "us-east-1",
+                        "immutability": {"mode": "governance", "retention_days": days},
+                        **S3_KEYS,
+                    }
                 )
 
     def test_unknown_retention_scope_is_rejected(self) -> None:
@@ -707,9 +713,7 @@ class S3ImmutabilityChangeReportingTests(unittest.TestCase):
                     "prefix": "lab",
                     "region": "us-east-1",
                     "endpoint_url": None,
-                    "access_key": None,
-                    "secret_key": None,
-                    "profile": None,
+                    **S3_KEYS,
                     "path_style": False,
                     "verify_tls": True,
                     "description": None,
@@ -1412,6 +1416,7 @@ class S3ImmutabilityCliTests(unittest.TestCase):
             [
                 "repo", "add", "--name", "S3-WORM", "--type", "s3",
                 "--bucket", "altastor-objectlock", "--region", "us-east-1",
+                "--access-key", "AKIAEXAMPLE", "--secret-key", "example-secret",
                 "--immutable", "governance", "--immutability-days", "30",
             ]
         )
@@ -1426,6 +1431,7 @@ class S3ImmutabilityCliTests(unittest.TestCase):
             [
                 "repo", "add", "--name", "S3-WORM", "--type", "s3",
                 "--bucket", "altastor-objectlock", "--region", "us-east-1",
+                "--access-key", "AKIAEXAMPLE", "--secret-key", "example-secret",
                 "--immutable", "governance", "--immutability-days", "30",
                 "--immutability-retention", "minimum",
             ]

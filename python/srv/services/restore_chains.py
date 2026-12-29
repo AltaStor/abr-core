@@ -32,6 +32,7 @@ from python.srv.core.storage_tool import (
     index_digest_args,
     is_file_repository,
     is_s3_repository,
+    missing_s3_keys,
     s3_chain_read_settings,
     session_data_folder,
 )
@@ -289,21 +290,20 @@ def _s3_parameters(repository: Mapping[str, Any]) -> tuple[list[str], dict[str, 
     bucket = str(config.get("bucket") or "").strip()
     if not bucket:
         raise RestoreChainError(f"S3 repository {repository.get('name') or repository.get('id')} names no bucket")
+    without_keys = missing_s3_keys(dict(repository))
+    if without_keys:
+        raise RestoreChainError(without_keys)
     parameters = ["mode=s3", f"folder={bucket}"]
     if config.get("endpoint_url"):
         parameters.append(f"endpoint={str(config['endpoint_url']).rstrip('/')}")
     if config.get("region"):
         parameters.append(f"region={config['region']}")
-    if config.get("access_key"):
-        parameters.append(f"access-key={config['access_key']}")
-    if config.get("profile"):
-        parameters.append(f"aws-profile={config['profile']}")
+    parameters.append(f"access-key={config['access_key']}")
     parameters.append(f"path-style={_boolean(bool(config.get('path_style')))}")
     parameters.append(f"verify-tls={_boolean(bool(config.get('verify_tls', True)))}")
     threads, ahead = s3_chain_read_settings()
     parameters.extend([f"threads={threads}", f"read-ahead={ahead}"])
-    secrets = {"secret-key": str(config["secret_key"])} if config.get("secret_key") else {}
-    return parameters, secrets
+    return parameters, {"secret-key": str(config["secret_key"])}
 
 
 def _chain_parameter(chain: DiskChain, names: list[str]) -> str:

@@ -24,9 +24,10 @@ from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import chain_verify, point_records, restore_start
 from python.srv.services.session_manifests import INDEX_SIGNATURE
 from python.tests.srv.catalog.test_session_manifests import _Repository
+from python.tests.srv.s3_keys import S3_KEYS
 
 FULL, INCREMENT, OTHER = "a" * 64, "b" * 64, "c" * 64
-S3 = {"id": "repo-s3", "name": "Bucket", "type": "s3", "metadata": {"s3": {"bucket": "backups", "prefix": ""}}}
+S3 = {"id": "repo-s3", "name": "Bucket", "type": "s3", "metadata": {"s3": {"bucket": "backups", **S3_KEYS}}}
 
 
 def index_bytes(header: bytes, records: bytes) -> bytes:

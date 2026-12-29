@@ -40,7 +40,6 @@ from ...core.storage_tool import (
     RETENTION_TILL_OPTION,
     chain_read_args,
     disk_tool_storage_args,
-    extract_s3_config,
     index_digest_args,
     is_s3_repository,
 )
@@ -51,7 +50,10 @@ HOST_ARCHITECTURE = "x64"
 DEFAULT_REMOTE_TOOL_PATH = r"C:\Program Files\AltaStor\abr-vhdx-tool.exe"
 DEFAULT_REMOTE_WORK_DIR = r"C:\ProgramData\AltaStor\abr-hyperv"
 
-EC2_METADATA_DISABLED = "AWS_EC2_METADATA_DISABLED"
+# The tool's S3 client asks the EC2 instance metadata service for a region and credentials when it starts.
+# A Hyper-V host has no such service, and the connection attempt takes 21 s to give up, in every run of the tool.
+# The keys of the repository are all the client needs, so the question is switched off.
+S3_ENVIRONMENT = {"AWS_EC2_METADATA_DISABLED": "true"}
 
 HYPERV_REPOSITORY_MESSAGE = (
     "Hyper-V disks are written and read by abr-vhdx-tool on the Hyper-V host, which reaches S3 "
@@ -340,20 +342,7 @@ def storage_invocation(
     ensure_hyperv_repository(repository)
     if not is_s3_repository(repository):
         return _share_invocation(repository, abr_path=abr_path, create_folder=create_folder)
-    return disk_tool_storage_args(repository, abr_path=abr_path, create_folder=create_folder), _s3_environment(repository)
-
-
-def _s3_environment(repository: dict[str, Any]) -> dict[str, str]:
-    """What the tool's S3 client needs set on a host.
-
-    The client asks the EC2 instance metadata service for a region and credentials when it starts.
-    A Hyper-V host has no such service, and the connection attempt takes 21 s to give up, in every run of the tool.
-    A repository with keys of its own needs nothing from that service, so the question is switched off.
-    """
-    config = extract_s3_config(repository)
-    if config.get("access_key") and config.get("secret_key"):
-        return {EC2_METADATA_DISABLED: "true"}
-    return {}
+    return disk_tool_storage_args(repository, abr_path=abr_path, create_folder=create_folder), dict(S3_ENVIRONMENT)
 
 
 def progress_percent(line: str) -> int | None:

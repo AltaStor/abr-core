@@ -28,6 +28,7 @@ from python.srv.services.engine import (
     repository_admin,
     repository_records,
 )
+from python.tests.srv.s3_keys import S3_KEYS
 
 
 class DiskCase(unittest.TestCase):
@@ -545,7 +546,7 @@ class NewDiskTests(DiskCase):
     def test_an_s3_repository_has_no_disk(self) -> None:
         REPOSITORIES["repo-1"] = {
             "id": "repo-1", "name": "Cloud", "type": "s3", "path": "s3://bucket",
-            "metadata": {"s3": {"bucket": "bucket", "region": "eu-west-1", "profile": "backup"}},
+            "metadata": {"s3": {"bucket": "bucket", "region": "eu-west-1", **S3_KEYS}},
         }
 
         with self.assertRaises(ApiError) as caught:

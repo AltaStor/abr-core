@@ -18,6 +18,7 @@ from python.srv.services.engine import (
     session_records,
 )
 from python.srv.services.engine import chain_retention as engine_chain_retention
+from python.tests.srv.s3_keys import S3_KEYS
 
 REASON = "putObjectRetention: 'prefix/job-1/vm-1/f1/01-vm.vmdk.abri': NoSuchKey: The specified key does not exist."
 
@@ -81,7 +82,12 @@ class FailedLockExtensionTests(unittest.TestCase):
             "id": "repo-1",
             "name": "WORM",
             "type": "s3",
-            "s3": {"bucket": "b", "prefix": "prefix", "immutability": {"mode": "governance", "retention_days": 1}},
+            "s3": {
+                "bucket": "b",
+                "prefix": "prefix",
+                "immutability": {"mode": "governance", "retention_days": 1},
+                **S3_KEYS,
+            },
         }
         JOBS["job-1"] = {"id": "job-1", "name": "Hourly", "job_type": "backup", "repo_id": "repo-1", "retention_days": 1, "gfs": {}}
         BACKUPS["old"] = _point("old", "2020-01-01T00:00:00+00:00", full=True, segment="old")

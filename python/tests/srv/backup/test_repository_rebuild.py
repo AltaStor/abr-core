@@ -43,6 +43,7 @@ from python.srv.services.engine import (
 from python.srv.services.inventory_backup import envelope as inventory_envelope
 from python.srv.services.inventory_backup import sealing
 from python.tests.srv.backup.disk_tool_fake import FakeDiskTool
+from python.tests.srv.s3_keys import S3_KEYS
 
 OWN_SERVER = "server-own"
 OLD_SERVER = "server-old"
@@ -518,7 +519,7 @@ class BulkReadTests(_Rebuild):
         self.assertEqual(report["broken_links"], [])
 
     def test_points_in_a_locked_s3_repository_learn_until_when_they_are_held(self) -> None:
-        REPOSITORIES["repo"] = {"id": "repo", "name": "Main", "type": "s3", "s3": {"bucket": "abr"}}
+        REPOSITORIES["repo"] = {"id": "repo", "name": "Main", "type": "s3", "s3": {"bucket": "abr", **S3_KEYS}}
         self.tool.bucket_root = self.root
         self.tool.object_lock = "compliance"
         self.chain()

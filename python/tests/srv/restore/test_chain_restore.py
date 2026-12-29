@@ -13,9 +13,10 @@ from python.srv.core import storage_tool
 from python.srv.core.storage_tool import chain_source_names, disk_tool_restores_chains
 from python.srv.plugins.hyperv import hyperv_restore, vhdx_tool
 from python.srv.plugins.vcenter import vcenter_restore
+from python.tests.srv.s3_keys import S3_KEYS
 
 TOOL = Path("/opt/altastor-backup/tools/abr-vmdk-tool/abr-vmdk-tool.sh")
-S3_REPOSITORY = {"id": "repo-s3", "type": "s3", "s3": {"bucket": "bucket", "region": "us-east-1"}}
+S3_REPOSITORY = {"id": "repo-s3", "type": "s3", "s3": {"bucket": "bucket", **S3_KEYS, "region": "us-east-1"}}
 LOCAL_REPOSITORY = {"id": "repo-local", "type": "local", "path": "/srv/backups"}
 
 

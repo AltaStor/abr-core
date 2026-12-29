@@ -25,6 +25,7 @@ from python.srv.core.storage_tool import (
     is_abr_repository,
     is_file_repository,
     mask_credential_fields,
+    missing_s3_keys,
     normalize_immutability_config,
     normalize_immutability_mode,
     normalize_s3_prefix,
@@ -76,7 +77,6 @@ S3_EDIT_FIELDS = (
     "endpoint_url",
     "access_key",
     "secret_key",
-    "profile",
     "path_style",
     "verify_tls",
     "description",
@@ -280,13 +280,15 @@ def normalize_repository_record(
         "volume_id": None,
     }
     warnings: list[str] = []
+    without_keys = missing_s3_keys(record)
     if repo_type == "s3":
         # S3 buckets are elastic — there is no fixed capacity/free figure to
         # probe, unlike a local filesystem. "Used" is real, though: it's the
         # sum of every restore point this repository's catalog already
         # tracks, so the repository page reflects actual occupied space
         # instead of sitting at zero forever.
-        storage["available"] = True
+        storage["available"] = without_keys is None
+        storage["error"] = without_keys
         storage["used_bytes"] = catalog["used_bytes"]
     else:
         folder = folder or start_folder_reading(record)
@@ -298,15 +300,15 @@ def normalize_repository_record(
                 storage.update(found)
             except repository_storage.StorageNotAnswering as exc:
                 storage["error"] = str(exc)
-        if not storage["available"]:
-            item["status"] = "unavailable"
-            item["health"] = "unavailable"
+    if not storage["available"]:
+        item["status"] = "unavailable"
+        item["health"] = "unavailable"
     last_verify = item.get("last_verify") if isinstance(item.get("last_verify"), dict) else None
     if last_verify is not None:
         item["last_verify_at"] = last_verify.get("checked_at")
         if str(last_verify.get("status") or "") != "success":
             storage["available"] = False
-            storage["error"] = str(last_verify.get("message") or "Repository verification failed")
+            storage["error"] = without_keys or str(last_verify.get("message") or "Repository verification failed")
             item["status"] = "unavailable"
             item["health"] = "unavailable"
     item["storage"] = storage
@@ -385,6 +387,15 @@ def _normalize_s3_configuration(payload: dict[str, Any], *, existing: dict[str, 
             return raw.get(name)
         return payload.get(name)
 
+    # Earlier versions took a profile, and their web console sends an empty one with every request
+    common._ensure(
+        not str(_pick("profile") or "").strip(),
+        422,
+        "invalid_repository",
+        "S3 repositories sign in with an access key and a secret key only: give access_key and secret_key in place of "
+        "the AWS profile",
+    )
+
     if "bucket" in raw or "bucket" in payload:
         current["bucket"] = str(_pick("bucket") or "").strip()
     else:
@@ -415,11 +426,6 @@ def _normalize_s3_configuration(payload: dict[str, Any], *, existing: dict[str, 
         current["secret_key"] = str(value) if value not in (None, "") else None
     else:
         current["secret_key"] = current.get("secret_key")
-
-    if "profile" in raw or "profile" in payload:
-        current["profile"] = str(_pick("profile") or "").strip() or None
-    else:
-        current["profile"] = str(current.get("profile") or "").strip() or None
 
     if "path_style" in raw or "path_style" in payload:
         current["path_style"] = _coerce_bool_value(_pick("path_style"), default=bool(current.get("endpoint_url")))
@@ -482,6 +488,14 @@ def s3_prefix_problem(prefix: str) -> str | None:
     return None
 
 
+def _only_description_differs(config: dict[str, Any], previous: dict[str, Any] | None) -> bool:
+    """Whether an edit leaves the S3 settings as they were. A repository that an earlier version added without keys can
+    still be renamed and described."""
+    if previous is None:
+        return False
+    return {**config, "description": None} == {**previous, "description": None}
+
+
 def _validate_s3_configuration(config: dict[str, Any], *, previous: dict[str, Any] | None = None) -> None:
     for key, label, max_length, redact in (
         ("bucket", "S3 bucket", MAX_TEXT_LENGTH, False),
@@ -490,7 +504,6 @@ def _validate_s3_configuration(config: dict[str, Any], *, previous: dict[str, An
         ("endpoint_url", "S3 endpoint_url", MAX_LONG_TEXT_LENGTH, False),
         ("access_key", "S3 access_key", MAX_TEXT_LENGTH, True),
         ("secret_key", "S3 secret_key", MAX_TEXT_LENGTH, True),
-        ("profile", "S3 profile", MAX_TEXT_LENGTH, False),
         ("description", "S3 description", MAX_LONG_TEXT_LENGTH, False),
     ):
         if config.get(key) is not None:
@@ -525,14 +538,13 @@ def _validate_s3_configuration(config: dict[str, Any], *, previous: dict[str, An
             "S3 endpoint_url must be a valid http(s) URL",
         )
 
-    access_key = str(config.get("access_key") or "").strip()
-    secret_key = str(config.get("secret_key") or "")
-    if bool(access_key) != bool(secret_key):
-        raise api_error(
-            422,
-            "invalid_repository",
-            "S3 access_key and secret_key must either both be provided or both be omitted",
-        )
+    has_keys = bool(str(config.get("access_key") or "").strip()) and bool(str(config.get("secret_key") or ""))
+    common._ensure(
+        has_keys or _only_description_differs(config, previous),
+        422,
+        "invalid_repository",
+        "S3 repositories require access_key and secret_key",
+    )
 
     immutability = normalize_immutability_config(config.get("immutability"))
     mode = immutability["mode"]

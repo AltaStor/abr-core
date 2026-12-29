@@ -25,6 +25,7 @@ from python.srv.services.synthetic_full import (
     is_synthetic_full_task,
     validate_chain,
 )
+from python.tests.srv.s3_keys import S3_KEYS
 
 REPO_ID = "repo-1"
 JOB_ID = "job-1"
@@ -227,7 +228,7 @@ class SourceStorageArgsTests(unittest.TestCase):
     def test_an_s3_source_keeps_its_own_path(self) -> None:
         from python.srv.core.storage_tool import disk_tool_source_storage_args
 
-        repository = {"type": "s3", "s3": {"bucket": "b", "prefix": "lab", "region": "us-east-1"}}
+        repository = {"type": "s3", "s3": {"bucket": "b", **S3_KEYS, "prefix": "lab", "region": "us-east-1"}}
         args = disk_tool_source_storage_args(repository, abr_path="lab/web01")
 
         self.assertEqual(args[args.index("--source-path") + 1], "lab/web01")
@@ -1021,7 +1022,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         copy_mock.return_value = {"raw_data_size": 1, "stored_data_size": 1, "merged_from": 3}
         REPOSITORIES[REPO_ID] = {
             "id": REPO_ID, "name": "S3", "type": "s3",
-            "metadata": {"s3": {"bucket": "b", "region": "us-east-1",
+            "metadata": {"s3": {"bucket": "b", **S3_KEYS, "region": "us-east-1",
                                 "immutability": {"mode": "governance", "retention_days": 30}}},
         }
 
@@ -1036,7 +1037,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         copy_mock.return_value = {"raw_data_size": 1, "stored_data_size": 1, "merged_from": 3}
         REPOSITORIES[REPO_ID] = {
             "id": REPO_ID, "name": "S3", "type": "s3",
-            "metadata": {"s3": {"bucket": "b", "region": "us-east-1",
+            "metadata": {"s3": {"bucket": "b", **S3_KEYS, "region": "us-east-1",
                                 "immutability": {"mode": "governance", "retention_days": 30}}},
         }
 
@@ -1052,7 +1053,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         copy_mock.return_value = {"raw_data_size": 1, "stored_data_size": 1, "merged_from": 3}
         REPOSITORIES[REPO_ID] = {
             "id": REPO_ID, "name": "S3", "type": "s3",
-            "metadata": {"s3": {"bucket": "b", "region": "us-east-1",
+            "metadata": {"s3": {"bucket": "b", **S3_KEYS, "region": "us-east-1",
                                 "immutability": {"mode": "governance", "retention_days": 30,
                                                  "retention_scope": "minimum_only"}}},
         }
@@ -1069,7 +1070,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         copy_mock.return_value = {"raw_data_size": 1, "stored_data_size": 1, "merged_from": 3}
         REPOSITORIES[REPO_ID] = {
             "id": REPO_ID, "name": "S3", "type": "s3",
-            "metadata": {"s3": {"bucket": "b", "region": "us-east-1",
+            "metadata": {"s3": {"bucket": "b", **S3_KEYS, "region": "us-east-1",
                                 "immutability": {"mode": "governance", "retention_days": 30}}},
         }
 
@@ -1086,7 +1087,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         copy_mock.return_value = {"raw_data_size": 1, "stored_data_size": 1, "merged_from": 3}
         REPOSITORIES[REPO_ID] = {
             "id": REPO_ID, "name": "S3", "type": "s3",
-            "metadata": {"s3": {"bucket": "b", "region": "us-east-1",
+            "metadata": {"s3": {"bucket": "b", **S3_KEYS, "region": "us-east-1",
                                 "immutability": {"mode": "governance", "retention_days": 30}}},
         }
         JOBS[JOB_ID]["active_full_schedule"] = {
@@ -1106,7 +1107,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         copy_mock.return_value = {"raw_data_size": 1, "stored_data_size": 1, "merged_from": 3}
         REPOSITORIES[REPO_ID] = {
             "id": REPO_ID, "name": "S3", "type": "s3",
-            "metadata": {"s3": {"bucket": "b", "region": "us-east-1",
+            "metadata": {"s3": {"bucket": "b", **S3_KEYS, "region": "us-east-1",
                                 "immutability": {"mode": "governance", "retention_days": 5}}},
         }
 
@@ -1121,7 +1122,7 @@ class SyntheticFullRunTests(unittest.TestCase):
         copy_mock.return_value = {"raw_data_size": 1, "stored_data_size": 1, "merged_from": 3}
         REPOSITORIES[REPO_ID] = {
             "id": REPO_ID, "name": "S3", "type": "s3",
-            "metadata": {"s3": {"bucket": "b", "region": "us-east-1",
+            "metadata": {"s3": {"bucket": "b", **S3_KEYS, "region": "us-east-1",
                                 "immutability": {"mode": "governance", "retention_days": 5,
                                                  "retention_scope": "minimum_only"}}},
         }

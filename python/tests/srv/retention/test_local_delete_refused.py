@@ -23,6 +23,7 @@ from python.srv.services.engine import (
     point_storage,
     restore_start,
 )
+from python.tests.srv.s3_keys import S3_KEYS
 
 SESSION = "job-1/vm-1/20260101T000000"
 FILES = ["01-disk.vmdk.abrd", "01-disk.vmdk.abri", "02-disk.vmdk.abrd", "02-disk.vmdk.abri", "manifest.abrm"]
@@ -238,7 +239,7 @@ class LocalDeleteRefusedTests(unittest.TestCase):
             "name": "S3",
             "type": "s3",
             "path": "s3://bucket/prefix",
-            "metadata": {"endpoint": "http://s3.example.test:9000", "bucket": "bucket", "region": "us-east-1"},
+            "metadata": {"s3": {"bucket": "bucket", "region": "us-east-1", **S3_KEYS}},
         }
         self.held = {"02-disk.vmdk.abri"}
 

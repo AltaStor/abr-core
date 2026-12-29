@@ -65,6 +65,7 @@ from ...core.storage_tool import (
     is_s3_repository,
     list_disk_tool_backups,
     make_durable,
+    missing_s3_keys,
     reported_index_digest,
     run_disk_tool_json,
     safe_path_component,
@@ -218,12 +219,10 @@ def node_repository(
     """
     name = repository_name(repository)
     if is_s3_repository(repository):
+        without_keys = missing_s3_keys(repository)
+        if without_keys:
+            raise PveBackupError(without_keys)
         s3 = extract_s3_config(repository)
-        if not s3.get("access_key") or not s3.get("secret_key"):
-            raise PveBackupError(
-                f"S3 repository {name} has no access key of its own, and the PVE nodes cannot use this appliance's "
-                "AWS profile. Give the repository an access key and secret key"
-            )
         settings = {
             "access_key": s3["access_key"],
             "path_style": bool(s3.get("path_style")),

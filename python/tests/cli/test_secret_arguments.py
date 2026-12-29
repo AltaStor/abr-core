@@ -246,8 +246,8 @@ class SecretCommandTests(unittest.TestCase):
         base = ["repo", "add", "--name", "r", "--type", "s3", "--bucket", "b", "--region", "us-east-1"]
         payload = self._run([*base, "--access-key", "AK"], {"ABR_REPO_SECRET_KEY": "from-env"})
         self.assertEqual(payload["s3"]["secret_key"], "from-env")
-        payload = self._run(base, {"ABR_REPO_SECRET_KEY": "from-env"})
-        self.assertNotIn("secret_key", payload["s3"])
+        with self.assertRaisesRegex(ValueError, "s3 repositories require --access-key and --secret-key"):
+            self._run(base, {"ABR_REPO_SECRET_KEY": "from-env"})
 
     def test_repo_add_smb_takes_the_host_password_from_its_own_variable(self) -> None:
         base = ["repo", "add", "--name", "r", "--type", "smb", "--address", "//nas/share", "--username", "CORP\\core"]

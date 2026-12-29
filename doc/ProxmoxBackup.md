@@ -47,7 +47,7 @@ on it by hand, and is refused without one. With no package on the appliance, eac
 | Every node | PVE 9, the PVE API on TCP 8006 and SSH on TCP 22 from the backup server | Inventory and tasks through the API; run files, secrets, package installs and the one-time setup over SSH, through the node helper |
 | The cluster | Root's password, once, when the inventory is added or set up again | The setup creates AltaStor's own credentials; the password is not kept |
 | Every node | Its Debian repositories, or a mirror | `apt` installs the package's dependencies: nbdkit, nbd-client, cifs-utils, libnbd0 |
-| The repository | **S3** with an access key of its own, or an **SMB** repository, reachable from every node and from the backup server; a local repository the appliance shares over SMB works too | The nodes write and read the backups; the backup server keeps manifests, merges chains and applies retention. Both reach the same storage |
+| The repository | **S3**, or an **SMB** repository, reachable from every node and from the backup server; a local repository the appliance shares over SMB works too | The nodes write and read the backups; the backup server keeps manifests, merges chains and applies retention. Both reach the same storage |
 | The VM | A storage for VM disks on its node | vzdump keeps its fleecing images there while a backup runs |
 | The nodes and the backup server | DNS for the names of nodes, repositories and S3 endpoints, where names are used | Both sides reach each other and the repository by name |
 | The nodes and the backup server | A common time source (NTP) | A run file expires by the node's clock, `ALTASTOR_PVE_RUN_FILE_MINUTES` after the backup server wrote it; clocks far apart make runs fail as expired |
@@ -55,8 +55,8 @@ on it by hand, and is refused without one. With no package on the appliance, eac
 The nodes never connect to the backup server, and nothing new listens on them. Each node reaches the repository itself:
 the S3 endpoint, or the SMB share on TCP 445.
 
-An S3 repository needs an access key and secret key of its own: the nodes cannot use the appliance's AWS profile. An SMB
-repository is mounted by the provider for each process, see [SMB repositories](#smb-repositories).
+The nodes sign in to an S3 repository with its access key and secret key. An SMB repository is mounted by the provider
+for each process, see [SMB repositories](#smb-repositories).
 
 ## Adding a cluster
 
@@ -604,7 +604,7 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | Session says | Look at |
 | --- | --- |
 | `PVE VMs need an S3 or SMB repository` | Point the job at an S3 or SMB repository, or share the local repository over SMB (`abr repo share add`) |
-| `S3 repository ... has no access key of its own` | Give the repository an access key and secret key; the nodes cannot use the appliance's AWS profile |
+| `S3 repository ... has no access key and secret key` | A repository of an earlier version that signed in with an AWS profile. Give it both keys with `abr repo edit --name <repo> --access-key <key> --secret-key` |
 | `Node ... cannot reach repository ...` | The node could not open the repository, so the run did not start and the VM was left as it is; the rest of the message is what the node got, as the next two rows explain |
 | `Node ... cannot use repository ...: The S3 server at ... does not know the access key ...`, or `The manifest of restore point ... cannot be read from repository ...:` with the same causes (or `rejected the request signature`, `denied the access key ...`, `S3 bucket ... does not exist`, `refused the region ...`) | The S3 storage answered and refused the repository's settings, as `abr repo verify` names it: the backup or restore stopped before it wrote or changed anything. A key disabled, deleted or rotated on the storage: give the repository the current key with `abr repo edit --name <repo> --access-key <key> --secret-key` |
 | `S3 bucket ... is not accessible at endpoint ...: curlCode: 28` | The network between that node and the S3 endpoint: the node gave up after several attempts to connect |

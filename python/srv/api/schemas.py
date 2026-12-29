@@ -132,7 +132,6 @@ class S3RepositoryDTO(_LenientModel):
     prefix: DocStr = None
     region: DocStr = None
     endpoint_url: DocStr = None
-    profile: DocStr = None
     path_style: DocBool = None
     verify_tls: DocBool = None
     description: DocStr = None
@@ -1297,7 +1296,6 @@ class S3Request(_LenientModel):
     endpoint_url: LaxStr | None = None
     access_key: LaxStr | None = None
     secret_key: LaxStr | None = None
-    profile: LaxStr | None = None
     path_style: LaxBool | None = Field(default=None, description=S3_PATH_STYLE)
     verify_tls: LaxBool | None = Field(default=None, description=S3_VERIFY_TLS)
 
@@ -1389,7 +1387,6 @@ class CreateRepositoryRequest(_LenientModel):
     endpoint_url: LaxStr | None = None
     access_key: LaxStr | None = None
     secret_key: LaxStr | None = None
-    profile: LaxStr | None = None
     path_style: LaxBool | None = Field(default=None, description=S3_PATH_STYLE)
     verify_tls: LaxBool | None = Field(default=None, description=S3_VERIFY_TLS)
     immutability: Annotated[SkipValidation[ImmutabilityRequest] | None, _checked_booleans(ImmutabilityRequest)] = None
@@ -1428,7 +1425,6 @@ class UpdateRepositoryRequest(_LenientModel):
     endpoint_url: LaxStr | None = None
     access_key: LaxStr | None = None
     secret_key: LaxStr | None = None
-    profile: LaxStr | None = None
     path_style: LaxBool | None = Field(default=None, description=S3_PATH_STYLE)
     verify_tls: LaxBool | None = Field(default=None, description=S3_VERIFY_TLS)
     immutability: Annotated[SkipValidation[ImmutabilityRequest] | None, _checked_booleans(ImmutabilityRequest)] = None

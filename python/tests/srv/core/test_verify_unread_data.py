@@ -16,10 +16,11 @@ from python.srv.core.storage_tool import (
     verify_disk_tool_backup,
 )
 from python.srv.core.subprocess_util import CompletedProcess
+from python.tests.srv.s3_keys import S3_KEYS
 
 LOCAL = {"id": "repo-1", "type": "local", "path": "/repo"}
 SMB = {"id": "repo-2", "type": "smb", "path": "/mnt/repo"}
-S3 = {"id": "repo-3", "type": "s3", "bucket": "bucket", "access_key": "placeholder", "secret_key": "placeholder"}
+S3 = {"id": "repo-3", "type": "s3", "bucket": "bucket", "s3": S3_KEYS}
 FOLDER = "/repo/job-1/vm-1/task-1"
 NAME = "01-disk.vhdx"
 MISMATCH = ["CRC32C mismatch for restored chunk 0!"]

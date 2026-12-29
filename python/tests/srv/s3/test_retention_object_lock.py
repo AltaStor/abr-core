@@ -16,6 +16,7 @@ from python.srv.services.engine import (
     point_storage,
 )
 from python.srv.services.engine import chain_retention as engine_chain_retention
+from python.tests.srv.s3_keys import S3_KEYS
 
 LOCKED = {"immutability": "governance", "retention_days": 1}
 UNLOCKED = {"immutability": "none", "retention_days": 0}
@@ -64,6 +65,7 @@ class RetentionUnderObjectLockTests(unittest.TestCase):
         if kind == "s3":
             record["s3"] = {
                 "bucket": "b",
+                **S3_KEYS,
                 "prefix": "prefix",
                 "immutability": {"mode": "governance" if immutable else "none", "retention_days": 1 if immutable else 0},
             }

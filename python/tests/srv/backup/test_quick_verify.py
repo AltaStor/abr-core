@@ -24,8 +24,9 @@ from python.srv.services import notification_detectors, session_manifests
 from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import chain_verify
 from python.tests.srv.backup.test_verify_marks import _Catalog
+from python.tests.srv.s3_keys import S3_KEYS
 
-S3 = {"id": "repo-1", "name": "Bucket", "type": "s3", "metadata": {"s3": {"bucket": "backups"}}}
+S3 = {"id": "repo-1", "name": "Bucket", "type": "s3", "metadata": {"s3": {"bucket": "backups", **S3_KEYS}}}
 
 
 class ToolAnswerTests(unittest.TestCase):
