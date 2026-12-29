@@ -46,6 +46,9 @@ class MockHypervisor(Hypervisor):
     ) -> List[Dict[str, int]]:
         raise NotImplementedError("MockHypervisor does not support CBT")
 
+    def check_change_id(self, vm_name: str, snapshot_name: str, disk_key: int, change_id: str) -> None:
+        raise NotImplementedError("MockHypervisor does not support CBT")
+
     def get_vm_disks(self, vm_name: str) -> List[Dict[str, Any]]:
         raise NotImplementedError("MockHypervisor does not expose VM disks")
 

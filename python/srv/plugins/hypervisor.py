@@ -96,6 +96,9 @@ class Hypervisor(ABC):
         """Collect CBT changed disk extents for a snapshot disk since the given change ID."""
         raise self._unsupported("query_changed_disk_areas")
 
+    def check_change_id(self, vm_name: str, snapshot_name: str, disk_key: int, change_id: str) -> None:
+        raise self._unsupported("check_change_id")
+
     @abstractmethod
     def get_vm_disks(self, vm_name: str) -> List[Dict[str, Any]]:
         """Get list of virtual machine disks."""

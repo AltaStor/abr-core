@@ -60,6 +60,7 @@ ACCESS_LOCK_SOURCE = "abr-vmdk-tool"
 CONSOLIDATION_RETRY_SECONDS = 5
 TASK_POLL_SECONDS = 2
 ANSWER_POLL_SECONDS = 1
+SECTOR_BYTES = 512
 STOPPED_TASK_GRACE_SECONDS = 20
 
 
@@ -1457,13 +1458,7 @@ class VCenterNode(Hypervisor):
             )
         return change_ids
 
-    def query_changed_disk_areas(
-        self,
-        vm_name: str,
-        snapshot_name: str,
-        disk_key: int,
-        change_id: str,
-    ) -> List[Dict[str, int]]:
+    def _snapshot_disk(self, vm_name: str, snapshot_name: str, disk_key: int) -> tuple[Any, Any, int]:
         vm = self._get_vm(vm_name)
         if not vm:
             raise ValueError(f"VM '{vm_name}' not found on {self.host}.")
@@ -1480,8 +1475,27 @@ class VCenterNode(Hypervisor):
         disk_capacity = 0
         for device in getattr(getattr(vm.config, "hardware", None), "device", []) or []:
             if isinstance(device, vim.vm.device.VirtualDisk) and int(getattr(device, "key", -1)) == int(disk_key):
-                disk_capacity = int(getattr(device, "capacityInKB", 0) or 0) * 1024
+                disk_capacity = _disk_size_bytes(device)
                 break
+        return vm, snapshot_ref, disk_capacity
+
+    def check_change_id(self, vm_name: str, snapshot_name: str, disk_key: int, change_id: str) -> None:
+        vm, snapshot_ref, disk_capacity = self._snapshot_disk(vm_name, snapshot_name, disk_key)
+        vm.QueryChangedDiskAreas(
+            snapshot=snapshot_ref,
+            deviceKey=int(disk_key),
+            startOffset=max(disk_capacity - SECTOR_BYTES, 0),
+            changeId=change_id,
+        )
+
+    def query_changed_disk_areas(
+        self,
+        vm_name: str,
+        snapshot_name: str,
+        disk_key: int,
+        change_id: str,
+    ) -> List[Dict[str, int]]:
+        vm, snapshot_ref, disk_capacity = self._snapshot_disk(vm_name, snapshot_name, disk_key)
 
         changed_areas: list[dict[str, int]] = []
         start_offset = 0

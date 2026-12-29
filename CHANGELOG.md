@@ -31,6 +31,11 @@ All notable changes to this project are documented in this file.
   When ESXi drops the connection while a disk is opened, as happens now and then when two disks are opened there in the
   same instant, the disk is opened again, up to two times.
   [doc/AltaStorCLI.md](doc/AltaStorCLI.md) describes them.
+- vSphere: an incremental asks vCenter for the changed areas of each disk once, where the server and `abr-vmdk-tool`
+  each asked for all of them. The server only checks, with a question about one sector of each disk, that vCenter still
+  accepts its change ID, before anything is stored. When vCenter does not, or refuses it only once the tool asks, or
+  calls it malformed, every disk of the VM is backed up in full; the last two failed the backup. An incremental over
+  VDDK now has the time limit of the whole disk, as over the SOAP API. Needs the disk tools of this version.
 - vSphere: a restore in place, a restore as a new VM and an update of a replica settle on their VM once, by its MoRef,
   and no longer list every VM of vCenter to find it again at each step. On a vCenter with about 210 VMs a restore in
   place listed them 16 times and now once, an update of a replica 14 times and now twice. A restore as a new VM goes on

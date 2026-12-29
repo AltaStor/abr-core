@@ -58,6 +58,7 @@ from ...core.storage_tool import (
     is_s3_repository,
     join_s3_prefix,
     make_durable,
+    parse_disk_tool_json,
     read_storage_backup_info,
     redact_disk_tool_command,
     remove_disk_tool_backup,
@@ -701,7 +702,7 @@ def _disk_tool_progress_reporter(
     progress_span: int,
     message_prefix: str,
     base_read_bytes: int = 0,
-    disk_total_bytes: int = 0,
+    disk_total_bytes: int | Callable[[], int] = 0,
     measure_read: Callable[[], int] | None = None,
     measure_transferred: Callable[[], int] | None = None,
     base_sent_bytes: int = 0,
@@ -719,7 +720,8 @@ def _disk_tool_progress_reporter(
     So convert the tool's percent into a byte count on every progress line
     (~1/s): ``base_read_bytes`` is what earlier disks already read, and
     ``disk_total_bytes`` what this disk reads in all, making processed_bytes a
-    genuine interpolation of guest bytes read rather than a step function.
+    genuine interpolation of guest bytes read rather than a step function. It
+    is a callable where only the tool itself can tell, once it runs.
     ``measure_read`` replaces that for a full backup, whose percent also runs
     over the empty blocks the tool reads and leaves out.
     ``measure_transferred`` re-measures what has actually landed in the
@@ -731,11 +733,12 @@ def _disk_tool_progress_reporter(
     def _report(percent: int, block_index: int) -> None:
         mapped = min(base_progress + int(percent * progress_span / 100), base_progress + progress_span)
         counters: dict[str, object] = {}
+        total_bytes = disk_total_bytes() if callable(disk_total_bytes) else disk_total_bytes
         if measure_read is not None:
             counters["processed_bytes"] = base_read_bytes + measure_read()
-        elif disk_total_bytes > 0:
+        elif total_bytes > 0:
             bounded = min(max(percent, 0), 100)
-            counters["processed_bytes"] = base_read_bytes + int(disk_total_bytes * bounded / 100)
+            counters["processed_bytes"] = base_read_bytes + int(total_bytes * bounded / 100)
         if measure_transferred is not None:
             try:
                 counters["transferred_bytes"] = measure_transferred()
@@ -1270,14 +1273,6 @@ SOAP_INCREMENTAL_NOTE = (
 )
 
 
-def incremental_timeout_seconds(
-    vsphere_transport: str, base_timeout_seconds: int, changed_bytes: int, full_disk_timeout_seconds: int
-) -> int:
-    if vsphere_transport == SOAP:
-        return full_disk_timeout_seconds
-    return _shared_timeout_seconds(base_timeout_seconds, changed_bytes / 1024**3)
-
-
 def tool_timeout_error(exc: subprocess.TimeoutExpired, *, failure: str, timeout_seconds: int) -> VCenterBackupError:
     output = []
     for part in (exc.stdout, exc.stderr):
@@ -1556,6 +1551,7 @@ def _run_watched_disk_tool(
     shared_vm: disk_lanes.SharedVm | None = None,
     should_cancel: Callable[[], bool] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    on_totals: Callable[[int, int], None] | None = None,
     **kwargs: Any,
 ):
     """Runs the data mover and gives up on it when no data moves for BACKUPSERVER_DATA_PATH_STALL_SECONDS."""
@@ -1596,6 +1592,11 @@ def _run_watched_disk_tool(
             if on_progress is not None:
                 on_progress(percent, block_index)
 
+        def report_totals(total_bytes: int, ranges: int) -> None:
+            opened()
+            if on_totals is not None:
+                on_totals(total_bytes, ranges)
+
         completed = run_disk_tool_process(
             runner or run_capped,
             command,
@@ -1603,6 +1604,7 @@ def _run_watched_disk_tool(
             on_stall=on_stall,
             should_cancel=should_cancel,
             on_progress=report,
+            on_totals=report_totals,
             **kwargs,
         )
         if shared_vm is not None and isinstance(completed.stderr, str):
@@ -1660,6 +1662,8 @@ def _run_watched_disk_tool(
 
 
 def _is_cbt_invalid_fault(exc: BaseException) -> bool:
+    if getattr(exc, "invalidProperty", None) == "changeId":
+        return True
     for message in getattr(exc, "faultMessage", None) or []:
         key = str(getattr(message, "key", "") or "").lower()
 
@@ -1667,6 +1671,16 @@ def _is_cbt_invalid_fault(exc: BaseException) -> bool:
             return True
         
     return False
+
+
+def _refused_change_id(stdout: str | None) -> str | None:
+    try:
+        document = parse_disk_tool_json(stdout or "")
+    except StorageToolError:
+        return None
+    if document.get("error_code") != "change_id_refused":
+        return None
+    return str(document.get("error") or "").strip() or "vCenter refused the change ID"
 
 
 def _cbt_fault_text(exc: BaseException) -> str:
@@ -1760,10 +1774,9 @@ def _disks_without_cbt_baseline(
     disks: list[dict[str, Any]],
     parent_manifest: dict[str, Any],
     change_entries: tuple[dict[str, Any], dict[str, Any], dict[int, Any]],
-) -> tuple[list[str], dict[int, list[dict[str, int]]]]:
+) -> list[str]:
     change_id_by_uuid, change_id_by_datastore_path, change_id_by_index = change_entries
     problems: list[str] = []
-    changed_areas_by_index: dict[int, list[dict[str, int]]] = {}
     for index, disk in enumerate(disks, start=1):
         payload = disk.get("payload", {})
         if not isinstance(payload, dict):
@@ -1792,13 +1805,13 @@ def _disks_without_cbt_baseline(
             continue
 
         try:
-            changed_areas_by_index[index] = node.query_changed_disk_areas(vm_name, snapshot_name, disk_key, parent_change_id)
+            node.check_change_id(vm_name, snapshot_name, disk_key, parent_change_id)
         except Exception as exc:
             if not _is_cbt_invalid_fault(exc):
                 raise
             problems.append(f"CBT cannot tell what changed on disk {label} since the parent backup ({_cbt_fault_text(exc)})")
 
-    return problems, changed_areas_by_index
+    return problems
 
 
 def _resolve_incremental_flag(parameters: dict[str, Any]) -> bool:
@@ -2577,9 +2590,8 @@ def run_vcenter_backup(
                         vm_config_changed=True,
                     )
 
-            planned_changed_areas: dict[int, list[dict[str, int]]] = {}
             if use_changed_block_backup and not query_changed_areas_only and parent_manifest is not None:
-                cbt_problems, planned_changed_areas = _disks_without_cbt_baseline(
+                cbt_problems = _disks_without_cbt_baseline(
                     node,
                     vm_name,
                     snapshot_name,
@@ -2705,43 +2717,24 @@ def run_vcenter_backup(
                         raise VCenterBackupError(
                             f"Snapshot did not return a disk key for disk {datastore_path or uuid or index}"
                         )
-                    changed_areas: list[dict[str, int]] = []
-                    if index in planned_changed_areas:
-                        changed_areas = planned_changed_areas[index]
-                    elif disk_key and not missing_cbt_change_id:
-                        try:
-                            changed_areas = node.query_changed_disk_areas(
-                                vm_name,
-                                snapshot_name,
-                                disk_key,
-                                query_change_id,
-                            )
-                        except Exception as exc:
-                            if query_changed_areas_only or not _is_cbt_invalid_fault(exc):
-                                raise
-                            logger.warning(
-                                "CBT could not resolve changes for disk %s (task %s, VM %s): %s; "
-                                "storing a full copy of this disk to re-baseline CBT instead of "
-                                "failing the backup.",
-                                datastore_path,
-                                task.get("id"),
-                                vm_name,
-                                exc,
-                            )
-                            missing_cbt_change_id = True
-                    changed_bytes = sum(int(area.get("length", 0) or 0) for area in changed_areas)
-                    disk_read_bytes = changed_bytes
-                    # An incremental moves only the changed extents, so size its
-                    # budget on those -- except on the no-CBT-baseline and
-                    # utility-failure paths below, which fall back to storing the
-                    # WHOLE disk and therefore need the full-capacity budget.
+                    changed: dict[str, int] = {}
+                    if query_changed_areas_only:
+                        changed_areas = node.query_changed_disk_areas(
+                            vm_name,
+                            snapshot_name,
+                            disk_key,
+                            query_change_id,
+                        )
+                        changed = {
+                            "changed_area_count": len(changed_areas),
+                            "changed_bytes": sum(int(area.get("length", 0) or 0) for area in changed_areas),
+                        }
+                    # How much changed is known only once the tool runs, so an
+                    # incremental gets the budget of the whole disk.
                     disk_capacity_gb = payload.get("capacity_gb") or disk.get("capacity_gb")
                     full_disk_bytes = capacity_bytes(_disk_size(payload, disk))
                     full_data_bytes = full_disk_bytes
-                    full_disk_timeout_seconds = _shared_timeout_seconds(tool_timeout_seconds, disk_capacity_gb)
-                    disk_timeout_seconds = incremental_timeout_seconds(
-                        vsphere_transport, tool_timeout_seconds, changed_bytes, full_disk_timeout_seconds
-                    )
+                    disk_timeout_seconds = _shared_timeout_seconds(tool_timeout_seconds, disk_capacity_gb)
                     disk_resource = {
                         "name": disk.get("name") or disk.get("disk_label") or f"disk-{index}",
                         "payload": {"datastore_path": datastore_path},
@@ -2765,10 +2758,22 @@ def run_vcenter_backup(
                         worker_mode="vcenter-abr-vmdk-tool",
                         current_disk=datastore_path,
                         written_backup_names=list(written_backup_names),
-                        changed_area_count=len(changed_areas),
-                        changed_bytes=changed_bytes,
                         processed_bytes=0,
+                        **changed,
                     )
+
+                    def report_changed(total_bytes: int, ranges: int) -> None:
+                        changed.update(changed_area_count=ranges, changed_bytes=total_bytes)
+                        _emit_progress(
+                            disk_progress,
+                            "transfer",
+                            progress,
+                            f"Storing changed blocks for disk {index}/{len(disks)}: 0%",
+                            worker_mode="vcenter-abr-vmdk-tool",
+                            log_entry=False,
+                            **changed,
+                        )
+
                     command: list[str] = []
                     utility_change_id = _format_utility_change_id(
                         query_change_id,
@@ -2874,7 +2879,7 @@ def run_vcenter_backup(
                                     text=True,
                                     should_cancel=lambda: halted() or cancel_requested(task_id),
                                     shared_vm=shared_vm,
-                                    timeout=full_disk_timeout_seconds,
+                                    timeout=disk_timeout_seconds,
                                     on_progress=_disk_tool_progress_reporter(
                                         disk_progress,
                                         base_progress=progress,
@@ -2891,7 +2896,7 @@ def run_vcenter_backup(
                                         f"Full disk backup failed for {datastore_path} while recovering from a "
                                         "missing CBT change ID"
                                     ),
-                                    timeout_seconds=full_disk_timeout_seconds,
+                                    timeout_seconds=disk_timeout_seconds,
                                 ) from exc
                             disk_tool_stdout = completed.stdout or ""
                             if completed.returncode != 0:
@@ -2970,9 +2975,10 @@ def run_vcenter_backup(
                                         base_progress=progress,
                                         progress_span=progress_span,
                                         message_prefix=f"Storing changed blocks for disk {index}/{len(disks)}",
-                                        disk_total_bytes=changed_bytes,
+                                        disk_total_bytes=lambda: changed.get("changed_bytes", 0),
                                         measure_transferred=measure_transferred,
                                     ),
+                                    on_totals=report_changed,
                                 )
                             except subprocess.TimeoutExpired as exc:
                                 raise tool_timeout_error(
@@ -2986,7 +2992,7 @@ def run_vcenter_backup(
                                 # the repository
                                 logger.error(
                                     "Incremental utility failed for task %s disk %s (key %s, utility path %s, VM "
-                                    "%s, snapshot %s, change ID %s as %s %s, %d changed area(s) of %d byte(s)), "
+                                    "%s, snapshot %s, change ID %s as %s %s, %s), "
                                     "exit code %s: %s",
                                     task.get("id"),
                                     datastore_path,
@@ -2997,8 +3003,9 @@ def run_vcenter_backup(
                                     query_change_id,
                                     utility_change_id_format,
                                     utility_change_id,
-                                    len(changed_areas),
-                                    changed_bytes,
+                                    "{changed_area_count} changed area(s) of {changed_bytes} byte(s)".format(**changed)
+                                    if changed
+                                    else "changed areas not known",
                                     completed.returncode,
                                     condense_disk_tool_message(completed.stderr or completed.stdout) or "no output",
                                 )
@@ -3008,13 +3015,19 @@ def run_vcenter_backup(
                                     datastore_path,
                                     " ".join(_redact_command_for_logging(command)),
                                 )
+                                refusal = _refused_change_id(completed.stdout)
+                                if refusal is not None:
+                                    raise _RestartAsFull(
+                                        f"CBT cannot tell what changed on disk {datastore_path} since the parent "
+                                        f"backup ({refusal})"
+                                    )
                                 if not incremental_fallback_full and not incremental_fallback_metadata:
                                     raise VCenterBackupError(
                                         f"Incremental disk backup failed for {datastore_path}: "
                                         + _disk_tool_failure(
                                             completed,
                                             repository,
-                                            needed_bytes=changed_bytes,
+                                            needed_bytes=changed.get("changed_bytes"),
                                             needed_is_disk_size=False,
                                             free_before=free_before_disk,
                                             data_host=data_host,
@@ -3027,7 +3040,7 @@ def run_vcenter_backup(
                                         + _disk_tool_failure(
                                             completed,
                                             repository,
-                                            needed_bytes=changed_bytes,
+                                            needed_bytes=changed.get("changed_bytes"),
                                             needed_is_disk_size=False,
                                             free_before=free_before_disk,
                                             data_host=data_host,
@@ -3042,7 +3055,7 @@ def run_vcenter_backup(
                                             + _disk_tool_failure(
                                                 completed,
                                                 repository,
-                                                needed_bytes=changed_bytes,
+                                                needed_bytes=changed.get("changed_bytes"),
                                                 needed_is_disk_size=False,
                                                 free_before=free_before_disk,
                                                 data_host=data_host,
@@ -3058,6 +3071,15 @@ def run_vcenter_backup(
                                         datastore_path,
                                         fallback_error,
                                     )
+                    tool_result = _parse_tool_result(disk_tool_stdout)
+                    if disk_store_mode == "incremental":
+                        for field, reported in (("changed_area_count", "ranges_read"), ("changed_bytes", "bytes_read")):
+                            size = _tool_reported_size(tool_result, reported)
+                            if size is not None:
+                                changed[field] = size
+                    changed_area_count = changed.get("changed_area_count", 0)
+                    changed_bytes = changed.get("changed_bytes", 0)
+                    disk_read_bytes = changed_bytes
                     logger.info(
                         "Incremental changed areas for task %s disk %s: previous_change_id=%s current_change_id=%s disk_key=%s area_count=%d changed_bytes=%d",
                         task.get("id"),
@@ -3065,7 +3087,7 @@ def run_vcenter_backup(
                         query_change_id,
                         change_id,
                         disk_key,
-                        len(changed_areas),
+                        changed_area_count,
                         changed_bytes,
                     )
                     disk_logical_bytes, disk_stored_bytes = count_tool_sizes(disk_tool_stdout)
@@ -3125,9 +3147,9 @@ def run_vcenter_backup(
                         "abr_backup_name": (
                             disk_backup_name if disk_store_mode != "metadata-fallback" else ""
                         ),
-                        **reported_index_digest(_parse_tool_result(disk_tool_stdout)),
+                        **reported_index_digest(tool_result),
                         "query_changed_areas_only": query_changed_areas_only,
-                        "changed_area_count": len(changed_areas),
+                        "changed_area_count": changed_area_count,
                         "changed_bytes": changed_bytes,
                     }
                     _emit_progress(

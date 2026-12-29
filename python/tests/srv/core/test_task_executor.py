@@ -104,6 +104,22 @@ class FakeCompletedProcess:
         self.stderr = stderr
 
 
+def backed_up(changed_bytes: int = 8192, areas: int = 2) -> str:
+    document = {"command": "backup", "status": "ok", "bytes_read": changed_bytes, "ranges_read": areas}
+    return f"Data to read: {changed_bytes} bytes in {areas} range(s)\n100%\n{json.dumps(document)}\n"
+
+
+CHANGE_ID_REFUSED = (
+    "failed to query the changed areas of '[datastore1] demo-vm/demo-vm_1.vmdk' through the vSphere API: vSphere "
+    "refused change id '52 5d/2': Cannot compute changes for disk demo-vm_1.vmdk: Nonmatching change UUID."
+)
+
+
+def change_id_refused() -> FakeCompletedProcess:
+    document = {"command": "backup", "status": "error", "error": CHANGE_ID_REFUSED, "error_code": "change_id_refused"}
+    return FakeCompletedProcess(returncode=1, stdout=json.dumps(document), stderr=f"Error: {CHANGE_ID_REFUSED}")
+
+
 class FakeVCenterNode:
     live_disk_placement: dict[str, object] | None = None
     boot_order_calls: list[dict[str, object]] | None = None
@@ -125,6 +141,7 @@ class FakeVCenterNode:
     adopted_disks: list = []
     disk_uuids_set: list = []
     changed_area_queries: list[dict[str, object]] = []
+    change_id_checks: ClassVar[list[dict[str, object]]] = []
     service_type: str = "VirtualCenter"
     management_server: str = ""
     host_cluster: str | None = None
@@ -255,11 +272,25 @@ class FakeVCenterNode:
                 "change_id": change_id,
             }
         )
+        self._refuse_change_id(disk_key)
+        return [{"offset": 0, "length": 4096}, {"offset": 8192, "length": 4096}]
+
+    def check_change_id(self, vm_name: str, snapshot_name: str, disk_key: int, change_id: str) -> None:
+        self.change_id_checks.append(
+            {
+                "vm_name": vm_name,
+                "snapshot_name": snapshot_name,
+                "disk_key": disk_key,
+                "change_id": change_id,
+            }
+        )
+        self._refuse_change_id(disk_key)
+
+    def _refuse_change_id(self, disk_key: int) -> None:
         if FakeVCenterNode.raise_on_query_changed_disk_areas is not None:
             raise FakeVCenterNode.raise_on_query_changed_disk_areas
         if disk_key in (FakeVCenterNode.raise_on_query_for_disk_keys or {}):
             raise FakeVCenterNode.raise_on_query_for_disk_keys[disk_key]
-        return [{"offset": 0, "length": 4096}, {"offset": 8192, "length": 4096}]
 
     def get_thumbprint(self) -> str:
         return "AA:BB:CC"
@@ -512,10 +543,6 @@ def abr_artifact_path(command: list[str]) -> pathlib.Path:
     return pathlib.Path(folder) / name
 
 
-def _parent_change_queries() -> list[dict[str, object]]:
-    return [query for query in FakeVCenterNode.changed_area_queries if query["change_id"] != "*"]
-
-
 def _written_manifest(result: dict) -> dict:
     """The manifest a backup session wrote, as the catalog keeps it: no manifest.json is written."""
     from python.srv.services import session_manifests
@@ -562,6 +589,7 @@ class TaskExecutorTests(unittest.TestCase):
         FakeVCenterNode.adopted_disks.clear()
         FakeVCenterNode.disk_uuids_set.clear()
         FakeVCenterNode.changed_area_queries.clear()
+        FakeVCenterNode.change_id_checks.clear()
         FakeVCenterNode.service_type = "VirtualCenter"
         FakeVCenterNode.management_server = ""
         FakeVCenterNode.host_cluster = None
@@ -1733,14 +1761,13 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(command[command.index("--type") + 1], "incremental")
         self.assertEqual(self.tool_timeouts, [_disk_timeout_seconds(900, 40)])
 
-    def test_a_vddk_incremental_keeps_the_time_budget_of_its_changed_blocks(self) -> None:
+    def test_a_vddk_incremental_gets_the_time_budget_of_the_whole_disk(self) -> None:
         self._register_vcenter_hypervisor()
 
         result = self._run_incremental("task-vddk-incremental-budget", lambda update: None)
 
         self.assertEqual(result["status"], "completed", result)
-        self.assertEqual(self.tool_timeouts, [_disk_timeout_seconds(900, 4096 / 1024**3)])
-        self.assertLess(self.tool_timeouts[0], _disk_timeout_seconds(900, 40))
+        self.assertEqual(self.tool_timeouts, [_disk_timeout_seconds(900, 40)])
 
     def test_a_soap_incremental_says_it_reads_the_whole_disk(self) -> None:
         from python.srv.plugins.vcenter.vcenter_backup import SOAP_INCREMENTAL_NOTE
@@ -1776,15 +1803,6 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertIn("Tool output: copy started\nstill reading", message)
         self.assertNotIn("Command '", message)
         self.assertEqual(FakeVCenterNode.snapshots_removed, FakeVCenterNode.snapshots_created)
-
-    def test_incremental_timeout_seconds_follows_the_transport(self) -> None:
-        from python.srv.plugins.vcenter.vcenter_backup import (
-            incremental_timeout_seconds,
-        )
-
-        self.assertEqual(incremental_timeout_seconds("soap", 900, 4096, 4396), 4396)
-        self.assertEqual(incremental_timeout_seconds("vddk", 900, 4096, 4396), _disk_timeout_seconds(900, 4096 / 1024**3))
-        self.assertEqual(incremental_timeout_seconds("vddk", 900, 0, 4396), 900)
 
     def test_disk_path_for_tool_takes_the_base_file_only_over_soap(self) -> None:
         from python.srv.plugins.vcenter.vcenter_backup import disk_path_for_tool
@@ -2840,7 +2858,7 @@ class TaskExecutorTests(unittest.TestCase):
 
             def fake_run(command: list[str], **kwargs) -> FakeCompletedProcess:
                 recorded_commands.append(command)
-                return FakeCompletedProcess(returncode=0, stdout="ok")
+                return FakeCompletedProcess(returncode=0, stdout=backed_up())
 
             with patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}):
                 with patch("python.srv.plugins.vcenter.vcenter_backup.run_capped", side_effect=fake_run):
@@ -2871,7 +2889,7 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(payload["disks"][0]["abr_backup_name"], "01-demo-vm.vmdk")
         self.assertEqual(payload["disks"][0]["storage_mode"], "local")
         self.assertEqual(
-            FakeVCenterNode.changed_area_queries,
+            FakeVCenterNode.change_id_checks,
             [
                 {
                     "vm_name": "demo-vm",
@@ -3239,7 +3257,7 @@ class TaskExecutorTests(unittest.TestCase):
                 output_path = abr_artifact_path(command)
                 output_path.parent.mkdir(parents=True, exist_ok=True)
                 output_path.write_text("fake-incremental", encoding="utf-8")
-                return FakeCompletedProcess(returncode=0, stdout="ok")
+                return FakeCompletedProcess(returncode=0, stdout=backed_up())
 
             with patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}):
                 with patch("python.srv.plugins.vcenter.vcenter_backup.run_capped", side_effect=fake_run):
@@ -3369,6 +3387,7 @@ class TaskExecutorTests(unittest.TestCase):
         fail_tool_for: str | None = None,
         remove_side_effect: Exception | None = None,
         during_tool=None,
+        tool_answer=None,
         progress_callback=None,
         **parameters,
     ) -> tuple[dict[str, object], list[list[str]], object]:
@@ -3487,7 +3506,8 @@ class TaskExecutorTests(unittest.TestCase):
                     during_tool(command, kwargs)
                 if fail_tool_for and "--type" in command and any(fail_tool_for in part for part in command):
                     return FakeCompletedProcess(returncode=1, stderr="Error: failed to open parent backup")
-                return FakeCompletedProcess(returncode=0, stdout="Done")
+                answer = tool_answer(command, kwargs) if tool_answer is not None else None
+                return answer or FakeCompletedProcess(returncode=0, stdout="Done")
 
             with (
                 patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}),
@@ -3626,7 +3646,7 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(_cbt_fault_text(RuntimeError()), "RuntimeError")
 
     def test_an_incremental_of_two_healthy_disks_stays_incremental_and_asks_cbt_once_per_disk(self) -> None:
-        result, commands, _ = self._two_disk_incremental()
+        result, commands, _ = self._two_disk_incremental(tool_answer=lambda *_: FakeCompletedProcess(stdout=backed_up()))
 
         self.assertEqual(result["status"], "completed")
         payload = result["result"]
@@ -3634,12 +3654,123 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(payload["parent_point_id"], "point-full")
         self.assertEqual([disk["store_mode"] for disk in payload["disks"]], ["incremental", "incremental"])
         self.assertEqual([c[c.index("--change-id") + 1] for c in commands], ["disk1-change-001", "disk2-change-001"])
-        self.assertEqual([q["disk_key"] for q in FakeVCenterNode.changed_area_queries], [2000, 16000])
+        self.assertEqual(
+            [(check["disk_key"], check["change_id"]) for check in FakeVCenterNode.change_id_checks],
+            [(2000, "disk1-change-001"), (16000, "disk2-change-001")],
+        )
+        self.assertEqual(FakeVCenterNode.changed_area_queries, [])
         for disk in payload["disks"]:
             # The list itself can outgrow a catalog document, and nothing reads it
             self.assertNotIn("changed_areas", disk)
             self.assertGreater(disk["changed_area_count"], 0)
             self.assertGreater(disk["changed_bytes"], 0)
+
+    def test_the_counters_of_an_incremental_come_from_what_the_tool_says_it_reads(self) -> None:
+        events: list[dict[str, object]] = []
+
+        def answer(command: list[str], kwargs: dict) -> FakeCompletedProcess:
+            size = 1000 if any("01-demo-vm.vmdk" in part for part in command) else 4000
+            kwargs["on_totals"](size, 3)
+            kwargs["on_progress"](50, 0)
+            return FakeCompletedProcess(stdout=backed_up(size, 3))
+
+        result, _, _ = self._two_disk_incremental(tool_answer=answer, progress_callback=events.append)
+
+        self.assertEqual(result["status"], "completed", result)
+        disks = result["result"]["disks"]
+        self.assertEqual([(disk["changed_bytes"], disk["changed_area_count"]) for disk in disks], [(1000, 3), (4000, 3)])
+        self.assertEqual(result["result"]["processed_bytes"], 5000)
+        told = [(e["changed_bytes"], e["changed_area_count"], e.get("log_entry")) for e in events if "changed_bytes" in e]
+        self.assertEqual(told, [(1000, 3, False), (4000, 3, False)])
+        half_way = [e["processed_bytes"] for e in events if str(e.get("message")).endswith(": 50%")]
+        self.assertEqual(half_way, [500, 3000])
+
+    def test_an_incremental_with_nothing_changed_reads_nothing(self) -> None:
+        def answer(command: list[str], kwargs: dict) -> FakeCompletedProcess:
+            kwargs["on_totals"](0, 0)
+            return FakeCompletedProcess(stdout=backed_up(0, 0))
+
+        result, _, _ = self._two_disk_incremental(tool_answer=answer)
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(result["result"]["resolved_backup_type"], "Incremental")
+        self.assertEqual([disk["changed_bytes"] for disk in result["result"]["disks"]], [0, 0])
+        self.assertEqual(result["result"]["processed_bytes"], 0)
+
+    def test_a_change_id_refused_only_by_the_tool_makes_the_run_a_full_of_every_disk(self) -> None:
+        events: list[dict[str, object]] = []
+
+        def answer(command: list[str], kwargs: dict) -> FakeCompletedProcess | None:
+            refused = "--type" in command and any("02-demo-vm_1.vmdk" in part for part in command)
+            return change_id_refused() if refused else FakeCompletedProcess(stdout=backed_up())
+
+        result, commands, remove = self._two_disk_incremental(
+            tool_answer=answer, progress_callback=events.append, incremental_fallback_full=False
+        )
+
+        self.assertEqual(result["status"], "completed", result)
+        payload = result["result"]
+        self.assertEqual((payload["resolved_backup_type"], payload["resolved_backup_reason"]), ("ActiveFull", "IncrementalFallbackToFull"))
+        self.assertIsNone(payload["parent_point_id"])
+        self.assertEqual(["--type" in command for command in commands], [True, True, False, False])
+        self.assertTrue(remove.called)
+        self.assertTrue([e for e in events if "Nonmatching change UUID" in str(e.get("message"))], events)
+
+    def test_any_other_failure_of_the_tool_does_not_make_the_run_a_full(self) -> None:
+        document = {"command": "backup", "status": "error", "error": "failed to read disk data"}
+        failed = FakeCompletedProcess(returncode=1, stdout=json.dumps(document), stderr="Error: failed to read disk data")
+
+        result, commands, _ = self._two_disk_incremental(tool_answer=lambda *_: failed, incremental_fallback_full=False)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("Incremental disk backup failed for [datastore1] demo-vm/demo-vm.vmdk", result["result"]["message"])
+        self.assertTrue(all("--type" in command for command in commands))
+
+    def test_a_repository_that_runs_full_is_told_how_much_the_incremental_needed(self) -> None:
+        for told, expected in ((True, "needs about 5.0 MiB of changed data"), (False, "ran out of space (1.0 MiB free)")):
+            with self.subTest(told=told):
+
+                def answer(command: list[str], kwargs: dict, told: bool = told) -> FakeCompletedProcess:
+                    if told:
+                        kwargs["on_totals"](5 * 1024**2, 2)
+                    return FakeCompletedProcess(returncode=1, stderr="Error: failed to write: No space left on device")
+
+                with (
+                    patch("python.srv.plugins.vcenter.vcenter_backup._repository_free_bytes", return_value=1024**2),
+                    self.assertLogs("python.srv.plugins.vcenter.vcenter_backup", "ERROR") as logs,
+                ):
+                    result, _, _ = self._two_disk_incremental(
+                        tool_answer=answer,
+                        incremental_fallback_full=False,
+                    )
+
+                self.assertEqual(result["status"], "failed")
+                self.assertIn(expected, result["result"]["message"])
+                known = "2 changed area(s) of 5242880 byte(s)" if told else "changed areas not known"
+                self.assertIn(known, "\n".join(logs.output))
+
+    def test_a_malformed_change_id_makes_the_run_a_full_before_anything_is_stored(self) -> None:
+        malformed = FakeVimFault("A specified parameter was not correct: changeId")
+        malformed.invalidProperty = "changeId"
+        FakeVCenterNode.raise_on_query_for_disk_keys = {16000: malformed}
+
+        result, commands, _ = self._two_disk_incremental(incremental_fallback_full=False)
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(result["result"]["resolved_backup_type"], "ActiveFull")
+        self.assertEqual(["--type" in command for command in commands], [False, False])
+        self.assertEqual(FakeVCenterNode.changed_area_queries, [])
+
+    def test_any_other_answer_to_the_check_of_the_change_ids_fails_the_backup(self) -> None:
+        for fault in (FakeVimFault("The session is not authenticated."), FakeVimFault("A specified parameter was not correct: startOffset")):
+            with self.subTest(fault=fault.msg):
+                fault.invalidProperty = "startOffset"
+                FakeVCenterNode.raise_on_query_for_disk_keys = {16000: fault}
+
+                result, commands, _ = self._two_disk_incremental()
+
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(commands, [])
 
     def test_an_incremental_the_tool_cannot_store_is_retaken_as_a_full_of_every_disk(self) -> None:
         result, commands, remove = self._two_disk_incremental(fail_tool_for="02-demo-vm_1.vmdk")
@@ -4244,6 +4375,8 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(payload["disks"][0]["changed_bytes"], 8192)
         self.assertEqual(payload["disks"][0]["destination_path"], "")
         self.assertEqual(recorded_commands, [])
+        self.assertEqual([query["change_id"] for query in FakeVCenterNode.changed_area_queries], ["parent-change-001"])
+        self.assertEqual(FakeVCenterNode.change_id_checks, [])
 
     def test_vcenter_backup_task_times_out_cleanly(self) -> None:
         HYPERVISORS["hv-vc"] = {
@@ -8402,7 +8535,8 @@ class TaskExecutorTests(unittest.TestCase):
 
         self.assertEqual(command[1], "backup")
         self.assertNotIn("--type", command)
-        self.assertEqual(_parent_change_queries(), [])
+        self.assertEqual(FakeVCenterNode.change_id_checks, [])
+        self.assertEqual(FakeVCenterNode.changed_area_queries, [])
         self._assert_abr_mode_file(command)
 
     def test_vcenter_incremental_backup_falls_back_to_full_when_disk_capacity_changed(self) -> None:
@@ -8504,7 +8638,8 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(payload["resolved_backup_type"], "ActiveFull")
         self.assertEqual(payload["resolved_backup_reason"], "VmConfigurationChanged")
 
-        self.assertEqual(_parent_change_queries(), [])
+        self.assertEqual(FakeVCenterNode.change_id_checks, [])
+        self.assertEqual(FakeVCenterNode.changed_area_queries, [])
 
         command = recorded_commands[0]
         # A full backup is the absence of --type incremental.
@@ -9832,7 +9967,8 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertNotIn("store_mode", payload["disks"][0])
         self.assertEqual(payload["resolved_backup_type"], "ActiveFull")
         self.assertEqual(payload["resolved_backup_reason"], "VmConfigurationChanged")
-        self.assertEqual(_parent_change_queries(), [])
+        self.assertEqual(FakeVCenterNode.change_id_checks, [])
+        self.assertEqual(FakeVCenterNode.changed_area_queries, [])
 
         command = recorded_commands[0]
         # A full backup is the absence of --type incremental.
@@ -10137,7 +10273,7 @@ class TaskExecutorTests(unittest.TestCase):
 
         self.assertEqual(command[1], "backup")
         self.assertNotIn("--type", command)
-        self.assertEqual(len(_parent_change_queries()), 1)
+        self.assertEqual(len(FakeVCenterNode.change_id_checks), 1)
         self._assert_abr_mode_file(command)
         self.assertEqual(FakeVCenterNode.snapshots_removed, ["demo-vm-snapshot"])
 

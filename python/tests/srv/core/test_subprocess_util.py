@@ -40,6 +40,50 @@ class RunCappedRegressionTests(unittest.TestCase):
         self.assertIn("truncated", result.stdout)
 
 
+class RunCappedTotalsTests(unittest.TestCase):
+    LINE = "Data to read: 68157440 bytes in 16 range(s)"
+
+    def run_script(self, script: str, **kwargs) -> list[tuple]:
+        seen: list[tuple] = []
+        run_capped(
+            ["python3", "-u", "-c", script],
+            timeout=30,
+            nice=False,
+            on_progress=lambda percent, block: seen.append(("progress", percent)),
+            progress_poll_seconds=0.02,
+            **{"on_totals": lambda size, ranges: seen.append(("totals", size, ranges)), **kwargs},
+        )
+        return seen
+
+    def test_the_totals_come_before_a_percentage_that_arrives_with_them(self) -> None:
+        seen = self.run_script(f"import sys; sys.stdout.write('{self.LINE}\\n2%\\n100%\\n{{}}')")
+
+        self.assertEqual(seen, [("totals", 68157440, 16), ("progress", 100)])
+
+    def test_a_line_that_arrives_in_two_halves_is_read_whole_and_once(self) -> None:
+        half = len("Data to read: 68157")
+        seen = self.run_script(
+            "import sys, time\n"
+            f"sys.stdout.write('{self.LINE[:half]}'); time.sleep(0.2)\n"
+            f"sys.stdout.write('{self.LINE[half:]}\\n'); time.sleep(0.2)\n"
+            "sys.stdout.write('7%\\n'); time.sleep(0.2)\n"
+        )
+
+        self.assertEqual(seen, [("totals", 68157440, 16), ("progress", 7)])
+
+    def test_a_callback_that_raises_does_not_end_the_run(self) -> None:
+        def broken(size: int, ranges: int) -> None:
+            raise ValueError("no")
+
+        with self.assertLogs("python.srv.core.subprocess_util", "WARNING"):
+            seen = self.run_script(f"print('{self.LINE}'); print('9%')", on_totals=broken)
+
+        self.assertEqual(seen, [("progress", 9)])
+
+    def test_the_line_is_passed_over_when_nobody_asks_for_it(self) -> None:
+        self.assertEqual(self.run_script(f"print('{self.LINE}'); print('9%')", on_totals=None), [("progress", 9)])
+
+
 class RunCappedCancellationTests(unittest.TestCase):
     def test_a_cancelled_run_stops_the_child_while_it_reports_progress(self) -> None:
         script = (

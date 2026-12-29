@@ -23,7 +23,8 @@ the backup/restore services. It:
   starve the co-located API + MongoDB for CPU/IO,
 * optionally reports the tool's own "NN% (block)" progress lines live via an
   ``on_progress`` callback, instead of callers only ever seeing the
-  before/after milestones around the whole subprocess call.
+  before/after milestones around the whole subprocess call, and what a backup
+  says it is going to read via ``on_totals``.
 
 Limits are configurable via environment variables (defaults in defaults.env):
 
@@ -58,6 +59,7 @@ _TRUNCATION_NOTICE = "...[output truncated: showing last {kept} of {total} bytes
 # the real tool's output never matched, on_progress never fired, and the console
 # progress bar sat at each stage's base value until the stage ended.
 _PROGRESS_LINE_PATTERN = re.compile(rb"(\d{1,3})%(?:\s*\((\d+)\))?")
+_TOTALS_LINE_PATTERN = re.compile(rb"Data to read: (\d+) bytes in (\d+) range\(s\)")
 
 
 DATA_PATH_ACTIVITY_BYTES = 64 * 1024
@@ -254,6 +256,7 @@ def _wait_with_progress(
     old_output: _OldOutput,
     should_cancel: Callable[[], bool] | None = None,
     stall_watch: _StallWatch | None = None,
+    on_totals: Callable[[int, int], None] | None = None,
 ) -> None:
     deadline = time.monotonic() + timeout if timeout is not None else None
     pos = 0
@@ -275,6 +278,14 @@ def _wait_with_progress(
                 usable = chunk[: cut + 1] if cut != -1 else b""
             if usable:
                 pos += len(usable)
+                totals = _TOTALS_LINE_PATTERN.search(usable) if on_totals is not None else None
+                if totals is not None:
+                    try:
+                        on_totals(int(totals.group(1)), int(totals.group(2)))
+                    except Exception:
+                        if should_cancel is not None and should_cancel():
+                            raise ProcessCancelled("cancellation requested") from None
+                        logger.warning("on_totals callback raised; ignoring.", exc_info=True)
                 match = None
                 for match in _PROGRESS_LINE_PATTERN.finditer(usable):
                     pass
@@ -357,6 +368,7 @@ def run_capped(
     # Accepted for drop-in compatibility with subprocess.run; capture is always on.
     capture_output: bool = True,
     on_progress: Callable[[int, int], None] | None = None,
+    on_totals: Callable[[int, int], None] | None = None,
     progress_poll_seconds: float = _DEFAULT_PROGRESS_POLL_SECONDS,
     should_cancel: Callable[[], bool] | None = None,
     stall_seconds: float | None = None,
@@ -379,6 +391,9 @@ def run_capped(
     each time the tool prints a new "NN% (block)" line, so callers can surface
     the tool's own progress instead of just the two-line
     started/finished milestones ``proc.wait()`` alone allows for.
+
+    ``on_totals`` goes with it: it's called with ``(bytes, ranges)`` when a
+    backup says what it is going to read, before the first percentage.
 
     ``own_process_group`` starts the command in a process group of its own, and
     a timeout then kills the whole group, not only the command: for programs
@@ -406,7 +421,15 @@ def run_capped(
         try:
             if on_progress is not None:
                 _wait_with_progress(
-                    proc, out_f, on_progress, progress_poll_seconds, timeout, old_output, should_cancel, stall_watch
+                    proc,
+                    out_f,
+                    on_progress,
+                    progress_poll_seconds,
+                    timeout,
+                    old_output,
+                    should_cancel,
+                    stall_watch,
+                    on_totals,
                 )
             else:
                 _wait_for_end(proc, progress_poll_seconds, timeout, old_output, should_cancel, stall_watch)
