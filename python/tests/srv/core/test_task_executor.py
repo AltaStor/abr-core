@@ -1963,6 +1963,44 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(recorded, [{"vm_name": "demo-vm", "name": "demo-vm-snapshot", "vm_moref": "vm-123"}, None])
         self.assertEqual(FakeVCenterNode.snapshots_removed, [])
 
+    def test_a_license_without_backups_is_named_and_not_retried(self) -> None:
+        from pyVmomi import vim
+
+        self._register_vcenter_hypervisor()
+        said = "Current license or ESXi version prohibits execution of the requested operation."
+
+        def on_the_call(*_args, **_kwargs):
+            raise vim.fault.RestrictedVersion(msg=said)
+
+        def in_the_task(*_args, **_kwargs):
+            raise RuntimeError(f"vCenter task failed: {said}") from vim.fault.RestrictedVersion(msg=said)
+
+        for step in ("ensure_cbt_enabled", "create_backup_snapshot"):
+            for refuse in (on_the_call, in_the_task):
+                for service, named in (("HostAgent", "vc.local"), ("VirtualCenter", "esx-07.lab")):
+                    with self.subTest(step=step, refuse=refuse.__name__, service=service):
+                        updates: list[dict[str, object]] = []
+                        with patch.object(FakeVCenterNode, step, refuse), \
+                                patch.object(FakeVCenterNode, "get_service_type", lambda node: service), \
+                                patch.object(FakeVCenterNode, "vm_host_name", lambda node, vm_name: "esx-07.lab", create=True), \
+                                patch("python.srv.plugins.vcenter.vcenter_backup.direct_host_cluster", return_value=None), \
+                                patch("python.srv.plugins.vcenter.vcenter_backup._vm_changes_during_backup") as asked:
+                            FakeVCenterNode.snapshots_removed = []
+                            result = self._run_backup("task-license", updates.append)
+
+                        self.assertEqual((result["status"], result["result"]["failure_kind"]), ("failed", "refused"))
+                        self.assertEqual(
+                            result["result"]["message"],
+                            f"The license of ESXi host {named} does not allow backups: a license that includes them is needed "
+                            "(VMware says: Current license or ESXi version prohibits execution of the requested operation)",
+                        )
+                        [cleanup] = [update["message"] for update in updates if update.get("stage") == "cleanup"]
+                        self.assertIn(f"The license of ESXi host {named} does not allow backups", cleanup)
+                        self.assertEqual([update["backup_snapshot"] for update in updates if "backup_snapshot" in update][-1:],
+                                         [None] if step == "create_backup_snapshot" else [])
+                        self.assertEqual((FakeVCenterNode.snapshots_removed, self.tool_commands), ([], []))
+                        asked.assert_not_called()
+
     def test_a_stop_that_arrives_while_the_snapshot_is_created_removes_it(self) -> None:
         self._register_vcenter_hypervisor()
         updates: list[dict[str, object]] = []

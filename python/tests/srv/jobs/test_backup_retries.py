@@ -250,6 +250,8 @@ class RefusedFailureTests(unittest.TestCase):
             "Proxmox VE": PveAuthError("GET /nodes: authentication failure", status=401, path="/nodes"),
             "an unreadable stored password": StoredCredentialUnreadable("the credential key changed"),
             "a wrapped vCenter refusal": wrapped(vim.fault.InvalidLogin(msg="no")),
+            "an ESXi license without backups": vim.fault.RestrictedVersion(msg="Current license prohibits it."),
+            "a wrapped license refusal": wrapped(vim.fault.RestrictedVersion(msg="Current license prohibits it.")),
         }
         for label, exc in refused.items():
             with self.subTest(label):
@@ -259,6 +261,7 @@ class RefusedFailureTests(unittest.TestCase):
             "an unreachable Hyper-V host": HyperVUnreachableError("hv-01", [5985]),
             "another PVE error": PveApiError("GET /nodes: busy", status=500, path="/nodes"),
             "a vCenter fault that may pass": vim.fault.NotAuthenticated(msg="session expired"),
+            "a missing permission": vim.fault.NoPermission(msg="no permission"),
         }.items():
             with self.subTest(label):
                 self.assertFalse(backup_retries.refused_failure(exc))
@@ -299,6 +302,7 @@ class RefusedFailureTests(unittest.TestCase):
         [(args, kwargs)] = sent
         self.assertEqual(args[0], "job.failed")
         self.assertIn("db-01: failed, not retried - " + refusal, args[2])
+        self.assertIn("the license of the ESXi host does not allow backups", args[2])
         self.assertIn("Fix the cause, then run the job again", args[2])
         self.assertNotIn("more time(s)", args[2])
         self.assertTrue(kwargs["details"]["vms"][0]["not_retried"])

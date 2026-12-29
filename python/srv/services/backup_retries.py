@@ -18,7 +18,7 @@ from python.srv.core.mongo_db_wrapper import (
     update_job,
 )
 from python.srv.core.task_catalog import created_and_id
-from python.srv.core.utils import utc_now
+from python.srv.core.utils import REFUSED_BY_LICENSE, cause_named, utc_now
 
 LOGGER = logging.getLogger(__name__)
 
@@ -60,15 +60,9 @@ def retry_view(job: dict[str, Any]) -> dict[str, int]:
 
 
 def refused_failure(exc: BaseException) -> bool:
-    """Whether a backup failed on something a retry cannot fix: the hypervisor refused the sign-in (ABR-705)."""
-    seen: set[int] = set()
-    item: BaseException | None = exc
-    while item is not None and id(item) not in seen:
-        seen.add(id(item))
-        if {cls.__name__.rsplit(".", 1)[-1] for cls in type(item).__mro__} & _REFUSED_SIGN_IN:
-            return True
-        item = item.__cause__ or item.__context__
-    return False
+    """Whether a backup failed on something a retry cannot fix: the hypervisor refused the sign-in (ABR-705), or its
+    license does not allow backups."""
+    return cause_named(exc, _REFUSED_SIGN_IN | REFUSED_BY_LICENSE) is not None
 
 
 def not_retried(task: dict[str, Any]) -> bool:

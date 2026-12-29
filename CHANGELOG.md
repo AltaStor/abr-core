@@ -72,6 +72,9 @@ All notable changes to this project are documented in this file.
   updates and inventory scans, and for an ESXi host.
 - vSphere: a backup that lost its connection to vCenter while the snapshot was created forgot that snapshot, so it could
   stay on the VM. The backup now removes it, or the next backup of the VM does.
+- vSphere: a backup from an ESXi host whose license does not allow backups, such as the free one, fails at once and is
+  not retried: every attempt failed in the same way. The session and the notification say that the license of the host
+  is the cause. They showed the raw fault `vim.fault.RestrictedVersion`.
 - Hyper-V: a backup whose VM is removed from the host right after its checkpoint was taken fails with "Virtual machine
   ... is not on any node of ..." and no longer with "has no disk this backup can read (pass-through physical disk)". A
   drive without a disk file is skipped as "the drive has no disk file", not as a pass-through disk.

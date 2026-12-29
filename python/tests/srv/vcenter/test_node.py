@@ -498,6 +498,15 @@ class VCenterNodeWaitForTaskTests(unittest.TestCase):
 
         self.assertEqual(str(ctx.exception), "vCenter task failed: Nice readable message")
 
+    def test_a_task_the_license_refuses_keeps_the_fault_as_the_cause(self) -> None:
+        for fault, kept in ((vim.fault.RestrictedVersion(msg="Current license prohibits it."), True), (vim.fault.InvalidState(msg="Busy."), False)):
+            with self.subTest(type(fault).__name__):
+                task = types.SimpleNamespace(info=types.SimpleNamespace(state=vim.TaskInfo.State.error, error=fault))
+                with self.assertRaises(RuntimeError) as raised:
+                    VCenterNode("vc.local", "u", "p")._wait_for_task(task)
+                self.assertEqual(str(raised.exception), f"vCenter task failed: {fault.msg}")
+                self.assertIs(raised.exception.__cause__, fault if kept else None)
+
     def test_wait_for_task_falls_back_to_fault_msg_instead_of_raw_repr(self) -> None:
         # Mirrors vim.fault.HostNotConnected raised when a VM's ESXi host has
         # dropped its connection to vCenter: no localizedMessage, only msg.

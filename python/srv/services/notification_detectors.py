@@ -164,7 +164,8 @@ def _backup_finished(task: dict[str, Any]) -> None:
         lines += [
             "",
             "A VM marked \"not retried\" failed before its backup started on something another attempt cannot fix "
-            "(the hypervisor refused the sign-in, or the repository refuses writes). Fix the cause, then run the job again.",
+            "(the hypervisor refused the sign-in, the license of the ESXi host does not allow backups, or the repository "
+            "refuses writes). Fix the cause, then run the job again.",
         ]
     lines += ["", f"Job ID: {job.get('id')}, run ID: {run_id}. Session logs: abr session list --job \"{name}\""]
     notify(

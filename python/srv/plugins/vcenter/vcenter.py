@@ -943,7 +943,11 @@ class VCenterNode(Hypervisor):
         if stopped is not None:
             raise stopped
 
-        raise RuntimeError(f"vCenter task failed: {_fault_message(task.info.error)}")
+        error = task.info.error
+        failure = RuntimeError(f"vCenter task failed: {_fault_message(error)}")
+        if isinstance(error, vim.fault.RestrictedVersion):
+            raise failure from error
+        raise failure
 
     @staticmethod
     def _cancel_task(task: Any) -> None:
