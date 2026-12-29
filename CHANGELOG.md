@@ -54,6 +54,10 @@ All notable changes to this project are documented in this file.
   adds the indexes this needs, which takes about 3 seconds with 100,000 sessions. While the database does not answer,
   the session list shows the sessions in memory. [doc/TaskProcessing.md](doc/TaskProcessing.md#what-stays-in-memory)
   describes it.
+- File-level restore keeps up to 256 decoded blocks of a disk in place of 64 (`ALTASTOR_FLR_CACHE_CHUNKS`), still at
+  most 256 MiB. A disk with NTFS can have many small blocks, and a session read the same ones from the repository again
+  and again: 101 MiB in place of 407 in a test with small files and one of 250 MiB. Such a session takes more memory
+  than before, up to what one with large files took already.
 
 ### Fixed
 

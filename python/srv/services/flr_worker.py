@@ -76,7 +76,7 @@ class WorkerSettings:
     cache_dir: str = "/var/cache/altastor-backup/flr"
     memsize_mib: int = 512
     cache_size: str = "256M"
-    cache_chunks: int = 64
+    cache_chunks: int = 256
     open_seconds: int = 300
     kvm: str = "auto"
 

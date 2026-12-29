@@ -62,7 +62,7 @@ Settings in `defaults.env`:
 | `ALTASTOR_FLR_DOWNLOAD_LINK_SECONDS` | 300 | How long a download link can be used |
 | `ALTASTOR_FLR_OPEN_SECONDS` | 300 | How long opening may take |
 | `ALTASTOR_FLR_GUESTFS_MEMORY_MIB` | 512 | The appliance's memory |
-| `ALTASTOR_FLR_CACHE_SIZE`, `ALTASTOR_FLR_CACHE_CHUNKS` | 256M, 64 | Decoded chunks each session keeps |
+| `ALTASTOR_FLR_CACHE_SIZE`, `ALTASTOR_FLR_CACHE_CHUNKS` | 256M, 256 | Decoded chunks each session keeps, at most this size and this many |
 | `ALTASTOR_FLR_DIR`, `ALTASTOR_FLR_GUESTFS_CACHE_DIR` | | The sessions' folders and the appliance cache |
 
 When the server stops, its sessions end. At the next start, sessions left open are marked ended and their workers'
