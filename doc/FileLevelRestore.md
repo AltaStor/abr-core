@@ -99,6 +99,9 @@ and below `volumes/LABEL/` for a volume that has neither. No path leads out of t
 whatever mount points, labels and file names the machine has: each dot of a part `.` or `..`, also between
 backslashes, becomes `_`, and so does a slash or backslash at the start or the colon of a drive letter there.
 `/../etc/x` is `__/etc/x` in the archive. The targets of symbolic links stay as the guest has them.
+A link in the place of files of another selected volume is left out of a tar.gz, and the session log lists it. A
+volume mounted at `/var/run/disk`, with `/var/run` a link to `/run`, gets a folder `var/run/disk` in the archive; and a
+link that the root volume holds below `/srv`, where another volume is mounted, does not replace a file of that volume.
 
 Both formats compress at the fastest level, so that compressing does not hold the download back; `compression: store`
 makes a zip without compression. A tar.gz is sent as `application/gzip` and without a `Content-Encoding`, so a client

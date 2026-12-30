@@ -72,6 +72,11 @@ All notable changes to this project are documented in this file.
   `../../etc/cron.d/job`, when the backed-up machine had a mount point, a volume label or a file name made for that. The
   parts `.` and `..`, also between backslashes, and a leading slash, backslash or drive letter's colon become `_` now.
   Other paths stay as they were.
+- A tar.gz of a file-level restore held the files of a volume mounted below a symbolic link, such as `/var/run/disk`
+  with `/var/run` a link to `/run`, under the link itself: GNU tar did not unpack them, and other programs could write
+  them where the link points. Such a link is left out now and listed in the session log, and so is a link of the root
+  volume that a volume mounted over its folder hides. Files hidden that way no longer replace the visible ones in the
+  archive of a machine with ten volumes or more.
 - The shares broker, which runs as root, accepted a folder whose name held a line break, and what followed it became a
   setting of the share in the Samba configuration, so a process of the server's account could change what Samba does
   as root. The broker now refuses a folder with a control character or line separator in its path, or with a space or

@@ -142,6 +142,10 @@ def join(base: str, name: str) -> str:
     return base.rstrip("/") + "/" + name if base not in ("", "/") else ("/" + name if base == "/" else name)
 
 
+def parents(name: str) -> set[str]:
+    return {name[:at] for at, sign in enumerate(name) if sign == "/" and at}
+
+
 def safe_name(name: str) -> str:
     return LEADS_OUT.sub(lambda found: "_" * len(found[0]), name)
 
@@ -346,7 +350,19 @@ class TarWriter:
 
     format = "tar.gz"
 
-    def __init__(self, out: Output) -> None:
+    def __init__(self, out: Output, items: list[Item]) -> None:
+        self.system = ""
+        self.depth = 0
+        self.depth_at: dict[tuple[str, str], int] = {}
+        self.depth_from: dict[str, int] = {}
+        for item in items:
+            place, depth = item.archive_name, len(item.volume.archive_root)
+            at = (item.volume.os, place)
+            self.depth_at[at] = max(depth, self.depth_at.get(at, 0))
+            for path in (place, *parents(place)):
+                self.depth_from[path] = max(depth, self.depth_from.get(path, 0))
+        self.targets: dict[str, str] = {}
+        self.links: set[str] = set()
         self.gzip = GzipOutput(out)
         self.tar = tarfile.open(
             fileobj=self.gzip, mode="w|", format=tarfile.PAX_FORMAT, encoding="utf-8", errors="surrogateescape",
@@ -354,12 +370,38 @@ class TarWriter:
         )
         self.tar.copybufsize = READ_BLOCK
 
+    def begin(self, item: Item) -> None:
+        self.system = item.volume.os
+        self.depth = len(item.volume.archive_root)
+        self.targets = {}
+
     def add(self, info: tarfile.TarInfo, data: Any) -> str | None:
         """Writes a member; answers why it was left out, or None."""
+        if info.islnk() and info.linkname in self.targets and info.linkname not in self.links:
+            info.type, info.linkname = tarfile.SYMTYPE, self.targets[info.linkname]
+        is_link = info.issym() or (info.islnk() and info.linkname in self.targets)
+        if is_link:
+            self.targets[info.name] = info.linkname if info.issym() else self.targets[info.linkname]
+            if self.volume_mounted_at(info.name):
+                return "a symbolic link in the place of files of another volume"
+        if self.links and self.goes_through_link(info):
+            return "its path in the archive leads through a symbolic link"
+        if is_link:
+            self.links.add(info.name)
         if info.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.CONTTYPE):
             info.size = 0
         self.tar.addfile(info, data)
         return None
+
+    def volume_mounted_at(self, name: str) -> bool:
+        depths = [self.depth_at.get((self.system, path), 0) for path in parents(name)]
+        return max([self.depth_from.get(name, 0), *depths]) > self.depth
+
+    def goes_through_link(self, info: tarfile.TarInfo) -> bool:
+        paths = {info.name, *parents(info.name)}
+        if info.islnk():
+            paths |= parents(info.linkname) | ({info.linkname} - self.targets.keys())
+        return not paths.isdisjoint(self.links)
 
     def close(self) -> None:
         self.tar.close()
@@ -389,6 +431,9 @@ class ZipWriter:
         self.method = method
         self.zip = zipfile.ZipFile(out, "w", compression=method, compresslevel=COMPRESS_LEVEL if method else None,
                                    allowZip64=True)
+
+    def begin(self, item: Item) -> None:
+        pass
 
     def _info(self, name: str, info: tarfile.TarInfo, kind_bits: int) -> zipfile.ZipInfo:
         entry = zipfile.ZipInfo(zip_name(name), zip_time(info.mtime))
@@ -1403,10 +1448,13 @@ class Session:
                 tally.count(info)
             return
         with self.transfer(lambda target: self.g.download(where, target)) as (pipe, failure):
-            writer.add(info, pipe)
+            reason = writer.add(info, pipe)
         if failure:
             raise guest_error(failure[0], name)
-        tally.count(info)
+        if reason:
+            tally.skip(name, reason)
+        else:
+            tally.count(info)
 
     def add_tree(self, writer: Any, tally: ArchiveTally, item: Item) -> None:
         """A selected folder: libguestfs's tar_out streams it, and its members go to the archive under the
@@ -1480,10 +1528,14 @@ class Session:
             )
             if running:
                 running.output = output
-            writer: Any = TarWriter(output) if archive_format == TarWriter.format else ZipWriter(output, compression)
+            writer: Any = (
+                TarWriter(output, items) if archive_format == TarWriter.format
+                else ZipWriter(output, compression)
+            )
             tally = ArchiveTally()
-            for item in items:
+            for item in sorted(items, key=lambda entry: len(entry.volume.archive_root)):
                 self.check_cancel()
+                writer.begin(item)
                 if item.is_folder:
                     self.add_tree(writer, tally, item)
                 else:
