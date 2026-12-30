@@ -699,7 +699,6 @@ def _copy_once(
         _resolve_encryption_settings,
         _resolve_tool_timeout_seconds,
         chain_layout,
-        disk_entry_timeout_seconds,
     )
     from python.srv.services.engine import object_lock
 
@@ -834,7 +833,7 @@ def _copy_once(
                     source_encryption_key=source_key,
                     retention_days=retention_days,
                     retention_till=retention_till,
-                    timeout=disk_entry_timeout_seconds(timeout_seconds, merge["template"]),
+                    stall_seconds=timeout_seconds,
                     on_progress=_on_progress,
                     should_cancel=lambda: cancel_requested(task_id) or _window_closed(job),
                 )

@@ -457,7 +457,6 @@ def run_synthetic_full(
         _resolve_encryption_settings,
         _resolve_tool_timeout_seconds,
         chain_layout,
-        disk_entry_timeout_seconds,
     )
     from python.srv.services.backup_copy import synthetic_copy_source
     from python.srv.services.engine import object_lock
@@ -624,7 +623,7 @@ def run_synthetic_full(
                     source_encryption_key=encryption_key,
                     retention_days=retention_days,
                     retention_till=retention_till,
-                    timeout=disk_entry_timeout_seconds(timeout_seconds, template),
+                    stall_seconds=timeout_seconds,
                     on_progress=_on_progress,
                     should_cancel=lambda: cancel_requested(task_id),
                 )

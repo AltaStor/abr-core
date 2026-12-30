@@ -785,7 +785,7 @@ def copy_disk_tool_chain(
     source_encryption_key: str = "",
     retention_days: int | None = None,
     retention_till: str | None = None,
-    timeout: int | None = None,
+    stall_seconds: int | None = None,
     on_progress: Callable[[int, int], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
@@ -822,7 +822,7 @@ def copy_disk_tool_chain(
 
     completed = run_disk_tool(
         command,
-        timeout=timeout,
+        stall_seconds=stall_seconds,
         on_progress=on_progress,
         progress_poll_seconds=VERIFY_PROGRESS_POLL_SECONDS if on_progress else None,
         should_cancel=should_cancel,
@@ -1467,13 +1467,20 @@ def without_progress_lines(text: Any) -> str:
     return "\n".join(line for line in str(text or "").splitlines() if line.strip() and not _PROGRESS_ONLY_LINE.match(line)).strip()
 
 
-def timed_out_message(timeout: Any, output: Any) -> str:
+def _with_progress_and_detail(message: str, output: Any) -> str:
     progress = [match.group(1) for match in (_PROGRESS_ONLY_LINE.match(line) for line in str(output or "").splitlines()) if match]
     detail = without_progress_lines(output)
-    message = f"backup tool timed out after {timeout}s"
     if progress:
         message += f" with the disk {progress[-1]}% done"
     return message + (f": {detail}" if detail else "")
+
+
+def timed_out_message(timeout: Any, output: Any) -> str:
+    return _with_progress_and_detail(f"backup tool timed out after {timeout}s", output)
+
+
+def stalled_message(idle_seconds: float, output: Any) -> str:
+    return _with_progress_and_detail(f"backup tool was stopped after moving no data for {int(idle_seconds)}s", output)
 
 
 def disk_tool_failure_text(returncode: int, stderr: Any, stdout: Any) -> str:
@@ -2045,6 +2052,7 @@ def run_disk_tool(
     quiet_failure: bool | Callable[[str], bool] = False,
     input_text: str | None = None,
     max_capture_bytes: int | None = None,
+    stall_seconds: float | None = None,
 ) -> CompletedProcess:
     """Run abr-vmdk-tool; args start with the subcommand, e.g. ["list", ...]."""
     resolved_tool_path = (tool_path or default_disk_tool_path()).expanduser()
@@ -2064,6 +2072,8 @@ def run_disk_tool(
             progress_options["should_cancel"] = should_cancel
         if max_capture_bytes is not None:
             progress_options["max_capture_bytes"] = max_capture_bytes
+        if stall_seconds is not None:
+            progress_options["stall_seconds"] = stall_seconds
         completed = run_disk_tool_process(
             run_capped,
             [str(resolved_tool_path), *args],
@@ -2078,6 +2088,9 @@ def run_disk_tool(
         stderr = (exc.stderr or exc.output or "").strip() if isinstance(exc.stderr, str) else ""
         logger.warning("Storage operation %s timed out after %ss", operation, timeout)
         raise StorageToolError(timed_out_message(timeout, stderr)) from exc
+    except DataPathStalled as exc:
+        logger.warning("Storage operation %s moved no data for %ds and was stopped", operation, int(exc.idle_seconds))
+        raise StorageToolError(stalled_message(exc.idle_seconds, f"{exc.stdout}\n{exc.stderr}")) from exc
 
     elapsed = time.monotonic() - started
     if completed.returncode != 0:

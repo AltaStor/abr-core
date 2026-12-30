@@ -116,6 +116,9 @@ All notable changes to this project are documented in this file.
 - Hyper-V: the update of a replica held its session until someone stopped it when the disk tool on the host hung. It now
   ends like a backup, when the tool reports no progress for the same time, names the disk and the repository, and the
   replica stays at the restore point it was at.
+- A synthetic full or a backup copy of a disk to or from a slow repository was stopped after the time the whole disk
+  takes at 10 MB/s, although its data was still moving. It is now stopped only when no data moves for
+  `BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS` (15 minutes).
 - `abr repo add` and `repo edit` with `--create-bucket` say when the access key may not create the bucket and give the
   storage's reason, such as "not entitled" of Backblaze B2. They said that the bucket does not exist and advised to pass
   `--create-bucket`, which was passed.

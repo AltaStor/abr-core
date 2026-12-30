@@ -11,35 +11,13 @@ from unittest.mock import patch
 
 from python.srv.core import storage_tool
 from python.srv.core.mongo_db_wrapper import BACKUPS
-from python.srv.core.storage_tool import StorageToolError, timed_out_message
-from python.srv.plugins.vcenter.vcenter_backup import (
-    _disk_timeout_seconds,
-    disk_entry_timeout_seconds,
-)
+from python.srv.core.storage_tool import StorageToolError, stalled_message, timed_out_message
+from python.srv.core.subprocess_util import DataPathStalled
 from python.srv.services import backup_copy, synthetic_full
 from python.tests.srv.backup.test_synthetic_full import SyntheticFullRunTests
 from python.tests.srv.jobs.test_backup_copy_texts import _CopyRun
 
 PROGRESS = "\n".join(f"{percent}%" for percent in range(29))
-
-
-class DiskTimeoutTests(unittest.TestCase):
-    def test_the_configured_timeout_is_a_floor_scaled_by_the_disk_capacity(self) -> None:
-        scaled = disk_entry_timeout_seconds(60, {"capacity_gb": 100})
-
-        self.assertEqual(scaled, _disk_timeout_seconds(60, 100))
-        self.assertGreater(scaled, 100 * 1024 // 20)
-
-    def test_capacity_in_bytes_counts_when_gigabytes_are_missing(self) -> None:
-        self.assertEqual(disk_entry_timeout_seconds(60, {"capacity_bytes": 100 * 1024**3}), _disk_timeout_seconds(60, 100))
-
-    def test_an_unknown_size_keeps_the_configured_timeout(self) -> None:
-        for disk in ({}, {"capacity_gb": None, "capacity_bytes": None}, {"capacity_gb": ""}, {"capacity_bytes": "x"}, {"capacity_gb": 0}):
-            with self.subTest(disk):
-                self.assertEqual(disk_entry_timeout_seconds(60, disk), 60)
-
-    def test_a_large_configured_timeout_is_kept_for_a_small_disk(self) -> None:
-        self.assertEqual(disk_entry_timeout_seconds(86400, {"capacity_gb": 1}), 86400)
 
 
 class TimedOutMessageTests(unittest.TestCase):
@@ -65,8 +43,28 @@ class TimedOutMessageTests(unittest.TestCase):
         self.assertEqual(str(caught.exception), "backup tool timed out after 60s with the disk 28% done")
 
 
+class StalledMessageTests(unittest.TestCase):
+    def test_progress_lines_become_how_far_the_disk_got(self) -> None:
+        self.assertEqual(
+            stalled_message(900.4, PROGRESS), "backup tool was stopped after moving no data for 900s with the disk 28% done"
+        )
+
+    def test_run_disk_tool_reports_a_stall_that_way(self) -> None:
+        tool = Path(self.enterContext(tempfile.TemporaryDirectory())) / "abr-vmdk-tool"
+        tool.write_text("")
+        stalled = DataPathStalled(900, stdout=PROGRESS, stderr="reading the chain")
+        with patch.object(storage_tool, "run_disk_tool_process", side_effect=stalled) as run, self.assertLogs(storage_tool.logger, "WARNING"), self.assertRaises(StorageToolError) as caught:
+            storage_tool.run_disk_tool(["copy"], tool_path=tool, stall_seconds=900)
+
+        self.assertEqual(run.call_args.kwargs["stall_seconds"], 900)
+        self.assertEqual(
+            str(caught.exception),
+            "backup tool was stopped after moving no data for 900s with the disk 28% done: reading the chain",
+        )
+
+
 class SyntheticMergeTimeoutTests(SyntheticFullRunTests):
-    def _merge_timeout(self, **disk) -> int:
+    def _merge_limits(self, **disk) -> dict:
         for point in BACKUPS.values():
             for entry in point["artifact"]["disks"]:
                 entry.update(disk)
@@ -74,17 +72,17 @@ class SyntheticMergeTimeoutTests(SyntheticFullRunTests):
         task["parameters"]["tool_timeout_seconds"] = 60
         with patch.object(synthetic_full, "copy_disk_tool_chain", return_value={"raw_data_size": 1024, "stored_data_size": 512}) as copy_mock:
             synthetic_full.run_synthetic_full(task, progress_callback=lambda update: None)
-        return copy_mock.call_args.kwargs["timeout"]
+        return copy_mock.call_args.kwargs
 
-    def test_a_merge_gets_the_timeout_a_backup_of_the_disk_gets(self) -> None:
-        self.assertEqual(self._merge_timeout(capacity_gb=100), _disk_timeout_seconds(60, 100))
+    def test_a_merge_may_take_any_time_while_data_moves(self) -> None:
+        limits = self._merge_limits(capacity_gb=100)
 
-    def test_a_merge_of_a_disk_of_unknown_size_keeps_the_configured_timeout(self) -> None:
-        self.assertEqual(self._merge_timeout(), 60)
+        self.assertEqual(limits["stall_seconds"], 60)
+        self.assertNotIn("timeout", limits)
 
 
 class CopyDiskTimeoutTests(_CopyRun):
-    def _copy_timeout(self, **disk) -> int:
+    def _copy_limits(self, **disk) -> dict:
         task = self.start()
         for point in BACKUPS.values():
             for entry in point["artifact"]["disks"]:
@@ -96,18 +94,18 @@ class CopyDiskTimeoutTests(_CopyRun):
             self.assertRaises(backup_copy.BackupCopyError),
         ):
             backup_copy.run_backup_copy(task)
-        return copy_mock.call_args.kwargs["timeout"]
+        return copy_mock.call_args.kwargs
 
-    def test_a_copy_gets_the_timeout_a_backup_of_the_disk_gets(self) -> None:
-        self.assertEqual(self._copy_timeout(capacity_gb=100), _disk_timeout_seconds(60, 100))
+    def test_a_copy_may_take_any_time_while_data_moves(self) -> None:
+        limits = self._copy_limits(capacity_gb=100)
 
-    def test_a_copy_of_a_disk_of_unknown_size_keeps_the_configured_timeout(self) -> None:
-        self.assertEqual(self._copy_timeout(), 60)
+        self.assertEqual(limits["stall_seconds"], 60)
+        self.assertNotIn("timeout", limits)
 
 
 def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: str | None) -> unittest.TestSuite:
     suite = unittest.TestSuite()
-    for case in (DiskTimeoutTests, TimedOutMessageTests, SyntheticMergeTimeoutTests, CopyDiskTimeoutTests):
+    for case in (TimedOutMessageTests, StalledMessageTests, SyntheticMergeTimeoutTests, CopyDiskTimeoutTests):
         suite.addTests(case(name) for name in vars(case) if name.startswith("test"))
     return suite
 

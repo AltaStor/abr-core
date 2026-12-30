@@ -115,6 +115,11 @@ class _StallWatch:
         self.network_mark = carried
         return True
 
+    def progressed(self) -> None:
+        """The process said that it got further, which counts as data moved where the kernel does not tell."""
+        self.active_at = time.monotonic()
+        self.notices = 0
+
     def check(self) -> None:
         now = time.monotonic()
         counter = _process_io_bytes(self.pid)
@@ -294,6 +299,8 @@ def _wait_with_progress(
                     block_index = int(match.group(2)) if match.group(2) is not None else 0
                     if (percent, block_index) != last_reported:
                         last_reported = (percent, block_index)
+                        if stall_watch is not None:
+                            stall_watch.progressed()
                         try:
                             on_progress(percent, block_index)
                         except Exception:

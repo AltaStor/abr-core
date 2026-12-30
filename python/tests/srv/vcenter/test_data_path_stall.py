@@ -55,6 +55,19 @@ class StallWatchTests(unittest.TestCase):
 
         self.assertEqual(completed.returncode, 0)
 
+    def test_a_mover_that_only_reports_percentages_is_moving(self) -> None:
+        percents = "import time\nfor done in range(25):\n    print(f'{done}%', flush=True); time.sleep(0.1)\n"
+
+        completed = run_capped(
+            [sys.executable, "-c", percents],
+            stall_seconds=1.0,
+            on_progress=lambda _percent, _block: None,
+            progress_poll_seconds=0.1,
+            nice=False,
+        )
+
+        self.assertEqual(completed.returncode, 0)
+
     def test_without_a_stall_limit_a_quiet_process_is_left_alone(self) -> None:
         completed = run_capped([sys.executable, "-c", "import time; time.sleep(1.5)"], nice=False)
 
