@@ -73,10 +73,13 @@ class WebUiHostingTests(unittest.TestCase):
                 asset_response = client.get("/assets/app.js")
                 self.assertEqual(asset_response.status_code, 200)
                 self.assertIn("console.log('ui')", asset_response.text)
+                self.assertIn("immutable", asset_response.headers["cache-control"])
 
                 file_response = client.get("/robots.txt")
                 self.assertEqual(file_response.status_code, 200)
                 self.assertIn("User-agent: *", file_response.text)
+                self.assertNotIn("cache-control", file_response.headers)
+                self.assertNotIn("cache-control", response.headers)
 
                 fallback_response = client.get("/reporting", headers={"accept": "text/html"})
                 self.assertEqual(fallback_response.status_code, 200)

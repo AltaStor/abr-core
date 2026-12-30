@@ -68,6 +68,11 @@ All notable changes to this project are documented in this file.
   and no longer "ActiveFull (FirstRun)". The API, the manifests and `abr job start` keep the names.
 - Messages, e-mails, the help and the documentation call the host of the server "backup server" instead of "appliance",
   which only an installation from the appliance image is. The codes of the API keep their names.
+- The server compresses the scripts and styles of the web console and the JSON answers of the API with gzip for clients
+  that accept it, and lets browsers keep the console's files under `/assets`, whose names change with their content. The
+  first visit loads 0.4 MB instead of 1.8 MB, and later ones only `index.html` and answers of the API. Downloads are
+  sent as they are stored. `index.html` and the API are still not to be kept (`no-store`). The new setting
+  `ABR_WEB_ASSETS_CACHE_CONTROL` holds the header for `/assets`; empty, it is `no-store` there too.
 
 ### Fixed
 

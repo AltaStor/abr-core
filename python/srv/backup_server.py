@@ -64,6 +64,7 @@ from .api import sessions as sessions_api
 from .api import system as system_api
 from .api import users as users_api
 from .api.auth_guard import SessionUseMiddleware
+from .api.compression import CompressionMiddleware
 from .api.dashboard import router as dashboard_router
 from .api.docs import configure_docs
 from .api.request_limit import RequestLimitMiddleware
@@ -197,6 +198,12 @@ def _resolve_web_file(web_root: Path, path: str) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def _web_file_headers(assets_dir: Path, file: Path) -> dict[str, str]:
+    """The build puts the hash of its content into the name of a file under assets, so a browser may keep it for good."""
+    cache_control = os.environ.get("ABR_WEB_ASSETS_CACHE_CONTROL", "").strip()
+    return {"Cache-Control": cache_control} if cache_control and file.is_relative_to(assets_dir) else {}
+
+
 def configure_web_ui(app: FastAPI, web_root: Path | None = None) -> None:
     resolved_web_root = (
         web_root.resolve() if web_root is not None else resolve_web_root()
@@ -226,8 +233,8 @@ def configure_web_ui(app: FastAPI, web_root: Path | None = None) -> None:
         ):
             requested_file = _resolve_web_file(resolved_web_root, request.url.path)
             if requested_file is not None:
-                return FileResponse(requested_file)
-            
+                return FileResponse(requested_file, headers=_web_file_headers(assets_dir, requested_file))
+
             if request.method == "HEAD" or _wants_html_response(request):
                 return FileResponse(index_file)
             
@@ -683,6 +690,7 @@ async def security_headers_middleware(request: Request, call_next):
 
 
 app.add_middleware(SessionUseMiddleware)
+app.add_middleware(CompressionMiddleware)
 # The last one added is the outermost, which this one has to be.
 app.add_middleware(restore_files_api.CutTransferMiddleware)
 
