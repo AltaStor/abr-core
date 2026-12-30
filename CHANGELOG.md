@@ -18,6 +18,9 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Adding an SMB share that the server mounts itself searches it for existing backups once instead of twice, each time for
+  up to 10 minutes, so a share with many other files is added sooner. When the search is cut short or fails, the warning
+  says to register the backups with `abr repo rebuild`.
 - S3 repositories sign in with their access key and secret key only. `abr repo add` requires both, the option
   `--profile` is gone from `repo add` and `repo edit`, and the API refuses `profile`. The sign-in without any key, which
   took what the server's host had (environment variables, the default AWS profile or an EC2 role), is gone too. Neither

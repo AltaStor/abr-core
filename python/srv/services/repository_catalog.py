@@ -422,18 +422,21 @@ def look_before_adding(repository: dict[str, Any], *, force: bool) -> tuple[dict
     try:
         found = inspect_location(repository)
     except StorageToolError as exc:
-        return None, [f"What the location already holds could not be read: {exc}"]
+        return None, [f"What the location already holds could not be read: {exc}. {_rebuild_advice(repository)}"]
     refuse_a_repository_in_use(found, force=force)
     warnings = []
     if found and found.get("unlisted"):
-        warnings.append(f"The sessions at the location could not be listed: {found['unlisted']}")
+        warnings.append(
+            f"The sessions at the location could not be listed: {found['unlisted']}. {_rebuild_advice(repository)}"
+        )
     return found, warnings
 
 
-def id_to_adopt(repository: dict[str, Any], *, force: bool) -> str | None:
-    """The repository ID a location was written under, when the new record should take it."""
-    found, _warnings = look_before_adding(repository, force=force)
-    return adoptable_repository_id(found) if found else None
+def _rebuild_advice(repository: dict[str, Any]) -> str:
+    return (
+        "The repository is added; if the location holds backups, register them with: "
+        f'abr repo rebuild --name "{repository.get("name")}" --dry-run'
+    )
 
 
 def mark_repository(repository: dict[str, Any]) -> list[str]:
