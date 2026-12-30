@@ -237,6 +237,7 @@ class InventoryDiscoveryAndJobStartEngineTests(unittest.TestCase):
         self.assertEqual(first_run["items"][0]["resolved_backup_type"], "ActiveFull")
         self.assertEqual(first_run["items"][0]["resolved_backup_reason"], "FirstRun")
 
+        TASKS[first_run["items"][0]["id"]]["status"] = "completed"
         BACKUPS["rp-1"] = point_records.normalize_backup_point(
             {
                 "id": "rp-1",
@@ -258,6 +259,7 @@ class InventoryDiscoveryAndJobStartEngineTests(unittest.TestCase):
         self.assertEqual(second_run["items"][0]["resolved_backup_type"], "Incremental")
         self.assertEqual(second_run["items"][0]["resolved_backup_reason"], "StandardIncremental")
 
+        TASKS[second_run["items"][0]["id"]]["status"] = "completed"
         forced_run = job_start.start_job_record(str(job["id"]), force_full=True)
         self.assertEqual(forced_run["items"][0]["resolved_backup_type"], "ActiveFull")
         self.assertEqual(forced_run["items"][0]["resolved_backup_reason"], "ForceFull")

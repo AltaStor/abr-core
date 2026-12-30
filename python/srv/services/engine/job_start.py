@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
@@ -44,6 +45,9 @@ from python.srv.services.engine import (
 from python.srv.services.inventory_management import inventory_type_from_record
 
 LOGGER = logging.getLogger(__name__)
+
+_START_LOCKS_GUARD = threading.Lock()
+_START_LOCKS: dict[str, threading.Lock] = {}
 
 
 def resolve_job_execution(
@@ -413,6 +417,23 @@ def _job_vm_current_names(job: dict[str, Any]) -> list[str]:
     return names
 
 
+def _start_lock(job_id: str) -> threading.Lock:
+    with _START_LOCKS_GUARD:
+        return _START_LOCKS.setdefault(job_id, threading.Lock())
+
+
+def _ensure_not_running(job: dict[str, Any], kind: str) -> None:
+    active = session_records._active_sessions_for_job(str(job["id"]))
+    common._ensure(
+        not active,
+        409,
+        "job_already_running",
+        f"{kind} job {job.get('name')} already has a session queued or running (session "
+        f"{active[0]['id'] if active else ''}); start it again once that ends",
+        session_id=active[0]["id"] if active else None,
+    )
+
+
 def start_job_record(
     job_id: str,
     *,
@@ -420,7 +441,23 @@ def start_job_record(
     force_synthetic: bool = False,
     target_repository_id: str | None = None,
 ) -> dict[str, Any]:
-    job = job_records.resolve_job(record_id=job_id)
+    # Two starts at the same moment would both find the job idle
+    with _start_lock(str(job_records.resolve_job(record_id=job_id)["id"])):
+        return _start_job(
+            job_records.resolve_job(record_id=job_id),
+            force_full=force_full,
+            force_synthetic=force_synthetic,
+            target_repository_id=target_repository_id,
+        )
+
+
+def _start_job(
+    job: dict[str, Any],
+    *,
+    force_full: bool,
+    force_synthetic: bool,
+    target_repository_id: str | None,
+) -> dict[str, Any]:
     common._ensure(
         not (force_full and force_synthetic),
         422,
@@ -459,14 +496,7 @@ def start_job_record(
             f"{job.get('name')} is a replication job: it keeps no backups of its own, so there is no active or synthetic "
             "full to start; abr job start runs it without options",
         )
-        active = session_records._active_sessions_for_job(str(job["id"]))
-        common._ensure(
-            not active,
-            409,
-            "job_already_running",
-            f"Replication job {job.get('name')} is already running (session {active[0]['id'] if active else ''})",
-            session_id=active[0]["id"] if active else None,
-        )
+        _ensure_not_running(job, "Replication")
     if job["job_type"] == config_backups.JOB_TYPE:
         common._ensure(
             not (force_full or force_synthetic or target_repository_id),
@@ -475,14 +505,7 @@ def start_job_record(
             f"{job.get('name')} is a config-backup job: it exports the catalog, so there is no active or synthetic "
             "full to start; abr job start runs it without options",
         )
-        active = session_records._active_sessions_for_job(str(job["id"]))
-        common._ensure(
-            not active,
-            409,
-            "job_already_running",
-            f"Config-backup job {job.get('name')} is already running (session {active[0]['id'] if active else ''})",
-            session_id=active[0]["id"] if active else None,
-        )
+        _ensure_not_running(job, "Config-backup")
     if job["job_type"] == inventory_backup_settings.JOB_TYPE:
         common._ensure(
             not (force_full or force_synthetic or target_repository_id),
@@ -491,26 +514,13 @@ def start_job_record(
             f"{job.get('name')} is an inventory-backup job: it saves the configuration of an inventory, so there is no "
             "active or synthetic full to start; abr job start runs it without options",
         )
-        active = session_records._active_sessions_for_job(str(job["id"]))
-        common._ensure(
-            not active,
-            409,
-            "job_already_running",
-            f"Inventory-backup job {job.get('name')} is already running (session {active[0]['id'] if active else ''})",
-            session_id=active[0]["id"] if active else None,
-        )
+        _ensure_not_running(job, "Inventory-backup")
+    if job["job_type"] == "backup":
+        _ensure_not_running(job, "Backup")
     if force_synthetic and job["job_type"] not in ("backup-copy", replication_settings.REPLICATION_JOB_TYPE):
         _ensure_chain_can_be_merged(job)
     if job["job_type"] == "backup-copy":
-        active = session_records._active_sessions_for_job(str(job["id"]))
-        common._ensure(
-            not active,
-            409,
-            "job_already_running",
-            f"Backup copy job {job.get('name')} already has a session queued or running (session "
-            f"{active[0]['id'] if active else ''}); start it again once that ends",
-            session_id=active[0]["id"] if active else None,
-        )
+        _ensure_not_running(job, "Backup copy")
         missing = missing_copy_sources(job)
         common._ensure(
             not has_no_source_left(job, missing),

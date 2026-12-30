@@ -150,6 +150,9 @@ All notable changes to this project are documented in this file.
 - A second in-place restore of a VM is refused while the first one is queued or running (409 `restore_target_busy`). Two
   of them, as after a double click on Start, both ran: on vSphere the disks of one stayed on the datastore unused, and
   on Proxmox VE the VM lost what it had written in between.
+- A backup job is not started again while it has a session queued or running (409 `job_already_running`), as was already
+  so for the other kinds of jobs. The second run backed up every VM of the job once more. Two starts of any job at the
+  same moment make one run.
 
 ## v26.12 (2026-12-25)
 

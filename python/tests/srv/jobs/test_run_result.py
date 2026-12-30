@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import io
+import threading
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -24,6 +25,7 @@ from python.srv.core.mongo_db_wrapper import (
     RESOURCES_BY_HV,
     TASKS,
 )
+from python.srv.services.api_errors import ApiError
 from python.srv.services.engine import (
     inventory_admin,
     job_create,
@@ -116,14 +118,56 @@ class RunRecordTests(_Catalog):
     def test_another_start_is_another_run(self) -> None:
         job = self._job()
         first, _ = self._run(job)
+        for session_id in first:
+            self._finish(session_id, "completed")
         second, _ = self._run(job)
 
         self.assertNotEqual(TASKS[first[0]]["run_id"], TASKS[second[0]]["run_id"])
         self.assertEqual(JOBS[str(job["id"])]["last_run"]["session_ids"], second)
 
+    def test_a_job_is_not_started_again_until_all_its_vms_have_ended(self) -> None:
+        job = self._job()
+        sessions, _ = self._run(job)
+        for ended in sessions[:-1]:
+            self._finish(ended, "completed")
+        TASKS[sessions[-1]]["status"] = "running"
+
+        for options in ({}, {"force_full": True}, {"force_synthetic": True}):
+            with self.subTest(options=options), self.assertRaises(ApiError) as refused:
+                job_start.start_job_record(str(job["id"]), **options)
+            self.assertEqual((refused.exception.status_code, refused.exception.code), (409, "job_already_running"))
+            self.assertIn(sessions[-1], refused.exception.message)
+        self.assertEqual(len(TASKS), len(sessions))
+
+        self._finish(sessions[-1], "failed", message="boom")
+        self.assertEqual(len(self._run(job)[0]), len(sessions))
+
+    def test_two_starts_at_the_same_moment_make_one_run(self) -> None:
+        job = self._job()
+        barrier = threading.Barrier(2)
+        outcomes: list[object] = []
+
+        def start() -> None:
+            barrier.wait(timeout=10)
+            try:
+                outcomes.append(self._run(job)[0])
+            except ApiError as exc:
+                outcomes.append(exc.code)
+
+        workers = [threading.Thread(target=start) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=20)
+
+        self.assertEqual(outcomes.count("job_already_running"), 1)
+        self.assertEqual(len({task["run_id"] for task in TASKS.values()}), 1)
+
     def test_the_sessions_of_a_run_can_be_listed_on_their_own(self) -> None:
         job = self._job()
         first, _ = self._run(job)
+        for session_id in first:
+            self._finish(session_id, "completed")
         second, _ = self._run(job)
         run_id = TASKS[second[0]]["run_id"]
 
