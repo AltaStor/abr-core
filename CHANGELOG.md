@@ -68,6 +68,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- The shares broker, which runs as root, accepted a folder whose name held a line break, and what followed it became a
+  setting of the share in the Samba configuration, so a process of the server's account could change what Samba does
+  as root. The broker now refuses a folder with a control character or line separator in its path, or with a space or
+  backslash at its end, and writes no value that is not one line.
 - The server read a request of any size into memory before it checked the sign-in, so anyone who reached its HTTPS port
   could use up its memory and stop running backups. A request over the limit is now refused with 413
   `request_too_large` and not kept: 64 KiB without a sign-in, 16 MiB with one (`ABR_MAX_REQUEST_BYTES`), and 128 MiB

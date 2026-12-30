@@ -391,8 +391,9 @@ service user (`SO_PEERCRED`), runs nothing but its three operations,
 line back into `smb.conf` when it was lost while shares remain; the server
 asks for it at its start), and checks every argument itself: the share and
 account names (`abr-xxxxxxxx$`, `abr-smb-xxxxxxxx`), the password, and a folder
-given without symbolic links that belongs to the service user and has no `%`
-in its path (Samba reads `%U`, `%m` and the like as macros there). Whoever owns
+given without symbolic links that belongs to the service user, whose path has no
+`%` (Samba reads `%U`, `%m` and the like as macros there), no line break or other
+control character, and no space or backslash at its end. Whoever owns
 them, it refuses the server's state folder and every folder above it:
 `/var/lib/altastor-backup`, each folder given with `--state-folder`, the folder
 of `ABR_CREDENTIAL_KEY_FILE` in a `server.conf` only root may write, and the

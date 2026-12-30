@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -45,6 +46,7 @@ OUR_ACCOUNT_COMMENTS = frozenset({ACCOUNT_COMMENT, ACL_LEFT_COMMENT, "AltaStor B
 SHARE_PATTERN = re.compile(r"abr-[a-z0-9]{8}\$")
 USER_PATTERN = re.compile(r"abr-smb-[a-z0-9]{8}")
 PASSWORD_PATTERN = re.compile(r"[A-Za-z0-9]{32,128}")
+LINE_BREAKING_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
 SAMBA_TOOLS = ("smbd", "testparm", "smbpasswd", "pdbedit", "smbcontrol")
 COMMAND_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 COMMAND_ENVIRONMENT = {"PATH": COMMAND_PATH, "LC_ALL": "C"}
@@ -158,9 +160,26 @@ def _check_name(value: str, pattern: re.Pattern[str], what: str, example: str) -
     return value
 
 
+def _line_problem(value: str) -> str | None:
+    if any(unicodedata.category(character) in LINE_BREAKING_CATEGORIES for character in value):
+        return "holds a line break or another control character"
+    if value != value.strip():
+        return "starts or ends with a space"
+    if value.endswith("\\"):
+        return "ends with a backslash"
+    return None
+
+
 def _check_folder(samba: Samba, raw: str) -> tuple[Path, str]:
     if not raw.startswith("/"):
         raise BrokerError(INVALID_REQUEST, "the folder must be an absolute path")
+    problem = _line_problem(raw)
+    if problem:
+        raise BrokerError(
+            REFUSED,
+            f"the folder {raw!r} {problem}, which the Samba configuration cannot hold as one line; "
+            "choose a folder with another name",
+        )
     if not os.path.isdir(raw):
         raise BrokerError(REFUSED, f"{raw} is not a folder")
     if os.path.realpath(raw) != raw:
@@ -246,6 +265,10 @@ def parse_sections(text: str) -> dict[str, dict[str, str]]:
 
 
 def render_sections(sections: Mapping[str, Mapping[str, str]]) -> str:
+    for name, values in sections.items():
+        for text in (name, *values, *values.values()):
+            if text and text.splitlines() != [text]:
+                raise BrokerError(REFUSED, f"the share {name!r} is not written: {text!r} holds a line break")
     blocks = [f"[{name}]\n" + "".join(f"    {key} = {value}\n" for key, value in values.items()) for name, values in sections.items()]
     return "\n".join(blocks)
 
