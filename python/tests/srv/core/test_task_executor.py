@@ -30,7 +30,6 @@ try:
     from python.srv.plugins.vcenter.vcenter_backup import (
         _accumulate_tool_sizes,
         _compression_ratio,
-        _disk_timeout_seconds,
         _parse_tool_result,
     )
 except ModuleNotFoundError:
@@ -49,7 +48,6 @@ except ModuleNotFoundError:
     from python.srv.plugins.vcenter.vcenter_backup import (
         _accumulate_tool_sizes,
         _compression_ratio,
-        _disk_timeout_seconds,
         _parse_tool_result,
     )
 
@@ -1634,13 +1632,14 @@ class TaskExecutorTests(unittest.TestCase):
             def fake_run(command: list[str], **kwargs) -> FakeCompletedProcess:
                 self.tool_commands.append(list(command))
                 if "backup" in command:
-                    self.tool_timeouts.append(kwargs.get("timeout"))
+                    limits = ("timeout", "stall_seconds", "storage_stall_seconds")
+                    self.tool_limits.append({name: kwargs.get(name) for name in limits})
                     if getattr(self, "tool_error", None) is not None:
                         raise self.tool_error
                 return FakeCompletedProcess(returncode=0, stdout="ok")
 
             self.tool_commands: list[list[str]] = []
-            self.tool_timeouts: list[object] = []
+            self.tool_limits: list[dict[str, object]] = []
             with patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}):
                 with patch("python.srv.plugins.vcenter.vcenter_backup.run_capped", side_effect=fake_run):
                     return run_task(task, progress_callback=progress_callback)
@@ -1751,24 +1750,6 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(command[command.index("--type") + 1], "incremental")
         self.assertEqual(command[command.index("--vmdk") + 1], "[datastore1] demo-vm/demo-vm.vmdk")
 
-    def test_a_soap_incremental_gets_the_time_budget_of_a_full_read(self) -> None:
-        self._register_vcenter_hypervisor()
-
-        result = self._run_incremental("task-soap-incremental-budget", lambda update: None, vsphere_transport="soap")
-
-        self.assertEqual(result["status"], "completed", result)
-        [command] = [command for command in self.tool_commands if "backup" in command]
-        self.assertEqual(command[command.index("--type") + 1], "incremental")
-        self.assertEqual(self.tool_timeouts, [_disk_timeout_seconds(900, 40)])
-
-    def test_a_vddk_incremental_gets_the_time_budget_of_the_whole_disk(self) -> None:
-        self._register_vcenter_hypervisor()
-
-        result = self._run_incremental("task-vddk-incremental-budget", lambda update: None)
-
-        self.assertEqual(result["status"], "completed", result)
-        self.assertEqual(self.tool_timeouts, [_disk_timeout_seconds(900, 40)])
-
     def test_a_soap_incremental_says_it_reads_the_whole_disk(self) -> None:
         from python.srv.plugins.vcenter.vcenter_backup import SOAP_INCREMENTAL_NOTE
 
@@ -1784,25 +1765,6 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual([u.get("message") for u in soap_updates].count(SOAP_INCREMENTAL_NOTE), 1)
         self.assertNotIn(SOAP_INCREMENTAL_NOTE, [u.get("message") for u in vddk_updates])
         self.assertNotIn(SOAP_INCREMENTAL_NOTE, [u.get("message") for u in full_updates])
-
-    def test_an_incremental_out_of_time_names_the_disk_and_the_budget(self) -> None:
-        self._register_vcenter_hypervisor()
-        self.tool_error = subprocess.TimeoutExpired(cmd=["abr-vmdk-tool"], timeout=1, output="copy started")
-        self.tool_error.stderr = "still reading"
-
-        result = self._run_incremental("task-soap-incremental-timeout", lambda update: None, vsphere_transport="soap")
-
-        self.assertEqual(result["status"], "failed")
-        self.assertEqual(result["result"]["error_type"], "VCenterBackupError")
-        message = result["result"]["message"]
-        self.assertIn(
-            "Incremental disk backup failed for [datastore1] demo-vm/demo-vm.vmdk: the backup tool did not finish in "
-            f"{_disk_timeout_seconds(900, 40)} seconds and was stopped",
-            message,
-        )
-        self.assertIn("Tool output: copy started\nstill reading", message)
-        self.assertNotIn("Command '", message)
-        self.assertEqual(FakeVCenterNode.snapshots_removed, FakeVCenterNode.snapshots_created)
 
     def test_disk_path_for_tool_takes_the_base_file_only_over_soap(self) -> None:
         from python.srv.plugins.vcenter.vcenter_backup import disk_path_for_tool
@@ -4416,66 +4378,26 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual([query["change_id"] for query in FakeVCenterNode.changed_area_queries], ["parent-change-001"])
         self.assertEqual(FakeVCenterNode.change_id_checks, [])
 
-    def test_vcenter_backup_task_times_out_cleanly(self) -> None:
-        HYPERVISORS["hv-vc"] = {
-            "id": "hv-vc",
-            "kind": "vcenter",
-            "metadata": {
-                "host": "vc.local",
-                "port": 443,
-                "verify_ssl": False,
-                "credentials": {"username": "administrator", "password": "secret"},
-            },
-        }
-        RESOURCES_BY_HV["hv-vc"] = {
-            ("virtual_machine", "vm-uuid-1"): {
-                "resource_type": "virtual_machine",
-                "external_id": "vm-uuid-1",
-                "name": "demo-vm",
-                "payload": {},
-            }
-        }
+    def test_a_repository_that_stops_answering_ends_the_backup_and_its_snapshot(self) -> None:
+        self._register_vcenter_hypervisor()
+        self.tool_error = DataPathStalled(1200, on_storage=True)
 
-        fake_module = types.SimpleNamespace(VCenterNode=FakeVCenterNode)
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            task = {
-                "id": "task-vcenter-timeout",
-                "status": "queued",
-                "task_type": "backup",
-                "hypervisor_id": "hv-vc",
-                "resource_type": "virtual_machine",
-                "resource_external_id": "vm-uuid-1",
-                "parameters": {
-                    "destination_dir": temp_dir,
-                    "tool_timeout_seconds": 1,
-                    "tool_path": EXISTING_TOOL_PATH,
-                },
-            }
-
-            def fake_run(command: list[str], **kwargs) -> FakeCompletedProcess:
-                exc = subprocess.TimeoutExpired(
-                    cmd=command,
-                    timeout=kwargs.get("timeout", 0),
-                    output="copy started",
-                )
-                exc.stderr = "still waiting"
-                raise exc
-
-            with patch.dict(sys.modules, {"python.srv.plugins.vcenter.vcenter": fake_module}):
-                with patch("python.srv.plugins.vcenter.vcenter_backup.run_capped", side_effect=fake_run):
-                    result = run_task(task)
+        result = self._run_backup("task-vcenter-silent-repository", lambda update: None, tool_timeout_seconds=1200)
 
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["result"]["error_type"], "VCenterBackupError")
-        # tool_timeout_seconds is a FLOOR, not the effective budget: the per-disk
-        # timeout scales with the disk's capacity (40GB here), so the reported
-        # figure is the scaled one, not the configured 1s.
-        expected_timeout = _disk_timeout_seconds(1, 40)
-        self.assertGreater(expected_timeout, 1)
-        self.assertIn(f"timed out after {expected_timeout} seconds", result["result"]["message"])
-        self.assertEqual(FakeVCenterNode.snapshots_created, ["demo-vm-snapshot"])
-        self.assertEqual(FakeVCenterNode.snapshots_removed, ["demo-vm-snapshot"])
+        self.assertIn("The repository did not answer for 1200s while backing up disk 1/1", result["result"]["message"])
+        self.assertEqual(FakeVCenterNode.snapshots_removed, FakeVCenterNode.snapshots_created)
+
+    def test_a_disk_may_take_as_long_as_its_data_moves(self) -> None:
+        self._register_vcenter_hypervisor()
+
+        self._run_backup("task-full-limits", lambda update: None, tool_timeout_seconds=1200)
+        full = self.tool_limits
+        self._run_incremental("task-incremental-limits", lambda update: None)
+
+        self.assertEqual(full, [{"timeout": None, "stall_seconds": 180, "storage_stall_seconds": 1200}])
+        self.assertEqual(self.tool_limits, [{"timeout": None, "stall_seconds": 180, "storage_stall_seconds": 900}])
 
     def _full_backup_read_counters(
         self, sizes: list[dict[str, int] | None], steps: list[list[tuple[int, int]]]
@@ -4637,19 +4559,6 @@ class TaskExecutorTests(unittest.TestCase):
         # would make the console hold its last rate instead of showing a new one.
         sent = [e["transferred_bytes"] for e in events]
         self.assertEqual(sent, sorted(sent))
-
-    def test_disk_timeout_scales_with_capacity_and_floors_at_configured_value(self) -> None:
-        # A 94GB disk is the case that regressed: at the shipped 900s flat
-        # timeout it was killed mid-transfer despite moving data throughout.
-        self.assertGreater(_disk_timeout_seconds(900, 94), 900)
-        # Bigger disk => strictly bigger budget.
-        self.assertGreater(_disk_timeout_seconds(900, 500), _disk_timeout_seconds(900, 94))
-        # A small disk keeps the operator's configured floor rather than
-        # shrinking below it.
-        self.assertEqual(_disk_timeout_seconds(3600, 1), 3600)
-        # Unknown/unusable capacity falls back to the configured value untouched.
-        for unknown in (None, "", "not-a-number", 0, -5):
-            self.assertEqual(_disk_timeout_seconds(900, unknown), 900)
 
     def test_tool_result_is_read_from_the_json_document_after_the_progress_lines(self) -> None:
         stdout = TOOL_PROGRESS + json.dumps(

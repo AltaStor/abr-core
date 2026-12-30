@@ -1587,7 +1587,10 @@ def run_disk_tool_process(
         ) from None
     except DataPathStalled as exc:
         raise DataPathStalled(
-            exc.idle_seconds, stdout=_mask_stream(exc.stdout, secrets), stderr=_mask_stream(exc.stderr, secrets)
+            exc.idle_seconds,
+            stdout=_mask_stream(exc.stdout, secrets),
+            stderr=_mask_stream(exc.stderr, secrets),
+            on_storage=exc.on_storage,
         ) from None
     if secrets:
         completed.stdout = _mask_stream(completed.stdout, secrets)

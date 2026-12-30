@@ -119,6 +119,15 @@ All notable changes to this project are documented in this file.
 - A synthetic full or a backup copy of a disk to or from a slow repository was stopped after the time the whole disk
   takes at 10 MB/s, although its data was still moving. It is now stopped only when no data moves for
   `BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS` (15 minutes).
+- vSphere: a backup to a NAS that is slow or away for a few minutes failed after 180 seconds with "Lost the connection to
+  ESXi host", although the host was fine. The time in which the disk tool waits for the repository is now counted apart
+  and limited by `BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS` (15 minutes), and the session and the error name the
+  repository. This also holds for restores and replica updates.
+- vSphere: a backup of a disk to or from a slow storage was stopped after the time the whole disk takes at 10 MB/s,
+  although its data was still moving. It is now stopped only when no data moves, like a restore. The setting
+  `BACKUPSERVER_VCENTER_MIN_TRANSFER_MBPS` is gone.
+- A session whose disk tool was stopped while a share did not answer waited for the tool until the share came back. It
+  now goes on after 60 seconds.
 - `abr repo add` and `repo edit` with `--create-bucket` say when the access key may not create the bucket and give the
   storage's reason, such as "not entitled" of Backblaze B2. They said that the bucket does not exist and advised to pass
   `--create-bucket`, which was passed.

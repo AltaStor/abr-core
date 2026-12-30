@@ -34,10 +34,6 @@ def disks_per_server() -> int:
     return env_int("ALTASTOR_VSPHERE_DISKS_PER_SERVER", minimum=0) or os.cpu_count() or 1
 
 
-def disks_at_once() -> int:
-    return min(disks_per_server(), env_int("BACKUP_WORKER_COUNT") * env_int("ALTASTOR_VSPHERE_PARALLEL_DISKS"))
-
-
 def run_in_lanes(
     items: Sequence[Item], work: Callable[[Item, Callable[[], bool]], Result], *, lanes: int
 ) -> list[Result]:

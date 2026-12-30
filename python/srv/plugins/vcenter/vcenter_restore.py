@@ -1653,6 +1653,7 @@ def run_vcenter_restore(
                             completed = _run_restore_layer(
                                 command,
                                 data_host=target_host_name,
+                                repository=repository,
                                 disk_label=f"disk {index}/{len(disk_entries)}",
                                 datastore_path=restore_target,
                                 progress_callback=disk_progress,
@@ -2158,6 +2159,7 @@ def run_vcenter_restore(
                     completed = _run_restore_layer(
                         command,
                         data_host=vm_host_name,
+                        repository=repository,
                         disk_label="the disk",
                         datastore_path=restored_datastore_path,
                         progress_callback=progress_callback,

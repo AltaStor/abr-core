@@ -64,12 +64,19 @@ _TOTALS_LINE_PATTERN = re.compile(rb"Data to read: (\d+) bytes in (\d+) range\(s
 
 DATA_PATH_ACTIVITY_BYTES = 64 * 1024
 DATA_PATH_NOTICE_SECONDS = 30
+KILLED_WAIT_SECONDS = 60
 
 
 class DataPathStalled(RuntimeError):
-    def __init__(self, idle_seconds: float, stdout: str | bytes = "", stderr: str | bytes = "") -> None:
+    """No data moved for too long. on_storage tells that the process waited for a file system or a disk of this server,
+    such as a mounted share, and not for its peer on the network."""
+
+    def __init__(
+        self, idle_seconds: float, stdout: str | bytes = "", stderr: str | bytes = "", *, on_storage: bool = False
+    ) -> None:
         super().__init__(f"no data moved for {int(idle_seconds)}s")
         self.idle_seconds = idle_seconds
+        self.on_storage = on_storage
         self.stdout = stdout
         self.stderr = stderr
 
@@ -83,23 +90,77 @@ def _process_io_bytes(pid: int) -> int | None:
         return None
 
 
+# The system calls in which a file keeps a process waiting, by machine, and the one that closes it.
+_FILE_CALLS = {
+    # read, write, pread64, pwrite64, readv, writev, fsync, fdatasync, sync_file_range
+    "x86_64": ({0, 1, 17, 18, 19, 20, 74, 75, 277}, 3),
+    "aarch64": ({63, 64, 67, 68, 65, 66, 82, 83, 84}, 57),
+}
+
+
+def _thread_waits_for_storage(process: str, thread: str) -> bool:
+    """Whether a file system or a disk holds a thread up.
+
+    Such a wait does not always show as an uninterruptible one ("D"): a thread that sends its data to a share itself
+    waits like one that sends to any other peer. The call it is in tells the two apart, by what it works on.
+    """
+    with open(f"{process}/task/{thread}/stat", encoding="utf-8", errors="replace") as handle:
+        if handle.read().rpartition(")")[2].split()[:1] == ["D"]:
+            return True
+    with open(f"{process}/task/{thread}/syscall", encoding="ascii") as handle:
+        call = handle.read().split()
+    calls, close = _FILE_CALLS.get(os.uname().machine, (set(), None))
+    if not call or not call[0].isdigit():
+        return False
+    number = int(call[0])
+    # A file that is being closed is not in the list of open ones any more. Closing a connection never waits.
+    return number == close or (number in calls and os.readlink(f"{process}/fd/{int(call[1], 16)}").startswith("/"))
+
+
+def _waits_for_storage(pid: int) -> bool:
+    process = f"/proc/{pid}"
+    try:
+        threads = os.listdir(f"{process}/task")
+    except OSError:
+        return False
+    for thread in threads:
+        # A thread may end meanwhile, and the kernel may refuse to tell what it does
+        with contextlib.suppress(OSError):
+            if _thread_waits_for_storage(process, thread):
+                return True
+    return False
+
+
 class _StallWatch:
-    """Ends a process that has moved no data for stall_seconds, through its files or its TCP connections."""
+    """Ends a process that has moved no data for stall_seconds, through its files or its TCP connections.
+
+    The time in which a file system of this server holds the process up is counted apart, up to storage_stall_seconds:
+    a slow share needs longer, and one that was away usually comes back. Only data that moves sets the two back, so a
+    process that is held up now by the one and now by the other is given up too.
+    """
 
     def __init__(
         self,
         pid: int,
         stall_seconds: float,
         on_stall: Callable[[float], None] | None,
+        storage_stall_seconds: float | None = None,
+        on_storage_stall: Callable[[float], None] | None = None,
     ) -> None:
         self.pid = pid
         self.stall_seconds = stall_seconds
         self.on_stall = on_stall
+        self.storage_stall_seconds = storage_stall_seconds
+        self.on_storage_stall = on_storage_stall
         self.notice_seconds = DATA_PATH_NOTICE_SECONDS
         self.mark = _process_io_bytes(pid)
         self.network_mark: dict[int, int] | None = None
-        self.active_at = time.monotonic()
-        self.notices = 0
+        self._moved()
+
+    def _moved(self) -> None:
+        self.checked_at = time.monotonic()
+        self.idle = {False: 0.0, True: 0.0}
+        self.notices = {False: 0, True: 0}
 
     def _network_moved(self) -> bool:
         """Whether the connections carried data since they were last marked. Asked only while the files are quiet."""
@@ -117,33 +178,58 @@ class _StallWatch:
 
     def progressed(self) -> None:
         """The process said that it got further, which counts as data moved where the kernel does not tell."""
-        self.active_at = time.monotonic()
-        self.notices = 0
+        self._moved()
 
     def check(self) -> None:
-        now = time.monotonic()
         counter = _process_io_bytes(self.pid)
         files_moved = counter is None or self.mark is None or counter - self.mark >= DATA_PATH_ACTIVITY_BYTES
         if files_moved or self._network_moved():
             self.mark = counter
             if files_moved:
                 self.network_mark = None
-            self.active_at = now
-            self.notices = 0
+            self._moved()
             return
-        idle = now - self.active_at
-        if idle >= self.stall_seconds:
-            raise DataPathStalled(idle)
-        if self.on_stall is not None and idle >= self.notice_seconds * (self.notices + 1):
-            self.notices += 1
+        now = time.monotonic()
+        on_storage = self.storage_stall_seconds is not None and _waits_for_storage(self.pid)
+        self.idle[on_storage] += now - self.checked_at
+        self.checked_at = now
+        idle = self.idle[on_storage]
+        limit, notify = (
+            (self.storage_stall_seconds, self.on_storage_stall) if on_storage else (self.stall_seconds, self.on_stall)
+        )
+        if idle >= limit:
+            raise DataPathStalled(idle, on_storage=on_storage)
+        if notify is not None and idle >= self.notice_seconds * (self.notices[on_storage] + 1):
+            self.notices[on_storage] += 1
             try:
-                self.on_stall(idle)
+                notify(idle)
             except Exception:
                 logger.warning("on_stall callback raised; ignoring.", exc_info=True)
 
 
 class ProcessCancelled(RuntimeError):
     pass
+
+
+def _end_process(proc: subprocess.Popen, grace_seconds: float) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=grace_seconds)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        _wait_for_killed(proc)
+
+
+def _wait_for_killed(proc: subprocess.Popen) -> None:
+    """Wait for a killed process, but not for good: one that a file system holds in the kernel ends only once that
+    lets it go, which a share that is away may never do."""
+    try:
+        proc.wait(timeout=KILLED_WAIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        logger.warning(
+            "Process %d was killed, but a file system of this server still holds it; going on without waiting for it",
+            proc.pid,
+        )
 
 _DEFAULT_PROGRESS_POLL_SECONDS = 1.0
 _READ_BLOCK_BYTES = 1 << 16
@@ -380,6 +466,8 @@ def run_capped(
     should_cancel: Callable[[], bool] | None = None,
     stall_seconds: float | None = None,
     on_stall: Callable[[float], None] | None = None,
+    storage_stall_seconds: float | None = None,
+    on_storage_stall: Callable[[float], None] | None = None,
     stdin_text: str | None = None,
     stdin: IO[bytes] | int | None = None,
     env: Mapping[str, str] | None = None,
@@ -402,6 +490,10 @@ def run_capped(
     ``on_totals`` goes with it: it's called with ``(bytes, ranges)`` when a
     backup says what it is going to read, before the first percentage.
 
+    ``stall_seconds`` ends a command that has moved no data for that long, and
+    ``storage_stall_seconds`` replaces it for the time in which a file system
+    of this server holds the command up.
+
     ``own_process_group`` starts the command in a process group of its own, and
     a timeout then kills the whole group, not only the command: for programs
     that start others, such as a shell script.
@@ -423,7 +515,9 @@ def run_capped(
         else:
             proc = subprocess.Popen(full_cmd, stdin=subprocess.PIPE, stdout=out_f, stderr=err_f, **spawn)
             _send_stdin(proc, stdin_text)
-        stall_watch = _StallWatch(proc.pid, stall_seconds, on_stall) if stall_seconds else None
+        stall_watch = (
+            _StallWatch(proc.pid, stall_seconds, on_stall, storage_stall_seconds, on_storage_stall) if stall_seconds else None
+        )
         old_output = _OldOutput((out_f, err_f), cap)
         try:
             if on_progress is not None:
@@ -441,24 +535,15 @@ def run_capped(
             else:
                 _wait_for_end(proc, progress_poll_seconds, timeout, old_output, should_cancel, stall_watch)
         except ProcessCancelled:
-            proc.terminate()
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+            _end_process(proc, 30)
             raise
         except DataPathStalled as exc:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+            _end_process(proc, 5)
             raise DataPathStalled(
                 exc.idle_seconds,
                 stdout=_read_tail(out_f, cap, text),
                 stderr=_read_tail(err_f, cap, text),
+                on_storage=exc.on_storage,
             ) from None
         except subprocess.TimeoutExpired:
             if own_process_group:
@@ -466,7 +551,7 @@ def run_capped(
                     os.killpg(proc.pid, signal.SIGKILL)
             else:
                 proc.kill()
-            proc.wait()
+            _wait_for_killed(proc)
             raise subprocess.TimeoutExpired(
                 cmd,
                 timeout,

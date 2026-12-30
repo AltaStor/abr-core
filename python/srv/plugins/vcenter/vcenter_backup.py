@@ -11,7 +11,6 @@ import random
 import shutil
 import signal
 import time
-import subprocess
 import threading
 from datetime import datetime, timezone
 from http.client import HTTPException
@@ -232,11 +231,6 @@ def _resolve_repository(task: dict[str, Any]) -> dict[str, Any] | None:
 
 def _default_tool_timeout_seconds() -> int:
     return env_int("BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS")
-
-
-# Snapshot open, transport negotiation and finalisation are size-independent, so
-# a size-derived budget gets this added on top rather than starting from zero.
-_TIMEOUT_FIXED_OVERHEAD_SECONDS = 300
 
 
 def _sanitize_name(value: str) -> str:
@@ -1230,64 +1224,10 @@ def _resolve_tool_timeout_seconds(parameters: dict[str, Any]) -> int:
     return timeout_seconds
 
 
-def _disk_timeout_seconds(base_timeout_seconds: int, capacity_gb: Any) -> int:
-    """Grow a per-disk timeout to fit the disk actually being moved.
-
-    The configured timeout is a flat wall-clock cap, so it silently encodes an
-    assumption about disk size: at the shipped 900s default, anything that takes
-    longer than 15 minutes is killed mid-transfer no matter how healthy it is.
-    A 94GB disk over nbdssl needs well past that, and failed with "Backup tool
-    timed out after 900 seconds" after moving data the whole time.
-
-    So treat the configured value as a FLOOR and scale it by the disk's own
-    capacity, using a deliberately pessimistic throughput floor
-    (BACKUPSERVER_VCENTER_MIN_TRANSFER_MBPS): well under what any real transport
-    sustains, so a healthy transfer of any size finishes inside the window,
-    while a genuinely hung tool is still reaped rather than running forever.
-
-    Unknown capacity falls back to the configured timeout unchanged -- guessing
-    a size would be worse than the operator's explicit setting.
-    """
-    try:
-        gb = float(capacity_gb)
-    except (TypeError, ValueError):
-        return base_timeout_seconds
-    if gb <= 0:
-        return base_timeout_seconds
-    floor_mbps = max(1, env_int("BACKUPSERVER_VCENTER_MIN_TRANSFER_MBPS"))
-    needed_seconds = int((gb * 1024) / floor_mbps) + _TIMEOUT_FIXED_OVERHEAD_SECONDS
-    return max(base_timeout_seconds, needed_seconds)
-
-
-def _shared_timeout_seconds(base_timeout_seconds: int, capacity_gb: Any) -> int:
-    try:
-        shared_gb = float(capacity_gb) * disk_lanes.disks_at_once()
-    except (TypeError, ValueError):
-        return base_timeout_seconds
-    return _disk_timeout_seconds(base_timeout_seconds, shared_gb)
-
-
 SOAP_INCREMENTAL_NOTE = (
     "Over the vSphere SOAP API an incremental reads through the whole disk to reach its changed blocks, so it "
-    "takes about as long as a full and has the same time budget; VDDK reads only the changed blocks"
+    "takes about as long as a full; VDDK reads only the changed blocks"
 )
-
-
-def tool_timeout_error(exc: subprocess.TimeoutExpired, *, failure: str, timeout_seconds: int) -> VCenterBackupError:
-    output = []
-    for part in (exc.stdout, exc.stderr):
-        text = part.decode(errors="replace") if isinstance(part, bytes) else part
-        if isinstance(text, str) and text.strip():
-            output.append(text.strip())
-    logger.error("%s: the backup tool timed out after %s seconds. output=%s", failure, timeout_seconds, output)
-    message = (
-        f"{failure}: the backup tool did not finish in {timeout_seconds} seconds and was stopped. Data kept "
-        "arriving all that time, so the read is slower than this budget; raise parameters.tool_timeout_seconds "
-        "(or lower BACKUPSERVER_VCENTER_MIN_TRANSFER_MBPS)"
-    )
-    if output:
-        message = f"{message}. Tool output: {chr(10).join(output)}"
-    return VCenterBackupError(message)
 
 
 def _format_vm_spec(vm_moref: str | None, service_type: str) -> str | None:
@@ -1553,11 +1493,18 @@ def _run_watched_disk_tool(
     should_cancel: Callable[[], bool] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
     on_totals: Callable[[int, int], None] | None = None,
+    repository: dict[str, Any] | None = None,
+    storage_stall_seconds: int | None = None,
     **kwargs: Any,
 ):
-    """Runs the data mover and gives up on it when no data moves for BACKUPSERVER_DATA_PATH_STALL_SECONDS."""
+    """Runs the data mover and gives up on it when no data moves for BACKUPSERVER_DATA_PATH_STALL_SECONDS, or for
+    storage_stall_seconds while it waits for the repository."""
     limit = env_int("BACKUPSERVER_DATA_PATH_STALL_SECONDS")
+    storage_limit = storage_stall_seconds or _default_tool_timeout_seconds()
     host_text = f"ESXi host {data_host}" if data_host else "the ESXi host"
+    storage_text = f"Repository {repository['name']}" if repository and repository.get("name") else "The repository"
+    if "hotadd" in command:
+        storage_text = f"{storage_text}, or a disk attached to this server,"
     stopped = should_cancel or (lambda: False)
 
     def on_wait(reason: str) -> None:
@@ -1587,6 +1534,20 @@ def _run_watched_disk_tool(
             }
         )
 
+    def on_storage_stall(idle_seconds: float) -> None:
+        if progress_callback is not None:
+            progress_callback(
+                {
+                    "stage": "transfer",
+                    "message": (
+                        f"{storage_text} has not answered for {int(idle_seconds)}s while {activity} {disk_label}; "
+                        f"waiting up to {storage_limit}s for it"
+                    ),
+                    "updated_at": utc_now(),
+                    "worker_mode": "vcenter-abr-vmdk-tool",
+                }
+            )
+
     def run_tool(opened: Callable[[], None]) -> Any:
         def report(percent: int, block_index: int) -> None:
             opened()
@@ -1603,6 +1564,8 @@ def _run_watched_disk_tool(
             command,
             stall_seconds=limit,
             on_stall=on_stall,
+            storage_stall_seconds=storage_limit,
+            on_storage_stall=on_storage_stall,
             should_cancel=should_cancel,
             on_progress=report,
             on_totals=report_totals,
@@ -1641,6 +1604,19 @@ def _run_watched_disk_tool(
                 completed = run_once()
             return completed
     except DataPathStalled as exc:
+        if exc.on_storage:
+            logger.error(
+                "%s did not answer for %ds while %s %s (%s); stopped the data mover",
+                storage_text,
+                int(exc.idle_seconds),
+                activity,
+                disk_label,
+                datastore_path,
+            )
+            raise VCenterBackupError(
+                f"{storage_text} did not answer for {int(exc.idle_seconds)}s while {activity} {disk_label} "
+                f"({datastore_path}), so the {run} was stopped. Check the storage that holds it and the network to it"
+            ) from exc
         logger.error(
             "Data path to %s lost while %s %s (%s): no data for %ds; stopped the data mover. %s",
             host_text,
@@ -2731,12 +2707,8 @@ def run_vcenter_backup(
                             "changed_area_count": len(changed_areas),
                             "changed_bytes": sum(int(area.get("length", 0) or 0) for area in changed_areas),
                         }
-                    # How much changed is known only once the tool runs, so an
-                    # incremental gets the budget of the whole disk.
-                    disk_capacity_gb = payload.get("capacity_gb") or disk.get("capacity_gb")
                     full_disk_bytes = capacity_bytes(_disk_size(payload, disk))
                     full_data_bytes = full_disk_bytes
-                    disk_timeout_seconds = _shared_timeout_seconds(tool_timeout_seconds, disk_capacity_gb)
                     disk_resource = {
                         "name": disk.get("name") or disk.get("disk_label") or f"disk-{index}",
                         "payload": {"datastore_path": datastore_path},
@@ -2868,38 +2840,29 @@ def run_vcenter_backup(
                                 task.get("id"),
                                 _redact_command_for_logging(no_cbt_command),
                             )
-                            try:
-                                completed = _run_watched_disk_tool(
-                                    no_cbt_command,
-                                    env=tool_env,
-                                    data_host=data_host,
-                                    disk_label=f"disk {index}/{len(disks)}",
-                                    datastore_path=datastore_path,
-                                    progress_callback=disk_progress,
-                                    check=False,
-                                    capture_output=True,
-                                    text=True,
-                                    should_cancel=lambda: halted() or cancel_requested(task_id),
-                                    shared_vm=shared_vm,
-                                    timeout=disk_timeout_seconds,
-                                    on_progress=_disk_tool_progress_reporter(
-                                        disk_progress,
-                                        base_progress=progress,
-                                        progress_span=progress_span,
-                                        message_prefix=f"Storing changed blocks for disk {index}/{len(disks)}",
-                                        measure_read=measure_found(disk_backup_name),
-                                        measure_transferred=measure_transferred,
-                                    ),
-                                )
-                            except subprocess.TimeoutExpired as exc:
-                                raise tool_timeout_error(
-                                    exc,
-                                    failure=(
-                                        f"Full disk backup failed for {datastore_path} while recovering from a "
-                                        "missing CBT change ID"
-                                    ),
-                                    timeout_seconds=disk_timeout_seconds,
-                                ) from exc
+                            completed = _run_watched_disk_tool(
+                                no_cbt_command,
+                                env=tool_env,
+                                data_host=data_host,
+                                disk_label=f"disk {index}/{len(disks)}",
+                                datastore_path=datastore_path,
+                                progress_callback=disk_progress,
+                                check=False,
+                                capture_output=True,
+                                text=True,
+                                should_cancel=lambda: halted() or cancel_requested(task_id),
+                                shared_vm=shared_vm,
+                                repository=repository,
+                                storage_stall_seconds=tool_timeout_seconds,
+                                on_progress=_disk_tool_progress_reporter(
+                                    disk_progress,
+                                    base_progress=progress,
+                                    progress_span=progress_span,
+                                    message_prefix=f"Storing changed blocks for disk {index}/{len(disks)}",
+                                    measure_read=measure_found(disk_backup_name),
+                                    measure_transferred=measure_transferred,
+                                ),
+                            )
                             disk_tool_stdout = completed.stdout or ""
                             if completed.returncode != 0:
                                 raise VCenterBackupError(
@@ -2958,36 +2921,30 @@ def run_vcenter_backup(
                                 task.get("id"),
                                 _redact_command_for_logging(command),
                             )
-                            try:
-                                completed = _run_watched_disk_tool(
-                                    command,
-                                    env=tool_env,
-                                    data_host=data_host,
-                                    disk_label=f"disk {index}/{len(disks)}",
-                                    datastore_path=datastore_path,
-                                    progress_callback=disk_progress,
-                                    check=False,
-                                    capture_output=True,
-                                    text=True,
-                                    should_cancel=lambda: halted() or cancel_requested(task_id),
-                                    shared_vm=shared_vm,
-                                    timeout=disk_timeout_seconds,
-                                    on_progress=_disk_tool_progress_reporter(
-                                        disk_progress,
-                                        base_progress=progress,
-                                        progress_span=progress_span,
-                                        message_prefix=f"Storing changed blocks for disk {index}/{len(disks)}",
-                                        disk_total_bytes=lambda: changed.get("changed_bytes", 0),
-                                        measure_transferred=measure_transferred,
-                                    ),
-                                    on_totals=report_changed,
-                                )
-                            except subprocess.TimeoutExpired as exc:
-                                raise tool_timeout_error(
-                                    exc,
-                                    failure=f"Incremental disk backup failed for {datastore_path}",
-                                    timeout_seconds=disk_timeout_seconds,
-                                ) from exc
+                            completed = _run_watched_disk_tool(
+                                command,
+                                env=tool_env,
+                                data_host=data_host,
+                                disk_label=f"disk {index}/{len(disks)}",
+                                datastore_path=datastore_path,
+                                progress_callback=disk_progress,
+                                check=False,
+                                capture_output=True,
+                                text=True,
+                                should_cancel=lambda: halted() or cancel_requested(task_id),
+                                shared_vm=shared_vm,
+                                repository=repository,
+                                storage_stall_seconds=tool_timeout_seconds,
+                                on_progress=_disk_tool_progress_reporter(
+                                    disk_progress,
+                                    base_progress=progress,
+                                    progress_span=progress_span,
+                                    message_prefix=f"Storing changed blocks for disk {index}/{len(disks)}",
+                                    disk_total_bytes=lambda: changed.get("changed_bytes", 0),
+                                    measure_transferred=measure_transferred,
+                                ),
+                                on_totals=report_changed,
+                            )
                             disk_tool_stdout = completed.stdout or ""
                             if completed.returncode != 0:
                                 # What the failed run was given and answered goes to the server log, never into
@@ -3245,12 +3202,7 @@ def run_vcenter_backup(
                         transfer_datastore_path,
                         disk_backup_name,
                     )
-                    disk_capacity_gb = payload.get("capacity_gb") or disk.get("capacity_gb")
                     disk_total_bytes = capacity_bytes(_disk_size(payload, disk))
-                    # A full backup moves the whole disk, so its budget scales
-                    # with capacity -- a flat 900s killed a healthy 94GB transfer
-                    # mid-flight.
-                    disk_timeout_seconds = _shared_timeout_seconds(tool_timeout_seconds, disk_capacity_gb)
                     progress = min(25 + int((index - 1) * 60 / max(len(disks), 1)), 85)
                     progress_span = max(1, min(25 + int(index * 60 / max(len(disks), 1)), 85) - progress)
                     disk_progress = meter.disk(index, progress)
@@ -3308,48 +3260,29 @@ def run_vcenter_backup(
                         task.get("id"),
                         _redact_command_for_logging(command),
                     )
-                    try:
-                        completed = _run_watched_disk_tool(
-                            command,
-                            env=tool_env,
-                            data_host=data_host,
-                            disk_label=f"disk {index}/{len(disks)}",
-                            datastore_path=datastore_path,
-                            progress_callback=disk_progress,
-                            check=False,
-                            capture_output=True,
-                            text=True,
-                            should_cancel=lambda: halted() or cancel_requested(task_id),
-                            shared_vm=shared_vm,
-                            timeout=disk_timeout_seconds,
-                            on_progress=_disk_tool_progress_reporter(
-                                disk_progress,
-                                base_progress=progress,
-                                progress_span=progress_span,
-                                message_prefix=f"Backing up disk {index}/{len(disks)}",
-                                measure_read=measure_found(disk_backup_name),
-                                measure_transferred=measure_transferred,
-                            ),
-                        )
-                    except subprocess.TimeoutExpired as exc:
-                        stdout = exc.stdout if isinstance(exc.stdout, str) else (
-                            exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else ""
-                        )
-                        stderr = exc.stderr if isinstance(exc.stderr, str) else (
-                            exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else ""
-                        )
-                        tool_output = "\n".join(part.strip() for part in (stdout, stderr) if part and part.strip())
-                        timeout_context = (
-                            f"Backup tool timed out after {disk_timeout_seconds} seconds for {transfer_datastore_path}"
-                        )
-                        logger.error("%s. stdout=%s stderr=%s", timeout_context, stdout, stderr)
-                        if tool_output:
-                            timeout_context = f"{timeout_context}. Tool output: {tool_output}"
-                        raise VCenterBackupError(
-                            f"{timeout_context}. That budget already scales with this disk's capacity; "
-                            "raise parameters.tool_timeout_seconds (or lower "
-                            "BACKUPSERVER_VCENTER_MIN_TRANSFER_MBPS) if the transport is slower than expected."
-                        ) from exc
+                    completed = _run_watched_disk_tool(
+                        command,
+                        env=tool_env,
+                        data_host=data_host,
+                        disk_label=f"disk {index}/{len(disks)}",
+                        datastore_path=datastore_path,
+                        progress_callback=disk_progress,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        should_cancel=lambda: halted() or cancel_requested(task_id),
+                        shared_vm=shared_vm,
+                        repository=repository,
+                        storage_stall_seconds=tool_timeout_seconds,
+                        on_progress=_disk_tool_progress_reporter(
+                            disk_progress,
+                            base_progress=progress,
+                            progress_span=progress_span,
+                            message_prefix=f"Backing up disk {index}/{len(disks)}",
+                            measure_read=measure_found(disk_backup_name),
+                            measure_transferred=measure_transferred,
+                        ),
+                    )
 
                     logger.debug(
                         "Backup tool exit=%s for disk %d, stdout=%s stderr=%s",
@@ -3391,7 +3324,8 @@ def run_vcenter_backup(
                             text=True,
                             should_cancel=lambda: halted() or cancel_requested(task_id),
                             shared_vm=shared_vm,
-                            timeout=disk_timeout_seconds,
+                            repository=repository,
+                            storage_stall_seconds=tool_timeout_seconds,
                             on_progress=_disk_tool_progress_reporter(
                                 disk_progress,
                                 base_progress=progress,

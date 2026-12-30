@@ -87,8 +87,6 @@ class LanesTests(unittest.TestCase):
         with limits(parallel_disks=3, disks_per_server=0), patch.object(disk_lanes.os, "cpu_count", return_value=8):
             self.assertEqual([disk_lanes.parallel_disks(count) for count in (0, 1, 2, 5)], [1, 1, 2, 3])
             self.assertEqual(disk_lanes.disks_per_server(), 8)
-            with patch.dict("os.environ", {"BACKUP_WORKER_COUNT": "2"}):
-                self.assertEqual(disk_lanes.disks_at_once(), 6)
         with limits(parallel_disks=2, disks_per_server=3):
             self.assertEqual(disk_lanes.disks_per_server(), 3)
 
@@ -357,17 +355,6 @@ class ToolRunTests(unittest.TestCase):
 
         self.assertEqual(self._run(text, shared).stderr, "Error: something else\n")
         self.assertEqual(self._run(text).stderr, text)
-
-    def test_the_time_of_a_disk_allows_for_those_that_share_the_link(self) -> None:
-        with patch.dict("os.environ", {"BACKUPSERVER_VCENTER_MIN_TRANSFER_MBPS": "10", "BACKUP_WORKER_COUNT": "4"}):
-            with limits(parallel_disks=1, disks_per_server=1):
-                alone = vcenter_backup._shared_timeout_seconds(900, 100)
-            with limits(parallel_disks=2, disks_per_server=4):
-                shared = vcenter_backup._shared_timeout_seconds(900, 100)
-                self.assertEqual(vcenter_backup._shared_timeout_seconds(900, None), 900)
-
-        self.assertEqual(alone, vcenter_backup._disk_timeout_seconds(900, 100))
-        self.assertEqual(shared, vcenter_backup._disk_timeout_seconds(900, 400))
 
 
 class LostWhileOpeningTests(unittest.TestCase):

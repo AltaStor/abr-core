@@ -336,6 +336,7 @@ def write_increments(
         completed = _run_restore_layer(
             command,
             data_host=state.get("host"),
+            repository=repository,
             disk_label=f"disk {disk['slot']} of {state['name']}",
             datastore_path=disk["path"],
             progress_callback=progress_callback,

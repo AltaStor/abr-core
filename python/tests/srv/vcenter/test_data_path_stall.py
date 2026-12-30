@@ -7,13 +7,14 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
 from python.srv.core import subprocess_util
-from python.srv.core.subprocess_util import DataPathStalled, run_capped
+from python.srv.core.subprocess_util import DataPathStalled, _StallWatch, run_capped
 from python.srv.core.tcp_counters import process_tcp_bytes
 from python.srv.plugins.vcenter import vcenter_backup, vcenter_restore
 
@@ -74,20 +75,137 @@ class StallWatchTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0)
 
 
+class WaitForStorageTests(unittest.TestCase):
+    """What a quiet data mover waits for, second by second: "host" for the ESXi host, "share" for the repository."""
+
+    def _watch(self, waits: list[str], *, moves: tuple[int, ...] = ()) -> tuple[DataPathStalled | None, dict[str, list[int]]]:
+        now, notices = [0], {"host": [], "share": []}
+
+        def bytes_moved(_pid) -> int:
+            return 10**6 * sum(second <= now[0] for second in moves)
+
+        with (
+            patch.object(subprocess_util.time, "monotonic", side_effect=lambda: now[0]),
+            patch.object(subprocess_util, "_process_io_bytes", side_effect=bytes_moved),
+            patch.object(subprocess_util, "process_tcp_bytes", return_value=None),
+            patch.object(subprocess_util, "_waits_for_storage", side_effect=lambda _pid: waits[now[0] - 1] == "share"),
+        ):
+            watch = _StallWatch(
+                1, 180, lambda idle: notices["host"].append(int(idle)), 900, lambda idle: notices["share"].append(int(idle))
+            )
+            for now[0] in range(1, len(waits) + 1):
+                try:
+                    watch.check()
+                except DataPathStalled as exc:
+                    return exc, notices
+        return None, notices
+
+    def test_a_slow_share_gets_longer_than_the_host(self) -> None:
+        stalled, notices = self._watch(["share"] * 800)
+
+        self.assertIsNone(stalled)
+        self.assertEqual(notices["host"], [])
+        self.assertEqual(notices["share"][:3], [30, 60, 90])
+
+    def test_a_share_that_never_answers_is_given_up_and_blamed(self) -> None:
+        stalled, _ = self._watch(["share"] * 1000)
+
+        self.assertEqual((stalled.idle_seconds, stalled.on_storage), (900, True))
+
+    def test_a_silent_host_is_still_noticed_as_soon_as_before(self) -> None:
+        stalled, notices = self._watch(["host"] * 1000)
+
+        self.assertEqual((stalled.idle_seconds, stalled.on_storage), (180, False))
+        self.assertEqual(notices, {"host": [30, 60, 90, 120, 150], "share": []})
+
+    def test_the_time_spent_on_the_share_does_not_count_against_the_host(self) -> None:
+        self.assertIsNone(self._watch(["host"] * 100 + ["share"] * 600 + ["host"] * 79)[0])
+
+    def test_a_share_that_comes_and_goes_without_taking_data_is_given_up(self) -> None:
+        stalled, _ = self._watch((["share"] * 20 + ["host"]) * 100)
+
+        self.assertEqual((stalled.idle_seconds, stalled.on_storage), (900, True))
+
+    def test_data_that_moves_starts_both_waits_again(self) -> None:
+        stalled, _ = self._watch(["host"] * 170 + ["share"] * 890 + ["host"] * 170 + ["share"] * 890, moves=(1060,))
+
+        self.assertIsNone(stalled)
+
+
+class WhatAProcessWaitsForTests(unittest.TestCase):
+    """Real processes that stand still. A named pipe that nobody writes to stands for a file on a share that is away."""
+
+    def _waits_for_storage(self, script: str) -> bool:
+        process = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE)
+        with process:
+            try:
+                process.stdout.readline()
+                time.sleep(0.2)
+                self.assertIsNone(process.poll(), "the process has to stand still, not to end")
+                return subprocess_util._waits_for_storage(process.pid)
+            finally:
+                process.kill()
+
+    def test_a_process_that_waits_for_a_file_waits_for_the_storage(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            pipe = os.path.join(folder, "file")
+            os.mkfifo(pipe)
+            script = f"import os; file = os.open({pipe!r}, os.O_RDWR); print(flush=True); os.read(file, 1)"
+
+            self.assertTrue(self._waits_for_storage(script))
+
+    def test_a_process_that_waits_for_the_network_or_for_time_does_not(self) -> None:
+        for wait in ("one.recv(1)", "os.read(one.fileno(), 1)", "time.sleep(60)"):
+            with self.subTest(wait):
+                script = f"import os, socket, time; one, other = socket.socketpair(); print(flush=True); {wait}"
+
+                self.assertFalse(self._waits_for_storage(script))
+
+    def test_one_thread_that_waits_for_a_file_is_enough(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            pipe = os.path.join(folder, "file")
+            os.mkfifo(pipe)
+            script = (
+                "import os, threading, time\n"
+                f"file = os.open({pipe!r}, os.O_RDWR)\n"
+                "threading.Thread(target=os.read, args=(file, 1), daemon=True).start()\n"
+                "print(flush=True); time.sleep(60)\n"
+            )
+
+            self.assertTrue(self._waits_for_storage(script))
+
+    def test_a_process_that_is_gone_waits_for_nothing(self) -> None:
+        self.assertFalse(subprocess_util._waits_for_storage(2**22 + 1))
+
+
+class HeldProcessTests(unittest.TestCase):
+    def test_a_killed_process_that_the_kernel_holds_is_not_waited_for_without_end(self) -> None:
+        held = unittest.mock.Mock(pid=42)
+        held.wait.side_effect = subprocess.TimeoutExpired("abr-vmdk-tool", 1)
+
+        with self.assertLogs(subprocess_util.logger, "WARNING") as logs:
+            subprocess_util._end_process(held, 5)
+
+        held.kill.assert_called_once_with()
+        self.assertTrue(all(call.kwargs["timeout"] for call in held.wait.call_args_list))
+        self.assertIn("Process 42 was killed, but a file system of this server still holds it", logs.output[0])
+
+
 class VCenterDataPathTests(unittest.TestCase):
-    def _run(self, side_effect):
+    def _run(self, side_effect, command=("abr-vmdk-tool", "backup"), **options):
         events: list[dict] = []
         with patch.object(vcenter_backup, "run_capped", side_effect=side_effect) as run, patch.object(
             vcenter_backup, "env_int", return_value=180
         ):
             try:
                 result = vcenter_backup._run_watched_disk_tool(
-                    ["abr-vmdk-tool", "backup"],
+                    list(command),
                     data_host="198.51.100.52",
                     disk_label="disk 1/5",
                     datastore_path="[ds] vm/vm.vmdk",
                     progress_callback=events.append,
                     check=False,
+                    **options,
                 )
             except vcenter_backup.VCenterBackupError as exc:
                 result = exc
@@ -116,6 +234,30 @@ class VCenterDataPathTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["stall_seconds"], 180)
         self.assertEqual(events[-1]["message"], "No data from ESXi host 198.51.100.52 for 30s while backing up disk 1/5; waiting up to 180s for the connection to come back")
         self.assertNotIn("progress", events[-1])
+
+    def test_a_silent_repository_is_named_and_the_host_is_not(self) -> None:
+        def stall(command, *, on_storage_stall, **kwargs):
+            on_storage_stall(60.2)
+            raise DataPathStalled(900.7, on_storage=True)
+
+        run, events, error = self._run(stall, repository={"id": "repo-1", "name": "Old NAS"}, storage_stall_seconds=900)
+
+        self.assertEqual(run.call_args.kwargs["storage_stall_seconds"], 900)
+        self.assertEqual(
+            events[-1]["message"], "Repository Old NAS has not answered for 60s while backing up disk 1/5; waiting up to 900s for it"
+        )
+        self.assertEqual(
+            str(error),
+            "Repository Old NAS did not answer for 900s while backing up disk 1/5 ([ds] vm/vm.vmdk), so the backup was "
+            "stopped. Check the storage that holds it and the network to it",
+        )
+
+    def test_over_hotadd_the_attached_disk_may_be_the_one_that_is_silent(self) -> None:
+        command = ["abr-vmdk-tool", "backup", "--transport", "hotadd"]
+
+        _, _, error = self._run(DataPathStalled(900.0, on_storage=True), command, repository={"name": "Old NAS"})
+
+        self.assertIn("Repository Old NAS, or a disk attached to this server, did not answer for 900s", str(error))
 
 
 RECEIVES_ONLY = """
