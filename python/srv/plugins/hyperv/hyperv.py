@@ -142,6 +142,16 @@ class HyperVCheckpointError(HyperVError):
     pass
 
 
+class DiskToolStalledError(HyperVError):
+    """abr-vhdx-tool reported nothing new for too long and was stopped. percent is the last one it reported."""
+
+    def __init__(self, node: str, idle_seconds: float, percent: int | None = None) -> None:
+        self.node = node
+        self.idle_seconds = int(idle_seconds)
+        self.percent = percent
+        super().__init__(vhdx_tool.stalled_message(node, self.idle_seconds, percent))
+
+
 class HyperVPermissionError(HyperVError):
     def __init__(self, host: str, username: str, detail: str = "") -> None:
         message = f"{username} may sign in to {host} but lacks the rights this needs"
@@ -1543,6 +1553,7 @@ class HyperVNode(Hypervisor):
         on_progress: Any = None,
         should_cancel: Any = None,
         timeout: float | None = None,
+        progress_timeout: float | None = None,
         on_notice: Any = None,
         on_allocation: Any = None,
     ) -> Dict[str, Any]:
@@ -1553,6 +1564,10 @@ class HyperVNode(Hypervisor):
         Returns ``exit_code``, the ``--json`` ``result`` and the other
         ``lines`` it printed. A stop request or a timeout stops the run and
         ends the tool process, so nothing on the host keeps its files open.
+
+        ``timeout`` limits the whole run. ``progress_timeout`` limits the time
+        in which the tool prints nothing new, however long the run takes. The
+        time without a connection to the host does not count towards it.
         """
         from pypsrp.complex_objects import ObjectMeta, PSInvocationState
         from pypsrp.exceptions import WinRMError
@@ -1611,6 +1626,7 @@ class HyperVNode(Hypervisor):
             shell.begin_invoke()
             seen = 0
             lost_at: float | None = None
+            heard_at = time.monotonic()
             while shell.state == PSInvocationState.RUNNING:
                 if should_cancel is not None and should_cancel():
                     _stop_pipeline(shell, node)
@@ -1620,6 +1636,10 @@ class HyperVNode(Hypervisor):
                     _stop_pipeline(shell, node)
                     self._end_tool(node, output.host_process)
                     raise HyperVError(f"abr-vhdx-tool on {node} did not finish within {int(timeout)}s")
+                if progress_timeout and lost_at is None and (idle := time.monotonic() - heard_at) > progress_timeout:
+                    _stop_pipeline(shell, node)
+                    self._end_tool(node, output.host_process)
+                    raise DiskToolStalledError(node, idle, output.percent)
                 try:
                     shell.poll_invoke(timeout=2)
                 except CONNECTION_ERRORS as exc:
@@ -1636,6 +1656,9 @@ class HyperVNode(Hypervisor):
                 if lost_at is not None:
                     _notice(on_notice, f"The connection to {node} is back after {int(time.monotonic() - lost_at)} s; abr-vhdx-tool kept running")
                     lost_at = None
+                    heard_at = time.monotonic()
+                if len(shell.output) > seen:
+                    heard_at = time.monotonic()
                 for item in shell.output[seen:]:
                     output.feed(str(item))
                 seen = len(shell.output)
@@ -1977,6 +2000,7 @@ class _ToolOutput:
         self.lines: List[str] = []
         self.exit_code: int | None = None
         self.host_process: int | None = None
+        self.percent: int | None = None
         self._secrets = [secret for secret in secrets or [] if secret]
 
     def feed(self, text: str) -> None:
@@ -1994,6 +2018,7 @@ class _ToolOutput:
                 continue
             percent = vhdx_tool.progress_percent(line)
             if percent is not None:
+                self.percent = percent
                 if self.on_progress is not None:
                     self.on_progress(percent)
                 continue

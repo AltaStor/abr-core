@@ -65,7 +65,6 @@ from ..vcenter.vcenter_backup import (
     VCenterBackupError,
     _compression_ratio,
     _discard_task_backups,
-    _disk_timeout_seconds,
     _emit_progress,
     _record_backup_snapshot,
     _resolve_backup_storage_layout,
@@ -83,6 +82,7 @@ from ..vcenter.vcenter_backup import (
 from . import disk_lanes, storage_move, vhdx_tool
 from .hyperv import (
     QUIESCABLE_STATES,
+    DiskToolStalledError,
     HyperVError,
     HyperVNode,
     HyperVUnreachableError,
@@ -1419,15 +1419,23 @@ def _back_up_disks(
         attempt = 1
         while True:
             free_before = _repository_free_bytes(repository, abr_path)
-            run = connection.run_disk_tool(
-                source_node,
-                args,
-                env=storage_env,
-                on_progress=lambda percent: report(percent, 0),
-                should_cancel=lambda: halted() or cancel_requested(task_id),
-                timeout=_disk_timeout_seconds(tool_timeout_seconds, disk["capacity_gb"]),
-                on_notice=lambda message: notice(message, "disk_tool_notice"),
-            )
+            try:
+                run = connection.run_disk_tool(
+                    source_node,
+                    args,
+                    env=storage_env,
+                    on_progress=lambda percent: report(percent, 0),
+                    should_cancel=lambda: halted() or cancel_requested(task_id),
+                    progress_timeout=vhdx_tool.progress_timeout_seconds(
+                        tool_timeout_seconds, int(disk["capacity_bytes"] or 0)
+                    ),
+                    on_notice=lambda message: notice(message, "disk_tool_notice"),
+                )
+            except DiskToolStalledError as exc:
+                raise HyperVBackupError(
+                    f"Backing up disk {slot} of {vm_name} failed: {exc}. "
+                    + vhdx_tool.stalled_advice(source_node, repository_label)
+                ) from exc
             result = run.get("result") or {}
             if run.get("exit_code") == 0 and result.get("status") in (None, "ok"):
                 break

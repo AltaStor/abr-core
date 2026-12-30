@@ -51,7 +51,6 @@ from ...core.utils import utc_now
 from ...services.backup_mode import restore_point_copied_at, restore_point_taken_at
 from ..vcenter.vcenter_backup import (
     VCenterBackupError,
-    _disk_timeout_seconds,
     _emit_progress,
     _resolve_tool_timeout_seconds,
 )
@@ -59,6 +58,7 @@ from ..vcenter.vcenter_restore import _resolve_abr_restore_layers
 from . import disk_lanes, vhdx_tool
 from .hyperv import (
     RECONNECT_PAUSE_SECONDS,
+    DiskToolStalledError,
     HyperVError,
     HyperVNode,
     HyperVUnreachableError,
@@ -273,7 +273,7 @@ def _restore_disk_layers(
     label: str,
     meter: disk_lanes.DisksProgress,
     index: int,
-    timeout: int,
+    progress_timeout: int,
     progress_callback: Any,
     layout: list[str] | None = None,
     halted: Callable[[], bool] = lambda: False,
@@ -314,16 +314,22 @@ def _restore_disk_layers(
                 start=position / len(runs),
                 share=1 / len(runs),
             )
-            run = node.run_disk_tool(
-                node_name,
-                command,
-                env=storage_env,
-                on_progress=lambda percent, report=report: report(percent, 0),
-                should_cancel=lambda: halted() or cancel_requested(task_id),
-                timeout=timeout,
-                on_notice=lambda message: _warn(progress_callback, "transfer", meter.position, message),
-                on_allocation=_allocation_reporter(progress_callback, meter, slot),
-            )
+            try:
+                run = node.run_disk_tool(
+                    node_name,
+                    command,
+                    env=storage_env,
+                    on_progress=lambda percent, report=report: report(percent, 0),
+                    should_cancel=lambda: halted() or cancel_requested(task_id),
+                    progress_timeout=progress_timeout,
+                    on_notice=lambda message: _warn(progress_callback, "transfer", meter.position, message),
+                    on_allocation=_allocation_reporter(progress_callback, meter, slot),
+                )
+            except DiskToolStalledError as exc:
+                raise HyperVRestoreError(
+                    f"Restoring disk {slot} from {layer['abr_backup_name']} failed: {exc}. "
+                    + vhdx_tool.stalled_advice(node_name, str(repository.get("name") or repository.get("id") or ""))
+                ) from exc
             result = run.get("result") or {}
             if run.get("exit_code") == 0 and result.get("status") in (None, "ok"):
                 continue
@@ -835,7 +841,9 @@ def run_hyperv_restore(
                     label=f"Restoring disk {index}/{len(plan)}",
                     meter=meter,
                     index=index,
-                    timeout=_disk_timeout_seconds(tool_timeout_seconds, int(disk.get("capacity_bytes") or 0) / 1024**3),
+                    progress_timeout=vhdx_tool.progress_timeout_seconds(
+                        tool_timeout_seconds, int(disk.get("capacity_bytes") or 0)
+                    ),
                     progress_callback=progress_callback,
                     layout=item["layout"],
                     halted=halted,

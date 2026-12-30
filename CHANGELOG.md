@@ -108,6 +108,11 @@ All notable changes to this project are documented in this file.
 - Hyper-V: a stopped backup, restore or replica update also ended every other run of the disk tool on that host that read
   the same backup. A check of a share account that ran out of time ended every backup and restore that used the share on
   that host. They failed with "abr-vhdx-tool on ... ended unexpectedly". Only the run that is stopped is ended now.
+- Hyper-V: a backup or restore of a disk to or from a slow repository, such as an old NAS, was stopped after 15 minutes,
+  or after the time the whole disk takes at 10 MB/s, although its data was still moving. A disk may now take as long as
+  it needs. It is stopped only when the disk tool reports no progress for `BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS`
+  (15 minutes), or for the time in which 1% of the disk moves at 1 MB/s if that is longer. The error says how far the
+  disk got and names the repository. It read as if the host hung: "abr-vhdx-tool on ... did not finish within 900s".
 - `abr repo add` and `repo edit` with `--create-bucket` say when the access key may not create the bucket and give the
   storage's reason, such as "not entitled" of Backblaze B2. They said that the bucket does not exist and advised to pass
   `--create-bucket`, which was passed.

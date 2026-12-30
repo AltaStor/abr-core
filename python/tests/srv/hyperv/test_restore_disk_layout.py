@@ -126,7 +126,7 @@ class RestoreCommandTests(unittest.TestCase):
                 label="Restoring disk 1/1",
                 meter=_meter(lambda note: None),
                 index=1,
-                timeout=600,
+                progress_timeout=600,
                 progress_callback=lambda note: None,
                 layout=layout,
             )

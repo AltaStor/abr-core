@@ -76,7 +76,7 @@ class RestoreShareLossTests(unittest.TestCase):
             label="Restoring disk 1/1",
             meter=_meter(self.notes.append),
             index=1,
-            timeout=600,
+            progress_timeout=600,
             progress_callback=self.notes.append,
         )
 
@@ -126,7 +126,7 @@ class RestoreShareLossTests(unittest.TestCase):
             label="Restoring disk 1/1",
             meter=_meter(self.notes.append),
             index=1,
-            timeout=600,
+            progress_timeout=600,
             progress_callback=self.notes.append,
         )
 
