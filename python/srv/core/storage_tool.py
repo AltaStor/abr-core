@@ -674,6 +674,15 @@ def reported_index_digest(result: dict[str, Any] | None) -> dict[str, Any]:
     return {INDEX_DIGEST_KEY: digest if known else None, INDEX_DIGEST_POINT_KEY: None}
 
 
+def refused_index_digest(error: StorageToolError) -> str:
+    """The digest of an index the disk tool read and refused to open, or an empty string for any other failure."""
+    try:
+        document = parse_disk_tool_json(error.result_stdout)
+    except StorageToolError:
+        return ""
+    return reported_index_digest(document)[INDEX_DIGEST_KEY] or ""
+
+
 def index_digest_args(digests: Iterable[str | None] | None, *, supported: bool) -> list[str]:
     """--index-digest for the backups a tool reads, in their order. Nothing when none of them has a digest, or when
     the tool is older than the option."""

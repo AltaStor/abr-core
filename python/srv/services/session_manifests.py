@@ -60,6 +60,7 @@ from python.srv.core.storage_tool import (
     normalize_s3_prefix,
     read_only_now,
     read_storage_backup_info,
+    refused_index_digest,
     retention_till_text,
     save_metadata,
 )
@@ -522,14 +523,27 @@ def _file_index_digest(folder: str, backup_name: str, expected: str) -> str | No
     return found
 
 
+def _s3_index_digest(repository: dict[str, Any], folder: str, backup_name: str) -> str:
+    """The digest of an index in S3 as the disk tool reads it. For an index the tool refuses to open, its error has the
+    digest. An error without one says nothing about the index, and is raised."""
+    try:
+        info = read_storage_backup_info(repository, folder, backup_name, timeout=INDEX_CHECK_TIMEOUT_SECONDS)
+    except StorageToolError as exc:
+        refused = refused_index_digest(exc)
+        if not refused:
+            raise
+        logger.info("The disk tool refuses the index of backup %s in %s: %s", backup_name, folder, exc)
+        return refused
+    return str(info.get(INDEX_DIGEST_KEY) or "")
+
+
 def foreign_disk_files(repository: dict[str, Any], folder: str, backup_name: str, recorded: RecordedIndex) -> bool:
     """Whether the index of a stored backup is not the one its manifest records. An index that cannot be read, or of
     which nothing is recorded, is not called foreign; StorageToolError is raised when S3 does not answer for it."""
     if is_s3_repository(repository):
         if not recorded.digest or not disk_tool_takes_index_digests():
             return False
-        info = read_storage_backup_info(repository, folder, backup_name, timeout=INDEX_CHECK_TIMEOUT_SECONDS)
-        found, expected = str(info.get(INDEX_DIGEST_KEY) or ""), recorded.digest
+        found, expected = _s3_index_digest(repository, folder, backup_name), recorded.digest
     elif recorded.digest:
         found, expected = _file_index_digest(folder, backup_name, recorded.digest), recorded.digest
     elif recorded.header:

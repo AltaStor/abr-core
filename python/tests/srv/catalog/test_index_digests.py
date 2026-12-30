@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import pathlib
 import unittest
 from datetime import datetime, timezone
@@ -209,6 +210,40 @@ class S3RefusalTests(_Points):
         self.assertEqual([error["point_id"] for error in report["errors"]], ["p2"])
         self.assertEqual(BACKUPS["p2"]["corruption"]["foreign_files"], True)
         self.assertEqual([call.args[1] for call in self.verified.call_args_list], ["job-1/vm-1/p1"])
+
+    def refuse(self, damaged: str, digest: str) -> None:
+        """Has the disk tool refuse to open the index in one folder, as it does for a record without a length."""
+
+        def answer(repository: dict, folder: str, name: str, **_: object) -> dict:
+            if folder != damaged:
+                return {"index_digest": self.stored[folder]}
+            error = StorageToolError(f"index record 8 in file {folder}/{name}.abri has no length")
+            error.result_stdout = json.dumps({"command": "info", "status": "error", "index_digest": digest})
+            raise error
+
+        self.info.side_effect = answer
+
+    def test_an_index_the_tool_refuses_to_open_marks_the_point_and_stops_its_restore(self) -> None:
+        self.refuse("job-1/vm-1/p1", OTHER)
+
+        with self.assertLogs("python.srv.services.engine.restore_targets", "WARNING"), self.assertRaises(
+            ApiError
+        ) as raised:
+            restore_start.ensure_restore_point_available(BACKUPS["p2"])
+        self.assertEqual(raised.exception.code, "restore_point_foreign_files")
+
+        report = chain_verify.verify_backup_chain("chain-1")
+
+        self.assertEqual([(error["point_id"], error["damaged"]) for error in report["errors"]], [("p1", True)])
+        self.assertEqual([BACKUPS[point]["status"] for point in ("p1", "p2")], ["corrupt", "corrupt"])
+
+    def test_a_refused_index_that_is_the_recorded_one_is_left_to_the_verify(self) -> None:
+        self.refuse("job-1/vm-1/p1", FULL)
+
+        report = chain_verify.verify_backup_chain("chain-1")
+
+        self.assertEqual(report["errors"], [])
+        self.assertIn("job-1/vm-1/p1", [call.args[1] for call in self.verified.call_args_list])
 
     def test_storage_that_does_not_answer_is_asked_no_more_and_refuses_nothing(self) -> None:
         self.info.side_effect = StorageToolError("connection refused")
