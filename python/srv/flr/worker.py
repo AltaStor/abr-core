@@ -73,6 +73,7 @@ READ_BLOCK = 1 << 20
 # The fastest level for both formats: the default ones would hold a download below the speed of the disks.
 COMPRESS_LEVEL = 1
 LINK_HOPS = 40
+LEADS_OUT = re.compile(r"(?:\A|(?<=[/\\]))\.{1,2}(?= *(?:[/\\]|\Z))|\A[/\\]|(?<=\A[A-Za-z]):")
 # Where the libguestfs daemon mounts file systems in the appliance; ntfs-3g writes junctions as links below it.
 SYSROOT = "/sysroot"
 LISTED_ISSUES = 100
@@ -139,6 +140,10 @@ def normalize(path: Any) -> str:
 
 def join(base: str, name: str) -> str:
     return base.rstrip("/") + "/" + name if base not in ("", "/") else ("/" + name if base == "/" else name)
+
+
+def safe_name(name: str) -> str:
+    return LEADS_OUT.sub(lambda found: "_" * len(found[0]), name)
 
 
 def sort_key(name: str) -> tuple[str, str]:
@@ -301,7 +306,7 @@ def renamed(info: tarfile.TarInfo, prefix: str) -> tarfile.TarInfo | None:
 
     def moved(name: str) -> str:
         relative = name[2:] if name.startswith("./") else ("" if name in (".", "./") else name)
-        return join(prefix, relative.rstrip("/")) if relative else prefix
+        return safe_name(join(prefix, relative.rstrip("/"))) if relative else prefix
 
     name = moved(info.name)
     if not name:
@@ -520,12 +525,12 @@ def archive_roots(volumes: list[Volume]) -> None:
         if volume.drive:
             root = volume.drive.upper()
         elif volume.mountpoint:
-            root = volume.mountpoint.strip("/")
+            root = safe_name(volume.mountpoint.strip("/"))
         else:
             base = volume.label or posixpath.basename(volume.device.split(":", 1)[-1]) or volume.id
             if volume.subvolume:
                 base = f"{base}-{volume.subvolume}"
-            root = "volumes/" + re.sub(r"[^\w.@+-]", "_", base)
+            root = "volumes/" + safe_name(re.sub(r"[^\w.@+-]", "_", base))
         if root in taken:
             root = f"{root}-{volume.id}" if root else f"volumes/{volume.id}"
         taken.add(root)
@@ -546,7 +551,9 @@ class Item:
 
     @property
     def archive_name(self) -> str:
-        return join(self.volume.archive_root, self.path.lstrip("/")) if self.path != "/" else self.volume.archive_root
+        if self.path == "/":
+            return self.volume.archive_root
+        return safe_name(join(self.volume.archive_root, self.path.lstrip("/")))
 
     @property
     def is_folder(self) -> bool:

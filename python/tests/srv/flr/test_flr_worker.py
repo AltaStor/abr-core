@@ -263,6 +263,38 @@ class ArchiveRootTests(unittest.TestCase):
             ["C", "", "boot/efi", "volumes/System_Reserved", "volumes/data-@snap", "volumes/v6"],
         )
 
+    def test_no_mount_point_or_label_leads_out_of_the_archive(self) -> None:
+        cases = [
+            ({"mountpoint": "/../../etc/cron.d"}, "__/__/etc/cron.d"),
+            ({"mountpoint": "/data/..\\..\\x/./y"}, "data/__\\__\\x/_/y"),
+            ({"mountpoint": "/\\\\server\\share"}, "_\\server\\share"),
+            ({"mountpoint": "/C:/Windows"}, "C_/Windows"),
+            ({"mountpoint": "/.."}, "__"),
+            ({"mountpoint": "/__"}, "__-v6"),
+            ({"label": ".."}, "volumes/__"),
+            ({"label": "."}, "volumes/_"),
+            ({"label": "../../etc"}, "volumes/.._.._etc"),
+        ]
+        volumes = [Volume(id=f"v{number}", device="/dev/sda1", type="ext4", **given)
+                   for number, (given, _) in enumerate(cases, start=1)]
+        worker.archive_roots(volumes)
+        self.assertEqual([volume.archive_root for volume in volumes], [root for _, root in cases])
+
+    def test_ordinary_names_stay_as_they_are(self) -> None:
+        for name in ("mnt/my\\040disk", "etc/system-systemd\\x2dcryptsetup.slice", "a..b", "..hidden", ".bashrc", "...",
+                     "... etc/x", "x/y..", "Users/ann/Звіт за рік.txt", "srv/10:30.log", "a//b", "bad\udcff", "x\n..y"):
+            with self.subTest(name):
+                self.assertEqual(worker.safe_name(name), name)
+
+    def test_a_safe_name_stays_the_same_when_checked_again(self) -> None:
+        for name in ("..", "../..", "/..", "\\..\\x", "C:\\..", ".. /x", "a/. /b", "C:..", "//x"):
+            with self.subTest(name):
+                safe = worker.safe_name(name)
+                self.assertNotEqual(safe, name)
+                self.assertEqual(worker.safe_name(safe), safe)
+                self.assertFalse({"..", "."} & {part.strip() for part in safe.replace("\\", "/").split("/")})
+                self.assertNotIn(safe[:1], ("/", "\\"))
+
     def test_a_selection_drops_what_a_selected_folder_holds(self) -> None:
         volume = Volume(id="v1", device="/dev/sda1", type="ext4")
         other = Volume(id="v2", device="/dev/sdb1", type="ext4")
@@ -449,6 +481,32 @@ class ArchiveTests(SessionFixture):
             names = archive.getnames()
         self.assertIn("srv", names)
         self.assertIn("srv/etc/hostname", names)
+
+    def test_no_file_name_leads_out_of_the_archive(self) -> None:
+        odd = self.root / "odd"
+        odd.mkdir()
+        (odd / "..\\..\\evil.txt").write_text("evil")
+        os.link(odd / "..\\..\\evil.txt", odd / "hard.txt")
+        (self.root / "\\absolute.txt").write_text("absolute")
+        (self.root / "unit\\x2dname.slice").write_text("unit")
+        whole = [{"volume": "v1", "path": "/"}]
+        single = [{"volume": "v1", "path": path}
+                  for path in ("/odd/..\\..\\evil.txt", "/\\absolute.txt", "/unit\\x2dname.slice")]
+        wanted = {"odd/__\\__\\evil.txt": b"evil", "_absolute.txt": b"absolute", "unit\\x2dname.slice": b"unit"}
+        for items in (whole, single):
+            with self.subTest(items=len(items)):
+                _, data = self.archive(items, "tar.gz")
+                with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+                    self.assertEqual({name: archive.extractfile(name).read() for name in wanted}, wanted)
+                    for member in archive.getmembers():
+                        self.assertEqual(worker.safe_name(member.name), member.name)
+                        if member.islnk():
+                            self.assertIn(member.linkname, archive.getnames())
+                _, data = self.archive(items, "zip")
+                with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                    self.assertEqual({name: archive.read(name) for name in wanted}, wanted)
+                    for name in archive.namelist():
+                        self.assertEqual(worker.safe_name(name), name)
 
     def test_a_cancelled_archive_stops_and_closes_the_pipe(self) -> None:
         self.session.cancelled.set()

@@ -68,6 +68,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- The archive of a file-level restore could hold paths that lead out of the folder it is unpacked in, such as
+  `../../etc/cron.d/job`, when the backed-up machine had a mount point, a volume label or a file name made for that. The
+  parts `.` and `..`, also between backslashes, and a leading slash, backslash or drive letter's colon become `_` now.
+  Other paths stay as they were.
 - The shares broker, which runs as root, accepted a folder whose name held a line break, and what followed it became a
   setting of the share in the Samba configuration, so a process of the server's account could change what Samba does
   as root. The broker now refuses a folder with a control character or line separator in its path, or with a space or

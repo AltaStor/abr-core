@@ -94,6 +94,12 @@ is staged on the server. tar.gz keeps owners, modes, times, extended attributes,
 times. Without a format, a selection that is all on Windows drives comes as zip and anything else as tar.gz. zip cannot
 hold links, devices or pipes: they are left out, and the session log lists them.
 
+A file's path in the archive is its path in the guest: below its volume's mount point, below `C/` for a drive letter,
+and below `volumes/LABEL/` for a volume that has neither. No path leads out of the folder the archive is unpacked in,
+whatever mount points, labels and file names the machine has: each dot of a part `.` or `..`, also between
+backslashes, becomes `_`, and so does a slash or backslash at the start or the colon of a drive letter there.
+`/../etc/x` is `__/etc/x` in the archive. The targets of symbolic links stay as the guest has them.
+
 Both formats compress at the fastest level, so that compressing does not hold the download back; `compression: store`
 makes a zip without compression. A tar.gz is sent as `application/gzip` and without a `Content-Encoding`, so a client
 saves it as it is. The bytes that the session's `busy` counts are those of the compressed archive.
