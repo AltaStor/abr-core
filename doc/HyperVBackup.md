@@ -278,7 +278,8 @@ server.
    the run fails, only when the tool reports no further percent for
    `BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS` (900 s by default), or for the
    time in which 1% of the disk moves at 1 MB/s if that is longer (about 3
-   hours for a disk of 1 TB). The same holds for a restore.
+   hours for a disk of 1 TB). The same holds for a restore and for the update
+   of a replica.
 6. The checkpoint is turned into a **reference point**: Hyper-V merges it back
    into the VM's disks and keeps the change tracking position it marked. The
    session records the new reference point at once.

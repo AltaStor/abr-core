@@ -8,8 +8,9 @@ from typing import Any
 
 from pypsrp.exceptions import WinRMTransportError
 
+from ...core.server_defaults import env_int
 from . import vhdx_tool
-from .hyperv import CONNECTION_ERRORS, HyperVNode, HyperVUnreachableError
+from .hyperv import CONNECTION_ERRORS, DiskToolStalledError, HyperVNode, HyperVUnreachableError
 from .hyperv_restore import _restore_runs, vm_base_folder
 
 PLATFORM = "hyper-v"
@@ -193,14 +194,23 @@ def write_increments(
         ]
         if encryption_key:
             command.extend(["--key", encryption_key])
-        run = node.run_disk_tool(
-            computer,
-            command,
-            env=storage_env,
-            on_progress=lambda percent: report(percent, 0),
-            should_cancel=should_cancel,
-            timeout=timeout_seconds,
-        )
+        try:
+            run = node.run_disk_tool(
+                computer,
+                command,
+                env=storage_env,
+                on_progress=lambda percent: report(percent, 0),
+                should_cancel=should_cancel,
+                timeout=timeout_seconds,
+                progress_timeout=vhdx_tool.progress_timeout_seconds(
+                    env_int("BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS"), int(disk.get("size_bytes") or 0)
+                ),
+            )
+        except DiskToolStalledError as exc:
+            raise HyperVReplicaError(
+                f"Updating disk {disk['slot']} of {state['name']} from {layer['abr_backup_name']} failed: {exc}. "
+                + vhdx_tool.stalled_advice(computer, str(repository.get("name") or repository.get("id") or ""))
+            ) from exc
         result = run.get("result") or {}
         if run.get("exit_code") != 0 or result.get("status") not in (None, "ok"):
             if vhdx_tool.ended_unexpectedly(run.get("result"), run.get("lines") or [], run.get("exit_code")):

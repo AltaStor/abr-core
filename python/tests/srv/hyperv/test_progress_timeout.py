@@ -12,7 +12,7 @@ from unittest.mock import patch
 import requests
 from pypsrp.complex_objects import PSInvocationState
 
-from python.srv.plugins.hyperv import hyperv, hyperv_backup, hyperv_restore, vhdx_tool
+from python.srv.plugins.hyperv import hyperv, hyperv_backup, hyperv_replica, hyperv_restore, vhdx_tool
 from python.srv.plugins.hyperv.hyperv import DiskToolStalledError, HyperVError, HyperVNode
 from python.tests.srv.hyperv.test_parallel_disks import _disk
 
@@ -203,6 +203,25 @@ class StalledDiskMessageTests(unittest.TestCase):
 
         self.assertEqual(str(caught.exception), f"Restoring disk SCSI 0:0 from 01-disk.vhdx failed: {self.STALLED}{self.ADVICE}")
         self.assertEqual(node.limits, [{"timeout": None, "progress_timeout": 900}])
+
+    def test_an_update_of_a_replica_names_the_disk_and_the_repository(self) -> None:
+        node = _SilentNode()
+
+        with patch.object(vhdx_tool, "storage_invocation", return_value=(["--path", "/repo"], {})), self.assertRaises(hyperv_replica.HyperVReplicaError) as caught:
+            hyperv_replica.write_increments(
+                node,
+                {"host": "NODE-A", "name": "vm_replica"},
+                {"slot": "SCSI 0:0", "path": r"D:\vm\disk.avhdx", "size_bytes": 1000 * 1024**3},
+                [{"abr_path": "/repo/s0", "abr_backup_name": "01-disk.vhdx"}],
+                {"type": "s3", "name": "NAS"},
+                "",
+                report=lambda _percent, _block: None,
+                should_cancel=lambda: False,
+                timeout_seconds=None,
+            )
+
+        self.assertEqual(str(caught.exception), f"Updating disk SCSI 0:0 of vm_replica from 01-disk.vhdx failed: {self.STALLED}{self.ADVICE}")
+        self.assertEqual(node.limits, [{"timeout": None, "progress_timeout": 10240}])
 
 
 if __name__ == "__main__":

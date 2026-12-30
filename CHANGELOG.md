@@ -113,6 +113,9 @@ All notable changes to this project are documented in this file.
   it needs. It is stopped only when the disk tool reports no progress for `BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS`
   (15 minutes), or for the time in which 1% of the disk moves at 1 MB/s if that is longer. The error says how far the
   disk got and names the repository. It read as if the host hung: "abr-vhdx-tool on ... did not finish within 900s".
+- Hyper-V: the update of a replica held its session until someone stopped it when the disk tool on the host hung. It now
+  ends like a backup, when the tool reports no progress for the same time, names the disk and the repository, and the
+  replica stays at the restore point it was at.
 - `abr repo add` and `repo edit` with `--create-bucket` say when the access key may not create the bucket and give the
   storage's reason, such as "not entitled" of Backblaze B2. They said that the bucket does not exist and advised to pass
   `--create-bucket`, which was passed.
