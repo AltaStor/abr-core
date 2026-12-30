@@ -121,7 +121,7 @@ abr
 
 AUTHENTICATION COMMANDS 
 
-Every REST API call requires a session token. The token is cached locally per --base-url and used automatically; ABR_TOKEN, if set, always wins over the cache. The cache and the trusted certificates are kept in files readable only by their owner (0600) from the moment they are created, in a configuration directory the CLI creates 0700 (an existing directory keeps its mode). 
+Every REST API call requires a session token. A session ends about 5 minutes after the last command ended (ABR_SESSION_TTL_SECONDS); it does not end while a command runs, however long that takes. The token is cached locally per --base-url and used automatically; ABR_TOKEN, if set, always wins over the cache. The cache and the trusted certificates are kept in files readable only by their owner (0600) from the moment they are created, in a configuration directory the CLI creates 0700 (an existing directory keeps its mode). 
 
 abr auth login 
 

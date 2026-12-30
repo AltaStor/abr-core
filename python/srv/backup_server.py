@@ -63,6 +63,7 @@ from .api import roles as roles_api
 from .api import sessions as sessions_api
 from .api import system as system_api
 from .api import users as users_api
+from .api.auth_guard import SessionUseMiddleware
 from .api.dashboard import router as dashboard_router
 from .api.docs import configure_docs
 from .api.schemas import HealthDTO
@@ -679,6 +680,7 @@ async def security_headers_middleware(request: Request, call_next):
     return response
 
 
+app.add_middleware(SessionUseMiddleware)
 # The last one added is the outermost, which this one has to be.
 app.add_middleware(restore_files_api.CutTransferMiddleware)
 

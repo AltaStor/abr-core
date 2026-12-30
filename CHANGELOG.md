@@ -68,6 +68,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A command that took longer than the login lasts (`ABR_SESSION_TTL_SECONDS`, 5 minutes), such as `abr repo rebuild` or
+  `abr repo rescan` of a large repository, ended the login of the user who ran it, so a script stopped at its next
+  command with exit code 5. The time now counts from the end of a request as well, and a login does not end while a
+  request of its user runs. The same holds for the Web UI; its limit since sign-in is unchanged.
 - A backup whose index was changed passed a verify, and a restore wrote wrong data without an error: the checksums that
   the disk tools check are part of the index itself, and the server compared only its first 4096 bytes, and nothing at
   all in S3 repositories. The manifest now records the SHA-256 of the whole index for every kind of repository

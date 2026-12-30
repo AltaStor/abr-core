@@ -21,12 +21,15 @@ from pymongo.errors import PyMongoError
 
 from python.srv.core.mongo_db_wrapper import (
     USERS,
+    begin_session_use,
     catalog_records,
     delete_other_sessions_for_user,
     delete_session,
     delete_sessions_for_user,
     delete_user,
+    end_session_use,
     get_session,
+    login_session_expired,
     persist_session,
     persist_user,
     renew_session,
@@ -54,7 +57,7 @@ _TIMING_SALT = bytes(PASSWORD_SALT_BYTES)
 _SESSION_RENEWAL_LOCK = threading.Lock()
 _USER_CHANGE_LOCK = threading.Lock()
 RENEW_AFTER = timedelta(seconds=30)
-_SESSION_RENEWALS_IN_FLIGHT: set[str] = set()
+_SESSION_RENEWALS_IN_FLIGHT: dict[str, list[Callable[[], None]]] = {}
 
 
 def session_ttl_seconds() -> int:
@@ -755,31 +758,68 @@ def _save_session_renewal(token: str, fields: dict[str, Any]) -> None:
     _session_write_best_effort(lambda: renew_session(token, fields, keep_unsaved=True), "a session renewal")
 
 
-def _renew_session_in_background(token: str, fields: dict[str, Any]) -> None:
+def _renew_session_in_background(token: str, fields: dict[str, Any], then: Callable[[], None] = lambda: None) -> None:
     with _SESSION_RENEWAL_LOCK:
-        if token in _SESSION_RENEWALS_IN_FLIGHT:
+        waiting = _SESSION_RENEWALS_IN_FLIGHT.get(token)
+        if waiting is not None:
+            waiting.append(then)
             return
-        _SESSION_RENEWALS_IN_FLIGHT.add(token)
+        _SESSION_RENEWALS_IN_FLIGHT[token] = [then]
+
+    def _finish() -> None:
+        with _SESSION_RENEWAL_LOCK:
+            waiting = _SESSION_RENEWALS_IN_FLIGHT.pop(token, [])
+        for finished in waiting:
+            finished()
 
     def _run() -> None:
         try:
             _save_session_renewal(token, fields)
         finally:
-            with _SESSION_RENEWAL_LOCK:
-                _SESSION_RENEWALS_IN_FLIGHT.discard(token)
+            _finish()
 
-    threading.Thread(target=_run, name="session-renewal", daemon=True).start()
+    try:
+        threading.Thread(target=_run, name="session-renewal", daemon=True).start()
+    except RuntimeError as exc:
+        LOGGER.warning("Could not start a session renewal: %s", exc)
+        _finish()
+
+
+def _extended_by(session: dict[str, Any], *, background: bool) -> bool:
+    return not (background and str(session.get("client") or "") == "web" and "idle_timeout_seconds" in session)
+
+
+def hold_session(token: str, *, background: bool = False) -> bool:
+    session = get_session(token)
+    if session is None or not _extended_by(session, background=background):
+        return False
+    begin_session_use(token)
+    return True
+
+
+def release_session(token: str) -> None:
+    session = get_session(token) or {}
+    expires_at = _parse_dt(session.get("expires_at"))
+    renewed = _due_renewal(session, expires_at, _now_dt()) if expires_at is not None else None
+    if renewed is None:
+        end_session_use(token)
+        return
+    _renew_session_in_background(token, {"expires_at": renewed.isoformat()}, lambda: end_session_use(token))
 
 
 def authenticate(token: str | None, *, background: bool = False) -> dict[str, Any] | None:
     if not token:
         return None
     session = get_session(token)
+    expired = session is not None and login_session_expired(session, _now_dt())
+    if expired:
+        session = get_session(token)
+        expired = session is not None and login_session_expired(session, _now_dt())
     if session is None:
         return None
 
     expires_at = _parse_dt(session.get("expires_at"))
-    if expires_at is None or _now_dt() >= expires_at:
+    if expires_at is None or expired:
         _session_write_best_effort(lambda: delete_session(token), "an expired session removal")
         return None
 
@@ -791,7 +831,7 @@ def authenticate(token: str | None, *, background: bool = False) -> dict[str, An
         _session_write_best_effort(lambda: delete_session(token), "a disabled user's session removal")
         return None
 
-    if not (background and str(session.get("client") or "") == "web" and "idle_timeout_seconds" in session):
+    if _extended_by(session, background=background):
         renewed = _due_renewal(session, expires_at, _now_dt())
         if renewed is not None:
             _renew_session_in_background(token, {"expires_at": renewed.isoformat()})

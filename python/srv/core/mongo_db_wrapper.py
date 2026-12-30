@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import threading
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timezone
 from typing import Any, TypeVar
@@ -51,6 +51,8 @@ USERS: dict[str, dict[str, Any]] = {}
 # Custom roles by ID; the built-in ones live in services/rbac.py.
 CUSTOM_ROLES: dict[str, dict[str, Any]] = {}
 SESSIONS: dict[str, dict[str, Any]] = {}
+_SESSION_USES: Counter[str] = Counter()
+_SESSION_USES_LOCK = threading.Lock()
 # Audit records when there is no catalog database, newest last.
 AUDIT_RECORDS: deque[dict[str, Any]] = deque(maxlen=10_000)
 SYSTEM_STATE: dict[str, dict[str, Any]] = {}
@@ -795,10 +797,25 @@ def _moment_of(value: Any) -> datetime | None:
     return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment
 
 
+def begin_session_use(token: str) -> None:
+    with _SESSION_USES_LOCK:
+        _SESSION_USES[session_key(token)] += 1
+
+
+def end_session_use(token: str) -> None:
+    key = session_key(token)
+    with _SESSION_USES_LOCK:
+        _SESSION_USES[key] -= 1
+        if _SESSION_USES[key] <= 0:
+            del _SESSION_USES[key]
+
+
 def login_session_expired(session: dict[str, Any], now: datetime) -> bool:
     expires_at = _moment_of(session.get("expires_at"))
     absolute_expires_at = _moment_of(session.get("absolute_expires_at"))
-    return expires_at is None or expires_at <= now or (absolute_expires_at is not None and absolute_expires_at <= now)
+    if expires_at is None or (absolute_expires_at is not None and absolute_expires_at <= now):
+        return True
+    return expires_at <= now and session.get("token") not in _SESSION_USES
 
 
 def load_sessions() -> dict[str, dict[str, Any]]:

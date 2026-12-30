@@ -8,7 +8,7 @@ import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 try:
     from fastapi.testclient import TestClient
@@ -24,7 +24,8 @@ from pymongo.errors import PyMongoError
 from python.srv.backup_server import app
 from python.srv.core import mongo_db_wrapper
 from python.srv.core.mongo_db_wrapper import SESSIONS, USERS, renew_session, session_key
-from python.srv.services import auth_service
+from python.srv.services import auth_service, history_retention
+from python.srv.services.api_errors import api_error
 from python.tests.cheap_passwords import set_up_module
 
 
@@ -41,6 +42,7 @@ BOOTSTRAP_ENV = {
 def _reset_auth_state() -> None:
     USERS.clear()
     SESSIONS.clear()
+    mongo_db_wrapper._SESSION_USES.clear()
     auth_service.reset_login_lockout_state_for_testing()
 
 
@@ -351,6 +353,11 @@ class ReportedExpiryTests(AuthApiTestCase):
         self.assertIsNone(response.json()["absolute_expires_at"])
 
 
+def _renew_at_once(token: str, fields: dict, then=lambda: None) -> None:
+    renew_session(token, fields)
+    then()
+
+
 class InactivityTimeoutTests(AuthApiTestCase):
     def setUp(self) -> None:
         super().setUp()
@@ -358,9 +365,7 @@ class InactivityTimeoutTests(AuthApiTestCase):
         clock = patch.object(auth_service, "_now_dt", side_effect=lambda: self.now)
         clock.start()
         self.addCleanup(clock.stop)
-        synchronous = patch.object(
-            auth_service, "_renew_session_in_background", side_effect=lambda token, fields: renew_session(token, fields)
-        )
+        synchronous = patch.object(auth_service, "_renew_session_in_background", side_effect=_renew_at_once)
         synchronous.start()
         self.addCleanup(synchronous.stop)
 
@@ -453,6 +458,177 @@ class InactivityTimeoutTests(AuthApiTestCase):
             self.assertLessEqual(self._expires_at(token), ceiling)
         self.now = ceiling + timedelta(seconds=1)
         self.assertEqual(self._get(token).status_code, 401)
+
+
+class LongRequestTests(AuthApiTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.now = datetime.now(timezone.utc)
+        self.enterContext(patch.object(auth_service, "_now_dt", side_effect=lambda: self.now))
+        self.enterContext(patch.object(auth_service, "_renew_session_in_background", side_effect=_renew_at_once))
+
+    def _get(self, token: str, *, refresh: bool = False):
+        headers = self._auth_headers(token) | ({"X-ABR-Refresh": "1"} if refresh else {})
+        return self.client.get("/api/v1/auth/me", headers=headers)
+
+    def _request_that_takes(self, seconds: int, token: str, *, meanwhile=lambda: None, refresh: bool = False, error=None):
+        whoami = auth_service.whoami
+
+        def slow(user_id: str, session_token: str | None = None):
+            slow_whoami.side_effect = whoami
+            self.now += timedelta(seconds=seconds)
+            meanwhile()
+            if error is not None:
+                raise error
+            return whoami(user_id, session_token)
+
+        with patch.object(auth_service, "whoami", side_effect=slow) as slow_whoami:
+            response = self._get(token, refresh=refresh)
+        self.assertEqual(mongo_db_wrapper._SESSION_USES, {})
+        return response
+
+    def _expires_at(self, token: str) -> datetime:
+        return datetime.fromisoformat(SESSIONS[session_key(token)]["expires_at"])
+
+    def test_the_next_command_works_after_one_longer_than_the_session(self) -> None:
+        for client, duration in (("cli", None), ("web", 300)):
+            with self.subTest(client):
+                token = self._login(client_type=client, duration_seconds=duration).json()["token"]
+                self.assertEqual(self._request_that_takes(330, token).status_code, 200)
+                self.assertEqual(self._expires_at(token), self.now + timedelta(seconds=300))
+                self.now += timedelta(seconds=299)
+                self.assertEqual(self._get(token).status_code, 200)
+
+    def test_a_session_left_after_a_long_request_still_expires(self) -> None:
+        token = self._login(client_type="cli").json()["token"]
+        self._request_that_takes(330, token)
+        self.now += timedelta(seconds=301)
+        self.assertEqual(self._get(token).status_code, 401)
+
+    def test_a_long_request_that_fails_renews_the_session_too(self) -> None:
+        token = self._login(client_type="cli").json()["token"]
+        failed = self._request_that_takes(330, token, error=api_error(409, "refused", "The repository is in use."))
+        self.assertEqual(failed.status_code, 409)
+        self.assertEqual(self._get(token).status_code, 200)
+
+    def test_another_request_during_a_long_one_does_not_end_the_session(self) -> None:
+        for client, refresh in (("cli", False), ("web", True)):
+            with self.subTest(client):
+                token = self._login(client_type=client, duration_seconds=300 if client == "web" else None).json()["token"]
+                answers = []
+
+                def ask(token=token, refresh=refresh, answers=answers) -> None:
+                    answers.append(self._get(token, refresh=refresh).status_code)
+
+                self._request_that_takes(330, token, meanwhile=ask)
+                self.assertEqual(answers, [200])
+                self.assertEqual(self._get(token).status_code, 200)
+
+    def test_the_history_clean_up_keeps_a_session_in_use(self) -> None:
+        token = self._login(client_type="cli").json()["token"]
+        idle = self._login(client_type="cli").json()["token"]
+        removed = []
+        self._request_that_takes(330, token, meanwhile=lambda: removed.append(history_retention.prune_login_sessions(self.now)))
+        self.assertEqual(removed, [1])
+        self.assertNotIn(session_key(idle), SESSIONS)
+        self.assertEqual(self._get(token).status_code, 200)
+
+    def test_a_session_ended_during_a_long_request_stays_ended(self) -> None:
+        for ended in ("logout", "disabled"):
+            with self.subTest(ended):
+                token = self._login(client_type="cli").json()["token"]
+                user = next(iter(USERS.values()))
+
+                def end(user=user, ended=ended, token=token) -> None:
+                    if ended == "logout":
+                        auth_service.logout(token)
+                    else:
+                        USERS[user["id"]] = {**user, "enabled": False}
+
+                self._request_that_takes(330, token, meanwhile=end)
+                self.assertEqual(self._get(token).status_code, 401)
+                self.assertNotIn(session_key(token), SESSIONS)
+
+    def test_a_long_background_refresh_does_not_extend_a_web_session(self) -> None:
+        token = self._login(client_type="web", duration_seconds=300).json()["token"]
+        self._request_that_takes(330, token, refresh=True)
+        self.assertEqual(self._get(token).status_code, 401)
+
+    def test_a_long_request_does_not_carry_a_web_session_past_its_ceiling(self) -> None:
+        with patch.dict("os.environ", {"ABR_WEB_SESSION_LIFETIME_SECONDS": "600"}):
+            token = self._login(client_type="web", duration_seconds=300).json()["token"]
+        self._request_that_takes(601, token)
+        self.assertEqual(self._get(token).status_code, 401)
+
+    def test_a_long_request_during_an_outage_renews_the_session(self) -> None:
+        token = self._login(client_type="cli").json()["token"]
+        auth_service._renew_session_in_background.side_effect = lambda token, fields, then=lambda: None: (
+            auth_service._save_session_renewal(token, fields), then()
+        )
+        with patch.object(mongo_db_wrapper, "get_database", return_value=_UnwritableCatalog()):
+            self._request_that_takes(330, token)
+            self.assertEqual(self._get(token).status_code, 200)
+
+
+class SessionReleaseTests(AuthApiTestCase):
+    def test_a_session_counts_as_in_use_until_its_renewal_is_stored(self) -> None:
+        token = self._login(client_type="cli").json()["token"]
+        self.assertTrue(auth_service.hold_session(token))
+        renew_session(token, {"expires_at": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()})
+        works = []
+        with patch.object(auth_service, "threading", SimpleNamespace(Thread=lambda target, **_: SimpleNamespace(start=lambda: works.append(target)))):
+            auth_service.release_session(token)
+        self.assertEqual(self.client.get("/api/v1/auth/me", headers=self._auth_headers(token)).status_code, 200)
+        works[0]()
+        self.assertEqual(mongo_db_wrapper._SESSION_USES, {})
+        self.assertEqual(self.client.get("/api/v1/auth/me", headers=self._auth_headers(token)).status_code, 200)
+
+    def test_a_renewal_under_way_releases_the_session_when_it_is_stored(self) -> None:
+        token = self._login(client_type="cli").json()["token"]
+        later = (datetime.now(timezone.utc) + timedelta(seconds=300)).isoformat()
+        works = []
+        thread = lambda target, **_: SimpleNamespace(start=lambda: works.append(target))
+        with patch.object(auth_service, "threading", SimpleNamespace(Thread=thread)):
+            auth_service._renew_session_in_background(token, {"expires_at": later})
+            auth_service.hold_session(token)
+            renew_session(token, {"expires_at": datetime.now(timezone.utc).isoformat()})
+            auth_service.release_session(token)
+            self.assertIsNotNone(auth_service.authenticate(token))
+        self.assertEqual(len(works), 1)
+        works[0]()
+        self.assertEqual((mongo_db_wrapper._SESSION_USES, auth_service._SESSION_RENEWALS_IN_FLIGHT), ({}, {}))
+        self.assertIsNotNone(auth_service.authenticate(token))
+
+    def test_a_renewal_stored_while_a_request_is_checked_counts(self) -> None:
+        token = self._login(client_type="cli").json()["token"]
+        renewed = SESSIONS[session_key(token)]
+        old = {**renewed, "expires_at": datetime.now(timezone.utc).isoformat()}
+        with patch.object(auth_service, "get_session", side_effect=[old, renewed]):
+            self.assertIsNotNone(auth_service.authenticate(token))
+        self.assertIn(session_key(token), SESSIONS)
+
+    def test_a_request_checked_while_another_one_ends_judges_the_session_once(self) -> None:
+        token = self._login(client_type="cli").json()["token"]
+        auth_service.hold_session(token)
+        renew_session(token, {"expires_at": datetime.now(timezone.utc).isoformat()})
+        parse = auth_service._parse_dt
+
+        def released_meanwhile(value):
+            if mongo_db_wrapper._SESSION_USES:
+                auth_service.end_session_use(token)
+            return parse(value)
+
+        with patch.object(auth_service, "_parse_dt", side_effect=released_meanwhile):
+            self.assertIsNotNone(auth_service.authenticate(token))
+        self.assertIn(session_key(token), SESSIONS)
+
+    def test_a_renewal_that_cannot_start_leaves_no_session_in_use(self) -> None:
+        token = self._login(client_type="cli").json()["token"]
+        auth_service.hold_session(token)
+        renew_session(token, {"expires_at": datetime.now(timezone.utc).isoformat()})
+        with patch.object(auth_service, "threading", SimpleNamespace(Thread=Mock(side_effect=RuntimeError("can't start new thread")))):
+            auth_service.release_session(token)
+        self.assertEqual((mongo_db_wrapper._SESSION_USES, auth_service._SESSION_RENEWALS_IN_FLIGHT), ({}, {}))
 
 
 class SessionTouchTests(InactivityTimeoutTests):

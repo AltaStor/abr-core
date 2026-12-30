@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from python.srv.core.mongo_db_wrapper import USERS
 from python.srv.services import auth_service, rbac
@@ -21,14 +22,33 @@ def require_session(
     request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme)
 ) -> dict:
     token = credentials.credentials if credentials else None
-    session = auth_service.authenticate(token, background=is_background_refresh(request.headers))
+    background = is_background_refresh(request.headers)
+    session = auth_service.authenticate(token, background=background)
     if session is None:
         raise api_error(401, "unauthorized", "Missing, invalid, or expired session token.")
+    if getattr(request.state, "held_session", None) is None and auth_service.hold_session(token, background=background):
+        request.state.held_session = token
 
     request.state.user_id = session["user_id"]
     request.state.user_name = session["user_name"]
     request.state.session_token = session["token"]
     return session
+
+
+class SessionUseMiddleware:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        state = scope.setdefault("state", {})
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            if state.get("held_session") is not None:
+                auth_service.release_session(state["held_session"])
 
 
 def authorize(function_id: str) -> Callable[..., dict]:
