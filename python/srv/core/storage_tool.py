@@ -101,6 +101,10 @@ class DiskToolUnreadData(StorageToolError):
     pass
 
 
+class DiskToolStalled(StorageToolError):
+    """The tool was stopped, since it had moved no data for too long."""
+
+
 def _coerce_bool(value: Any, *, default: bool) -> bool:
     if value is None:
         return default
@@ -1201,7 +1205,20 @@ def verify_disk_tool_backup(
     on_progress: Callable[[int, int], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
 ) -> None:
-    """Check a stored backup. When should_cancel answers true, the tool is ended and ProcessCancelled raised."""
+    """Check a stored backup. When should_cancel answers true, the tool is ended and ProcessCancelled raised.
+
+    Without a timeout the check may take as long as it reads data. When it has read none for as long as a disk tool may
+    stand still, it is stopped and DiskToolUnreadData raised: that says nothing about the backup.
+    """
+    limits: dict[str, Any] = {"timeout": timeout}
+    if timeout is None:
+        limits = {
+            "stall_seconds": env_int("BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS"),
+            # A new percentage counts as data read too, so the tool has to report it
+            "on_progress": lambda _percent, _block: None,
+        }
+    if on_progress is not None:
+        limits["on_progress"] = on_progress
     try:
         run_disk_tool(
             [
@@ -1212,13 +1229,17 @@ def verify_disk_tool_backup(
                 *disk_tool_storage_args(repository, abr_path=abr_path),
                 "--json",
             ],
-            timeout=timeout,
-            on_progress=on_progress,
             progress_poll_seconds=VERIFY_PROGRESS_POLL_SECONDS,
             should_cancel=should_cancel,
+            **limits,
         )
     except DiskToolCorruptBackup:
         raise
+    except DiskToolStalled as exc:
+        raise DiskToolUnreadData(
+            f"Backup {backup_name} in {abr_path or 'the repository'} was not checked in full: the {exc}. "
+            "Verify it again once the storage that holds it answers"
+        ) from exc
     except StorageToolError as exc:
         try:
             document = parse_disk_tool_json(exc.result_stdout)
@@ -2093,7 +2114,7 @@ def run_disk_tool(
         raise StorageToolError(timed_out_message(timeout, stderr)) from exc
     except DataPathStalled as exc:
         logger.warning("Storage operation %s moved no data for %ds and was stopped", operation, int(exc.idle_seconds))
-        raise StorageToolError(stalled_message(exc.idle_seconds, f"{exc.stdout}\n{exc.stderr}")) from exc
+        raise DiskToolStalled(stalled_message(exc.idle_seconds, f"{exc.stdout}\n{exc.stderr}")) from exc
 
     elapsed = time.monotonic() - started
     if completed.returncode != 0:

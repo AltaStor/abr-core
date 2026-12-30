@@ -119,6 +119,11 @@ All notable changes to this project are documented in this file.
 - A synthetic full or a backup copy of a disk to or from a slow repository was stopped after the time the whole disk
   takes at 10 MB/s, although its data was still moving. It is now stopped only when no data moves for
   `BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS` (15 minutes).
+- `abr backup verify`, the verify schedule of a job and `abr repo verify` failed a disk whose check took longer than one
+  hour, although its data was still being read. A check is now stopped only when it reads no data for
+  `BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS` (15 minutes). The verify then says that the disk was not checked in full,
+  and marks nothing as corrupt. The setting `ALTASTOR_VERIFY_TIMEOUT_SECONDS` is gone. The check of the backup data after
+  a failed Proxmox VE restore had no limit, and has the same one now.
 - vSphere: a backup to a NAS that is slow or away for a few minutes failed after 180 seconds with "Lost the connection to
   ESXi host", although the host was fine. The time in which the disk tool waits for the repository is now counted apart
   and limited by `BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS` (15 minutes), and the session and the error name the

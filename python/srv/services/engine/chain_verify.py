@@ -56,7 +56,6 @@ from python.srv.services.engine.job_records import DEFAULT_VERIFY_WHOLE_CHAIN_EV
 
 LOGGER = logging.getLogger(__name__)
 
-VERIFY_ARTIFACT_TIMEOUT_SECONDS = env_int("ALTASTOR_VERIFY_TIMEOUT_SECONDS")
 VERIFY_CONCURRENCY = env_int("ALTASTOR_VERIFY_CONCURRENCY")
 # A quick check of a disk reads its index alone
 QUICK_VERIFY_TIMEOUT_SECONDS = 300
@@ -710,7 +709,6 @@ def _verify_disk_artifact(
             abr_path,
             abr_backup_name,
             encryption_key=encryption_key,
-            timeout=VERIFY_ARTIFACT_TIMEOUT_SECONDS,
             on_progress=on_progress,
             should_cancel=should_cancel,
         )

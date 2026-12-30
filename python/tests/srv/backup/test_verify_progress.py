@@ -431,14 +431,14 @@ class StorageToolVerifyProgressTests(unittest.TestCase):
 
     @patch("python.srv.core.storage_tool.run_capped")
     @patch("python.srv.core.storage_tool.default_disk_tool_path")
-    def test_a_call_without_progress_keeps_the_plain_wait_path(
+    def test_a_call_with_a_timeout_and_no_progress_keeps_the_plain_wait_path(
         self, tool_path_mock, run_capped_mock
     ) -> None:
         with tempfile.NamedTemporaryFile(suffix=".sh") as launcher:
             tool_path_mock.return_value = Path(launcher.name)
             run_capped_mock.return_value = CompletedProcess(args=[], returncode=0, stdout="", stderr="")
 
-            verify_disk_tool_backup({"type": "local", "path": "/repo"}, "vm-1/task-1", "01-disk.vmdk")
+            verify_disk_tool_backup({"type": "local", "path": "/repo"}, "vm-1/task-1", "01-disk.vmdk", timeout=120)
 
         self.assertNotIn("on_progress", run_capped_mock.call_args.kwargs)
 
