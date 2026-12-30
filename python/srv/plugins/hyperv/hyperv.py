@@ -344,14 +344,6 @@ def recorded_adapter_settings(adapter: Dict[str, Any]) -> Dict[str, Any]:
     return dict(settings) if isinstance(settings, dict) else {}
 
 
-def tool_location(args: List[str]) -> str:
-    for flag in ("--path", "--folder"):
-        if flag in args:
-            position = args.index(flag) + 1
-            return str(args[position]) if position < len(args) else ""
-    return ""
-
-
 def split_access_keys(command: List[str]) -> Tuple[List[str], List[Tuple[str, str]]]:
     """Take the S3 access keys out of a tool command, for a tool that reads them from its standard input."""
     argv: List[str] = []
@@ -1622,11 +1614,11 @@ class HyperVNode(Hypervisor):
             while shell.state == PSInvocationState.RUNNING:
                 if should_cancel is not None and should_cancel():
                     _stop_pipeline(shell, node)
-                    self._end_tool(node, args)
+                    self._end_tool(node, output.host_process)
                     raise ProcessCancelled("cancellation requested")
                 if timeout and time.monotonic() - started > timeout:
                     _stop_pipeline(shell, node)
-                    self._end_tool(node, args)
+                    self._end_tool(node, output.host_process)
                     raise HyperVError(f"abr-vhdx-tool on {node} did not finish within {int(timeout)}s")
                 try:
                     shell.poll_invoke(timeout=2)
@@ -1673,22 +1665,23 @@ class HyperVNode(Hypervisor):
         logger.warning("Lost the WinRM connection to %s:%s (%s): %s", transport.server, transport.port, detail, exc)
         return HyperVUnreachableError(transport.server, [transport.port], detail, protocol=protocol)
 
-    def _end_tool(self, node: str, args: List[str]) -> None:
-        location = tool_location(args)
-        if not location:
+    def _end_tool(self, node: str, host_process: int | None) -> None:
+        """End the tool of one run. Other runs may work on the same backup or repository, and go on."""
+        if not host_process:
             return
         try:
-            stopped = self.stop_disk_tool(node, [location])
+            stopped = self._stop_tools(node, {"host_process": host_process})
         except Exception as exc:
-            logger.warning("Could not end abr-vhdx-tool writing %s on %s: %s", location, node, exc)
+            logger.warning("Could not end abr-vhdx-tool under process %s on %s: %s", host_process, node, exc)
             return
         if stopped:
-            logger.info("Ended %s on %s, which was still working on %s", ", ".join(stopped), node, location)
+            logger.info("Ended %s on %s, which went on after its run was stopped", ", ".join(stopped), node)
 
     def stop_disk_tool(self, node: str, paths: list[str]) -> list[str]:
-        if not paths:
-            return []
-        rows = self._run_script("stop_disk_tool.ps1", {"paths": paths}, node)
+        return self._stop_tools(node, {"paths": paths}) if paths else []
+
+    def _stop_tools(self, node: str, which: Dict[str, Any]) -> list[str]:
+        rows = self._run_script("stop_disk_tool.ps1", which, node)
         return [str(item) for item in ((rows[0] if rows else {}).get("stopped") or [])]
 
     def _disk_entry(self, row: Dict[str, Any]) -> Dict[str, Any]:
@@ -1975,14 +1968,15 @@ class HyperVNode(Hypervisor):
         return run_hyperv_restore(task, progress_callback=progress_callback)
 
 class _ToolOutput:
-    """Sorts what abr-vhdx-tool prints: ``NN%`` progress lines, the exit code
-    the runner script appends, and everything else."""
+    """Sorts what abr-vhdx-tool prints: ``NN%`` progress lines, the process
+    and the exit code the runner script adds, and everything else."""
 
     def __init__(self, on_progress: Any = None, secrets: List[str] | None = None, *, on_allocation: Any = None) -> None:
         self.on_progress = on_progress
         self.on_allocation = on_allocation
         self.lines: List[str] = []
         self.exit_code: int | None = None
+        self.host_process: int | None = None
         self._secrets = [secret for secret in secrets or [] if secret]
 
     def feed(self, text: str) -> None:
@@ -1994,6 +1988,9 @@ class _ToolOutput:
                     self.exit_code = int(line.split("=", 1)[1].strip())
                 except ValueError:
                     self.exit_code = -1
+                continue
+            if line.startswith("ABR_TOOL_HOST="):
+                self.host_process = int(line.split("=", 1)[1])
                 continue
             percent = vhdx_tool.progress_percent(line)
             if percent is not None:

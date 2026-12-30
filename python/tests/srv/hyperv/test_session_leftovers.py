@@ -12,30 +12,40 @@ from unittest.mock import patch
 from python.srv.core import task_pool
 from python.srv.core.mongo_db_wrapper import TASKS
 from python.srv.plugins.hyperv import hyperv, hyperv_backup
-from python.srv.plugins.hyperv.hyperv import HyperVNode, tool_location
+from python.srv.plugins.hyperv.hyperv import HyperVNode, _ToolOutput
 from python.srv.services import backup_catalog
 
 BUSY = OSError(errno.EBUSY, "Device or resource busy", "/mnt/share/vm/task-1/01-disk.vhdx.abrd")
 
 
-class ToolLocationTests(unittest.TestCase):
-    def test_the_session_folder_or_s3_path_identifies_the_tool_run(self) -> None:
-        self.assertEqual(tool_location(["backup", "--mode", "file", "--folder", r"\\nas\share\vm\task-1"]), r"\\nas\share\vm\task-1")
-        self.assertEqual(tool_location(["backup", "--mode", "s3", "--folder", "bucket", "--path", "prefix/vm/task-1"]), "prefix/vm/task-1")
-        self.assertEqual(tool_location(["info", "--json"]), "")
-        self.assertEqual(tool_location(["backup", "--folder"]), "")
+class EndToolTests(unittest.TestCase):
+    def test_a_run_knows_the_process_its_tool_was_started_by(self) -> None:
+        output = _ToolOutput()
 
-    def test_a_stopped_run_ends_the_tool_that_works_on_its_folder(self) -> None:
+        output.feed("ABR_TOOL_HOST=4711")
+        output.feed("Virtual disk attached")
+
+        self.assertEqual(output.host_process, 4711)
+        self.assertEqual(output.lines, ["Virtual disk attached"])
+
+    def test_a_stopped_run_ends_its_own_tool_only(self) -> None:
         node = HyperVNode.__new__(HyperVNode)
-        with patch.object(HyperVNode, "stop_disk_tool", return_value=["abr-vhdx-tool (process 42)"]) as stop:
-            node._end_tool("HV-NODE-01", ["backup", "--folder", r"\\nas\share\vm\task-1"])
+        with patch.object(HyperVNode, "_run_script", return_value=[{"stopped": ["abr-vhdx-tool (process 42)"]}]) as script:
+            node._end_tool("HV-NODE-01", 4711)
 
-        stop.assert_called_once_with("HV-NODE-01", [r"\\nas\share\vm\task-1"])
+        script.assert_called_once_with("stop_disk_tool.ps1", {"host_process": 4711}, "HV-NODE-01")
+
+    def test_a_run_whose_tool_never_started_ends_nothing(self) -> None:
+        node = HyperVNode.__new__(HyperVNode)
+        with patch.object(HyperVNode, "_run_script") as script:
+            node._end_tool("HV-NODE-01", None)
+
+        script.assert_not_called()
 
     def test_a_host_that_cannot_end_the_tool_does_not_hide_the_stop(self) -> None:
         node = HyperVNode.__new__(HyperVNode)
-        with patch.object(HyperVNode, "stop_disk_tool", side_effect=ConnectionError("gone")), self.assertLogs(hyperv.logger, "WARNING"):
-            node._end_tool("HV-NODE-01", ["backup", "--folder", r"\\nas\share\vm\task-1"])
+        with patch.object(HyperVNode, "_run_script", side_effect=ConnectionError("gone")), self.assertLogs(hyperv.logger, "WARNING"):
+            node._end_tool("HV-NODE-01", 4711)
 
 
 class DiscardTests(unittest.TestCase):

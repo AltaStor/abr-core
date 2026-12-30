@@ -83,6 +83,7 @@ $secrets = [ordered]@{
     'source-key' = $SourceKey; 'source-access-key' = $SourceAccessKey; 'source-secret-key' = $SourceSecretKey
 }
 $stdin = @($secrets.GetEnumerator() | Where-Object { $_.Value } | ForEach-Object { '{0}={1}' -f $_.Key, (ConvertTo-PlainText $_.Value) })
+"ABR_TOOL_HOST=$PID"
 foreach ($name in $names) { Set-Item -Path "Env:$name" -Value ([string]$ToolEnv[$name]) }
 $savedEncoding = $global:OutputEncoding
 try {
