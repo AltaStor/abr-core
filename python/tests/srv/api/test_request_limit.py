@@ -91,6 +91,18 @@ class RequestLimitTests(unittest.TestCase):
                     self._assert_refused(self._post(path, 64 * KIB + 1, chunked=chunked), 413, "request_too_large", 64 * KIB)
                     self.assertNotEqual(self._post(path, 64 * KIB, chunked=chunked).status_code, 413)
 
+    def test_the_import_limit_is_for_those_who_may_import(self) -> None:
+        auth_service.create_user({"name": "et-auditor", "password": "placeholder-password", "role": "auditor"})
+        auditor = self._login(name="et-auditor").json()["token"]
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked):
+                refused = self._post(IMPORT, 150 * KIB, token=auditor, chunked=chunked)
+                self._assert_refused(refused, 403, "permission_denied")
+                self.assertNotIn(self._post(IMPORT, 150 * KIB, token=self.token, chunked=chunked).status_code, (401, 403, 413))
+        with patch("python.srv.services.audit_service.append_audit_record") as recorded:
+            self.assertEqual(self._post(IMPORT, 90 * KIB, token=auditor).status_code, 403)
+        recorded.assert_called()
+
     def test_an_expired_session_is_told_to_sign_in(self) -> None:
         renew_session(self.token, {"expires_at": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()})
         for chunked in (False, True):

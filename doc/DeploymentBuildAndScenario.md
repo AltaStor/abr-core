@@ -245,7 +245,9 @@ An import from a file is one request with the whole file in base64, which makes
 it a third larger than the file. For a larger export set a higher
 `ABR_MAX_IMPORT_BYTES`, in bytes, or import a configuration backup from its
 repository (`abr system import --repo`), which has no such limit. A higher
-`ABR_MAX_REQUEST_BYTES` counts for imports too.
+`ABR_MAX_REQUEST_BYTES` counts for imports too. The larger size is for users who
+may import (`system.import`); a request over `ABR_MAX_REQUEST_BYTES` of another
+user gets 403 `permission_denied` and is not kept.
 
 A request over 64 KiB whose session has expired gets 401 `unauthorized`, as any
 other does.

@@ -14,7 +14,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from python.srv.core.server_defaults import env_int
-from python.srv.services import auth_service
+from python.srv.services import auth_service, rbac
 from python.srv.services.api_errors import ApiError, api_error
 
 LOGGER = logging.getLogger(__name__)
@@ -25,12 +25,17 @@ SIGN_IN_PATH = "/api/v1/auth/login"
 IMPORT_PATH = "/api/v1/system/catalog-restore"
 REQUEST_SETTING = "ABR_MAX_REQUEST_BYTES"
 IMPORT_SETTING = "ABR_MAX_IMPORT_BYTES"
+IMPORT_FUNCTION = "system.import"
+
+
+def common_limit() -> int:
+    return env_int(REQUEST_SETTING, minimum=SIGNED_OUT_BYTES)
 
 
 def request_limit(path: str) -> tuple[int, str | None]:
     if path == SIGN_IN_PATH:
         return SIGNED_OUT_BYTES, None
-    limit = env_int(REQUEST_SETTING, minimum=SIGNED_OUT_BYTES)
+    limit = common_limit()
     if path != IMPORT_PATH:
         return limit, REQUEST_SETTING
     return max(limit, env_int(IMPORT_SETTING, minimum=SIGNED_OUT_BYTES)), IMPORT_SETTING
@@ -43,12 +48,18 @@ def _too_large(limit: int, condition: str = "") -> ApiError:
     )
 
 
-def _refusal_of_signed_out(headers: Headers) -> ApiError | None:
+def _refusal_of_sender(headers: Headers, function_id: str | None) -> ApiError | None:
     scheme, token = get_authorization_scheme_param(headers.get("authorization"))
     if not token or scheme.lower() != "bearer":
         return _too_large(SIGNED_OUT_BYTES, " without a sign-in")
-    if auth_service.authenticate(token, background=True) is None:
+    session = auth_service.authenticate(token, background=True)
+    if session is None:
         return api_error(401, "unauthorized", "Missing, invalid, or expired session token.")
+    if function_id is not None:
+        try:
+            rbac.require(session, function_id)
+        except ApiError as refusal:
+            return refusal
     return None
 
 
@@ -73,7 +84,7 @@ class _LimitedRequest:
         self.limit, self.setting = request_limit(scope["path"])
         self.received = 0
         self.body_ended = False
-        self.signed_in = False
+        self.allowed_bytes = SIGNED_OUT_BYTES
         self.answered = False
         self.refusal: ApiError | None = None
 
@@ -92,9 +103,11 @@ class _LimitedRequest:
     async def _check(self, size: int) -> None:
         if size > self.limit:
             self.refusal = _too_large(self.limit, f"; the server setting {self.setting} changes this" if self.setting else "")
-        elif size > SIGNED_OUT_BYTES and not self.signed_in:
-            self.refusal = await run_in_threadpool(_refusal_of_signed_out, self.headers)
-            self.signed_in = self.refusal is None
+        elif size > self.allowed_bytes:
+            common = min(common_limit(), self.limit)
+            function_id = IMPORT_FUNCTION if size > common else None
+            self.refusal = await run_in_threadpool(_refusal_of_sender, self.headers, function_id)
+            self.allowed_bytes = common if function_id is None else self.limit
 
     async def _next_message(self) -> Message:
         message = await self.receive()
