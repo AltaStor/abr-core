@@ -30,7 +30,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Collection, Mapping
+from typing import Any, Callable, Collection, Mapping, NamedTuple
 from urllib.parse import quote
 
 from ...core import task_history
@@ -436,6 +436,14 @@ def _acquire(lock: threading.Lock, stopped: Callable[[], bool], waiting: Callabl
 _IMPORTING = re.compile(r"^importing drive '(drive-[a-z]+[0-9]+(?:-backup)?)' from '(\S+)'$")
 _SERVING = re.compile(r"^INFO: serving (drive-\S+) from a chain of ([0-9]+) backups? at (\S+)$")
 _TRANSFERRED = re.compile(r"^transferred .* \(([0-9]+(?:\.[0-9]+)?)%\)$")
+NBDKIT_LOG_DIR = "/var/log/abr"
+_COPY_ERROR = re.compile(r"^qemu-img: error while (reading|writing)\b.*?: (.+)$")
+
+
+class CopyError(NamedTuple):
+    drive: str
+    reading: bool
+    reason: str
 
 
 class RestoreLog:
@@ -452,6 +460,7 @@ class RestoreLog:
         self.span = span
         self.lines = 0
         self.errors: list[str] = []
+        self.copy_error: CopyError | None = None
 
     def progress(self) -> int:
         total = sum(self.sizes.values()) or 1
@@ -471,7 +480,11 @@ class RestoreLog:
             return
         serving = _SERVING.match(text)
         importing = _IMPORTING.match(text)
-        if serving:
+        copy_error = _COPY_ERROR.match(text)
+        if copy_error:
+            if self.copy_error is None:
+                self.copy_error = CopyError(self.current, copy_error.group(1) == "reading", copy_error.group(2))
+        elif serving:
             count = int(serving.group(2))
             backups = f"{count} backup{'' if count == 1 else 's'}"
             self.emit(
@@ -707,7 +720,7 @@ def lost_repository(
     common_path: str,
     node_address: str,
     emit: Callable[..., None],
-) -> str | None:
+) -> tuple[str | None, bool]:
     name = repository_name(dict(repository))
     try:
         run_repository, secrets = node_repository(dict(repository), common_path, node_address)
@@ -716,20 +729,35 @@ def lost_repository(
         needed = {key: value for key, value in secrets.items() if key in ("secret_key", "smb_password")}
         reason = shell.helper.check_repository(run_repository, needed)
         if not reason:
-            return None
+            return None, True
         refusal = s3_refusal(dict(repository), reason)
         cause = None if refusal else repository_access_cause(dict(repository), Path(common_path), writes=False)
     except _NODE_CHECK_ERRORS as exc:
         logger.warning("Could not ask node %s whether it reaches repository %s: %s", node, name, exc)
-        return None
+        return None, False
     if refusal:
-        return f"node {node} cannot use repository {name}: {refusal.rstrip('. ')}"
+        return f"node {node} cannot use repository {name}: {refusal.rstrip('. ')}", False
     reason = without_create_hint(reason).rstrip(". ")
     place, parts = _repository_place(run_repository)
     where = "" if all(_names(reason, part) for part in parts) else f" ({place})"
     if cause:
-        return f"node {node} cannot reach repository {name}{where}: {reason}. The cause: {cause}"
-    return f"node {node} lost repository {name}{where} during the copy: {reason}"
+        return f"node {node} cannot reach repository {name}{where}: {reason}. The cause: {cause}", False
+    return f"node {node} lost repository {name}{where} during the copy: {reason}", False
+
+
+def interrupted_copy(
+    error: CopyError, node: str, vmid: str, repository: str, storages: Mapping[str, str], *, reachable: bool
+) -> str:
+    drive = error.drive.removeprefix("drive-").removesuffix("-backup")
+    disk = f"disk {drive}" if drive else "a disk"
+    if not error.reading:
+        target = f"storage {storages[drive]}" if storages.get(drive) else "its new volume"
+        return f"node {node} could not write {disk} to {target} ({error.reason})"
+    again = " but reaches it again now, so it may have lost it for a while" if reachable else ""
+    return (
+        f"node {node} could not read {disk} from repository {repository} during the copy ({error.reason}){again}. See "
+        f"the log nbdkit wrote then, {NBDKIT_LOG_DIR}/nbdkit-{vmid}-{error.drive or '*'}-*.log on that node, for the reason"
+    )
 
 
 def _vm_path(node: str, vmid: str) -> str:
@@ -1509,8 +1537,17 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                 reason = _failure(status, result, log.errors)
                 cause = reason
                 if copy_failed(reason, log.errors):
-                    lost = lost_repository(shell, node, repository, common_path, node_address, emit)
+                    lost, reachable = lost_repository(shell, node, repository, common_path, node_address, emit)
                     damage, whole = damaged_layer(repository, chains, encryption_key, emit)
+                    if log.copy_error and not (lost and log.copy_error.reading):
+                        lost = interrupted_copy(
+                            log.copy_error,
+                            node,
+                            target_vmid,
+                            repository_name(repository),
+                            run_state.get("storages") or {},
+                            reachable=reachable,
+                        )
                     if damage:
                         cause = f"{damage}. PVE reported: {reason}"
                     elif lost:

@@ -978,6 +978,113 @@ class SessionTests(unittest.TestCase):
         self.assertIn("could not be read (Host is down)", message)
         self.assertNotIn("damaged", message)
 
+    def _interrupted_copy(self, *qemu_img: str, drive: str = "drive-scsi0") -> FakeCluster:
+        cluster = self._copy_failure()
+        cluster.log = [
+            f"INFO: serving {drive} from a chain of 3 backups at /dev/nbd0",
+            f"importing drive '{drive}' from '/dev/nbd0'",
+            *qemu_img,
+            *cluster.log,
+        ]
+        return cluster
+
+    def _failed_restore(self, cluster: FakeCluster, **verified) -> str:
+        with patch.object(pve_restore, "verify_disk_tool_backup", **verified), self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster)
+        return str(caught.exception)
+
+    def test_a_copy_that_could_not_read_names_the_loss_after_the_repository_is_back(self):
+        message = self._failed_restore(
+            self._interrupted_copy(
+                "qemu-img: error while reading at byte 8388608: Input/output error",
+                "qemu-img: error while reading at byte 4194304: Input/output error",
+            )
+        )
+
+        self.assertIn(
+            "failed: the backup data is whole; node node1 could not read disk scsi0 from repository S3 during the copy "
+            "(Input/output error) but reaches it again now, so it may have lost it for a while. See the log "
+            "nbdkit wrote then, /var/log/abr/nbdkit-120-drive-scsi0-*.log on that node, for the reason. PVE reported: copy failed: command",
+            message,
+        )
+        self.assertIn("VM 120 the restore had created was removed", message)
+
+    def test_a_copy_that_could_not_read_names_its_log_when_the_node_cannot_be_asked(self):
+        cluster = self._interrupted_copy("qemu-img: error while reading at byte 0: Input/output error")
+        cluster.shell_.unreachable = [None, pve_restore.SshError("connection reset")]
+        message = self._failed_restore(cluster, side_effect=pve_restore.StorageToolError("no access"))
+
+        self.assertIn("failed: node node1 could not read disk scsi0 from repository S3 during the copy (Input/output error). See the log nbdkit wrote then", message)
+        self.assertNotIn("again", message)
+        self.assertNotIn("whole", message)
+
+    def test_a_copy_that_could_not_write_names_the_target_storage_and_not_the_repository(self):
+        cluster = self._interrupted_copy("qemu-img: error while writing at byte 20971520: No space left on device")
+        message = self._failed_restore(cluster)
+
+        self.assertIn(
+            "failed: the backup data is whole; node node1 could not write disk scsi0 to storage local-lvm (No space left "
+            "on device). PVE reported: copy failed",
+            message,
+        )
+        self.assertNotIn("repository", message)
+        self.assertNotIn("nbdkit-", message)
+
+    def test_a_full_target_is_named_even_when_the_node_lost_the_repository(self):
+        cluster = self._interrupted_copy("qemu-img: error while writing at byte 20971520: No space left on device")
+        cluster.shell_.unreachable = [None, "Timeout was reached"]
+        message = self._failed_restore(cluster)
+
+        self.assertIn("node node1 could not write disk scsi0 to storage local-lvm (No space left on device)", message)
+        self.assertNotIn("lost repository", message)
+
+    def test_an_in_place_copy_that_could_not_read_keeps_its_note(self):
+        cluster = self._interrupted_copy("qemu-img: error while reading at byte 0: Input/output error")
+        cluster.state = "stopped"
+        cluster.config_after_start = {"memory": "128", "meta": "rtime=1"}
+        with patch.object(pve_restore, "verify_disk_tool_backup"), self.assertRaises(PveRestoreError) as caught:
+            self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+        message = str(caught.exception)
+
+        self.assertIn("node node1 could not read disk scsi0 from repository S3", message)
+        self.assertIn("/var/log/abr/nbdkit-9002-drive-scsi0-*.log", message)
+        self.assertIn("PVE had removed the drives of web (9002)", message)
+
+    def test_a_lost_repository_and_damaged_data_come_before_the_error_of_the_copy(self):
+        line = "qemu-img: error while reading at byte 0: Input/output error"
+        lost = self._interrupted_copy(line)
+        lost.shell_.unreachable = [None, "Timeout was reached"]
+        self.assertIn("node node1 lost repository S3", self._failed_restore(lost))
+        damaged = pve_restore.DiskToolCorruptBackup("CRC32C mismatch for restored chunk 0!", corrupt_ranges=1, data_ranges=40)
+        message = self._failed_restore(self._interrupted_copy(line), side_effect=damaged)
+        self.assertIn("failed: the backup data is damaged", message)
+        self.assertNotIn("could not read disk", message)
+
+    def test_the_first_error_of_the_disk_being_copied_counts(self):
+        log = RestoreLog({"drive-scsi0": 1, "drive-tpmstate0-backup": 1}, lambda *args, **kwargs: None)
+        for line in (
+            "importing drive 'drive-scsi0' from '/dev/nbd0'",
+            "transferred 1.0 GiB of 1.0 GiB (100.00%)",
+            "importing drive 'drive-tpmstate0-backup' from '/dev/nbd0'",
+            "qemu-img: error while reading block status at byte 7: Input/output error",
+            "qemu-img: error while writing at byte 9: No space left on device",
+        ):
+            log.line(line)
+        self.assertEqual(log.copy_error, pve_restore.CopyError("drive-tpmstate0-backup", True, "Input/output error"))
+        self.assertEqual(log.errors, [])
+        text = pve_restore.interrupted_copy(log.copy_error, NODE, "120", "S3", {}, reachable=False)
+        self.assertIn("disk tpmstate0 from", text)
+        self.assertIn("/var/log/abr/nbdkit-120-drive-tpmstate0-backup-*.log", text)
+        written = pve_restore.CopyError("drive-tpmstate0-backup", False, "No space left on device")
+        self.assertIn("disk tpmstate0 to storage zfs", pve_restore.interrupted_copy(written, NODE, "120", "S3", {"tpmstate0": "zfs"}, reachable=True))
+
+    def test_an_error_whose_disk_is_not_known_names_every_log_of_the_vm(self):
+        text = pve_restore.interrupted_copy(pve_restore.CopyError("", True, "Input/output error"), NODE, "120", "S3", {}, reachable=True)
+        self.assertIn("could not read a disk from", text)
+        self.assertIn("/var/log/abr/nbdkit-120-*-*.log", text)
+        text = pve_restore.interrupted_copy(pve_restore.CopyError("", False, "Input/output error"), NODE, "120", "S3", {}, reachable=True)
+        self.assertEqual(text, "node node1 could not write a disk to its new volume (Input/output error)")
+
     def test_a_copy_that_failed_on_intact_data_keeps_pves_reason(self):
         cluster = self._copy_failure()
         with patch.object(pve_restore, "verify_disk_tool_backup") as verified, self.assertRaises(PveRestoreError) as caught:

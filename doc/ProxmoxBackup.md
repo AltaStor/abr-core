@@ -482,7 +482,10 @@ point, and gives PVE's own message after it. Before that check the server asks t
 repository; when it does not, the session says the node lost the repository during the copy with the node's reason,
 names the share, or the bucket with its endpoint or region, when that reason does not, says that the backup data is
 whole when the check found it so, and gives PVE's message after it. When the S3 service refuses the key, or the file
-server the host account, the session names that as a restore start does instead.
+server the host account, the session names that as a restore start does instead. When the node reaches the
+repository again by then, or cannot be asked, the session goes by the first error `qemu-img` wrote to the task log and
+names the disk that could not be read, the repository and the disk's nbdkit log on the node. A disk that could not be
+written is named with its target storage and the error, also when the node lost the repository.
 
 **In place** (`abr restore start --in-place --force`) restores over the VM itself, keeping its VMID, MAC addresses and
 SMBIOS uuid, with each disk on the storage the VM keeps it on now. Each storage needs free room for the VM's disks on it
@@ -646,6 +649,8 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | `VM ... is not the VM this job backed up: its SMBIOS UUID is ...` | The job's VM was deleted and another created under its VMID; back the new VM up with a job of its own and remove it from this job |
 | `In-place recovery replaces VM ..., which is now named ...` | The VMID belongs to another VM now; restore as a new VM, or rename the VM back if it is the same one |
 | `node ... lost repository ... during the copy: ...`, after `the backup data is whole;` when the check on the backup server found it so | The node lost the repository while PVE copied a disk (network, file server or S3 service gone); the node's own reason is named, and the share, or the bucket with its endpoint or region, when that reason does not name it. Check that the node reaches the file server on TCP 445 or the S3 endpoint, then restore again |
+| `node ... could not read disk ... from repository ... during the copy (Input/output error)`, with `but reaches it again now` when the repository was back by the check | Most likely the node lost the repository for some minutes (network, file server or S3 service) and PVE gave the copy up. The log the message names, `/var/log/abr/nbdkit-<vmid>-drive-<disk>-<time of the copy>.log` on that node, ends with the reason, such as `Connection timed out`. Restore again |
+| `node ... could not write disk ... to storage ... (No space left on device)`, or another reason of that storage | The target storage, not the repository: free room on it or repair it, or restore to another one with `--datastore` |
 | `the backup data is damaged: backup ... fails its CRC32C check` | The restore point's backup data is damaged on the repository; run `abr backup verify --id <chain>` to mark the damaged points, and restore from an earlier intact point |
 | `PVE had removed the disks of ... before the restore failed` | Restore the VM again from the same restore point once the cause is fixed |
 | `start backups of this storage from AltaStor`, `AltaStor restore points are restored from AltaStor` (PVE task log) | The backup or restore was started in PVE; start it from AltaStor |

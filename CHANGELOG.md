@@ -87,6 +87,10 @@ All notable changes to this project are documented in this file.
   updates and inventory scans, and for an ESXi host.
 - vSphere: a backup that lost its connection to vCenter while the snapshot was created forgot that snapshot, so it could
   stay on the VM. The backup now removes it, or the next backup of the VM does.
+- Proxmox VE: a restore that failed because the node lost the repository for some minutes gave only the `qemu-img`
+  command and its exit code when the repository was back by the time the server checked it. The session now says that the
+  node could not read the disk from the repository during the copy, whether the backup data is whole, and which log on
+  the node gives the reason. When the disk could not be written, it names the target storage and its error.
 - vSphere: a restore that was stopped or failed while vCenter did not answer left the VM it had created on the host,
   and only the server log said so. The session now has a warning that names the VM and the reason. An in-place restore
   names its temporary VM and new disk files in the same way, and it stays stopped, or keeps the cause of its failure,
