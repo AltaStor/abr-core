@@ -68,6 +68,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- The server read a request of any size into memory before it checked the sign-in, so anyone who reached its HTTPS port
+  could use up its memory and stop running backups. A request over the limit is now refused with 413
+  `request_too_large` and not kept: 64 KiB without a sign-in, 16 MiB with one (`ABR_MAX_REQUEST_BYTES`), and 128 MiB
+  for the import of a configuration export from a file (`ABR_MAX_IMPORT_BYTES`).
 - A command that took longer than the login lasts (`ABR_SESSION_TTL_SECONDS`, 5 minutes), such as `abr repo rebuild` or
   `abr repo rescan` of a large repository, ended the login of the user who ran it, so a script stopped at its next
   command with exit code 5. The time now counts from the end of a request as well, and a login does not end while a
