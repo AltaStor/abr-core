@@ -77,6 +77,8 @@ All notable changes to this project are documented in this file.
   them where the link points. Such a link is left out now and listed in the session log, and so is a link of the root
   volume that a volume mounted over its folder hides. Files hidden that way no longer replace the visible ones in the
   archive of a machine with ten volumes or more.
+- A folder with two spaces in a row was shared over SMB as the folder with one, since Samba joins them. The shares broker
+  refuses it, and `abr repo share check` and `abr repo verify` name it on a share made earlier.
 - The shares broker, which runs as root, accepted a folder whose name held a line break, and what followed it became a
   setting of the share in the Samba configuration, so a process of the server's account could change what Samba does
   as root. The broker now refuses a folder with a control character or line separator in its path, or with a space or

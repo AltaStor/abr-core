@@ -190,6 +190,12 @@ def _check_folder(samba: Samba, raw: str) -> tuple[Path, str]:
             f"{raw} holds %, which Samba reads as a macro (%U the connecting account, %m the client's name and so on), "
             "so the share would serve another folder; choose a folder whose name has no %",
         )
+    if "  " in raw:
+        raise BrokerError(
+            REFUSED,
+            f"{raw!r} holds two spaces in a row, which Samba reads as one, so the share would serve another folder; "
+            "choose a folder whose path has single spaces only",
+        )
     _refuse_server_state(samba, raw)
 
     status = os.stat(raw)

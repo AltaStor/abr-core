@@ -139,6 +139,17 @@ class AddShareRefusalTests(_BrokerCase):
                 self.assertIn("choose a folder whose name has no %", error.message)
                 self.assert_nothing_changed()
 
+    def test_a_folder_with_two_spaces_in_a_row_is_refused_with_the_reason(self) -> None:
+        for name in ("r  1", "a  b/r", "r   3"):
+            with self.subTest(name):
+                folder = self.system.root / name
+                folder.mkdir(parents=True)
+
+                error = self.refused(lambda folder=folder: self.add(folder=folder))
+
+                self.assertIn("two spaces in a row, which Samba reads as one", error.message)
+                self.assert_nothing_changed()
+
     def test_a_space_a_hash_and_a_semicolon_are_shared_as_before(self) -> None:
         for index, name in enumerate(("r 1", "r#2", "r;3")):
             with self.subTest(name):

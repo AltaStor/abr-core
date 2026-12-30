@@ -393,7 +393,8 @@ asks for it at its start), and checks every argument itself: the share and
 account names (`abr-xxxxxxxx$`, `abr-smb-xxxxxxxx`), the password, and a folder
 given without symbolic links that belongs to the service user, whose path has no
 `%` (Samba reads `%U`, `%m` and the like as macros there), no line break or other
-control character, and no space or backslash at its end. Whoever owns
+control character, no two spaces in a row (Samba reads them as one), and no space
+or backslash at its end. Whoever owns
 them, it refuses the server's state folder and every folder above it:
 `/var/lib/altastor-backup`, each folder given with `--state-folder`, the folder
 of `ABR_CREDENTIAL_KEY_FILE` in a `server.conf` only root may write, and the
