@@ -68,10 +68,11 @@ class SecurityHeaderResolutionTests(unittest.TestCase):
         self.assertEqual(headers["X-Frame-Options"], "DENY")
         self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
 
-    def test_the_default_policy_does_not_restrict_resource_loading(self) -> None:
+    def test_a_browser_runs_only_the_scripts_of_the_server(self) -> None:
         policy = security_headers_for("https")["Content-Security-Policy"]
-        for directive in ("default-src", "script-src", "style-src", "font-src", "connect-src", "img-src"):
-            self.assertNotIn(directive, policy)
+        directives = dict(directive.split(None, 1) for directive in policy.split("; "))
+        self.assertEqual(directives["default-src"], "'self'")
+        self.assertEqual(directives["script-src"], "'self'")
 
 
 class SecurityHeadersOnResponsesTests(unittest.TestCase):

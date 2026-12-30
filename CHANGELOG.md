@@ -73,6 +73,9 @@ All notable changes to this project are documented in this file.
   first visit loads 0.4 MB instead of 1.8 MB, and later ones only `index.html` and answers of the API. Downloads are
   sent as they are stored. `index.html` and the API are still not to be kept (`no-store`). The new setting
   `ABR_WEB_ASSETS_CACHE_CONTROL` holds the header for `/assets`; empty, it is `no-store` there too.
+- The Content-Security-Policy allows only scripts, styles, fonts and requests of the server itself. An installation that
+  sets `ABR_SECURITY_HEADER_CSP` keeps its own policy. The web console has to be of this version too: an older one
+  shows the dark theme for a moment before a light one.
 
 ### Fixed
 
