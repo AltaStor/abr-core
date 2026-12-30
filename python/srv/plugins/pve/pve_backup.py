@@ -21,6 +21,9 @@ vzdump holds a lock per node, so abr-core starts one at a time on each node. The
 depend on abr-core: its UPID is kept with the session, so a session the server lost by a restart follows the same task
 again when it runs once more.
 
+A disk may take as long as it needs while abr-nbd-tool reports progress. The run file tells the provider how long it may
+report none, and the provider ends a tool that is silent for longer.
+
 A stop goes to the provider, which fails the backup at its next step so that vzdump's own error path cleans up (see
 TaskStop). A task that ends killed all the same, by this stop's last resort or by anyone else, leaves its VM locked
 with its snapshot access and fleecing images, and the node helper repairs that before the session ends.
@@ -51,6 +54,7 @@ from ...core.mongo_db_wrapper import (
     catalog_records,
     update_hypervisor_fields,
 )
+from ...core.progress_limits import progress_timeout_seconds
 from ...core.server_defaults import env_int
 from ...core.share_accounts import hosts_account, missing_hosts_account
 from ...core.storage_tool import (
@@ -102,6 +106,7 @@ from ..vcenter.vcenter_backup import (
     _resolve_encryption_settings,
     _resolve_immutability_plan,
     _resolve_repository,
+    _resolve_tool_timeout_seconds,
     bound_parent_point,
 )
 from .pve import PveError, PveNode, guest_config_smbios_uuid, restore_metadata, smbios_uuid, vm_disks
@@ -614,6 +619,7 @@ def build_run_file(
     bandwidth_limit: int | None = None,
     sizes: dict[str, int] | None = None,
     fleecing_storage: str = "",
+    tool_timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
     parallel = 1 if bandwidth_limit else env_int("ALTASTOR_PVE_PARALLEL_DISKS")
     options: dict[str, Any] = {"compression": int(compression), "parallel_disks": parallel}
@@ -624,6 +630,7 @@ def build_run_file(
     # The provider frees the fleecing images there that a killed vzdump left without recording them in the VM's config.
     if fleecing_storage:
         options["fleecing_storage"] = fleecing_storage
+    base_timeout = tool_timeout_seconds or env_int("BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS")
     stamp = "%Y-%m-%dT%H:%M:%SZ"
     return {
         "format": "abr-pve-run",
@@ -642,6 +649,9 @@ def build_run_file(
                 "name": backup_name(disk["drive"]),
                 "bitmap": bitmaps[disk["drive"]],
                 "size": int((sizes or {}).get(disk["drive"]) or disk["capacity_bytes"]),
+                "progress_timeout": progress_timeout_seconds(
+                    base_timeout, int(disk["capacity_bytes"]), bandwidth_limit_mib=options.get("bwlimit")
+                ),
             }
             for disk in disks
         },
@@ -2492,6 +2502,7 @@ def _start(
         bandwidth_limit=parameters.get("pve_bandwidth_limit"),
         sizes=exported_sizes(disks, previous if incremental else None, bitmaps),
         fleecing_storage=fleecing,
+        tool_timeout_seconds=_resolve_tool_timeout_seconds(parameters),
     )
     # The secrets stay out of the run file: the node helper keeps them in memory and hands them to the task alone. A
     # run without any says so with an empty set.

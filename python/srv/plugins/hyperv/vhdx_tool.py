@@ -46,7 +46,6 @@ from ...core.storage_tool import (
 
 TOOL_NAME = "abr-vhdx-tool.exe"
 TOOL_NAME_LABEL = "abr-vhdx-tool"
-SLOWEST_BYTES_PER_SECOND = 1 << 20
 HOST_ARCHITECTURE = "x64"
 DEFAULT_REMOTE_TOOL_PATH = r"C:\Program Files\AltaStor\abr-vhdx-tool.exe"
 DEFAULT_REMOTE_WORK_DIR = r"C:\ProgramData\AltaStor\abr-hyperv"
@@ -355,14 +354,6 @@ def allocation_percent(line: str) -> int | None:
     """How far Windows is with filling a new fixed disk with zeros, from the line the tool prints meanwhile."""
     match = _ALLOCATION_LINE.match(line.strip())
     return min(100, int(match.group(1))) if match else None
-
-
-def progress_timeout_seconds(base_timeout_seconds: int, capacity_bytes: int) -> int:
-    """How long the tool may report nothing new. Its only sign of life is a line for each percent.
-
-    A percent of a large disk takes a slow storage long, so the time grows with the disk, at 1 MB/s.
-    """
-    return max(base_timeout_seconds, int(capacity_bytes / 100 / SLOWEST_BYTES_PER_SECOND))
 
 
 def stalled_message(node: str, idle_seconds: int, percent: int | None) -> str:

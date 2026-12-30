@@ -15,6 +15,8 @@
 4. Follow the task. A restore to a new VM that fails leaves an empty VM behind, which is destroyed. A task killed
    outright, by the OOM killer or kill -9, also leaves the kernel NBD devices it read from and the VM locked "create",
    which the inventory's token cannot remove; the node helper releases both first.
+   A disk may take as long as it needs while its copy gets on. A task that copies nothing for too long is stopped as on
+   a stop of the session, and the restore fails.
 
 PVE removes the disks of a VM it restores over before it writes the restored ones, so a failed in-place restore
 leaves that VM without them. The task runs in pvedaemon and does not depend on abr-core: its UPID is kept with the
@@ -39,6 +41,7 @@ from ...core.mongo_db_wrapper import (
     HYPERVISORS,
     REPOSITORIES,
 )
+from ...core.progress_limits import flush_timeout_seconds, progress_timeout_seconds
 from ...core.s3_diagnosis import without_create_hint
 from ...core.server_defaults import env_int
 from ...core.storage_tool import (
@@ -54,7 +57,7 @@ from ...core.storage_tool import (
 from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...core.utils import utc_now
 from ...services.synthetic_full import starts_disk_chain
-from ..vcenter.vcenter_backup import VCenterBackupError, _emit_progress
+from ..vcenter.vcenter_backup import VCenterBackupError, _emit_progress, _resolve_tool_timeout_seconds
 from ..vcenter.vcenter_restore import _resolve_point_chain
 from .node_helper import SecretsOffer
 from .pve import (
@@ -448,12 +451,27 @@ class CopyError(NamedTuple):
 
 class RestoreLog:
     """Turns the restore task's log into progress and messages: the provider serving each disk, and qemu-img's
-    percentages while PVE copies it. Each disk counts by its size."""
+    percentages while PVE copies it. Each disk counts by its size.
 
-    def __init__(self, sizes: dict[str, int], emit: Callable[..., None], start: int = 20, span: int = 70) -> None:
+    With stall_seconds it also tells when the copy of a disk has stood still for too long: see stalled."""
+
+    def __init__(
+        self,
+        sizes: dict[str, int],
+        emit: Callable[..., None],
+        start: int = 20,
+        span: int = 70,
+        *,
+        copying: str = "",
+        stall_seconds: int = 0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.sizes = {device: max(size, 1) for device, size in sizes.items()}
         self.percent: dict[str, float] = {}
-        self.current = ""
+        self.current = copying
+        self.stall_seconds = stall_seconds
+        self.clock = clock
+        self.moved_at = clock()
         self.reported = -10
         self.emit = emit
         self.start = start
@@ -467,12 +485,30 @@ class RestoreLog:
         done = sum(self.sizes[device] * self.percent.get(device, 0) / 100 for device in self.sizes)
         return self.start + int(self.span * done / total)
 
+    def stalled(self) -> str:
+        """What to say of a copy that has made no progress for too long, or an empty text.
+
+        After the last percent the node may still send much of the disk from its memory to the storage, without a word,
+        so that end gets longer. So does a copy taken up again after a restart, which may be there already.
+        """
+        if not self.current or not self.stall_seconds:
+            return ""
+        percent = self.percent.get(self.current)
+        timeout = flush_timeout_seconds if percent is None or percent >= 100 else progress_timeout_seconds
+        idle = self.clock() - self.moved_at
+        if idle < timeout(self.stall_seconds, self.sizes.get(self.current, 0)):
+            return ""
+        done = "" if percent is None else f" with {int(percent)}% of it done"
+        return f"PVE made no progress copying {self.current} for {int(idle)} s{done}"
+
     def line(self, text: str) -> None:
         self.lines += 1
         text = text.rstrip()
         transferred = _TRANSFERRED.match(text)
         if transferred and self.current:
             percent = min(float(transferred.group(1)), 100.0)
+            if percent != self.percent.get(self.current):
+                self.moved_at = self.clock()
             self.percent[self.current] = percent
             if percent >= self.reported + 10 or percent >= 100:
                 self.reported = int(percent // 10 * 10)
@@ -494,6 +530,7 @@ class RestoreLog:
             if self.current:
                 self.percent[self.current] = 100
             self.current = importing.group(1)
+            self.moved_at = self.clock()
             self.reported = -10
             size = self.sizes.get(self.current)
             self.emit(
@@ -711,6 +748,15 @@ _NODE_CHECK_ERRORS = (PveBackupError, SshError, OSError, ValueError, KeyError)
 
 def _names(reason: str, part: str) -> bool:
     return bool(part) and re.search(rf"(?<![\w./-]){re.escape(part)}(?![\w/-]|\.\w)", reason) is not None
+
+
+def stalled_advice(node: str, repository_label: str, storages: Mapping[str, str], device: str) -> str:
+    target = storages.get(device.removeprefix("drive-").removesuffix("-backup"))
+    return (
+        f"Check repository {repository_label}, the network between it and {node}, and the storage the disk goes to"
+        + (f" ({target})" if target else "")
+        + ". If they are only slow, raise BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS"
+    )
 
 
 def lost_repository(
@@ -1148,6 +1194,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
     if not repository:
         raise PveRestoreError("The repository of this restore point is no longer registered")
     encryption_key = str(parameters.get("encryption_key") or "").strip()
+    tool_timeout_seconds = _resolve_tool_timeout_seconds(parameters)
 
     mode = "in_place" if str(parameters.get("restore_mode") or "") == "in_place" else "new_vm"
     mode_label = "In-place" if mode == "in_place" else "Out-of-place"
@@ -1211,6 +1258,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
     target_vmid = ""
     created = False
     left_on_node = ""
+    stalled = ""
     run_state: dict[str, Any] = {}
     left_out: set[str] = set()
     original_config: dict[str, Any] | None = None
@@ -1498,16 +1546,30 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         f"Started restore task {upid} on node {node}, to "
                         + (f"new VM {target_vmid}" if created else f"VM {target_vmid}"),
                     )
-                log = RestoreLog(sizes, emit)
+                log = RestoreLog(
+                    sizes, emit, copying=str(run_state.get("copying") or ""), stall_seconds=tool_timeout_seconds
+                )
                 log.lines = int(run_state.get("log_lines") or 0)
 
                 def on_line(text: str) -> None:
+                    copying = log.current
                     log.line(text)
-                    if log.lines % 100 == 0:
+                    if log.lines % 100 == 0 or log.current != copying:
+                        run_state["copying"] = log.current
                         _record_run(progress_callback, {**run_state, "log_lines": log.lines})
 
+                def should_stop() -> bool:
+                    nonlocal stalled
+                    if stopped():
+                        return True
+                    if not stalled:
+                        stalled = log.stalled()
+                        if stalled:
+                            emit("transfer", log.progress(), f"{stalled}; stopping the restore task", log_level="warn")
+                    return bool(stalled)
+
                 status = cluster.api.wait_task(
-                    str(run_state["upid"]), on_log=on_line, should_stop=stopped, log_start=log.lines
+                    str(run_state["upid"]), on_log=on_line, should_stop=should_stop, log_start=log.lines
                 )
                 run_state.update(
                     {"finished_at": utc_now(), "restore_ok": task_succeeded(status), "log_lines": log.lines}
@@ -1536,7 +1598,13 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                     raise TaskStopRequested("Session stop requested" + note + left)
                 reason = _failure(status, result, log.errors)
                 cause = reason
-                if copy_failed(reason, log.errors):
+                if stalled:
+                    # An error of qemu-img may only come from the stop, so it is not named
+                    lost, _ = lost_repository(shell, node, repository, common_path, node_address, emit)
+                    cause = f"{stalled}, so it was stopped. " + (
+                        lost or stalled_advice(node, repository_name(repository), storages, log.current)
+                    )
+                elif copy_failed(reason, log.errors):
                     lost, reachable = lost_repository(shell, node, repository, common_path, node_address, emit)
                     damage, whole = damaged_layer(repository, chains, encryption_key, emit)
                     if log.copy_error and not (lost and log.copy_error.reading):

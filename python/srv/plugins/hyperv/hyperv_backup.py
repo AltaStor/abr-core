@@ -38,6 +38,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, NamedTuple
 
 from ...core.mongo_db_wrapper import HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV
+from ...core.progress_limits import progress_timeout_seconds
 from ...core.storage_tool import (
     StorageToolError,
     describe_bytes,
@@ -1426,7 +1427,7 @@ def _back_up_disks(
                     env=storage_env,
                     on_progress=lambda percent: report(percent, 0),
                     should_cancel=lambda: halted() or cancel_requested(task_id),
-                    progress_timeout=vhdx_tool.progress_timeout_seconds(
+                    progress_timeout=progress_timeout_seconds(
                         tool_timeout_seconds, int(disk["capacity_bytes"] or 0)
                     ),
                     on_notice=lambda message: notice(message, "disk_tool_notice"),

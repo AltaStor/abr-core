@@ -585,6 +585,7 @@ so every storage that holds VM disk images is expected to work.
 | `ALTASTOR_PVE_PARALLEL_DISKS` | 4 | How many disks of one VM the provider backs up at a time |
 | `ALTASTOR_PVE_RUN_FILE_MINUTES` | 60 | How long a run file is valid after the backup server writes it |
 | `ALTASTOR_PVE_FLEECING_MIN_FREE_MIB` | 1024 | The least free space a thin fleecing storage needs for a backup to start |
+| `BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS` | 900 | How long a disk that is backed up or restored may make no progress before the run is stopped. A large disk gets the time in which 1% of it moves at 1 MB/s, if that is longer; all platforms use the setting |
 | `ALTASTOR_S3_READ_THREADS`, `ALTASTOR_S3_READ_AHEAD` | 8, 16 | How nbdkit-abr-plugin on the node reads a restore's chains on an S3 repository: threads fetching and decoding at once, and stored blocks fetched ahead. The same settings serve the tools' restores, synthetic fulls and backup copies |
 
 ## Monitoring and logging
@@ -601,6 +602,12 @@ task takes them, and then in the processes that use them.
 When one disk of a VM fails, the backup fails with the name of that disk and its cause. The disks running beside it are
 stopped and those after it do not start; the session names each of them in a warning, such as "drive-scsi1 was not
 backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
+
+A disk may take as long as it needs while its backup or its copy gets on. One without progress for 15 minutes, longer
+for a disk of more than 88 GiB, is stopped, as when the share or the storage of the VM no longer answers: the backup or
+restore fails with how far the disk got, and cleans up as after any other failure. At the end of a restored disk the
+node may still write much of it from its memory, so that takes the disk's size at 10 MB/s before it counts as a hang.
+For backups this needs abr-pve-backup 1.0.31.
 
 ## Troubleshooting
 
@@ -634,6 +641,7 @@ backed up: not started, since drive-scsi0 failed" (needs abr-pve-backup 1.0.23).
 | `The SSH connection to <address> broke while running ...: the node closed the connection or stopped answering` | The node at that address did not answer over SSH for 15 seconds, or closed the connection: check the node and the network between it and the backup server on TCP 22, then run the session again |
 | `presented SSH host key ..., which is not one of its own host keys` | The node's SSH host key changed outside the cluster's records; check the node, then set the cluster up again |
 | `PVE no longer had the dirty bitmap of ...` | Expected after the VM was restarted or stopped, or migrated with its disks moved to another storage: those disks were backed up in full |
+| `abr-nbd-tool made no progress for ... seconds`, or `PVE made no progress copying ...` | The disk stood still, so the run was stopped. Check that the repository answers, the network between it and the node, and the storage of the VM's disk on the node. When they are only slow, raise `BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS` |
 | `lvcreate ... vm-<vmid>-fleece-0 ... already exists`, after `Block device drive-...-fleecing is in use` in the PVE task log | A vzdump task of the VM was killed outright (SIGKILL, out of memory) and left its fleecing images attached to the VM, which PVE's own clean-up does not detach for a backup provider. The backup server repairs that after the killed task with abr-pve-backup 1.0.14; on an older node, or when the session names what stays, unlock the VM (`qm unlock <vmid>`) and stop and start it; the next backup removes the images |
 | `VM is locked (backup)` | A vzdump task of the VM was killed before its clean-up ran, by a stop from the PVE web interface, `kill -9` or the OOM killer, on a node with abr-pve-backup before 1.0.14 or where the session named what stays. On the node: `qm guest cmd <vmid> fsfreeze-status`, and `qm guest cmd <vmid> fsfreeze-thaw` when it says `frozen`; then `qm unlock <vmid>`, and stop and start the VM, which frees its fleecing images at the next backup |
 | `what the vzdump task left on VM ... stays` | The node helper could not repair all a killed vzdump task left; each item names the command that clears it |

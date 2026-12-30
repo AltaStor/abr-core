@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import tempfile
@@ -422,6 +423,82 @@ class RestoreLogTests(unittest.TestCase):
         self.assertEqual(messages, [{"log_level": "error"}])
 
 
+class StalledCopyTests(unittest.TestCase):
+    """A disk of 80 GiB, which may stand still for 15 minutes while it is copied."""
+
+    DISK = "drive-scsi0"
+
+    def setUp(self):
+        self.now = 0.0
+
+    def log(self, gib: int = 80, **options) -> RestoreLog:
+        return RestoreLog(
+            {self.DISK: gib << 30}, lambda *args, **extra: None, **{"stall_seconds": 900, **options}, clock=lambda: self.now
+        )
+
+    def copied(self, log: RestoreLog, percent: str, at: float) -> None:
+        self.now = at
+        log.line(f"transferred 1.0 GiB of 80.0 GiB ({percent}%)")
+
+    def test_a_copy_that_stands_still_is_named_with_how_far_it_got(self):
+        log = self.log()
+        log.line(f"importing drive '{self.DISK}' from '/dev/nbd0'")
+        self.copied(log, "28.00", at=60)
+        self.now = 959
+        self.assertEqual(log.stalled(), "")
+        self.now = 960
+        self.assertEqual(log.stalled(), "PVE made no progress copying drive-scsi0 for 900 s with 28% of it done")
+
+    def test_a_slow_copy_may_take_any_time(self):
+        log = self.log()
+        log.line(f"importing drive '{self.DISK}' from '/dev/nbd0'")
+        for percent in range(100):
+            self.copied(log, f"{percent}.00", at=percent * 800)
+            self.assertEqual(log.stalled(), "")
+
+    def test_the_same_percent_again_is_no_progress(self):
+        log = self.log()
+        log.line(f"importing drive '{self.DISK}' from '/dev/nbd0'")
+        self.copied(log, "28.00", at=0)
+        self.copied(log, "28.00", at=900)
+        self.assertNotEqual(log.stalled(), "")
+
+    def test_a_large_disk_gets_the_time_one_percent_takes(self):
+        log = self.log(gib=1000)
+        log.line(f"importing drive '{self.DISK}' from '/dev/nbd0'")
+        self.copied(log, "28.00", at=0)
+        self.now = 10239
+        self.assertEqual(log.stalled(), "")
+        self.now = 10240
+        self.assertNotEqual(log.stalled(), "")
+
+    def test_what_the_node_still_writes_after_the_last_percent_gets_longer(self):
+        log = self.log()
+        log.line(f"importing drive '{self.DISK}' from '/dev/nbd0'")
+        self.copied(log, "100.00", at=0)
+        self.now = 8191
+        self.assertEqual(log.stalled(), "")
+        self.now = 8192
+        self.assertEqual(log.stalled(), "PVE made no progress copying drive-scsi0 for 8192 s with 100% of it done")
+
+    def test_a_copy_taken_up_again_after_a_restart_is_watched_from_then_on(self):
+        self.now = 5000
+        log = self.log(copying=self.DISK)
+        self.now = 13191
+        self.assertEqual(log.stalled(), "")
+        self.now = 13192
+        self.assertEqual(log.stalled(), "PVE made no progress copying drive-scsi0 for 8192 s")
+
+    def test_the_tpm_state_is_named_with_the_storage_it_goes_to(self):
+        advice = pve_restore.stalled_advice("node1", "S3", {"tpmstate0": "zfs"}, "drive-tpmstate0-backup")
+        self.assertIn("the storage the disk goes to (zfs)", advice)
+
+    def test_nothing_is_watched_before_a_disk_is_copied(self):
+        log = self.log()
+        self.now = 100_000
+        self.assertEqual(log.stalled(), "")
+
+
 # ---- sessions --------------------------------------------------------------------------------------------------
 
 
@@ -589,8 +666,11 @@ class FakeApi:
         self.followed.append({"upid": upid, "log_start": log_start})
         for line in self.cluster.log:
             on_log(line)
-        if self.cluster.stop_during_task:
+        self.cluster.now += self.cluster.silent_for
+        if self.cluster.stop_during_task or self.cluster.silent_for:
             self.cluster.stopped_by_task = should_stop()
+        for line in self.cluster.log_after_stop if self.cluster.stopped_by_task else []:
+            on_log(line)
         if self.cluster.lost is not None:
             raise self.cluster.lost
         return self.cluster.status
@@ -635,6 +715,10 @@ class FakeCluster:
         self.located = {"vmid": 9002, "node": NODE, "name": "web", "status": "running"}
         self.stop_during_task = False
         self.stopped_by_task = None
+        # How long the task has written nothing after its log lines, by a clock of the test's own
+        self.silent_for = 0.0
+        self.log_after_stop: list[str] = []
+        self.now = 0.0
         self.lost: Exception | None = None
         self.task_now: dict | Exception = {"status": "running"}
         self.other_tasks: list[str] = []
@@ -867,6 +951,59 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(
             cluster.api.started[-1], (f"DELETE /nodes/{NODE}/qemu/120", {"purge": 1, "destroy-unreferenced-disks": 1})
         )
+
+    def stalled_restore(self, cluster: FakeCluster) -> str:
+        """The message of a restore whose copy stands still at 28%, until the server stops its task."""
+        cluster.status = {"status": "stopped", "exitstatus": "unexpected status"}
+        cluster.log = [
+            "INFO: serving drive-scsi0 from a chain of 3 backups at /dev/nbd0",
+            "importing drive 'drive-scsi0' from '/dev/nbd0'",
+            "transferred 1.4 GiB of 5.0 GiB (28.00%)",
+        ]
+        cluster.silent_for = 900.0
+        watched = functools.partial(RestoreLog, clock=lambda: cluster.now)
+        with (
+            patch.object(pve_restore, "RestoreLog", watched),
+            patch.object(pve_restore, "verify_disk_tool_backup") as verified,
+            self.assertRaises(PveRestoreError) as caught,
+        ):
+            self.run_session(cluster)
+        self.assertTrue(cluster.stopped_by_task)
+        verified.assert_not_called()
+        return str(caught.exception)
+
+    def test_a_restore_whose_copy_stands_still_is_stopped_and_its_vm_removed(self):
+        cluster = FakeCluster()
+        message = self.stalled_restore(cluster)
+        self.assertIn(
+            "The restore to VM 120 on node node1 failed: PVE made no progress copying drive-scsi0 for 900 s with 28% of "
+            "it done, so it was stopped. Check repository S3, the network between it and node1, and the storage "
+            "the disk goes to (local-lvm). If they are only slow, raise BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS. "
+            "VM 120 the restore had created was removed",
+            message,
+        )
+        self.assertEqual(self.removals(cluster), [f"DELETE /nodes/{NODE}/qemu/120"])
+        self.assertIn(
+            "PVE made no progress copying drive-scsi0 for 900 s with 28% of it done; stopping the restore task",
+            self.messages(),
+        )
+
+    def test_a_copy_that_stands_still_since_the_node_lost_the_repository_says_so(self):
+        cluster = FakeCluster()
+        with patch.object(pve_restore, "lost_repository", return_value=("node node1 lost repository repo-s3", False)):
+            message = self.stalled_restore(cluster)
+        self.assertIn("so it was stopped. node node1 lost repository repo-s3. VM 120", message)
+
+    def test_the_read_error_a_stopped_copy_ends_with_is_not_its_cause(self):
+        cluster = FakeCluster()
+        cluster.log_after_stop = ["qemu-img: error while reading at byte 1503238553: Input/output error"]
+        message = self.stalled_restore(cluster)
+        self.assertIn("PVE made no progress copying drive-scsi0 for 900 s with 28% of it done, so it was stopped", message)
+        self.assertNotIn("could not read disk", message)
+
+    def test_the_session_keeps_which_disk_is_copied_for_a_restart_of_the_server(self):
+        self.run_session(FakeCluster())
+        self.assertIn("drive-scsi0", [run.get("copying") for run in self.runs()])
 
     def lost_restore(self, now: dict | Exception) -> tuple[FakeCluster, str]:
         """A restore whose following gave up while PVE says this of its task."""

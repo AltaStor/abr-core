@@ -8,6 +8,7 @@ from typing import Any
 
 from pypsrp.exceptions import WinRMTransportError
 
+from ...core.progress_limits import progress_timeout_seconds
 from ...core.server_defaults import env_int
 from . import vhdx_tool
 from .hyperv import CONNECTION_ERRORS, DiskToolStalledError, HyperVNode, HyperVUnreachableError
@@ -202,7 +203,7 @@ def write_increments(
                 on_progress=lambda percent: report(percent, 0),
                 should_cancel=should_cancel,
                 timeout=timeout_seconds,
-                progress_timeout=vhdx_tool.progress_timeout_seconds(
+                progress_timeout=progress_timeout_seconds(
                     env_int("BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS"), int(disk.get("size_bytes") or 0)
                 ),
             )

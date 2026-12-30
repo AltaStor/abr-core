@@ -306,9 +306,14 @@ class RunFileTests(unittest.TestCase):
         self.assertEqual(
             run["disks"],
             {
-                "drive-scsi0": {"name": "scsi0", "bitmap": "use", "size": 5 << 30},
-                "drive-efidisk0": {"name": "efidisk0", "bitmap": "use", "size": 528 << 10},
-                "drive-tpmstate0-backup": {"name": "tpmstate0", "bitmap": "new", "size": 4 << 20},
+                "drive-scsi0": {"name": "scsi0", "bitmap": "use", "size": 5 << 30, "progress_timeout": 900},
+                "drive-efidisk0": {"name": "efidisk0", "bitmap": "use", "size": 528 << 10, "progress_timeout": 900},
+                "drive-tpmstate0-backup": {
+                    "name": "tpmstate0",
+                    "bitmap": "new",
+                    "size": 4 << 20,
+                    "progress_timeout": 900,
+                },
             },
         )
         self.assertEqual(run["secrets"], {"secret_key": "s"})
@@ -2838,6 +2843,41 @@ class StartedTaskTests(unittest.TestCase):
         tasks = [{"upid": "U2", "user": "abr@pve!t", "starttime": 1795000002}]
         self.assertIsNone(self.find(tasks, {}))
         self.assertEqual(self.find(tasks, {}, any_of_vm=True), "U2")
+
+
+class ProgressTimeoutTests(unittest.TestCase):
+    def timeout(self, gib: int, **options) -> int:
+        with patch.dict("os.environ", ENV):
+            run = build_run_file(
+                run_id="t",
+                task_user="abr@pve!a",
+                storage="abr",
+                vmid="9002",
+                repository={},
+                secrets={},
+                disks=[{"drive": "scsi0", "capacity_bytes": gib << 30}],
+                bitmaps={"scsi0": "new"},
+                compression=3,
+                immutability=None,
+                now=datetime(2026, 11, 20, tzinfo=timezone.utc),
+                **options,
+            )
+        return run["disks"]["drive-scsi0"]["progress_timeout"]
+
+    def test_a_disk_may_report_no_progress_for_15_minutes(self):
+        self.assertEqual(self.timeout(80), 900)
+
+    def test_a_large_disk_gets_the_time_one_percent_takes_at_1_mb_per_second(self):
+        self.assertEqual(self.timeout(1000), 10240)
+
+    def test_the_time_a_job_asks_for_is_the_least(self):
+        self.assertEqual(self.timeout(80, tool_timeout_seconds=1800), 1800)
+        self.assertEqual(self.timeout(1000, tool_timeout_seconds=1800), 10240)
+
+    def test_only_a_bandwidth_limit_of_1_mib_per_second_needs_more(self):
+        self.assertEqual(self.timeout(1000, bandwidth_limit=1), 20480)
+        self.assertEqual(self.timeout(1000, bandwidth_limit=2), 10240)
+        self.assertEqual(self.timeout(1000, bandwidth_limit=90), 10240)
 
 
 class BandwidthTests(unittest.TestCase):

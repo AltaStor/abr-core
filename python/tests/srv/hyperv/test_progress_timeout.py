@@ -12,6 +12,7 @@ from unittest.mock import patch
 import requests
 from pypsrp.complex_objects import PSInvocationState
 
+from python.srv.core.progress_limits import progress_timeout_seconds
 from python.srv.plugins.hyperv import hyperv, hyperv_backup, hyperv_replica, hyperv_restore, vhdx_tool
 from python.srv.plugins.hyperv.hyperv import DiskToolStalledError, HyperVError, HyperVNode
 from python.tests.srv.hyperv.test_parallel_disks import _disk
@@ -127,13 +128,13 @@ GIB = 1024**3
 
 class DiskProgressTimeoutTests(unittest.TestCase):
     def test_the_configured_time_is_kept_for_disks_whose_percent_fits_into_it(self) -> None:
-        self.assertEqual([vhdx_tool.progress_timeout_seconds(900, size * GIB) for size in (1, 5, 80)], [900, 900, 900])
+        self.assertEqual([progress_timeout_seconds(900, size * GIB) for size in (1, 5, 80)], [900, 900, 900])
 
     def test_a_large_disk_gets_the_time_one_percent_takes_at_1_mb_per_second(self) -> None:
-        self.assertEqual(vhdx_tool.progress_timeout_seconds(900, 1000 * GIB), 10240)
+        self.assertEqual(progress_timeout_seconds(900, 1000 * GIB), 10240)
 
     def test_an_unknown_size_keeps_the_configured_time(self) -> None:
-        self.assertEqual(vhdx_tool.progress_timeout_seconds(900, 0), 900)
+        self.assertEqual(progress_timeout_seconds(900, 0), 900)
 
 
 class _SilentNode:

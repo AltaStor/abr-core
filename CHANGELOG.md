@@ -124,6 +124,11 @@ All notable changes to this project are documented in this file.
   `BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS` (15 minutes). The verify then says that the disk was not checked in full,
   and marks nothing as corrupt. The setting `ALTASTOR_VERIFY_TIMEOUT_SECONDS` is gone. The check of the backup data after
   a failed Proxmox VE restore had no limit, and has the same one now.
+- Proxmox VE: a backup or a restore whose disk tool hung on the node, as on a share that no longer answers, never ended
+  by itself and kept the VM locked. A disk may still take as long as it needs, but one without progress for
+  `BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS` (15 minutes), or for the time in which 1% of it moves at 1 MB/s if that
+  is longer, is now stopped. Proxmox VE then cleans up as after any failure, and the session says how far the disk got
+  and what to check. For backups this needs abr-pve-backup 1.0.31 on the node.
 - vSphere: a backup to a NAS that is slow or away for a few minutes failed after 180 seconds with "Lost the connection to
   ESXi host", although the host was fine. The time in which the disk tool waits for the repository is now counted apart
   and limited by `BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS` (15 minutes), and the session and the error name the

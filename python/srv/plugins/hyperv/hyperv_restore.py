@@ -43,6 +43,7 @@ from pathlib import PureWindowsPath
 from typing import Any, Callable
 
 from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, catalog_records
+from ...core.progress_limits import progress_timeout_seconds
 from ...core.server_defaults import env_int
 from ...core.storage_tool import chain_source_names, is_s3_repository
 from ...core.subprocess_util import ProcessCancelled
@@ -841,7 +842,7 @@ def run_hyperv_restore(
                     label=f"Restoring disk {index}/{len(plan)}",
                     meter=meter,
                     index=index,
-                    progress_timeout=vhdx_tool.progress_timeout_seconds(
+                    progress_timeout=progress_timeout_seconds(
                         tool_timeout_seconds, int(disk.get("capacity_bytes") or 0)
                     ),
                     progress_callback=progress_callback,
