@@ -66,6 +66,16 @@ class RestoreOntoTheSameNewVmTests(unittest.TestCase):
         }
         return inventory
 
+    def _add_source_vm(self) -> None:
+        RESOURCES_BY_HV[self.inventory["id"]][("virtual_machine", "vm-1")] = {
+            "resource_type": "virtual_machine",
+            "external_id": "vm-1",
+            "name": "tstvm",
+            "payload": {"host_external_id": "esx-01.local"},
+            "discovered_at": datetime.now(timezone.utc).isoformat(),
+        }
+        BACKUPS["rp-1"]["artifact"]["disks"] = [{"datastore_path": "[tstds] tstvm/tstvm.vmdk"}]
+
     def _start(self, name: str = "restoredtstvm", **target: str) -> dict[str, object]:
         payload = {
             "point_id": "rp-1",
@@ -150,6 +160,32 @@ class RestoreOntoTheSameNewVmTests(unittest.TestCase):
         self.assertEqual(len(outcomes), 2)
         self.assertEqual([error.code for error in refused], ["restore_target_busy"])
         self.assertEqual(len(TASKS), 1)
+
+    def _start_in_place(self) -> dict[str, object]:
+        return restore_start.restore_start({"point_id": "rp-1", "restore_mode": "in_place", "force": True})
+
+    def test_a_second_in_place_restore_of_a_vm_is_refused_until_the_first_has_ended(self) -> None:
+        self._add_source_vm()
+        first = self._start_in_place()["restore_session_id"]
+
+        for status in ("queued", "running", "stopping"):
+            TASKS[first]["status"] = status
+            with self.subTest(status=status), self.assertRaises(ApiError) as caught:
+                self._start_in_place()
+            self.assertEqual((caught.exception.status_code, caught.exception.code), (409, "restore_target_busy"))
+            self.assertEqual(
+                caught.exception.message, f"An in-place restore of tstvm is already running (session {first}): wait for it to end"
+            )
+        self.assertEqual(list(TASKS), [first])
+
+        TASKS[first]["status"] = "failed"
+        self.assertTrue(self._start_in_place()["restore_session_id"])
+
+    def test_a_restore_beside_the_vm_is_not_held_up_by_one_in_place(self) -> None:
+        self._add_source_vm()
+        self._start_in_place()
+
+        self.assertTrue(self._start()["restore_session_id"])
 
 
 if __name__ == "__main__":

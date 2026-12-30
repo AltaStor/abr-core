@@ -147,6 +147,9 @@ All notable changes to this project are documented in this file.
   repository is added, a backup chain is deleted or the inventory backups are listed.
 - A network adapter of a Hyper-V VM that never ran is listed for a restore without a MAC address, in place of
   `000000000000`, and the reason why a restore point cannot keep its MAC addresses no longer names it by its ID.
+- A second in-place restore of a VM is refused while the first one is queued or running (409 `restore_target_busy`). Two
+  of them, as after a double click on Start, both ran: on vSphere the disks of one stayed on the datastore unused, and
+  on Proxmox VE the VM lost what it had written in between.
 
 ## v26.12 (2026-12-25)
 
