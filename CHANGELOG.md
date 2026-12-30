@@ -18,6 +18,9 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Adding an SMB share that the server mounts itself searches it for existing backups once instead of twice, each time for
+  up to 10 minutes, so a share with many other files is added sooner. When the search is cut short or fails, the warning
+  says to register the backups with `abr repo rebuild`.
 - S3 repositories sign in with their access key and secret key only. `abr repo add` requires both, the option
   `--profile` is gone from `repo add` and `repo edit`, and the API refuses `profile`. The sign-in without any key, which
   took what the server's host had (environment variables, the default AWS profile or an EC2 role), is gone too. Neither
@@ -68,6 +71,27 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- The archive of a file-level restore could hold paths that lead out of the folder it is unpacked in, such as
+  `../../etc/cron.d/job`, when the backed-up machine had a mount point, a volume label or a file name made for that. The
+  parts `.` and `..`, also between backslashes, and a leading slash, backslash or drive letter's colon become `_` now.
+  Other paths stay as they were.
+- A tar.gz of a file-level restore held the files of a volume mounted below a symbolic link, such as `/var/run/disk`
+  with `/var/run` a link to `/run`, under the link itself: GNU tar did not unpack them, and other programs could write
+  them where the link points. Such a link is left out now and listed in the session log, and so is a link of the root
+  volume that a volume mounted over its folder hides. Files hidden that way no longer replace the visible ones in the
+  archive of a machine with ten volumes or more.
+- A folder with two spaces in a row was shared over SMB as the folder with one, since Samba joins them. The shares broker
+  refuses it, and `abr repo share check` and `abr repo verify` name it on a share made earlier.
+- A signed-in user who may not import a configuration could still send a request of 128 MiB to the import. It is refused
+  with 403 now once it is larger than other requests may be (`ABR_MAX_REQUEST_BYTES`).
+- The shares broker, which runs as root, accepted a folder whose name held a line break, and what followed it became a
+  setting of the share in the Samba configuration, so a process of the server's account could change what Samba does
+  as root. The broker now refuses a folder with a control character or line separator in its path, or with a space or
+  backslash at its end, and writes no value that is not one line.
+- The server read a request of any size into memory before it checked the sign-in, so anyone who reached its HTTPS port
+  could use up its memory and stop running backups. A request over the limit is now refused with 413
+  `request_too_large` and not kept: 64 KiB without a sign-in, 16 MiB with one (`ABR_MAX_REQUEST_BYTES`), and 128 MiB
+  for the import of a configuration export from a file (`ABR_MAX_IMPORT_BYTES`).
 - A command that took longer than the login lasts (`ABR_SESSION_TTL_SECONDS`, 5 minutes), such as `abr repo rebuild` or
   `abr repo rescan` of a large repository, ended the login of the user who ran it, so a script stopped at its next
   command with exit code 5. The time now counts from the end of a request as well, and a login does not end while a

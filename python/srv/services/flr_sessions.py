@@ -727,8 +727,8 @@ def archive(
     if result.get("skipped_count") or result.get("error_count"):
         _update(
             session_id,
-            log=f"The download left out {result.get('skipped_count')} entry(ies) zip cannot hold and could not read "
-                f"{result.get('error_count')}: "
+            log=f"The download left out {result.get('skipped_count')} entry(ies) that the {archive_format} cannot hold and could "
+                f"not read {result.get('error_count')}: "
                 + ", ".join(item["path"] for item in [*result.get("errors", []), *result.get("skipped", [])][:20]),
             level="warn",
         )

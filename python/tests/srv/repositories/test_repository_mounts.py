@@ -19,6 +19,7 @@ from python.srv.core.mongo_db_wrapper import (
     REPOSITORIES,
     TASKS,
 )
+from python.srv.core.storage_tool import StorageToolError
 from python.srv.services import api_errors, repository_catalog, repository_mounts, session_lock, share_mount
 from python.srv.services.api_errors import ApiError, api_error
 from python.srv.services.engine import (
@@ -288,6 +289,114 @@ class CreateTests(_MountsCase):
 
         self.assertEqual(self.broker.calls, [])
         self.assertNotIn("managed_mount", REPOSITORIES[created["id"]]["metadata"])
+
+
+class ShareSearchTests(_MountsCase):
+    OTHER_ID = "5d3c1c52-6a53-4c0e-9f5e-0d7a5f0b7c11"
+    SESSION = "job/vm/91b9bc07-b473-4759-832a-f0ca613d0b10"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.marker: dict | None = None
+        self.listing = self.enterContext(patch.object(repository_catalog, "list_repository_names", return_value=([], [])))
+        self.enterContext(patch.object(repository_catalog, "disk_tool_lists_metadata", return_value=True))
+        self.enterContext(patch.object(repository_catalog, "read_marker", side_effect=lambda repository: self.marker))
+        self.enterContext(patch.object(repository_catalog, "_manifest_repository_ids", return_value=set()))
+        self.marked = self.enterContext(patch.object(repository_catalog, "write_marker"))
+        write = self.broker.write
+
+        def write_with_files() -> None:
+            write()
+            for point in self.broker.mounts:
+                (Path(point) / "photos").mkdir(exist_ok=True)
+
+        self.broker.write = write_with_files
+
+    def written_by(self, server_id: str) -> None:
+        self.marker = {
+            "repository_id": self.OTHER_ID, "repository_name": "NAS", "server_id": server_id, "server_name": "abr-2",
+            "written_at": repository_catalog.utc_now(),
+        }
+        self.listing.return_value = ([f"{self.SESSION}/disk1"], [f"{self.SESSION}/manifest"])
+
+    def search_warnings(self, created: dict) -> list[str]:
+        return [warning for warning in created.get("warnings") or [] if "location" in warning]
+
+    def test_a_share_with_other_files_is_searched_once(self) -> None:
+        created = self.add()
+
+        self.listing.assert_called_once()
+        self.assertNotIn("found", created)
+        self.assertEqual(self.search_warnings(created), [])
+        self.marked.assert_called_once()
+
+    def test_a_share_that_holds_backups_keeps_its_id_after_one_search(self) -> None:
+        self.written_by(repository_catalog.server_identity.server_id())
+
+        created = self.add()
+
+        self.listing.assert_called_once()
+        self.assertEqual(created["id"], self.OTHER_ID)
+        self.assertEqual((created["found"]["sessions"], created["found"]["adopted"]), (1, True))
+        self.assertEqual(self.broker.operations(), ["mount", "unmount", "mount"])
+        self.assertEqual(list(self.broker.mounts), [str(self.broker.root / self.OTHER_ID)])
+
+    def test_an_id_this_catalog_has_already_is_not_taken_again(self) -> None:
+        self.written_by(repository_catalog.server_identity.server_id())
+        REPOSITORIES[self.OTHER_ID] = {"id": self.OTHER_ID, "name": "old", "type": "local", "path": "/srv/old"}
+
+        created = self.add()
+
+        self.listing.assert_called_once()
+        self.assertNotEqual(created["id"], self.OTHER_ID)
+        self.assertEqual((created["found"]["sessions"], created["found"]["adopted"]), (1, False))
+        self.assertEqual(self.broker.operations(), ["mount"])
+
+    def test_a_share_another_server_uses_is_refused_unless_forced(self) -> None:
+        self.written_by("another-server")
+
+        self.assertEqual(self.refused(self.add).code, "repository_used_by_another_server")
+        self.assertEqual((self.broker.mounts, REPOSITORIES), ({}, {}))
+        self.listing.assert_called_once()
+
+        self.listing.reset_mock()
+        self.assertEqual(self.add(force=True)["id"], self.OTHER_ID)
+        self.listing.assert_called_once()
+
+    def test_a_search_that_was_cut_short_names_the_rebuild(self) -> None:
+        self.listing.side_effect = StorageToolError("backup tool timed out after 600s")
+
+        [warning] = self.search_warnings(self.add())
+
+        self.assertIn("could not be read: backup tool timed out after 600s", warning)
+        self.assertIn('abr repo rebuild --name "NAS" --dry-run', warning)
+        self.listing.assert_called_once()
+
+    def test_a_search_that_was_cut_short_still_knows_the_marker(self) -> None:
+        self.written_by(repository_catalog.server_identity.server_id())
+        self.listing.side_effect = StorageToolError("backup tool timed out after 600s")
+
+        created = self.add()
+
+        self.assertEqual(created["id"], self.OTHER_ID)
+        [warning] = self.search_warnings(created)
+        self.assertIn("could not be listed: backup tool timed out after 600s", warning)
+        self.assertIn('abr repo rebuild --name "NAS" --dry-run', warning)
+
+        self.written_by("another-server")
+        REPOSITORIES.clear()
+        self.assertEqual(self.refused(self.add).code, "repository_used_by_another_server")
+
+    def test_a_folder_given_with_its_path_is_searched_once_too(self) -> None:
+        folder = self.broker.root.parent / "by-hand"
+        (folder / "photos").mkdir(parents=True)
+        self.written_by(repository_catalog.server_identity.server_id())
+
+        with patch.object(repository_checks, "share_mount_check", return_value=None):
+            created = self.add(path=str(folder))
+
+        self.listing.assert_called_once()
+        self.assertEqual(created["id"], self.OTHER_ID)
 
 
 class EditTests(_MountsCase):

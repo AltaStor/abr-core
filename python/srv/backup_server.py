@@ -66,6 +66,7 @@ from .api import users as users_api
 from .api.auth_guard import SessionUseMiddleware
 from .api.dashboard import router as dashboard_router
 from .api.docs import configure_docs
+from .api.request_limit import RequestLimitMiddleware
 from .api.schemas import HealthDTO
 from .core import tls_renewal
 from .core.job_scheduler import JobScheduler
@@ -553,6 +554,7 @@ def allow_other_origins(app: FastAPI) -> None:
         )
 
 
+app.add_middleware(RequestLimitMiddleware)
 allow_other_origins(app)
 
 

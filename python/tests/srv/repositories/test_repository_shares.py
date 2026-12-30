@@ -1419,6 +1419,18 @@ class SambaServingTests(_SharesCase):
         self.assertIn("the folder name holds %, which Samba reads as a macro", check["message"])
         self.assertIn("abr repo share del", check["message"])
 
+    def test_a_share_made_on_a_folder_with_two_spaces_in_a_row_is_named_by_verify_and_check(self) -> None:
+        spaced = self.root / "repo  1"
+        spaced.mkdir()
+        record = {**self.stored(), "path": str(spaced)}
+        REPOSITORIES[self.repository["id"]] = record
+
+        check = share_mount.share_mount_check(record, samba=True)
+
+        self.assertEqual(check["status"], "failed")
+        self.assertIn("two spaces in a row, which Samba reads as one", check["message"])
+        self.assertIn("abr repo share del", check["message"])
+
     def test_a_repository_that_is_not_shared_has_no_samba_problem(self) -> None:
         self.unshare()
         self.lose_include()

@@ -220,6 +220,12 @@ def samba_serving_problem(record: dict[str, Any]) -> str | None:
             "macro, so the share serves another folder. Remove the share with abr repo share del and move the repository "
             "to a folder whose name has no %"
         )
+    if "  " in folder:
+        return (
+            f"Samba does not serve {folder!r} through {network_path(record)}: the path holds two spaces in a row, which "
+            "Samba reads as one, so the share serves another folder. Remove the share with abr repo share del and move the "
+            "repository to a folder whose path has single spaces only"
+        )
     state = repository_records.server_state_folder(folder) if folder else None
     if state is not None:
         return (

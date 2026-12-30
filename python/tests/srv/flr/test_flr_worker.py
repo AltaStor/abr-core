@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
 import socket
 import stat
 import subprocess
@@ -263,6 +264,38 @@ class ArchiveRootTests(unittest.TestCase):
             ["C", "", "boot/efi", "volumes/System_Reserved", "volumes/data-@snap", "volumes/v6"],
         )
 
+    def test_no_mount_point_or_label_leads_out_of_the_archive(self) -> None:
+        cases = [
+            ({"mountpoint": "/../../etc/cron.d"}, "__/__/etc/cron.d"),
+            ({"mountpoint": "/data/..\\..\\x/./y"}, "data/__\\__\\x/_/y"),
+            ({"mountpoint": "/\\\\server\\share"}, "_\\server\\share"),
+            ({"mountpoint": "/C:/Windows"}, "C_/Windows"),
+            ({"mountpoint": "/.."}, "__"),
+            ({"mountpoint": "/__"}, "__-v6"),
+            ({"label": ".."}, "volumes/__"),
+            ({"label": "."}, "volumes/_"),
+            ({"label": "../../etc"}, "volumes/.._.._etc"),
+        ]
+        volumes = [Volume(id=f"v{number}", device="/dev/sda1", type="ext4", **given)
+                   for number, (given, _) in enumerate(cases, start=1)]
+        worker.archive_roots(volumes)
+        self.assertEqual([volume.archive_root for volume in volumes], [root for _, root in cases])
+
+    def test_ordinary_names_stay_as_they_are(self) -> None:
+        for name in ("mnt/my\\040disk", "etc/system-systemd\\x2dcryptsetup.slice", "a..b", "..hidden", ".bashrc", "...",
+                     "... etc/x", "x/y..", "Users/ann/Звіт за рік.txt", "srv/10:30.log", "a//b", "bad\udcff", "x\n..y"):
+            with self.subTest(name):
+                self.assertEqual(worker.safe_name(name), name)
+
+    def test_a_safe_name_stays_the_same_when_checked_again(self) -> None:
+        for name in ("..", "../..", "/..", "\\..\\x", "C:\\..", ".. /x", "a/. /b", "C:..", "//x"):
+            with self.subTest(name):
+                safe = worker.safe_name(name)
+                self.assertNotEqual(safe, name)
+                self.assertEqual(worker.safe_name(safe), safe)
+                self.assertFalse({"..", "."} & {part.strip() for part in safe.replace("\\", "/").split("/")})
+                self.assertNotIn(safe[:1], ("/", "\\"))
+
     def test_a_selection_drops_what_a_selected_folder_holds(self) -> None:
         volume = Volume(id="v1", device="/dev/sda1", type="ext4")
         other = Volume(id="v2", device="/dev/sdb1", type="ext4")
@@ -449,6 +482,192 @@ class ArchiveTests(SessionFixture):
             names = archive.getnames()
         self.assertIn("srv", names)
         self.assertIn("srv/etc/hostname", names)
+
+    def test_no_file_name_leads_out_of_the_archive(self) -> None:
+        odd = self.root / "odd"
+        odd.mkdir()
+        (odd / "..\\..\\evil.txt").write_text("evil")
+        os.link(odd / "..\\..\\evil.txt", odd / "hard.txt")
+        (self.root / "\\absolute.txt").write_text("absolute")
+        (self.root / "unit\\x2dname.slice").write_text("unit")
+        whole = [{"volume": "v1", "path": "/"}]
+        single = [{"volume": "v1", "path": path}
+                  for path in ("/odd/..\\..\\evil.txt", "/\\absolute.txt", "/unit\\x2dname.slice")]
+        wanted = {"odd/__\\__\\evil.txt": b"evil", "_absolute.txt": b"absolute", "unit\\x2dname.slice": b"unit"}
+        for items in (whole, single):
+            with self.subTest(items=len(items)):
+                _, data = self.archive(items, "tar.gz")
+                with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+                    self.assertEqual({name: archive.extractfile(name).read() for name in wanted}, wanted)
+                    for member in archive.getmembers():
+                        self.assertEqual(worker.safe_name(member.name), member.name)
+                        if member.islnk():
+                            self.assertIn(member.linkname, archive.getnames())
+                _, data = self.archive(items, "zip")
+                with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                    self.assertEqual({name: archive.read(name) for name in wanted}, wanted)
+                    for name in archive.namelist():
+                        self.assertEqual(worker.safe_name(name), name)
+
+    def tar_members(self, items: list[dict]) -> tuple[dict, dict[str, tarfile.TarInfo]]:
+        result, data = self.archive(items, "tar.gz")
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+            return result, {member.name: member for member in archive.getmembers()}
+
+    def add_volume(self, mountpoint: str) -> None:
+        self.session.volumes.append(
+            Volume(id="v2", device="/dev/sdb1", type="ext4", state="mounted", mount=MOUNT, mountpoint=mountpoint)
+        )
+        worker.archive_roots(self.session.volumes)
+
+    def test_a_link_gives_way_to_the_files_of_a_volume_mounted_below_it(self) -> None:
+        (self.root / "var").mkdir()
+        os.symlink("/run", self.root / "var" / "run")
+        both = [{"volume": "v1", "path": "/"}, {"volume": "v2", "path": "/"}]
+        for mountpoint in ("/var/run", "/var/run/disk"):
+            with self.subTest(mountpoint):
+                self.session.volumes = [self.volume]
+                self.add_volume(mountpoint)
+                result, members = self.tar_members(both)
+                self.assertFalse("var/run" in members and members["var/run"].issym())
+                self.assertIn(f"{mountpoint[1:]}/etc/hostname", members)
+                self.assertTrue(members["data/link"].issym())
+                skipped = [item for item in result["skipped"] if item["path"] == "var/run"]
+                self.assertEqual(len(skipped), 1)
+                self.assertIn("in the place of files of another volume", skipped[0]["reason"])
+
+    def mount_new_over_old(self, mountpoint: str) -> tuple[Path, Path]:
+        old, new = self.root / "old", self.root / "new"
+        old.mkdir()
+        new.mkdir()
+        self.session.volumes = []
+        for number, (folder, place) in enumerate((("old", "/"), ("new", mountpoint)), start=1):
+            self.session.volumes.append(Volume(id=f"v{number}", device=f"/dev/sd{number}", type="ext4", state="mounted",
+                                               mount=f"{MOUNT}/{folder}", mountpoint=place))
+        worker.archive_roots(self.session.volumes)
+        return old, new
+
+    def test_links_hidden_below_a_mount_point_do_not_hide_the_mounted_files(self) -> None:
+        old, new = self.mount_new_over_old("/srv")
+        (old / "srv" / "app").mkdir(parents=True)
+        (new / "folder").mkdir()
+        (new / "app" / "folder").mkdir(parents=True)
+        for name in ("folder", "file", "same-file", "link", "app/folder"):
+            os.symlink("releases/1", old / "srv" / name)
+        for name in ("folder/app.conf", "file", "app/folder/app.conf"):
+            (new / name).write_text("live")
+        os.link(new / "file", new / "same-file")
+        for name in ("link", "own", "app/live"):
+            os.symlink("releases/2", new / name)
+        new_volume = {"volume": "v2", "path": "/"}
+
+        for path in ("/", "/srv", "/srv/app"):
+            for items in ([{"volume": "v1", "path": path}, new_volume], [new_volume]):
+                with self.subTest(path, items=len(items)):
+                    result, members = self.tar_members(items)
+                    self.assertTrue(members["srv/folder"].isdir() and members["srv/app/folder"].isdir())
+                    self.assertTrue(members["srv/folder/app.conf"].isreg() and members["srv/app/folder/app.conf"].isreg())
+                    pair = [members["srv/file"], members["srv/same-file"]]
+                    self.assertEqual(sorted((one.isreg(), one.islnk()) for one in pair), [(False, True), (True, False)])
+                    for name in ("srv/link", "srv/own", "srv/app/live"):
+                        self.assertEqual(members[name].linkname, "releases/2")
+                    self.assertEqual(result["skipped_count"], {"/": 5, "/srv": 5, "/srv/app": 1}[path] if len(items) == 2 else 0)
+
+    def test_a_selected_link_gives_way_to_the_volume_mounted_at_it(self) -> None:
+        old, new = self.mount_new_over_old("/var/run")
+        (old / "var").mkdir()
+        os.symlink("/run", old / "var" / "run")
+        (new / "job").write_text("live")
+        for path in ("/var/run", "/var", "/"):
+            with self.subTest(path):
+                result, members = self.tar_members([{"volume": "v1", "path": path}, {"volume": "v2", "path": "/"}])
+                self.assertTrue(members["var/run"].isdir() and members["var/run/job"].isreg())
+                self.assertEqual([item["path"] for item in result["skipped"]], ["var/run"])
+
+    def test_a_volume_whose_id_sorts_later_keeps_its_links_too(self) -> None:
+        old, new = self.mount_new_over_old("/srv")
+        self.session.volumes[0].id, self.session.volumes[1].id = "v2", "v10"
+        (old / "srv" / "link").mkdir(parents=True)
+        (old / "srv" / "link" / "stale").write_text("stale")
+        (old / "srv" / "file").write_text("stale")
+        (new / "file").write_text("live, and longer")
+        os.symlink("releases/2", new / "link")
+        _, members = self.tar_members([{"volume": "v2", "path": "/"}, {"volume": "v10", "path": "/"}])
+        self.assertEqual(members["srv/link"].linkname, "releases/2")
+        self.assertEqual(members["srv/file"].size, len("live, and longer"))
+
+    def test_two_systems_of_one_machine_keep_their_links(self) -> None:
+        old, _ = self.mount_new_over_old("/home")
+        self.session.volumes[0].os, self.session.volumes[1].os = "os1", "os2"
+        (old / "home" / "ann").mkdir(parents=True)
+        os.symlink("projects", old / "home" / "ann" / "current")
+        both = [{"volume": "v1", "path": "/"}, {"volume": "v2", "path": "/"}]
+        result, members = self.tar_members(both)
+        self.assertEqual(members["home/ann/current"].linkname, "projects")
+        self.assertEqual(result["skipped_count"], 0)
+
+        shutil.rmtree(old / "home")
+        os.symlink("/etc", old / "home")
+        result, members = self.tar_members(both)
+        self.assertTrue(members["home"].isdir())
+        self.assertEqual([item["path"] for item in result["skipped"]], ["home"])
+
+    def test_a_hard_link_to_a_symbolic_link_counts_as_one(self) -> None:
+        (self.root / "var").mkdir()
+        os.symlink("/run", self.root / "var" / "run")
+        for name in ("a-first", "z-last"):
+            os.link(self.root / "var" / "run", self.root / name, follow_symlinks=False)
+        self.add_volume("/var/run/disk")
+        both = [{"volume": "v1", "path": "/"}, {"volume": "v2", "path": "/"}]
+        for items in (both[:1], both):
+            with self.subTest(items=len(items)):
+                result, members = self.tar_members(items)
+                left = [name for name in ("a-first", "z-last", "var/run") if name in members]
+                self.assertEqual(len(left), 3 if len(items) == 1 else 2)
+                for name in left:
+                    member = members[name]
+                    self.assertEqual((member if member.issym() else members[member.linkname]).linkname, "/run")
+                self.assertEqual([item["path"] for item in result["skipped"]], ["var/run"] if len(items) == 2 else [])
+
+    def test_no_file_is_written_through_a_hard_link_to_a_symbolic_link(self) -> None:
+        writer = worker.TarWriter(io.BytesIO(), [])
+        reasons = []
+        for name, kind, target in (("_a", tarfile.SYMTYPE, "/etc/cron.d"), ("_z", tarfile.LNKTYPE, "_a"),
+                                   ("_z/job", tarfile.REGTYPE, "")):
+            member = tarfile.TarInfo(name)
+            member.type, member.linkname = kind, target
+            reasons.append(writer.add(member, None))
+        self.assertEqual(reasons, [None, None, "its path in the archive leads through a symbolic link"])
+
+    def test_a_link_alone_stays_in_the_archive(self) -> None:
+        (self.root / "var").mkdir()
+        os.symlink("/run", self.root / "var" / "run")
+        self.add_volume("/var/run/disk")
+        for path in ("/", "/var", "/var/run"):
+            with self.subTest(path):
+                result, members = self.tar_members([{"volume": "v1", "path": path}])
+                self.assertTrue(members["var/run"].issym())
+                self.assertEqual(result["skipped_count"], 0)
+
+    def test_a_changed_name_does_not_lead_through_a_link_of_that_name(self) -> None:
+        (self.root / "\\x").mkdir()
+        (self.root / "\\x" / "job").write_text("job")
+        (self.root / "\\y").write_text("file")
+        for name in ("_x", "_y"):
+            os.symlink("/etc/cron.d", self.root / name)
+        cases = {
+            "whole": [{"volume": "v1", "path": "/"}],
+            "single": [{"volume": "v1", "path": path} for path in ("/_x", "/_y", "/\\x/job", "/\\y")],
+        }
+        for title, items in cases.items():
+            with self.subTest(title):
+                _, data = self.archive(items, "tar.gz")
+                links: set[str] = set()
+                with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+                    for member in archive:
+                        self.assertFalse(links & {member.name, *worker.parents(member.name)}, member.name)
+                        if member.issym():
+                            links.add(member.name)
 
     def test_a_cancelled_archive_stops_and_closes_the_pipe(self) -> None:
         self.session.cancelled.set()

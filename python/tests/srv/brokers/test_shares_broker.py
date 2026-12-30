@@ -139,6 +139,17 @@ class AddShareRefusalTests(_BrokerCase):
                 self.assertIn("choose a folder whose name has no %", error.message)
                 self.assert_nothing_changed()
 
+    def test_a_folder_with_two_spaces_in_a_row_is_refused_with_the_reason(self) -> None:
+        for name in ("r  1", "a  b/r", "r   3"):
+            with self.subTest(name):
+                folder = self.system.root / name
+                folder.mkdir(parents=True)
+
+                error = self.refused(lambda folder=folder: self.add(folder=folder))
+
+                self.assertIn("two spaces in a row, which Samba reads as one", error.message)
+                self.assert_nothing_changed()
+
     def test_a_space_a_hash_and_a_semicolon_are_shared_as_before(self) -> None:
         for index, name in enumerate(("r 1", "r#2", "r;3")):
             with self.subTest(name):
@@ -233,6 +244,66 @@ class AddShareRefusalTests(_BrokerCase):
                 with self.subTest(field=name, value=value):
                     self.refused(lambda name=name, value=value: self.add(**{name: value}), INVALID_REQUEST)
         self.assert_nothing_changed()
+
+    def test_a_folder_whose_name_would_not_stay_one_line_is_refused(self) -> None:
+        added = "    force user = root"
+        breaks = ["\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+        cases = [(f"x{separator}{added}", "holds a line break or another control character") for separator in breaks]
+        cases += [(name, "holds a line break or another control character") for name in ("a\tb", "a\x01b", "a\x7fb")]
+        cases += [("x\\", "ends with a backslash"), ("x ", "starts or ends with a space"), ("\u0411\u0435\u043a\u0430\u043f ", "\u0411\u0435\u043a\u0430\u043f ' starts or ends with a space"), ("x\u00a0", "starts or ends with a space")]
+        for name, reason in cases:
+            with self.subTest(name=name):
+                folder = self.system.root / name
+                folder.mkdir()
+                message = self.refused(lambda folder=folder: self.add(folder=folder)).message
+                self.assertIn(reason, message)
+                self.assertTrue(message.isprintable(), message)
+        self.assert_nothing_changed()
+
+    def test_folders_with_ordinary_names_are_shared_and_kept_as_given(self) -> None:
+        for number, name in enumerate(("My VM backups 2026", "\u0411\u0435\u043a\u0430\u043f\u0438", "a;b#c=d [x] 'q' (1)", "a\\b", "a\u00a0b")):
+            with self.subTest(name=name):
+                folder = self.system.root / name
+                folder.mkdir()
+                share, user = f"abr-ordinar{number}$", f"abr-smb-ordinar{number}"
+                self.add(share, user, folder)
+                self.assertEqual(self.ours()[share]["path"], str(folder))
+                self.assertEqual(len(self.ours()[share]), len(shares_broker.SHARE_SETTINGS) + 4)
+
+    def test_no_value_of_more_than_one_line_is_rendered(self) -> None:
+        good = {"path": "/srv/a b", "valid users": USER}
+        self.assertEqual(shares_broker.render_sections({SHARE: good}), f"[{SHARE}]\n    path = /srv/a b\n    valid users = {USER}\n")
+        for sections in (
+            {SHARE: {**good, "path": "/srv/x\n    force user = root"}},
+            {SHARE: {**good, "path": "/srv/x\u2028    force user = root"}},
+            {SHARE: {**good, "path": "/srv/x\r"}},
+            {SHARE: {**good, "read only = no\nforce user": "root"}},
+            {SHARE: good, f"{OTHER_SHARE}]\n[global": good},
+        ):
+            with self.subTest(sections=sections):
+                error = self.refused(lambda sections=sections: shares_broker.render_sections(sections))
+                self.assertIn("is not written", error.message)
+
+    def test_a_share_written_earlier_with_such_a_path_does_not_block_the_others(self) -> None:
+        self.system.shares_conf.parent.mkdir(parents=True)
+        for path in ("/srv/x\\", "/srv/a\tb"):
+            with self.subTest(path=path):
+                earlier = f"[{SHARE}]\n    path = {path}\n    browseable = no\n    valid users = {USER}\n"
+                self.system.shares_conf.write_text(earlier)
+                self.add(OTHER_SHARE, OTHER_USER, self.second)
+                self.assertEqual(self.ours()[SHARE]["path"], path)
+                self.remove(OTHER_SHARE, OTHER_USER)
+                self.assertEqual(self.system.shares_conf.read_text(), earlier)
+                self.remove()
+                self.assertEqual(self.ours(), {})
+
+    def test_a_value_that_reaches_the_rendering_leaves_the_configuration_unchanged(self) -> None:
+        self.add(OTHER_SHARE, OTHER_USER, self.second)
+        before = self.system.shares_conf.read_text(), self.system.smb_conf.read_text()
+        with patch.object(shares_broker, "_group_name", return_value="group\n    force user = root"):
+            self.refused(self.add)
+        self.assertEqual((self.system.shares_conf.read_text(), self.system.smb_conf.read_text()), before)
+        self.assertNotIn(USER, self.system.accounts)
 
     def test_missing_extra_or_non_text_arguments_are_refused(self) -> None:
         for arguments in (

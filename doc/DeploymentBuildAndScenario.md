@@ -232,6 +232,26 @@ browser. `ABR_CORS_ORIGINS` names the ones to allow, separated by commas, for a
 console in development; `scripts/run_srv.sh` sets it to `http://localhost:5173`
 and `http://localhost:3000`.
 
+The server refuses a request that is too large with 413 `request_too_large` and
+does not keep it, so a client cannot use up its memory:
+
+| Request | Largest size | Setting |
+| --- | --- | --- |
+| Without a sign-in, and the sign-in itself | 64 KiB | none |
+| With a session | 16 MiB | `ABR_MAX_REQUEST_BYTES` |
+| Import of a configuration export from a file (`POST /api/v1/system/catalog-restore`) | 128 MiB | `ABR_MAX_IMPORT_BYTES` |
+
+An import from a file is one request with the whole file in base64, which makes
+it a third larger than the file. For a larger export set a higher
+`ABR_MAX_IMPORT_BYTES`, in bytes, or import a configuration backup from its
+repository (`abr system import --repo`), which has no such limit. A higher
+`ABR_MAX_REQUEST_BYTES` counts for imports too. The larger size is for users who
+may import (`system.import`); a request over `ABR_MAX_REQUEST_BYTES` of another
+user gets 403 `permission_denied` and is not kept.
+
+A request over 64 KiB whose session has expired gets 401 `unauthorized`, as any
+other does.
+
 For a development run, `scripts/run_srv.sh` handles the privilege question on
 its own (see the README). To use a different port instead:
 
@@ -373,8 +393,10 @@ service user (`SO_PEERCRED`), runs nothing but its three operations,
 line back into `smb.conf` when it was lost while shares remain; the server
 asks for it at its start), and checks every argument itself: the share and
 account names (`abr-xxxxxxxx$`, `abr-smb-xxxxxxxx`), the password, and a folder
-given without symbolic links that belongs to the service user and has no `%`
-in its path (Samba reads `%U`, `%m` and the like as macros there). Whoever owns
+given without symbolic links that belongs to the service user, whose path has no
+`%` (Samba reads `%U`, `%m` and the like as macros there), no line break or other
+control character, no two spaces in a row (Samba reads them as one), and no space
+or backslash at its end. Whoever owns
 them, it refuses the server's state folder and every folder above it:
 `/var/lib/altastor-backup`, each folder given with `--state-folder`, the folder
 of `ABR_CREDENTIAL_KEY_FILE` in a `server.conf` only root may write, and the

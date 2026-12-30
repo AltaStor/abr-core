@@ -75,9 +75,10 @@ def _create_managed_smb_repository(
     repository_mounts.mount(probe)
     try:
         # The mount point is named by the repository ID, so a location with an ID of its own is mounted again under it
-        adopted = repository_catalog.id_to_adopt(
+        contents = repository_catalog.look_before_adding(
             {**probe, "path": repository_mounts.mount_point(record_id)}, force=bool(payload.get("force"))
         )
+        adopted = repository_catalog.adoptable_repository_id(contents[0]) if contents[0] else None
         if adopted:
             repository_mounts.unmount(probe)
             record_id = probe["id"] = adopted
@@ -86,6 +87,7 @@ def _create_managed_smb_repository(
             {**payload, "path": repository_mounts.mount_point(record_id), "server": server, "share": share},
             metadata_flags={repository_mounts.MANAGED_MARK: True},
             record_id=record_id,
+            contents=contents,
         )
     except BaseException:
         try:
@@ -96,7 +98,11 @@ def _create_managed_smb_repository(
 
 
 def create_repository_record(
-    payload: dict[str, Any], *, metadata_flags: dict[str, Any] | None = None, record_id: str | None = None
+    payload: dict[str, Any],
+    *,
+    metadata_flags: dict[str, Any] | None = None,
+    record_id: str | None = None,
+    contents: tuple[dict[str, Any] | None, list[str]] | None = None,
 ) -> dict[str, Any]:
     name = str(payload.get("name") or "")
     repo_type = str(payload.get("type") or "").strip().lower()
@@ -223,7 +229,9 @@ def create_repository_record(
         record["last_verify"] = registration_check
     if repo_type == "s3" and immutability_is_enabled(s3_config.get("immutability")):
         object_lock._assert_immutability_is_usable(s3_config)
-    found, found_warnings = repository_catalog.look_before_adding(record, force=bool(payload.get("force")))
+    if contents is None:
+        contents = repository_catalog.look_before_adding(record, force=bool(payload.get("force")))
+    found, found_warnings = contents
     if read_only:
         holds_sessions = bool(found and found.get("sessions"))
         unreadable = None if holds_sessions else repository_checks.unreadable_read_only_folder(record)
