@@ -957,19 +957,12 @@ def run_hyperv_restore(
                     message = _service_not_set(target_vm_name, node_name, item)
                     _warn(progress_callback, "configure", 86, message)
                     warnings.append(message)
-                swapped = node.replace_vm_disks(
-                    target_vm_id,
-                    [
-                        {
-                            "controller_type": item["disk"].get("controller_type"),
-                            "controller_number": item["disk"].get("controller_number"),
-                            "controller_location": item["disk"].get("controller_location"),
-                            "path": item["path"],
-                        }
-                        for item in plan
-                    ],
-                )
-                written_files = []
+                swapped = _drives_to_swap(plan, node.get_vm_disks(target_vm_id))
+                rows = node.replace_vm_disks(target_vm_id, _slots_with_paths(swapped, "path"))
+                message = _cluster_record_behind(rows, target_vm_name, target_vm_id)
+                if message:
+                    _warn(progress_callback, "configure", 89, message)
+                    warnings.append(message)
                 replaced = [
                     str(entry.get("previous_path") or "")
                     for entry in swapped
@@ -984,6 +977,7 @@ def run_hyperv_restore(
                 # The swap is done: from here a failure must not point the VM
                 # back at files that are being deleted.
                 swapped = []
+                written_files = []
                 failed = node.remove_files(node_name, replaced)
                 if failed:
                     message = f"Could not delete the replaced disk file(s) {', '.join(failed)}; remove them by hand"
@@ -1082,10 +1076,10 @@ def run_hyperv_restore(
         }
     except (ProcessCancelled, TaskStopRequested) as exc:
         logger.info("Hyper-V restore session %s stopped; undoing what it had created", task_id)
-        _undo(
+        left = _undo(
             connection, node_name, created_vm_id, swapped, written_files, created_folders, target_vm_id, progress_callback
         )
-        raise TaskStopRequested("Session stop requested; the restore was undone") from exc
+        raise TaskStopRequested(f"Session stop requested; {left or 'the restore was undone'}") from exc
     except Exception as exc:
         logger.exception(
             "Hyper-V restore session %s (%s recovery of %s from restore point %s) failed after %.1fs: %s",
@@ -1121,6 +1115,7 @@ def _undo(
         "files": list(written_files),
         "tool": list(written_files),
         "folders": sorted(created_folders, key=len, reverse=True),
+        "problem": "",
     }
     if not (left["vm"] or left["swapped"] or left["files"] or left["folders"]):
         return ""
@@ -1131,13 +1126,14 @@ def _undo(
         try:
             with open_node(connection) as node:
                 _undo_on(node, node_name, left, target_vm_id, progress_callback)
-            return ""
+            return str(left["problem"])
         except HyperVUnreachableError as exc:
             if time.monotonic() >= deadline:
                 message = (
                     f"Could not reach the Hyper-V host within {window} s to undo the failed restore ({exc}); "
                     f"left there: {_left_behind(left)}. Remove them by hand"
                 )
+                message = ". ".join(text for text in (left["problem"], message) if text)
                 _undo_note(progress_callback, True, "cleanup", 98, message)
                 return message
             if not waiting:
@@ -1153,8 +1149,63 @@ def _undo(
         except Exception as exc:
             logger.warning("Undoing the failed Hyper-V restore failed: %s", exc)
             message = f"Undoing the failed restore failed: {exc}; left on the host: {_left_behind(left)}"
+            message = ". ".join(text for text in (left["problem"], message) if text)
             _undo_note(progress_callback, True, "cleanup", 98, message)
             return message
+
+
+def _slots_with_paths(entries: list[dict[str, Any]], field: str) -> list[dict[str, Any]]:
+    slot_keys = ("controller_type", "controller_number", "controller_location")
+    return [{**{key: entry.get(key) for key in slot_keys}, "path": entry.get(field) or ""} for entry in entries]
+
+
+def _drives_to_swap(plan: list[dict[str, Any]], current: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    attached = {disk["slot"]: str(disk.get("current_datastore_path") or "") for disk in current}
+    return [{**item["disk"], "path": item["path"], "previous_path": attached.get(item["slot"], "")} for item in plan]
+
+
+def _cluster_record_behind(rows: list[dict[str, Any]] | None, vm_name: str, vm_id: str) -> str:
+    error = next((str(row["cluster_error"]) for row in rows or [] if row.get("cluster_error")), "")
+    if not error:
+        return ""
+    return (
+        f"The disks of {vm_name} are changed, but its record in the cluster could not be updated: {error}. Run "
+        f"Update-ClusterVirtualMachineConfiguration -VMId {vm_id} on a node of the cluster"
+    )
+
+
+def _point_back(node: HyperVNode, left: dict[str, Any], vm_id: str, progress_callback: ProgressCallback) -> None:
+    error = ""
+    rows: list[dict[str, Any]] = []
+    try:
+        rows = node.replace_vm_disks(vm_id, _slots_with_paths(left["swapped"], "previous_path"), every_disk=True)
+    except HyperVUnreachableError:
+        raise
+    except Exception as exc:
+        error = f": {str(exc).rstrip('. ')}"
+    try:
+        attached = {str(disk.get("current_datastore_path") or "").lower() for disk in node.get_vm_disks(vm_id)}
+        used = [path for path in left["files"] if path.lower() in attached]
+    except HyperVUnreachableError:
+        raise
+    except Exception as exc:
+        error = error or f": its drives could not be read ({exc})"
+        used = list(left["files"])
+    originals = ", ".join(str(entry.get("previous_path")) for entry in left["swapped"] if entry.get("previous_path"))
+    left["files"] = [path for path in left["files"] if path not in used]
+    left["swapped"] = []
+    if error or used:
+        kept = f". The restored files {', '.join(used)} are kept, since the VM may use them" if used else ""
+        left["problem"] = (
+            f"Could not point the VM back at all its original disks{error}{kept}. Its original disks are {originals}; "
+            "check the drives of the VM and attach the original ones by hand"
+        )
+        _undo_note(progress_callback, True, "cleanup", 97, left["problem"])
+        return
+    _undo_note(progress_callback, False, "cleanup", 97, "Pointed the VM back at its original disks")
+    behind = _cluster_record_behind(rows, "the VM", vm_id)
+    if behind:
+        _undo_note(progress_callback, True, "cleanup", 97, behind)
 
 
 def _undo_on(
@@ -1172,23 +1223,7 @@ def _undo_on(
             _undo_note(progress_callback, True, "cleanup", 97, f"Could not remove the VM {left['vm']} the restore had created: {exc}")
         left["vm"] = ""
     if left["swapped"]:
-        back = [
-            {
-                "controller_type": entry.get("controller_type"),
-                "controller_number": entry.get("controller_number"),
-                "controller_location": entry.get("controller_location"),
-                "path": entry.get("previous_path") or "",
-            }
-            for entry in left["swapped"]
-        ]
-        try:
-            node.replace_vm_disks(target_vm_id, back)
-            _undo_note(progress_callback, False, "cleanup", 97, "Pointed the VM back at its original disks")
-        except HyperVUnreachableError:
-            raise
-        except Exception as exc:
-            _undo_note(progress_callback, True, "cleanup", 97, f"Could not point the VM back at its original disks: {exc}")
-        left["swapped"] = []
+        _point_back(node, left, target_vm_id, progress_callback)
     if left["tool"] and node_name:
         stopped = node.stop_disk_tool(node_name, left["tool"])
         if stopped:
@@ -1216,14 +1251,17 @@ def _left_behind(left: dict[str, Any]) -> str:
         parts.append(f"the VM {left['vm']} the restore had created")
     if left["swapped"]:
         parts.append(
-            "the VM still points at the restored disks "
+            "the VM may point at the restored disks "
             + ", ".join(str(entry.get("path") or "") for entry in left["swapped"])
-            + " instead of "
+            + "; attach its original disks "
             + ", ".join(str(entry.get("previous_path") or "") for entry in left["swapped"])
+            + " before you remove those files"
         )
-    if left["files"]:
+    pointed_at = {str(entry.get("path") or "").lower() for entry in left["swapped"]}
+    files = [path for path in left["files"] if path.lower() not in pointed_at]
+    if files:
         tool = " (abr-vhdx-tool may still be writing them)" if left["tool"] else ""
-        parts.append(f"the file(s) {', '.join(left['files'])}{tool}")
+        parts.append(f"the file(s) {', '.join(files)}{tool}")
     if left["folders"]:
         parts.append(f"the folder(s) {', '.join(left['folders'])}")
     return "; ".join(parts) or "nothing"

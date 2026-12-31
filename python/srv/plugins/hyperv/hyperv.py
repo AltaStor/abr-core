@@ -1941,10 +1941,13 @@ class HyperVNode(Hypervisor):
         rows = self._run_vm_script(vm_name, "restore_adapters.ps1", {"adapters": adapters})
         return [dict(item) for item in rows]
 
-    def replace_vm_disks(self, vm_name: str, disks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def replace_vm_disks(
+        self, vm_name: str, disks: List[Dict[str, Any]], *, every_disk: bool = False
+    ) -> List[Dict[str, Any]]:
         """Point a VM's drives at other files, slot by slot; returns each
-        slot's previous file so the swap can be undone."""
-        rows = self._run_vm_script(vm_name, "replace_disks.ps1", {"disks": disks})
+        slot's previous file so the swap can be undone. It ends at the first
+        drive that fails, or with every_disk goes on to the others first."""
+        rows = self._run_vm_script(vm_name, "replace_disks.ps1", {"disks": disks, "every_disk": every_disk})
         return [dict(item) for item in rows]
 
     def power_on_vm(self, vm_name: str, vm_moref: str | None = None) -> Dict[str, Any]:

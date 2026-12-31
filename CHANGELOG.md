@@ -79,6 +79,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Hyper-V: an in-place restore of a clustered VM failed on a node that did not own the core cluster group, and its undo
+  deleted the restored disk file the VM already pointed at, so the VM no longer started. The restore completes on every
+  node now and updates the cluster's record of the VM. An in-place restore that fails while it replaces the disks, on a
+  cluster or on one host, puts the VM back on all the disks it had. When the host refuses even that, the restored files
+  the VM uses are kept and the session names the original disks.
 - A repository could be removed, or given another folder or S3 bucket, while a backup session still wrote into it or waited to, once
   the job was moved to another repository. The session completed, its restore point was recorded in the job's new
   repository without data, and sessions that still waited wrote their backups to the server's own disk. These changes are

@@ -607,7 +607,14 @@ differs from the restore point:
 - the boot order of a generation 2 VM that did not boot from a restored disk.
 
 A failure removes what the restore created and, in place, points the VM back at
-its original disks.
+its original disks, whichever of them had been replaced by then. If the host
+refuses that too, the restored files the VM still uses stay, and the session
+names them and the original disks to attach by hand.
+
+A clustered VM is restored in place on whichever node it is. After a change of
+its disks the cluster's record of the VM is updated as well; when the cluster
+refuses that, the VM uses the restored disks all the same and the session warns
+with the command to run (`Update-ClusterVirtualMachineConfiguration`).
 
 ## Monitoring and logging
 
