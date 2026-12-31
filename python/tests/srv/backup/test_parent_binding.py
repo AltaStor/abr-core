@@ -171,10 +171,11 @@ class CatalogParentTests(_Catalog):
 
         self.assertEqual(record["parent_point_id"], "x1")
 
-    def test_a_reported_base_from_another_job_is_not_taken(self) -> None:
-        record = backup_catalog.register_backup_from_completed_task(self._completed("job-x", parent_point_id="y1"))
+    def test_a_reported_base_from_another_job_is_not_taken_nor_replaced(self) -> None:
+        with self.assertRaises(backup_catalog.BackupNotRecorded):
+            backup_catalog.register_backup_from_completed_task(self._completed("job-x", parent_point_id="y1"))
 
-        self.assertEqual(record["parent_point_id"], "x1")
+        self.assertEqual(set(BACKUPS), {"x1", "y1"})
 
 
 class ChainBaseMismatchTests(_Catalog):

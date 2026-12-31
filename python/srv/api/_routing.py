@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 import inspect
+import json
 from collections.abc import Callable, Sequence
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
+from starlette.requests import ClientDisconnect
 
 from python.srv.services import audit_service, rbac
+from python.srv.services.api_errors import api_error
 
 from .auth_guard import authorize, require_session
 
@@ -28,6 +31,31 @@ def function_id_of(route: APIRoute) -> str | None:
 def client_address(request: Request) -> str | None:
     """The address the request came from. Behind a proxy named in FORWARDED_ALLOW_IPS it is the client's own."""
     return request.client.host if request.client else None
+
+
+async def refuse_unreadable_text(request: Request) -> None:
+    if request.method in ("GET", "HEAD"):
+        return
+    try:
+        body = await request.body()
+    except ClientDisconnect:
+        return
+    if audit_service.may_hold_surrogates(body) and await run_in_threadpool(_holds_surrogates, body):
+        raise api_error(
+            422,
+            "invalid_text",
+            "The request holds text that is not valid Unicode. Check the encoding of the terminal or the file it came from: it must be UTF-8.",
+        )
+
+
+def _holds_surrogates(body: bytes) -> bool:
+    try:
+        json.dumps(json.loads(body), ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    except (ValueError, RecursionError):
+        return False
+    return False
 
 
 def _error_status(error: BaseException | None) -> int:
@@ -89,7 +117,7 @@ def register(
     authorizer checks instead, such as a one-time link."""
     for path, handler, methods, function_id, *documented in routes:
         function = rbac.FUNCTIONS_BY_ID[function_id]
-        dependencies = [] if function_id in rbac.PUBLIC_FUNCTIONS else [Depends(authorizer(function_id))]
+        dependencies = [] if function_id in rbac.PUBLIC_FUNCTIONS else [Depends(authorizer(function_id)), Depends(refuse_unreadable_text)]
         router.add_api_route(
             path,
             handler,

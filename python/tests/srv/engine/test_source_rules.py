@@ -19,6 +19,7 @@ ENGINE_STATE = {
     "chain_retention": {"_RETENTION_LOCK_REPORTED"},
     "chain_verify": {"_VERIFY_RUNS", "_VERIFY_RUNS_LOCK"},
     "chain_deletion": {"_RECYCLE_BIN_LOCK"},
+    "point_records": {"_BEING_DELETED_LOCK"},
     "job_start": {"_START_LOCKS", "_START_LOCKS_GUARD"},
     "restore_start": {"_RESTORE_START_LOCK"},
     "repository_storage": {"_LOCK", "_RUNNING"},

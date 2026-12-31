@@ -815,6 +815,23 @@ def _run_task(cluster: PveNode, path: str, method: str = "POST", **params: Any) 
     return cluster.api.wait_task(upid)
 
 
+def replication_ends(cluster: PveNode, vmid: str, vm_name: str) -> str:
+    try:
+        jobs = cluster.api.get("/cluster/replication") or []
+    except PveApiError as exc:
+        logger.warning("Could not ask Proxmox VE for the replication jobs of VM %s: %s", vmid, exc)
+        return ""
+    own = [job for job in jobs if isinstance(job, dict) and str(job.get("guest") or str(job.get("id")).split("-")[0]) == str(vmid)]
+    if not own:
+        return ""
+    named = ", ".join(f"{job.get('id')} to node {job.get('target')}" for job in own)
+    return (
+        f"Proxmox VE replicates {vm_name} ({vmid}): replication job {named}. This restore writes new disks, which the "
+        "replication cannot go on from. After the restore delete the job and create it again; until then the other node "
+        "keeps the copy from before the restore"
+    )
+
+
 def _stop_vm(cluster: PveNode, node: str, vmid: str, vm_name: str, emit: Callable[..., None]) -> None:
     """Turns the VM off, as PVE restores only over a VM that does not run."""
     if cluster.vm_state(node, vmid) != "running":
@@ -1452,6 +1469,15 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                         source_vmid if mode == "in_place" else None,
                     )
                     if mode == "in_place":
+                        replicated = replication_ends(cluster, source_vmid, source_name)
+                        if replicated:
+                            emit(
+                                "prepare",
+                                13,
+                                replicated,
+                                log_level="warn",
+                                warning={"code": "pve_replication_ends", "message": replicated, "vm_name": source_name},
+                            )
                         _stop_vm(cluster, node, source_vmid, source_name, emit)
                         emit(
                             "prepare",

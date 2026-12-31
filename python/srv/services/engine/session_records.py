@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 
 from python.srv.core import task_history
 from python.srv.core.mongo_db_wrapper import (
+    BACKUPS,
     JOBS,
     REPOSITORIES,
     TASK_LOCK,
@@ -63,6 +64,55 @@ def active_sessions_view(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _active_sessions_for_job(job_id: str) -> list[dict[str, Any]]:
     return active_sessions_view(open_sessions_by_job().get(job_id, []))
+
+
+def sessions_of_repository(repository_id: str) -> list[dict[str, Any]]:
+    found = []
+    for task in catalog_records(TASKS):
+        if not isinstance(task, dict) or common._session_state(task) not in _OPEN_SESSION_STATES:
+            continue
+        parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+        named = [parameters.get("repository_id"), parameters.get("source_repository_id"), *(parameters.get("repository_ids") or [])]
+        if repository_id in named:
+            found.append(task)
+    return found
+
+
+def _base_and_ancestors(task: dict[str, Any]) -> set[str]:
+    known = [task.get(field) for field in ("result", "parameters")]
+    point_id = next((str(item["parent_point_id"]) for item in known if isinstance(item, dict) and item.get("parent_point_id")), "")
+    found: set[str] = set()
+    while point_id and point_id not in found:
+        found.add(point_id)
+        point_id = str((BACKUPS.get(point_id) or {}).get("parent_point_id") or "")
+    return found
+
+
+def sessions_building_on(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    point_ids = {str(point.get("id") or "") for point in points} - {""}
+    return [
+        task
+        for task in catalog_records(TASKS)
+        if isinstance(task, dict)
+        and str(task.get("task_type") or "") == "backup"
+        and common._session_state(task) in _OPEN_SESSION_STATES
+        and point_ids & _base_and_ancestors(task)
+    ]
+
+
+def ensure_nothing_builds_on(points: list[dict[str, Any]], *, what: str, backup_id: str) -> None:
+    building = sessions_building_on(points)
+    task = building[0] if building else {}
+    kind = "Backup copy" if (task.get("parameters") or {}).get("copy_job") else "Backup"
+    common._ensure(
+        not building,
+        409,
+        "backup_chain_in_use",
+        f"{kind} session {task.get('id')} is writing an incremental backup onto the restore points of this backup chain; "
+        f"delete the {what} once that session has finished",
+        backup_id=backup_id,
+        session_id=task.get("id"),
+    )
 
 
 def _append_task_log(task: dict[str, Any], *, level: str, message: str, component: str = "engine", **extra: Any) -> None:
@@ -295,8 +345,8 @@ def _session_filters(
         job_ids = {job_id for job_id, job in catalog_entries(JOBS) if job_records.stored_job_name(job).lower() == lowered}
         query["job_id"] = {"$in": sorted(job_ids)}
         checks.append(lambda task: str(task.get("job_id") or "") in job_ids)
-    if since:
-        cutoff = server_time._parse_dt(since)
+    cutoff = server_time.time_bound(since, "since")
+    if cutoff is not None:
         query["created_at"] = {"$gte": cutoff.isoformat()}
         checks.append(lambda task: _started_after(task, cutoff))
     return query, lambda task: all(check(task) for check in checks)

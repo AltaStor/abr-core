@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 _POINT_REGISTERED: list[Callable[[dict[str, Any], dict[str, Any]], None]] = []
 _CHAIN_OR_JOB_GONE: list[Callable[[str], None]] = []
 _SESSION_LEFT_OPEN: list[Callable[[dict[str, Any]], dict[str, Any] | None]] = []
+_CATALOG_EXPORTED: list[Callable[[dict[str, Any]], None]] = []
+_POINTS_RESTORED: list[Callable[[dict[str, Any]], None]] = []
 
 
 def on_point_registered(handler: Callable[[dict[str, Any], dict[str, Any]], None]) -> None:
@@ -39,11 +41,23 @@ def on_session_left_open(handler: Callable[[dict[str, Any]], dict[str, Any] | No
         _SESSION_LEFT_OPEN.append(handler)
 
 
+def on_catalog_exported(handler: Callable[[dict[str, Any]], None]) -> None:
+    if handler not in _CATALOG_EXPORTED:
+        _CATALOG_EXPORTED.append(handler)
+
+
+def on_points_restored(handler: Callable[[dict[str, Any]], None]) -> None:
+    if handler not in _POINTS_RESTORED:
+        _POINTS_RESTORED.append(handler)
+
+
 def remove_handlers() -> None:
     """Forgets every handler, for tests."""
     _POINT_REGISTERED.clear()
     _CHAIN_OR_JOB_GONE.clear()
     _SESSION_LEFT_OPEN.clear()
+    _CATALOG_EXPORTED.clear()
+    _POINTS_RESTORED.clear()
 
 
 def point_registered(task: dict[str, Any], point: dict[str, Any]) -> None:
@@ -78,3 +92,19 @@ def protection_changed(inventory_id: str) -> None:
             handler(inventory_id)
         except Exception:
             logger.exception("A handler of a change of what inventory %s protects failed", inventory_id)
+
+
+def catalog_exported(catalog: dict[str, Any]) -> None:
+    for handler in list(_CATALOG_EXPORTED):
+        try:
+            handler(catalog)
+        except Exception:
+            logger.exception("A handler of the export of the catalog failed")
+
+
+def points_restored(catalog: dict[str, Any]) -> None:
+    for handler in list(_POINTS_RESTORED):
+        try:
+            handler(catalog)
+        except Exception:
+            logger.exception("A handler of the return of restore points to the catalog failed")

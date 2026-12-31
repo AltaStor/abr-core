@@ -289,6 +289,25 @@ def _report_clock_anomalies(task: dict[str, Any], chain_id: str, retention_days:
         _record_session_warning(task, message, component="catalog", **anomaly)
 
 
+class BackupNotRecorded(RuntimeError):
+    def __init__(self, message: str, *, data_is_removed: bool = True) -> None:
+        super().__init__(message)
+        self.data_is_removed = data_is_removed
+
+
+def _ensure_repository_is_there(task: dict[str, Any], result: dict[str, Any]) -> None:
+    parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+    named = [*_coerce_string_list(parameters.get("repository_ids")), *_coerce_string_list(parameters.get("repository_id"))]
+    if not named or any(repository_id in REPOSITORIES for repository_id in named):
+        return
+    written = result.get("repository_storage_path") or result.get("backup_root")
+    raise BackupNotRecorded(
+        f"Repository {parameters.get('repository_name') or named[0]} was removed while the backup ran, so the backup gets "
+        f"no restore point. Its data stays in {written}. Add the repository again, then abr repo rebuild registers it",
+        data_is_removed=False,
+    )
+
+
 def register_backup_from_completed_task(
     task: dict[str, Any], on_recorded: Callable[[dict[str, Any]], None] | None = None
 ) -> dict[str, Any] | None:
@@ -328,6 +347,7 @@ def register_backup_from_completed_task(
     job = JOBS.get(job_id) if job_id else None
 
     created_at = result.get("finished_at") or task.get("updated_at") or utc_now()
+    _ensure_repository_is_there(task, result)
     placements = _build_placements(task, result)
     normalized_job = job_records.normalize_job_record(job) if isinstance(job, dict) else None
     repository_id = None
@@ -359,10 +379,18 @@ def register_backup_from_completed_task(
             and str((point.get("placements") or [{}])[0].get("repository_id") if isinstance(point.get("placements"), list) and point.get("placements") else point.get("repository_id") or "") == str(repository_id or "")
         ]
         prior_points.sort(key=lambda item: (str(item.get("created_at") or ""), str(item.get("id") or "")))
-        base = next(
-            (point for point in prior_points if point.get("id") and point.get("id") == result.get("parent_point_id")),
-            prior_points[-1] if prior_points else None,
-        )
+        named = str(result.get("parent_point_id") or "")
+        base = prior_points[-1] if prior_points else None
+        if named:
+            chain = point_records._points_for_job_vm_repo(
+                str(normalized_job.get("id") or ""), resource_external_id, str(repository_id or "") or None
+            )
+            base = next((point for point in chain if point.get("id") == named), None)
+        if named and not full_backup and base is None:
+            raise BackupNotRecorded(
+                f"The restore point {named} that this incremental backup was taken against was deleted while the backup "
+                "ran. The backup holds only the changes since then and cannot be restored without it, so it is not kept"
+            )
         if base is not None:
             parent_point_id = base.get("id")
             segment_id = str(base.get("segment_id") or base.get("id") or "")

@@ -11,12 +11,23 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from python.srv.core.time_zones import load_zone
 from python.srv.core.utils import utc_now
+from python.srv.services.api_errors import api_error
 
 ZONEINFO_ROOT = Path("/usr/share/zoneinfo")
 
 
 def _now_utc() -> datetime:
     return datetime.fromisoformat(utc_now())
+
+
+def time_bound(value: str | None, name: str) -> datetime | None:
+    if not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        return moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise api_error(422, "invalid_argument", f"{name} must be an ISO 8601 timestamp, got {value!r}.") from exc
 
 
 def _parse_dt(value: Any) -> datetime:

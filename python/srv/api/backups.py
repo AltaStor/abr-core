@@ -76,7 +76,8 @@ def delete_backup(
     /system/recycle-bin, keep_days above 0), the restore points move there with status deleted: their data stays in
     the repository until purge_after, they are not restored, copied, verified or used by a job, and POST
     /backups/{backup_id}/undelete brings them back. Deleting a chain whose restore points are all in the recycle bin
-    deletes them for good at once."""
+    deletes them for good at once. 409 backup_chain_in_use while a session needs the restore points: a backup or a
+    backup copy that writes an incremental onto them, a restore, a file-level restore or a replication run."""
     return chain_deletion.delete_backup_chain_request(
         backup_id, segment_id=segment, force=force, wait=wait, user=getattr(request.state, "user_name", None)
     )

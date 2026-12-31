@@ -502,6 +502,11 @@ it the missing ones), and calls the VM "VM <VMID>, formerly <name>" when the nam
 locked is named with `qm unlock <VMID>`. Restoring it again from an intact point brings the drives and the boot order
 back, also over a shell an earlier failure left.
 
+A VM that Proxmox VE replicates to another node (storage replication, `pvesr`) gets new disks without the snapshots its
+replication goes on from, as with PVE's own restore over a VM. The session warns (`pve_replication_ends`) and names each
+replication job and its target node: delete the job and create it again after the restore. Until then the replication
+fails, and the other node keeps the copy from before the restore.
+
 The free room of the target storages is also read from the node when the restore starts (in place, from the node the
 VM runs on now), and the room check above takes the larger of that figure and the last scan's. On top of it, a restore
 onto a thick LVM storage is refused, naming the storage, the node and every figure, when its disks cannot fit in what

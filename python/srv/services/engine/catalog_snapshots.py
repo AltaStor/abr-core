@@ -21,7 +21,7 @@ from python.srv.core.secure_archive import (
     encrypt_payload,
 )
 from python.srv.core.utils import utc_now
-from python.srv.services import auth_service, config_backup_copies, config_backups
+from python.srv.services import auth_service, catalog_events, config_backup_copies, config_backups
 from python.srv.services.api_errors import api_error
 from python.srv.services.auth_service import MIN_PASSWORD_LENGTH
 from python.srv.services.engine import common, repository_records
@@ -50,6 +50,8 @@ def catalog_snapshot_archive(password: Any, *, session_id: str | None = None) ->
 
     _ensure_export_password(password)
 
+    other_tables: dict[str, Any] = {}
+    catalog_events.catalog_exported(other_tables)
     catalog = snapshot_catalog()
     configuration = engine_system_info.snapshot_configuration()
     manifest = {
@@ -66,7 +68,7 @@ def catalog_snapshot_archive(password: Any, *, session_id: str | None = None) ->
     archive = encrypt_payload(
         {
             "manifest": manifest,
-            "catalog": catalog,
+            "catalog": {**other_tables, **catalog},
             "configuration": configuration,
             "server": server_identity.exported_identity(),
         },
@@ -236,6 +238,7 @@ def import_catalog_snapshot(
     with CATALOG_LOCK:
         sessions_kept, sessions_ended = _settle_tasks(catalog, manifest)
         counts = restore_catalog(catalog)
+        catalog_events.points_restored(catalog)
     if exported_server:
         # The server goes on as the one the catalog belongs to, so the manifests it wrote stay its own
         server_identity.adopt_server_id(exported_server)

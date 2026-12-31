@@ -39,6 +39,7 @@ from python.srv.core.secure_archive import (
     decrypt_payload,
     encrypt_payload,
 )
+from python.srv.services import catalog_events, reference_points
 from python.tests.cheap_passwords import set_up_module
 
 
@@ -174,6 +175,57 @@ class SystemCatalogSnapshotApiTests(unittest.TestCase):
         response = self._export(password="super-secret-dr-password")
 
         self.assertNotIn(b"super-secret-dr-password", response.content)
+
+    def _hyperv_backups_exported(self) -> str:
+        self._seed_catalog()
+        self.enterContext(patch.object(reference_points, "_MEMORY", {}))
+        self.addCleanup(catalog_events.remove_handlers)
+        reference_points.install()
+        for number in (1, 2):
+            BACKUPS[f"hv-{number}"] = {
+                "id": f"hv-{number}",
+                "job_id": "job-hv",
+                "vm_id": "vm-hv",
+                "inventory_id": "inv-hv",
+                "hypervisor_kind": "hyper-v",
+                "created_at": f"2026-12-0{number}T00:00:00+00:00",
+                "details": {"platform": {"reference_point_id": f"rp-{number}"}},
+            }
+            reference_points.record_point(BACKUPS[f"hv-{number}"])
+        del BACKUPS["hv-1"]
+        return self._export().json()["archive_base64"]
+
+    def _references_after_import(self, archive_base64: str) -> list[tuple[str, str]]:
+        _reset_catalog()
+        reference_points._MEMORY.clear()
+        reference_points.seed_from_catalog()
+        response = self._restore(archive_base64)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn("reference_points", {**response.json()["restored"], **response.json()["manifest"]["counts"]})
+        return sorted((record["reference_point_id"], record["point_id"]) for record in reference_points.recorded())
+
+    def test_an_import_brings_back_the_records_of_the_hyper_v_reference_points(self) -> None:
+        archive = self._hyperv_backups_exported()
+
+        self.assertEqual(self._references_after_import(archive), [("rp-1", "hv-1"), ("rp-2", "hv-2")])
+
+    def test_an_export_of_an_earlier_version_gives_those_its_restore_points_name(self) -> None:
+        payload = decrypt_payload(base64.b64decode(self._hyperv_backups_exported()), PASSWORD)
+        del payload["catalog"]["reference_points"]
+        archive = base64.b64encode(encrypt_payload(payload, PASSWORD)).decode("ascii")
+
+        self.assertEqual(self._references_after_import(archive), [("rp-2", "hv-2")])
+
+    def test_records_that_cannot_be_read_or_kept_do_not_stop_the_export_or_the_import(self) -> None:
+        archive = self._hyperv_backups_exported()
+
+        with (
+            patch.object(reference_points, "_documents", side_effect=OSError("away")),
+            patch.object(reference_points, "_store", side_effect=OSError("away")),
+            self.assertLogs(catalog_events.logger, level="ERROR"),
+        ):
+            self.assertEqual(self._export().status_code, 200)
+            self.assertEqual(self._restore(archive).status_code, 200)
 
     def test_export_then_import_on_clean_install_restores_catalog(self) -> None:
         self._seed_catalog()

@@ -18,6 +18,8 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Proxmox VE: an in-place restore of a VM that Proxmox VE replicates to another node warns that its replication ends, and
+  names the job to delete and create again and its target node.
 - Adding an SMB share that the server mounts itself searches it for existing backups once instead of twice, each time for
   up to 10 minutes, so a share with many other files is added sooner. When the search is cut short or fails, the warning
   says to register the backups with `abr repo rebuild`.
@@ -79,6 +81,43 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Hyper-V: after a configuration export was imported into a reinstalled server, the reference point of the last backup
+  before the export stayed on the VM for good, and so did that of a session `abr repo rebuild` had added. They are
+  removed now, like the others, after the next backup of the job. Exports of earlier versions work as well.
+- Hyper-V: the name of a VM's disk file grew by 24 characters with every in-place restore of a backup taken after the one
+  before, until Windows refused the path. The mark of the restore before is replaced now.
+- Hyper-V: an in-place restore left the VM's old disk on the host, in full size and without a warning, when a backup of the
+  VM started while the restore wrote the disks. The old files are deleted once the backup has removed its checkpoint, and
+  the VM can be used meanwhile. Files a checkpoint taken during the restore still needs are named in a warning. A restore
+  started while a backup of the VM runs names that backup, and no longer asks to delete its checkpoint.
+- Hyper-V: an in-place restore of a clustered VM failed on a node that did not own the core cluster group, and its undo
+  deleted the restored disk file the VM already pointed at, so the VM no longer started. The restore completes on every
+  node now and updates the cluster's record of the VM. An in-place restore that fails while it replaces the disks, on a
+  cluster or on one host, puts the VM back on all the disks it had. When the host refuses even that, the restored files
+  the VM uses are kept and the session names the original disks.
+- An action whose request also held something the catalog database cannot store, such as a number of 23 digits in an
+  unknown field, was carried out but missing from the audit log. It is recorded now, without its parameters.
+- A user's full name was saved with control characters and in any length, so `abr user list` printed escape sequences that
+  could hide a row. It must be one line without control characters now, at most 255 characters.
+- `abr session list --since` with a value that is no date ended with "The server hit an unexpected error" (exit 1). It is
+  refused as `abr audit list --since` does, naming the option (exit 2).
+- A request the server could not read was answered with 500 and wrote a traceback of 8 to 18 KB to the server's log, also
+  without a sign-in: a file name with a zero byte or of 300 characters, JSON nested too deep, text or a password that is
+  not valid Unicode. Whoever reached the server could push the log's history out. Such requests get 4xx and at most a line
+  in the log now, and a sign-in with such a password counts against the limits. The name of a refused sign-in is recorded
+  as one short line. An offset or a time no database can take is refused as well.
+- A repository could be removed, or given another folder or S3 bucket, while a backup session still wrote into it or waited to, once
+  the job was moved to another repository. The session completed, its restore point was recorded in the job's new
+  repository without data, and sessions that still waited wrote their backups to the server's own disk. These changes are
+  now refused with `409 repository_in_use` until the sessions have ended. A session whose repository is gone all the same
+  fails, says so and writes nothing to the server's disk.
+- A session that waited while its job was moved to another repository took the newest restore point of the new repository
+  as its base, although it wrote into the old one. It now builds on the chain of the repository it writes into.
+- Deleting a backup chain, or the newest full backup of it, while the job wrote an incremental onto it was accepted. The
+  incremental was then linked to an older full backup, verified as valid and restored a disk of mixed old and new
+  blocks, or was left without any full backup. Backup copy jobs had the same defect in their target repository.
+  The delete is now refused with `409 backup_chain_in_use` until that session has finished. If the restore point an
+  incremental was taken against is gone all the same, the session fails, says so and removes its data.
 - The archive of a file-level restore could hold paths that lead out of the folder it is unpacked in, such as
   `../../etc/cron.d/job`, when the backed-up machine had a mount point, a volume label or a file name made for that. The
   parts `.` and `..`, also between backslashes, and a leading slash, backslash or drive letter's colon become `_` now.

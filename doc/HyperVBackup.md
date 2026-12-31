@@ -289,19 +289,24 @@ server.
    be removed is a warning of the session (`reference_point_left`), and the
    next sweep tries again.
 
-The catalog records every reference point that a backup of this server left,
-by inventory, VM and job, apart from the restore points. A job needs only the
+The catalog records every reference point that a backup of this server left, by
+inventory, VM and job, apart from the restore points. A job needs only the
 newest reference point it left on a VM, while the job exists, still protects
 the VM, and the restore point of that reference point is in the catalog. The
 rest are removed after a backup of the VM, in the background after a job or a
 chain is deleted or a VM is taken out of a job, after a rescan of the
-inventory, and when the server starts. The first start of this version
-records the reference points that the existing restore points name, so those
-that earlier versions left go too. A reference point that another server or
-another product made is never touched, since the catalog does not name it.
-When every node of the inventory answers and none has the VM any more, its
-records are dropped, since its reference points went with it; while a node
-does not answer, they are kept for the next sweep.
+inventory, and when the server starts. The first start of this version records
+the reference points that the existing restore points name, so those that
+earlier versions left go too. A configuration export carries the records, and
+an import takes them over, also from an export of an earlier version, whose
+restore points name the reference points. `abr repo rebuild` records those of
+the sessions it adds. A reference point that another server or another product
+made is never touched, since the catalog does not name it; the same holds for a
+session taken over with `abr backup import`, and for one of 26.11 or earlier
+that a rebuild adds, which does not name its server. When every node of the
+inventory answers and none has the VM any more, its records are dropped, since
+its reference points went with it; while a node does not answer, they are kept
+for the next sweep.
 
 When the host loses its repository while a disk is written (an SMB share during
 a network outage, a file server failover or a Samba restart; an S3 storage that
@@ -569,8 +574,17 @@ cluster role -- and replaces its disks. The restored disks are written next to
 the current ones, then the VM is turned off, set back to the configuration the
 backup recorded, pointed at the restored files, and only then are the replaced
 files deleted. A VM with checkpoints is refused: replacing disks under a
-checkpoint chain would break it. Its next backup is a full one, since the new
-disks start their change tracking over.
+checkpoint chain would break it; when the checkpoint belongs to a backup that is
+running, the session names that backup. Its next backup is a full one, since the
+new disks start their change tracking over.
+
+A backup may start while the restore writes the disks. The VM then gets the
+restored disks all the same and can be used, and the session goes on until the
+backup has removed its checkpoint and the replaced files are deleted. Stopping
+the session at that point only ends the wait. Files that have to stay, since a
+checkpoint somebody took during the restore needs them or since they are not the
+disks the VM had when the restore started, are named in a warning
+(`in_place_checkpoint_disks`).
 
 What an in-place restore sets back to the restore point, and the session lists
 what it changed:
@@ -607,7 +621,14 @@ differs from the restore point:
 - the boot order of a generation 2 VM that did not boot from a restored disk.
 
 A failure removes what the restore created and, in place, points the VM back at
-its original disks.
+its original disks, whichever of them had been replaced by then. If the host
+refuses that too, the restored files the VM still uses stay, and the session
+names them and the original disks to attach by hand.
+
+A clustered VM is restored in place on whichever node it is. After a change of
+its disks the cluster's record of the VM is updated as well; when the cluster
+refuses that, the VM uses the restored disks all the same and the session warns
+with the command to run (`Update-ClusterVirtualMachineConfiguration`).
 
 ## Monitoring and logging
 

@@ -76,6 +76,7 @@ from ..vcenter.vcenter_backup import (
     _resolve_parent_disk_entry,
     _resolve_parent_manifest,
     _resolve_repository,
+    removed_repository_message,
     _resolve_tool_timeout_seconds,
     _sanitize_name,
     _stop_message,
@@ -725,6 +726,8 @@ def run_hyperv_backup(
         resolved_backup_type, resolved_backup_reason = "ActiveFull", "EncryptionKeyChanged"
 
     repository = _resolve_repository(task)
+    if repository is None:
+        raise HyperVBackupError(removed_repository_message(task))
     try:
         repository = vhdx_tool.for_hyperv_host(repository, connection["host"])
         vhdx_tool.ensure_hyperv_repository(repository)

@@ -161,7 +161,7 @@ def refresh_queued_backup_decision(task: dict[str, Any]) -> dict[str, Any]:
     queued_reason = str(parameters.get("resolved_backup_reason") or "")
     if queued_reason in {"ForceFull", "ForceSynthetic"}:
         return task
-    job = job_records.resolve_job(record_id=job_id)
+    job = job_records.as_queued(job_records.resolve_job(record_id=job_id), parameters)
     vm_id = str(task.get("resource_external_id") or "")
     damaged = point_records.damaged_chain_points(job_id, vm_id, str(job.get("repo_id") or "") or None)
     # A damaged chain is followed by a full backup, whatever is left of the older ones
@@ -265,7 +265,7 @@ def bind_backup_parent(task: dict[str, Any]) -> dict[str, Any]:
     binding: dict[str, Any] = {"parent_point_id": None, "parent_task_id": None, "parent_manifest_hint": None}
     previous = None
     if str(parameters.get("resolved_backup_type") or "") == "Incremental":
-        job = job_records.resolve_job(record_id=job_id)
+        job = job_records.as_queued(job_records.resolve_job(record_id=job_id), parameters)
         previous = point_records._latest_successful_point(
             job_id, str(task.get("resource_external_id") or ""), str(job.get("repo_id") or "") or None
         )
@@ -293,6 +293,8 @@ def bind_backup_parent(task: dict[str, Any]) -> dict[str, Any]:
             component="session",
         )
     session_records.save_claimed_task(task)
+    if previous is not None and point_records.is_gone(binding["parent_point_id"]):
+        return bind_backup_parent(refresh_queued_backup_decision(task))
     return task
 
 

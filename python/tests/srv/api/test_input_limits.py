@@ -71,6 +71,36 @@ class UserNameAndPasswordTests(_Api):
         self.assertIn("at most 64", error.message)
         self.assertEqual(auth_service.create_user({"name": "n" * 64, "password": "Abcde1234", "role": "auditor"})["name"], "n" * 64)
 
+    def test_a_full_name_is_one_line_of_limited_length(self) -> None:
+        user = auth_service.create_user({"name": "bob", "password": "Abcde1234", "role": "auditor", "fullName": "Bob"})
+        for full_name, reason in (
+            ("Bob\x1b[2K\x1b[1Ghidden", "one line without control characters"),
+            ("Bob\nhidden", "one line without control characters"),
+            ("Bob\u2028hidden", "one line without control characters"),
+            ("Bob\x85x", "one line without control characters"),
+            ("B" * 256, "at most 255 characters"),
+        ):
+            with self.subTest(full_name[:20]):
+                made = {"name": "ann", "password": "Abcde1234", "role": "auditor", "fullName": full_name}
+                for error in (self._refused(auth_service.create_user, made), self._refused(auth_service.update_user, user["id"], {"fullName": full_name})):
+                    self.assertEqual((error.status_code, error.code), (422, "invalid_user"))
+                    self.assertIn(reason, error.message)
+        self.assertEqual([(record["name"], record["fullName"]) for record in USERS.values() if record["name"] in ("ann", "bob")], [("bob", "Bob")])
+
+    def test_ordinary_full_names_are_taken_as_before(self) -> None:
+        for number, full_name in enumerate(("Zoë O'Brien-Smith", "Олена Ткач", "김철수", "", "  Ann  ", "n" * 255)):
+            with self.subTest(full_name[:20]):
+                made = auth_service.create_user({"name": f"user{number}", "password": "Abcde1234", "role": "auditor", "fullName": full_name})
+                self.assertEqual(made["fullName"], full_name.strip())
+
+    def test_a_user_with_an_older_full_name_can_still_be_edited(self) -> None:
+        user = auth_service.create_user({"name": "bob", "password": "Abcde1234", "role": "auditor"})
+        USERS[user["id"]]["fullName"] = "B" * 5000
+
+        changed, _changes = auth_service.update_user(user["id"], {"fullName": "B" * 5000, "enabled": False})
+        self.assertFalse(changed["enabled"])
+        self.assertEqual(auth_service.update_user(user["id"], {"fullName": "Bob"})[0]["fullName"], "Bob")
+
     def test_a_password_longer_than_128_characters_is_refused(self) -> None:
         error = self._refused(auth_service.create_user, {"name": "alice", "password": "A1" * 50000})
         self.assertIn("at most 128", error.message)

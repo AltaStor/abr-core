@@ -636,6 +636,11 @@ class FakeApi:
     def task_log(self, upid, start=0, limit=None):
         return list(self.cluster.task_logs.get(upid, []))
 
+    def get(self, path, **params):
+        if isinstance(self.cluster.replication, Exception):
+            raise self.cluster.replication
+        return self.cluster.replication if path == "/cluster/replication" else None
+
     def put(self, path, **params):
         self.cluster.puts.append((path, params))
         for privilege, keys in self.cluster.refused.items():
@@ -728,6 +733,7 @@ class FakeCluster:
         self.task_queries: list[dict] = []
         self.named: dict[str, list[dict]] = {}
         self.name_queries: list[str] = []
+        self.replication: list[dict] | Exception = []
 
     def __enter__(self):
         return self
@@ -1612,6 +1618,37 @@ class SessionTests(unittest.TestCase):
         self.assertIn("name: web", config)
         self.assertIn("#qmdump#map:scsi0:drive-scsi0:local-zfs:raw:", config)
         self.assertEqual((outcome["target_vm_id"], outcome["identity_preserved"]), ("9002", True))
+
+    def test_an_in_place_restore_of_a_replicated_vm_names_the_jobs_that_end_before_the_vm_is_off(self):
+        cluster = FakeCluster()
+        cluster.replication = [
+            {"id": "9002-0", "guest": 9002, "type": "local", "target": "node2", "schedule": "yearly"},
+            {"id": "9002-1", "guest": "9002", "type": "local", "target": "node3", "disable": 1},
+            {"id": "900-0", "guest": 900, "type": "local", "target": "node4"},
+        ]
+
+        outcome = self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+
+        [warning] = [update["warning"] for update in self.progress if update.get("warning")]
+        self.assertEqual((warning["code"], warning["vm_name"]), ("pve_replication_ends", "web"))
+        self.assertIn("replication job 9002-0 to node node2, 9002-1 to node node3. ", warning["message"])
+        self.assertNotIn("900-0", warning["message"])
+        self.assertEqual(outcome["warnings"], [warning["message"]])
+        said = [str(update.get("message")) for update in self.progress]
+        self.assertLess(said.index(warning["message"]), next(i for i, text in enumerate(said) if text.startswith("Turning off web")))
+
+    def test_an_in_place_restore_without_replication_or_an_answer_about_it_says_nothing(self):
+        for replication in ([], None, [{"id": "900-0", "guest": 900, "target": "node2"}], PveApiError("GET /cluster/replication: 596 timeout")):
+            with self.subTest(replication=str(replication)):
+                cluster = FakeCluster()
+                cluster.replication = replication
+                self.assertEqual(self.run_session(cluster, {"restore_mode": "in_place", "force": True})["warnings"], [])
+
+    def test_a_restore_as_a_new_vm_does_not_ask_for_replication(self):
+        cluster = FakeCluster()
+        cluster.replication = [{"id": "9002-0", "guest": 9002, "target": "node2"}]
+
+        self.assertEqual(self.run_session(cluster)["warnings"], [])
 
     def test_an_in_place_restore_leaves_a_physical_disk_as_it_is(self):
         self.add_physical_disk()

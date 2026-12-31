@@ -1941,10 +1941,28 @@ class HyperVNode(Hypervisor):
         rows = self._run_vm_script(vm_name, "restore_adapters.ps1", {"adapters": adapters})
         return [dict(item) for item in rows]
 
-    def replace_vm_disks(self, vm_name: str, disks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def vm_checkpoints(self, vm_name: str) -> List[Dict[str, Any]]:
+        checkpoints = []
+        for row in self._run_vm_script(vm_name, "vm_checkpoints.ps1", {}):
+            files = row.get("files") or []
+            checkpoints.append(
+                {
+                    "id": str(row.get("id") or ""),
+                    "name": str(row.get("name") or ""),
+                    "recovery": bool(row.get("recovery")),
+                    "files": [str(path) for path in ([files] if isinstance(files, str) else files)],
+                    "files_known": bool(row.get("files_known")),
+                }
+            )
+        return checkpoints
+
+    def replace_vm_disks(
+        self, vm_name: str, disks: List[Dict[str, Any]], *, every_disk: bool = False
+    ) -> List[Dict[str, Any]]:
         """Point a VM's drives at other files, slot by slot; returns each
-        slot's previous file so the swap can be undone."""
-        rows = self._run_vm_script(vm_name, "replace_disks.ps1", {"disks": disks})
+        slot's previous file so the swap can be undone. It ends at the first
+        drive that fails, or with every_disk goes on to the others first."""
+        rows = self._run_vm_script(vm_name, "replace_disks.ps1", {"disks": disks, "every_disk": every_disk})
         return [dict(item) for item in rows]
 
     def power_on_vm(self, vm_name: str, vm_moref: str | None = None) -> Dict[str, Any]:

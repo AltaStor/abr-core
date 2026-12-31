@@ -44,6 +44,7 @@ def _load_apiver(path: Path) -> tuple[int, int]:
 
 SERVER_API_MAJOR, SERVER_API_MINOR = _load_apiver(Path(__file__).parent / "APIVER")
 API_VERSION_HEADER = "X-ABR-API-Version"
+API_VERSION_MAX_LENGTH = 16
 
 import uvicorn
 
@@ -192,10 +193,17 @@ def _resolve_web_file(web_root: Path, path: str) -> Path | None:
     try:
         candidate = (web_root / relative_path).resolve()
         candidate.relative_to(web_root)
+        return candidate if candidate.is_file() else None
     except (OSError, ValueError):
         return None
 
-    return candidate if candidate.is_file() else None
+
+class WebAssets(StaticFiles):
+    def lookup_path(self, path: str) -> tuple[str, os.stat_result | None]:
+        try:
+            return super().lookup_path(path)
+        except (OSError, ValueError):
+            return "", None
 
 
 def _web_file_headers(assets_dir: Path, file: Path) -> dict[str, str]:
@@ -222,7 +230,7 @@ def configure_web_ui(app: FastAPI, web_root: Path | None = None) -> None:
     logger.info("Serving web UI from %s", resolved_web_root)
     assets_dir = resolved_web_root / "assets"
     if assets_dir.is_dir():
-        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+        app.mount("/assets", WebAssets(directory=str(assets_dir)), name="assets")
 
     # Browser navigations should land on the SPA even when legacy JSON routes
     # still exist at the same path for non-HTML API clients.
@@ -568,7 +576,7 @@ allow_other_origins(app)
 @app.middleware("http")
 async def api_version_middleware(request: Request, call_next):
     client_header = request.headers.get(API_VERSION_HEADER)
-    if client_header:
+    if client_header and len(client_header) <= API_VERSION_MAX_LENGTH:
         try:
             client_major_str, client_minor_str = client_header.split(".", 1)
             client_major, client_minor = int(client_major_str), int(client_minor_str)

@@ -43,10 +43,13 @@ def list_sessions(
         le=constants.SESSION_PAGE_LIMIT_MAX,
         description=f"Page size, 1 to {constants.SESSION_PAGE_LIMIT_MAX}, used with offset; omitted, every match is returned",
     ),
-    offset: int = Query(default=0, ge=0, description="How many of the newest matching sessions to skip, used with limit"),
+    offset: int = Query(
+        default=0, ge=0, le=constants.PAGE_POSITION_MAX, description="How many of the newest matching sessions to skip, used with limit"
+    ),
     page: int | None = Query(
         default=None,
         ge=1,
+        le=constants.PAGE_POSITION_MAX,
         description="Page number from 1, used with per_page; page or per_page given wins over limit and offset",
     ),
     per_page: int | None = Query(

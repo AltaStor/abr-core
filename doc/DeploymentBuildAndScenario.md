@@ -249,6 +249,12 @@ repository (`abr system import --repo`), which has no such limit. A higher
 may import (`system.import`); a request over `ABR_MAX_REQUEST_BYTES` of another
 user gets 403 `permission_denied` and is not kept.
 
+A request the server cannot read is refused as the sender's mistake and leaves at
+most a line in the log: JSON nested too deep gets 400, text that is not valid
+Unicode 422 `invalid_text`, and a file name no file can have 404. A password that
+is not valid Unicode is a wrong password, and such a sign-in counts against the
+limits as any other.
+
 A request over 64 KiB whose session has expired gets 401 `unauthorized`, as any
 other does.
 
