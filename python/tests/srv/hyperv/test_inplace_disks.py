@@ -158,6 +158,17 @@ class InPlaceDiskTests(unittest.TestCase):
         self.assertTrue(all("-restored-" in path for path in self.vm.drives.values()))
         self.assertEqual(result["warnings"], [])
 
+    def test_the_name_of_a_disk_does_not_grow_with_every_restore(self) -> None:
+        again = "-restored-20261231122858-restored-20261231123508"
+        for disk in self.manifest["disks"]:
+            disk["datastore_path"] = disk["datastore_path"].replace(".vhdx", f"{again}.vhdx")
+
+        self.restore()
+
+        names = [path.rsplit("\\", 1)[1] for path in self.vm.drives.values()]
+        self.assertEqual([len(name) for name in names], [len("disk0-restored-20261231122858.vhdx")] * 2)
+        self.assertEqual([name[:15] for name in names], ["disk0-restored-", "disk1-restored-"])
+
     def test_a_failure_at_any_disk_leaves_the_vm_on_the_disks_it_had(self) -> None:
         failures = (HyperVError("the disk is in use"), HyperVUnreachableError("hv.example.test", [5985]))
         for location, failure, changed in itertools.product(OLD, failures, (False, True)):
@@ -398,6 +409,17 @@ class InPlaceDiskTests(unittest.TestCase):
         ):
             self.assertEqual(self.restore()["warnings"], [])
         self.assertEqual(self.vm.files, set(self.vm.drives.values()))
+
+    def test_two_disks_never_get_one_file(self) -> None:
+        self.manifest["disks"][0]["datastore_path"] = rf"{FOLDER}\disk0-restored-20261231122858.vhdx"
+        self.manifest["disks"][1]["datastore_path"] = rf"{FOLDER}\DISK0.vhdx"
+
+        self.restore()
+
+        paths = [path.lower() for path in self.vm.drives.values()]
+        self.assertEqual(len(set(paths)), 2)
+        self.assertRegex(paths[1], r"disk0-restored-\d{14}-2\.vhdx$")
+        self.assertEqual(hyperv_restore._RESTORED_SUFFIX.sub("", "disk0-restored-20261231122858-2"), "disk0")
 
     def test_the_checkpoint_a_backup_left_does_not_ask_to_wait_for_ever(self) -> None:
         self.vm.checkpoints = [{"id": "cp-1", "name": "backup", "recovery": True, "files": [], "files_known": True}]

@@ -91,6 +91,7 @@ CHECKPOINT_WAIT_SECONDS = 600
 CHECKPOINT_POLL_SECONDS = 10
 REMOVE_FILES_TRIES = 6
 _CHAINED_DISKS = (".vhdx", ".avhdx", ".vhd", ".avhd")
+_RESTORED_SUFFIX = re.compile(r"(-restored-\d{14}(-\d+)?)+$")
 FALLBACK_LOADER = "\\EFI\\BOOT\\BOOTX64.EFI"
 WINDOWS_LOADER = "\\EFI\\MICROSOFT\\BOOT\\BOOTMGFW.EFI"
 _THIN_REQUESTS = {"thin", "dynamic", "thin-provisioned", "thin_provisioned"}
@@ -667,7 +668,8 @@ def run_hyperv_restore(
                     current = live_disks.get(slot, {})
                     current_path = str(current.get("current_datastore_path") or "")
                     folder = str(PureWindowsPath(current_path or str(disk.get("datastore_path") or "")).parent)
-                    target_path = f"{folder}\\{PureWindowsPath(_disk_file_name(disk, index)).stem}-restored-{stamp}.vhdx"
+                    stem = _RESTORED_SUFFIX.sub("", PureWindowsPath(_disk_file_name(disk, index)).stem)
+                    target_path = f"{folder}\\{stem}-restored-{stamp}.vhdx"
                     target_datastore = _source_datastore(target_path)
                 else:
                     source_datastore = _source_datastore(str(disk.get("datastore_path") or ""))
@@ -680,6 +682,7 @@ def run_hyperv_restore(
                     folder = f"{vm_base_folder(target_datastore)}\\{target_vm_name}\\Virtual Hard Disks"
                     target_path = f"{folder}\\{_disk_file_name(disk, index, str(parameters.get('disk_name_suffix') or ''))}"
                     current_path = ""
+                target_path = _path_of_its_own(target_path, {item["path"].lower() for item in plan})
                 written, basis = restored_estimate(
                     disk,
                     layers,
@@ -1232,6 +1235,15 @@ def _checkpoint_refusal(node: HyperVNode, vm_name: str, vm_id: str, hypervisor_i
         f"{vm_name} has {count} checkpoint(s); replacing its disks would break the checkpoint chain. Delete its "
         "checkpoints, or restore it as a new VM"
     )
+
+
+def _path_of_its_own(path: str, taken: set[str]) -> str:
+    stem, extension = path[:-5], path[-5:]
+    number = 1
+    while path.lower() in taken:
+        number += 1
+        path = f"{stem}-{number}{extension}"
+    return path
 
 
 def _replaced_files(

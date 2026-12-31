@@ -79,6 +79,8 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Hyper-V: the name of a VM's disk file grew by 24 characters with every in-place restore of a backup taken after the one
+  before, until Windows refused the path. The mark of the restore before is replaced now.
 - Hyper-V: an in-place restore left the VM's old disk on the host, in full size and without a warning, when a backup of the
   VM started while the restore wrote the disks. The old files are deleted once the backup has removed its checkpoint, and
   the VM can be used meanwhile. Files a checkpoint taken during the restore still needs are named in a warning. A restore
