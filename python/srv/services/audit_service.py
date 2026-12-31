@@ -23,6 +23,8 @@ from functools import cache
 from typing import Any
 from uuid import uuid4
 
+from bson.errors import BSONError
+
 from python.srv.core.credential_encryption import token_digest
 from python.srv.core.logger_conf import redact_text
 from python.srv.core.mongo_db_wrapper import (
@@ -262,7 +264,12 @@ def record(
     }
     entry = {key: value for key, value in entry.items() if value is not None}
     try:
-        append_audit_record(entry)
+        try:
+            append_audit_record(entry)
+        except (ValueError, OverflowError, TypeError, BSONError) as exc:
+            kept = {key: value for key, value in entry.items() if key != "parameters"}
+            entry = {**kept, "details": {**entry.get("details", {}), "parameters_not_kept": str(exc)[:MAX_TEXT_LENGTH]}}
+            append_audit_record(entry)
     except Exception as exc:
         LOGGER.warning("Could not write audit record %s to the catalog: %s", entry["id"], exc)
     target_text = ""

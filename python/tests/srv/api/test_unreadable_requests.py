@@ -8,7 +8,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import bson
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -157,6 +159,22 @@ class WithASessionTests(RbacApiCase):
         }
         await backup_server.app(scope, receive, send)
         return next(message["status"] for message in sent if message["type"] == "http.response.start")
+
+    def test_an_action_is_recorded_whatever_else_its_request_held(self) -> None:
+        path = f"/api/v1/users/{self.user_id('audrey')}"
+        stored: list[dict] = []
+
+        def insert(record: dict) -> None:
+            bson.encode(record)
+            stored.append(record)
+
+        with patch.object(audit_service, "append_audit_record", side_effect=insert):
+            for body in ('{"fullName": "A", "n": 99999999999999999999999}', '{"fullName": "B", "x\\u0000y": 1}'):
+                with self.subTest(body):
+                    self.assertEqual(self.client.patch(path, content=body.encode(), headers=self.headers(rbac.ADMINISTRATOR, **JSON)).status_code, 200)
+                    self.assertEqual((stored[-1]["function_id"], stored[-1]["result"]), ("user.edit", "allowed"))
+                    self.assertTrue(stored[-1]["details"]["parameters_not_kept"])
+        self.assertEqual(len(stored), 2)
 
     def test_a_password_that_is_not_unicode_is_not_set(self) -> None:
         self.assertEqual(auth_service.password_problem("bob", "Passw0rd\ud800"), "Password must be valid Unicode text.")

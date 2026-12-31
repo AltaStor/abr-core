@@ -90,6 +90,8 @@ All notable changes to this project are documented in this file.
   node now and updates the cluster's record of the VM. An in-place restore that fails while it replaces the disks, on a
   cluster or on one host, puts the VM back on all the disks it had. When the host refuses even that, the restored files
   the VM uses are kept and the session names the original disks.
+- An action whose request also held something the catalog database cannot store, such as a number of 23 digits in an
+  unknown field, was carried out but missing from the audit log. It is recorded now, without its parameters.
 - A user's full name was saved with control characters and in any length, so `abr user list` printed escape sequences that
   could hide a row. It must be one line without control characters now, at most 255 characters.
 - `abr session list --since` with a value that is no date ended with "The server hit an unexpected error" (exit 1). It is
