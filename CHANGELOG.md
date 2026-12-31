@@ -18,6 +18,8 @@ All notable changes to this project are documented in this file.
 
 ### Changed
 
+- Proxmox VE: an in-place restore of a VM that Proxmox VE replicates to another node warns that its replication ends, and
+  names the job to delete and create again and its target node.
 - Adding an SMB share that the server mounts itself searches it for existing backups once instead of twice, each time for
   up to 10 minutes, so a share with many other files is added sooner. When the search is cut short or fails, the warning
   says to register the backups with `abr repo rebuild`.
