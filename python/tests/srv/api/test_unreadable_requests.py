@@ -167,11 +167,28 @@ class WithASessionTests(RbacApiCase):
             "audit?since=0001-01-01T00:00:00%2B14:00",
             "sessions?offset=999999999999999999999999999999",
             "sessions?page=999999999999999999999999999999",
+            "sessions?since=0001-01-01T00:00:00%2B14:00",
         ):
             with self.subTest(query):
                 response = self.client.get(f"/api/v1/{query}", headers=self.headers(rbac.ADMINISTRATOR))
                 self.assertEqual(response.status_code, 422)
         self.assertEqual(self.client.get("/api/v1/sessions?page=2147483647&per_page=500", headers=self.headers(rbac.ADMINISTRATOR)).status_code, 200)
+
+    def test_the_session_list_names_a_start_that_is_no_time_as_the_audit_log_does(self) -> None:
+        for value in ("yesterday", "31.12.2026", "2026-13-01"):
+            answers = []
+            for area in ("sessions", "audit"):
+                response = self.client.get(f"/api/v1/{area}", params={"since": value}, headers=self.headers(rbac.ADMINISTRATOR))
+                answers.append((response.status_code, response.json()["error"]["code"], response.json()["error"]["message"]))
+            with self.subTest(value):
+                self.assertEqual(answers[0], (422, "invalid_argument", f"since must be an ISO 8601 timestamp, got {value!r}."))
+                self.assertEqual(answers[0], answers[1])
+
+    def test_every_form_of_a_time_still_works(self) -> None:
+        for value in ("2026-12-31", "2026-12-30T02:00:00", "2026-12-30T02:00:00Z", "2026-12-30T02:00:00+02:00", ""):
+            with self.subTest(value):
+                response = self.client.get("/api/v1/sessions", params={"since": value}, headers=self.headers(rbac.ADMINISTRATOR))
+                self.assertEqual(response.status_code, 200)
 
 
 class WebFileTests(unittest.TestCase):

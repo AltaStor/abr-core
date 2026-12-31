@@ -345,8 +345,8 @@ def _session_filters(
         job_ids = {job_id for job_id, job in catalog_entries(JOBS) if job_records.stored_job_name(job).lower() == lowered}
         query["job_id"] = {"$in": sorted(job_ids)}
         checks.append(lambda task: str(task.get("job_id") or "") in job_ids)
-    if since:
-        cutoff = server_time._parse_dt(since)
+    cutoff = server_time.time_bound(since, "since")
+    if cutoff is not None:
         query["created_at"] = {"$gte": cutoff.isoformat()}
         checks.append(lambda task: _started_after(task, cutoff))
     return query, lambda task: all(check(task) for check in checks)

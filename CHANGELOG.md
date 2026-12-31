@@ -90,6 +90,8 @@ All notable changes to this project are documented in this file.
   node now and updates the cluster's record of the VM. An in-place restore that fails while it replaces the disks, on a
   cluster or on one host, puts the VM back on all the disks it had. When the host refuses even that, the restored files
   the VM uses are kept and the session names the original disks.
+- `abr session list --since` with a value that is no date ended with "The server hit an unexpected error" (exit 1). It is
+  refused as `abr audit list --since` does, naming the option (exit 2).
 - A request the server could not read was answered with 500 and wrote a traceback of 8 to 18 KB to the server's log, also
   without a sign-in: a file name with a zero byte or of 300 characters, JSON nested too deep, text or a password that is
   not valid Unicode. Whoever reached the server could push the log's history out. Such requests get 4xx and at most a line
