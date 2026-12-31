@@ -289,6 +289,12 @@ def _report_clock_anomalies(task: dict[str, Any], chain_id: str, retention_days:
         _record_session_warning(task, message, component="catalog", **anomaly)
 
 
+class BackupNotRecorded(RuntimeError):
+    def __init__(self, message: str, *, data_is_removed: bool = True) -> None:
+        super().__init__(message)
+        self.data_is_removed = data_is_removed
+
+
 def register_backup_from_completed_task(
     task: dict[str, Any], on_recorded: Callable[[dict[str, Any]], None] | None = None
 ) -> dict[str, Any] | None:
@@ -359,10 +365,18 @@ def register_backup_from_completed_task(
             and str((point.get("placements") or [{}])[0].get("repository_id") if isinstance(point.get("placements"), list) and point.get("placements") else point.get("repository_id") or "") == str(repository_id or "")
         ]
         prior_points.sort(key=lambda item: (str(item.get("created_at") or ""), str(item.get("id") or "")))
-        base = next(
-            (point for point in prior_points if point.get("id") and point.get("id") == result.get("parent_point_id")),
-            prior_points[-1] if prior_points else None,
-        )
+        named = str(result.get("parent_point_id") or "")
+        base = prior_points[-1] if prior_points else None
+        if named:
+            chain = point_records._points_for_job_vm_repo(
+                str(normalized_job.get("id") or ""), resource_external_id, str(repository_id or "") or None
+            )
+            base = next((point for point in chain if point.get("id") == named), None)
+        if named and not full_backup and base is None:
+            raise BackupNotRecorded(
+                f"The restore point {named} that this incremental backup was taken against was deleted while the backup "
+                "ran. The backup holds only the changes since then and cannot be restored without it, so it is not kept"
+            )
         if base is not None:
             parent_point_id = base.get("id")
             segment_id = str(base.get("segment_id") or base.get("id") or "")

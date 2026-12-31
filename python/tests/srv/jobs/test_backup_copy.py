@@ -1112,10 +1112,12 @@ class CopiedDiskSetTests(_Catalog):
                 self._point(f"i-{name}", "Incremental", **self._disks(f"i-{name}", "disk-0.vmdk"))
                 task = backup_copy.create_copy_sessions(JOBS[self.copy["id"]], trigger="manual", include_idle=True)[0]
 
-                result = backup_copy.run_backup_copy(task)
+                updates: list[dict] = []
+                result = backup_copy.run_backup_copy(task, updates.append)
 
                 self.assertEqual(result["resolved_backup_type"], "Incremental")
                 self.assertEqual(Path(result["backup_root"]).parent, folder)
+                self.assertEqual(updates[0]["parent_point_id"], "c-prev")
                 BACKUPS.pop(f"i-{name}")
 
 

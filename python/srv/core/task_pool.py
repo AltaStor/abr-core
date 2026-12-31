@@ -16,6 +16,7 @@ from python.srv.services.engine import replication_session, session_records
 from ..db import db_manager
 from ..services import backup_copy, backup_retries, notification_detectors
 from ..services.backup_catalog import (
+    BackupNotRecorded,
     discard_unregistered_output,
     register_backup_from_completed_task,
 )
@@ -142,6 +143,27 @@ def _keep_backup_snapshot(result: dict[str, object], previous_result: dict[str, 
             result[field] = previous_result[field]
     if "replica_touched" not in result and previous_result.get("replica_touched") is True:
         result["replica_touched"] = True
+
+
+def _fail_unusable_backup(finished: dict[str, Any], reason: BackupNotRecorded) -> None:
+    message = str(reason)
+    if reason.data_is_removed:
+        removed = False
+        try:
+            removed = discard_unregistered_output(finished)
+        except Exception:
+            logger.exception("Could not remove the data of backup task '%s', which keeps no restore point", finished.get("id"))
+        message += (
+            ". Its data was removed from the repository"
+            if removed
+            else ". Its data stays in the repository until it is removed by hand"
+        )
+    logger.error("Backup task '%s' failed: %s", finished.get("id"), message)
+    ended = str(finished["result"].get("message") or "Task completed")
+    logs = [entry for entry in finished["logs"] if entry.get("level") != "info" or entry.get("message") != ended]
+    finished["status"] = "failed"
+    finished["result"].update({"message": message, "failure_kind": "runtime"})
+    finished["logs"] = [*logs, {"timestamp": utc_now(), "level": "error", "component": "engine", "message": message}]
 
 
 _IN_FLIGHT: set[str] = set()
@@ -550,7 +572,7 @@ class TaskProcessPool:
             if _catalog_unavailable(failure) and finished.get("task_type") == "backup":
                 with self._unrecorded_lock:
                     self._unrecorded.add(task_id)
-                if final_status == "completed" and not result.get("restore_point_id"):
+                if finished["status"] == "completed" and not result.get("restore_point_id"):
                     self._fail_unrecorded_backup(task_id, finished)
                     return
             with TASK_LOCK:
@@ -594,6 +616,8 @@ class TaskProcessPool:
         point = None
         try:
             point = register_backup_from_completed_task(finished, on_recorded=save)
+        except BackupNotRecorded as exc:
+            _fail_unusable_backup(finished, exc)
         except Exception as exc:
             failures.append(exc)
         if "logs" not in saved:

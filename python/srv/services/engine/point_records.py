@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+import threading
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
@@ -23,6 +26,9 @@ from python.srv.services.engine.constants import POINT_CORRUPT, POINTS_LEAVING
 _GFS_FORCED_REASONS = {"ForceFull", "ForceSynthetic"}
 
 CLOCK_SKEW_TOLERANCE = timedelta(seconds=60)
+
+_BEING_DELETED: Counter[str] = Counter()
+_BEING_DELETED_LOCK = threading.Lock()
 
 CATALOG_USE_FIELDS = ("backup_chains", "restore_points", "used_bytes", "pending_manifests")
 
@@ -131,7 +137,36 @@ def grouped_backup_points() -> dict[str, list[dict[str, Any]]]:
 
 def _points_for_job_vm_repo(job_id: str, vm_id: str, repository_id: str | None) -> list[dict[str, Any]]:
     chain_id = _chain_id_for_point(job_id, vm_id, repository_id)
-    return [point for point in grouped_backup_points().get(chain_id, []) if point.get("status") not in POINTS_LEAVING]
+    return [point for point in grouped_backup_points().get(chain_id, []) if not is_leaving(point)]
+
+
+@contextmanager
+def held_for_deletion(points: Iterable[dict[str, Any]]) -> Iterator[None]:
+    ids = {str(point.get("id") or "") for point in points} - {""}
+    with _BEING_DELETED_LOCK:
+        _BEING_DELETED.update(ids)
+    try:
+        yield
+    finally:
+        with _BEING_DELETED_LOCK:
+            _BEING_DELETED.subtract(ids)
+            for point_id in ids:
+                if not _BEING_DELETED[point_id]:
+                    del _BEING_DELETED[point_id]
+
+
+def being_deleted(point_id: Any) -> bool:
+    with _BEING_DELETED_LOCK:
+        return str(point_id or "") in _BEING_DELETED
+
+
+def is_leaving(point: dict[str, Any]) -> bool:
+    return point.get("status") in POINTS_LEAVING or being_deleted(point.get("id"))
+
+
+def is_gone(point_id: Any) -> bool:
+    point = BACKUPS.get(str(point_id or ""))
+    return point is None or is_leaving(point)
 
 
 def is_usable_point(point: dict[str, Any]) -> bool:

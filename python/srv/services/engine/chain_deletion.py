@@ -145,6 +145,10 @@ def _sessions_reading_chain(points: list[dict[str, Any]]) -> list[dict[str, Any]
     ]
 
 
+def _segment_of(points: list[dict[str, Any]], segment_id: str | None) -> list[dict[str, Any]] | None:
+    return next((segment for segment in point_records._segment_points(points) if segment[0]["id"] == segment_id), None)
+
+
 def _ensure_chain_not_read(points: list[dict[str, Any]], backup_id: str, segment_id: str | None) -> None:
     what = "segment" if segment_id is not None else "chain"
     reading = replication_session.sessions_reading(str(points[0].get("job_id") or ""), str(points[0].get("vm_id") or ""))
@@ -169,6 +173,7 @@ def _ensure_chain_not_read(points: list[dict[str, Any]], backup_id: str, segment
             backup_id=backup_id,
             session_id=reader["id"],
         )
+    session_records.ensure_nothing_builds_on(_segment_of(points, segment_id) or points, what=what, backup_id=backup_id)
 
 
 def delete_backup_chain_request(
@@ -686,14 +691,40 @@ def delete_backup_chain(
         # A segment is one full backup and the incrementals chained onto it —
         # the same grouping `apply_retention_to_chain` uses, keyed by the id of
         # the segment's oldest point (normally the full backup).
-        segment = next((seg for seg in point_records._segment_points(points) if seg[0]["id"] == segment_id), None)
+        segment = _segment_of(points, segment_id)
         if segment is None:
             raise api_error(
                 404, "backup_segment_not_found", "Backup segment not found",
                 backup_id=backup_id, segment_id=segment_id,
             )
         points = segment
-    _ensure_chain_not_read(points, backup_id, segment_id)
+    with point_records.held_for_deletion(points):
+        _ensure_chain_not_read(points, backup_id, segment_id)
+        return _delete_points(
+            backup_id,
+            points,
+            segment_id=segment_id,
+            whole_chain=segment_id is None and len(points) == len(chains[backup_id]),
+            force=force,
+            progress_callback=progress_callback,
+            permanently=permanently,
+            user=user,
+            point_ids=point_ids,
+        )
+
+
+def _delete_points(
+    backup_id: str,
+    points: list[dict[str, Any]],
+    *,
+    segment_id: str | None,
+    whole_chain: bool,
+    force: bool,
+    progress_callback: Callable[[dict[str, Any]], None] | None,
+    permanently: bool,
+    user: str | None,
+    point_ids: set[str] | None,
+) -> dict[str, Any]:
     in_use = [point for point in points if point.get("status") not in POINTS_LEAVING]
     gfs_protected_point_ids = [point["id"] for point in in_use if bool(point.get("gfs_protected"))]
     if gfs_protected_point_ids and not force:
@@ -802,7 +833,7 @@ def delete_backup_chain(
             delete_backup(point["id"])
 
     _remove_emptied_point_folders(deleted_points)
-    if segment_id is None and len(points) == len(chains.get(backup_id) or []):
+    if whole_chain:
         _discard_chain_leftovers(points)
 
     kept_points = len(retained_points) + len(refused_points) + len(kept_for_chain)

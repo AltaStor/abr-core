@@ -79,6 +79,11 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Deleting a backup chain, or the newest full backup of it, while the job wrote an incremental onto it was accepted. The
+  incremental was then linked to an older full backup, verified as valid and restored a disk of mixed old and new
+  blocks, or was left without any full backup. Backup copy jobs had the same defect in their target repository.
+  The delete is now refused with `409 backup_chain_in_use` until that session has finished. If the restore point an
+  incremental was taken against is gone all the same, the session fails, says so and removes its data.
 - The archive of a file-level restore could hold paths that lead out of the folder it is unpacked in, such as
   `../../etc/cron.d/job`, when the backed-up machine had a mount point, a volume label or a file name made for that. The
   parts `.` and `..`, also between backslashes, and a leading slash, backslash or drive letter's colon become `_` now.

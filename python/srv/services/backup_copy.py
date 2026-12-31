@@ -1060,6 +1060,7 @@ def run_backup_copy(
         f"Copying {vm_name}: {len(plan['points'])} restore point(s) of job {target.get('job_name')} "
         f"from repository {target.get('repository_name')} into repository {destination.get('name')} "
         f"as {'a full backup' if plan['kind'] == 'full' else 'an incremental backup'}",
+        parent_point_id=(plan.get("parent") or {}).get("id"),
     )
     if note:
         emit(0, note)

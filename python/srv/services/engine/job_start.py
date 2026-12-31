@@ -293,6 +293,8 @@ def bind_backup_parent(task: dict[str, Any]) -> dict[str, Any]:
             component="session",
         )
     session_records.save_claimed_task(task)
+    if previous is not None and point_records.is_gone(binding["parent_point_id"]):
+        return bind_backup_parent(refresh_queued_backup_decision(task))
     return task
 
 
