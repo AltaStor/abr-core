@@ -246,7 +246,7 @@ def remove_snapshot(node: VCenterNode, state: dict[str, Any], name: str, timeout
 
 
 @_reauthenticated
-def consolidate(node: VCenterNode, state: dict[str, Any], timeout_seconds: int) -> None:
+def consolidate(node: VCenterNode, state: dict[str, Any], _name: str, timeout_seconds: int) -> None:
     node._wait_for_task(_vm(node, state).ConsolidateVMDisks_Task(), limit_seconds=disk_task_seconds())
 
 

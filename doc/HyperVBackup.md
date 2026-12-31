@@ -651,6 +651,8 @@ Lock validation. Credentials and encryption keys are never written to either.
 | `may not boot: its source booted from the loader file` | A warning of a restore as a new VM: the guest boots only with the fallback loader `\EFI\BOOT\BOOTX64.EFI` on its EFI partition (see *Recovery*) |
 | `is in the OffCritical state` | The host lost the VM's storage or configuration |
 | `is busy (MergingDisks)` | A checkpoint merge from an earlier operation is still running; retry later |
+| `Checkpoint ... was not reverted within ... s: ... is still in use on ...` | After an update of a replica was stopped, another program on the host kept its disk open. The checkpoint is left, and the next run of the replication job reverts it |
+| `Hyper-V did not merge ... The next run tries it again` | A replica is on a differencing disk without a checkpoint. The next run merges it, and removes the unused `.avhdx` file beside it that no VM or checkpoint uses. By hand, take a checkpoint of the VM in Hyper-V Manager and delete it: Hyper-V then merges both |
 | `Application-consistent checkpoint ... failed` | The guest's *Backup (volume shadow copy)* integration service or VSS writers |
 | `no longer knows the previous backup's position` | Expected after a disk was moved or replaced; that disk was backed up in full and the others incrementally |
 | `was moved while this backup read its disks, so Hyper-V could not delete the old files` | A warning: the backup is complete. Delete the files it names from the old folder once you are sure that no other VM uses them |

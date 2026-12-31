@@ -161,7 +161,7 @@ def clean_update_leftovers(
         found = True
     if state["consolidation_needed"]:
         replication_session.report_progress(progress_callback, 3, f"Consolidating the disks of {state['name']}, which an interrupted run left unconsolidated")
-        platform.consolidate(node, state, replication_session.wait_seconds())
+        platform.consolidate(node, state, f"{replication_session.replica_tag(job_id)}-merge", replication_session.wait_seconds())
         state = platform.find_replica(node, state["vm_id"]) or state
         found = True
     for name in [name for name in state["snapshots"] if replication_session.is_own_snapshot(name, job_id)]:
@@ -169,7 +169,24 @@ def clean_update_leftovers(
         platform.revert_snapshot(node, state, name, replication_session.wait_seconds())
         state = platform.find_replica(node, state["vm_id"]) or state
         found = True
+    if found and hasattr(platform, "remove_unused_disks"):
+        _remove_unused_disks(state, node, platform, progress_callback)
     return state, found
+
+
+def _remove_unused_disks(state: dict[str, Any], node: Any, platform: Any, progress_callback: replication_session.ProgressCallback) -> None:
+    """The update goes on without this: a file that stays only takes up space."""
+    try:
+        removed, left = platform.remove_unused_disks(node, state)
+    except Exception as exc:
+        logger.warning("Could not look for unused disk files of %s: %s", state["name"], exc)
+        return
+    if removed:
+        replication_session.report_quietly(
+            progress_callback, 4, f"Removed {len(removed)} unused disk file(s) an interrupted run of this job left: {', '.join(removed)}"
+        )
+    if left:
+        replication_session.report_quietly(progress_callback, 4, f"Could not remove {', '.join(left)}; remove them by hand", log_level="warn")
 
 
 def undo_swap(node: Any, platform: Any, state: dict[str, Any], staging: dict[str, Any], plan: dict[str, Any]) -> None:

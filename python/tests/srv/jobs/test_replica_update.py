@@ -7,7 +7,7 @@ import contextlib
 import copy
 import unittest
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, TASKS
 from python.srv.core.task_executor import TaskStopRequested
@@ -99,8 +99,8 @@ class FakePlatform(ConfigFakes):
         self.state["snapshots"].remove(name)
         self.state["fingerprint"] = "cv-3"
 
-    def consolidate(self, _node: Any, _state: dict[str, Any], _timeout: int) -> None:
-        self.calls.append(("consolidate",))
+    def consolidate(self, _node: Any, _state: dict[str, Any], name: str, _timeout: int) -> None:
+        self.calls.append(("consolidate", name))
         self.state["consolidation_needed"] = False
 
     def powered_on_since(self, _node: Any, _state: dict[str, Any], _since: str) -> bool:
@@ -481,7 +481,32 @@ class UpdateTests(_UpdateCase):
 
         self._run()
 
-        self.assertEqual(self.platform.calls[0], ("consolidate",))
+        action, name = self.platform.calls[0]
+        self.assertEqual(action, "consolidate")
+        self.assertTrue(replication_session.is_own_snapshot(name, JOB_ID))
+
+    def test_the_files_an_interrupted_run_left_are_removed_and_named(self) -> None:
+        self.platform.state["consolidation_needed"] = True
+        self.platform.remove_unused_disks = lambda _node, _state: (["D:\\r\\old.avhdx"], ["D:\\r\\locked.avhdx"])
+
+        self._run()
+
+        said = [str(update.get("message")) for update in self.updates]
+        self.assertIn("Removed 1 unused disk file(s) an interrupted run of this job left: D:\\r\\old.avhdx", said)
+        self.assertIn("Could not remove D:\\r\\locked.avhdx; remove them by hand", said)
+
+    def test_an_update_goes_on_when_the_unused_files_cannot_be_looked_for(self) -> None:
+        self.platform.state["consolidation_needed"] = True
+        self.platform.remove_unused_disks = Mock(side_effect=RuntimeError("a node does not answer"))
+
+        self.assertEqual(self._run()["mode"], "incremental")
+
+    def test_a_clean_run_does_not_look_for_unused_files(self) -> None:
+        self.platform.remove_unused_disks = Mock()
+
+        self._run()
+
+        self.platform.remove_unused_disks.assert_not_called()
 
     def test_cases_that_need_the_disks_rebuilt_go_to_the_rebuild_and_write_no_incrementals(self) -> None:
         cases = {

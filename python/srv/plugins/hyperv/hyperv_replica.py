@@ -3,18 +3,28 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from pathlib import PureWindowsPath
 from typing import Any
 
-from pypsrp.exceptions import WinRMTransportError
+from pypsrp.exceptions import WinRMTransportError, WSManFaultError
 
 from ...core.progress_limits import progress_timeout_seconds
 from ...core.server_defaults import env_int
 from . import vhdx_tool
-from .hyperv import CONNECTION_ERRORS, DiskToolStalledError, HyperVNode, HyperVUnreachableError
+from .hyperv import CONNECTION_ERRORS, DiskToolStalledError, HyperVError, HyperVNode, HyperVUnreachableError
 from .hyperv_restore import _restore_runs, vm_base_folder
 
+logger = logging.getLogger(__name__)
+
 PLATFORM = "hyper-v"
+DISKS_POLL_SECONDS = 3
+# A merge starts within a second or two. One that has not begun by then has failed, and is started again.
+MERGE_RETRY_SECONDS = 20
+# How long a merge gets at least, also when the disks were in use for nearly all of the time a run waits.
+MERGE_LEAST_SECONDS = 60
+OPERATION_TIMED_OUT = 2150858793
 
 
 def _state(row: dict[str, Any]) -> dict[str, Any]:
@@ -131,19 +141,13 @@ def destroy_replica(node: HyperVNode, state: dict[str, Any]) -> list[str]:
     return left
 
 
-def _checkpoint(node: HyperVNode, state: dict[str, Any], action: str, name: str, timeout_seconds: int) -> list[str]:
-    rows = _script(
-        node,
-        "replica_checkpoint.ps1",
-        {"vm_id": state["vm_id"], "action": action, "name": name, "timeout_seconds": int(timeout_seconds)},
-        state["host"],
-    )
-    row = rows[0] if rows and isinstance(rows[0], dict) else {}
-    return [str(path) for path in row.get("disks") or []]
+def _checkpoint(node: HyperVNode, state: dict[str, Any], action: str, name: str = "") -> dict[str, Any]:
+    rows = _script(node, "replica_checkpoint.ps1", {"vm_id": state["vm_id"], "action": action, "name": name}, state["host"])
+    return rows[0] if rows and isinstance(rows[0], dict) else {}
 
 
 def create_snapshot(node: HyperVNode, state: dict[str, Any], name: str, timeout_seconds: int) -> dict[str, Any]:
-    _checkpoint(node, state, "create", name, timeout_seconds)
+    _checkpoint(node, state, "create", name)
     created = find_replica(node, state["vm_id"])
     if created is None or not all(disk["path"].lower().endswith(".avhdx") for disk in created["disks"]):
         raise HyperVReplicaError(f"The checkpoint {name} of {state['name']} did not move its disks to differencing disks")
@@ -151,19 +155,112 @@ def create_snapshot(node: HyperVNode, state: dict[str, Any], name: str, timeout_
 
 
 def revert_snapshot(node: HyperVNode, state: dict[str, Any], name: str, timeout_seconds: int) -> None:
-    _checkpoint(node, state, "revert", name, timeout_seconds)
+    if name not in _texts(_checkpoint(node, state, "look"), "checkpoints"):
+        raise HyperVReplicaError(f"Checkpoint {name} is not on {state['name']}")
+    _finish_checkpoint(node, state, "revert", name, timeout_seconds)
 
 
 def remove_snapshot(node: HyperVNode, state: dict[str, Any], name: str, timeout_seconds: int) -> None:
-    _checkpoint(node, state, "remove", name, timeout_seconds)
+    _finish_checkpoint(node, state, "remove", name, timeout_seconds)
 
 
-def consolidate(node: HyperVNode, state: dict[str, Any], timeout_seconds: int) -> None:
-    raise HyperVReplicaError(
-        f"The disks of {state['name']} are differencing disks ({', '.join(disk['path'] for disk in state['disks'])}) "
-        "without a checkpoint over them: Hyper-V did not finish merging them. Merge them in Hyper-V Manager "
-        "(Edit Disk) or create a new Replication Job"
+def consolidate(node: HyperVNode, state: dict[str, Any], name: str, timeout_seconds: int) -> None:
+    _finish_checkpoint(node, state, "remove", name, timeout_seconds)
+
+
+def _texts(row: dict[str, Any], key: str) -> list[str]:
+    value = row.get(key) or []
+    return [str(item) for item in ([value] if isinstance(value, str) else value)]
+
+
+def _finish_checkpoint(node: HyperVNode, state: dict[str, Any], action: str, name: str, timeout_seconds: int) -> None:
+    """Revert or remove a checkpoint when nothing has the replica's disks open, and wait until they are merged.
+
+    Windows may detach the disk of a stopped abr-vhdx-tool minutes after the tool has ended. Hyper-V merges the disks
+    once and gives up when one is in use, which leaves the replica on a differencing disk without a checkpoint.
+    """
+    deadline = time.monotonic() + timeout_seconds
+    unmerged_since: float | None = None
+    checkpoints = [name]
+    unmerged: list[str] = []
+    merge_error = problem = ""
+    waiting = finishing = False
+    while True:
+        try:
+            seen = _checkpoint(node, state, "look")
+            checkpoints, in_use = _texts(seen, "checkpoints"), _texts(seen, "in_use")
+            unmerged = [path for path in _texts(seen, "disks") if path.lower().endswith(".avhdx")]
+            problem = f"{', '.join(in_use)} is still in use on {state['host']}" if in_use else merge_error
+            if in_use and not waiting:
+                waiting = True
+                logger.info("Waiting until %s is no longer in use on %s", ", ".join(in_use), state["host"])
+            if seen.get("merging"):
+                unmerged_since = None
+            elif name in checkpoints:
+                if not in_use:
+                    _checkpoint(node, state, action, name)
+                    if not finishing:
+                        finishing = True
+                        deadline = max(deadline, time.monotonic() + MERGE_LEAST_SECONDS)
+            elif checkpoints or not unmerged:
+                return
+            elif not in_use:
+                unmerged_since = time.monotonic() if unmerged_since is None else unmerged_since
+                if time.monotonic() - unmerged_since >= MERGE_RETRY_SECONDS:
+                    unmerged_since = None
+                    merge_error = _merge_again(node, state, name)
+        except WSManFaultError as exc:
+            if exc.code != OPERATION_TIMED_OUT:
+                raise
+            problem = f"{state['host']} did not answer in time"
+        if time.monotonic() >= deadline:
+            raise HyperVReplicaError(_unfinished(state, action, name, unmerged if name not in checkpoints else [], timeout_seconds, problem))
+        time.sleep(DISKS_POLL_SECONDS)
+
+
+def _unfinished(state: dict[str, Any], action: str, name: str, unmerged: list[str], seconds: int, problem: str) -> str:
+    because = f": {problem}" if problem else ""
+    if not unmerged:
+        done = "reverted" if action == "revert" else "removed"
+        return f"Checkpoint {name} of {state['name']} was not {done} within {seconds} s{because}"
+    return (
+        f"Hyper-V did not merge {', '.join(unmerged)} of {state['name']} within {seconds} s{because}. The next run tries it "
+        "again. To merge it by hand, take a checkpoint of the VM in Hyper-V Manager and delete that checkpoint"
     )
+
+
+def remove_unused_disks(node: HyperVNode, state: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Delete the checkpoint disks of the replica that a failed revert left beside its disks.
+
+    Returns the files that were deleted and the ones that could not be. A file that a VM or checkpoint on any node of
+    the cluster refers to stays, and so does every file when a node does not answer.
+    """
+    if state["powered_on"] or state["snapshots"] or any(disk["path"].lower().endswith(".avhdx") for disk in state["disks"]):
+        return [], []
+    found = [str(row["path"]) for row in _script(node, "unused_disks.ps1", {"vm_id": state["vm_id"]}, state["host"]) if row.get("path")]
+    if not found:
+        return [], []
+    used: set[str] = set()
+    for name in node.nodes:
+        rows = _script(node, "unused_disks.ps1", {}, name)
+        if not rows:
+            raise HyperVReplicaError(f"{name} did not tell which disks its VMs use")
+        used.update(path.lower() for path in _texts(rows[0], "used"))
+    unused = [path for path in found if path.lower() not in used]
+    left = {path.lower() for path in node.remove_files(state["host"], unused)}
+    return [path for path in unused if path.lower() not in left], [path for path in unused if path.lower() in left]
+
+
+def _merge_again(node: HyperVNode, state: dict[str, Any], name: str) -> str:
+    logger.warning("Hyper-V did not merge the disks of %s after their checkpoint was removed; starting the merge again", state["name"])
+    try:
+        _checkpoint(node, state, "merge", name)
+    except HyperVUnreachableError:
+        raise
+    except HyperVError as exc:
+        logger.warning("Could not start the merge of the disks of %s again: %s", state["name"], exc)
+        return str(exc)
+    return ""
 
 
 def write_increments(

@@ -148,6 +148,13 @@ All notable changes to this project are documented in this file.
 - Hyper-V: the update of a replica held its session until someone stopped it when the disk tool on the host hung. It now
   ends like a backup, when the tool reports no progress for the same time, names the disk and the repository, and the
   replica stays at the restore point it was at.
+- Hyper-V: a replica whose update was stopped, by a user or because the disk tool hung, could stay on a differencing disk
+  that Hyper-V did not merge, and every later run of its job failed. Windows may detach the disk of a stopped tool only
+  minutes after the tool has ended, and Hyper-V gives up a merge while a disk is in use. The server now waits until the
+  disks are free before it reverts the checkpoint, and starts a merge that did not come about again. The next run also
+  repairs a replica that an earlier version left like this, and removes the unused `.avhdx` file beside its disks when
+  no VM or checkpoint on any node uses it. The error of a hung tool names the disk and the repository also when the host
+  is slow to end the tool, where the session showed only a WinRM timeout.
 - A synthetic full or a backup copy of a disk to or from a slow repository was stopped after the time the whole disk
   takes at 10 MB/s, although its data was still moving. It is now stopped only when no data moves for
   `BACKUPSERVER_VCENTER_TOOL_TIMEOUT_SECONDS` (15 minutes).
