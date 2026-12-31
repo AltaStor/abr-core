@@ -178,7 +178,7 @@ At least one enabled Administrator always remains: the last one cannot be demote
 
 abr user add 
 
-Description: Add a new user with a role. Prompts for the password; there is no --password flag. Without a terminal it reads the password as one line from stdin, so a script can pipe it in (printf '%s\n' "$PASSWORD" | abr user add --name alice --role auditor); with nothing on stdin, or a password shorter than 8 characters there, it refuses (exit 2) with one Error line and creates nothing. The name is 1 to 64 Latin letters, numbers, spaces, dots, underscores or hyphens and starts with a letter or number. The password is 8 to 128 characters, not only spaces, and not the user name. 
+Description: Add a new user with a role. Prompts for the password; there is no --password flag. Without a terminal it reads the password as one line from stdin, so a script can pipe it in (printf '%s\n' "$PASSWORD" | abr user add --name alice --role auditor); with nothing on stdin, or a password shorter than 8 characters there, it refuses (exit 2) with one Error line and creates nothing. The name is 1 to 64 Latin letters, numbers, spaces, dots, underscores or hyphens and starts with a letter or number. The password is 8 to 128 characters, not only spaces, and not the user name. The full name is one line without control characters, at most 255 characters. 
 
 abr user add --name <name> --role <role> [--full-name <text>] 
 

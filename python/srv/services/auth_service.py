@@ -46,6 +46,8 @@ LOGGER = logging.getLogger(__name__)
 
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
 MAX_USER_NAME_LENGTH = 64
+MAX_FULL_NAME_LENGTH = 255
+ONE_LINE_REFUSES = frozenset({"Cc", "Cs", "Zl", "Zp"})
 MIN_PASSWORD_LENGTH = 8
 MAX_PASSWORD_LENGTH = 128
 PASSWORD_SCHEME = "pbkdf2_sha256"
@@ -260,6 +262,15 @@ def _user_name_or_422(value: Any) -> str:
     return name
 
 
+def _full_name_or_422(value: Any) -> str:
+    full_name = str(value or "").strip()
+    if any(unicodedata.category(character) in ONE_LINE_REFUSES for character in full_name):
+        raise api_error(422, "invalid_user", "Full name must be one line without control characters.")
+    if len(full_name) > MAX_FULL_NAME_LENGTH:
+        raise api_error(422, "invalid_user", f"Full name must be at most {MAX_FULL_NAME_LENGTH} characters.")
+    return full_name
+
+
 def _refuse_taken_name(name: str, *, user_id: str | None = None) -> None:
     existing = _find_user_by_name(name)
     if existing is not None and existing["id"] != user_id:
@@ -270,7 +281,7 @@ def create_user(
     payload: dict[str, Any], *, enforce_password_policy: bool = True, acting_user_id: str | None = None
 ) -> dict[str, Any]:
     name = _user_name_or_422(payload.get("name"))
-    full_name = str(payload.get("fullName") or "").strip()
+    full_name = _full_name_or_422(payload.get("fullName"))
     password = payload.get("password")
 
     problem = password_problem(name, password)
@@ -346,7 +357,8 @@ def _update_user(
     elif updated["name"] != user["name"] and _derived_parts(str(user.get("passwd") or "")) is None:
         updated["passwd_name"] = _hash_name(user, user["name"])
     if "fullName" in payload and payload["fullName"] is not None:
-        updated["fullName"] = str(payload["fullName"]).strip()
+        given = str(payload["fullName"]).strip()
+        updated["fullName"] = given if given == user.get("fullName") else _full_name_or_422(given)
     if new_role is not None:
         updated["role"] = new_role
     if "enabled" in payload and payload["enabled"] is not None:
