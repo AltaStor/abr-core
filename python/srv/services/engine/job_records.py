@@ -150,6 +150,14 @@ def stored_job_name(record: dict[str, Any]) -> str:
     return str(record.get("name") or metadata.get("name") or record.get("id") or "")
 
 
+def as_queued(job: dict[str, Any], parameters: dict[str, Any]) -> dict[str, Any]:
+    repository_id = str(parameters.get("source_repository_id") or parameters.get("repository_id") or "")
+    if not repository_id or repository_id == str(job.get("repo_id") or ""):
+        return job
+    name = (REPOSITORIES.get(repository_id) or {}).get("name") or parameters.get("repository_name")
+    return {**job, "repo_id": repository_id, "repo_name": name}
+
+
 def normalize_job_record(record: dict[str, Any]) -> dict[str, Any]:
     item = common._json_clone(record)
     metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}

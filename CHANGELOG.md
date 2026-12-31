@@ -79,6 +79,13 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- A repository could be removed, or given another folder or S3 bucket, while a backup session still wrote into it or waited to, once
+  the job was moved to another repository. The session completed, its restore point was recorded in the job's new
+  repository without data, and sessions that still waited wrote their backups to the server's own disk. These changes are
+  now refused with `409 repository_in_use` until the sessions have ended. A session whose repository is gone all the same
+  fails, says so and writes nothing to the server's disk.
+- A session that waited while its job was moved to another repository took the newest restore point of the new repository
+  as its base, although it wrote into the old one. It now builds on the chain of the repository it writes into.
 - Deleting a backup chain, or the newest full backup of it, while the job wrote an incremental onto it was accepted. The
   incremental was then linked to an older full backup, verified as valid and restored a disk of mixed old and new
   blocks, or was left without any full backup. Backup copy jobs had the same defect in their target repository.

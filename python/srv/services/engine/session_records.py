@@ -66,6 +66,18 @@ def _active_sessions_for_job(job_id: str) -> list[dict[str, Any]]:
     return active_sessions_view(open_sessions_by_job().get(job_id, []))
 
 
+def sessions_of_repository(repository_id: str) -> list[dict[str, Any]]:
+    found = []
+    for task in catalog_records(TASKS):
+        if not isinstance(task, dict) or common._session_state(task) not in _OPEN_SESSION_STATES:
+            continue
+        parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+        named = [parameters.get("repository_id"), parameters.get("source_repository_id"), *(parameters.get("repository_ids") or [])]
+        if repository_id in named:
+            found.append(task)
+    return found
+
+
 def _base_and_ancestors(task: dict[str, Any]) -> set[str]:
     known = [task.get(field) for field in ("result", "parameters")]
     point_id = next((str(item["parent_point_id"]) for item in known if isinstance(item, dict) and item.get("parent_point_id")), "")

@@ -295,6 +295,19 @@ class BackupNotRecorded(RuntimeError):
         self.data_is_removed = data_is_removed
 
 
+def _ensure_repository_is_there(task: dict[str, Any], result: dict[str, Any]) -> None:
+    parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+    named = [*_coerce_string_list(parameters.get("repository_ids")), *_coerce_string_list(parameters.get("repository_id"))]
+    if not named or any(repository_id in REPOSITORIES for repository_id in named):
+        return
+    written = result.get("repository_storage_path") or result.get("backup_root")
+    raise BackupNotRecorded(
+        f"Repository {parameters.get('repository_name') or named[0]} was removed while the backup ran, so the backup gets "
+        f"no restore point. Its data stays in {written}. Add the repository again, then abr repo rebuild registers it",
+        data_is_removed=False,
+    )
+
+
 def register_backup_from_completed_task(
     task: dict[str, Any], on_recorded: Callable[[dict[str, Any]], None] | None = None
 ) -> dict[str, Any] | None:
@@ -334,6 +347,7 @@ def register_backup_from_completed_task(
     job = JOBS.get(job_id) if job_id else None
 
     created_at = result.get("finished_at") or task.get("updated_at") or utc_now()
+    _ensure_repository_is_there(task, result)
     placements = _build_placements(task, result)
     normalized_job = job_records.normalize_job_record(job) if isinstance(job, dict) else None
     repository_id = None

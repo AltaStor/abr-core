@@ -38,6 +38,7 @@ from python.srv.services.engine import (
     repository_checks,
     repository_records,
     s3_probes,
+    session_records,
 )
 from python.srv.services.engine.constants import NFS_UNSUPPORTED, REPO_TYPES
 from python.srv.services.engine.repository_records import REPOSITORY_TEXT_FIELDS
@@ -305,6 +306,18 @@ def _reject_storage_location_change_if_repository_has_backups(
         )
 
 
+def _refuse_while_sessions_write(repository: dict[str, Any], action: str) -> None:
+    busy = [str(task.get("id") or "") for task in session_records.sessions_of_repository(str(repository.get("id") or ""))]
+    common._ensure(
+        not busy,
+        409,
+        "repository_in_use",
+        f"Repository {repository.get('name')} cannot be {action} while {len(busy)} session(s) use it or wait to; try "
+        "again when they have finished, or stop them with abr session stop",
+        sessions=busy,
+    )
+
+
 def _ensure_disk_can_be_replaced(repository: dict[str, Any]) -> None:
     name, path = repository.get("name"), str(repository.get("path") or "")
     common._ensure(
@@ -420,6 +433,8 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
         _reject_storage_location_change_if_repository_has_backups(
             record_id, original_path=original_path, new_path=next_path
         )
+        if next_s3.get("bucket") != current_s3.get("bucket"):
+            _refuse_while_sessions_write(record, "moved to another bucket")
         if point_storage._s3_storage_key(next_s3) != point_storage._s3_storage_key(current_s3):
             point_storage._refuse_overlapping_s3_repository(next_s3, exclude_id=record_id)
         comparable_metadata = dict(metadata)
@@ -477,6 +492,7 @@ def edit_repository_record(record_id: str, payload: dict[str, Any]) -> dict[str,
             _reject_storage_location_change_if_repository_has_backups(
                 record_id, original_path=original_path, new_path=new_path
             )
+            _refuse_while_sessions_write(record, "moved to another folder")
             conflict = point_storage._find_overlapping_repository(new_path, repository_type=repo_type, exclude_id=record_id)
             if conflict is not None:
                 raise api_error(
@@ -647,6 +663,7 @@ def remove_repository_record(record_id: str) -> dict[str, Any]:
     if linked_jobs:
         raise api_error(409, "repository_in_use", "Repository cannot be removed while jobs still reference it", jobs=linked_jobs)
     ensure_repository_not_used_by_copies(repository)
+    _refuse_while_sessions_write(repository, "removed")
     repo_points = [point for point in point_records.normalized_backup_points() if str(point.get("repository_id") or "") == record_id]
     binned = [point for point in repo_points if deleted_backups.in_bin(point)]
     if binned and len(binned) == len(repo_points):

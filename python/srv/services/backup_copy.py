@@ -1024,7 +1024,7 @@ def run_backup_copy(
     if not isinstance(stored_job, dict):
         raise BackupCopyValidationError("The backup copy job this session belongs to no longer exists")
 
-    job = job_records.normalize_job_record(stored_job)
+    job = job_records.as_queued(job_records.normalize_job_record(stored_job), parameters)
     destination = REPOSITORIES.get(str(job.get("repo_id") or "")) or {}
     retries, interval = retry_settings(job)
     vm_name = str(parameters.get("vm_name") or vm_id)

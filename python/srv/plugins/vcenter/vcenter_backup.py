@@ -211,6 +211,13 @@ def _parse_task_start(task: dict[str, Any]) -> datetime:
     return datetime.now(timezone.utc)
 
 
+def removed_repository_message(task: dict[str, Any]) -> str:
+    parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+    job = JOBS.get(str(task.get("job_id") or "")) or {}
+    name = parameters.get("repository_name") or parameters.get("repository_id") or job.get("repo_name") or "of this session"
+    return f"Repository {name} is no longer registered: it was removed before this session began to write into it"
+
+
 def _resolve_repository(task: dict[str, Any]) -> dict[str, Any] | None:
     for repository_id in _resolve_repository_ids(task):
         repository = REPOSITORIES.get(repository_id)
@@ -1979,6 +1986,8 @@ def run_vcenter_backup(
         raise VCenterBackupError("Saved vCenter registration is missing host or credentials")
 
     repository = _resolve_repository(task)
+    if repository is None and not (parameters.get("destination_dir") or parameters.get("backup_root")):
+        raise VCenterBackupError(removed_repository_message(task))
     repository_type = str(repository.get("type") or "").strip().lower() if isinstance(repository, dict) else ""
     transport_mode_value = parameters.get("transport_mode")
     if transport_mode_value is None or transport_mode_value == "":
