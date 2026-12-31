@@ -569,8 +569,17 @@ cluster role -- and replaces its disks. The restored disks are written next to
 the current ones, then the VM is turned off, set back to the configuration the
 backup recorded, pointed at the restored files, and only then are the replaced
 files deleted. A VM with checkpoints is refused: replacing disks under a
-checkpoint chain would break it. Its next backup is a full one, since the new
-disks start their change tracking over.
+checkpoint chain would break it; when the checkpoint belongs to a backup that is
+running, the session names that backup. Its next backup is a full one, since the
+new disks start their change tracking over.
+
+A backup may start while the restore writes the disks. The VM then gets the
+restored disks all the same and can be used, and the session goes on until the
+backup has removed its checkpoint and the replaced files are deleted. Stopping
+the session at that point only ends the wait. Files that have to stay, since a
+checkpoint somebody took during the restore needs them or since they are not the
+disks the VM had when the restore started, are named in a warning
+(`in_place_checkpoint_disks`).
 
 What an in-place restore sets back to the restore point, and the session lists
 what it changed:

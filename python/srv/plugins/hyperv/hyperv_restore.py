@@ -42,7 +42,7 @@ from datetime import datetime, timezone
 from pathlib import PureWindowsPath
 from typing import Any, Callable
 
-from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, catalog_records
+from ...core.mongo_db_wrapper import BACKUPS, HYPERVISORS, REPOSITORIES, TASKS, catalog_records
 from ...core.progress_limits import progress_timeout_seconds
 from ...core.server_defaults import env_int
 from ...core.storage_tool import chain_source_names, is_s3_repository
@@ -87,6 +87,10 @@ ProgressCallback = Callable[[dict[str, object]], None] | None
 
 # The steps, in percent, in which a session is told how far the creation of a fixed disk is.
 ALLOCATION_REPORT_STEP = 25
+CHECKPOINT_WAIT_SECONDS = 600
+CHECKPOINT_POLL_SECONDS = 10
+REMOVE_FILES_TRIES = 6
+_CHAINED_DISKS = (".vhdx", ".avhdx", ".vhd", ".avhd")
 FALLBACK_LOADER = "\\EFI\\BOOT\\BOOTX64.EFI"
 WINDOWS_LOADER = "\\EFI\\MICROSOFT\\BOOT\\BOOTMGFW.EFI"
 _THIN_REQUESTS = {"thin", "dynamic", "thin-provisioned", "thin_provisioned"}
@@ -101,9 +105,12 @@ def _emit(progress_callback: ProgressCallback, stage: str, progress: int, messag
     _emit_progress(progress_callback, stage, progress, message, worker_mode=WORKER_MODE, **extra)
 
 
-def _warn(progress_callback: ProgressCallback, stage: str, progress: int, message: str) -> None:
+def _warn(
+    progress_callback: ProgressCallback, stage: str, progress: int, message: str, *, code: str = "", vm_name: str = ""
+) -> None:
     logger.warning("%s", message)
-    _emit(progress_callback, stage, progress, message, log_level="warn")
+    warning = {"warning": {"code": code, "message": message, "vm_name": vm_name}} if code else {}
+    _emit(progress_callback, stage, progress, message, log_level="warn", **warning)
 
 
 def _gib(value: int | float | None) -> str:
@@ -592,6 +599,8 @@ def run_hyperv_restore(
     created_folders: list[str] = []
     created_vm_id: str | None = None
     swapped: list[dict[str, Any]] = []
+    replaced: list[str] = []
+    held = ""
     node: HyperVNode | None = None
     node_name = ""
     restored: list[dict[str, Any]] = []
@@ -616,8 +625,7 @@ def run_hyperv_restore(
                 checkpoints = int(in_place_state.get("checkpoint_count") or 0)
                 if checkpoints:
                     raise HyperVRestoreError(
-                        f"{source_vm_name} has {checkpoints} checkpoint(s); replacing its disks would break "
-                        "the checkpoint chain. Delete its checkpoints, or restore it as a new VM"
+                        _checkpoint_refusal(node, source_vm_name, source_vm_id, str(hypervisor.get("id") or ""), checkpoints)
                     )
                 target_vm_id = source_vm_id
                 target_vm_name = str(in_place_state.get("name") or source_vm_name)
@@ -957,28 +965,39 @@ def run_hyperv_restore(
                     message = _service_not_set(target_vm_name, node_name, item)
                     _warn(progress_callback, "configure", 86, message)
                     warnings.append(message)
-                swapped = _drives_to_swap(plan, node.get_vm_disks(target_vm_id))
+                attached = node.get_vm_disks(target_vm_id)
+                swapped = _drives_to_swap(plan, attached)
                 rows = node.replace_vm_disks(target_vm_id, _slots_with_paths(swapped, "path"))
                 message = _cluster_record_behind(rows, target_vm_name, target_vm_id)
                 if message:
                     _warn(progress_callback, "configure", 89, message)
                     warnings.append(message)
-                replaced = [
-                    str(entry.get("previous_path") or "")
-                    for entry in swapped
-                    if entry.get("previous_path") and str(entry.get("previous_path")).lower() != str(entry.get("path")).lower()
-                ]
+                replaced, strange = _replaced_files(plan, attached, rows)
+                if strange:
+                    message = (
+                        f"The disk file(s) {', '.join(strange)} that {target_vm_name} used before the change are not those it "
+                        "had when the restore started. They stay; delete them by hand if nothing needs them"
+                    )
+                    _warn(progress_callback, "configure", 89, message, code="in_place_checkpoint_disks", vm_name=target_vm_name)
+                    warnings.append(message)
+                held = _checkpoint_names(node, target_vm_id)
                 _emit(
                     progress_callback,
                     "configure",
                     90,
-                    f"{target_vm_name} now uses the restored disks; removing {len(replaced)} replaced disk file(s)",
+                    f"{target_vm_name} now uses the restored disks; "
+                    + (
+                        f"the disks it had stay while it has {held}"
+                        if held
+                        else f"removing {len(replaced)} replaced disk file(s)"
+                    ),
                 )
                 # The swap is done: from here a failure must not point the VM
                 # back at files that are being deleted.
                 swapped = []
                 written_files = []
-                failed = node.remove_files(node_name, replaced)
+                progress_callback = _past_undo(progress_callback)
+                failed = [] if held else node.remove_files(node_name, replaced)
                 if failed:
                     message = f"Could not delete the replaced disk file(s) {', '.join(failed)}; remove them by hand"
                     _warn(progress_callback, "configure", 91, message)
@@ -1019,6 +1038,13 @@ def run_hyperv_restore(
                 except HyperVError as exc:
                     message = f"{target_vm_name} is restored but did not start: {exc}"
                     _warn(progress_callback, "finalize", 95, message)
+                    warnings.append(message)
+            if held:
+                message = _remove_when_released(
+                    node, node_name, target_vm_id, target_vm_name, str(hypervisor.get("id") or ""), task_id, replaced, progress_callback
+                )
+                if message:
+                    _warn(progress_callback, "finalize", 97, message, code="in_place_checkpoint_disks", vm_name=target_vm_name)
                     warnings.append(message)
 
         try:
@@ -1154,6 +1180,204 @@ def _undo(
             return message
 
 
+def _past_undo(progress_callback: ProgressCallback) -> ProgressCallback:
+    if progress_callback is None:
+        return None
+
+    def report(update: dict[str, object]) -> None:
+        try:
+            progress_callback(update)
+        except TaskStopRequested:
+            logger.info("A stop came after the VM was switched to the restored disks; the restore goes on to its end")
+
+    return report
+
+
+def _running_backup(hypervisor_id: str, vm_id: str) -> str:
+    for task in catalog_records(TASKS):
+        parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+        if (
+            str(task.get("task_type") or "") == "backup"
+            and str(task.get("status") or "") in ("running", "stopping")
+            and str(task.get("hypervisor_id") or "") == hypervisor_id
+            and str(task.get("resource_external_id") or "").lower() == vm_id.lower()
+            and not parameters.get("copy_job")
+        ):
+            return str(task.get("id") or "")
+    return ""
+
+
+def _checkpoint_refusal(node: HyperVNode, vm_name: str, vm_id: str, hypervisor_id: str, count: int) -> str:
+    try:
+        checkpoints = node.vm_checkpoints(vm_id)
+    except HyperVUnreachableError:
+        raise
+    except HyperVError as exc:
+        logger.warning("Could not read the checkpoints of %s: %s", vm_name, exc)
+        checkpoints = []
+    if checkpoints and all(checkpoint["recovery"] for checkpoint in checkpoints):
+        session = _running_backup(hypervisor_id, vm_id)
+        if session:
+            return (
+                f"{vm_name} has the checkpoint of a backup that is running (session {session}), and its disks cannot be "
+                "replaced meanwhile. Do not delete the checkpoint: start the restore again once the backup has finished, "
+                "or restore the VM as a new one"
+            )
+        return (
+            f"{vm_name} has the checkpoint of a backup, and its disks cannot be replaced meanwhile. No backup of it runs on "
+            "this server. If another backup product is at work, wait until it has finished; otherwise a backup left the "
+            "checkpoint, and the next backup of the VM removes it if it was ours. Or restore the VM as a new one"
+        )
+    return (
+        f"{vm_name} has {count} checkpoint(s); replacing its disks would break the checkpoint chain. Delete its "
+        "checkpoints, or restore it as a new VM"
+    )
+
+
+def _replaced_files(
+    plan: list[dict[str, Any]], attached: list[dict[str, Any]], rows: list[dict[str, Any]]
+) -> tuple[list[str], list[str]]:
+    now = {str(disk["slot"]): disk for disk in attached}
+    files: list[str] = []
+    strange: list[str] = []
+    for item in plan:
+        had = str(item.get("previous_path") or "")
+        disk = now.get(str(item["slot"])) or {}
+        current = str(disk.get("current_datastore_path") or "")
+        if not current:
+            continue
+        chain = [str(path) for path in disk.get("chain_paths") or []] or [current]
+        depth = next((number for number, path in enumerate(chain) if had and path.lower() == had.lower()), None)
+        if depth is None:
+            strange.append(current)
+        else:
+            files.extend(chain[: depth + 1])
+    known = {path.lower() for path in [*files, *strange, *(str(item["path"]) for item in plan)]}
+    for row in rows:
+        previous = str(row.get("previous_path") or "")
+        if previous and previous.lower() not in known:
+            (files if previous.lower().endswith((".avhdx", ".avhd")) else strange).append(previous)
+    return list(dict.fromkeys(files)), list(dict.fromkeys(strange))
+
+
+def _files_in_use(disks: list[dict[str, Any]]) -> set[str] | None:
+    used: set[str] = set()
+    for disk in disks:
+        current = str(disk.get("current_datastore_path") or "")
+        chain = [str(path) for path in disk.get("chain_paths") or []]
+        if not chain and current.lower().endswith(_CHAINED_DISKS):
+            return None
+        used |= {path.lower() for path in [current, *chain] if path}
+    return used
+
+
+def _checkpoint_names(node: HyperVNode, vm_id: str) -> str:
+    try:
+        checkpoints = node.vm_checkpoints(vm_id)
+    except HyperVUnreachableError:
+        raise
+    except HyperVError as exc:
+        logger.warning("Could not read the checkpoints of VM %s: %s", vm_id, exc)
+        return "checkpoints that could not be read"
+    return ", ".join(
+        "the checkpoint of a backup" if checkpoint["recovery"] else f"checkpoint {checkpoint['name']}" for checkpoint in checkpoints
+    )
+
+
+def _remove_when_released(
+    node: HyperVNode,
+    node_name: str,
+    vm_id: str,
+    vm_name: str,
+    hypervisor_id: str,
+    task_id: str,
+    files: list[str],
+    progress_callback: ProgressCallback,
+) -> str:
+    try:
+        checkpoints = _wait_for_backup_checkpoint(node, vm_id, vm_name, hypervisor_id, task_id, files, progress_callback)
+        attached = _files_in_use(node.get_vm_disks(vm_id))
+        unknown = attached is None or any(checkpoint["recovery"] or not checkpoint["files_known"] for checkpoint in checkpoints)
+        used = (attached or set()) | {path.lower() for checkpoint in checkpoints for path in checkpoint["files"]}
+        kept = [path for path in files if unknown or path.lower() in used]
+        doomed = [path for path in files if path not in kept]
+        for attempt in range(REMOVE_FILES_TRIES):
+            failed = node.remove_files(node_name, doomed)
+            if not failed or attempt + 1 == REMOVE_FILES_TRIES:
+                break
+            time.sleep(CHECKPOINT_POLL_SECONDS)
+    except HyperVError as exc:
+        return (
+            f"The disk file(s) {vm_name} had before the restore may be left on {node_name}: {', '.join(files)}. They could "
+            f"not be deleted: {exc}. Delete them by hand once no checkpoint of the VM needs them"
+        )
+    parts = []
+    if kept:
+        names = ", ".join(checkpoint["name"] or checkpoint["id"] for checkpoint in checkpoints)
+        why = (
+            f"since checkpoint(s) {names}, taken during the restore, need them"
+            if checkpoints
+            else "since the disks the VM has now could not be read"
+        )
+        parts.append(
+            f"The disk file(s) {vm_name} had before the restore stay on {node_name}, {why}: {', '.join(kept)}. Delete them "
+            "by hand once nothing needs them"
+        )
+    if failed:
+        parts.append(f"Could not delete the replaced disk file(s) {', '.join(failed)}; remove them by hand")
+    if doomed and not failed:
+        _emit(progress_callback, "finalize", 97, f"Removed {len(doomed)} replaced disk file(s)")
+    return ". ".join(parts)
+
+
+def _wait_for_backup_checkpoint(
+    node: HyperVNode,
+    vm_id: str,
+    vm_name: str,
+    hypervisor_id: str,
+    task_id: str,
+    files: list[str],
+    progress_callback: ProgressCallback,
+) -> list[dict[str, Any]]:
+    wanted = {path.lower() for path in files}
+    deadline = time.monotonic() + CHECKPOINT_WAIT_SECONDS
+    unreachable_until: float | None = None
+    told = False
+    while True:
+        try:
+            checkpoints = node.vm_checkpoints(vm_id)
+        except HyperVUnreachableError:
+            unreachable_until = unreachable_until or time.monotonic() + reconnect_seconds()
+            if time.monotonic() >= unreachable_until or cancel_requested(task_id):
+                raise
+            time.sleep(CHECKPOINT_POLL_SECONDS)
+            continue
+        unreachable_until = None
+        waited_for = [
+            checkpoint
+            for checkpoint in checkpoints
+            if checkpoint["recovery"] and (not checkpoint["files_known"] or wanted & {path.lower() for path in checkpoint["files"]})
+        ]
+        if not waited_for:
+            return [checkpoint for checkpoint in checkpoints if not checkpoint["recovery"]]
+        session = _running_backup(hypervisor_id, vm_id)
+        if session:
+            deadline = time.monotonic() + CHECKPOINT_WAIT_SECONDS
+        if cancel_requested(task_id) or time.monotonic() >= deadline:
+            return checkpoints
+        if not told:
+            told = True
+            _emit(
+                progress_callback,
+                "finalize",
+                96,
+                f"{vm_name} is restored and can be used. The disks it had ({', '.join(files)}) are deleted once "
+                + (f"backup session {session}" if session else "the backup that is running")
+                + " has removed its checkpoint",
+            )
+        time.sleep(CHECKPOINT_POLL_SECONDS)
+
+
 def _slots_with_paths(entries: list[dict[str, Any]], field: str) -> list[dict[str, Any]]:
     slot_keys = ("controller_type", "controller_number", "controller_location")
     return [{**{key: entry.get(key) for key in slot_keys}, "path": entry.get(field) or ""} for entry in entries]
@@ -1161,7 +1385,7 @@ def _slots_with_paths(entries: list[dict[str, Any]], field: str) -> list[dict[st
 
 def _drives_to_swap(plan: list[dict[str, Any]], current: list[dict[str, Any]]) -> list[dict[str, Any]]:
     attached = {disk["slot"]: str(disk.get("current_datastore_path") or "") for disk in current}
-    return [{**item["disk"], "path": item["path"], "previous_path": attached.get(item["slot"], "")} for item in plan]
+    return [{**item["disk"], "slot": item["slot"], "path": item["path"], "previous_path": attached.get(item["slot"], "")} for item in plan]
 
 
 def _cluster_record_behind(rows: list[dict[str, Any]] | None, vm_name: str, vm_id: str) -> str:
@@ -1184,8 +1408,8 @@ def _point_back(node: HyperVNode, left: dict[str, Any], vm_id: str, progress_cal
     except Exception as exc:
         error = f": {str(exc).rstrip('. ')}"
     try:
-        attached = {str(disk.get("current_datastore_path") or "").lower() for disk in node.get_vm_disks(vm_id)}
-        used = [path for path in left["files"] if path.lower() in attached]
+        attached = _files_in_use(node.get_vm_disks(vm_id))
+        used = [path for path in left["files"] if attached is None or path.lower() in attached]
     except HyperVUnreachableError:
         raise
     except Exception as exc:

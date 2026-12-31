@@ -79,6 +79,10 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Hyper-V: an in-place restore left the VM's old disk on the host, in full size and without a warning, when a backup of the
+  VM started while the restore wrote the disks. The old files are deleted once the backup has removed its checkpoint, and
+  the VM can be used meanwhile. Files a checkpoint taken during the restore still needs are named in a warning. A restore
+  started while a backup of the VM runs names that backup, and no longer asks to delete its checkpoint.
 - Hyper-V: an in-place restore of a clustered VM failed on a node that did not own the core cluster group, and its undo
   deleted the restored disk file the VM already pointed at, so the VM no longer started. The restore completes on every
   node now and updates the cluster's record of the VM. An in-place restore that fails while it replaces the disks, on a

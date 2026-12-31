@@ -1941,6 +1941,21 @@ class HyperVNode(Hypervisor):
         rows = self._run_vm_script(vm_name, "restore_adapters.ps1", {"adapters": adapters})
         return [dict(item) for item in rows]
 
+    def vm_checkpoints(self, vm_name: str) -> List[Dict[str, Any]]:
+        checkpoints = []
+        for row in self._run_vm_script(vm_name, "vm_checkpoints.ps1", {}):
+            files = row.get("files") or []
+            checkpoints.append(
+                {
+                    "id": str(row.get("id") or ""),
+                    "name": str(row.get("name") or ""),
+                    "recovery": bool(row.get("recovery")),
+                    "files": [str(path) for path in ([files] if isinstance(files, str) else files)],
+                    "files_known": bool(row.get("files_known")),
+                }
+            )
+        return checkpoints
+
     def replace_vm_disks(
         self, vm_name: str, disks: List[Dict[str, Any]], *, every_disk: bool = False
     ) -> List[Dict[str, Any]]:

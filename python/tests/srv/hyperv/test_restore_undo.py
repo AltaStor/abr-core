@@ -29,7 +29,7 @@ class FakeNode:
         return []
 
     def get_vm_disks(self, _vm_id):
-        return [{"current_datastore_path": path} for path in self.drives]
+        return [{"current_datastore_path": path, "chain_paths": [path]} for path in self.drives]
 
     def stop_disk_tool(self, node, paths):
         self.calls.append(("stop_disk_tool", node, list(paths)))
@@ -194,11 +194,21 @@ class PointBackTests(unittest.TestCase):
 
     def test_a_file_a_late_script_attached_again_is_not_removed(self) -> None:
         node = FakeNode()
-        with patch.object(node, "get_vm_disks", return_value=[{"current_datastore_path": NEW[1]}]):
+        with patch.object(node, "get_vm_disks", return_value=[{"current_datastore_path": f"{NEW[1]}_1.avhdx", "chain_paths": [f"{NEW[1]}_1.avhdx", NEW[1]]}]):
             problem = self._undo(node)
 
         self.assertEqual(node.calls[-1], ("remove_files", "HV-NODE-02", NEW[:1]))
         self.assertIn(f"The restored files {NEW[1]} are kept", problem)
+
+    def test_a_physical_disk_or_a_shared_set_beside_them_does_not_keep_the_files(self) -> None:
+        for path in ("Disk 2 1.00 TB Bus 0 Lun 1 Target 0", r"C:\ClusterStorage\Volume1\shared.vhds"):
+            node = FakeNode()
+            read = node.get_vm_disks
+            with self.subTest(path), patch.object(
+                node, "get_vm_disks", side_effect=lambda vm_id, read=read, path=path: [*read(vm_id), {"current_datastore_path": path, "chain_paths": []}]
+            ):
+                self.assertEqual(self._undo(node), "")
+                self.assertEqual(node.calls[-1], ("remove_files", "HV-NODE-02", NEW))
 
     def test_the_undo_tries_every_disk(self) -> None:
         node = FakeNode()
