@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 COLLECTION = "reference_points"
 HYPERV_KIND = "hyper-v"
+RECORD_FIELDS = ("inventory_id", "vm_id", "job_id", "reference_point_id", "point_id", "created_at")
 # The document that says the reference points of earlier versions were taken from the catalog's restore points.
 SEEDED_ID = "seeded-from-restore-points"
 
@@ -104,9 +105,11 @@ def point_reference_point(point: dict[str, Any]) -> str:
 
 
 def record_point(point: dict[str, Any]) -> bool:
-    """Records the reference point of a Hyper-V restore point of a backup job; whether it had one."""
+    """Records the reference point of a Hyper-V restore point of a backup job; whether it had one of this server."""
     reference = point_reference_point(point)
     if str(point.get("hypervisor_kind") or "") != HYPERV_KIND or point.get("copy_source") or not reference:
+        return False
+    if (point.get("recovered") or {}).get("by") == "import":
         return False
     record(
         str(point.get("inventory_id") or ""),
@@ -117,6 +120,20 @@ def record_point(point: dict[str, Any]) -> bool:
         str(point.get("created_at") or ""),
     )
     return True
+
+
+def add_to_export(catalog: dict[str, Any]) -> None:
+    catalog[COLLECTION] = {
+        str(document["id"]): {field: str(document.get(field) or "") for field in RECORD_FIELDS}
+        for document in recorded()
+    }
+
+
+def points_restored(catalog: dict[str, Any]) -> None:
+    for point in (catalog.get("backups") or {}).values():
+        record_point(point)
+    for document in (catalog.get(COLLECTION) or {}).values():
+        record(*(str(document.get(field) or "") for field in RECORD_FIELDS))
 
 
 def seed_from_catalog() -> int:
@@ -151,15 +168,29 @@ def _point_alive(point_id: str) -> bool:
     return isinstance(point, dict) and str(point.get("status") or "available") not in ("deleting", "deleted")
 
 
+def _restore_point_alive(document: dict[str, Any]) -> bool:
+    if _point_alive(str(document.get("point_id") or "")):
+        return True
+    wanted = _key(*(str(document.get(field) or "") for field in ("inventory_id", "vm_id", "reference_point_id")))
+    return any(
+        _key(str(point.get("inventory_id") or ""), str(point.get("vm_id") or ""), point_reference_point(point)) == wanted
+        and str(point.get("job_id") or "") == str(document.get("job_id") or "")
+        and not point.get("copy_source")
+        and _point_alive(str(point.get("id") or ""))
+        for point in catalog_records(BACKUPS)
+    )
+
+
 def unneeded(inventory_id: str | None = None, vm_id: str | None = None) -> dict[tuple[str, str], list[dict[str, Any]]]:
     """The recorded reference points that no job needs any more, by inventory and VM.
 
     A job needs the newest reference point it left on a VM while the job still exists, still protects the VM, and the
     restore point of that reference point is still in the catalog. Everything else the catalog records can go.
     """
+    records = recorded()
     jobs = {str(job.get("id") or ""): job for job in catalog_records(JOBS)}
     groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-    for document in recorded():
+    for document in records:
         inventory, vm = str(document.get("inventory_id") or ""), str(document.get("vm_id") or "")
         if (inventory_id and inventory != inventory_id) or (vm_id and vm.lower() != vm_id.lower()):
             continue
@@ -169,7 +200,7 @@ def unneeded(inventory_id: str | None = None, vm_id: str | None = None) -> dict[
         job = jobs.get(job_id)
         protects = isinstance(job, dict) and vm in _job_vm_ids(job)
         newest = max(documents, key=lambda document: str(document.get("created_at") or ""))
-        keep = newest if protects and _point_alive(str(newest.get("point_id") or "")) else None
+        keep = newest if protects and _restore_point_alive(newest) else None
         stale = [document for document in documents if document is not keep]
         if stale:
             found.setdefault((inventory, str(stale[0].get("vm_id") or vm)), []).extend(stale)
@@ -198,7 +229,7 @@ def sweep(inventory_id: str | None = None, vm_id: str | None = None) -> dict[str
             continue
         try:
             with build_hypervisor_plugin(hypervisor) as node:
-                node.remove_reference_points(vm, references)
+                found = node.remove_reference_points(vm, references)
         except HyperVVmGoneError as exc:
             logger.info("Forgot the reference point(s) %s of VM %s, which is gone: %s", ", ".join(references), vm, exc)
             for document in documents:
@@ -213,7 +244,8 @@ def sweep(inventory_id: str | None = None, vm_id: str | None = None) -> dict[str
             continue
         for document in documents:
             _forget(str(document["id"]))
-        report["removed"].extend((vm, reference) for reference in references)
+        for reference in references:
+            report["removed" if found.get(reference) else "forgotten"].append((vm, reference))
     return report
 
 
@@ -289,3 +321,5 @@ def install() -> None:
     """Acts on the catalog's events in this process: the server calls it when it starts."""
     catalog_events.on_point_registered(point_registered)
     catalog_events.on_protection_changed(request_sweep)
+    catalog_events.on_catalog_exported(add_to_export)
+    catalog_events.on_points_restored(points_restored)

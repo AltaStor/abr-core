@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, TASKS
@@ -38,13 +40,14 @@ def _point(point_id: str, reference: str, *, job: str = "job-1", vm: str = "vm-1
 class _Node:
     def __init__(self, error: Exception | None = None) -> None:
         self.error = error
+        self.gone: set[str] = set()
         self.calls: list[tuple[str, list[str]]] = []
 
     def remove_reference_points(self, vm_id, reference_point_ids):
         self.calls.append((vm_id, list(reference_point_ids)))
         if self.error:
             raise self.error
-        return {reference: True for reference in reference_point_ids}
+        return {reference: reference not in self.gone for reference in reference_point_ids}
 
 
 class _Catalogs(unittest.TestCase):
@@ -258,6 +261,100 @@ class RegistrationTests(_Catalogs):
         self._register(_point("p2", "rp-2"), {"operation": "synthetic_full", "hypervisor_kind": "hyper-v"})
 
         self.assertEqual((self.node.calls, self.left()), ([], ["rp-1"]))
+
+
+class ImportedCatalogTests(_Catalogs):
+    def setUp(self) -> None:
+        super().setUp()
+        reference_points.seed_from_catalog()
+
+    def _imported(self, *points: dict, records: dict | None = None) -> None:
+        catalog = {"backups": {point["id"]: point for point in points}}
+        if records is not None:
+            catalog["reference_points"] = records
+        BACKUPS.update(catalog["backups"])
+        reference_points.points_restored(catalog)
+
+    def test_the_first_backup_after_an_import_removes_the_reference_point_from_before_the_export(self) -> None:
+        self._imported(_point("p1", "rp-1"))
+        point = _point("p2", "rp-2")
+        BACKUPS["p2"] = point
+        task = {"id": "t", "result": {"operation": "backup", "hypervisor_kind": "hyper-v"}, "warnings": [], "logs": []}
+
+        reference_points.point_registered(task, point)
+
+        self.assertEqual(self.node.calls, [("vm-1", ["rp-1"])])
+        self.assertEqual(self.left(), ["rp-2"])
+
+    def test_the_newest_reference_point_of_a_job_is_kept_for_the_next_incremental(self) -> None:
+        self._imported(_point("p1", "rp-1"), _point("p2", "rp-2"))
+
+        reference_points.sweep()
+
+        self.assertEqual((self.node.calls, self.left()), ([("vm-1", ["rp-1"])], ["rp-2"]))
+
+    def test_an_export_carries_the_records_whose_restore_points_are_gone(self) -> None:
+        self.backed_up(_point("p1", "rp-1"), _point("p2", "rp-2"))
+        del BACKUPS["p1"]
+        exported: dict = {}
+        reference_points.add_to_export(exported)
+        self.assertEqual(len(exported["reference_points"]), 2)
+        reference_points._MEMORY.clear()
+
+        self._imported(BACKUPS["p2"], records=exported["reference_points"])
+
+        again: dict = {}
+        reference_points.add_to_export(again)
+        self.assertEqual(again, exported)
+
+    def test_an_export_holds_nothing_that_json_cannot_write(self) -> None:
+        self.backed_up(_point("p1", "rp-1"))
+        for document in reference_points._MEMORY.values():
+            document.update(updated_at=datetime.now(timezone.utc), created_at=datetime.now(timezone.utc))
+        exported: dict = {}
+
+        reference_points.add_to_export(exported)
+
+        self.assertEqual(json.loads(json.dumps(exported)), exported)
+
+    def test_a_reference_point_that_a_newer_synthetic_full_also_names_is_kept(self) -> None:
+        self._imported(_point("p1", "rp-1", created="2026-12-19T12:00:00+00:00"), _point("p2", "rp-1"))
+        reference_points.record("inv-1", "vm-1", "job-1", "rp-1", "p2", "2026-12-19T10:00:00+00:00")
+
+        for label, change, needed in (
+            ("the merged incremental is deleted", lambda: BACKUPS.pop("p2"), True),
+            ("the synthetic full is a copy", lambda: BACKUPS["p1"].update(copy_source={"point_id": "p2"}), False),
+        ):
+            with self.subTest(label):
+                change()
+                self.assertEqual(reference_points.unneeded() == {}, needed)
+
+    def test_records_imported_while_a_sweep_starts_are_not_taken_for_those_of_a_missing_job(self) -> None:
+        job = JOBS.pop("job-1")
+        read = reference_points.recorded
+
+        def import_then_read() -> list[dict]:
+            JOBS["job-1"] = job
+            self._imported(_point("p1", "rp-1"))
+            return read()
+
+        with patch.object(reference_points, "recorded", import_then_read):
+            self.assertEqual(reference_points.unneeded(), {})
+        self.assertEqual(self.left(), ["rp-1"])
+
+    def test_points_imported_from_another_server_are_not_recorded(self) -> None:
+        self._imported(_point("p1", "rp-1", recovered={"by": "import"}), _point("p2", "rp-2", recovered={"by": "rebuild"}))
+
+        self.assertEqual(self.left(), ["rp-2"])
+
+    def test_one_already_gone_is_forgotten_and_not_named_as_removed(self) -> None:
+        self._imported(_point("p1", "rp-1"), _point("p2", "rp-2"), _point("p3", "rp-3"))
+        self.node.gone = {"rp-1"}
+
+        report = reference_points.sweep()
+
+        self.assertEqual((report["removed"], report["forgotten"]), ([("vm-1", "rp-2")], [("vm-1", "rp-1")]))
+        self.assertEqual(self.left(), ["rp-3"])
 
 
 class StrandedTests(_Catalogs):

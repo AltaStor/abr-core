@@ -77,6 +77,7 @@ from python.srv.core.storage_tool import (
 )
 from python.srv.core.utils import utc_now
 from python.srv.services import (
+    catalog_events,
     catalog_folder,
     config_backup_copies,
     config_backups,
@@ -1757,6 +1758,8 @@ class Rebuild:
                 if task.get("id"):
                     persist_task(task)
             session_lock.request_lock_pass_for(point)
+        of_a_known_server = [item.point for item in registered if item.manifest is None or item.manifest.get("server_id")]
+        catalog_events.points_restored({"backups": {str(point["id"]): point for point in of_a_known_server}})
 
     def summary(self) -> str:
         registered = self.report["registered"]

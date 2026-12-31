@@ -289,19 +289,24 @@ server.
    be removed is a warning of the session (`reference_point_left`), and the
    next sweep tries again.
 
-The catalog records every reference point that a backup of this server left,
-by inventory, VM and job, apart from the restore points. A job needs only the
+The catalog records every reference point that a backup of this server left, by
+inventory, VM and job, apart from the restore points. A job needs only the
 newest reference point it left on a VM, while the job exists, still protects
 the VM, and the restore point of that reference point is in the catalog. The
 rest are removed after a backup of the VM, in the background after a job or a
 chain is deleted or a VM is taken out of a job, after a rescan of the
-inventory, and when the server starts. The first start of this version
-records the reference points that the existing restore points name, so those
-that earlier versions left go too. A reference point that another server or
-another product made is never touched, since the catalog does not name it.
-When every node of the inventory answers and none has the VM any more, its
-records are dropped, since its reference points went with it; while a node
-does not answer, they are kept for the next sweep.
+inventory, and when the server starts. The first start of this version records
+the reference points that the existing restore points name, so those that
+earlier versions left go too. A configuration export carries the records, and
+an import takes them over, also from an export of an earlier version, whose
+restore points name the reference points. `abr repo rebuild` records those of
+the sessions it adds. A reference point that another server or another product
+made is never touched, since the catalog does not name it; the same holds for a
+session taken over with `abr backup import`, and for one of 26.11 or earlier
+that a rebuild adds, which does not name its server. When every node of the
+inventory answers and none has the VM any more, its records are dropped, since
+its reference points went with it; while a node does not answer, they are kept
+for the next sweep.
 
 When the host loses its repository while a disk is written (an SMB share during
 a network outage, a file server failover or a Samba restart; an S3 storage that

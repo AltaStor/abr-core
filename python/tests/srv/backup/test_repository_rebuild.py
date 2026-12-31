@@ -25,6 +25,7 @@ from python.srv.core.mongo_db_wrapper import (
     TASKS,
 )
 from python.srv.services import (
+    catalog_events,
     catalog_folder,
     catalog_rebuild,
     config_backup_copies,
@@ -276,6 +277,19 @@ class RebuildFromManifestsTests(_Rebuild):
         dto = point_records.restore_point_to_dto(point)
         self.assertEqual((dto["session_id"], dto["server_id"]), ("t2", OWN_SERVER))
         self.assertEqual(dto["details"]["vm"]["uuid"], UUID_A)
+
+    def test_the_points_that_came_back_are_told_but_not_those_of_an_unnamed_server(self) -> None:
+        told: list[list[str]] = []
+        self.addCleanup(catalog_events.remove_handlers)
+        catalog_events.on_points_restored(lambda catalog: told.append(sorted(catalog["backups"])))
+        self.session(JOB_DAILY, "t1", "2026-12-01T01:00:00+00:00")
+        self.session(JOB_WEEKLY, "old", "2026-11-01T01:00:00+00:00", manifest_format=1)
+
+        self.rebuild(dry_run=True)
+        self.assertEqual(told, [])
+        self.rebuild()
+
+        self.assertEqual((told, len(BACKUPS)), ([["p-t1"]], 2))
 
     def test_a_second_run_registers_nothing_more(self) -> None:
         self.two_jobs()

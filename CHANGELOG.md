@@ -81,6 +81,9 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Hyper-V: after a configuration export was imported into a reinstalled server, the reference point of the last backup
+  before the export stayed on the VM for good, and so did that of a session `abr repo rebuild` had added. They are
+  removed now, like the others, after the next backup of the job. Exports of earlier versions work as well.
 - Hyper-V: the name of a VM's disk file grew by 24 characters with every in-place restore of a backup taken after the one
   before, until Windows refused the path. The mark of the restore before is replaced now.
 - Hyper-V: an in-place restore left the VM's old disk on the host, in full size and without a warning, when a backup of the
