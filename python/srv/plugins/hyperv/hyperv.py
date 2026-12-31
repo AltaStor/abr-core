@@ -374,9 +374,12 @@ def split_access_keys(command: List[str]) -> Tuple[List[str], List[Tuple[str, st
 
 
 def _stop_pipeline(shell: Any, node: str) -> None:
+    from pypsrp.exceptions import WinRMError
+
     try:
         shell.stop()
-    except CONNECTION_ERRORS as exc:
+    except (*CONNECTION_ERRORS, WinRMError) as exc:
+        # A host that is slow to end the tool answers with a WinRM timeout. It must not hide why the tool is stopped.
         logger.warning("Could not stop abr-vhdx-tool on %s: %s", node, exc)
 
 
@@ -1627,43 +1630,46 @@ class HyperVNode(Hypervisor):
             seen = 0
             lost_at: float | None = None
             heard_at = time.monotonic()
-            while shell.state == PSInvocationState.RUNNING:
-                if should_cancel is not None and should_cancel():
-                    _stop_pipeline(shell, node)
-                    self._end_tool(node, output.host_process)
-                    raise ProcessCancelled("cancellation requested")
-                if timeout and time.monotonic() - started > timeout:
-                    _stop_pipeline(shell, node)
-                    self._end_tool(node, output.host_process)
-                    raise HyperVError(f"abr-vhdx-tool on {node} did not finish within {int(timeout)}s")
-                if progress_timeout and lost_at is None and (idle := time.monotonic() - heard_at) > progress_timeout:
-                    _stop_pipeline(shell, node)
-                    self._end_tool(node, output.host_process)
-                    raise DiskToolStalledError(node, idle, output.percent)
-                try:
-                    shell.poll_invoke(timeout=2)
-                except CONNECTION_ERRORS as exc:
-                    if lost_at is None:
-                        lost_at = time.monotonic()
-                        _notice(on_notice, f"Lost the connection to {node} while abr-vhdx-tool runs there; trying again for up to {window} s")
-                    if time.monotonic() - lost_at >= window:
-                        raise self.connection_lost(
-                            client, f"the connection dropped while abr-vhdx-tool ran there and did not come back within {window} s", exc
-                        ) from exc
-                    pool.connection.transport.encryption = None
-                    time.sleep(RECONNECT_PAUSE_SECONDS)
-                    continue
-                if lost_at is not None:
-                    _notice(on_notice, f"The connection to {node} is back after {int(time.monotonic() - lost_at)} s; abr-vhdx-tool kept running")
-                    lost_at = None
-                    heard_at = time.monotonic()
-                if len(shell.output) > seen:
-                    heard_at = time.monotonic()
+            try:
+                while shell.state == PSInvocationState.RUNNING:
+                    if should_cancel is not None and should_cancel():
+                        raise ProcessCancelled("cancellation requested")
+                    if timeout and time.monotonic() - started > timeout:
+                        raise HyperVError(f"abr-vhdx-tool on {node} did not finish within {int(timeout)}s")
+                    if progress_timeout and lost_at is None and (idle := time.monotonic() - heard_at) > progress_timeout:
+                        raise DiskToolStalledError(node, idle, output.percent)
+                    try:
+                        shell.poll_invoke(timeout=2)
+                    except CONNECTION_ERRORS as exc:
+                        if lost_at is None:
+                            lost_at = time.monotonic()
+                            _notice(on_notice, f"Lost the connection to {node} while abr-vhdx-tool runs there; trying again for up to {window} s")
+                        if time.monotonic() - lost_at >= window:
+                            raise self.connection_lost(
+                                client, f"the connection dropped while abr-vhdx-tool ran there and did not come back within {window} s", exc
+                            ) from exc
+                        pool.connection.transport.encryption = None
+                        time.sleep(RECONNECT_PAUSE_SECONDS)
+                        continue
+                    if lost_at is not None:
+                        _notice(on_notice, f"The connection to {node} is back after {int(time.monotonic() - lost_at)} s; abr-vhdx-tool kept running")
+                        lost_at = None
+                        heard_at = time.monotonic()
+                    if len(shell.output) > seen:
+                        heard_at = time.monotonic()
+                    for item in shell.output[seen:]:
+                        output.feed(str(item))
+                    seen = len(shell.output)
                 for item in shell.output[seen:]:
                     output.feed(str(item))
-                seen = len(shell.output)
-            for item in shell.output[seen:]:
-                output.feed(str(item))
+            except HyperVUnreachableError:
+                raise
+            except BaseException:
+                # Also for a stop that the progress callback raises: the tool never goes on without its run.
+                if shell.state == PSInvocationState.RUNNING:
+                    _stop_pipeline(shell, node)
+                self._end_tool(node, output.host_process)
+                raise
             if shell.had_errors and output.exit_code is None:
                 messages = "; ".join(str(record).strip() for record in shell.streams.error)[:400]
                 raise HyperVError(f"abr-vhdx-tool could not be started on {node}: {messages}")

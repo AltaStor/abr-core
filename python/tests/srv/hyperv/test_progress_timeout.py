@@ -11,8 +11,10 @@ from unittest.mock import patch
 
 import requests
 from pypsrp.complex_objects import PSInvocationState
+from pypsrp.exceptions import WSManFaultError
 
 from python.srv.core.progress_limits import progress_timeout_seconds
+from python.srv.core.task_executor import TaskStopRequested
 from python.srv.plugins.hyperv import hyperv, hyperv_backup, hyperv_replica, hyperv_restore, vhdx_tool
 from python.srv.plugins.hyperv.hyperv import DiskToolStalledError, HyperVError, HyperVNode
 from python.tests.srv.hyperv.test_parallel_disks import _disk
@@ -32,6 +34,7 @@ class _Shell:
         self.output: list[str] = []
         self.had_errors = False
         self.stopped = False
+        self.stop_error: Exception | None = None
 
     def add_script(self, script) -> None:
         pass
@@ -53,11 +56,14 @@ class _Shell:
 
     def stop(self) -> None:
         self.stopped = True
+        if self.stop_error is not None:
+            raise self.stop_error
 
 
 class ProgressTimeoutTests(unittest.TestCase):
-    def _run(self, steps, **limits):
+    def _run(self, steps, *, stop_error=None, **limits):
         self.shell = _Shell(steps)
+        self.shell.stop_error = stop_error
         self.ended: list[int | None] = []
         node = HyperVNode.__new__(HyperVNode)
         transport = SimpleNamespace(server="hv.example.test", port=5985, ssl=False, encryption=object())
@@ -103,6 +109,25 @@ class ProgressTimeoutTests(unittest.TestCase):
             self._run([(100, None)] * 20)
 
         self.assertIn("made no progress for 1000 s, so it was stopped", str(caught.exception))
+
+    def test_a_host_that_answers_the_stop_too_late_does_not_hide_the_silent_tool(self) -> None:
+        late = WSManFaultError(2150858793, "HV-NODE-02", "the operation timed out", None, None, None)
+
+        with self.assertRaisesRegex(DiskToolStalledError, "made no progress for 1000 s with the disk 14% done"):
+            self._run([(10, ["ABR_TOOL_HOST=4711", "14%"]), *[(100, None)] * 20], stop_error=late, progress_timeout=LIMIT)
+
+        self.assertEqual(self.ended, [4711])
+
+    def test_a_stop_that_the_progress_report_raises_ends_the_tool_too(self) -> None:
+        def report(percent: int) -> None:
+            if percent == 20:
+                raise TaskStopRequested("Session stop requested")
+
+        with self.assertRaises(TaskStopRequested):
+            self._run([(1, ["ABR_TOOL_HOST=4711", "10%"]), (1, "20%"), (1, "30%"), (1, DONE)], on_progress=report)
+
+        self.assertTrue(self.shell.stopped)
+        self.assertEqual(self.ended, [4711])
 
     def test_the_time_without_a_connection_to_the_host_does_not_count(self) -> None:
         outage = [(400, LOST)] * 4
