@@ -38,6 +38,7 @@ from python.srv.core.mongo_db_wrapper import (
 
 from . import rbac
 from .api_errors import api_error
+from .engine import server_time
 
 LOGGER = logging.getLogger(__name__)
 
@@ -314,14 +315,29 @@ def record_server_start(
     )
 
 
+_HIGH, _LOW = rb"\\u[dD][89abAB][0-9a-fA-F]{2}", rb"\\u[dD][c-fC-F]"
+_LONE_SURROGATE = re.compile(rb"%b(?!%b)|(?<!%b)%b|\xed[\xa0-\xbf]" % (_HIGH, _LOW, _HIGH, _LOW))
+
+
+def may_hold_surrogates(raw: bytes) -> bool:
+    return bool(_LONE_SURROGATE.search(raw)) or rb"\\u" in raw or not json.detect_encoding(raw).startswith("utf-8")
+
+
 def _json_body(raw: bytes | None) -> dict[str, Any]:
     if not raw:
         return {}
     try:
         parsed = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
+        if may_hold_surrogates(raw):
+            parsed = json.loads(json.dumps(parsed, ensure_ascii=False).encode("utf-8", "replace"))
+    except (ValueError, RecursionError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _shown_name(name: str) -> str:
+    text = "".join(char if char.isprintable() else char.encode("unicode_escape").decode("ascii") for char in name[:MAX_TEXT_LENGTH])
+    return text if len(name) <= MAX_TEXT_LENGTH else f"{text}… ({len(name)} characters)"
 
 
 def record_request(
@@ -360,7 +376,7 @@ def record_request(
         user = response.get("user") if isinstance(response.get("user"), dict) else _user_named(name)
         context = AuditContext(
             function_id,
-            user=name or None,
+            user=_shown_name(name) or None,
             user_id=(user or {}).get("id"),
             role=(user or {}).get("role"),
             auth_session_id=auth_session_ref(response.get("token")),
@@ -436,18 +452,6 @@ def is_background_refresh(headers: Any) -> bool:
     return str(headers.get("x-abr-refresh") or "").strip().lower() in {"1", "true", "yes"}
 
 
-def _parse_bound(value: str | None, name: str) -> str | None:
-    if not value:
-        return None
-    try:
-        moment = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise api_error(422, "invalid_argument", f"{name} must be an ISO 8601 timestamp, got {value!r}.") from exc
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return timestamp(moment)
-
-
 def list_records(
     *,
     limit: int | None = None,
@@ -472,8 +476,8 @@ def list_records(
             raise api_error(422, "invalid_argument", f"result must be one of {', '.join(RESULTS)}.")
         query["result"] = result
     bounds = {
-        operator: bound
-        for operator, bound in (("$gte", _parse_bound(since, "since")), ("$lte", _parse_bound(until, "until")))
+        operator: timestamp(bound)
+        for operator, bound in (("$gte", server_time.time_bound(since, "since")), ("$lte", server_time.time_bound(until, "until")))
         if bound
     }
     if bounds:

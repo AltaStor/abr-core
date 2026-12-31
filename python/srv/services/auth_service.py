@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import threading
+import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -81,7 +82,7 @@ def web_session_lifetime_seconds() -> int:
 
 
 def _derive(raw_password: str, salt: bytes, iterations: int) -> bytes:
-    return hashlib.pbkdf2_hmac("sha256", raw_password.encode("utf-8"), salt, iterations)
+    return hashlib.pbkdf2_hmac("sha256", raw_password.encode("utf-8", "surrogatepass"), salt, iterations)
 
 
 def hash_password(raw_password: str) -> str:
@@ -93,7 +94,7 @@ def hash_password(raw_password: str) -> str:
 
 
 def _legacy_hash(name: str, raw_password: str) -> str:
-    return hashlib.sha256(f"{name},{raw_password}".encode()).hexdigest()
+    return hashlib.sha256(f"{name},{raw_password}".encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _derived_parts(stored: str) -> tuple[int, bytes, bytes] | None:
@@ -227,6 +228,10 @@ def _refuse_losing_the_last_administrator(user: dict[str, Any], change: str) -> 
         )
 
 
+def _is_unicode(text: str) -> bool:
+    return not any(unicodedata.category(character) == "Cs" for character in text)
+
+
 def password_problem(name: str, password: Any) -> str | None:
     if not isinstance(password, str) or len(password) < MIN_PASSWORD_LENGTH:
         return f"Password must be at least {MIN_PASSWORD_LENGTH} characters."
@@ -234,6 +239,8 @@ def password_problem(name: str, password: Any) -> str | None:
         return f"Password must be at most {MAX_PASSWORD_LENGTH} characters."
     if not password.strip():
         return "Password cannot be only spaces."
+    if not _is_unicode(password):
+        return "Password must be valid Unicode text."
     if password.strip().lower() == name.strip().lower():
         return "Password cannot be the user name."
     return None

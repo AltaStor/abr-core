@@ -156,7 +156,7 @@ def _cleaned_recovery_code(code: Any) -> str:
 
 
 def recovery_digest(user_id: str, code: Any) -> str:
-    return hashlib.sha256(f"{user_id}:{_cleaned_recovery_code(code)}".encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"{user_id}:{_cleaned_recovery_code(code)}".encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def new_recovery_codes(user_id: str) -> tuple[list[str], list[str]]:

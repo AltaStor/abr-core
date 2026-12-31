@@ -6,6 +6,7 @@ from __future__ import annotations
 from fastapi import Query
 
 from python.srv.services import audit_service
+from python.srv.services.engine import constants
 
 from ._routing import build_router, register
 from .schemas import AuditList
@@ -20,7 +21,7 @@ def list_audit_records(
         le=audit_service.LIST_LIMIT_MAX,
         description=f"Page size, 1 to {audit_service.LIST_LIMIT_MAX} ({audit_service.LIST_LIMIT_DEFAULT} when omitted)",
     ),
-    offset: int = Query(default=0, ge=0, description="How many of the newest matching records to skip"),
+    offset: int = Query(default=0, ge=0, le=constants.PAGE_POSITION_MAX, description="How many of the newest matching records to skip"),
     user: str | None = Query(default=None, description="Only records of this user name"),
     function: str | None = Query(
         default=None, description="A function ID, or an area with a trailing dot (job.) for all of its functions"

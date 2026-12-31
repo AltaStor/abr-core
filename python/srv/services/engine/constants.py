@@ -65,6 +65,7 @@ SESSION_STATES = (
 # list every few seconds, so the endpoint refuses to serve an unbounded slice
 # above this -- callers walk the rest with `offset`.
 SESSION_PAGE_LIMIT_MAX = 500
+PAGE_POSITION_MAX = 2**31 - 1
 # Page size assumed for a `page=`-style request that names no `per_page`.
 SESSION_PAGE_DEFAULT = 100
 

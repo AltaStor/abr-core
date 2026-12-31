@@ -90,6 +90,11 @@ All notable changes to this project are documented in this file.
   node now and updates the cluster's record of the VM. An in-place restore that fails while it replaces the disks, on a
   cluster or on one host, puts the VM back on all the disks it had. When the host refuses even that, the restored files
   the VM uses are kept and the session names the original disks.
+- A request the server could not read was answered with 500 and wrote a traceback of 8 to 18 KB to the server's log, also
+  without a sign-in: a file name with a zero byte or of 300 characters, JSON nested too deep, text or a password that is
+  not valid Unicode. Whoever reached the server could push the log's history out. Such requests get 4xx and at most a line
+  in the log now, and a sign-in with such a password counts against the limits. The name of a refused sign-in is recorded
+  as one short line. An offset or a time no database can take is refused as well.
 - A repository could be removed, or given another folder or S3 bucket, while a backup session still wrote into it or waited to, once
   the job was moved to another repository. The session completed, its restore point was recorded in the job's new
   repository without data, and sessions that still waited wrote their backups to the server's own disk. These changes are
