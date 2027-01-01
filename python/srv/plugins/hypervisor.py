@@ -169,3 +169,11 @@ class Hypervisor(ABC):
     ) -> dict[str, Any]:
         """Run a hypervisor-specific restore task."""
         pass
+
+    def restore_converted(
+        self,
+        task: dict[str, Any],
+        progress_callback: ProgressCallback = None,
+    ) -> dict[str, Any]:
+        """Restore a VM of another platform: build it from its description, write its disks and adapt its guest."""
+        raise self._unsupported("restore_converted")

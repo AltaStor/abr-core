@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import argparse
 import re
+import sys
 from typing import Any
 
 from ..compact_help_formatter import CompactHelpFormatter
-from ..exit_codes import INVALID_STATE
+from ..errors import CliStructuredError
+from ..exit_codes import INVALID_STATE, INVALID_USAGE
+from ..models.conversion_report import report_lines
 from ..models.views import human_size
 from ..parsing.secret_arguments import ENCRYPTION_KEY_ENV_VAR, add_secret_argument
 from ..progress_watch import session_watch_succeeded, watch_session
@@ -62,11 +65,20 @@ class RestoreCommands:
                 "--datastore-map and --network-map take.\n\n"
                 "Examples:\n"
                 "  abr restore context --restore-point <point-id>\n"
-                "  abr restore context --restore-point <point-id> --output json"
+                "  abr restore context --restore-point <point-id> --output json\n"
+                '  abr restore context --restore-point <point-id> --target-inventory "pve-cluster"'
             ),
             formatter_class=CompactHelpFormatter,
         )
         context.add_argument("--restore-point", dest="restore_point", required=True, help="Restore point ID")
+        context.add_argument(
+            "--target-inventory",
+            help=(
+                "Only the targets of this inventory, by name. One of another platform shows where the VM can go with "
+                "restore start --convert, and which disk controllers and adapter models it can have there"
+            ),
+        )
+        context.add_argument("--target-inventory-id", help="The same by inventory ID")
         context.set_defaults(handler=self.context)
 
         start = commands.add_parser(
@@ -74,7 +86,8 @@ class RestoreCommands:
             help="Start restore.",
             description=(
                 "Start a full VM restore from a restore point.\n\n"
-                "A restore point goes back to the platform it came from. For Hyper-V, --datastore and\n"
+                "A restore point goes back to the platform it came from, or with --convert to another one.\n"
+                "For Hyper-V, --datastore and\n"
                 "--datastore-map name a volume or Cluster Shared Volume of the target host (D:,\n"
                 "C:\\ClusterStorage\\Volume1) and --network-map maps the source adapters' virtual switches\n"
                 "to switches on the target host; the VM's files go under <volume>\\Hyper-V\\<new name>, its\n"
@@ -85,13 +98,20 @@ class RestoreCommands:
                 "that hold VM disks there, and --network-map maps bridges; a new VM gets the next free VMID\n"
                 "and new MAC addresses. An in-place Proxmox VE restore turns the VM off and restores over\n"
                 "it; PVE removes its disks before it writes the restored ones.\n\n"
+                "With --convert the VM is made new on another platform and its guest is changed to run there.\n"
+                "The command first shows a report: what rules the restore out, what to know before it and what\n"
+                "the new VM does not get. --dry-run ends there. Otherwise it asks before it starts a restore\n"
+                "with warnings, and --yes accepts them. This version checks and reports such restores, but\n"
+                "cannot run them on VMware, Hyper-V or Proxmox VE yet.\n\n"
                 "Examples:\n"
                 '  abr restore start --restore-point <point-id> --new-name "sql-01-restored"\n'
                 '  abr restore start --backup <backup-id> --vm "sql-01" --target-inventory "vCenter-Prod" '
                 '--datastore "datastore1" --power-on\n'
                 '  abr restore start --restore-point <point-id> --new-name "web-01-copy" --target-inventory "hv-cluster" '
                 '--target-host "HV-NODE-2" --datastore "D:" --network-map "External=Isolated" --wait\n'
-                "  abr restore start --restore-point <point-id> --in-place --force"
+                "  abr restore start --restore-point <point-id> --in-place --force\n"
+                '  abr restore start --restore-point <point-id> --convert --new-name "web-01" --target-inventory "pve-cluster" '
+                '--target-host "pve-1" --datastore "local-lvm" --network-map "VM Network=vmbr0" --dry-run'
             ),
             formatter_class=CompactHelpFormatter,
         )
@@ -131,15 +151,24 @@ class RestoreCommands:
         start.add_argument("--repo", help="Repository that must hold the restore point, by name; a check only, never needed")
         start.add_argument("--repo-id", help="Repository that must hold the restore point, by ID; a check only, never needed")
         start.add_argument("--power-on", action="store_true", help="Power on after restore")
-        start.add_argument(
+        addresses = start.add_mutually_exclusive_group()
+        addresses.add_argument(
             "--preserve-mac",
             dest="preserve_mac",
             action="store_true",
             help=(
                 "Give the restored VM's adapters the MAC addresses the restore point records (VMware and Hyper-V "
-                "restore points that record them). Off by default: the source VM may still be on the same network"
+                "restore points that record them, and Proxmox VE ones with --convert). Off by default: the source VM may "
+                "still be on the same network"
             ),
         )
+        addresses.add_argument(
+            "--new-mac",
+            dest="new_mac",
+            action="store_true",
+            help="Give the restored VM's adapters new MAC addresses, also where the server's default for --convert keeps them",
+        )
+        self._add_conversion_options(start)
         start.add_argument(
             "--disk-provisioning",
             dest="disk_provisioning",
@@ -228,6 +257,39 @@ class RestoreCommands:
         start.set_defaults(handler=self.start)
 
         RestoreFileCommands().register(commands)
+
+    @staticmethod
+    def _add_conversion_options(start: argparse.ArgumentParser) -> None:
+        group = start.add_argument_group("restore to another platform")
+        group.add_argument(
+            "--convert",
+            nargs="?",
+            const="adapt",
+            choices=("adapt", "disk-only"),
+            help=(
+                "Restore the VM as a new one on another platform. adapt, the default, changes the guest to run there; "
+                "disk-only writes the disks as they are. Needs restore.cross_platform as well"
+            ),
+        )
+        group.add_argument(
+            "--guest-network",
+            choices=("keep", "dhcp"),
+            help=(
+                "keep sets the guest's static addresses again on the new adapters, dhcp makes it ask a DHCP server. "
+                "Without it the server's default counts"
+            ),
+        )
+        group.add_argument("--keep-old-tools", action="store_true", help="Leave the source platform's tools in the guest")
+        group.add_argument("--no-new-tools", action="store_true", help="Do not install the target platform's tools or agent")
+        group.add_argument(
+            "--wait-first-boot",
+            action="store_true",
+            help="End the session only when the guest has started. Needs --power-on",
+        )
+        group.add_argument("--disk-controller", help="Model of the disk controller, as restore context --target-inventory lists it")
+        group.add_argument("--adapter-model", help="Model of the network adapters, as restore context --target-inventory lists it")
+        group.add_argument("--dry-run", action="store_true", help="Show the report and start nothing")
+        group.add_argument("--yes", action="store_true", help="Accept the warnings of the report without asking")
 
     @staticmethod
     def _point_columns(items: Any = None) -> list[tuple[str, str]]:
@@ -419,22 +481,96 @@ class RestoreCommands:
 
     def context(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
-        payload = deps.context.api_client.get(
-            "api/v1/restore/context", params={"restore_point_id": args.restore_point}
-        )
+        params = {"restore_point_id": args.restore_point}
+        target = self._target_inventory_id(deps, args)
+        if target:
+            params["target_inventory_id"] = target
+        payload = deps.context.api_client.get("api/v1/restore/context", params=params)
         if str(getattr(args, "output", "table")) == "table":
             deps.context.print_output({"items": self._mappable_rows(payload)}, self._context_columns())
             targets = self._target_rows(payload)
             if targets:
                 print()
                 deps.context.print_output({"items": targets}, self._target_columns())
+            self._print_conversion(payload)
         else:
             deps.context.print_output(payload)
         return 0
 
+    @staticmethod
+    def _target_inventory_id(deps: CommandDependencies, args: argparse.Namespace) -> str | None:
+        name, record_id = getattr(args, "target_inventory", None), getattr(args, "target_inventory_id", None)
+        if name and record_id:
+            raise ValueError("Use only one of --target-inventory or --target-inventory-id")
+        if not name:
+            return record_id
+        items = deps.context.api_client.get("api/v1/inventories").get("items") or []
+        found = [item for item in items if str(item.get("name") or "").lower() == name.strip().lower()]
+        if not found:
+            raise ValueError(f"No inventory is named {name!r}")
+        return str(found[0]["id"])
+
+    @staticmethod
+    def _print_conversion(payload: dict[str, Any]) -> None:
+        conversion = payload.get("conversion")
+        if not conversion:
+            others = (payload.get("targets") or {}).get("other_platform_inventories") or []
+            if others:
+                names = ", ".join(f"{item.get('name')} ({item.get('type')})" for item in others)
+                print(f"\nOn another platform, with restore start --convert: {names}")
+            return
+        print(f"\nRestore from {conversion['source_platform']} to {conversion['target_platform']}, with restore start --convert")
+        for key, title in (("disk_controllers", "--disk-controller"), ("adapter_models", "--adapter-model")):
+            print(f"  {title}: {', '.join(item['id'] for item in conversion.get(key) or []) or '-'}")
+        problem = (payload.get("capabilities") or {}).get("preserve_mac_unavailable_reason")
+        print(f"  --preserve-mac: {problem or 'possible'}")
+        for item in conversion.get("refusals") or []:
+            print(f"  Refused: {item['text']}")
+
+    @staticmethod
+    def _show_report(deps: CommandDependencies, args: argparse.Namespace, payload: dict[str, Any]) -> int:
+        report = deps.context.api_client.post("api/v1/restore/preflight", json=payload)
+        if str(getattr(args, "output", "table")) == "table":
+            print("\n".join(report_lines(report)))
+        else:
+            deps.context.print_output(report)
+        return 0 if report.get("allowed") else INVALID_STATE
+
+    @staticmethod
+    def _confirm_conversion(deps: CommandDependencies, payload: dict[str, Any]) -> None:
+        report = deps.context.api_client.post("api/v1/restore/preflight", json=payload)
+        # The report goes beside the output, which holds the started session.
+        print("\n".join(report_lines(report)), file=sys.stderr)
+        if not report.get("allowed"):
+            reasons = "; ".join(item["text"] for item in report.get("refusals") or [])
+            raise CliStructuredError(
+                code="conversion_refused", message=f"The restore is refused: {reasons}", exit_code=INVALID_STATE
+            )
+        if not report.get("needs_confirmation"):
+            return
+        if not sys.stdin.isatty():
+            raise CliStructuredError(
+                code="confirmation_required",
+                message="The report has warnings, and there is no terminal to ask in: add --yes to accept them",
+                exit_code=INVALID_USAGE,
+            )
+        try:
+            print("\nStart the restore with these warnings? [y/N] ", end="", file=sys.stderr, flush=True)
+            answer = input()
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            raise CliStructuredError(code="cancelled", message="Nothing was restored", exit_code=INVALID_USAGE)
+
     def start(self, args: argparse.Namespace) -> int:
         deps = CommandDependencies(args)
         payload = deps.restore.build_start_payload(args)
+        if "conversion" in payload:
+            if getattr(args, "dry_run", False):
+                return self._show_report(deps, args, payload)
+            if not getattr(args, "yes", False):
+                self._confirm_conversion(deps, payload)
+            payload["conversion"]["accept_warnings"] = True
         result = deps.context.api_client.post("api/v1/restore/start", json=payload)
         session_id = result.get("restore_session_id") if isinstance(result, dict) else None
         if getattr(args, "wait", False) and session_id:

@@ -154,6 +154,11 @@ FUNCTIONS: tuple[Function, ...] = (
     _f("restore.view", "List restore points and restore placement options", READ),
     _f("restore.start", "Restore a VM", OPERATE, starts_session=True),
     _f(
+        "restore.cross_platform",
+        "Restore a VM to another platform, which changes its guest to run there, and check such a restore first",
+        OPERATE,
+    ),
+    _f(
         "restore.files_browse",
         "Open a restore point's file systems, browse and search them, and close the session",
         READ,
@@ -270,6 +275,7 @@ _GRANTS: Mapping[str, frozenset[str]] = MappingProxyType({
         "backup.undelete",
         "restore.view",
         "restore.start",
+        "restore.cross_platform",
         *_FILE_RESTORE,
     )),
     BACKUP_OPERATOR: frozenset((
@@ -300,6 +306,7 @@ _GRANTS: Mapping[str, frozenset[str]] = MappingProxyType({
         "backup.verify",
         "restore.view",
         "restore.start",
+        "restore.cross_platform",
         *_FILE_RESTORE,
     )),
     AUDITOR: frozenset((

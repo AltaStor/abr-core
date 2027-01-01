@@ -99,3 +99,18 @@ class MockHypervisor(Hypervisor):
         progress_callback: ProgressCallback = None,
     ) -> dict[str, Any]:
         return self._emulator.restore(task, progress_callback=progress_callback)
+
+    def restore_converted(
+        self,
+        task: dict[str, Any],
+        progress_callback: ProgressCallback = None,
+    ) -> dict[str, Any]:
+        from ..services.engine import conversion_stages
+
+        stages = conversion_stages.Stages(task, progress_callback)
+        with stages.run(conversion_stages.RESTORE):
+            result = self._emulator.restore(task, progress_callback=progress_callback)
+        for name in stages.names[1:]:
+            with stages.run(name):
+                pass
+        return result

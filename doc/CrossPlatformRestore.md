@@ -1,0 +1,101 @@
+# Restore to another platform
+
+A restore point of a vSphere, Hyper-V or Proxmox VE VM can be restored as a new VM on one of the other two platforms.
+The new VM gets hardware of its platform, and its guest is changed so that it starts and has its network there.
+
+**What works in this version.** The server checks such a restore and reports what it would do. It does not run one on
+vSphere, Hyper-V or Proxmox VE yet: each of them answers with the refusal `target_not_ready`. Nothing is written.
+
+## What is restored
+
+- Always a new VM. In-place restores and replication stay on their platform.
+- The firmware stays as it was, BIOS or EFI, since the guest's boot loader needs it.
+- CPU, memory, disks and network adapters, in the order of the source VM. Disks of the firmware and the TPM of a
+  Proxmox VE VM are not copied: the target makes new ones.
+- The report names what the new VM does not get, such as the CD in its drive.
+
+## Choices
+
+| Choice | `abr restore start` | `conversion` in the API | Without it |
+|---|---|---|---|
+| Change the guest, or write the disks as they are | `--convert [adapt\|disk-only]` | `mode`: `adapt`, `disk_only` | `adapt` |
+| The guest's network: its static addresses, or DHCP | `--guest-network keep\|dhcp` | `network`: `keep`, `dhcp` | the server's setting |
+| MAC addresses: new, or the recorded ones | `--new-mac`, `--preserve-mac` | `preserve_mac_addresses`, beside `conversion` | the server's setting |
+| Leave the tools of the source platform in the guest | `--keep-old-tools` | `remove_tools: false` | they are removed |
+| Do not install the tools or agent of the target | `--no-new-tools` | `install_tools: false` | they are installed |
+| Wait until the guest has started | `--wait-first-boot`, with `--power-on` | `wait_for_first_boot: true` | the session ends before |
+| Model of the disk controller | `--disk-controller` | `disk_controller` | the first one below |
+| Model of the network adapters | `--adapter-model` | `adapter_model` | the first one below |
+
+`disk-only` changes nothing in the guest and takes none of the choices for it. Use it for a guest that cannot be
+changed, and make it start by hand.
+
+| Target | Disk controllers | Network adapters |
+|---|---|---|
+| vSphere | `pvscsi` for Linux, otherwise `lsi-sas`; `nvme` | `vmxnet3`, `e1000e` |
+| Hyper-V | `scsi`; a BIOS guest starts from an IDE disk | `synthetic`; `legacy` for BIOS guests |
+| Proxmox VE | `virtio-scsi`, `sata` | `virtio`, `e1000e` |
+
+Two settings in `/etc/altastor-backup/server.conf` decide where the user does not:
+
+| Setting | Shipped as | Values |
+|---|---|---|
+| `ALTASTOR_CROSS_RESTORE_NETWORK` | `keep` | `keep`, `dhcp` |
+| `ALTASTOR_CROSS_RESTORE_MAC_ADDRESSES` | `new` | `new`, `keep`; new ones where the target cannot keep them |
+
+Networks and datastores are chosen as for any restore, with `--network-map`, `--nic-network`, `--datastore-map` and
+`--disk-datastore`. A network of the source platform is none of the target: every source network needs a mapping, and
+the request is refused with the names of those without one.
+
+## The report
+
+The report comes before the restore and has three lists. Each item has a `code` for programs and a `text`.
+
+- **Refusals** stop the restore before anything is written: a disk larger than the target takes, sectors of 4096 bytes
+  on vSphere and Proxmox VE, more disks or adapters than the target takes, a kept MAC address the target does not
+  take, a boot disk that is not in the restore point, a shielded VM. Where only the change of the guest is ruled out,
+  the report says that the disks can be restored alone.
+- **Warnings** have to be confirmed: static or MAC addresses that conflict while the source VM runs on the same
+  network, the activation of Windows, a new and empty TPM, a VLAN that on vSphere belongs to the port group.
+- **Not carried over** is what the source VM has and the new one does not get. It has to be confirmed too.
+
+The report reads what the restore point records, not its disks. It therefore does not know yet the exact version of the
+guest, BitLocker, LUKS or a hibernated Windows; `guest.inspected` is `false`.
+
+VMware does not record the VLAN of a port group in the VM, so a restore point of a vSphere VM does not hold it. Map
+such an adapter to a network that has the VLAN already.
+
+## With the CLI
+
+```
+abr restore context --restore-point <id> --target-inventory pve-lab
+
+abr restore start --restore-point <id> --convert --new-name web-01 --target-inventory pve-lab \
+    --target-host pve-1 --datastore local-lvm --network-map "VM Network=vmbr0" --dry-run
+```
+
+`restore context` lists the hosts, datastores and networks of the target inventory and the models it offers. Without
+`--target-inventory` it names the inventories of other platforms. `--dry-run` shows the report and ends, with exit code
+0 when the restore is possible. Without it the command shows the report and asks before it starts a restore with
+warnings; `--yes` accepts them without asking, which a script needs.
+
+## With the API
+
+| Request | Answer |
+|---|---|
+| `GET /api/v1/restore/context?restore_point_id=…&target_inventory_id=…` | The targets of that inventory, and in `conversion` the choices and what rules the restore out already |
+| `POST /api/v1/restore/preflight` | The report. Takes the body of a start and starts nothing |
+| `POST /api/v1/restore/start` with `conversion` | The session |
+
+A start answers `409 conversion_refused` when the report has refusals, and `409 conversion_not_confirmed` when it has
+warnings or something is not carried over and `conversion.accept_warnings` is not `true`. Both hold the report in
+`error.details.report`. Choices that contradict each other answer `422 invalid_conversion`.
+
+The session has the choices in `conversion`, with what was accepted and its `stages`: `restore`, `adapt` and
+`first_boot`, each `pending`, `running`, `done`, `failed` or `stopped`.
+
+## Rights and audit
+
+The report and the restore need `restore.cross_platform`, and the restore `restore.start` as well. The Administrator,
+Backup Administrator and Restore Operator have both. A custom role made before this version has to be given the new
+right. The audit log records each report and each start, a start with its platforms and choices.

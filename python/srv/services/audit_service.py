@@ -153,7 +153,7 @@ def _target_from_body(
     function_id: str, body: dict[str, Any], answer: Callable[[], dict[str, Any]]
 ) -> dict[str, Any] | None:
     area, _, action = function_id.partition(".")
-    if function_id == "restore.start":
+    if function_id in ("restore.start", "restore.cross_platform"):
         point = body.get("restore_point_id") or body.get("point_id") or body.get("backup_id") or body.get("backup")
         name = body.get("target_vm_name") or body.get("name")
         return {"type": "restore_point", "id": str(point) if point else None, "name": str(name) if name else None}

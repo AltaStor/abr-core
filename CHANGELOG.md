@@ -20,6 +20,14 @@ All notable changes to this project are documented in this file.
   DHCP, gateways and DNS servers. When the guest reports nothing, it records why. On vSphere it also records the VM's
   notes and whether vSphere HA protects it, on Proxmox VE whether the HA manager looks after it. This prepares restores
   to another hypervisor; the restores of this version do not use it, and a guest that does not answer fails no backup.
+- A restore to another platform can be checked before it exists: `abr restore start --convert --dry-run` and
+  `POST /api/v1/restore/preflight` report what a vSphere, Hyper-V or Proxmox VE VM would become on another of these
+  platforms, what rules that out, what to know before it and what the new VM does not get. `abr restore context
+  --target-inventory` lists the models it can choose. The choices are in the API and the CLI: the guest's static
+  addresses or DHCP, new or kept MAC addresses (of Proxmox VE restore points too), the tools, and the disks alone. New
+  settings `ALTASTOR_CROSS_RESTORE_NETWORK` and `ALTASTOR_CROSS_RESTORE_MAC_ADDRESSES`, and the new right
+  `restore.cross_platform` for the roles that restore VMs; a custom role has to be given it. This version does not run
+  such a restore on any of the three platforms yet. See `doc/CrossPlatformRestore.md`.
 
 ### Changed
 

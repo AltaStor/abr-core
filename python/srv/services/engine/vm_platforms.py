@@ -43,9 +43,20 @@ def _capacity_bytes_from_disk_entry(disk: dict[str, Any]) -> int | None:
     return None
 
 
+def platform_of_kind(hypervisor_kind: Any) -> str | None:
+    return _POINT_KIND_TO_INVENTORY_TYPE.get(str(hypervisor_kind or "").strip().lower())
+
+
+def label(platform: str) -> str:
+    return _PLATFORM_LABELS.get(platform, platform)
+
+
+def inventory_platform(inventory: dict[str, Any]) -> str:
+    return inventory_type_from_record(inventory)
+
+
 def _point_inventory_type(point: dict[str, Any]) -> str | None:
-    kind = str(point.get("hypervisor_kind") or "").strip().lower()
-    return _POINT_KIND_TO_INVENTORY_TYPE.get(kind)
+    return platform_of_kind(point.get("hypervisor_kind"))
 
 
 def _point_platform_label(point: dict[str, Any]) -> str:
@@ -57,10 +68,9 @@ def _inventory_platform_label(inventory: dict[str, Any]) -> str:
 
 
 def _restore_target_kind_matches(point: dict[str, Any], inventory: dict[str, Any]) -> bool:
-    """A restore point goes back to the platform it came from: nothing here
-    converts a VM between hypervisors. Points of unknown origin (imported,
-    mock) keep the old behaviour and may go anywhere except Hyper-V, whose
-    restore needs a Hyper-V manifest."""
+    """Whether the inventory is of the platform the restore point came from. Another one needs a conversion of the VM.
+    Points of unknown origin (imported, mock) keep the old behaviour and may go anywhere except Hyper-V, whose restore
+    needs a Hyper-V manifest."""
     expected = _point_inventory_type(point)
     actual = inventory_type_from_record(inventory)
     if expected:

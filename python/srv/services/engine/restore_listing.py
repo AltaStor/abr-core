@@ -10,6 +10,7 @@ from python.srv.services.api_errors import api_error
 from python.srv.services.engine import (
     backup_tree,
     common,
+    cross_restore,
     inventory_records,
     point_records,
     restore_request,
@@ -43,12 +44,8 @@ def list_restore_points(
     return [point_records.restore_point_to_dto(point) for point in points]
 
 
-def get_restore_context(restore_point_id: str) -> dict[str, Any]:
-    point = point_records._resolve_restore_source_point({"point_id": restore_point_id})
-    manifest = restore_targets._load_restore_manifest_record(point)
-    source_vm = restore_targets._build_restore_source_vm(point, manifest)
-    inventories = [item for item in inventory_records.list_inventory_records() if vm_platforms._restore_target_kind_matches(point, item)]
-    target_inventories = [
+def _inventory_choices(inventories: list[dict[str, Any]]) -> list[dict[str, str]]:
+    return [
         {
             "id": str(item.get("id") or ""),
             "name": str(item.get("name") or ""),
@@ -59,6 +56,26 @@ def get_restore_context(restore_point_id: str) -> dict[str, Any]:
         for item in inventories
         if str(item.get("id") or "").strip()
     ]
+
+
+def get_restore_context(restore_point_id: str, target_inventory_id: str | None = None) -> dict[str, Any]:
+    """What a restore of the point can choose from: every inventory of its platform, or the one given, which can be
+    of another platform and then comes with the choices for the conversion."""
+    point = point_records._resolve_restore_source_point({"point_id": restore_point_id})
+    manifest = restore_targets._load_restore_manifest_record(point)
+    source_vm = restore_targets._build_restore_source_vm(point, manifest)
+    every_inventory = inventory_records.list_inventory_records()
+    same_platform = [item for item in every_inventory if vm_platforms._restore_target_kind_matches(point, item)]
+    other_platforms = [item for item in every_inventory if item not in same_platform]
+    inventories = same_platform
+    conversion = None
+    if target_inventory_id:
+        target = inventory_records.resolve_inventory(record_id=target_inventory_id, id_option="target_inventory_id")
+        inventories = [target]
+        if not vm_platforms._restore_target_kind_matches(point, target):
+            conversion = cross_restore.context(manifest, vm_platforms.inventory_platform(target))
+            source_vm = {**source_vm, "disks": cross_restore.own_disks(manifest, source_vm["disks"])}
+    target_inventories = _inventory_choices(inventories)
 
     source_network_names = [str(item.get("source_network") or "").strip() for item in source_vm.get("nics", []) if str(item.get("source_network") or "").strip()]
     hosts = []
@@ -144,8 +161,15 @@ def get_restore_context(restore_point_id: str) -> dict[str, Any]:
     # verified replacement at its original host/datastore, then retire the
     # original and rename the replacement into place) — it only makes sense
     # when that original placement is actually known.
-    supports_in_place_restore = bool(source_vm.get("original_host")) and bool(source_vm.get("original_datastore"))
-    preserve_mac_problem = restore_targets._preserve_mac_problem(point, manifest)
+    supports_in_place_restore = (
+        conversion is None and bool(source_vm.get("original_host")) and bool(source_vm.get("original_datastore"))
+    )
+    preserve_mac_problem = (
+        restore_targets._preserve_mac_problem(point, manifest)
+        if conversion is None
+        else conversion.pop("preserve_mac_problem")
+    )
+    preserve_mac_default = conversion.pop("preserve_mac_addresses") if conversion is not None else False
 
     return {
         "restore_point": {
@@ -173,7 +197,9 @@ def get_restore_context(restore_point_id: str) -> dict[str, Any]:
             "folders": [],
             "resource_pools": [],
             "existing_vms": existing_vms,
+            "other_platform_inventories": _inventory_choices(other_platforms),
         },
+        "conversion": conversion,
         "defaults": {
             "restore_mode": "new_vm",
             "target_inventory_id": default_inventory_id,
@@ -181,7 +207,7 @@ def get_restore_context(restore_point_id: str) -> dict[str, Any]:
             "target_datastore_id": default_datastore_id,
             "target_vm_name": restore_targets._default_target_vm_name(default_inventory_id, str(source_vm.get("name") or ""), existing_vms),
             "power_on_after_restore": False,
-            "preserve_mac_addresses": False,
+            "preserve_mac_addresses": preserve_mac_default,
             "preserve_firmware": bool(source_firmware in {"bios", "efi"}),
             "connect_nics": True,
             "disk_provisioning": "original" if supports_disk_provisioning else None,

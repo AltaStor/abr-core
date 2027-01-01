@@ -133,7 +133,9 @@ Newest first. `total` is how many sessions match; `items[]`, one per session:
 
 `abr --output json restore context --restore-point <id>` shows where a point could be restored: `restore_point`,
 `source_vm` (its disks and network adapters), `targets` (hosts, datastores or storages, networks), `defaults` and
-`capabilities`. It only reads; it restores nothing.
+`capabilities`. It only reads; it restores nothing. `targets.other_platform_inventories` names the inventories of other
+platforms, and `--target-inventory <name>` with one of them adds `conversion`: what a restore there can choose, and in
+`refusals` what rules it out.
 
 ## Repositories
 

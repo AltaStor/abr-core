@@ -35,6 +35,8 @@ from python.srv.services.engine import (
     backup_tree,
     chain_deletion,
     common,
+    conversion_stages,
+    cross_restore,
     encryption_keys,
     inventory_records,
     job_records,
@@ -328,6 +330,75 @@ def ensure_restore_point_available(point: dict[str, Any]) -> None:
 
 
 def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """The task of a restore, its restore point and a summary of it. A restore to another platform that its report
+    refuses, or whose warnings nobody accepted, raises the report."""
+    task, point, summary, report = _plan(payload)
+    if report is not None:
+        cross_restore.ensure_allowed(report, accepted=payload["conversion"].get("accept_warnings") is True)
+        task["parameters"]["conversion"]["accepted"] = [*report["warnings"], *report["not_carried"]]
+    return task, point, summary
+
+
+def check_conversion(payload: dict[str, Any]) -> dict[str, Any]:
+    """The report of a restore to another platform, which starts nothing."""
+    common._ensure(
+        payload.get("conversion") is not None,
+        422,
+        "invalid_conversion",
+        "Only a restore to another platform has a report: give the choices for it in conversion",
+    )
+    return _plan(payload)[3] or {}
+
+
+def _other_platform_target(request: dict[str, Any], point: dict[str, Any], restore_mode: str) -> dict[str, Any]:
+    """The target inventory of a request with a conversion."""
+    common._ensure(
+        restore_mode != "in_place", 422, "invalid_conversion", "A restore to another platform makes a new VM: it has no in-place form"
+    )
+    common._ensure(
+        bool(request.get("target_inventory_id") or request.get("target_inventory_name")),
+        422,
+        "invalid_restore",
+        "A restore to another platform requires the target inventory",
+    )
+    common._ensure(
+        request.get("preserve_firmware") is not False,
+        422,
+        "invalid_conversion",
+        "A restore to another platform keeps the firmware, BIOS or EFI: the guest's boot loader needs it",
+    )
+    inventory = _resolve_target_inventory(request, str(request.get("target_inventory_id") or "").strip())
+    label = vm_platforms._inventory_platform_label(inventory)
+    common._ensure(
+        not vm_platforms._restore_target_kind_matches(point, inventory),
+        422,
+        "invalid_conversion",
+        f"conversion is for a restore to another platform, and '{inventory.get('name')}' is {label} as the restore point is",
+        inventory_id=inventory.get("id"),
+    )
+    return inventory
+
+
+def _resolve_target_inventory(request: dict[str, Any], inventory_id: str) -> dict[str, Any]:
+    return inventory_records.resolve_inventory(
+        name=str(request.get("target_inventory_name") or "").strip() or None,
+        record_id=inventory_id or None,
+        name_option="--target-inventory",
+        id_option="--target-inventory-id",
+    )
+
+
+def _landing_networks(
+    assessment: cross_restore.Assessment, network_map: dict[str, str], adapter_map: list[dict[str, Any]]
+) -> dict[int, str]:
+    """The target network of each adapter by its position: its own choice, else the one of its source network."""
+    chosen = {int(item["index"]): str(item["target_network"]) for item in adapter_map}
+    adapters = assessment.vm.adapters if assessment.vm is not None else ()
+    found = {position: chosen.get(position) or network_map.get(item.network, "") for position, item in enumerate(adapters)}
+    return {position: network for position, network in found.items() if network}
+
+
+def _plan(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str, dict[str, Any] | None]:
     point = point_records._resolve_restore_source_point(payload)
     point_id = str(point.get("id") or "")
     ensure_restore_point_available(point)
@@ -336,7 +407,11 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
     request = restore_request._normalize_restore_request_payload(payload, point)
     restore_request._validate_restore_request_matches_point(request, point)
 
-    restore_context = restore_listing.get_restore_context(point_id)
+    conversion = request.get("conversion")
+    other_target = (
+        _other_platform_target(request, point, str(request["restore_mode"])) if conversion is not None else None
+    )
+    restore_context = restore_listing.get_restore_context(point_id, str(other_target["id"]) if other_target else None)
     manifest = restore_targets._load_restore_manifest_record(point)
     source_vm = restore_context.get("source_vm") if isinstance(restore_context.get("source_vm"), dict) else {}
     defaults = restore_context.get("defaults") if isinstance(restore_context.get("defaults"), dict) else {}
@@ -369,8 +444,9 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
     )
     cluster_role = request.get("cluster_role")
     if cluster_role is not None:
+        platform = vm_platforms.inventory_platform(other_target) if other_target else vm_platforms._point_inventory_type(point)
         common._ensure(
-            vm_platforms._point_inventory_type(point) == "hyper-v" and restore_mode != "in_place",
+            platform == "hyper-v" and restore_mode != "in_place",
             422,
             "restore_option_unsupported",
             "cluster_role is for a Hyper-V VM restored as a new VM; an in-place restore keeps the VM's own role",
@@ -378,7 +454,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
             option="cluster_role",
         )
     preserve_mac_addresses = bool(request.get("preserve_mac_addresses"))
-    if preserve_mac_addresses:
+    if preserve_mac_addresses and other_target is None:
         mac_problem = capabilities.get("preserve_mac_unavailable_reason") or (
             None if capabilities.get("supports_preserve_mac") else "Keeping the MAC addresses is not supported for this restore point"
         )
@@ -405,18 +481,14 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
     if not target_inventory_id and not target_inventory_name:
         target_inventory_id = str(defaults.get("target_inventory_id") or "").strip()
     common._ensure(bool(target_inventory_id or target_inventory_name), 422, "invalid_restore", "Restore target inventory is required")
-    target_inventory = inventory_records.resolve_inventory(
-        name=target_inventory_name,
-        record_id=target_inventory_id or None,
-        name_option="--target-inventory",
-        id_option="--target-inventory-id",
-    )
+    target_inventory = other_target or _resolve_target_inventory(request, target_inventory_id)
+    source_label = vm_platforms._point_platform_label(point)
     common._ensure(
-        vm_platforms._restore_target_kind_matches(point, target_inventory),
+        other_target is not None or vm_platforms._restore_target_kind_matches(point, target_inventory),
         422,
         "restore_option_unsupported",
-        f"A {vm_platforms._point_platform_label(point)} restore point can only be restored to a {vm_platforms._point_platform_label(point)} "
-        f"inventory; '{target_inventory.get('name')}' is {vm_platforms._inventory_platform_label(target_inventory)}",
+        f"A {source_label} restore point can only be restored to a {source_label} inventory without a conversion; "
+        f"'{target_inventory.get('name')}' is {vm_platforms._inventory_platform_label(target_inventory)}",
         inventory_id=target_inventory.get("id"),
     )
     if str(target_inventory.get("status") or "unknown").strip().lower() == "unavailable":
@@ -560,6 +632,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
                 inventory_id=str(target_inventory["id"]),
                 host=host,
                 requested=request.get("nic_network_map"),
+                other_platform=other_target is not None,
             ),
         ]
         network_map, network_adapter_map = restore_request._resolve_restore_network_selection(
@@ -569,6 +642,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
             mappings=requested_network_mappings,
             legacy_network_map=request.get("legacy_network_map"),
             host=host,
+            other_platform=other_target is not None,
         )
     except ApiError as exc:
         raise _hidden_bridge_refusal(str(target_inventory["id"]), exc) from None
@@ -587,9 +661,32 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
             restore_point_id=point_id,
         )
     requested_firmware = source_firmware if preserve_firmware and source_firmware in {"bios", "efi"} else None
+    power_on = bool(request.get("power_on_after_restore"))
+
+    assessment, report = None, None
+    if other_target is not None:
+        asked_mac = request.get("preserve_mac_choice")
+        assessment = cross_restore.assess(
+            manifest,
+            vm_platforms.inventory_platform(target_inventory),
+            conversion,
+            keep_mac=None if asked_mac is None else bool(asked_mac),
+            power_on=power_on,
+            cluster_role=None if cluster_role is None else bool(cluster_role),
+        )
+        preserve_mac_addresses = assessment.choices.keep_mac
+        requested_firmware = assessment.vm.firmware if assessment.vm is not None else requested_firmware
+        landing_datastores = {
+            str(disk.get("label")): restore_request._restore_disk_target_name(
+                disk, position, disk_target_by_index, datastore_placement, target_datastore_name
+            )
+            for position, disk in enumerate(source_vm.get("disks") or [], start=1)
+        }
+        report = cross_restore.report(
+            assessment, _landing_networks(assessment, network_map, network_adapter_map), landing_datastores
+        )
 
     scenario = "backup_copy" if repo is not None and str(repo.get("id") or "") != str(point.get("repository_id") or "") else "out_of_place"
-    power_on = bool(request.get("power_on_after_restore"))
     connect_nics = bool(request.get("connect_nics"))
     encryption_key = encryption_keys.restore_point_key(point, str(payload.get("encryption_key") or ""))
     transport_parameters = job_records.session_transport_parameters(target_inventory)
@@ -659,6 +756,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
             "preserve_mac_addresses": preserve_mac_addresses,
             **({"cluster_role": bool(cluster_role)} if cluster_role is not None else {}),
             "firmware": requested_firmware,
+            **({"conversion": cross_restore.task_parameters(assessment)} if assessment is not None else {}),
             **({"disk_type": disk_provisioning} if disk_provisioning else {}),
             **({"disk_room": disk_room} if disk_room else {}),
             **({"encryption_key": encryption_key} if encryption_key else {}),
@@ -667,6 +765,9 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
         "result": {
             "progress": 0,
             "scenario": scenario,
+            **(
+                {"conversion": {"stages": conversion_stages.planned(assessment.choices)}} if assessment is not None else {}
+            ),
         },
         "created_at": utc_now(),
         "updated_at": utc_now(),
@@ -675,7 +776,7 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
     skipped = _skipped_newer_points(payload, point)
     if skipped:
         task["warnings"] = [newer_points_warning(skipped, point)]
-    mode_label = "In-place" if restore_mode == "in_place" else "Out-of-place"
+    mode_label = "In-place" if restore_mode == "in_place" else "Out-of-place" if assessment is None else "Cross-platform"
     placement_text = ", ".join(f"{source} -> {target}" for source, target in sorted((datastore_placement or {}).items()))
     network_text = ", ".join(f"{source} -> {target}" for source, target in sorted((network_map or {}).items()))
     restore_summary = (
@@ -687,8 +788,9 @@ def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[
         + (f", datastore mapping {placement_text}" if placement_text and restore_mode != "in_place" else "")
         + (f", network mapping {network_text}" if network_text and restore_mode != "in_place" else "")
         + (", power on afterwards" if power_on else "")
+        + (f"; {cross_restore.summary(assessment)}" if assessment is not None else "")
     )
-    return task, point, restore_summary
+    return task, point, restore_summary, report
 
 
 def _running_restore_onto_same_vm(task: dict[str, Any]) -> dict[str, Any] | None:
@@ -723,6 +825,8 @@ def restore_start(payload: dict[str, Any]) -> dict[str, Any]:
     )
     session_records._append_task_log(task, level="info", message=restore_summary, component="session")
     LOGGER.info("Restore session %s queued: %s", task["id"], restore_summary)
+    for item in (parameters.get("conversion") or {}).get("accepted") or []:
+        session_records._append_task_log(task, level="info", message=f"Accepted: {item['text']}", component="session")
     for warning in task.get("warnings") or []:
         session_records._append_task_log(task, level="warn", message=warning["message"], component="session")
         LOGGER.warning("Restore session %s: %s", task["id"], warning["message"])

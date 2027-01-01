@@ -108,6 +108,7 @@ other role is allowed exactly what it lists.
 | `backup.import` | configure | ✓ | ✓ | – | – | – |
 | `restore.view` | read | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `restore.start` | operate | ✓ | ✓ | – | ✓ | – |
+| `restore.cross_platform` | operate | ✓ | ✓ | – | ✓ | – |
 | `restore.files_browse` | read | ✓ | ✓ | – | ✓ | – |
 | `restore.files_download` | operate | ✓ | ✓ | – | ✓ | – |
 | `restore.files_restore` | operate | ✓ | ✓ | – | ✓ | – |
@@ -117,6 +118,9 @@ restore points. `restore.files_browse` opens a restore point's file systems, lis
 `restore.files_download` downloads files and folders; `restore.files_restore` is reserved for restores into a VM,
 which come later. A file-level restore session is seen and used only by its owner and administrators. See
 [FileLevelRestore.md](./FileLevelRestore.md).
+
+`restore.cross_platform` is needed besides `restore.start` for a restore to another platform, which changes the guest,
+and alone for the report on such a restore. See [CrossPlatformRestore.md](./CrossPlatformRestore.md).
 
 A config-backup job writes the whole catalog, credentials and encryption keys included, under the password it is
 given. Creating one therefore needs `system.export`, as `abr system export` does, and changing one needs it besides

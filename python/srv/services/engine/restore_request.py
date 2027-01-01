@@ -148,6 +148,7 @@ def _resolve_restore_nic_network_mappings(
     inventory_id: str,
     host: dict[str, Any] | None,
     requested: Any,
+    other_platform: bool = False,
 ) -> list[dict[str, Any]]:
     overrides = _parse_restore_identifier_map(
         requested, flag="--nic-network", source_key="source_nic", target_key="target_network"
@@ -176,7 +177,7 @@ def _resolve_restore_nic_network_mappings(
             adapters=[{"id": item.get("id"), "label": item.get("label")} for item in nics],
         )
         network = _resolve_restore_target_network(
-            inventory_id, target_identifier, source_networks=source_networks, host=host
+            inventory_id, target_identifier, source_networks=[] if other_platform else source_networks, host=host
         )
         mappings.append({"source_nic_id": nic.get("id"), "target_network_id": str(network.get("id") or "")})
     return mappings
@@ -321,6 +322,9 @@ def _normalize_restore_request_payload(payload: dict[str, Any], point: dict[str,
         "target_resource_pool_id": str(target.get("resource_pool_id") or "").strip() or None,
         "power_on_after_restore": bool(options.get("power_on_after_restore", payload.get("power_on", payload.get("power_on_after_restore", False)))),
         "preserve_mac_addresses": bool(options.get("preserve_mac_addresses", payload.get("preserve_mac_addresses", False))),
+        # A restore to another platform has a default of the server, so no choice and false are two things there.
+        "preserve_mac_choice": options.get("preserve_mac_addresses", payload.get("preserve_mac_addresses")),
+        "conversion": payload.get("conversion"),
         "preserve_firmware": options.get("preserve_firmware") if "preserve_firmware" in options else payload.get("preserve_firmware"),
         "connect_nics": next((value for value in (options.get("connect_nics"), payload.get("connect_nics")) if value is not None), True) is not False,
         "cluster_role": options.get("cluster_role") if "cluster_role" in options else payload.get("cluster_role"),
@@ -373,6 +377,7 @@ def _resolve_restore_network_selection(
     mappings: list[dict[str, Any]],
     legacy_network_map: Any,
     host: dict[str, Any] | None = None,
+    other_platform: bool = False,
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
     """Resolve where the restored VM's network adapters go.
 
@@ -382,7 +387,8 @@ def _resolve_restore_network_selection(
     adapters on the same source network apart (a distributed switch's port
     groups used to be recorded under one name, too), so it sent them all to
     whichever target was listed last; the engine applies the per-adapter
-    entries first.
+    entries first. The names of the source's networks count as networks of the
+    target only on the same platform.
     """
     source_vm = restore_targets._build_restore_source_vm(point, manifest)
     source_nics = [item for item in source_vm.get("nics", []) if isinstance(item, dict)]
@@ -393,7 +399,9 @@ def _resolve_restore_network_selection(
     # A port group on another host's virtual switch is not a valid destination
     # for this restore, so scope every lookup below to the selected host.
     host_id = restore_targets._restore_host_identifier(host)
-    all_networks = restore_targets._build_restore_target_networks(target_inventory_id, fallback_names=source_networks)
+    all_networks = restore_targets._build_restore_target_networks(
+        target_inventory_id, fallback_names=None if other_platform else source_networks
+    )
     target_networks = [item for item in all_networks if restore_targets._restore_network_available_on_host(item, host_id)]
     off_host_ids = {str(item.get("id") or "") for item in all_networks} - {str(item.get("id") or "") for item in target_networks}
     off_host_names = {str(item.get("name") or "") for item in all_networks} - {str(item.get("name") or "") for item in target_networks}

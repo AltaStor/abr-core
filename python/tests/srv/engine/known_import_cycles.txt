@@ -16,6 +16,7 @@ srv.plugins -> srv.plugins.mock
 srv.plugins -> srv.plugins.pve.pve
 srv.plugins -> srv.plugins.vcenter.vcenter
 srv.plugins.hyperv -> srv.plugins.hyperv.hyperv
+srv.plugins.hyperv.describe -> srv.plugins.hyperv.hyperv
 srv.plugins.hyperv.hyperv -> srv.core.mongo_db_wrapper
 srv.plugins.hyperv.hyperv -> srv.plugins.hyperv.hyperv_backup
 srv.plugins.hyperv.hyperv -> srv.plugins.hyperv.hyperv_restore
@@ -40,6 +41,7 @@ srv.plugins.hyperv.hyperv_restore -> srv.services.engine.inventory_admin
 srv.plugins.hyperv.hyperv_restore -> srv.services.engine.vm_platforms
 srv.plugins.hyperv.hyperv_restore -> srv.services.session_manifests
 srv.plugins.mock -> srv.services.mock_backup_emulator
+srv.plugins.pve.describe -> srv.plugins.pve.pve
 srv.plugins.pve.inventory -> srv.core.mongo_db_wrapper
 srv.plugins.pve.inventory -> srv.plugins.pve.pve
 srv.plugins.pve.node_helper -> srv.plugins.pve.ssh
@@ -218,6 +220,9 @@ srv.services.engine.chain_verify -> srv.services.session_manifests
 srv.services.engine.common -> srv.core.mongo_db_wrapper
 srv.services.engine.common -> srv.services.engine.constants
 srv.services.engine.constants -> srv.services.deleted_backups
+srv.services.engine.cross_restore -> srv.plugins.hyperv.describe
+srv.services.engine.cross_restore -> srv.plugins.pve.describe
+srv.services.engine.cross_restore -> srv.services.engine.vm_platforms
 srv.services.engine.encryption_keys -> srv.core.mongo_db_wrapper
 srv.services.engine.encryption_keys -> srv.services.engine.common
 srv.services.engine.encryption_keys -> srv.services.engine.job_records
@@ -372,6 +377,7 @@ srv.services.engine.repository_records -> srv.services.session_lock
 srv.services.engine.repository_records -> srv.services.share_mount
 srv.services.engine.restore_listing -> srv.services.engine.backup_tree
 srv.services.engine.restore_listing -> srv.services.engine.common
+srv.services.engine.restore_listing -> srv.services.engine.cross_restore
 srv.services.engine.restore_listing -> srv.services.engine.inventory_records
 srv.services.engine.restore_listing -> srv.services.engine.point_records
 srv.services.engine.restore_listing -> srv.services.engine.restore_request
@@ -389,6 +395,7 @@ srv.services.engine.restore_start -> srv.services.engine.backup_tree
 srv.services.engine.restore_start -> srv.services.engine.chain_deletion
 srv.services.engine.restore_start -> srv.services.engine.common
 srv.services.engine.restore_start -> srv.services.engine.constants
+srv.services.engine.restore_start -> srv.services.engine.cross_restore
 srv.services.engine.restore_start -> srv.services.engine.encryption_keys
 srv.services.engine.restore_start -> srv.services.engine.inventory_records
 srv.services.engine.restore_start -> srv.services.engine.job_records

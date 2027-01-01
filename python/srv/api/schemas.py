@@ -1100,6 +1100,14 @@ class SessionDTO(_LenientModel):
         default=None, description="repository-rebuild sessions only: the report of the rebuild once it has finished"
     )
     replication: DocObject = Field(default=None, description="Replication sessions only: mode (create, incremental, rebuild or up_to_date; null until the run ends), the source job, the restore point the replica was brought to and the incrementals applied, the target environment and host, the replica VM and the attempts made")
+    conversion: DocObject = Field(
+        default=None,
+        description=(
+            "Restores to another platform only: source_platform, target_platform, the choices the session runs with, "
+            "accepted, the warnings of the report and what is not carried over (code and text), and stages, each with name (restore, adapt or first_boot), state (pending, running, done, failed or stopped), "
+            "started_at and finished_at"
+        ),
+    )
     file_browse: DocObject = Field(default=None, description="File-level restore sessions only: the session's own state (starting, ready, closing, ended or failed), its owner, the operating systems and volumes found, and its idle and lifetime limits; GET /restore/files/sessions/{id} documents it")
     logs: DocObjectArray = None
 
@@ -1222,7 +1230,9 @@ PRESERVE_MAC = (
     "accepted for VMware and Hyper-V restore points that record MAC addresses (a Hyper-V adapter gets the address as a "
     "static one) and refused with 422 restore_option_unsupported for older points, for a Hyper-V VM that had not run "
     "with its dynamic addresses, and for Proxmox VE (GET /restore/context says whether it is available and why "
-    "not); false, null or omitted gives the restored VM new MAC addresses"
+    "not); false, null or omitted gives the restored VM new MAC addresses. With conversion, Proxmox VE restore points "
+    "take it too, an address the target does not take refuses the restore, and null or omitted follows the server's "
+    "default"
 )
 PRESERVE_FIRMWARE = "true keeps the source VM's firmware (BIOS or EFI); false lets the target decide; null or omitted: the restore context's default"
 CONNECT_NICS = (
@@ -1822,6 +1832,42 @@ class AddEncryptionKeysResult(_LenientModel):
     unmatched_count: DocInt = None
     errors_count: DocInt = None
 
+class RestoreConversion(_LenientModel):
+    mode: LaxStr | None = Field(
+        default=None,
+        description=(
+            "adapt changes the guest to run on the target platform; disk_only writes the disks as they are and takes none "
+            "of the choices for the guest; null or omitted: adapt"
+        ),
+    )
+    network: LaxStr | None = Field(
+        default=None,
+        description=(
+            "keep sets the guest's static addresses again on the new network adapters, dhcp makes it ask a DHCP server; "
+            "null or omitted: the server's default"
+        ),
+    )
+    remove_tools: LaxBool | None = Field(
+        default=None, description="Remove the source platform's tools from the guest; null or omitted: true with adapt"
+    )
+    install_tools: LaxBool | None = Field(
+        default=None, description="Install the target platform's tools or agent in the guest; null or omitted: true with adapt"
+    )
+    wait_for_first_boot: LaxBool | None = Field(
+        default=None,
+        description="true ends the session only when the guest has started, and needs power_on; null or omitted: false",
+    )
+    disk_controller: LaxStr | None = Field(
+        default=None, description="Model of the disk controller, as GET /restore/context lists it; null or omitted: the target's default"
+    )
+    adapter_model: LaxStr | None = Field(
+        default=None, description="Model of the network adapters, as GET /restore/context lists it; null or omitted: the target's default"
+    )
+    accept_warnings: LaxBool | None = Field(
+        default=None, description="true confirms the warnings of the report, without which a restore that has some does not start"
+    )
+
+
 class StartRestoreRequest(_LenientModel):
     restore_point_id: LaxStr | None = Field(default=None, description=RESTORE_POINT_ID)
     point_id: LaxStr | None = Field(default=None, description=RESTORE_POINT_ID)
@@ -1859,6 +1905,30 @@ class StartRestoreRequest(_LenientModel):
     disk_type: LaxStr | None = Field(default=None, description="thin, thick or eager-zeroed; disk_provisioning and disk_type are the same field; null or omitted keeps the source's")
     encryption_key: LaxStr | None = None
     force: LaxBool | None = Field(default=None, description="true authorizes an in-place restore that overwrites the source VM; refused for a restore to a new VM")
+    conversion: Annotated[SkipValidation[RestoreConversion] | None, _checked_booleans(RestoreConversion)] = Field(
+        default=None,
+        description=(
+            "Restores the VM as a new one on another platform than the one it was backed up on, with these choices; an "
+            "empty object takes the defaults. Needs the target inventory and the right restore.cross_platform"
+        ),
+    )
+
+
+class ConversionReportDTO(_LenientModel):
+    allowed: DocBool = Field(default=None, description="false when refusals hold something: the restore does not start")
+    needs_confirmation: DocBool = Field(
+        default=None, description="true when warnings or not_carried hold something: the start needs conversion.accept_warnings"
+    )
+    disk_only_possible: DocBool = Field(default=None, description="Whether the disks could be restored alone, with mode disk_only")
+    refusals: DocObjectArray = Field(default=None, description="What rules the restore out: code and text")
+    warnings: DocObjectArray = Field(default=None, description="What to know before the restore: code and text")
+    not_carried: DocObjectArray = Field(default=None, description="What the source VM has and the restored one does not get: code and text")
+    conversion: DocObject = Field(default=None, description="The platforms and the choices, with the defaults filled in")
+    guest: DocObject = Field(
+        default=None,
+        description="name as the restore point records it, family (windows, linux or null) and inspected, whether its disks were read to tell",
+    )
+    target_vm: DocObject = Field(default=None, description="The VM the restore would make: firmware, CPU, memory, disks and adapters with their targets")
 
 
 class RestoreStartResult(SessionDTO):
@@ -1954,6 +2024,10 @@ class RestoreTargetsDTO(_LenientModel):
     folders: DocObjectArray = None
     resource_pools: DocObjectArray = None
     existing_vms: DocObjectArray = None
+    other_platform_inventories: DocObjectArray = Field(
+        default=None,
+        description="Inventories of other platforms, which a restore with conversion can have as its target, in the form of inventories",
+    )
 
 
 class RestoreDefaultsDTO(_LenientModel):
@@ -1990,6 +2064,14 @@ class RestoreContextDTO(_LenientModel):
     targets: RestoreTargetsDTO | DocObject = None
     defaults: RestoreDefaultsDTO | DocObject = None
     capabilities: RestoreCapabilitiesDTO | DocObject = None
+    conversion: DocObject = Field(
+        default=None,
+        description=(
+            "With a target_inventory_id of another platform: the choices of a restore to it (disk_controllers, "
+            "adapter_models), their defaults, whether the MAC addresses can be kept (preserve_mac_problem says why not), "
+            "and what rules the restore out (refusals, disk_only_refusals) or is not carried over (not_carried)"
+        ),
+    )
 
 
 FLR_VOLUME = "ID of a volume of the session (v1, v2 ...), as GET /restore/files/sessions/{id} lists them"

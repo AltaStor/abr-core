@@ -72,7 +72,7 @@ def run_task(
         is_backup_copy_task,
         run_backup_copy,
     )
-    from python.srv.services.engine import replica_update, replication_session
+    from python.srv.services.engine import conversion_choices, replica_update, replication_session
     from python.srv.services.synthetic_full import (
         SyntheticFullValidationError,
         is_synthetic_full_task,
@@ -125,7 +125,8 @@ def run_task(
         elif task_type == "backup":
             result = plugin.backup(task, progress_callback=progress_callback)
         elif task_type == "restore":
-            result = plugin.restore(task, progress_callback=progress_callback)
+            restore = plugin.restore_converted if conversion_choices.is_conversion(task) else plugin.restore
+            result = restore(task, progress_callback=progress_callback)
         else:
             logger.error("Task '%s' failed: Unsupported task type '%s'", task_id, task_type)
             raise TaskExecutionError(f"Unsupported task type: {task_type}")

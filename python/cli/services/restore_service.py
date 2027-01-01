@@ -70,6 +70,11 @@ class RestoreService:
         in_place = bool(getattr(args, "in_place", False))
         force = bool(getattr(args, "force", False))
 
+        conversion = self._conversion(args)
+        if conversion is not None and in_place:
+            raise ValueError("--convert makes a new VM on the other platform, so it cannot be combined with --in-place")
+        keep_mac = True if getattr(args, "preserve_mac", False) else False if getattr(args, "new_mac", False) else None
+
         if force and not in_place:
             raise ValueError("--force is only used with --in-place restore; pass --in-place to request it")
 
@@ -143,7 +148,7 @@ class RestoreService:
             "repo": repo_name,
             "repo_id": repo_id,
             "power_on": bool(getattr(args, "power_on", False)),
-            "preserve_mac_addresses": True if getattr(args, "preserve_mac", False) else None,
+            "preserve_mac_addresses": keep_mac,
             "disk_provisioning": getattr(args, "disk_provisioning", None),
             "preserve_firmware": getattr(args, "preserve_firmware", None),
             "connect_nics": False if disconnect_nics else None,
@@ -154,5 +159,27 @@ class RestoreService:
             ).strip()
             or None,
             "force": force,
+            "conversion": conversion,
         }
         return {key: value for key, value in payload.items() if value not in (None, [], "")}
+
+    @staticmethod
+    def _conversion(args: Any) -> dict[str, Any] | None:
+        """The choices of a restore to another platform. None without --convert."""
+        mode = getattr(args, "convert", None)
+        choices = {
+            "network": ("--guest-network", getattr(args, "guest_network", None)),
+            "remove_tools": ("--keep-old-tools", False if getattr(args, "keep_old_tools", False) else None),
+            "install_tools": ("--no-new-tools", False if getattr(args, "no_new_tools", False) else None),
+            "wait_for_first_boot": ("--wait-first-boot", True if getattr(args, "wait_first_boot", False) else None),
+            "disk_controller": ("--disk-controller", getattr(args, "disk_controller", None)),
+            "adapter_model": ("--adapter-model", getattr(args, "adapter_model", None)),
+        }
+        given = {name: value for name, (_, value) in choices.items() if value is not None}
+        if mode is None:
+            unused = [choices[name][0] for name in given]
+            unused += [option for option, name in (("--dry-run", "dry_run"), ("--yes", "yes")) if getattr(args, name, False)]
+            if unused:
+                raise ValueError(f"{', '.join(unused)}: only for a restore to another platform, with --convert")
+            return None
+        return {"mode": mode.replace("-", "_"), **given}

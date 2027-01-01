@@ -25,7 +25,7 @@ from python.srv.core.mongo_db_wrapper import (
     save_progress,
 )
 from python.srv.core.utils import utc_now
-from python.srv.services.engine import common, job_records, server_time
+from python.srv.services.engine import common, conversion_choices, conversion_stages, job_records, server_time
 
 LOGGER = logging.getLogger(__name__)
 
@@ -287,6 +287,9 @@ def session_to_dto(task: dict[str, Any], *, include_logs: bool = True) -> dict[s
         dto["verify"] = result.get("verify")
     if str(task.get("task_type") or "") == "delete":
         dto["delete"] = result.get("delete")
+    if conversion_choices.is_conversion(task):
+        state = common._session_state(task)
+        dto["conversion"] = conversion_stages.view(task, state if state in _TERMINAL_SESSION_STATES else None, finished_at)
     if str(task.get("task_type") or "") == "replication":
         dto["replication"] = _replication_report(task, result)
     if str(task.get("task_type") or "") == "repository-rebuild":

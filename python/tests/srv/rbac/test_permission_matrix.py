@@ -77,6 +77,7 @@ EXPECTED_MATRIX = {
     "backup.import": "AB",
     "restore.view": "ABORU",
     "restore.start": "ABR",
+    "restore.cross_platform": "ABR",
     "restore.files_browse": "ABR",
     "restore.files_download": "ABR",
     "restore.files_restore": "ABR",

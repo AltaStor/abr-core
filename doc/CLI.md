@@ -41,6 +41,8 @@ Important notes:
   shows and changes.
 - `abr restore files` browses a restore point's files and downloads them without
   restoring the VM; see [FileLevelRestore.md](./FileLevelRestore.md).
+- `abr restore start --convert --dry-run` reports what a restore to another platform would do; see
+  [CrossPlatformRestore.md](./CrossPlatformRestore.md).
 - `abr job start --full` is the canonical full-backup flag.
   `--force-full` remains accepted as a compatibility alias.
 
