@@ -1,0 +1,189 @@
+{
+ "hypervisor_kind": "hyper-v",
+ "vm_name": "deb-02",
+ "vm_config": {
+  "name": "deb-02",
+  "instance_uuid": "00000000-0000-4000-8000-000000000015",
+  "generation": 2,
+  "version": "12.0",
+  "guest_os": "Debian GNU/Linux",
+  "notes": "",
+  "power_state": "Running",
+  "source_host": "HV-01",
+  "clustered": false,
+  "config_path": "C:\\ProgramData\\Microsoft\\Windows\\Hyper-V\\deb-02",
+  "checkpoint_path": "C:\\ProgramData\\Microsoft\\Windows\\Hyper-V\\deb-02",
+  "smart_paging_path": "C:\\ProgramData\\Microsoft\\Windows\\Hyper-V\\deb-02",
+  "checkpoint_type": "Production",
+  "automatic_start_action": "StartIfRunning",
+  "automatic_start_delay": 0,
+  "automatic_stop_action": "Save",
+  "num_cpu": 2,
+  "cpu_reserve": 0,
+  "cpu_limit": 100,
+  "cpu_weight": 100,
+  "nested_virtualization": false,
+  "memory_mb": 2048,
+  "dynamic_memory": false,
+  "memory_minimum_mb": 512,
+  "memory_maximum_mb": 1048576,
+  "memory_buffer": 20,
+  "memory_priority": 50,
+  "firmware": "efi",
+  "secure_boot_enabled": false,
+  "secure_boot_template": "MicrosoftWindows",
+  "boot_order": [
+   {
+    "boot_type": "File",
+    "device": "HD(1,GPT,00000000-0000-4000-8000-000000000016,0x800,0x163000)/\\EFI\\debian\\shimx64.efi"
+   },
+   {
+    "boot_type": "Drive",
+    "device": "SCSI0:1"
+   },
+   {
+    "boot_type": "Network",
+    "device": "Network Adapter"
+   },
+   {
+    "boot_type": "Drive",
+    "device": "SCSI0:0"
+   }
+  ],
+  "tpm_enabled": false,
+  "shielded": false,
+  "scsi_controllers": [
+   0
+  ],
+  "network_adapters": [
+   {
+    "label": "Network Adapter",
+    "network": "Management",
+    "connected": true,
+    "adapter_id": "00000000-0000-4000-8000-000000000017",
+    "mac": "00155D000019",
+    "dynamic_mac": true,
+    "legacy": false,
+    "vlan_mode": "Untagged",
+    "vlan_id": 0,
+    "vlan": {
+     "mode": "Untagged"
+    },
+    "settings": {
+     "mac_spoofing": "Off",
+     "dhcp_guard": "Off",
+     "router_guard": "Off",
+     "port_mirroring": "None",
+     "ieee_priority_tag": "Off",
+     "allow_teaming": "Off",
+     "device_naming": "Off",
+     "storm_limit": "0",
+     "dynamic_ip_limit": "0",
+     "maximum_bandwidth": "0",
+     "minimum_bandwidth": "0",
+     "bandwidth_weight": "0",
+     "vmq_weight": "100",
+     "iov_weight": "0",
+     "ipsec_offload_limit": "512",
+     "not_monitored_in_cluster": "False"
+    }
+   }
+  ],
+  "hard_drives": [
+   {
+    "slot": "SCSI0:0",
+    "controller_type": "SCSI",
+    "controller_number": 0,
+    "controller_location": 0,
+    "path": "C:\\ProgramData\\Microsoft\\Windows\\Hyper-V\\deb-02\\Virtual Hard Disks\\deb-02.vhdx",
+    "pass_through": false
+   }
+  ],
+  "dvd_drives": [
+   {
+    "slot": "SCSI0:1",
+    "controller_type": "SCSI",
+    "controller_number": 0,
+    "controller_location": 1,
+    "path": ""
+   }
+  ],
+  "integration_services": [
+   {
+    "id": "00000000-0000-4000-8000-000000000018",
+    "name": "Guest Service Interface",
+    "enabled": true
+   },
+   {
+    "id": "00000000-0000-4000-8000-000000000019",
+    "name": "Heartbeat",
+    "enabled": true
+   },
+   {
+    "id": "00000000-0000-4000-8000-000000000020",
+    "name": "Key-Value Pair Exchange",
+    "enabled": true
+   },
+   {
+    "id": "00000000-0000-4000-8000-000000000021",
+    "name": "Shutdown",
+    "enabled": true
+   },
+   {
+    "id": "00000000-0000-4000-8000-000000000022",
+    "name": "Time Synchronization",
+    "enabled": true
+   },
+   {
+    "id": "00000000-0000-4000-8000-000000000023",
+    "name": "VSS",
+    "enabled": true
+   }
+  ],
+  "guest_network": {
+   "interfaces": [
+    {
+     "adapter": "Network Adapter",
+     "mac": "00:15:5d:00:00:19",
+     "name": null,
+     "dhcp": true,
+     "addresses": [
+      {
+       "address": "192.0.2.126",
+       "prefix": 23
+      }
+     ],
+     "gateways": [
+      "192.0.2.1"
+     ],
+     "dns_servers": [
+      "192.0.2.254",
+      "fe80::be24:11ff:fe9a:ac4e"
+     ]
+    }
+   ],
+   "dns_servers": null,
+   "missing": null
+  },
+  "guest_id": null,
+  "scsi_controller_type": null
+ },
+ "disks": [
+  {
+   "index": 1,
+   "disk_label": "SCSI0:0",
+   "slot": "SCSI0:0",
+   "controller_type": "SCSI",
+   "controller_number": 0,
+   "controller_location": 0,
+   "datastore_path": "C:\\ProgramData\\Microsoft\\Windows\\Hyper-V\\deb-02\\Virtual Hard Disks\\deb-02.vhdx",
+   "uuid": "00000000-0000-4000-8000-000000000024",
+   "capacity_bytes": 10737418240,
+   "capacity_gb": 10.0,
+   "logical_sector_size": 512,
+   "physical_sector_size": 4096,
+   "store_mode": "full",
+   "abr_backup_name": "01-deb-02.vhdx"
+  }
+ ]
+}

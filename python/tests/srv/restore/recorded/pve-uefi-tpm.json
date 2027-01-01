@@ -1,0 +1,101 @@
+{
+ "hypervisor_kind": "proxmox-ve",
+ "vm_name": "uefi-01",
+ "vm_external_id": "9600",
+ "vm_config": {
+  "config": {
+   "agent": "1",
+   "bios": "ovmf",
+   "boot": "order=scsi0",
+   "cores": 2,
+   "digest": "0000000000000000000000000000000000000000",
+   "efidisk0": "local-lvm:vm-9600-disk-0,efitype=4m,pre-enrolled-keys=0,size=4M",
+   "machine": "q35",
+   "memory": "1024",
+   "meta": "creation-qemu=11.1.3,ctime=1795444200",
+   "name": "uefi-01",
+   "net0": "virtio=BC:24:11:00:00:1C,bridge=vmbr0",
+   "ostype": "l26",
+   "scsi0": "local-lvm:vm-9600-disk-1,discard=on,size=3G",
+   "scsi1": "local-lvm:vm-9600-disk-2,discard=on,size=1G",
+   "scsihw": "virtio-scsi-single",
+   "smbios1": "uuid=00000000-0000-4000-8000-000000000026",
+   "tpmstate0": "local-lvm:vm-9600-disk-3,size=4M,version=v2.0",
+   "vmgenid": "00000000-0000-4000-8000-000000000027"
+  },
+  "firewall_config": null,
+  "firmware": "efi",
+  "guest_config": "agent: 1\nbios: ovmf\nboot: order=scsi0\ncores: 2\nefidisk0: local-lvm:vm-9600-disk-0,efitype=4m,pre-enrolled-keys=0,size=4M\nmachine: q35\nmemory: 1024\nmeta: creation-qemu=11.1.3,ctime=1795444200\nname: uefi-01\nnet0: virtio=BC:24:11:00:00:1C,bridge=vmbr0\nostype: l26\nscsi0: local-lvm:vm-9600-disk-1,discard=on,size=3G\nscsi1: local-lvm:vm-9600-disk-2,discard=on,size=1G\nscsihw: virtio-scsi-single\nsmbios1: uuid=00000000-0000-4000-8000-000000000026\ntpmstate0: local-lvm:vm-9600-disk-3,size=4M,version=v2.0\nvmgenid: 00000000-0000-4000-8000-000000000027\n#qmdump#map:efidisk0:drive-efidisk0:local-lvm:raw:\n#qmdump#map:scsi0:drive-scsi0:local-lvm:raw:\n#qmdump#map:scsi1:drive-scsi1:local-lvm:raw:\n#qmdump#map:tpmstate0:drive-tpmstate0-backup:local-lvm:raw:\n",
+  "guest_os": "Linux 2.6 - 6.x kernel",
+  "memory_mb": 1024,
+  "name": "uefi-01",
+  "network_adapters": [
+   {
+    "connected": true,
+    "label": "net0",
+    "mac_address": "BC:24:11:00:00:1C",
+    "model": "virtio",
+    "network": "vmbr0",
+    "vlan": null
+   }
+  ],
+  "node": "node1",
+  "num_cpu": 2,
+  "source_host": "node1",
+  "vmid": "9600"
+ },
+ "disks": [
+  {
+   "index": 1,
+   "disk_label": "scsi0",
+   "drive": "scsi0",
+   "datastore_path": "local-lvm:vm-9600-disk-1",
+   "uuid": null,
+   "capacity_bytes": 3221225472,
+   "capacity_gb": 3.0,
+   "logical_sector_size": 512,
+   "physical_sector_size": 4096,
+   "store_mode": "full",
+   "abr_backup_name": "scsi0"
+  },
+  {
+   "index": 2,
+   "disk_label": "scsi1",
+   "drive": "scsi1",
+   "datastore_path": "local-lvm:vm-9600-disk-2",
+   "uuid": null,
+   "capacity_bytes": 1073741824,
+   "capacity_gb": 1.0,
+   "logical_sector_size": 512,
+   "physical_sector_size": 4096,
+   "store_mode": "full",
+   "abr_backup_name": "scsi1"
+  },
+  {
+   "index": 3,
+   "disk_label": "efidisk0",
+   "drive": "efidisk0",
+   "datastore_path": "local-lvm:vm-9600-disk-0",
+   "uuid": null,
+   "capacity_bytes": 540672,
+   "capacity_gb": 0.0,
+   "logical_sector_size": 512,
+   "physical_sector_size": 4096,
+   "store_mode": "full",
+   "abr_backup_name": "efidisk0"
+  },
+  {
+   "index": 4,
+   "disk_label": "tpmstate0",
+   "drive": "tpmstate0",
+   "datastore_path": "local-lvm:vm-9600-disk-3",
+   "uuid": null,
+   "capacity_bytes": 4194304,
+   "capacity_gb": 0.0,
+   "logical_sector_size": 512,
+   "physical_sector_size": 4096,
+   "store_mode": "full",
+   "abr_backup_name": "tpmstate0"
+  }
+ ]
+}

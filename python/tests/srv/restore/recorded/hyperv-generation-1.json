@@ -1,0 +1,131 @@
+{
+ "hypervisor_kind": "hyper-v",
+ "vm_name": "win-02",
+ "vm_external_id": "00000000-0000-4000-8000-000000000010",
+ "vm_config": {
+  "automatic_start_action": "StartIfRunning",
+  "automatic_start_delay": 0,
+  "automatic_stop_action": "Save",
+  "boot_order": [
+   {
+    "boot_type": "IDE",
+    "device": ""
+   },
+   {
+    "boot_type": "CD",
+    "device": ""
+   },
+   {
+    "boot_type": "LegacyNetworkAdapter",
+    "device": ""
+   },
+   {
+    "boot_type": "Floppy",
+    "device": ""
+   }
+  ],
+  "checkpoint_path": "C:\\ClusterStorage\\Volume2\\VMs\\win-02",
+  "checkpoint_type": "Production",
+  "clustered": false,
+  "config_path": "C:\\ClusterStorage\\Volume2\\VMs\\win-02",
+  "cpu_limit": 100,
+  "cpu_reserve": 0,
+  "cpu_weight": 100,
+  "dvd_drives": [
+   {
+    "controller_location": 0,
+    "controller_number": 1,
+    "controller_type": "IDE",
+    "path": "C:\\ClusterStorage\\Volume2\\VMs\\win-02\\windows_server_2022_x64_dvd.iso",
+    "slot": "IDE1:0"
+   },
+   {
+    "controller_location": 1,
+    "controller_number": 1,
+    "controller_type": "IDE",
+    "path": "C:\\ClusterStorage\\Volume2\\VMs\\win-02\\unattend.iso",
+    "slot": "IDE1:1"
+   }
+  ],
+  "dynamic_memory": false,
+  "firmware": "bios",
+  "generation": 1,
+  "guest_id": null,
+  "guest_os": "",
+  "hard_drives": [
+   {
+    "controller_location": 0,
+    "controller_number": 0,
+    "controller_type": "IDE",
+    "pass_through": false,
+    "path": "C:\\ClusterStorage\\Volume2\\VMs\\win-02\\win-02-system_00000000-0000-4000-8000-000000000011.avhdx",
+    "slot": "IDE0:0"
+   },
+   {
+    "controller_location": 0,
+    "controller_number": 0,
+    "controller_type": "SCSI",
+    "pass_through": false,
+    "path": "C:\\ClusterStorage\\Volume2\\VMs\\win-02\\win-02-data_00000000-0000-4000-8000-000000000012.avhdx",
+    "slot": "SCSI0:0"
+   }
+  ],
+  "instance_uuid": "00000000-0000-4000-8000-000000000010",
+  "memory_buffer": 20,
+  "memory_maximum_mb": 1048576,
+  "memory_mb": 2048,
+  "memory_minimum_mb": 512,
+  "memory_priority": 50,
+  "name": "win-02",
+  "nested_virtualization": false,
+  "network_adapters": [],
+  "notes": "Test VM",
+  "num_cpu": 2,
+  "power_state": "Off",
+  "scsi_controller_type": null,
+  "scsi_controllers": [
+   0
+  ],
+  "secure_boot_enabled": null,
+  "secure_boot_template": "",
+  "shielded": false,
+  "smart_paging_path": "C:\\ClusterStorage\\Volume2\\VMs\\win-02",
+  "source_host": "HV-01",
+  "tpm_enabled": false,
+  "version": "12.0"
+ },
+ "disks": [
+  {
+   "index": 1,
+   "disk_label": "IDE0:0",
+   "slot": "IDE0:0",
+   "controller_type": "IDE",
+   "controller_number": 0,
+   "controller_location": 0,
+   "datastore_path": "C:\\ClusterStorage\\Volume2\\VMs\\win-02\\win-02-system.vhdx",
+   "uuid": "00000000-0000-4000-8000-000000000013",
+   "capacity_bytes": 42949672960,
+   "capacity_gb": 40.0,
+   "logical_sector_size": 512,
+   "physical_sector_size": 4096,
+   "store_mode": "full",
+   "abr_backup_name": "01-win-02-system.vhdx"
+  },
+  {
+   "index": 2,
+   "disk_label": "SCSI0:0",
+   "slot": "SCSI0:0",
+   "controller_type": "SCSI",
+   "controller_number": 0,
+   "controller_location": 0,
+   "datastore_path": "C:\\ClusterStorage\\Volume2\\VMs\\win-02\\win-02-data.vhdx",
+   "uuid": "00000000-0000-4000-8000-000000000014",
+   "capacity_bytes": 8589934592,
+   "capacity_gb": 8.0,
+   "logical_sector_size": 512,
+   "physical_sector_size": 4096,
+   "store_mode": "full",
+   "abr_backup_name": "02-win-02-data.vhdx"
+  }
+ ]
+}

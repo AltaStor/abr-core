@@ -1,0 +1,73 @@
+{
+ "hypervisor_kind": "proxmox-ve",
+ "vm_name": "agent-01",
+ "vm_external_id": "9602",
+ "vm_config": {
+  "vmid": "9602",
+  "name": "agent-01",
+  "node": "node1",
+  "source_host": "node1",
+  "firmware": "bios",
+  "num_cpu": 2,
+  "memory_mb": 1024,
+  "guest_os": "Linux 2.6 - 6.x kernel",
+  "config": {
+   "smbios1": "uuid=00000000-0000-4000-8000-000000000029",
+   "boot": "order=scsi0",
+   "name": "agent-01",
+   "scsihw": "virtio-scsi-single",
+   "ostype": "l26",
+   "cores": 2,
+   "scsi0": "local-lvm:vm-9602-disk-0,discard=on,size=3G",
+   "description": "Test VM",
+   "digest": "0000000000000000000000000000000000000000",
+   "meta": "creation-qemu=11.1.3,ctime=1796401645,rtime=1797974183679",
+   "memory": "1024",
+   "agent": "1",
+   "net0": "virtio=BC:24:11:00:00:1F,bridge=vmbr0",
+   "vmgenid": "00000000-0000-4000-8000-000000000030"
+  },
+  "network_adapters": [
+   {
+    "label": "net0",
+    "network": "vmbr0",
+    "mac_address": "BC:24:11:00:00:1F",
+    "connected": true,
+    "model": "virtio",
+    "vlan": null
+   }
+  ],
+  "vm_id": "9602",
+  "highly_available": false,
+  "guest_network": {
+   "interfaces": [
+    {
+     "adapter": "net0",
+     "mac": "bc:24:11:00:00:1f",
+     "name": "ens18",
+     "dhcp": null,
+     "addresses": [
+      {
+       "address": "192.0.2.229",
+       "prefix": 23
+      }
+     ],
+     "gateways": null,
+     "dns_servers": null
+    }
+   ],
+   "dns_servers": null,
+   "missing": null
+  }
+ },
+ "disks": [
+  {
+   "index": 1,
+   "drive": "scsi0",
+   "datastore_path": "local-lvm:vm-9602-disk-0",
+   "uuid": "",
+   "capacity_bytes": 3221225472,
+   "capacity_gb": 3.0
+  }
+ ]
+}

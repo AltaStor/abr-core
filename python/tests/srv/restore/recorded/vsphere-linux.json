@@ -1,0 +1,104 @@
+{
+ "hypervisor_kind": "vcenter",
+ "vm_name": "deb-01",
+ "vm_config": {
+  "name": "deb-01",
+  "instance_uuid": "00000000-0000-4000-8000-000000000006",
+  "guest_id": "debian12_64Guest",
+  "firmware": "efi",
+  "secure_boot_enabled": true,
+  "scsi_controller_type": "paravirtual",
+  "guest_os": "Debian GNU/Linux 12 (64-bit)",
+  "num_cpu": 4,
+  "cores_per_socket": 4,
+  "auto_cores_per_socket": true,
+  "tpm_enabled": false,
+  "memory_mb": 8192,
+  "power_state": "poweredOn",
+  "source_host": "198.51.100.10",
+  "notes": "Restored from backup on 198.51.100.10",
+  "highly_available": false,
+  "network_adapters": [
+   {
+    "label": "Network adapter 1",
+    "network": "VM Network",
+    "connected": true,
+    "mac": "00:50:56:00:00:09",
+    "address_type": "assigned",
+    "model": "vmxnet3",
+    "allow_guest_control": true
+   }
+  ],
+  "guest_network": {
+   "interfaces": [
+    {
+     "adapter": "Network adapter 1",
+     "mac": "00:50:56:00:00:09",
+     "name": null,
+     "dhcp": null,
+     "addresses": [
+      {
+       "address": "192.0.2.200",
+       "prefix": 24
+      }
+     ],
+     "gateways": [
+      "192.0.2.1"
+     ],
+     "dns_servers": null
+    }
+   ],
+   "dns_servers": [
+    "192.0.2.1"
+   ],
+   "missing": null
+  },
+  "boot_order": [],
+  "cdrom_drives": [
+   {
+    "label": "CD/DVD drive 1",
+    "controller_type": "sata",
+    "controller_bus": 0,
+    "unit_number": 0,
+    "allow_guest_control": true
+   }
+  ],
+  "video_card": {
+   "ram_kb": 4096,
+   "displays": 1,
+   "auto_detect": false,
+   "enable_3d": false,
+   "renderer_3d": "automatic",
+   "graphics_memory_kb": 262144
+  },
+  "max_mks_connections": 40,
+  "latency_sensitivity": "normal",
+  "cpu_hot_add": false,
+  "cpu_hot_remove": false,
+  "memory_hot_add": false
+ },
+ "disks": [
+  {
+   "index": 1,
+   "disk_label": "Hard disk 1",
+   "controller_type": "paravirtual",
+   "controller_bus": 0,
+   "unit_number": 0,
+   "datastore_path": "[ds-11] Debian-13-abr-26.12-as/Debian-13-abr-26.12-as_2.vmdk",
+   "uuid": "00000000-0000-4000-8000-000000000007",
+   "capacity_bytes": 85899345920,
+   "capacity_gb": 80.0
+  },
+  {
+   "index": 2,
+   "disk_label": "Hard disk 2",
+   "controller_type": "paravirtual",
+   "controller_bus": 0,
+   "unit_number": 1,
+   "datastore_path": "[ds-11] Debian-13-abr-26.12-as/Debian-13-abr-26.12-as_3.vmdk",
+   "uuid": "00000000-0000-4000-8000-000000000008",
+   "capacity_bytes": 107374182400,
+   "capacity_gb": 100.0
+  }
+ ]
+}

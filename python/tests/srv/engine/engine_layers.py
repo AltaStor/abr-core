@@ -10,6 +10,8 @@ ENGINE_LAYERS: tuple[tuple[str, int], ...] = (
     ("schedules", 0),
     ("system_info", 0),
     ("vm_platforms", 0),
+    ("vm_description", 0),
+    ("cross_restore", 1),
     ("replication_settings", 1),
     ("inventory_records", 1),
     ("job_records", 1),
