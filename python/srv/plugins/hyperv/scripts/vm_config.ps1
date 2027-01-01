@@ -63,6 +63,26 @@ $adapters = @(Get-VMNetworkAdapter -VM $vm | ForEach-Object {
     }
 })
 
+# What the guest's integration services report of its network, by adapter. A guest that is not running reports nothing.
+# Each object is read by its path: a query for this class takes 5 seconds, whatever it asks for.
+$guestInterfaces = @()
+if ([string]$vm.State -eq 'Running') {
+    foreach ($adapter in $adapters) {
+        $key = "Microsoft:GuestNetwork\\$($vm.Id)\\$($adapter.adapter_id)".ToUpperInvariant()
+        try {
+            $guest = [wmi]"\\.\${AbrNs}:Msvm_GuestNetworkAdapterConfiguration.InstanceID=`"$key`""
+            $guestInterfaces += [pscustomobject]@{
+                adapter_id = $adapter.adapter_id
+                dhcp = [bool]$guest.DHCPEnabled
+                addresses = @($guest.IPAddresses)
+                subnets = @($guest.Subnets)
+                gateways = @($guest.DefaultGateways)
+                dns_servers = @($guest.DNSServers)
+            }
+        } catch { }
+    }
+}
+
 $hardDrives = @(Get-VMHardDiskDrive -VM $vm | ForEach-Object {
     [pscustomobject]@{
         slot = Get-AbrDriveSlot $_
@@ -120,6 +140,7 @@ $dvdDrives = @(Get-VMDvdDrive -VM $vm | ForEach-Object {
     shielded = if ($security) { [bool]$security.Shielded } else { $false }
     scsi_controllers = @(Get-VMScsiController -VM $vm | ForEach-Object { [int]$_.ControllerNumber })
     network_adapters = $adapters
+    guest_interfaces = $guestInterfaces
     hard_drives = $hardDrives
     dvd_drives = $dvdDrives
     integration_services = @(Get-VMIntegrationService -VM $vm | ForEach-Object {

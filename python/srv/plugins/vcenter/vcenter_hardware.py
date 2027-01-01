@@ -7,6 +7,8 @@ from typing import Any
 
 from pyVmomi import vim, vmodl
 
+from .. import guest_network
+
 DEFAULT_NIC_MODEL = "vmxnet3"
 
 NIC_MODELS: tuple[tuple[str, Any, str], ...] = (
@@ -86,6 +88,55 @@ def plan_nic_model(adapter: dict[str, Any], supported: set[str] | None, guest_id
 
 def new_nic(model: str) -> Any:
     return _nic_class(model)()
+
+
+def reported_guest_network(vm: Any) -> dict[str, Any]:
+    """The guest's network as VMware Tools report it, under the labels of the VM's adapters.
+
+    Tools in a Windows guest tell whether an address came from a DHCP server and the DNS servers of each interface.
+    Those in a Linux guest tell neither, only the DNS servers of the whole guest.
+    """
+    runtime = getattr(getattr(vm, "summary", None), "runtime", None)
+    if str(getattr(runtime, "powerState", "")) != "poweredOn":
+        return guest_network.report([], guest_network.VM_NOT_RUNNING)
+    try:
+        guest = getattr(vm, "guest", None)
+        nics = list(getattr(guest, "net", None) or [])
+        stacks = list(getattr(guest, "ipStack", None) or [])
+        tools_running = getattr(guest, "toolsRunningStatus", None) == "guestToolsRunning"
+    except (vmodl.MethodFault, OSError):
+        return guest_network.report([], guest_network.NO_ANSWER)
+    devices = getattr(getattr(getattr(vm, "config", None), "hardware", None), "device", None) or []
+    cards = {device.key: device for device in devices if isinstance(device, vim.vm.device.VirtualEthernetCard)}
+    gateways: dict[str, list[str]] = {}
+    dns_servers: list[str] = []
+    for stack in stacks:
+        dns_servers += getattr(getattr(stack, "dnsConfig", None), "ipAddress", None) or []
+        for route in getattr(getattr(stack, "ipRouteConfig", None), "ipRoute", None) or []:
+            gateway = getattr(route, "gateway", None)
+            if route.prefixLength == 0 and getattr(gateway, "ipAddress", None):
+                # A route names its interface by its place in the list of interfaces.
+                gateways.setdefault(str(gateway.device), []).append(gateway.ipAddress)
+    found = []
+    for position, nic in enumerate(nics):
+        card = cards.get(getattr(nic, "deviceConfigId", None))
+        if card is None:
+            continue
+        ip_config, dns = getattr(nic, "ipConfig", None), getattr(nic, "dnsConfig", None)
+        ipv4 = getattr(getattr(ip_config, "dhcp", None), "ipv4", None)
+        found.append(
+            guest_network.interface(
+                adapter=str(getattr(card.deviceInfo, "label", "") or ""),
+                mac=getattr(card, "macAddress", None),
+                dhcp=bool(ipv4.enable) if ipv4 is not None else None,
+                addresses=[(item.ipAddress, item.prefixLength) for item in getattr(ip_config, "ipAddress", None) or []],
+                gateways=gateways.get(str(position), []) if stacks else None,
+                dns_servers=list(dns.ipAddress or []) if dns is not None else None,
+            )
+        )
+    return guest_network.report(
+        found, None if tools_running else guest_network.TOOLS_NOT_RUNNING, dns_servers=dns_servers if stacks else None
+    )
 
 
 def normalized_mac(value: Any) -> str | None:

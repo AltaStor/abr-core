@@ -109,7 +109,7 @@ from ..vcenter.vcenter_backup import (
     _resolve_tool_timeout_seconds,
     bound_parent_point,
 )
-from .pve import PveError, PveNode, guest_config_smbios_uuid, restore_metadata, smbios_uuid, vm_disks
+from .pve import PveError, PveNode, guest_config_smbios_uuid, in_ha, restore_metadata, smbios_uuid, vm_disks
 from .pve_api import PveApiError, Upid, task_error, task_killed, task_succeeded
 from .setup import SHARED_STORAGE
 from .setup import USER as PVE_USER
@@ -1709,6 +1709,7 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                 )
                 if unchanged is not None:
                     return unchanged
+            guest_network = cluster.reported_guest_network(node, vmid, config, located["status"])
             node_address = str(cluster.access.node(node).get("address") or node)
             run_repository, secrets = node_repository(repository, abr_path, node_address)
             if encryption_key:
@@ -1856,6 +1857,7 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                     errors=errors,
                     disks=disks,
                     config=config,
+                    guest_network=guest_network,
                     located=located,
                     firewall_digest=firewall_digest,
                     node=node,
@@ -1953,6 +1955,7 @@ def _register(
     errors: list[str],
     disks: list[dict[str, Any]],
     config: dict[str, Any],
+    guest_network: dict[str, Any],
     located: dict[str, Any],
     firewall_digest: str,
     node: str,
@@ -2037,6 +2040,8 @@ def _register(
         **restore_metadata(vmid, vm_name, node, config),
         "guest_config": result.get("guest_config"),
         "firewall_config": result.get("firewall_config"),
+        "highly_available": in_ha(located),
+        "guest_network": guest_network,
     }
     pve_details = {
         "task_id": str(task.get("id") or ""),

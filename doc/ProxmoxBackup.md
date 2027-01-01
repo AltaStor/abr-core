@@ -433,7 +433,12 @@ consistent, and each session warns of it.
 Per VM (`vm_config` in the manifest): the guest configuration PVE handed to the backup, with its `#qmdump#map` lines,
 and the firewall configuration; the parsed configuration, the node, firmware, processors, memory and network adapters
 (bridge, MAC address, VLAN, link state); the vzdump task's UPID, the configuration and firewall digests and the power
-state the stopped-VM check compares.
+state the stopped-VM check compares; whether the cluster's HA manager looks after the VM.
+
+Of a running guest also its network as the QEMU guest agent reports it (`guest_network`): the interfaces that have the
+MAC address of one of the VM's adapters, with their names and addresses. The agent tells neither DHCP nor gateways nor
+DNS servers. When there is nothing, `missing` says why: `vm_not_running`, `agent_off`, `not_permitted` (the token lacks
+`VM.GuestAgent.Audit`), `no_answer` or `nothing_reported`. Restores to Proxmox VE do not use it.
 
 Per disk: its configuration key (`scsi0`, `efidisk0`, `tpmstate0`), volume and storage, size, the bitmap asked for and
 the one PVE granted, full or incremental, and where its backup is in the repository.

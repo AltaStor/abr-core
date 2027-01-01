@@ -46,6 +46,7 @@ from .vcenter_hardware import (
     plan_cores_per_socket,
     plan_nic_model,
     recorded_vm_settings,
+    reported_guest_network,
     tpm_obstacle,
     video_card_spec,
 )
@@ -1614,7 +1615,10 @@ class VCenterNode(Hypervisor):
             "memory_mb": summary.config.memorySizeMB,
             "power_state": str(summary.runtime.powerState),
             "source_host": getattr(host, "name", None),
+            "notes": str(getattr(config, "annotation", None) or ""),
+            "highly_available": bool(getattr(getattr(runtime, "dasVmProtection", None), "dasProtected", False)),
             "network_adapters": adapters,
+            "guest_network": reported_guest_network(vm),
             "boot_order": _boot_order_entries(config),
             **recorded_vm_settings(config),
         }

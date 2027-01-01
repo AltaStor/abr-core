@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping
 from urllib.parse import quote
 
+from .. import guest_network
 from ..hypervisor import Hypervisor, ProgressCallback
 from .pve_api import DEFAULT_PORT, PveApi, PveApiError, PvePermissionError
 from .ssh import DEFAULT_PORT as SSH_PORT
@@ -376,6 +377,35 @@ def guest_address(interfaces: Any) -> str | None:
     return str(found[0]) if found else None
 
 
+def adapter_interfaces(adapters: list[dict[str, Any]], interfaces: list[Any]) -> list[dict[str, Any]]:
+    """The guest agent's interfaces that have the MAC address of one of the VM's network adapters.
+
+    The others, such as loopback and the interfaces of containers, belong to no adapter.
+    A bridge, a bond or a VLAN on top of an adapter's interface has its address too, and is listed beside it.
+    """
+    labels = {guest_network.mac_address(adapter["mac"]): adapter["name"] for adapter in adapters}
+    found = []
+    for interface in interfaces:
+        mac = guest_network.mac_address(interface.get("hardware-address")) if isinstance(interface, Mapping) else None
+        if mac is None or mac not in labels:
+            continue
+        addresses = [entry for entry in interface.get("ip-addresses") or [] if isinstance(entry, Mapping)]
+        found.append(
+            guest_network.interface(
+                adapter=labels[mac],
+                mac=mac,
+                name=str(interface.get("name") or "") or None,
+                addresses=[(entry.get("ip-address"), entry.get("prefix")) for entry in addresses],
+            )
+        )
+    return found
+
+
+def in_ha(resource: Mapping[str, Any]) -> bool:
+    """Whether the cluster's HA manager looks after a VM of the cluster's resources."""
+    return str(resource.get("hastate") or "") not in ("", "ignored")
+
+
 def _drive_order(key: str) -> tuple[int, int, str]:
     match = re.match(r"^(ide|sata|scsi|virtio|efidisk|tpmstate)(\d+)$", key)
     if not match:
@@ -658,8 +688,8 @@ class PveNode(Hypervisor):
             return ""
         return str((status.get("cpuinfo") or {}).get("model") or "").strip()
 
-    def guest_ip_address(self, node: str, vm_id: str) -> str | None:
-        """The VM's address as its QEMU guest agent reports it, None when the agent does not answer. PVE 9 asks for
+    def _agent_interfaces(self, node: str, vm_id: str) -> tuple[list[Any], str | None]:
+        """The guest's interfaces as its QEMU guest agent reports them, or why there are none. PVE 9 asks for
         VM.GuestAgent.Audit, which clusters set up before it was added to AltaStor's role lack until set up again."""
         path = f"/nodes/{quote(node, safe='')}/qemu/{quote(str(vm_id), safe='')}/agent/network-get-interfaces"
         try:
@@ -671,12 +701,26 @@ class PveNode(Hypervisor):
                     "The PVE token may not ask the guest agents for the VMs' addresses (VM.GuestAgent.Audit): edit "
                     "the environment with root's password to set the cluster up again"
                 )
-            return None
+            return [], guest_network.NOT_PERMITTED
         except PveApiError as exc:
             # The agent is configured but not running in the guest, or did not answer in time.
             logger.debug("No address from the guest agent of VM %s on node %s: %s", vm_id, node, exc)
-            return None
-        return guest_address((answer or {}).get("result") if isinstance(answer, Mapping) else None)
+            return [], guest_network.NO_ANSWER
+        interfaces = answer.get("result") if isinstance(answer, Mapping) else None
+        return (interfaces, None) if isinstance(interfaces, list) else ([], guest_network.NO_ANSWER)
+
+    def guest_ip_address(self, node: str, vm_id: str) -> str | None:
+        """The VM's address as its QEMU guest agent reports it, None when the agent does not answer."""
+        return guest_address(self._agent_interfaces(node, vm_id)[0])
+
+    def reported_guest_network(self, node: str, vm_id: str, config: Mapping[str, Any], power_state: Any) -> dict[str, Any]:
+        """The guest's network for a backup, as its QEMU guest agent reports it."""
+        if power_state != "running":
+            return guest_network.report([], guest_network.VM_NOT_RUNNING)
+        if not agent_enabled(config):
+            return guest_network.report([], guest_network.AGENT_OFF)
+        interfaces, missing = self._agent_interfaces(node, vm_id)
+        return guest_network.report(adapter_interfaces(vm_network_adapters(vm_id, config), interfaces), missing)
 
     def bridges(self, node: str) -> list[str]:
         try:
@@ -930,7 +974,13 @@ class PveNode(Hypervisor):
         vm_id, node = str(located.get("vmid")), str(located.get("node") or "")
         config = self.vm_config(node, vm_id)
         metadata = restore_metadata(vm_id, str(config.get("name") or located.get("name") or ""), node, config)
-        return {**metadata, "vm_id": vm_id, "disks": vm_disks(vm_id, config)}
+        return {
+            **metadata,
+            "vm_id": vm_id,
+            "highly_available": in_ha(located),
+            "guest_network": self.reported_guest_network(node, vm_id, config, located.get("status")),
+            "disks": vm_disks(vm_id, config),
+        }
 
     # ---- backup and restore -----------------------------------------------------------------------------------------
 

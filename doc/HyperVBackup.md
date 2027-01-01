@@ -458,6 +458,12 @@ VM and one in place set back those that differ. A setting the host refuses, for
 example SR-IOV on a switch without it, is a warning. Access control lists and
 isolation by virtual subnet are not recorded.
 
+Of a running guest also its network as the integration services report it, by
+adapter (`guest_network`): whether an address comes from a DHCP server, the
+addresses, the gateways and the DNS servers. A Linux guest may not tell about
+DHCP; it is recorded as unknown then. When nothing is reported, `missing` says
+why, for example `vm_not_running`. Restores to Hyper-V do not use it.
+
 Per disk: controller slot, the base disk path and identifier, virtual size,
 logical and physical sector size, block size, VHDX type, the RCT id, and where
 its backup is in the repository.

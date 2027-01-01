@@ -16,6 +16,7 @@ from python.srv.plugins.pve.pve import (
     access_from_record,
     agent_enabled,
     guest_address,
+    in_ha,
     parse_property_string,
     parse_size,
     vm_disks,
@@ -720,6 +721,55 @@ class NodeTests(unittest.TestCase):
         )
         self.assertEqual(metadata["config"]["digest"], "2365dec717aef5b6")
         self.assertEqual([disk["drive"] for disk in metadata["disks"]][:2], ["scsi0", "scsi1"])
+
+    def test_restore_metadata_has_the_guests_interfaces_that_belong_to_an_adapter(self):
+        fake = _cluster()
+        fake.routes[("GET", "/nodes/node1/qemu/9002/config")] = {"data": {**CONFIG_9002, "agent": "1"}}
+        address = {"ip-address": "192.0.2.10", "prefix": 24}
+        fake.routes[("GET", "/nodes/node1/qemu/9002/agent/network-get-interfaces")] = {
+            "data": {
+                "result": [
+                    {"name": "lo", "hardware-address": "00:00:00:00:00:00", "ip-addresses": [{"ip-address": "127.0.0.1", "prefix": 8}]},
+                    {"name": "ens18", "hardware-address": "bc:24:11:3a:42:7e"},
+                    # A bridge on top of the adapter's interface has its MAC address, and the address of the guest.
+                    {"name": "br0", "hardware-address": "bc:24:11:3a:42:7e", "ip-addresses": [address]},
+                    {"name": "docker0", "hardware-address": "02:42:ac:11:00:02", "ip-addresses": [{"ip-address": "172.17.0.1", "prefix": 16}]},
+                ]
+            }
+        }
+
+        network = self.node(fake).get_vm_restore_metadata("9002")["guest_network"]
+
+        self.assertEqual(
+            [(item["adapter"], item["name"], item["addresses"]) for item in network["interfaces"]],
+            [("net0", "ens18", []), ("net0", "br0", [{"address": "192.0.2.10", "prefix": 24}])],
+        )
+        self.assertEqual((network["interfaces"][1]["dhcp"], network["interfaces"][1]["gateways"], network["missing"]), (None, None, None))
+
+    def test_a_guest_that_reports_no_network_says_why(self):
+        def refused(status: int, reason: bytes) -> httpx.Response:
+            return httpx.Response(status, json={"data": None}, extensions={"reason_phrase": reason})
+
+        on, off = {**CONFIG_9002, "agent": "1"}, CONFIG_9002
+        nothing = {"data": {"result": []}}
+        for missing, config, state, answer, asked in (
+            ("vm_not_running", on, "stopped", nothing, False),
+            ("agent_off", off, "running", nothing, False),
+            ("not_permitted", on, "running", refused(403, b"Permission check failed"), True),
+            ("no_answer", on, "running", refused(500, b"QEMU guest agent is not running"), True),
+            ("no_answer", on, "running", {"data": None}, True),
+            ("nothing_reported", on, "running", nothing, True),
+        ):
+            with self.subTest(missing):
+                fake = _cluster()
+                fake.routes[("GET", "/nodes/node1/qemu/9002/agent/network-get-interfaces")] = answer
+                report = self.node(fake).reported_guest_network("node1", "9002", config, state)
+                self.assertEqual(report, {"interfaces": [], "dns_servers": None, "missing": missing})
+                self.assertEqual(bool(fake.requests), asked)
+
+    def test_a_vm_is_highly_available_when_the_ha_manager_looks_after_it(self):
+        states = ({"hastate": "started"}, {"hastate": "stopped"}, {"hastate": "ignored"}, {"hastate": ""}, {})
+        self.assertEqual([in_ha(state) for state in states], [True, True, False, False, False])
 
 
 

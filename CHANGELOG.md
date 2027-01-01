@@ -15,6 +15,11 @@ All notable changes to this project are documented in this file.
 - The system information (`GET /api/v1/system/info`) says how the server was installed: `installation` is `appliance`
   when it runs from the appliance image, which marks itself with the file `/etc/altastor-backup/appliance`, and
   `package` otherwise.
+- A restore point records what the guest's network looks like from inside, as VMware Tools, the Hyper-V integration
+  services or the QEMU guest agent report it: the addresses of each network adapter and, where the platform tells them,
+  DHCP, gateways and DNS servers. When the guest reports nothing, it records why. On vSphere it also records the VM's
+  notes and whether vSphere HA protects it, on Proxmox VE whether the HA manager looks after it. This prepares restores
+  to another hypervisor; the restores of this version do not use it, and a guest that does not answer fails no backup.
 
 ### Changed
 

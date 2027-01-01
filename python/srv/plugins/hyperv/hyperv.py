@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
+from itertools import zip_longest
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any, Dict, List, Tuple
@@ -29,6 +30,7 @@ from ...core.storage_tool import (
     redact_disk_tool_command,
     split_disk_tool_secrets,
 )
+from .. import guest_network
 from ..hypervisor import Hypervisor, ProgressCallback, guest_ip_address
 from . import kerberos, vhdx_tool
 from .winrm_session import keep_signed_in
@@ -324,6 +326,35 @@ def recorded_mac(adapter: Dict[str, Any]) -> str:
     """
     mac = re.sub(r"[^0-9A-Fa-f]", "", str(adapter.get("mac") or "")).upper()
     return mac if len(mac) == 12 and mac != "000000000000" else ""
+
+
+def reported_guest_network(config: Dict[str, Any], interfaces: Any) -> Dict[str, Any]:
+    """The guest's network as its integration services report it, under the labels of the VM's adapters."""
+    if str(config.get("power_state") or "") != "Running":
+        return guest_network.report([], guest_network.VM_NOT_RUNNING)
+    adapters = {
+        str(adapter.get("adapter_id") or "").upper(): adapter
+        for adapter in config.get("network_adapters") or []
+        if isinstance(adapter, dict)
+    }
+    windows = "windows" in str(config.get("guest_os") or "").lower()
+    found = []
+    for row in interfaces if isinstance(interfaces, list) else []:
+        adapter = adapters.get(str(row.get("adapter_id") or "").upper()) if isinstance(row, dict) else None
+        if adapter is None:
+            continue
+        found.append(
+            guest_network.interface(
+                adapter=str(adapter.get("label") or ""),
+                mac=adapter.get("mac"),
+                # A Linux guest answers no as well when its distribution's script cannot tell.
+                dhcp=True if row.get("dhcp") else False if windows else None,
+                addresses=zip_longest(row.get("addresses") or [], row.get("subnets") or []),
+                gateways=row.get("gateways") or [],
+                dns_servers=row.get("dns_servers") or [],
+            )
+        )
+    return guest_network.report(found)
 
 
 def recorded_vlan(adapter: Dict[str, Any]) -> Dict[str, Any]:
@@ -1370,6 +1401,7 @@ class HyperVNode(Hypervisor):
         if not rows:
             raise HyperVError(f"Hyper-V returned no configuration for VM {vm_name}")
         config = dict(rows[0])
+        config["guest_network"] = reported_guest_network(config, config.pop("guest_interfaces", None))
         config.setdefault("guest_id", None)
         config.setdefault("scsi_controller_type", None)
         return config

@@ -937,6 +937,7 @@ class FakeCluster:
         self.storages: list[dict] = [{"storage": "local-lvm", "active": 1}]
         self.storage_configs: list[dict] = []
         self.cluster_name: str | None = "pve-lab"
+        self.guest_questions: list[tuple] = []
 
     def vm_state(self, node, vmid):
         return self.state
@@ -958,6 +959,10 @@ class FakeCluster:
 
     def shell(self, node):
         return self.shell_
+
+    def reported_guest_network(self, node, vm_id, config, power_state):
+        self.guest_questions.append((node, vm_id, power_state))
+        return {"interfaces": [], "dns_servers": None, "missing": "agent_off"}
 
     def get_service_type(self):
         return "cluster" if self.cluster_name else "node"
@@ -1067,6 +1072,11 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(
             (manifest["task_id"], manifest["vm_config"]["guest_config"], manifest["pve"]["archive"]),
             ("task-1", "name: web\n", "backup/9002/qemu-1795130093"),
+        )
+        self.assertEqual(cluster.guest_questions, [("node1", "9002", "running")])
+        self.assertEqual(
+            (manifest["vm_config"]["guest_network"]["missing"], manifest["vm_config"]["highly_available"]),
+            ("agent_off", False),
         )
         self.assertEqual(
             sorted(cluster.shell_.removed),
