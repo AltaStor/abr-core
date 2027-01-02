@@ -113,10 +113,25 @@ Most of it is done on the disks, before the VM is started for the first time:
 | Tools of the source platform | Their services and drivers are turned off and their filters taken out of the device classes. A driver of Windows with the same name stays |
 | Network settings | Read, for the first start |
 
-The rest needs a running Windows. The service `AltaStorFirstBoot` does it at the first start and then removes itself: it
-adds the drivers, removes the devices of the source platform, sets the static addresses, uninstalls the old tools and
-installs the new ones. Its files and its log are in `C:\ProgramData\AltaStor\FirstBoot`, which only administrators
-can open. `C:\ProgramData\AltaStor\conversion.json` lists what was changed.
+The rest needs a running Windows. The service `AltaStorFirstBoot` does it at the first start, in this order:
+
+| | |
+|---|---|
+| Drivers | Adds the driver packages of the new platform the regular way, for Proxmox VE |
+| Old devices | Removes the devices of the source platform that the new VM does not have, with the names and addresses they hold |
+| Network | With `keep`, gives each new adapter the name and the settings of its connection. It finds the adapter by its MAC address |
+| Old tools | Runs their uninstallers. Where one refuses to run on the new platform, it removes the services, folders and registry keys of the tools one by one. The driver packages of the source platform go as well, unless a device of the new VM uses one |
+| New tools | Runs the installer from the payload folder, or for vSphere from the CD that the host offers |
+| SAN policy | Sets the one that Windows had |
+
+A step that Windows refuses is tried three times, and then the next one runs. When a step needs it, which the removal
+and the installation of tools do, the service restarts Windows once, after the last step. Then it removes itself and
+the files it brought.
+
+`C:\ProgramData\AltaStor\FirstBoot`, which only administrators can open, keeps `firstboot.log` and `report.json`.
+The report says for each step whether it is `done` or `failed`, what it did, and why it failed. After a failed step the
+installers stay in that folder too, and `abr-firstboot run` there, as an administrator, tries the failed steps again
+once their cause is gone. `C:\ProgramData\AltaStor\conversion.json` lists what was changed on the disks.
 
 With `keep`, each connection keeps its name, IPv4 and IPv6 addresses, gateways, DNS servers and suffix, routes, metric
 and MTU. WINS servers are not carried over. The adapters of the new VM are told apart by the MAC address in the name of

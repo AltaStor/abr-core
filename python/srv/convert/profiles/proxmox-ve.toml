@@ -1,7 +1,7 @@
 # What a guest needs on Proxmox VE. The controllers and adapters have the names a restore chooses them by.
 # linux_modules are kernel modules, windows_drivers services of Windows. windows_inf are driver packages of Windows, of
 # which an adapter needs one. status is the way the first boot reports: kvp, guestinfo or file.
-version = 2
+version = 3
 platform = "proxmox-ve"
 status = "file"
 name = "Proxmox VE"
@@ -25,6 +25,7 @@ windows_inf = ["net1ix64.inf", "net1ic64.inf"]
 # What Windows gets for this platform. The installer is on the ISO, and the ISO in the payload folder of the server.
 [windows]
 tools = "the virtio-win guest tools"
+installed_as = "Virtio-win-guest-tools"
 iso = "virtio-win-*.iso"
 iso_version = "0.1.302"
 installer = "virtio-win-guest-tools.exe"

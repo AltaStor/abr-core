@@ -50,9 +50,10 @@ class DriverPackage:
 @dataclass(frozen=True)
 class WindowsPayload:
     """What Windows gets on a platform: driver packages from an ISO, and the installer of its guest tools, which is on
-    the ISO, a file of its own or on a CD in the VM."""
+    the ISO, a file of its own or on a CD in the VM. installed_as is how Windows names the tools once they are there."""
 
     tools: str = ""
+    installed_as: str = ""
     iso: str = ""
     iso_version: str = ""
     installer: str = ""
@@ -65,7 +66,8 @@ class WindowsPayload:
 @dataclass(frozen=True)
 class WindowsLeftovers:
     """What of a platform Windows does not need on another one. Names of services belong to the tools alone, and a
-    driver can have the name of one of Windows."""
+    driver can have the name of one of Windows. folders and registry_keys are what an uninstaller leaves, and what is
+    removed in its place when it refuses to run."""
 
     vendors: tuple[str, ...] = ()
     products: tuple[str, ...] = ()
@@ -73,6 +75,7 @@ class WindowsLeftovers:
     drivers: tuple[str, ...] = ()
     devices: tuple[str, ...] = ()
     folders: tuple[str, ...] = ()
+    registry_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

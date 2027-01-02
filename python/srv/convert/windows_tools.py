@@ -10,7 +10,7 @@ Their uninstallers need a running Windows, so the first boot runs them. What it 
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Mapping
 
 from python.srv.convert import appliance, registry, windows_files
 from python.srv.convert.context import Context
@@ -22,6 +22,7 @@ STARTED = frozenset({0, 1, 2})
 FILTERS = ("UpperFilters", "LowerFilters")
 UNINSTALL = tuple(f"{view}Microsoft\\Windows\\CurrentVersion\\Uninstall" for view in ("", "WOW6432Node\\"))
 PRODUCT_CODE = re.compile(r"\{[0-9A-Fa-f-]{36}\}")
+NO_RESTART = "/norestart"
 
 
 def _is_of_windows(context: Context, hive: registry.Hive, key: str, name: str) -> bool:
@@ -87,6 +88,15 @@ def _old_devices(context: Context, hive: registry.Hive) -> list[str]:
     return sorted(found)
 
 
+def _command(product: Mapping[str, Any]) -> str | None:
+    """The command that removes a product without questions. The first boot restarts Windows itself, once, so a setup
+    that is a bundle of several products is told to leave that."""
+    command = product.get("QuietUninstallString")
+    if command and "BundleProviderKey" in product and NO_RESTART not in str(command).lower():
+        return f"{command} {NO_RESTART}"
+    return str(command) if command else None
+
+
 def _products(context: Context) -> list[dict[str, Any]]:
     """The installed tools. The setup that installed several products comes first, since it removes them all."""
     wanted = tuple(name.lower() for name in context.source.leftovers.products)
@@ -104,7 +114,7 @@ def _products(context: Context) -> list[dict[str, Any]]:
                         "name": title,
                         "version": str(product.get("DisplayVersion") or ""),
                         "product_code": name if installer else None,
-                        "command": None if installer else product.get("QuietUninstallString"),
+                        "command": None if installer else _command(product),
                     }
                 )
     return sorted(found, key=lambda product: (product["command"] is None, product["name"]))
@@ -133,13 +143,14 @@ def retire(context: Context) -> None:
         return
     context.first_boot["remove_tools"] = {
         "products": products,
-        # What to remove by hand when an uninstaller refuses to run on another platform
+        # What an uninstaller leaves, and what to remove one by one when it refuses to run on another platform
         "services": services,
         "folders": [
             folder
             for folder in leftovers.folders
             if context.g.is_dir(windows_files.guest_path(context.g, folder.replace("\\", "/")))
         ],
+        "registry_keys": list(leftovers.registry_keys),
         "driver_vendors": list(leftovers.vendors),
     }
     names = ", ".join(f"{product['name']} {product['version']}".strip() for product in products)

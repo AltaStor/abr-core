@@ -37,6 +37,11 @@ All notable changes to this project are documented in this file.
   changed on the disks, and its static addresses, the old and the new tools are left to a service at the first start.
   The report says what the server or Windows lacks for it. New settings `ALTASTOR_CONVERT_PAYLOAD_DIR` and
   `ALTASTOR_FIRST_BOOT_AGENT`.
+- The service of the first start is `abr-firstboot.exe` of abr-disk-tools, and the restore tells it three things more:
+  the folders and registry keys that VMware Tools leave behind, which are also removed in the place of an uninstaller
+  that refuses to run off vSphere, the name under which Windows lists the new tools, so that an installer that is gone
+  after a restart counts as done, and `/norestart` for the uninstaller of the virtio-win guest tools, so that the one
+  restart is left to the service.
 
 ### Changed
 

@@ -223,6 +223,8 @@ class OldToolsTests(unittest.TestCase):
         )
         self.assertEqual(removal["services"], ["VMTools", "vmci", "vmmouse"])
         self.assertEqual(removal["folders"], ["Program Files\\VMware\\VMware Tools"])
+        self.assertIn("SOFTWARE\\VMware, Inc.\\VMware Tools", removal["registry_keys"])
+        self.assertEqual(removal["driver_vendors"], ["VMware", "Broadcom"])
 
     def test_tools_that_stay_are_left_as_they_are(self) -> None:
         g = self.guest()
@@ -240,7 +242,9 @@ class OldToolsTests(unittest.TestCase):
             f"SOFTWARE\\WOW6432Node\\{uninstall}\\bundle": {
                 "DisplayName": "Virtio-win-guest-tools",
                 "QuietUninstallString": "setup.exe /uninstall /quiet",
+                "BundleProviderKey": "{d76c31f9}",
             },
+            f"SOFTWARE\\{uninstall}\\spice": {"DisplayName": "Spice Agent", "QuietUninstallString": "remove.exe /S"},
             f"SOFTWARE\\{uninstall}\\other": {"DisplayName": "Another program"},
         }
         context = context_of(WindowsGuest(keys=keys), "proxmox-ve", "vsphere")
@@ -249,7 +253,12 @@ class OldToolsTests(unittest.TestCase):
         products = context.first_boot["remove_tools"]["products"]
         self.assertEqual(
             [(product["name"], product["command"] or product["product_code"]) for product in products],
-            [("Virtio-win-guest-tools", "setup.exe /uninstall /quiet"), ("QEMU guest agent", code)],
+            [
+                ("Spice Agent", "remove.exe /S"),
+                # The setup of several products would restart Windows itself, in the middle of the first boot
+                ("Virtio-win-guest-tools", "setup.exe /uninstall /quiet /norestart"),
+                ("QEMU guest agent", code),
+            ],
         )
 
     def test_hyper_v_leaves_its_devices_only(self) -> None:
@@ -488,6 +497,14 @@ class FirstBootTests(unittest.TestCase):
             with self.subTest(sources=sources):
                 self.assertEqual(order["steps"][-1]["sources"], sources)
                 self.assertEqual(f"{FOLDER}/tools/{name}" in g.files, bool(payload))
+                self.assertEqual(order["steps"][-1]["product"], "VMware Tools")
+
+    def test_the_agent_is_told_how_windows_names_the_installed_tools(self) -> None:
+        g = WindowsGuest(keys=control_sets("Services\\x", {}))
+        install = self.staged(g, "vsphere", "proxmox-ve")["steps"][-1]
+
+        self.assertEqual((install["name"], install["product"]), ("install_tools", "Virtio-win-guest-tools"))
+        self.assertEqual(install["sources"], [{"file": "tools/virtio-win-guest-tools.exe"}])
 
     def test_hyper_v_and_a_choice_without_tools_install_nothing(self) -> None:
         for arguments, options in ((("vsphere", "hyper-v"), {}), (("vsphere", "proxmox-ve"), {"install_tools": False})):

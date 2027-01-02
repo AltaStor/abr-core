@@ -1,7 +1,7 @@
 # What a guest needs on vSphere. The controllers and adapters have the names a restore chooses them by.
 # linux_modules are kernel modules, windows_drivers services of Windows. windows_inf are driver packages of Windows, of
 # which an adapter needs one. status is the way the first boot reports: kvp, guestinfo or file.
-version = 2
+version = 3
 platform = "vsphere"
 status = "guestinfo"
 name = "VMware"
@@ -30,6 +30,7 @@ windows_inf = ["net1ix64.inf", "net1ic64.inf"]
 # installer in the payload folder of the server.
 [windows]
 tools = "VMware Tools"
+installed_as = "VMware Tools"
 cd_installer = "setup64.exe"
 installer_file = "VMware-tools-*-x64.exe"
 installer_arguments = '/S /v "/qn REBOOT=R"'
@@ -37,6 +38,7 @@ installer_arguments = '/S /v "/qn REBOOT=R"'
 # What of this platform Windows does not need on another one. vendors are the providers of its driver packages.
 # devices are the beginnings of the names that Windows keeps its devices under.
 # Windows has a pvscsi of its own, so that one is not here.
+# folders and registry_keys, below HKEY_LOCAL_MACHINE, are what the uninstaller leaves. They go after it, or in its place.
 [windows_leftovers]
 vendors = ["VMware", "Broadcom"]
 products = ["VMware Tools"]
@@ -73,4 +75,18 @@ drivers = [
     "vmwefifw",
 ]
 devices = ['PCI\VEN_15AD&', 'ROOT\VMWVMCIHOSTDEV\', 'ACPI\VMW']
-folders = ['Program Files\VMware\VMware Tools', 'Program Files\Common Files\VMware\Drivers']
+folders = [
+    'Program Files\VMware\VMware Tools',
+    'Program Files\Common Files\VMware\Drivers',
+    'ProgramData\VMware\VMware Tools',
+    'ProgramData\VMware\VMware VGAuth',
+    'ProgramData\VMware\VMware CAF',
+]
+registry_keys = [
+    'SOFTWARE\VMware, Inc.\VMware Tools',
+    'SOFTWARE\VMware, Inc.\VMware VGAuth',
+    'SOFTWARE\VMware, Inc.\VMware CAF',
+    'SOFTWARE\VMware, Inc.\VMware Drivers',
+    'SOFTWARE\VMware, Inc.\CbLauncher',
+    'SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\vmwTimeProvider',
+]

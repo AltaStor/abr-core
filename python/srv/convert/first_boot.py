@@ -4,8 +4,10 @@
 """What a changed Windows guest does at its first start: a service with its files, and the steps it goes through.
 
 steps.json is the order for abr-firstboot.exe. format is its version: the agent refuses one that it does not know.
-The agent runs the steps in their order, tries each up to the given number of times, restarts Windows when one of them
-asks for it, and removes itself. It leaves its log and the report, and takes steps.json away once it is done.
+The agent runs the steps in their order, tries each up to the given number of times, restarts Windows once when one of
+them asks for it, and removes itself. It leaves firstboot.log and report.json, and takes steps.json, the drivers and
+the installers away once it is done. Its sources are in abr-disk-tools, folder guest-agent, with the fields of both
+files.
 """
 
 from __future__ import annotations
@@ -53,7 +55,11 @@ def _installer(context: Context) -> tuple[dict[str, Any] | None, dict[str, str]]
     elif given.get("installer"):
         files[f"tools/{os.path.basename(given['installer'])}"] = given["installer"]
     sources += [{"file": name} for name in files]
-    return {"name": "install_tools", "sources": sources, "arguments": wanted.installer_arguments}, files
+    step = {"name": "install_tools", "sources": sources, "arguments": wanted.installer_arguments}
+    if wanted.installed_as:
+        # A host takes its CD out again once the tools are there, and the agent can be started once more after that
+        step["product"] = wanted.installed_as
+    return step, files
 
 
 def _has_network_driver(context: Context, files: dict[str, str]) -> bool:
