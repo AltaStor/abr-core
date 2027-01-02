@@ -262,6 +262,8 @@ All notable changes to this project are documented in this file.
   each is marked backup=0", though no disk was marked so. It says that PVE holds the VM locked now.
 - Proxmox VE: an in-place restore of a VM that a restore cut short had left locked was refused with "is now named VM
   <VMID>". It names the lock now, and the command that lifts it.
+- File-level restore: a session on a copied restore point, and the name of its archive, gave the time of the copy as the
+  time the point was taken. They give the time of the backup now.
 
 ## v26.12 (2026-12-25)
 
