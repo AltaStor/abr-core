@@ -23,3 +23,13 @@ def cause_named(exc: BaseException, names: frozenset[str]) -> BaseException | No
         item = item.__cause__ or item.__context__
     return None
 
+
+def license_refusal_text(exc: BaseException, esxi_host: str, operation: str) -> str:
+    fault = cause_named(exc, REFUSED_BY_LICENSE)
+    if fault is None:
+        return ""
+    said = " ".join(str(getattr(fault, "msg", "") or "").split()).rstrip(".")
+    return (
+        f"The license of ESXi host {esxi_host} does not allow {operation}: a license that includes "
+        f"{'them' if operation.endswith('s') else 'it'} is needed" + (f" (VMware says: {said})" if said else "")
+    )

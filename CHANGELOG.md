@@ -251,6 +251,8 @@ All notable changes to this project are documented in this file.
 - vSphere: a VM restored, or a replica created, while vCenter did not answer at the end stayed blocked for Storage vMotion
   and DRS, and the session had no warning. The server keeps trying until the block is lifted now, also after a restart,
   and the session has a warning, as after a backup.
+- vSphere: a restore or a replication to an ESXi host whose license does not allow it failed with the raw fault object of
+  the VMware library. The message names the host and its license now, as for a backup.
 
 ## v26.12 (2026-12-25)
 

@@ -70,7 +70,7 @@ from ...core.storage_tool import (
     STORAGE_LAYOUT_BY_ID,
     STORAGE_LAYOUT_BY_NAME,
 )
-from ...core.utils import REFUSED_BY_LICENSE, cause_named, utc_now
+from ...core.utils import license_refusal_text, utc_now
 from ..hypervisor import QuiesceFailedError
 from ...services.backup_mode import (
     encryption_changed_since_last_backup,
@@ -1445,14 +1445,8 @@ def _disk_failure_message(
 
 
 def _license_refusal(exc: BaseException, esxi_host: str) -> VCenterBackupError | None:
-    fault = cause_named(exc, REFUSED_BY_LICENSE)
-    if fault is None:
-        return None
-    said = " ".join(str(getattr(fault, "msg", "") or "").split()).rstrip(".")
-    return VCenterBackupError(
-        f"The license of ESXi host {esxi_host} does not allow backups: a license that includes them is needed"
-        + (f" (VMware says: {said})" if said else "")
-    )
+    refusal = license_refusal_text(exc, esxi_host, "backups")
+    return VCenterBackupError(refusal) if refusal else None
 
 
 def _cleanup_message(exc: BaseException) -> str:

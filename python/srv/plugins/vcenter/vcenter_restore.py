@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import time
@@ -33,7 +34,7 @@ from ...core.storage_tool import (
 )
 from ...core.subprocess_util import ProcessCancelled, run_capped
 from ...core.task_executor import TaskStopRequested, cancel_requested
-from ...core.utils import utc_now
+from ...core.utils import REFUSED_BY_LICENSE, cause_named, license_refusal_text, utc_now
 from ...services import session_manifests
 from .disk_transport import (
     SOAP,
@@ -1168,6 +1169,24 @@ def _restored_adapters(vm_config: dict[str, Any], parameters: dict[str, Any], *,
     return remapped_adapters
 
 
+def _naming_the_license(restore: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    @functools.wraps(restore)
+    def run(task: dict[str, Any], progress_callback: ProgressCallback = None) -> dict[str, Any]:
+        try:
+            return restore(task, progress_callback)
+        except TaskStopRequested:
+            raise
+        except Exception as exc:
+            parameters = task.get("parameters") if isinstance(task.get("parameters"), dict) else {}
+            if parameters.get("replica_marker") or cause_named(exc, REFUSED_BY_LICENSE) is None:
+                raise
+            host = str(parameters.get("target_host_name") or _get_hypervisor(task)["metadata"]["host"])
+            raise VCenterBackupError(license_refusal_text(exc, host, "restores")) from exc
+
+    return run
+
+
+@_naming_the_license
 def run_vcenter_restore(
     task: dict[str, Any],
     progress_callback: ProgressCallback = None,

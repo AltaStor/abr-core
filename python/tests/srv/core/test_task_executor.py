@@ -8262,6 +8262,30 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertFalse(FakeVCenterNode.attachments[0]["thin_provisioned"])
         self.assertTrue(FakeVCenterNode.attachments[0]["eager_zeroed"])
 
+    def test_a_host_whose_license_refuses_a_restore_is_named(self) -> None:
+        from pyVmomi import vim
+
+        said = "Current license or ESXi version prohibits execution of the requested operation."
+
+        def on_the_call(*_args, **_kwargs):
+            raise vim.fault.RestrictedVersion(msg=said)
+
+        def in_the_task(*_args, **_kwargs):
+            failure = RuntimeError(f"vCenter task failed: {said}")
+            failure.__cause__ = vim.fault.RestrictedVersion(msg=said)
+            raise RuntimeError("Could not create VM 'demo-vm-restored'") from failure
+
+        for refuse in (on_the_call, in_the_task):
+            with self.subTest(refuse=refuse.__name__), patch.object(FakeVCenterNode, "create_vm_shell", refuse):
+                result, _ = self._restore_two_disks([{}])
+
+                self.assertEqual(result["status"], "failed", result)
+                self.assertEqual(
+                    result["result"]["message"],
+                    "The license of ESXi host esx-01.local does not allow restores: a license that includes them is needed "
+                    "(VMware says: Current license or ESXi version prohibits execution of the requested operation)",
+                )
+
     def test_vm_restore_rejects_unsupported_disk_type_before_creating_vm(self) -> None:
         FakeVCenterNode.service_type = "HostAgent"
         HYPERVISORS["hv-vc"] = {
