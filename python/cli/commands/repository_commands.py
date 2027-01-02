@@ -1213,7 +1213,7 @@ class RepositoryCommands:
                     print(error.to_json(), file=sys.stderr)
                 else:
                     print(
-                        f"Error: Repository {label} was not {'checked' if args.dry_run else 'rebuilt'}: {error.message}",
+                        f"Error: Repository {label} was not {'checked' if args.dry_run else 'rebuilt'}: {error.described()}",
                         file=sys.stderr,
                     )
                 continue

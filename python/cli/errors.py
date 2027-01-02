@@ -18,6 +18,15 @@ from .exit_codes import (
 )
 
 
+ISSUES_SHOWN = 5
+
+
+def _issue_text(issue: dict[str, Any]) -> str:
+    location = [str(part) for part in issue.get("location") or []]
+    field_name = ".".join(location[1:] if location[:1] in (["query"], ["body"], ["path"], ["header"]) else location)
+    return ": ".join(text for text in (field_name, str(issue.get("message") or "")) if text)
+
+
 @dataclass(slots=True)
 class CliError:
     code: str
@@ -39,8 +48,16 @@ class CliError:
     def to_json(self) -> str:
         return json.dumps(self.to_payload(), indent=2, sort_keys=True)
 
+    def described(self) -> str:
+        issues = self.details.get("issues") if self.code == "validation_error" else None
+        told = [text for text in (_issue_text(issue) for issue in issues or [] if isinstance(issue, dict)) if text]
+        if not told:
+            return self.message
+        more = len(told) - ISSUES_SHOWN
+        return f"{self.message}: {'; '.join(told[:ISSUES_SHOWN])}" + (f"; and {more} more" if more > 0 else "")
+
     def to_text(self) -> str:
-        return f"Error: {self.message}"
+        return f"Error: {self.described()}"
 
 
 class CommandStopped(KeyboardInterrupt):

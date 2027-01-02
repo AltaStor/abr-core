@@ -243,6 +243,9 @@ All notable changes to this project are documented in this file.
   and wrote the disk from the start twice more before it failed. It fails at the first attempt now and says that the backup
   data is damaged, with the `abr backup verify` command that marks the damaged restore points. A backup that cannot be
   decrypted with the given key is named so too.
+- A command that the server refused for a value out of range said only "Request validation failed". The error line names
+  the field and its limit now, as in "limit: Input should be less than or equal to 500". The help of `abr session list`
+  says that `--limit` takes 1 to 500; it read as if a larger number were cut. The output of `--output json` is as before.
 
 ## v26.12 (2026-12-25)
 
