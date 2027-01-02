@@ -35,12 +35,13 @@ import shutil
 import functools
 import time
 from pathlib import Path, PureWindowsPath
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, Iterable, NamedTuple
 
 from ...core.mongo_db_wrapper import HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV
 from ...core.progress_limits import progress_timeout_seconds
 from ...core.storage_tool import (
     StorageToolError,
+    condense_disk_tool_message,
     describe_bytes,
     disk_tool_immutability_args,
     ensure_private_directory,
@@ -120,9 +121,17 @@ _NETWORK_LOST = re.compile(
     re.IGNORECASE,
 )
 _READ_FAILED = re.compile(
-    r"error reading file|failed to read from data file|failed to load data range|read error|reading \d+ bytes at \d+ failed",
+    r"error reading file|failed to read from data file|failed to load data range|read error|reading \d+ bytes at \d+(?: of '.*?')? failed",
     re.IGNORECASE,
 )
+_DATA_DAMAGED = re.compile(
+    r"CRC32C mismatch|ZSTD decompression error|(?:stored|decompressed) size mismatch|failed, after \d+ bytes: the file ends there",
+    re.IGNORECASE,
+)
+_DATA_CUT_SHORT = re.compile(r"the file ends there|failed to read from data file", re.IGNORECASE)
+_TARGET_UNWRITTEN = re.compile(r"failed to write \d+ bytes at offset", re.IGNORECASE)
+_KEY_REFUSED = re.compile(r"failed to decrypt backup chunk \d+", re.IGNORECASE)
+_RANGE_LOST = re.compile(r"failed to load data range", re.IGNORECASE)
 _S3_NETWORK = re.compile(
     r"network error|couldn't connect|could not connect|failed to connect|connection refused|connection reset"
     r"|timed out|timeout was reached|could not resolve host",
@@ -232,6 +241,26 @@ def lost_storage_reading(repository: dict[str, Any], storage_env: dict[str, str]
     if not share or not (_READ_FAILED.search(tool_error or "") or _NETWORK_LOST.search(tool_error or "")):
         return None
     return LostStorage(f"the repository share {share}", "open", "open", "opened", "opens", "the file server")
+
+
+def _named_in(rule: re.Pattern[str], lines: Iterable[str]) -> str:
+    told = [condense_disk_tool_message(line) for line in lines]
+    found = [line for line in told if rule.search(line)]
+    others = [line for line in told if line not in found and not _RANGE_LOST.search(line)]
+    if any("the file ends there" in line for line in found):
+        others = [line for line in others if not _DATA_CUT_SHORT.search(line)]
+    if not found or any(lost.search(line) for line in others for lost in (_READ_FAILED, _NETWORK_LOST, _S3_NETWORK)):
+        return ""
+    unwritten = [line.rstrip(".") for line in others if _WRITE_FAILED.search(line) or _TARGET_UNWRITTEN.search(line)]
+    return "; ".join([found[0].rstrip("!"), *unwritten])
+
+
+def damaged_data(lines: Iterable[str]) -> str:
+    return _named_in(_DATA_DAMAGED, lines)
+
+
+def refused_key(lines: Iterable[str]) -> str:
+    return _named_in(_KEY_REFUSED, lines)
 
 
 def _out_of_space_error(repository: dict[str, Any], exc: OSError) -> HyperVBackupError | None:

@@ -10,6 +10,8 @@ from python.srv.plugins.hyperv import vhdx_tool
 
 WRITE_ANCHORS = (b"failed to save data range at offset", b"Error: writing ", b"' failed when it was closed", b"Error: failed to create file '")
 READ_ANCHORS = (b"failed to load data range", b"Failed to read from data file!", b"Error: reading ")
+DAMAGE_ANCHORS = (b"CRC32C mismatch for restored chunk ", b"ZSTD decompression error: ", b"ecompressed size mismatch", b"the file ends there")
+KEY_ANCHORS = (b"Failed to decrypt backup chunk ",)
 
 
 class ShippedToolTextTests(unittest.TestCase):
@@ -24,6 +26,11 @@ class ShippedToolTextTests(unittest.TestCase):
 
         self.assertEqual(missing, [], "abr-vhdx-tool changed the texts hyperv_backup reads to tell a lost share")
 
+    def test_the_tool_still_prints_what_the_server_reads_as_damaged_data(self) -> None:
+        missing = [anchor.decode() for anchor in DAMAGE_ANCHORS + KEY_ANCHORS if anchor not in self.binary]
+
+        self.assertEqual(missing, [], "abr-vhdx-tool changed the texts hyperv_backup reads to tell damaged data and a wrong key")
+
     def test_each_anchor_is_one_the_server_rules_match(self) -> None:
         from python.srv.plugins.hyperv import hyperv_backup
 
@@ -34,7 +41,7 @@ class ShippedToolTextTests(unittest.TestCase):
             b"Error: failed to create file '": "failed to create file 'x': No such file or directory",
             b"failed to load data range": "failed to load data range 1",
             b"Failed to read from data file!": "Failed to read from data file!",
-            b"Error: reading ": "reading 1 bytes at 0 failed, after 0 bytes: No such file or directory",
+            b"Error: reading ": "reading 1 bytes at 0 of 'x' failed, after 0 bytes: No such file or directory",
         }
         for anchor, sample in samples.items():
             with self.subTest(anchor=anchor):

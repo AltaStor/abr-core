@@ -239,6 +239,10 @@ All notable changes to this project are documented in this file.
 - vSphere: an inventory rescan while a VM was inaccessible in vCenter, as when its datastore is away, gave the VM another ID
   and moved its backup jobs to it: the next backup was an extra full in a new chain, and the replication of the VM failed
   until the inventory was rescanned again. The VM keeps its ID and its jobs now, and the next backup goes on with the chain.
+- Hyper-V: a restore of a damaged backup from a repository shared over SMB said that the host "lost the repository share"
+  and wrote the disk from the start twice more before it failed. It fails at the first attempt now and says that the backup
+  data is damaged, with the `abr backup verify` command that marks the damaged restore points. A backup that cannot be
+  decrypted with the given key is named so too.
 
 ## v26.12 (2026-12-25)
 
