@@ -1319,7 +1319,14 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                             f"would not restore over it. VM {source_vmid} is left as it is; restore the backup as a new "
                             "VM"
                         )
-                    shell_left = failed_restore_shell(current, guest_config_smbios_uuid(guest_config))
+                    unlocked = {key: value for key, value in current.items() if key != "lock"}
+                    shell_left = failed_restore_shell(unlocked, guest_config_smbios_uuid(guest_config))
+                    if shell_left and current.get("lock"):
+                        raise PveRestoreError(
+                            f"{source_name} ({source_vmid}) is locked ({current['lock']}) by PVE and has no name and no "
+                            "disks, as while an in-place restore replaces it or after one was cut short. When no PVE task "
+                            f"of VM {source_vmid} runs, run qm unlock {source_vmid} on the node, then restore it again"
+                        )
                     if shell_left:
                         original_config = earlier_saved_config(str(task.get("hypervisor_id") or ""), source_vmid)
                         emit(
