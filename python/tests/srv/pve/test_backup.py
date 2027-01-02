@@ -1030,6 +1030,31 @@ class SessionTests(unittest.TestCase):
         with patch.object(pve_backup.PveNode, "from_record", return_value=cluster):
             return run_pve_backup(task, progress_callback=self.progress.append)
 
+    def test_a_vm_without_disks_to_back_up_is_refused_with_the_reason(self):
+        marked = "VM web (9002) has no disk vzdump backs up: each is marked backup=0"
+        excluded = {"name": "web", "scsi1": CONFIG["scsi1"], "ide2": CONFIG["ide2"]}
+        for config, parameters, message in (
+            ({"lock": "create", "memory": "128"}, {}, "web (9002) is locked (create) by PVE and has no disks while it is"),
+            (
+                {"lock": "create", "memory": "128"},
+                {"resolved_backup_type": "Incremental", "parent_point_id": "point-previous"},
+                "web (9002) is locked (create) by PVE and has no disks while it is",
+            ),
+            (excluded, {}, marked),
+            ({**excluded, "lock": "backup"}, {}, marked),
+            ({"name": "web", "ide2": CONFIG["ide2"]}, {}, "VM web (9002) has no disks to back up"),
+            ({"memory": "128"}, {}, "VM web (9002) has no disks to back up"),
+        ):
+            with self.subTest(config=config, parameters=parameters):
+                cluster = FakeCluster(None)
+                located = {"vmid": 9002, "node": "node1", "status": "stopped", "name": "VM 9002"}
+                with patch.object(cluster, "vm_config", lambda node, vmid: dict(config)), patch.object(
+                    cluster, "locate_vm", lambda vmid: located
+                ), self.assertRaises(PveBackupError) as caught:
+                    self.run_session(cluster, parameters)
+                self.assertEqual(str(caught.exception), message)
+                self.assertEqual(cluster.api.started, [])
+
     def test_a_first_backup_writes_the_run_file_starts_vzdump_and_registers_a_full(self):
         cluster = FakeCluster(
             _result(
