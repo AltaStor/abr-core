@@ -248,6 +248,9 @@ All notable changes to this project are documented in this file.
   says that `--limit` takes 1 to 500; it read as if a larger number were cut. The output of `--output json` is as before.
 - `abr job list` and `abr job info` showed a backup job whose only schedule is that of its full backups as "Manual only",
   though it runs by itself. It is shown as "By hand, and scheduled full backups" now, as in the web console.
+- vSphere: a VM restored, or a replica created, while vCenter did not answer at the end stayed blocked for Storage vMotion
+  and DRS, and the session had no warning. The server keeps trying until the block is lifted now, also after a restart,
+  and the session has a warning, as after a backup.
 
 ## v26.12 (2026-12-25)
 

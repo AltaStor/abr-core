@@ -50,14 +50,17 @@ from . import disk_lanes, vcenter_inplace
 from .vcenter import _fault_message
 from .vcenter_backup import (
     VCenterBackupError,
+    _access_lock_not_released,
     _build_vddk_args,
     _default_tool_path,
     _disk_tool_progress_reporter,
     _emit_progress,
+    _endpoint_name,
     _format_vm_spec,
     _get_hypervisor,
     _get_resource,
     _get_vm_resource,
+    _record_access_lock,
     _run_watched_disk_tool,
     _sanitize_name,
     _unexpected_data_mover_end,
@@ -179,6 +182,22 @@ def _warn_left_over(progress_callback: ProgressCallback, code: str, vm_name: str
         pass
 
 
+def _lift_relocation_block(
+    node: Any, task: dict[str, Any], vm_name: str, vm_moref: str, endpoint: str, progress_callback: ProgressCallback, *, set_for: str | None
+) -> None:
+    try:
+        node.release_access_lock(vm_name, vm_moref)
+    except TaskStopRequested:
+        return
+    except Exception as exc:
+        if set_for:
+            _access_lock_not_released(task, progress_callback, vm_name, vm_moref, exc, endpoint, set_for)
+        else:
+            logger.warning("Could not lift the block on relocating VM %s (task %s): %s", vm_name, task.get("id"), exc)
+        return
+    _record_access_lock(progress_callback, vm_name, None)
+
+
 def _remove_created_vm(
     node: Any, vm_name: str, vm_moref: str, host_name: str, progress_callback: ProgressCallback, *, for_replication: bool
 ) -> None:
@@ -193,6 +212,8 @@ def _remove_created_vm(
             vm_name,
             f"VM {vm_name} the restore created on {host_name} could not be removed ({_cleanup_failure(node, exc)}); {remedy}",
         )
+        return
+    _record_access_lock(progress_callback, vm_name, None)
 
 
 def _remove_new_disks(node: Any, vm_name: str, paths: list[str], progress_callback: ProgressCallback) -> None:
@@ -1543,10 +1564,7 @@ def run_vcenter_restore(
                     summed=("processed_bytes", "transferred_bytes"),
                 )
                 shared_vm = (
-                    disk_lanes.SharedVm(
-                        hold=lambda: node.block_relocation(str(created_vm.get("vm_moref") or "")),
-                        release=lambda: node.release_access_lock(create_vm_name, str(created_vm.get("vm_moref") or "")),
-                    )
+                    disk_lanes.SharedVm(hold=lambda: node.block_relocation(str(created_vm.get("vm_moref") or "")))
                     if not over_soap
                     else None
                 )
@@ -1735,13 +1753,19 @@ def run_vcenter_restore(
                         f"Restoring {lanes} of the {len(disk_entries)} disks of {target_vm_name} at a time",
                         worker_mode="vcenter-abr-vmdk-tool",
                     )
-                try:
-                    restored_disks = disk_lanes.run_in_lanes(
-                        list(enumerate(disk_entries, start=1)), restore_disk, lanes=lanes
+                blocked_moref = str(created_vm.get("vm_moref") or "") if shared_vm is not None else ""
+                endpoint = _endpoint_name(service_type)
+                if blocked_moref:
+                    _record_access_lock(progress_callback, create_vm_name, blocked_moref, endpoint=endpoint)
+                restored_disks = disk_lanes.run_in_lanes(
+                    list(enumerate(disk_entries, start=1)), restore_disk, lanes=lanes
+                )
+                if blocked_moref:
+                    temporary = is_in_place or bool(parameters.get("temporary_vm"))
+                    set_for = None if temporary else "replication" if replica_marker else "restore"
+                    _lift_relocation_block(
+                        node, task, create_vm_name, blocked_moref, endpoint, progress_callback, set_for=set_for
                     )
-                finally:
-                    if shared_vm is not None:
-                        shared_vm.settle()
                 total_read_bytes = sum(read for read, _sent in moved_bytes.values())
                 total_sent_bytes = sum(sent for _read, sent in moved_bytes.values())
 
@@ -1819,7 +1843,7 @@ def run_vcenter_restore(
                         ),
                         lambda plan: _note_after_swap(progress_callback, "finalize", 86, "", swap_plan=dict(plan), log_entry=False),
                     )
-                    _note_after_swap(progress_callback, "finalize", 87, "", swap_plan={}, staging_vm_id="", log_entry=False)
+                    _note_after_swap(progress_callback, "finalize", 87, "", swap_plan={}, staging_vm_id="", access_lock=None, log_entry=False)
                     _finish_in_place(progress_callback, target_vm_name, kept_disks, selected_point_id, outcome)
                     try:
                         from python.srv.services.engine import inventory_admin

@@ -574,13 +574,14 @@ def _access_lock_not_released(
     vm_moref: str,
     exc: BaseException,
     endpoint: str = "vCenter",
+    set_for: str = "backup",
 ) -> None:
     from ...services.backup_catalog import access_lock_failure_reason
 
     hypervisor = HYPERVISORS.get(str(task.get("hypervisor_id") or "")) or {}
     host = str((hypervisor.get("metadata") or {}).get("host") or "")
     message = (
-        f"Could not lift the block on relocating VM {vm_name} that the data mover set for this backup, "
+        f"Could not lift the block on relocating VM {vm_name} that the data mover set for this {set_for}, "
         f"so Storage vMotion and DRS cannot move the VM yet: {access_lock_failure_reason(host, exc, endpoint)}. "
         "The server keeps retrying."
     )

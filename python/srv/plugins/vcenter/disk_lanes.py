@@ -138,7 +138,7 @@ DISK_SLOTS = DiskSlots()
 
 
 class SharedVm:
-    def __init__(self, hold: Callable[[], None], release: Callable[[], object]) -> None:
+    def __init__(self, hold: Callable[[], None], release: Callable[[], object] | None = None) -> None:
         self._hold = hold
         self._release = release
         self._lock = threading.Lock()
@@ -194,7 +194,7 @@ class SharedVm:
             logger.warning("Could not block the relocation of a VM again while its other disks still move: %s", exc)
 
     def settle(self) -> None:
-        if not self._held:
+        if not self._held or self._release is None:
             return
         try:
             self._release()

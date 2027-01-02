@@ -695,6 +695,9 @@ waits for one of the limits says so in its session ("Disk 2/3 waits for its turn
 every disk that moves; a stop, or a disk that fails, ends them all. While they
 move, the VM stays blocked from vMotion as with one disk, except for about a
 second when one disk ends before the others.
+When vCenter does not answer as the disks of a backup or a restore end, the
+session gets a warning that the VM is still blocked, and the server keeps trying
+until the block is lifted.
 
 A vsphere inventory can be a vCenter Server or a standalone ESXi host. An ESXi
 host that a vCenter manages is reached only through that vCenter, in a cluster

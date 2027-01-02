@@ -786,6 +786,12 @@ class AccessLockReleaseTests(SweepTestCase):
         self.assertFalse(backup_catalog.vm_in_use_by_another_task(HV_ID, "web01", exclude_task_id="mine"))
         self.assertTrue(backup_catalog.vm_in_use_by_another_task(HV_ID, "web01"))
 
+    def test_the_replica_a_replication_works_on_counts_as_in_use(self) -> None:
+        TASKS["copying"] = {"id": "copying", "status": "running", "hypervisor_id": HV_ID, "parameters": {"vm_name": "web01", "replica_name": "web01-dr"}}
+
+        self.assertTrue(backup_catalog.vm_in_use_by_another_task(HV_ID, "web01-dr"))
+        self.assertFalse(backup_catalog.vm_in_use_by_another_task("hv-2", "web01-dr"))
+
     def test_a_vcenter_that_cannot_be_reached_is_named_in_the_message(self) -> None:
         self.assertEqual(
             backup_catalog.access_lock_failure_reason("vc.local", OSError(22, "Invalid argument")),
