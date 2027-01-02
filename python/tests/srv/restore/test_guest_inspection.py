@@ -10,6 +10,7 @@ import time
 from typing import Any
 from unittest.mock import patch
 
+from python.srv.convert import payloads
 from python.srv.core.mongo_db_wrapper import BACKUPS, TASKS
 from python.srv.services import conversion_worker, flr_sessions, guest_inspection, rbac, restore_chains
 from python.srv.services.api_errors import ApiError
@@ -97,6 +98,22 @@ class ReportTests(InspectionCase):
 
         self.assertEqual(self.refusals(refused), ["kernel_driver_missing"])
         self.assertIn("on Proxmox VE: 6.12.10-amd64 (virtio_scsi)", refused["refusals"][0]["text"])
+        self.assertTrue(allowed["allowed"])
+
+    def test_windows_needs_what_the_server_gives_it(self) -> None:
+        self.guest = inspected(drivers=["vioscsi"], driver_packages=[])
+        empty = payloads.Store(self.folder / "payloads", None)
+        filled = payloads.Store(self.folder / "filled", self.folder / "agent.exe")
+        filled.folder.mkdir()
+        (filled.folder / "virtio-win-0.1.302.iso").write_bytes(b"")
+        with patch.object(cross_restore, "READY_TARGETS", {"proxmox-ve"}):
+            with patch.object(conversion_worker, "payload_store", lambda: empty):
+                refused = self.report(target="proxmox-ve")
+            with patch.object(conversion_worker, "payload_store", lambda: filled):
+                allowed = self.report(target="proxmox-ve")
+
+        self.assertEqual(self.refusals(refused), ["agent_missing", "drivers_missing"])
+        self.assertTrue(refused["disk_only_possible"])
         self.assertTrue(allowed["allowed"])
 
     def test_the_disks_tell_the_family_when_the_restore_point_does_not(self) -> None:

@@ -18,7 +18,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from python.srv.convert import overlays
+from python.srv.convert import overlays, payloads, profiles
+from python.srv.core.storage_tool import APP_ROOT, REPO_ROOT
 from python.srv.services.flr_worker import (
     CLOSE_SECONDS,
     FlrWorkerError,
@@ -30,9 +31,10 @@ from python.srv.services.flr_worker import (
 )
 
 FOLDER_SETTING, MEMORY_SETTING = "ALTASTOR_CONVERT_DIR", "ALTASTOR_CONVERT_MEMORY_MIB"
+PAYLOAD_SETTING, AGENT_SETTING = "ALTASTOR_CONVERT_PAYLOAD_DIR", "ALTASTOR_FIRST_BOOT_AGENT"
 POLL_SECONDS = 0.5
 # Answers that say all there is to say. The worker's log tells more about the others.
-EXPECTED = frozenset({"guest_refused", "guest_full", "no_space"})
+EXPECTED = frozenset({"guest_refused", "guest_full", "no_space", "registry_damaged", "agent_missing"})
 LOG_KEPT = 3000
 
 LOGGER = logging.getLogger(__name__)
@@ -59,6 +61,15 @@ class ConversionSettings:
 
     def overlays_of(self, session_id: str) -> Path:
         return self.folder / "overlays" / session_id
+
+
+def payload_store() -> payloads.Store:
+    """The vendors' files in the payload folder, and the agent that comes with abr-core."""
+    configured = _setting(AGENT_SETTING, "")
+    places = [root / "tools" / "abr-firstboot" / payloads.AGENT for root in (APP_ROOT, REPO_ROOT)]
+    agents = [Path(configured)] if configured else places
+    folder = Path(_setting(PAYLOAD_SETTING, "/var/lib/altastor-backup/payloads"))
+    return payloads.Store(folder=folder, agent=next((agent for agent in agents if agent.is_file()), None))
 
 
 class ConversionWorker(GuestWorker):
@@ -149,17 +160,21 @@ def adapt(
     """Changes the guest on the disks of the new VM and answers the report.
 
     disks has the name of each disk and the Unix socket it is served on. choices are those of the session, with the
-    firmware of the VM. The VM has to stay powered off until this has succeeded. When an earlier run of this session
-    broke off in its commit, the disks are half changed, and that commit is repeated in place of a new change.
+    firmware of the VM and its adapters: the label of each, its recorded MAC address and the new one, and what the
+    source platform reported of it. The VM has to stay powered off until this has succeeded. When an earlier run of
+    this session broke off in its commit, the disks are half changed, and that commit is repeated in place of a new
+    change.
     """
     settings = settings or ConversionSettings.from_environment()
     run = {"settings": settings, "on_event": on_event, "stopped": stopped}
     folder = settings.overlays_of(session_id)
     places = {"disks": disks, "overlays": str(folder)}
     if not overlays.commit_pending(folder):
+        target = profiles.platform(str(choices.get("target_platform")))
+        given = payloads.choose(payload_store(), target).fields() if target else {}
         folder.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
         try:
-            _run("adapt", session_id, {**choices, **places, "session": session_id}, **run)
+            _run("adapt", session_id, {**choices, **places, "session": session_id, "payloads": given}, **run)
         finally:
             # A worker that was killed could not remove the overlays of its unfinished change.
             if not overlays.commit_pending(folder):

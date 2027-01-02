@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from types import ModuleType
 from typing import Any, Mapping
 
-from python.srv.convert import profiles, support
+from python.srv.convert import payloads, profiles, support
 from python.srv.services.api_errors import api_error
 from python.srv.services.engine import (
     conversion_choices,
@@ -111,8 +111,9 @@ def assess(
     return _judged(source, target, choices, vm)
 
 
-def with_guest(assessment: Assessment, found: Mapping[str, Any]) -> Assessment:
-    """The assessment once the disks were read. found is the answer of the inspection."""
+def with_guest(assessment: Assessment, found: Mapping[str, Any], store: payloads.Store) -> Assessment:
+    """The assessment once the disks were read. found is the answer of the inspection, and store has what the server
+    gives to a Windows guest."""
     vm, systems = assessment.vm, found["systems"]
     if systems:
         system = systems[0]
@@ -129,8 +130,12 @@ def with_guest(assessment: Assessment, found: Mapping[str, Any]) -> Assessment:
     if not refused and profile is not None:
         boot = profile.boot_hardware(judged.plan.controller.id, vm.firmware)
         network = profile.network_hardware(judged.plan.adapter.id) if vm.adapters else profiles.Hardware()
-        refused, lacking = support.hardware_problems(found, boot, network, vm_platforms.label(assessment.target))
+        installs = assessment.choices.install_tools
+        refused, lacking = support.hardware_problems(found, boot, network, profile, installs_tools=installs)
         warned += lacking
+        if systems[0]["family"] == profiles.WINDOWS:
+            absent, doubtful = payloads.problems(store, profile)
+            refused, warned = [*refused, *absent], [*warned, *doubtful]
     return replace(
         judged,
         refusals=(*judged.refusals, *(target_hardware.Finding(*problem) for problem in refused)),

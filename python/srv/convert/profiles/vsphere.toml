@@ -1,7 +1,9 @@
 # What a guest needs on vSphere. The controllers and adapters have the names a restore chooses them by.
-# linux_modules are kernel modules, windows_drivers services of Windows.
-version = 1
+# linux_modules are kernel modules, windows_drivers services of Windows. windows_inf are driver packages of Windows, of
+# which an adapter needs one. status is the way the first boot reports: kvp, guestinfo or file.
+version = 2
 platform = "vsphere"
+status = "guestinfo"
 name = "VMware"
 
 [controllers.pvscsi]
@@ -18,6 +20,57 @@ windows_drivers = ["stornvme"]
 
 [adapters.vmxnet3]
 linux_modules = ["vmxnet3"]
+windows_inf = ["vmxnet3.inf"]
 
 [adapters.e1000e]
 linux_modules = ["e1000e"]
+windows_inf = ["net1ix64.inf", "net1ic64.inf"]
+
+# What Windows gets for this platform: the tools from the CD that the host puts into the drive of the VM, or from an
+# installer in the payload folder of the server.
+[windows]
+tools = "VMware Tools"
+cd_installer = "setup64.exe"
+installer_file = "VMware-tools-*-x64.exe"
+installer_arguments = '/S /v "/qn REBOOT=R"'
+
+# What of this platform Windows does not need on another one. vendors are the providers of its driver packages.
+# devices are the beginnings of the names that Windows keeps its devices under.
+# Windows has a pvscsi of its own, so that one is not here.
+[windows_leftovers]
+vendors = ["VMware", "Broadcom"]
+products = ["VMware Tools"]
+services = [
+    "VMTools",
+    "VGAuthService",
+    "vm3dservice",
+    "vmvss",
+    "VMwareCAFCommAmqpListener",
+    "VMwareCAFManagementAgentHost",
+    "GISvc",
+]
+drivers = [
+    "vmci",
+    "vsock",
+    "vmhgfs",
+    "VMMemCtl",
+    "vmmouse",
+    "vmusbmouse",
+    "vm3dmp",
+    "vm3dmp_loader",
+    "vm3dmp-debug",
+    "vm3dmp-stats",
+    "vmrawdsk",
+    "vmxnet3ndis6",
+    "vmxnet",
+    "vmaudio",
+    "vsepflt",
+    "vnetWFP",
+    "vnetflt",
+    "vmStorFl",
+    "giappdef",
+    "efifw",
+    "vmwefifw",
+]
+devices = ['PCI\VEN_15AD&', 'ROOT\VMWVMCIHOSTDEV\', 'ACPI\VMW']
+folders = ['Program Files\VMware\VMware Tools', 'Program Files\Common Files\VMware\Drivers']

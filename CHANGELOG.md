@@ -32,6 +32,11 @@ All notable changes to this project are documented in this file.
   `guest_inspection`. It names the system and its version, and refuses a guest that cannot be changed: one of another
   version, encrypted, hibernated or damaged, or a Linux without the drivers for the target. New settings
   `ALTASTOR_CONVERT_DIR` and `ALTASTOR_CONVERT_MEMORY_MIB`.
+- The change of a Windows guest for another platform is ready for the restores to come: its boot driver (VirtIO for
+  Proxmox VE, from `virtio-win-0.1.302.iso`), its disks, its boot loader and the tools of the source platform are
+  changed on the disks, and its static addresses, the old and the new tools are left to a service at the first start.
+  The report says what the server or Windows lacks for it. New settings `ALTASTOR_CONVERT_PAYLOAD_DIR` and
+  `ALTASTOR_FIRST_BOOT_AGENT`.
 
 ### Changed
 

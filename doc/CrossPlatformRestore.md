@@ -86,6 +86,10 @@ What the disks can add to the report:
 | `volume_damaged` | refusal | The NTFS of the system volume is damaged: run `chkdsk /f` in the source VM and back it up again |
 | `kernel_not_found`, `kernel_driver_missing` | refusal | No kernel of the Linux can start on the target |
 | `guest_not_inspected` | refusal | The disks could not be read; the text says why |
+| `driver_missing` | refusal | Windows has no driver for the chosen disk controller: choose another one. Windows Server 2019 has none for `pvscsi` |
+| `drivers_missing`, `agent_missing` | refusal | The server lacks what Windows needs, see [below](#what-the-server-needs-for-windows) |
+| `drivers_untested` | warning | The drivers come from another version of the ISO than the one ABR was tested with |
+| `network_driver_missing` | warning | Windows has no driver for the chosen adapter, and no tools are installed that bring it |
 | `kernel_cannot_start`, `kernel_without_network` | warning | Some of its kernels lack the driver of the new disk controller or adapter |
 | `volume_encrypted` | warning | An encrypted volume of data, which the guest may ask the key for |
 
@@ -96,8 +100,46 @@ while it runs, and `abr session stop` ends it. Two run at a time, and others wai
 [file-level restore](./FileLevelRestore.md) needs: nbdkit with its plugin, `python3-guestfs`, and KVM, without which it
 works several times slower.
 
+### What changes in a Windows guest
+
+Most of it is done on the disks, before the VM is started for the first time:
+
+| | |
+|---|---|
+| Registry and volume | Completed from their logs when the backup was taken of a running VM without quiescing. Windows then checks the system volume at its first start, which takes minutes, and restarts |
+| Driver of the disk controller | Set to start with Windows. For Proxmox VE the VirtIO driver is added |
+| Other disks | They come online, also on a server whose SAN policy keeps new disks offline. The policy is set back later |
+| EFI partition | Gets the boot loader in the place where a new firmware looks for it |
+| Tools of the source platform | Their services and drivers are turned off and their filters taken out of the device classes. A driver of Windows with the same name stays |
+| Network settings | Read, for the first start |
+
+The rest needs a running Windows. The service `AltaStorFirstBoot` does it at the first start and then removes itself: it
+adds the drivers, removes the devices of the source platform, sets the static addresses, uninstalls the old tools and
+installs the new ones. Its files and its log are in `C:\ProgramData\AltaStor\FirstBoot`, which only administrators
+can open. `C:\ProgramData\AltaStor\conversion.json` lists what was changed.
+
+With `keep`, each connection keeps its name, IPv4 and IPv6 addresses, gateways, DNS servers and suffix, routes, metric
+and MTU. WINS servers are not carried over. The adapters of the new VM are told apart by the MAC address in the name of
+the old device, by the addresses and names in the restore point, and at last by their order, which a warning names:
+
+| Code in the session | Meaning |
+|---|---|
+| `connections_by_order` | The restore point does not tell which adapter these connections had: check them |
+| `connections_lost` | The new VM has no adapter for these connections |
+| `virtual_connections` | Connections of a team or a virtual switch in Windows: set them up again |
+
+### What the server needs for Windows
+
+| For | File | Place |
+|---|---|---|
+| Proxmox VE | `virtio-win-0.1.302.iso`, with the drivers and the guest tools | The payload folder. Another version works with a warning |
+| vSphere | VMware Tools: from the CD that the host offers, or `VMware-tools-<version>-x64.exe` | The payload folder, for the file |
+| All three | `abr-firstboot.exe`, the service of the first start | Comes with the server |
+
 | Setting | Shipped as | |
 |---|---|---|
+| `ALTASTOR_CONVERT_PAYLOAD_DIR` | `/var/lib/altastor-backup/payloads` | The payload folder |
+| `ALTASTOR_FIRST_BOOT_AGENT` | empty | Another `abr-firstboot.exe` than the one of the server |
 | `ALTASTOR_CONVERT_DIR` | `/var/lib/altastor-backup/convert` | Folders of the workers, and the change of each guest until its new VM has it |
 | `ALTASTOR_CONVERT_MEMORY_MIB` | `1024` | Memory of the small virtual machine that opens the disks |
 

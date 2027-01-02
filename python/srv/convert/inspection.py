@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 
-"""What is on the disks of a guest: its operating systems with what a change of them depends on, and what is encrypted."""
+"""What is on the disks of a guest: its operating systems with what a change depends on, and what is encrypted."""
 
 from __future__ import annotations
 
 import contextlib
 import posixpath
 import shlex
-from typing import Any
+from typing import Any, Mapping
 
-from python.srv.convert import appliance, profiles, support
+from python.srv.convert import appliance, profiles, registry, support, windows_files
 from python.srv.flr.worker import WorkerError
 
 LARGEST_TEXT = 1 << 20
@@ -87,7 +87,32 @@ def _windows_name(system: dict[str, Any]) -> str:
     return name or "Windows"
 
 
-def _describe_windows(g: Any, root: str, system: dict[str, Any]) -> None:
+def _windows_drivers(g: Any, drive: str) -> tuple[list[str], list[str]]:
+    """What Windows has of the drivers that some platform needs: services with their files, and driver packages."""
+    services = []
+    with registry.opened(g, "SYSTEM") as hive:
+        for name in profiles.known_windows_drivers():
+            key = f"{hive.control_set()}\\Services\\{name}"
+            if hive.get(key, "Start") is not None:
+                path = windows_files.program_path(hive.get(key, "ImagePath") or "", name, drive)
+                if path and g.is_file(windows_files.guest_path(g, path)):
+                    services.append(name)
+    store = windows_files.guest_path(g, "/Windows/System32/DriverStore/FileRepository")
+    stored = {name.partition(".inf_")[0].lower() + ".inf" for name in g.ls(store)} if g.is_dir(store) else set()
+    return services, sorted(stored.intersection(profiles.known_windows_inf()))
+
+
+def _complete_registry(g: Any, system: Mapping[str, Any], folder: str) -> int:
+    """Replays the log of the registry, without which hivex opens none that Windows had in use. Answers how many
+    entries the registry lacked. The system stays mounted."""
+    if registry.is_complete(g, "SYSTEM"):
+        return 0
+    g.umount_all()
+    appliance.mount_system(g, system["mountpoints"], write=True)
+    return registry.replay_log(g, "SYSTEM", folder)
+
+
+def _describe_windows(g: Any, root: str, system: dict[str, Any], folder: str) -> None:
     build = _answer(g.inspect_get_build_id, root)
     system["build"] = int(build) if build.isdigit() else 0
     variant = _answer(g.inspect_get_product_variant, root)
@@ -100,9 +125,15 @@ def _describe_windows(g: Any, root: str, system: dict[str, Any]) -> None:
         # Windows marks its hibernation file while a session is in it, also after a shutdown with Fast Startup.
         head = g.pread(g.case_sensitive_path("/hiberfil.sys"), 4, 0)
         system["hibernated"] = head.lower() == b"hibr"
+    if system["hibernated"]:
+        return
+    drives = {device: letter.upper() for letter, device in dict(g.inspect_get_drive_mappings(root)).items()}
+    system["drive"] = drives.get(root, "C")
+    system["registry_entries"] = _complete_registry(g, system, folder)
+    system["drivers"], system["driver_packages"] = _windows_drivers(g, system["drive"])
 
 
-def _describe(g: Any, root: str, hibernated_linux: bool) -> dict[str, Any]:
+def _describe(g: Any, root: str, hibernated_linux: bool, folder: str) -> dict[str, Any]:
     family = _answer(g.inspect_get_type, root)
     system: dict[str, Any] = {
         "family": family,
@@ -117,13 +148,17 @@ def _describe(g: Any, root: str, hibernated_linux: bool) -> dict[str, Any]:
         "mountpoints": dict(g.inspect_get_mountpoints(root)),
         "hibernated": family == profiles.LINUX and hibernated_linux,
         "kernels": [],
+        "drivers": [],
+        "driver_packages": [],
+        "drive": "",
+        "registry_entries": 0,
     }
     if family not in (profiles.WINDOWS, profiles.LINUX):
         return system
     try:
         appliance.mount_system(g, system["mountpoints"], write=False)
         if family == profiles.WINDOWS:
-            _describe_windows(g, root, system)
+            _describe_windows(g, root, system, folder)
         else:
             _describe_linux(g, system)
     finally:
@@ -140,9 +175,9 @@ def _volume_types(g: Any) -> dict[str, str]:
     return types
 
 
-def inspect(g: Any) -> dict[str, Any]:
+def inspect(g: Any, folder: str) -> dict[str, Any]:
     """The operating systems, and the volumes that are encrypted or damaged, or whose log was replayed to read them.
-    Nothing stays mounted."""
+    folder is a local one for files on their way. Nothing stays mounted."""
     types = _volume_types(g)
     encrypted = [
         {"device": device, "type": kind.lower()} for device, kind in types.items() if kind.lower() in support.ENCRYPTED
@@ -158,5 +193,5 @@ def inspect(g: Any) -> dict[str, Any]:
     except RuntimeError as exc:
         raise WorkerError("inspection_failed", f"The guest could not be inspected: {exc}") from None
     hibernated_linux = LINUX_HIBERNATED in types.values()
-    systems = [_describe(g, root, hibernated_linux) for root in roots]
+    systems = [_describe(g, root, hibernated_linux, folder) for root in roots]
     return {"systems": systems, "encrypted": encrypted, "damaged": damaged, "replayed": replayed}

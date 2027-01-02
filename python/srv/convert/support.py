@@ -69,7 +69,8 @@ def refusals(found: Mapping[str, Any]) -> list[Problem]:
             text = f"No operating system can be read, and these volumes are encrypted: {_encrypted_text(encrypted)}"
             return [Problem("guest_encrypted", f"{text}. The guest can be changed once it is decrypted")]
         if found["damaged"]:
-            text = f"No operating system can be read, and the NTFS of these volumes is damaged: {', '.join(found['damaged'])}"
+            volumes = ", ".join(found["damaged"])
+            text = f"No operating system can be read, and the NTFS of these volumes is damaged: {volumes}"
             return [Problem("volume_damaged", f"{text}. Run chkdsk /f in the source VM and back it up again")]
         return [
             Problem("guest_not_found", "No Windows or Linux was found on the disks, so there is no guest to change")
@@ -109,11 +110,43 @@ def _lacking_text(lacking: Mapping[str, list[str]]) -> str:
     return ", ".join(f"{version} ({', '.join(modules)})" for version, modules in lacking.items())
 
 
-def hardware_problems(
-    found: Mapping[str, Any], boot: profiles.Hardware, network: profiles.Hardware, platform: str
+def _windows_problems(
+    system: Mapping[str, Any],
+    boot: profiles.Hardware,
+    network: profiles.Hardware,
+    target: profiles.PlatformProfile,
+    installs_tools: bool,
 ) -> tuple[list[Problem], list[Problem]]:
-    """Refusals and warnings about the drivers that the guest needs on the target. platform is its name."""
-    system = found["systems"][0]
+    """The drivers of the target's payload count as there. Its tools bring the driver of an adapter too."""
+    packages = target.windows.packages
+    missing = [name for name in boot.windows_drivers if name not in system["drivers"] and name not in packages]
+    refused, warned = [], []
+    if missing:
+        text = f"{system_name(system)} has no driver for its disks on {target.name}: {', '.join(missing)}"
+        refused.append(Problem("driver_missing", f"{text}. Choose another disk controller"))
+    known = {*system["driver_packages"], *(f"{name}.inf" for name in packages)}
+    if network.windows_inf and not known.intersection(network.windows_inf):
+        text = f"{system_name(system)} has no driver for its network adapters on {target.name}"
+        if not target.windows.tools:
+            warned.append(Problem("network_driver_missing", f"{text}. Choose another adapter model"))
+        elif not installs_tools:
+            text = f"{text}, and {target.windows.tools} would bring it. Install them, or choose another adapter model"
+            warned.append(Problem("network_driver_missing", text))
+    return refused, warned
+
+
+def hardware_problems(
+    found: Mapping[str, Any],
+    boot: profiles.Hardware,
+    network: profiles.Hardware,
+    target: profiles.PlatformProfile,
+    *,
+    installs_tools: bool = True,
+) -> tuple[list[Problem], list[Problem]]:
+    """Refusals and warnings about the drivers that the guest needs on the target."""
+    system, platform = found["systems"][0], target.name
+    if system["family"] == profiles.WINDOWS:
+        return _windows_problems(system, boot, network, target, installs_tools)
     if system["family"] != profiles.LINUX:
         return [], []
     if not system["kernels"]:
@@ -131,7 +164,9 @@ def hardware_problems(
         warned.append(Problem("kernel_cannot_start", text))
     lacking = _without(system, network.linux_modules)
     if lacking:
-        text = f"These kernels of the guest have no network on {platform}, since they lack drivers: {_lacking_text(lacking)}"
+        text = (
+            f"These kernels of the guest have no network on {platform}, drivers are missing: {_lacking_text(lacking)}"
+        )
         warned.append(Problem("kernel_without_network", text))
     return refused, warned
 

@@ -1,7 +1,9 @@
 # What a guest needs on Proxmox VE. The controllers and adapters have the names a restore chooses them by.
-# linux_modules are kernel modules, windows_drivers services of Windows.
-version = 1
+# linux_modules are kernel modules, windows_drivers services of Windows. windows_inf are driver packages of Windows, of
+# which an adapter needs one. status is the way the first boot reports: kvp, guestinfo or file.
+version = 2
 platform = "proxmox-ve"
+status = "file"
 name = "Proxmox VE"
 
 [controllers.virtio-scsi]
@@ -14,6 +16,41 @@ windows_drivers = ["storahci"]
 
 [adapters.virtio]
 linux_modules = ["virtio_pci", "virtio_net"]
+windows_inf = ["netkvm.inf"]
 
 [adapters.e1000e]
 linux_modules = ["e1000e"]
+windows_inf = ["net1ix64.inf", "net1ic64.inf"]
+
+# What Windows gets for this platform. The installer is on the ISO, and the ISO in the payload folder of the server.
+[windows]
+tools = "the virtio-win guest tools"
+iso = "virtio-win-*.iso"
+iso_version = "0.1.302"
+installer = "virtio-win-guest-tools.exe"
+installer_arguments = "/install /quiet /norestart"
+
+# The driver packages on the ISO, which Windows adds at its first start. folder is the one of the package there.
+# One with devices is also put in place before that, so that Windows finds the disk it starts from.
+[windows.packages.vioscsi]
+folder = "vioscsi"
+devices = ["VEN_1AF4&DEV_1004&SUBSYS_00081AF4&REV_00", "VEN_1AF4&DEV_1048&SUBSYS_11001AF4&REV_01"]
+
+[windows.packages.netkvm]
+folder = "NetKVM"
+
+[windows.packages.vioser]
+folder = "vioserial"
+
+[windows.packages.viostor]
+folder = "viostor"
+
+# What of this platform Windows does not need on another one. vendors are the providers of its driver packages.
+# devices are the beginnings of the names that Windows keeps its devices under.
+[windows_leftovers]
+vendors = ["Red Hat", "RedHat", "QEMU"]
+products = ["Virtio-win", "QEMU guest agent", "Spice Agent"]
+services = ["QEMU-GA", "QEMU Guest Agent VSS Provider", "spice-agent", "vdservice", "BalloonService", "VirtioFsSvc"]
+drivers = ["vioscsi", "viostor", "netkvm", "vioser", "BALLOON", "viorng", "viofs", "vioinput", "viogpudo", "FwCfg", "pvpanic"]
+devices = ['PCI\VEN_1AF4&', 'PCI\VEN_1B36&', 'ACPI\QEMU']
+folders = ['Program Files\Virtio-Win', 'Program Files\Qemu-ga', 'Program Files\Spice Agent', 'Program Files\SPICE Guest Tools']

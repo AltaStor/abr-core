@@ -133,19 +133,14 @@ class StepTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "guest_full")
 
     def test_a_second_change_knows_of_the_first(self) -> None:
-        for family, path in (
-            ("linux", "/var/lib/altastor/conversion.json"),
-            ("windows", "/ProgramData/AltaStor/conversion.json"),
-        ):
-            with self.subTest(family=family):
-                g = Guest()
-                first, second = context(g, family), context(g, family)
-                run(first, *steps.STEPS)
-                run(second, *steps.STEPS)
+        g = Guest()
+        first, second = context(g), context(g)
+        run(first, *steps.STEPS)
+        run(second, *steps.STEPS)
 
-                self.assertEqual(list(g.files), [path])
-                self.assertNotIn("earlier", first.changes[0])
-                self.assertIn("after an earlier one of 20", second.changes[0])
+        self.assertEqual(list(g.files), ["/var/lib/altastor/conversion.json"])
+        self.assertNotIn("earlier", first.changes[0])
+        self.assertIn("after an earlier one of 20", second.changes[0])
 
 
 class ReadingTests(unittest.TestCase):

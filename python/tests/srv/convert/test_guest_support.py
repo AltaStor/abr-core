@@ -134,7 +134,7 @@ class DriverTests(unittest.TestCase):
 
     def problems(self, *kernels: dict[str, Any]) -> tuple[list[str], list[str]]:
         seen = found(linux("debian", "13", kernels=list(kernels)))
-        refused, warned = support.hardware_problems(seen, self.BOOT, self.NETWORK, "Proxmox VE")
+        refused, warned = support.hardware_problems(seen, self.BOOT, self.NETWORK, profiles.platform("proxmox-ve"))
         return codes(refused), codes(warned)
 
     def test_one_kernel_with_the_drivers_is_enough(self) -> None:
@@ -149,3 +149,37 @@ class DriverTests(unittest.TestCase):
 
     def test_a_missing_network_driver_is_a_warning(self) -> None:
         self.assertEqual(self.problems(kernel("6.1", "virtio_pci", "virtio_scsi")), ([], ["kernel_without_network"]))
+
+
+class WindowsDriverTests(unittest.TestCase):
+    def problems(
+        self, target: str, controller: str, adapter: str, *, installs_tools: bool = True, **system: Any
+    ) -> tuple[list[str], list[str]]:
+        profile = profiles.platform(target)
+        known = {"drivers": ["LSI_SAS", "stornvme", "vmbus", "storvsc", "storflt"], "driver_packages": ["wnetvsc.inf"]}
+        refused, warned = support.hardware_problems(
+            found(windows(17763, **{**known, **system})),
+            profile.boot_hardware(controller, "efi"),
+            profile.network_hardware(adapter),
+            profile,
+            installs_tools=installs_tools,
+        )
+        return codes(refused), codes(warned)
+
+    def test_windows_server_2019_has_no_pvscsi(self) -> None:
+        self.assertEqual(self.problems("vsphere", "pvscsi", "vmxnet3"), (["driver_missing"], []))
+        self.assertEqual(self.problems("vsphere", "lsi-sas", "vmxnet3"), ([], []))
+
+    def test_the_drivers_of_the_payload_count_as_there(self) -> None:
+        self.assertEqual(self.problems("proxmox-ve", "virtio-scsi", "virtio", installs_tools=False), ([], []))
+
+    def test_a_network_driver_can_come_with_the_tools(self) -> None:
+        self.assertEqual(
+            self.problems("vsphere", "nvme", "vmxnet3", installs_tools=False), ([], ["network_driver_missing"])
+        )
+        self.assertEqual(self.problems("hyper-v", "scsi", "legacy"), ([], ["network_driver_missing"]))
+        self.assertEqual(self.problems("hyper-v", "scsi", "synthetic"), ([], []))
+
+    def test_every_release_of_windows_has_its_drivers_on_the_iso(self) -> None:
+        for build, variant, folder in ((17763, "server", "2k19"), (26100, "server", "2k25"), (26200, "client", "w11")):
+            self.assertEqual(profiles.windows_release(windows(build, variant)).virtio_win, folder)

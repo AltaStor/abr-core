@@ -1,7 +1,9 @@
 # What a guest needs on Hyper-V. The controllers and adapters have the names a restore chooses them by.
-# linux_modules are kernel modules, windows_drivers services of Windows.
-version = 1
+# linux_modules are kernel modules, windows_drivers services of Windows. windows_inf are driver packages of Windows, of
+# which an adapter needs one. status is the way the first boot reports: kvp, guestinfo or file.
+version = 2
 platform = "hyper-v"
+status = "kvp"
 name = "Hyper-V"
 
 [controllers.scsi]
@@ -15,6 +17,12 @@ windows_drivers = ["intelide", "atapi", "pciide"]
 
 [adapters.synthetic]
 linux_modules = ["hv_vmbus", "hv_netvsc"]
+windows_inf = ["wnetvsc.inf"]
 
 [adapters.legacy]
 linux_modules = ["tulip"]
+windows_inf = ["dc21x4vm.inf"]
+
+# Windows has the drivers and the integration services for Hyper-V, and they stay when it leaves it. Its devices go.
+[windows_leftovers]
+devices = ['VMBUS\']

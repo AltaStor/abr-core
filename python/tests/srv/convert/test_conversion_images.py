@@ -14,6 +14,7 @@ ABR_CONVERT_TEST_TCG=1 also reads a guest under TCG emulation, which takes about
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import signal
@@ -26,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from python.srv.services import conversion_worker
 from python.srv.services.conversion_worker import ConversionError, ConversionSettings
@@ -42,6 +44,27 @@ space = g.statvfs("/")
 g.fallocate64("/full", space["bavail"] * space["frsize"] - (50 << 20))
 g.close()
 """
+# What a changed Windows has, as JSON
+READ = """
+import guestfs, json, sys
+g = guestfs.GuestFS(python_return_dict=True)
+g.add_drive_opts(sys.argv[1], format="raw", readonly=True)
+g.launch()
+g.mount_ro("/dev/sda1", "/")
+folder = "/ProgramData/AltaStor/FirstBoot"
+found = {"files": {path: g.getxattr(path, "system.ntfs_acl").hex() for path in (
+    "/Windows/System32/drivers/vioscsi.sys", folder, folder + "/steps.json", folder + "/drivers/netkvm/netkvm.sys")}}
+found["steps"] = json.loads(g.read_file(folder + "/steps.json"))
+found["agent"] = g.read_file(folder + "/abr-firstboot.exe").decode()
+g.hivex_open("/Windows/System32/config/SYSTEM")
+for name in ("vioscsi", "VMTools", "vmci", "AltaStorFirstBoot"):
+    node = g.hivex_root()
+    for part in ("ControlSet001", "Services", name):
+        node = g.hivex_node_get_child(node, part)
+    found[name] = g.hivex_value_value(g.hivex_node_get_value(node, "Start"))[0]
+g.close()
+print(json.dumps(found))
+"""
 BUILDER = Path(__file__).with_name("build_guests.py")
 CHOICES = {
     "source_platform": "vsphere",
@@ -50,6 +73,13 @@ CHOICES = {
     "disk_controller": "virtio-scsi",
     "adapter_model": "virtio",
 }
+WINDOWS = {
+    "firmware": "bios",
+    "network": "keep",
+    "adapters": [{"label": "net0", "source_mac": "00:50:56:01:02:03", "mac": "BC:24:11:00:00:01"}],
+}
+# The SID of Everyone, which ntfs-3g gives full access to each new file
+EVERYONE = "010100000000000100000000"
 # What each write to a slow target takes: the change of the small Linux then needs some seconds to reach its disk.
 SLOW = "3s"
 STATE: dict[str, Any] = {}
@@ -87,10 +117,17 @@ def setUpModule() -> None:
     STATE["folder"] = tempfile.TemporaryDirectory(prefix="c-", dir=base)
     folder = Path(STATE["folder"].name)
     settings = WorkerSettings(base_dir=str(folder / "workers"), cache_dir=str(cache), memsize_mib=1024)
+    STATE["environment"] = patch.dict(
+        os.environ,
+        {"ALTASTOR_CONVERT_PAYLOAD_DIR": f"{guests}/payloads", "ALTASTOR_FIRST_BOOT_AGENT": f"{guests}/agent.exe"},
+    )
+    STATE["environment"].start()
     STATE.update(base=base, guests=guests, settings=ConversionSettings(folder, settings))
 
 
 def tearDownModule() -> None:
+    if "environment" in STATE:
+        STATE["environment"].stop()
     for name in ("folder", "temporary"):
         if name in STATE:
             STATE[name].cleanup()
@@ -145,8 +182,15 @@ class ImageCase(unittest.TestCase):
             time.sleep(0.02)
         return {"name": image.stem, "socket": str(socket)}
 
-    def adapt(self, *disks: dict[str, str], **more: Any) -> dict[str, Any]:
-        return conversion_worker.adapt(self.session, list(disks), CHOICES, settings=self.settings, **more)
+    def adapt(self, *disks: dict[str, str], choices: dict[str, Any] | None = None, **more: Any) -> dict[str, Any]:
+        chosen = {**CHOICES, **(choices or {})}
+        return conversion_worker.adapt(self.session, list(disks), chosen, settings=self.settings, **more)
+
+    def read(self, image: Path) -> dict[str, Any]:
+        """What a Windows has after its change."""
+        environment = {**os.environ, "LIBGUESTFS_CACHEDIR": self.settings.worker.cache_dir, "TMPDIR": str(self.folder)}
+        command = [SYSTEM_PYTHON, "-I", "-c", READ, str(image)]
+        return json.loads(subprocess.run(command, check=True, env=environment, capture_output=True).stdout)
 
     def inspect(self, *names: str) -> dict[str, Any]:
         disks = [self.serve(STATE["guests"] / f"{name}.img", read_only=True) for name in names]
@@ -160,7 +204,9 @@ class ImageCase(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, processes_using(self.session))
             time.sleep(0.1)
 
-    def kill_worker(self, disks: list[dict[str, str]], event: str, name: str) -> None:
+    def kill_worker(
+        self, disks: list[dict[str, str]], event: str, name: str, choices: dict[str, Any] | None = None
+    ) -> None:
         """Runs the change and kills its worker when it reports this."""
 
         def watch(message: dict[str, Any]) -> None:
@@ -171,7 +217,7 @@ class ImageCase(unittest.TestCase):
                 os.kill(pid, signal.SIGKILL)
 
         with self.assertRaises(ConversionError) as caught:
-            self.adapt(*disks, on_event=watch)
+            self.adapt(*disks, choices=choices, on_event=watch)
         self.assertEqual(caught.exception.code, "ended")
 
 
@@ -238,6 +284,39 @@ class ChangeTests(ImageCase):
         self.assertFalse(conversion_worker.commit_pending(self.session, self.settings))
         self.assert_nothing_runs()
 
+    def test_a_windows_gets_its_driver_and_its_first_boot(self) -> None:
+        image = self.copy("windows")
+        report = self.adapt(self.serve(image), choices=WINDOWS)
+        found = self.read(image)
+
+        self.assertEqual(report["warnings"], [])
+        self.assertEqual(
+            {name: found[name] for name in ("vioscsi", "VMTools", "vmci")}, {"vioscsi": 0, "VMTools": 4, "vmci": 4}
+        )
+        self.assertEqual((found["AltaStorFirstBoot"], found["agent"]), (2, "the service of the first start"))
+        for path, rights in found["files"].items():
+            self.assertNotIn(EVERYONE, rights, path)
+        ordered = {step["name"]: step for step in found["steps"]["steps"]}
+        self.assertEqual(
+            list(ordered),
+            ["add_drivers", "remove_devices", "set_network", "remove_tools", "install_tools", "set_san_policy"],
+        )
+        adapter = ordered["set_network"]["adapters"][0]
+        self.assertEqual((adapter["mac"], adapter["connection"]), ("BC:24:11:00:00:01", "Production"))
+        self.assertEqual(adapter["ipv4"]["addresses"], ["10.20.30.40/24"])
+        self.assertEqual(self.adapt(self.serve(image), choices=WINDOWS)["warnings"], [])
+        self.assertEqual(self.read(image)["steps"]["steps"], found["steps"]["steps"], "a second change gives the same")
+
+    def test_a_windows_without_the_driver_is_refused(self) -> None:
+        image = self.copy("windows")
+        before = digest(image)
+        with self.assertRaisesRegex(ConversionError, "no driver for its disks on VMware: pvscsi") as caught:
+            other = {"source_platform": "hyper-v", "target_platform": "vsphere", "disk_controller": "pvscsi"}
+            self.adapt(self.serve(image), choices={**WINDOWS, **other, "adapter_model": "e1000e"})
+
+        self.assertEqual(caught.exception.code, "guest_refused")
+        self.assertEqual(digest(image), before)
+
     def test_a_refused_guest_stays_as_it_was(self) -> None:
         image = self.copy("old-windows")
         before = digest(image)
@@ -265,13 +344,14 @@ class ChangeTests(ImageCase):
         with self.assertRaises(ConversionError) as caught:
             self.adapt(
                 disk,
+                choices=WINDOWS,
                 on_event=lambda event: inspecting.set() if event.get("stage") == "inspect" else None,
                 stopped=inspecting.is_set,
             )
         self.assertEqual(caught.exception.code, "stopped")
         self.assert_nothing_runs()
 
-        self.kill_worker([disk], "stage", "close")
+        self.kill_worker([disk], "stage", "close", WINDOWS)
         self.assert_nothing_runs()
         self.assertEqual(digest(image), before)
         self.assertFalse(conversion_worker.commit_pending(self.session, self.settings))

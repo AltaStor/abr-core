@@ -85,6 +85,11 @@ def overlay_drive(path: str) -> dict[str, Any]:
     return {"filename": path, "readonly": False, "format": "qcow2", "cachemode": "writeback"}
 
 
+def iso_drive(path: str, label: str) -> dict[str, Any]:
+    """An ISO of the server, which the appliance has under its label."""
+    return {"filename": path, "readonly": True, "format": "raw", "label": label}
+
+
 def mount_system(g: Any, mountpoints: Mapping[str, str], *, write: bool) -> None:
     """Mounts what a change of the guest needs, the outer folders first."""
     for folder in sorted(mountpoints, key=len):

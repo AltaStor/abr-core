@@ -25,21 +25,60 @@ class ProfileError(ValueError):
 
 @dataclass(frozen=True)
 class Hardware:
-    """What a guest needs to use a model of a controller or an adapter."""
+    """What a guest needs to use a model of a controller or an adapter. Of windows_inf it needs one."""
 
     linux_modules: tuple[str, ...] = ()
     windows_drivers: tuple[str, ...] = ()
+    windows_inf: tuple[str, ...] = ()
 
     def __add__(self, other: Hardware) -> Hardware:
         return Hardware(
             tuple(dict.fromkeys(self.linux_modules + other.linux_modules)),
             tuple(dict.fromkeys(self.windows_drivers + other.windows_drivers)),
+            tuple(dict.fromkeys(self.windows_inf + other.windows_inf)),
         )
 
 
 @dataclass(frozen=True)
+class DriverPackage:
+    """A package on the ISO. One with devices is put in place before Windows starts."""
+
+    folder: str
+    devices: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WindowsPayload:
+    """What Windows gets on a platform: driver packages from an ISO, and the installer of its guest tools, which is on
+    the ISO, a file of its own or on a CD in the VM."""
+
+    tools: str = ""
+    iso: str = ""
+    iso_version: str = ""
+    installer: str = ""
+    installer_file: str = ""
+    cd_installer: str = ""
+    installer_arguments: str = ""
+    packages: Mapping[str, DriverPackage] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class WindowsLeftovers:
+    """What of a platform Windows does not need on another one. Names of services belong to the tools alone, and a
+    driver can have the name of one of Windows."""
+
+    vendors: tuple[str, ...] = ()
+    products: tuple[str, ...] = ()
+    services: tuple[str, ...] = ()
+    drivers: tuple[str, ...] = ()
+    devices: tuple[str, ...] = ()
+    folders: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class PlatformProfile:
-    """bios_boot is what a BIOS guest needs besides the controller of its disks."""
+    """bios_boot is what a BIOS guest needs besides the controller of its disks, status how the first boot of a guest
+    reports: kvp, guestinfo or file."""
 
     platform: str
     name: str
@@ -47,6 +86,9 @@ class PlatformProfile:
     controllers: Mapping[str, Hardware]
     adapters: Mapping[str, Hardware]
     bios_boot: Hardware = Hardware()
+    windows: WindowsPayload = WindowsPayload()
+    leftovers: WindowsLeftovers = WindowsLeftovers()
+    status: str = "file"
 
     def boot_hardware(self, controller: str, firmware: str) -> Hardware:
         """What the guest needs to find the disk it boots from."""
@@ -67,6 +109,7 @@ class WindowsRelease:
     variant: str
     build: int
     and_later: bool
+    virtio_win: str = ""
 
     def covers(self, variant: str, build: int) -> bool:
         return variant == self.variant and (build == self.build or (self.and_later and build > self.build))
@@ -106,6 +149,14 @@ def _hardware(models: Mapping[str, Mapping[str, Any]]) -> dict[str, Hardware]:
     return {model: Hardware(**{key: tuple(values) for key, values in needs.items()}) for model, needs in models.items()}
 
 
+def _payload(data: Mapping[str, Any]) -> WindowsPayload:
+    packages = {
+        name: DriverPackage(item["folder"], tuple(item.get("devices", ())))
+        for name, item in data.get("packages", {}).items()
+    }
+    return WindowsPayload(**{**data, "packages": packages})
+
+
 @functools.cache
 def platform(name: str) -> PlatformProfile | None:
     """None for a platform whose VMs have no real guest, which is the mock one."""
@@ -119,6 +170,9 @@ def platform(name: str) -> PlatformProfile | None:
         controllers=_hardware(data["controllers"]),
         adapters=_hardware(data["adapters"]),
         bios_boot=_hardware({"boot": data.get("bios_boot", {})})["boot"],
+        windows=_payload(data.get("windows", {})),
+        leftovers=WindowsLeftovers(**{key: tuple(items) for key, items in data.get("windows_leftovers", {}).items()}),
+        status=data["status"],
     )
 
 
@@ -130,7 +184,11 @@ def guests() -> GuestProfile:
         architectures=tuple(data["architectures"]),
         windows=tuple(
             WindowsRelease(
-                item["name"], item["variant"], item.get("build") or item["from_build"], and_later="from_build" in item
+                item["name"],
+                item["variant"],
+                item.get("build") or item["from_build"],
+                and_later="from_build" in item,
+                virtio_win=item["virtio_win"],
             )
             for item in data["windows"]
         ),
@@ -140,11 +198,29 @@ def guests() -> GuestProfile:
 
 
 @functools.cache
-def known_linux_modules() -> frozenset[str]:
-    """The modules that any platform asks for: an inspection looks for all of them, so it serves every target."""
-    found: set[str] = set()
+def _all_hardware() -> Hardware:
+    """What any platform asks for: an inspection looks for all of it, so it serves every target."""
+    found = Hardware()
     for name in PLATFORMS:
         profile = platform(name)
         for hardware in (*profile.controllers.values(), *profile.adapters.values(), profile.bios_boot):
-            found.update(hardware.linux_modules)
-    return frozenset(found)
+            found += hardware
+    return found
+
+
+def known_linux_modules() -> frozenset[str]:
+    return frozenset(_all_hardware().linux_modules)
+
+
+def known_windows_drivers() -> tuple[str, ...]:
+    return _all_hardware().windows_drivers
+
+
+def known_windows_inf() -> tuple[str, ...]:
+    return _all_hardware().windows_inf
+
+
+def windows_release(system: Mapping[str, Any]) -> WindowsRelease | None:
+    """The release an inspected Windows belongs to, or None for one that is not changed."""
+    variant, build = str(system["variant"]), int(system["build"])
+    return next((release for release in guests().windows if release.covers(variant, build)), None)

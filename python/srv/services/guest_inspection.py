@@ -94,7 +94,8 @@ def complete(
     the point is read, as of_point takes it."""
     inspection = of_point(point, **source)
     if inspection.state == DONE:
-        return cross_restore.with_guest(assessment, inspection.found), inspection.view()
+        store = conversion_worker.payload_store()
+        return cross_restore.with_guest(assessment, inspection.found, store), inspection.view()
     if inspection.state == RUNNING:
         text = "The guest is still being read from the restore point: ask for the report again in some seconds"
         return cross_restore.without_guest(assessment, "guest_inspection_running", text), inspection.view()

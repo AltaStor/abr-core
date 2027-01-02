@@ -27,7 +27,8 @@ if not __package__:
     # Started by its path, in isolated mode. At the end of the path abr-core's folders hide no module of Python.
     sys.path.append(str(Path(__file__).resolve().parents[3]))
 
-from python.srv.convert import appliance, inspection, overlays, profiles, steps, support
+from python.srv.convert import appliance, first_boot, inspection, overlays, payloads, profiles, steps, support
+from python.srv.convert.context import Context
 from python.srv.flr import worker as flr
 from python.srv.flr.worker import WorkerError, bad_request
 
@@ -130,23 +131,35 @@ class Conversion(flr.Appliance):
         self.g, self.kvm = appliance.start(drives, message, folder, self.emit)
         self.qemu_pid = self.g.get_pid()
         self._stage("inspect", OPEN_SECONDS)
-        return inspection.inspect(self.g)
+        return inspection.inspect(self.g, folder)
 
     def _change(self, changed: overlays.Overlays, message: dict, folder: str, hardware: tuple) -> dict:
         source, target, boot, network = hardware
-        found = self._inspected([appliance.overlay_drive(item.path) for item in changed.overlays], message, folder)
+        given = message.get("payloads") or {}
+        drives = [appliance.overlay_drive(item.path) for item in changed.overlays]
+        if given.get("iso"):
+            drives.append(appliance.iso_drive(given["iso"], payloads.ISO_LABEL))
+        found = self._inspected(drives, message, folder)
         refused, warned = support.refusals(found), support.warnings(found)
         if not refused:
-            refused, lacking = support.hardware_problems(found, boot, network, target.name)
+            installs = message.get("install_tools") is not False
+            refused, lacking = support.hardware_problems(found, boot, network, target, installs_tools=installs)
             warned += lacking
         if refused:
             raise WorkerError("guest_refused", "; ".join(problem.text for problem in refused))
         system = found["systems"][0]
-        context = steps.Context(self.g, system, source, target, boot, network, message)
+        context = Context(self.g, system, source, target, boot, network, {**message, "payloads": given})
+        context.folder, context.replayed = folder, bool(found["replayed"])
         for problem in warned:
             context.warn(*problem)
         for volume in found["replayed"]:
             context.changed(f"replayed the log of {volume}, which Windows had not closed")
+        if system["registry_entries"]:
+            context.changed(f"completed the registry with {system['registry_entries']} entries of its log")
+        if system["family"] == profiles.WINDOWS and given.get("iso"):
+            self._stage("payloads", OPEN_SECONDS)
+            release = profiles.windows_release(system)
+            first_boot.unpack(self.g, target, release.virtio_win if release else "", folder)
         appliance.mount_system(self.g, system["mountpoints"], write=True)
 
         def started(step: steps.Step) -> None:

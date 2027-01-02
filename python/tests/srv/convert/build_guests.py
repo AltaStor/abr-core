@@ -9,7 +9,9 @@ They hold what an inspection reads and no system that could start:
 - linux.img, a Debian 13 on an EFI partition, /boot and a root on LVM, with a kernel that has the drivers of every
   platform, one that has those of vSphere alone, and the folder of a removed one
 - data.img, the file system that this Debian mounts as /srv
-- windows.img, a Windows Server 2025 on NTFS
+- windows.img, a Windows Server 2025 on NTFS, with VMware Tools and a static address
+- payloads/virtio-win-0.1.302.iso, a file system with the folders of that ISO, and agent.exe, the service of the first
+  start: both with texts in place of programs
 - old-windows.img, a hibernated Windows Server 2016
 - damaged-windows.img, windows.img with a broken NTFS
 - luks.img, a disk with an encrypted partition alone
@@ -26,7 +28,7 @@ import sys
 import guestfs
 
 MIB = 1 << 20
-SZ, DWORD = 1, 4
+SZ, DWORD, MULTI_SZ = 1, 4, 7
 FULL_KERNEL, VSPHERE_KERNEL, REMOVED_KERNEL = "6.12.10-amd64", "6.12.9-small", "6.12.1-amd64"
 VSPHERE_MODULES = ("scsi/vmw_pvscsi", "net/vmxnet3/vmxnet3", "nvme/host/nvme")
 OTHER_MODULES = (
@@ -92,7 +94,40 @@ def empty_hive() -> bytes:
     return (header + struct.pack("<I", checksum)).ljust(0x1000, b"\0") + block.ljust(0x1000, b"\0")
 
 
-def fill_hive(g: guestfs.GuestFS, path: str, keys: dict[str, dict[str, str | int]]) -> None:
+TOOLS = r"C:\Program Files\VMware\VMware Tools"
+NETWORK_CLASS = "{4d36e972-e325-11ce-bfc1-08002be10318}"
+ADAPTER, ADAPTER_GUID = r"PCI\VEN_15AD&DEV_07B0\005056FFFF01020300", "{44E1D536-B4F9-4444-9A24-D79343B89CFE}"
+# What a Windows with VMware Tools and a static address has in its current control set
+WINDOWS_KEYS: dict[str, dict[str, str | int | list[str]]] = {
+    r"Services\Tcpip\Parameters": {"Hostname": "windows-guest"},
+    r"Services\partmgr\Parameters": {"SanPolicy": 2},
+    r"Services\LSI_SAS": {"Start": 3, "ImagePath": r"System32\drivers\lsi_sas.sys"},
+    r"Services\LSI_SAS\StartOverride": {"0": 3},
+    r"Services\VMTools": {"Start": 2, "ImagePath": f'"{TOOLS}\\vmtoolsd.exe"'},
+    r"Services\vmci": {"Start": 0, "ImagePath": r"System32\drivers\vmci.sys"},
+    r"Control\Class\{4d36e96f-e325-11ce-bfc1-08002be10318}": {
+        "Class": "Mouse",
+        "UpperFilters": ["vmmouse", "mouclass"],
+    },
+    rf"Control\Class\{NETWORK_CLASS}\0001": {
+        "NetCfgInstanceId": ADAPTER_GUID,
+        "DeviceInstanceID": ADAPTER,
+        "*IfType": 6,
+        "NetLuidIndex": 0x8002,
+    },
+    rf"Control\Network\{NETWORK_CLASS}\{ADAPTER_GUID}\Connection": {"Name": "Production"},
+    rf"Enum\{ADAPTER}": {"Service": "vmxnet3ndis6"},
+    rf"Services\Tcpip\Parameters\Interfaces\{ADAPTER_GUID}": {
+        "EnableDHCP": 0,
+        "IPAddress": ["10.20.30.40"],
+        "SubnetMask": ["255.255.255.0"],
+        "DefaultGateway": ["10.20.30.1"],
+        "NameServer": "10.20.30.2,10.20.30.3",
+    },
+}
+
+
+def fill_hive(g: guestfs.GuestFS, path: str, keys: dict[str, dict[str, str | int | list[str]]]) -> None:
     g.write(path, empty_hive())
     g.hivex_open(path, write=True)
     for key, values in keys.items():
@@ -100,21 +135,26 @@ def fill_hive(g: guestfs.GuestFS, path: str, keys: dict[str, dict[str, str | int
         for part in key.split("\\"):
             node = g.hivex_node_get_child(node, part) or g.hivex_node_add_child(node, part)
         for name, value in values.items():
-            number = isinstance(value, int)
-            data = struct.pack("<I", value) if number else (value + "\0").encode("utf-16-le")
-            g.hivex_node_set_value(node, name, DWORD if number else SZ, data)
+            if isinstance(value, int):
+                kind, data = DWORD, struct.pack("<I", value)
+            elif isinstance(value, str):
+                kind, data = SZ, (value + "\0").encode("utf-16-le")
+            else:
+                kind, data = MULTI_SZ, "".join(text + "\0" for text in [*value, ""]).encode("utf-16-le")
+            g.hivex_node_set_value(node, name, kind, data)
     g.hivex_commit(None)
     g.hivex_close()
 
 
-def windows_program() -> bytes:
-    """The head of a 64-bit program, which is all that tells the architecture."""
+def windows_program(company: str = "Microsoft Corporation") -> bytes:
+    """The head of a 64-bit program, which is all that tells the architecture, and its company."""
     optional = struct.pack("<H", 0x20B).ljust(240, b"\0")
     return (
         b"MZ".ljust(60, b"\0")
         + struct.pack("<I", 64)
         + struct.pack("<4sHHIIIHH", b"PE\0\0", 0x8664, 0, 0, 0, 0, len(optional), 0x22)
         + optional
+        + f"CompanyName\0\0{company}\0".encode("utf-16-le")
     )
 
 
@@ -127,7 +167,12 @@ def build_windows(g: guestfs.GuestFS, disk: str, name: str, build: str, hostname
     g.mkdir_p("/Windows/System32/config")
     g.mkdir_p("/Program Files")
     g.mkdir_p("/ProgramData")
+    g.mkdir_p("/Windows/System32/drivers")
+    g.mkdir_p("/Program Files/VMware/VMware Tools")
     g.write("/Windows/System32/cmd.exe", windows_program())
+    g.write("/Windows/System32/drivers/lsi_sas.sys", windows_program())
+    g.write("/Windows/System32/drivers/vmci.sys", windows_program("VMware, Inc."))
+    g.write("/Program Files/VMware/VMware Tools/vmtoolsd.exe", windows_program("VMware, Inc."))
     fill_hive(
         g,
         "/Windows/System32/config/SOFTWARE",
@@ -141,6 +186,11 @@ def build_windows(g: guestfs.GuestFS, disk: str, name: str, build: str, hostname
                 "CurrentMajorVersionNumber": 10,
                 "CurrentMinorVersionNumber": 0,
             },
+            r"Microsoft\Windows\CurrentVersion\Uninstall\{55F0F698-8B00-40BF-8583-A16452EC3FF9}": {
+                "DisplayName": "VMware Tools",
+                "DisplayVersion": "12.4.0",
+                "WindowsInstaller": 1,
+            },
         },
     )
     fill_hive(
@@ -148,10 +198,22 @@ def build_windows(g: guestfs.GuestFS, disk: str, name: str, build: str, hostname
         "/Windows/System32/config/SYSTEM",
         {
             "Select": {"Current": 1, "Default": 1},
+            **{f"ControlSet001\\{key}": values for key, values in WINDOWS_KEYS.items()},
             r"ControlSet001\Services\Tcpip\Parameters": {"Hostname": hostname},
             "MountedDevices": {},
         },
     )
+
+
+def build_payloads(g: guestfs.GuestFS, disk: str) -> None:
+    """The file system of the drivers. The worker mounts what it is given, so it need not be an ISO 9660 one."""
+    g.mkfs("ext4", disk)
+    g.mount(disk, "/")
+    for folder, name in (("vioscsi", "vioscsi"), ("NetKVM", "netkvm"), ("vioserial", "vioser"), ("viostor", "viostor")):
+        g.mkdir_p(f"/{folder}/2k25/amd64")
+        for kind in ("sys", "inf", "cat", "pdb"):
+            g.write(f"/{folder}/2k25/amd64/{name}.{kind}", f"{name}.{kind} for Windows Server 2025")
+    g.write("/virtio-win-guest-tools.exe", "the guest tools")
 
 
 def add_kernel(g: guestfs.GuestFS, version: str, modules: tuple[str, ...], *, installed: bool = True) -> None:
@@ -214,7 +276,10 @@ def damage_ntfs(image: str) -> None:
 
 def main(out: str) -> None:
     os.makedirs(out, exist_ok=True)
-    sizes = {"linux": 480, "data": 32, "windows": 600, "old-windows": 600, "luks": 64}
+    os.makedirs(f"{out}/payloads", exist_ok=True)
+    with open(f"{out}/agent.exe", "w", encoding="ascii") as handle:
+        handle.write("the service of the first start")
+    sizes = {"linux": 480, "data": 32, "windows": 600, "old-windows": 600, "luks": 64, "payloads": 16}
     paths = [f"{out}/{name}.img" for name in sizes]
     for path, size in zip(paths, sizes.values()):
         with open(path, "wb") as handle:
@@ -229,8 +294,11 @@ def main(out: str) -> None:
     g.umount_all()
     g.part_disk("/dev/sde", "mbr")
     g.luks_format("/dev/sde1", "secret", 0)
+    build_payloads(g, "/dev/sdf")
+    g.umount_all()
     g.shutdown()
     g.close()
+    os.replace(f"{out}/payloads.img", f"{out}/payloads/virtio-win-0.1.302.iso")
     subprocess.run(["cp", "--sparse=always", f"{out}/windows.img", f"{out}/damaged-windows.img"], check=True)
     damage_ntfs(f"{out}/damaged-windows.img")
     shutil.copy(__file__, f"{out}/built-by.py")

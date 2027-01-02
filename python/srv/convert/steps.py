@@ -11,40 +11,28 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Callable
 
-from python.srv.convert import appliance, profiles
+from python.srv.convert import (
+    appliance,
+    first_boot,
+    profiles,
+    windows_boot,
+    windows_files,
+    windows_network,
+    windows_tools,
+)
+from python.srv.convert.context import Context
 from python.srv.flr.worker import WorkerError
 
 # The version of the engine in the guest's record and in the report
-ENGINE = 1
+ENGINE = 2
 RECORDS = {
     profiles.WINDOWS: "/ProgramData/AltaStor/conversion.json",
     profiles.LINUX: "/var/lib/altastor/conversion.json",
 }
 DONE, FAILED, INCOMPLETE = "done", "failed", "incomplete"
-
-
-@dataclass
-class Context:
-    """What a step works with. source is None when the platform the guest comes from has no profile."""
-
-    g: Any
-    system: Mapping[str, Any]
-    source: profiles.PlatformProfile | None
-    target: profiles.PlatformProfile
-    boot: profiles.Hardware
-    network: profiles.Hardware
-    options: Mapping[str, Any]
-    changes: list[str] = field(default_factory=list)
-    warnings: list[dict[str, str]] = field(default_factory=list)
-
-    def changed(self, text: str) -> None:
-        self.changes.append(text)
-
-    def warn(self, code: str, text: str) -> None:
-        self.warnings.append({"code": code, "text": text})
 
 
 @dataclass(frozen=True)
@@ -79,14 +67,14 @@ def _record(context: Context) -> None:
     """Leaves in the guest what was done to it, for support and for the next run."""
     g, path = context.g, RECORDS[context.system["family"]]
     earlier = None
-    if context.system["family"] == profiles.WINDOWS:
-        path = _windows_path(g, path)
+    windows = context.system["family"] == profiles.WINDOWS
+    if windows:
+        path = windows_files.guest_path(g, path)
     if g.is_file(path):
         try:
             earlier = json.loads(g.read_file(path)).get("changed_at")
         except (ValueError, AttributeError):
             earlier = "an unknown time"
-    g.mkdir_p(path.rpartition("/")[0])
     record = {
         "product": "AltaStor Backup & Replication",
         "changed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -96,24 +84,26 @@ def _record(context: Context) -> None:
         "engine": ENGINE,
         "changes": context.changes,
     }
-    g.write(path, (json.dumps(record, indent=2) + "\n").encode())
+    content = (json.dumps(record, indent=2) + "\n").encode()
+    folder, name = path.rpartition("/")[::2]
+    if windows:
+        windows_files.make_private_folder(g, folder)
+        windows_files.put_private(g, folder, {name: content})
+    else:
+        g.mkdir_p(folder)
+        g.write(path, content)
     context.changed(f"recorded the change in {path}" + (f", after an earlier one of {earlier}" if earlier else ""))
 
 
-def _windows_path(g: Any, path: str) -> str:
-    """The path in the letters the guest has for the folders that exist."""
-    folder, name = path.rpartition("/")[::2]
-    known = ""
-    for part in folder.strip("/").split("/"):
-        try:
-            known = g.case_sensitive_path(f"{known}/{part}")
-        except RuntimeError:
-            known = f"{known}/{part}"
-    return f"{known}/{name}"
-
-
+_WINDOWS = (profiles.WINDOWS,)
 STEPS: tuple[Step, ...] = (
     Step("space", "Checking the free space in the guest", _check_space),
+    Step("boot", "Preparing Windows for the new disk controller", windows_boot.prepare_boot, _WINDOWS),
+    Step("loader", "Checking the boot loader of Windows", windows_boot.check_loader, _WINDOWS),
+    Step("disk_check", "Setting a check of the system volume", windows_boot.check_disk, _WINDOWS),
+    Step("old_tools", "Turning off the tools of the source platform", windows_tools.retire, _WINDOWS),
+    Step("network", "Reading the network settings of Windows", windows_network.capture, _WINDOWS),
+    Step("first_boot", "Setting up the first start of Windows", first_boot.stage, _WINDOWS),
     Step("record", "Recording the change in the guest", _record),
 )
 

@@ -1,28 +1,33 @@
 # The guests that a restore to another platform can change. Each is in the support of its vendor; a new version is
 # added when its vendor has released it. Any other guest can have its disks restored alone.
-version = 1
+version = 2
 architectures = ["x86_64"]
 
-# build is one exact build, from_build that build and every later one.
+# build is one exact build, from_build that build and every later one. virtio_win is the folder of its drivers on the
+# virtio-win ISO.
 [[windows]]
 name = "Windows Server 2019"
 variant = "server"
 build = 17763
+virtio_win = "2k19"
 
 [[windows]]
 name = "Windows Server 2022"
 variant = "server"
 build = 20348
+virtio_win = "2k22"
 
 [[windows]]
 name = "Windows Server 2025"
 variant = "server"
 build = 26100
+virtio_win = "2k25"
 
 [[windows]]
 name = "Windows 11"
 variant = "client"
 from_build = 22000
+virtio_win = "w11"
 
 # id is the ID of /etc/os-release, and a version also stands for its minor versions: 9 for 9.6.
 [[linux]]
