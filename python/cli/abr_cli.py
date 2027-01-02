@@ -89,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
         message = str(exc)
         cli_error = cli_error_from_response(exc.response, message) if exc.response is not None else None
         if cli_error is not None:
-            message = cli_error.message
+            message = cli_error.described()
         elif exc.response is not None:
             try:
                 body = exc.response.json()

@@ -7,13 +7,29 @@ import functools
 import unittest
 from unittest.mock import patch
 
-from python.srv.plugins.hyperv import hyperv_restore
+from python.srv.plugins.hyperv import hyperv_backup, hyperv_restore
 from python.srv.plugins.hyperv.disk_lanes import DisksProgress
 from python.srv.plugins.hyperv.hyperv_restore import HyperVRestoreError
 
 SHARE = r"\\server\share"
 READ_LOST = "Error reading file, expected 1052430 bytes, got 0 bytes!; Failed to read from data file!; failed to load data range 804"
-NEW_READ_LOST = "reading 1052430 bytes at 4096 failed, after 0 bytes: No such file or directory"
+NEW_READ_LOST = r"reading 1052430 bytes at 4096 of '\\server\share\job\01-disk-0.vhdx.abrd' failed, after 0 bytes: No such file or directory"
+CUT_SHORT = r"reading 1052430 bytes at 4096 of '\\server\share\job\01-disk-1.vhdx.abrd' failed, after 812 bytes: the file ends there"
+WRONG_KEY = "Failed to decrypt backup chunk 180: the key given is not the key of the backup"
+HOST_GONE = "Error: failed to write 4194304 bytes at offset 759169024: The device is not ready."
+
+UNOPENED = (
+    rf"Directory does not exist '{SHARE}\job'!; Failed to initialize backup manager!; "
+    rf"failed to initialize 'file' backup storage at '{SHARE}\job'"
+)
+
+DAMAGED = (
+    "Created dynamic VHDX 'D:\\vm\\disk.vhdx' of 2147483648 bytes",
+    "CRC32C mismatch for restored chunk 180!",
+    "Error: failed to read 4194304 bytes at offset 754974720 of the chain",
+    "Removed the unfinished virtual disk 'D:\\vm\\disk.vhdx'",
+    "Error: failed to load data range 180 of backup '01-disk-0.vhdx'",
+)
 
 
 def _meter(progress_callback) -> DisksProgress:
@@ -25,8 +41,8 @@ def ok() -> dict:
     return {"exit_code": 0, "result": {"status": "ok"}, "lines": []}
 
 
-def failed(error: str) -> dict:
-    return {"exit_code": 1, "result": {"status": "error", "error": error}, "lines": []}
+def failed(error: str, lines: tuple[str, ...] = ()) -> dict:
+    return {"exit_code": 1, "result": {"status": "error", "error": error}, "lines": list(lines)}
 
 
 class _Node:
@@ -61,14 +77,14 @@ class RestoreShareLossTests(unittest.TestCase):
         invocation.start()
         self.addCleanup(invocation.stop)
 
-    def _restore(self, node: _Node, layers: int = 1) -> None:
-        runs = [{"abr_path": f"/repo/s{n}", "abr_backup_name": f"01-disk-{n}.vhdx"} for n in range(layers)]
+    def _restore(self, node: _Node, layers: int = 1, repository: dict | None = None) -> None:
+        runs = [{"abr_path": f"/repo/s{n}", "abr_backup_name": f"01-disk-{n}.vhdx", "point_id": f"point-{n}"} for n in range(layers)]
         hyperv_restore._restore_disk_layers(
             node,
             "HV-01",
             runs,
             r"D:\Hyper-V\vm\disk.vhdx",
-            repository={"type": "local", "name": "Repo"},
+            repository=repository or {"type": "local", "name": "Repo"},
             encryption_key="",
             task_id="task-1",
             slot="SCSI0:0",
@@ -144,14 +160,62 @@ class RestoreShareLossTests(unittest.TestCase):
         self.assertIn("The encryption key does not match", str(caught.exception))
         self.assertEqual(node.removed, [])
 
+    def test_damaged_data_ends_the_restore_at_once_and_names_the_chain_to_verify(self) -> None:
+        texts = {
+            "CRC32C mismatch for restored chunk 180": DAMAGED,
+            "ZSTD decompression error: Data corruption detected": ("ZSTD decompression error: Data corruption detected", DAMAGED[-1]),
+            CUT_SHORT: (f"Error: {CUT_SHORT}", "Failed to read from data file!", DAMAGED[-1]),
+            f"CRC32C mismatch for restored chunk 180; {HOST_GONE.removeprefix('Error: ').rstrip('.')}": (DAMAGED[1], HOST_GONE, DAMAGED[-1]),
+            "Stored size mismatch for restored chunk 180": ("Stored size mismatch for restored chunk 180!", DAMAGED[-1]),
+        }
+        for repository in ({"type": "local", "name": "Repo"}, {"type": "s3", "name": "Bucket", "bucket": "backups"}):
+            for told, lines in texts.items():
+                with self.subTest(told=told, repository=repository["type"]):
+                    node = _Node(ok(), failed("failed to load data range 180 of backup '01-disk-1.vhdx'", lines))
+
+                    with patch.dict(hyperv_restore.BACKUPS, {"point-1": {"chain_id": "chain-7"}}), self.assertRaises(HyperVRestoreError) as caught:
+                        self._restore(node, layers=2, repository=repository)
+
+                    self.assertEqual(len(node.commands), 2)
+                    self.assertEqual(
+                        str(caught.exception),
+                        f"Restoring disk SCSI0:0 from 01-disk-1.vhdx failed: the backup data is damaged: {told}. Run abr backup verify "
+                        "--id chain-7 to mark the damaged restore points, and restore from an earlier restore point that is intact",
+                    )
+
+    def test_a_key_that_is_not_the_one_of_the_backup_ends_the_restore_at_once_and_is_not_called_damage(self) -> None:
+        for told in (WRONG_KEY, "Failed to decrypt backup chunk 180!"):
+            for repository in ({"type": "local", "name": "Repo"}, {"type": "s3", "name": "Bucket", "bucket": "backups"}):
+                with self.subTest(told=told, repository=repository["type"]):
+                    node = _Node(failed("failed to load data range 180 of backup '01-disk-0.vhdx'", (told, DAMAGED[-1])))
+
+                    with self.assertRaises(HyperVRestoreError) as caught:
+                        self._restore(node, repository=repository)
+
+                    self.assertEqual(
+                        str(caught.exception),
+                        f"Restoring disk SCSI0:0 from 01-disk-0.vhdx failed: the backup data could not be decrypted: {told.rstrip('!')}. "
+                        "Give the encryption key this restore point was made with",
+                    )
+
+    def test_a_share_lost_besides_damaged_data_is_waited_for(self) -> None:
+        for found in (DAMAGED[1], CUT_SHORT, WRONG_KEY):
+            for lost in (READ_LOST.split("; ")[0], NEW_READ_LOST, "The specified network name is no longer available."):
+                with self.subTest(found=found, lost=lost):
+                    node = _Node(failed("failed to load data range 180 of backup '01-disk-0.vhdx'", (found, lost)), ok())
+
+                    self._restore(node)
+
+                    self.assertEqual(len(node.commands), 2)
+
     def test_a_share_that_does_not_come_back_in_time_ends_the_restore_naming_the_wait(self) -> None:
         node = _Node(failed(READ_LOST))
 
-        with patch.object(hyperv_restore, "_wait_for_storage", return_value=None), self.assertRaises(HyperVRestoreError) as caught:
+        with patch.object(hyperv_restore, "_wait_for_storage", return_value=" (the host says why)"), self.assertRaises(HyperVRestoreError) as caught:
             self._restore(node)
 
         self.assertIn(f"lost the repository share {SHARE}", str(caught.exception))
-        self.assertIn("could not open it again within 300 s", str(caught.exception))
+        self.assertIn("could not open it again within 300 s (the host says why). Check the network between", str(caught.exception))
 
     def test_a_disk_that_fails_on_every_attempt_says_the_share_came_back_each_time(self) -> None:
         node = _Node(failed(READ_LOST), failed(READ_LOST), failed(READ_LOST))
@@ -162,6 +226,39 @@ class RestoreShareLossTests(unittest.TestCase):
         self.assertEqual(len(node.commands), 3)
         self.assertIn("could not be read on any of 3 attempts", str(caught.exception))
         self.assertIn("Error reading file", str(caught.exception))
+
+    def test_a_share_lost_before_the_tool_opened_it_is_waited_for(self) -> None:
+        for error in (UNOPENED, f"HV-01 cannot open the repository share {SHARE} as u: some text in the language of the host (error 1311)"):
+            with self.subTest(error=error), patch.object(hyperv_backup, "_storage_opens", return_value=""):
+                node = _Node(failed(error), ok())
+                self._restore(node)
+                self.assertEqual(len(node.commands), 2)
+        for reason in ("", f"HV-01 cannot open the repository share {SHARE} as u: The network path was not found"):
+            with self.subTest(reason=reason):
+                node = _Node(failed(UNOPENED), ok())
+
+                with patch.object(hyperv_backup, "_storage_opens", return_value=reason):
+                    self._restore(node)
+
+                self.assertEqual(len(node.commands), 2)
+                self.assertTrue(any("lost the repository share" in m and "(attempt 2 of 3)" in m for m in self._messages()))
+
+    def test_a_folder_the_host_cannot_open_on_a_share_it_opens_ends_the_restore_at_once(self) -> None:
+        node = _Node(failed(UNOPENED))
+
+        with patch.object(hyperv_backup, "_storage_opens", return_value=UNOPENED), self.assertRaises(HyperVRestoreError) as caught:
+            self._restore(node)
+
+        self.assertEqual(str(caught.exception), f"Restoring disk SCSI0:0 from 01-disk-0.vhdx failed: {UNOPENED}")
+        self.assertEqual((node.removed, self.notes), ([], []))
+
+    def test_an_s3_storage_the_tool_cannot_open_is_not_probed_as_a_share(self) -> None:
+        node = _Node(failed(UNOPENED.replace("'file'", "'s3'")))
+
+        with patch.object(hyperv_backup, "_storage_opens") as probe, self.assertRaises(HyperVRestoreError):
+            self._restore(node, repository={"type": "s3", "name": "Bucket", "bucket": "backups"})
+
+        probe.assert_not_called()
 
     def test_a_lost_network_name_is_waited_out_too(self) -> None:
         node = _Node(failed("The specified network name is no longer available."), ok())

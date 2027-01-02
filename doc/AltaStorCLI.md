@@ -695,6 +695,9 @@ waits for one of the limits says so in its session ("Disk 2/3 waits for its turn
 every disk that moves; a stop, or a disk that fails, ends them all. While they
 move, the VM stays blocked from vMotion as with one disk, except for about a
 second when one disk ends before the others.
+When vCenter does not answer as the disks of a backup or a restore end, the
+session gets a warning that the VM is still blocked, and the server keeps trying
+until the block is lifted.
 
 A vsphere inventory can be a vCenter Server or a standalone ESXi host. An ESXi
 host that a vCenter manages is reached only through that vCenter, in a cluster
@@ -753,6 +756,10 @@ configuration) cannot be backed up: job create and job edit still take it, with
 a warning, and its backup fails before any snapshot, naming the state. The
 other VMs of the job are backed up as usual. Re-register such a VM in vCenter,
 or remove it from the job.
+A rescan during an outage keeps the ID, the jobs and the replication of a VM
+whose configuration vCenter still has, and the next backup after the outage goes
+on with the chain. A VM whose configuration vCenter has lost too is left out of
+the list until it has it again.
 
 With --output json a Proxmox VE VM carries proxmox: whether it is a template,
 its firmware (efi or bios) and machine type, whether its guest agent is turned
@@ -1003,7 +1010,7 @@ Description: Update job configuration binding, scheduling, schedule state, or pr
 
 abr job edit --name <name> [--vm <vm> ... | --vms "<vm1,vm2,...>"] [--repository <repo_name>] [--inventory <inventory_name>] [--schedule <daily|weekly|monthly|periodic|none>] [--time <HH:MM>] [--days <mon,tue,...>] [--day-of-month <1..31>] [--every <15m|1h|6h|1d>] [--enabled | --disabled] [--description <text>] [--retention-days <int>] [--retention-min-fulls <0..100>] [--active-full-schedule <daily|weekly|monthly|periodic|none>] [--active-full-time <HH:MM>] [--active-full-days <mon,tue,...>] [--active-full-day-of-month <1..31>] [--active-full-every <15m|1h|6h|1d>] [--active-full-enabled | --active-full-disabled] [--synthetic-full-schedule <daily|weekly|monthly|periodic|none>] [--synthetic-full-time <HH:MM>] [--synthetic-full-days <mon,tue,...>] [--synthetic-full-day-of-month <1..31>] [--synthetic-full-every <15m|1h|6h|1d>] [--synthetic-full-enabled | --synthetic-full-disabled] [--verify-schedule <daily|weekly|monthly|periodic|none>] [--verify-time <HH:MM>] [--verify-days <mon,tue,...>] [--verify-day-of-month <1..31>] [--verify-every <15m|1h|6h|1d>] [--verify-enabled | --verify-disabled] [--verify-whole-chain-every <1..100>] [--on-quiesce-failure <fail|crash-consistent>] [--transport <vddk|soap|inventory>] [--retry-count <0..20>] [--retry-interval <minutes>] 
 
---schedule none (or manual) removes the regular schedule of a backup, backup copy or replication job: it shows "Manual only" again, as a job created without one, runs when started by hand (or after its source), and keeps its active and synthetic full schedules. It takes no --time, --days, --day-of-month or --every. In the API, PATCH /api/v1/jobs/{id} with "schedule": null does the same.
+--schedule none (or manual) removes the regular schedule of a backup, backup copy or replication job: it runs when started by hand (or after its source) and keeps its active and synthetic full schedules. SCHEDULE then shows "Manual only", or "By hand, and scheduled full backups" for a backup job whose active or synthetic full schedule is on, as for a job created without a regular schedule; STATE is manual in both cases, or disabled for a disabled job. It takes no --time, --days, --day-of-month or --every. In the API, PATCH /api/v1/jobs/{id} with "schedule": null does the same.
 
 --time, --days, --day-of-month or --every without --schedule change the job's regular schedule and keep its type, as --active-full-time and the other full schedule details do for their schedule; a detail the type does not take is refused ("Daily schedules do not accept --days"), and a job without a regular schedule needs --schedule first. job create has no type to keep, so it refuses schedule details without their type.
 
@@ -1140,9 +1147,10 @@ abr session list
 
 Description: Show active and historical sessions. 
 
-abr session list [--job <name>] [--run <run-id>] [--since <ISO timestamp>] [--output json] 
+abr session list [--job <name>] [--run <run-id>] [--since <ISO timestamp>] [--limit <n>] [--offset <n>] [--output json] 
 
 Notes: 
+• --limit takes 1 to 500, and without it every session is listed; page with --offset. A value out of range is refused with exit code 2, naming the field and its limit: "Error: Request validation failed: limit: Input should be less than or equal to 500". 
 • --since takes an ISO 8601 date or time (2026-12-31, 2026-12-31T02:00:00+02:00; UTC without an offset), as abr audit list does. Anything else is refused with exit code 2 (invalid_argument). 
 • TYPE (type in --output json) says what a session does: backup, backup-copy (a session of a backup copy job, its synthetic fulls included), replication, config-backup, inventory-backup, restore, verify, delete or file_browse (file-level restore). It stays after the job is deleted. GET /api/v1/sessions?type= filters by the same values. 
 • History: the server keeps a finished session (completed, failed, stopped or canceled) for 90 days after it ended and at most 10,000 sessions, newest first, until an Administrator changes these limits with abr settings history set (GET/PUT /api/v1/system/history). A session is removed when it breaks either limit; its age counts from when it finished, or when it was created if it never finished. A few minutes after the server starts (BACKUPSERVER_HISTORY_PURGE_DELAY_SECONDS, 300), then every BACKUPSERVER_HISTORY_PURGE_SECONDS (3600, once an hour) and at once after the limits change, the server removes such sessions from the catalog, in batches of 1,000, except a session that is still needed, whatever its age: a queued, running or stopping one, a failed backup whose retry is still to come, each job's last run and last verify, the session that created a replica, the newest session of each job and VM, the last two runs of each replication job, the session each existing restore point was taken by, a session whose leftovers are still to be cleaned up (a snapshot, a VM relocation block, an unfinished in-place restore or replica switch, data left in the folder of a chain that still exists, kept while the repository cannot be read), the newest Proxmox VE backup each VM's next incremental builds on, and the retries and sessions linked to any session kept. The same clean-up removes audit records beyond their limits (see abr audit list) and login sessions that have expired; the server also drops expired login sessions when it starts. When a clean-up removed anything, the server log says how many records of each kind. While retention is blocked after a clock jump (see abr system clock show), the clean-up removes nothing by age, only what is above the count limits, until an Administrator runs abr system clock confirm. MongoDB reuses the space the removed records leave for new ones, but its data files do not shrink unless the collections are compacted (compact). 
@@ -1284,7 +1292,7 @@ Description: Show restore points that can be used for VM recovery.
 
 abr restore list [--vm <name-or-id>] [--backup <backup-id>] [--inventory <name-or-id>] [--job <name-or-id>] [--output json] 
 
---job lists the restore points one job wrote, a backup job or a backup copy job; with --output json a copy carries copy_source: the source job, repository and restore points it was copied from. A point's time (CREATED, taken_at in --output json) is the time of the VM state it holds: for a copy, the time of the source restore point it was copied from, so a copy made days later shows the day the VM was in that state; the time the copy was made follows in a COPIED column (copied_at, empty for a point that is not a copy). created_at in --output json stays the time the point itself was written. 
+--job lists the restore points one job wrote, a backup job or a backup copy job; with --output json a copy carries copy_source: the source job, repository and restore points it was copied from. A point's time (CREATED, taken_at in --output json) is the time of the VM state it holds: for a copy, the time of the source restore point it was copied from, so a copy made days later shows the day the VM was in that state; the time the copy was made follows in a COPIED column (copied_at, empty for a point that is not a copy). created_at in --output json stays the time the point itself was written. The log of a restore names both times of a copied point: taken, then copied. 
 
 Note: 
 This command returns stable restore-point records including point ID, backup ID, VM ID/name, inventory, repository, time, type, and status. Empty results return success with `items: []`. 

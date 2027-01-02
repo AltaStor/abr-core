@@ -893,6 +893,23 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.rescans, ["inv-1"])
         self.assertIn("drive-scsi0: serving a chain of 3 backups at /dev/nbd0", self.messages())
 
+    def test_the_log_and_the_result_say_when_the_backup_was_taken_and_when_it_was_copied(self):
+        copied = BACKUPS["point-c"]["created_at"]
+        first, second = "2026-11-16T21:00:00Z", "2026-11-17T08:00:00Z"
+        for source, mode, taken, end in (
+            (None, "new_vm", copied, " as new VM web-restored"),
+            ({"created_at": first}, "new_vm", first, f" (copied {copied}) as new VM web-restored"),
+            ({"created_at": second, "taken_at": first}, "new_vm", first, f" (copied {copied}) as new VM web-restored"),
+            ({"created_at": first}, "in_place", first, f" (copied {copied}), replacing VM 9002"),
+        ):
+            with self.subTest(source=source, mode=mode):
+                self.progress.clear()
+                BACKUPS["point-c"]["copy_source"] = source
+                outcome = self.run_session(FakeCluster(), {"restore_mode": mode})
+                label = "In-place" if mode == "in_place" else "Out-of-place"
+                self.assertIn(f"{label} recovery of web (9002) from restore point point-c taken {taken}{end}", self.messages())
+                self.assertEqual(outcome["restore_point_created_at"], taken)
+
     def test_the_restore_reads_and_writes_what_its_backups_hold(self):
         for point_id, _task, _modes in CHAIN:
             path = Path(BACKUPS[point_id]["artifact"]["manifest_path"])
@@ -1834,6 +1851,34 @@ class SessionTests(unittest.TestCase):
         with self.assertRaisesRegex(PveRestoreError, "is now named"):
             self.run_session(cluster, {"restore_mode": "in_place", "force": True})
         self.assertEqual(cluster.api.started, [])
+
+    def test_a_locked_shell_is_refused_with_the_lock_and_not_with_its_name(self):
+        path = Path(BACKUPS["point-c"]["artifact"]["manifest_path"])
+        manifest = json.loads(path.read_text())
+        smbios = "uuid=0f0f0f0f-0000-4000-8000-000000000000"
+        manifest["vm_config"]["guest_config"] = f"smbios1: {smbios}\n" + GUEST_CONFIG
+        path.write_text(json.dumps(manifest))
+        for config in ({"memory": "128", "meta": "rtime=1"}, {"memory": "128", "cores": 2, "smbios1": smbios}):
+            with self.subTest(config=config):
+                cluster = FakeCluster()
+                cluster.config = {**config, "lock": "create"}
+                cluster.located = {**cluster.located, "name": "VM 9002"}
+                with self.assertRaises(PveRestoreError) as caught:
+                    self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+                self.assertIn("web (9002) is locked (create) by PVE and has no name and no disks", str(caught.exception))
+                self.assertIn(
+                    "When no PVE task of VM 9002 runs, run qm unlock 9002 on the node, then restore it again", str(caught.exception)
+                )
+                self.assertEqual(cluster.api.started, [])
+
+    def test_a_locked_vm_keeps_its_own_reason(self):
+        for changed, reason in (({"lock": "backup"}, r"^web \(9002\) is locked \(backup\) by PVE$"), ({"lock": "backup", "name": "db"}, "is now named db")):
+            with self.subTest(changed=changed):
+                cluster = FakeCluster()
+                cluster.config = {**cluster.config, **changed}
+                with self.assertRaisesRegex(PveRestoreError, reason):
+                    self.run_session(cluster, {"restore_mode": "in_place", "force": True})
+                self.assertEqual(cluster.api.started, [])
 
     def test_a_failed_in_place_restore_that_kept_the_vm_says_so(self):
         cluster = FakeCluster({"status": "stopped", "exitstatus": "command failed"})

@@ -1005,7 +1005,7 @@ def vm_in_use_by_another_task(hypervisor_id: str, vm_name: str, exclude_task_id:
         parameters = record.get("parameters") if isinstance(record.get("parameters"), dict) else {}
         names = {
             str(parameters.get(key) or "").strip()
-            for key in ("vm_name", "target_vm_name", "source_vm_name")
+            for key in ("vm_name", "target_vm_name", "source_vm_name", "replica_name")
         }
         if vm_name in names:
             return True

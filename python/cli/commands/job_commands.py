@@ -996,7 +996,12 @@ class JobCommands:
         decorated.setdefault("schedule_state", "enabled" if isinstance(schedule, dict) and bool(schedule.get("enabled", True)) else "disabled" if isinstance(schedule, dict) else "manual")
         if not decorated.get("schedule_summary"):
             refused = any(entry.get("schedule") == "schedule" for entry in decorated.get("invalid_schedules") or [])
-            decorated["schedule_summary"] = "Not valid" if refused else "Manual only"
+            fulls = decorated.get("job_type") == "backup" and any(
+                isinstance(full, dict) and full.get("enabled", True)
+                for full in (decorated.get("active_full_schedule"), decorated.get("synthetic_full_schedule"))
+            )
+            manual = "By hand, and scheduled full backups" if fulls else "Manual only"
+            decorated["schedule_summary"] = "Not valid" if refused else manual
         decorated["last_result"] = _last_run_text(
             decorated.get("last_run"), of_vms=decorated.get("job_type") not in SETTINGS_JOB_TYPES
         )

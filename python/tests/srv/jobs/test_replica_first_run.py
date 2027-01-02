@@ -8,6 +8,8 @@ import unittest
 from typing import Any
 from unittest.mock import patch
 
+from pyVmomi import vim
+
 from python.srv.core.mongo_db_wrapper import (
     BACKUPS,
     HYPERVISORS,
@@ -322,6 +324,35 @@ class FirstRunTests(unittest.TestCase):
         JOBS[JOB_ID]["replication"]["restore_point_id"] = "rp-1"
 
         self.assertEqual(self._run()["restore_point_id"], "rp-1")
+
+    def test_a_host_whose_license_refuses_the_replication_is_named_and_not_asked_again(self) -> None:
+        fault = vim.fault.RestrictedVersion(msg="Current license or ESXi version prohibits execution of the requested operation.")
+        in_the_task = RuntimeError("vCenter task failed")
+        in_the_task.__cause__ = fault
+        for refusal in (fault, in_the_task):
+            with (
+                self.subTest(refusal=type(refusal).__name__),
+                patch("python.srv.services.engine.replica_update.retry_settings", lambda: (3, 0)),
+                self.assertRaises(replication_session.ReplicationError) as raised,
+            ):
+                self._run(FakeRestorePlugin(self.platform, fail_after_create=refusal))
+
+            self.assertEqual(
+                str(raised.exception),
+                "The license of ESXi host esx-dr-01 does not allow replication: a license that includes it is needed "
+                "(VMware says: Current license or ESXi version prohibits execution of the requested operation)",
+            )
+            self.assertEqual(len(self.plugin.tasks), 1)
+            self.assertEqual(JOBS[JOB_ID]["replica"], {})
+
+    def test_a_stop_beside_a_license_refusal_stays_a_stop(self) -> None:
+        from python.srv.core.task_executor import TaskStopRequested
+
+        stop = TaskStopRequested("stop")
+        stop.__cause__ = vim.fault.RestrictedVersion(msg="Current license prohibits execution of the requested operation.")
+
+        with self.assertRaises(TaskStopRequested):
+            self._run(FakeRestorePlugin(self.platform, fail_after_create=stop))
 
     def test_a_failed_creation_forgets_the_vm_the_restore_removed(self) -> None:
         with self.assertRaises(RuntimeError):

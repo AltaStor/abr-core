@@ -50,7 +50,7 @@ from .vcenter_hardware import (
     tpm_obstacle,
     video_card_spec,
 )
-from .vcenter_identity import FoundVm, inventory_ids
+from .vcenter_identity import FoundVm, inventory_ids, with_recorded_uuids
 
 logger = logging.getLogger(__name__)
 
@@ -475,6 +475,8 @@ _INVENTORY_VM_PATHS = [
     "summary.config",
     "summary.runtime",
     "summary.guest",
+    "config.uuid",
+    "config.instanceUuid",
     "config.firmware",
     "config.hardware.device",
     "network",
@@ -506,11 +508,11 @@ class _FetchedVm:
 
 
 def _found_vm(obj: Any, props: dict[str, Any]) -> FoundVm:
-    config = props.get("summary.config")
+    summary = props.get("summary.config")
     return FoundVm(
         moref=str(getattr(obj, "_moId", "") or ""),
-        bios_uuid=str(getattr(config, "uuid", "") or ""),
-        instance_uuid=str(getattr(config, "instanceUuid", "") or ""),
+        bios_uuid=str(getattr(summary, "uuid", "") or props.get("config.uuid") or ""),
+        instance_uuid=str(getattr(summary, "instanceUuid", "") or props.get("config.instanceUuid") or ""),
         name=str(props.get("name") or ""),
     )
 
@@ -3034,7 +3036,7 @@ class VCenterNode(Hypervisor):
             for obj, props in self._retrieve_properties(vim.VirtualMachine, _INVENTORY_VM_PATHS)
             if isinstance(props.get("name"), str) and not props["name"].startswith("vCLS-")
         ]
-        identities = [_found_vm(obj, props) for obj, props in fetched]
+        identities = with_recorded_uuids([_found_vm(obj, props) for obj, props in fetched], self.known_vms)
         for (obj, props), identity, vm_uuid in zip(fetched, identities, inventory_ids(identities, self.known_vms), strict=True):
             vm_display_name = props["name"]
             vm = _FetchedVm(obj, props, networks)

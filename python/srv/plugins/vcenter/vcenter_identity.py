@@ -29,6 +29,14 @@ def _age(moref: str) -> int:
     return int(digits.group()) if digits else 0
 
 
+def with_recorded_uuids(found: Sequence[FoundVm], known: Mapping[str, Mapping[str, Any]]) -> list[FoundVm]:
+    recorded = {
+        (str(record.get("moref") or ""), str(record.get("name") or "")): str(record.get("instance_uuid") or "")
+        for record in known.values()
+    }
+    return [vm if vm.instance_uuid else vm._replace(instance_uuid=recorded.get((vm.moref, vm.name), "")) for vm in found]
+
+
 def inventory_ids(found: Sequence[FoundVm], known: Mapping[str, Mapping[str, Any]]) -> list[str]:
     """The ID of each VM's inventory record, in the order of the VMs. known holds the records of the last scan by ID.
 

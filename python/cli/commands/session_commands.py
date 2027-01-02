@@ -36,7 +36,7 @@ class SessionCommands:
         )
         list_parser.add_argument("--job", help="Filter by job name")
         list_parser.add_argument("--run", help="Only the sessions of one job run, by the run id job info shows as last_run_id")
-        list_parser.add_argument("--limit", type=int, help="Return at most this many sessions (server caps at 500)")
+        list_parser.add_argument("--limit", type=int, help="Return at most this many sessions, from 1 to 500; without it all of them")
         list_parser.add_argument("--offset", type=int, help="Skip this many sessions first; page with --limit")
         # Narrows what is being paged, rather than paging through everything to
         # reach it -- the cheap way to ask for "this week's runs".

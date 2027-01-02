@@ -464,6 +464,7 @@ def _update_mode_two(
         raise replication_session.ReplicationError(f"The replica's disks cannot be rebuilt next to the current ones: {exc.message}") from exc
     parameters = dict(planned["parameters"])
     parameters["replica_marker"] = replication_session.replica_marker(job_id, session_id)
+    parameters["temporary_vm"] = True
     parameters["disk_name_suffix"] = f"-{replication_session.replica_tag(job_id)}-{_next_suffix(job_id, state)}"
     restore_task = {**planned, "id": session_id, "job_id": job_id, "parameters": parameters}
     created: dict[str, str] = {}

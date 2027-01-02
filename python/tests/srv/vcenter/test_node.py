@@ -1708,6 +1708,8 @@ class VCenterNodeGetInventoryTests(unittest.TestCase):
                     "summary.config",
                     "summary.runtime",
                     "summary.guest",
+                    "config.uuid",
+                    "config.instanceUuid",
                     "config.firmware",
                     "config.hardware.device",
                     "network",

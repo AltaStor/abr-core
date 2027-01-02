@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import dataclasses
+import re
 import tempfile
 import time
 from unittest.mock import patch
@@ -126,6 +127,31 @@ class SessionAccessTests(FileRestoreApiCase):
         details = self.client.get(f"{API}/sessions/{session_id}/entry", params={"volume": "v2", "path": "/etc/hosts"},
                                   headers=self.remy)
         self.assertEqual(details.json()["name"], "hosts")
+
+    def test_a_copied_point_is_shown_with_the_time_of_its_backup(self) -> None:
+        name = "opened restore point rp-1 of sql-01, taken "
+        for source, taken, logged in (
+            (None, "2026-12-02T01:00:00+00:00", "2026-12-02T01:00:00+00:00, from repository repo"),
+            (
+                {"created_at": "2026-12-01T22:00:00+00:00"},
+                "2026-12-01T22:00:00+00:00",
+                "2026-12-01T22:00:00+00:00 (copied 2026-12-02T01:00:00+00:00), from repository repo",
+            ),
+            (
+                {"created_at": "2026-12-01T23:00:00+00:00", "taken_at": "2026-12-01T22:00:00+00:00"},
+                "2026-12-01T22:00:00+00:00",
+                "2026-12-01T22:00:00+00:00 (copied 2026-12-02T01:00:00+00:00), from repository repo",
+            ),
+        ):
+            with self.subTest(source=source):
+                BACKUPS["rp-1"] = {**BACKUPS["rp-1"], "copy_source": source}
+                session_id = self.open_ready()
+                task = TASKS[session_id]
+                self.assertEqual(task["result"]["file_browse"]["point_created_at"], taken)
+                self.assertTrue(task["logs"][0]["message"].endswith(name + logged), task["logs"][0]["message"])
+                stamp = re.sub(r"[^0-9]", "", taken)[:14]
+                self.assertEqual(flr_downloads._filename(task, "zip"), f"sql-01-{stamp[:8]}-{stamp[8:]}.zip")
+                self.client.delete(f"{API}/sessions/{session_id}", headers=self.remy)
 
     def test_roles_that_do_not_restore_cannot_open_a_session(self) -> None:
         for role in (rbac.BACKUP_OPERATOR, rbac.AUDITOR):

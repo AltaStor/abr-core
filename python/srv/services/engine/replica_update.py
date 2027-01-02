@@ -10,7 +10,7 @@ from contextlib import nullcontext
 from typing import Any
 
 from python.srv.core.mongo_db_wrapper import HYPERVISORS, JOBS
-from python.srv.core.utils import utc_now
+from python.srv.core.utils import license_refusal_text, utc_now
 from python.srv.plugins import build_hypervisor_plugin
 from python.srv.plugins.hyperv import hyperv_replica
 from python.srv.plugins.vcenter import vcenter_replica
@@ -270,6 +270,8 @@ def is_temporary(exc: BaseException) -> bool:
 def _attempt(
     task: dict[str, Any], progress_callback: replication_session.ProgressCallback, *, retrying: bool = False
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    from python.srv.core.task_executor import TaskStopRequested
+
     job_id = str(task.get("job_id") or "")
     job = replication_session.load_job(job_id)
     settings = replication_settings.with_current_source_names(replication_settings.settings_of(job))
@@ -306,6 +308,14 @@ def _attempt(
                     "warnings": list(restore.get("warnings") or []),
                 }
             outcome = _settle(job_id, settings, outcome, node, platform, progress_callback)
+    except TaskStopRequested:
+        raise
+    except Exception as exc:
+        host = str(replication_settings.replica_of(job).get("host") or settings["target_host_name"] or settings["target_host"])
+        refusal = license_refusal_text(exc, host, "replication")
+        if not refusal:
+            raise
+        raise replication_session.ReplicationError(refusal) from exc
     finally:
         try:
             node.disconnect()

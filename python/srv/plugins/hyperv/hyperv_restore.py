@@ -75,8 +75,11 @@ from .hyperv_backup import (
     _storage_opens,
     _wait_for_storage,
     connection_settings,
+    damaged_data,
     lost_storage_reading,
     open_node,
+    refused_key,
+    share_lost_unopened,
 )
 
 logger = logging.getLogger(__name__)
@@ -268,6 +271,15 @@ def _layer_logical_bytes(layer: dict[str, Any]) -> int:
     return 0
 
 
+def damaged_data_message(damage: str, point_id: str) -> str:
+    chain_id = str((BACKUPS.get(point_id) or {}).get("chain_id") or "")
+    return (
+        f"the backup data is damaged: {damage}. "
+        + (f"Run abr backup verify --id {chain_id} to mark the damaged restore points, and restore" if chain_id else "Restore")
+        + " from an earlier restore point that is intact"
+    )
+
+
 def _restore_disk_layers(
     node: Any,
     node_name: str,
@@ -349,12 +361,27 @@ def _restore_disk_layers(
                     )
                 )
             detail = vhdx_tool.failure_message(result, run.get("lines") or [], run.get("exit_code"))
+            told = [*(run.get("lines") or []), str(result.get("error") or "")]
+            damage = damaged_data(told)
+            if damage:
+                logger.warning("Backup %s of disk %s has damaged data: %s", layer["abr_backup_name"], slot, detail)
+                raise HyperVRestoreError(
+                    f"Restoring disk {slot} from {layer['abr_backup_name']} failed: {damaged_data_message(damage, str(layer.get('point_id') or ''))}"
+                )
+            refused = refused_key(told)
+            if refused:
+                raise HyperVRestoreError(
+                    f"Restoring disk {slot} from {layer['abr_backup_name']} failed: the backup data could not be decrypted: {refused}. "
+                    "Give the encryption key this restore point was made with"
+                )
             failure = (detail, layer, storage_args, storage_env)
             break
         if failure is None:
             break
         detail, layer, storage_args, storage_env = failure
-        storage = lost_storage_reading(repository, storage_env, detail)
+        storage = lost_storage_reading(repository, storage_env, detail) or share_lost_unopened(
+            node, node_name, repository, storage_args, storage_env, task_id, detail
+        )
         if not storage:
             raise HyperVRestoreError(f"Restoring disk {slot} from {layer['abr_backup_name']} failed: {detail}")
         lost = f"{node_name} lost {storage.what} while reading disk {slot} from {layer['abr_backup_name']}"
@@ -370,10 +397,10 @@ def _restore_disk_layers(
             lambda message: _warn(progress_callback, "transfer", meter.position, message),
             _storage_opens(node, node_name, storage_args, storage_env, task_id),
         )
-        if waited is None:
+        if isinstance(waited, str):
             raise HyperVRestoreError(
                 f"Restoring disk {slot} from {layer['abr_backup_name']} failed: {lost}, and could not "
-                f"{storage.regain} it again within {reconnect_seconds()} s. Check the network between "
+                f"{storage.regain} it again within {reconnect_seconds()} s{waited}. Check the network between "
                 f"{node_name} and {storage.peer}"
             )
         if attempt >= attempts:
@@ -421,6 +448,7 @@ def _restore_runs(layers: list[dict[str, Any]], repository: dict[str, Any]) -> l
             "abr_backup_name": f"{names[0]} and {len(layers) - 1} incremental(s) on it",
             "source_names": source_names,
             "index_digests": [layer.get("index_digest") for layer in layers],
+            "point_id": layers[-1].get("point_id"),
         }
     ]
 

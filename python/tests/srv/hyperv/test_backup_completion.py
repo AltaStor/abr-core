@@ -651,6 +651,17 @@ class NewToolTextTests(_LossCase):
         self.assertIsNotNone(hyperv_backup.out_of_space_detail({"type": "smb", "path": "/x"}, text, 10, None))
 
 
+UNOPENED = {
+    "exit_code": 1,
+    "result": None,
+    "lines": [
+        rf"Directory does not exist '{SHARE}\job\vm\task'!",
+        "Failed to initialize backup manager!",
+        rf"Error: failed to initialize 'file' backup storage at '{SHARE}\job\vm\task'",
+    ],
+}
+
+
 class ShareLossTests(_LossCase):
     def test_a_share_lost_and_back_by_the_time_the_tool_fails_writes_the_disk_again(self) -> None:
         node = _ScriptedNode([WRITE_FAILED, WRITTEN])
@@ -689,7 +700,8 @@ class ShareLossTests(_LossCase):
         self.assertEqual(
             message,
             f"Backing up disk SCSI 0:0 of et-vm failed: NODE-A lost the repository share {SHARE} while writing disk "
-            "SCSI 0:0 of et-vm, and could not open it again within 30 s. Check the network between NODE-A and the file server",
+            f"SCSI 0:0 of et-vm, and could not open it again within 30 s (NODE-A cannot open the repository share {SHARE} as abr: "
+            "The network name cannot be found). Check the network between NODE-A and the file server",
         )
         self.assertEqual(self.removed, [])
 
@@ -713,6 +725,39 @@ class ShareLossTests(_LossCase):
         self._run(node)
 
         self.assertEqual(node.calls, ["backup", "info", "backup"])
+
+    def test_a_share_lost_before_the_tool_opened_it_is_waited_for(self) -> None:
+        refused = {"exit_code": 1, "result": None, "lines": [f"Error: NODE-A cannot open the repository share {SHARE} as u: The network path was not found"]}
+        node = _ScriptedNode([UNOPENED, WRITTEN], [refused, refused, OPENS])
+
+        self._run(node)
+
+        self.assertEqual(node.calls, ["backup", "info", "info", "info", "backup"])
+        self.assertIn("waiting up to 300 s for it to open again", self.notices[0])
+        self.assertIn("(attempt 2 of 3)", self.notices[1])
+
+    def test_a_share_that_could_not_be_connected_is_waited_for_when_the_error_is_of_the_network(self) -> None:
+        line = f"Error: NODE-A cannot open the repository share {SHARE} as u: some text in the language of the host (error %d)"
+        for code, retried in ((53, True), (1311, True), (5, False), (67, False), (1326, False)):
+            with self.subTest(code=code):
+                node = _ScriptedNode([{"exit_code": 1, "result": None, "lines": [line % code]}, WRITTEN])
+
+                if retried:
+                    self._run(node)
+                else:
+                    self.assertIn(f"(error {code})", self._fails(node))
+
+                self.assertEqual(node.calls, ["backup", "info", "backup"] if retried else ["backup"])
+
+    def test_a_folder_the_host_cannot_open_on_a_share_it_opens_is_not_waited_for(self) -> None:
+        node = _ScriptedNode([UNOPENED], [UNOPENED])
+
+        message = self._fails(node)
+
+        self.assertEqual(node.calls, ["backup", "info"])
+        self.assertIn("Directory does not exist", message)
+        self.assertNotIn("lost the repository share", message)
+        self.assertEqual(self.notices, [])
 
     def test_a_failure_that_is_not_a_write_is_not_retried(self) -> None:
         denied = {"exit_code": 1, "result": None, "lines": ["Error: Access is denied."]}

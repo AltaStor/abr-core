@@ -236,6 +236,34 @@ All notable changes to this project are documented in this file.
 - A backup job is not started again while it has a session queued or running (409 `job_already_running`), as was already
   so for the other kinds of jobs. The second run backed up every VM of the job once more. Two starts of any job at the
   same moment make one run.
+- vSphere: an inventory rescan while a VM was inaccessible in vCenter, as when its datastore is away, gave the VM another ID
+  and moved its backup jobs to it: the next backup was an extra full in a new chain, and the replication of the VM failed
+  until the inventory was rescanned again. The VM keeps its ID and its jobs now, and the next backup goes on with the chain.
+- Hyper-V: a restore of a damaged backup from a repository shared over SMB said that the host "lost the repository share"
+  and wrote the disk from the start twice more before it failed. It fails at the first attempt now and says that the backup
+  data is damaged, with the `abr backup verify` command that marks the damaged restore points. A backup that cannot be
+  decrypted with the given key is named so too.
+- A command that the server refused for a value out of range said only "Request validation failed". The error line names
+  the field and its limit now, as in "limit: Input should be less than or equal to 500". The help of `abr session list`
+  says that `--limit` takes 1 to 500; it read as if a larger number were cut. The output of `--output json` is as before.
+- `abr job list` and `abr job info` showed a backup job whose only schedule is that of its full backups as "Manual only",
+  though it runs by itself. It is shown as "By hand, and scheduled full backups" now, as in the web console.
+- vSphere: a VM restored, or a replica created, while vCenter did not answer at the end stayed blocked for Storage vMotion
+  and DRS, and the session had no warning. The server keeps trying until the block is lifted now, also after a restart,
+  and the session has a warning, as after a backup.
+- vSphere: a restore or a replication to an ESXi host whose license does not allow it failed with the raw fault object of
+  the VMware library. The message names the host and its license now, as for a backup.
+- Hyper-V: a backup or a restore failed at once when the host lost the repository share just before the disk tool opened
+  it, or could not connect to it for a network failure. It waits for the share now and starts the disk again, as when
+  the share is lost in the middle of a disk.
+- Proxmox VE: the log of a restore from a backup copy, and the session's result, gave the time of the copy as the time the
+  restore point was taken. They give the time of the backup now, and the log the time of the copy after it, as on Hyper-V.
+- Proxmox VE: a backup that started while the VM was being restored in place failed with "has no disk vzdump backs up:
+  each is marked backup=0", though no disk was marked so. It says that PVE holds the VM locked now.
+- Proxmox VE: an in-place restore of a VM that a restore cut short had left locked was refused with "is now named VM
+  <VMID>". It names the lock now, and the command that lifts it.
+- File-level restore: a session on a copied restore point, and the name of its archive, gave the time of the copy as the
+  time the point was taken. They give the time of the backup now.
 
 ## v26.12 (2026-12-25)
 

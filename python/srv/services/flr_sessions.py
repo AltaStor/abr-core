@@ -46,6 +46,7 @@ from python.srv.core.server_defaults import env_int
 from python.srv.core.utils import utc_now
 from python.srv.services import rbac
 from python.srv.services.api_errors import ApiError, api_error
+from python.srv.services.backup_mode import restore_point_copied_at, restore_point_taken_at
 from python.srv.services.flr_worker import (
     WORKER_PATH_ENV,
     FlrWorker,
@@ -175,6 +176,9 @@ def _new_record(
     point_id = str(point.get("id") or "")
     vm_name = str(point.get("vm_name") or point.get("vm_id") or "")
     owner = {"id": live.owner_id, "name": live.owner_name}
+    taken = str(restore_point_taken_at(point) or "at an unknown time")
+    if restore_point_copied_at(point):
+        taken += f" (copied {restore_point_copied_at(point)})"
     return {
         "id": live.id,
         "job_id": None,
@@ -198,7 +202,7 @@ def _new_record(
             "file_browse": {
                 "state": "starting",
                 "owner": owner,
-                "point_created_at": point.get("created_at"),
+                "point_created_at": restore_point_taken_at(point),
                 "idle_minutes": round(limits.idle_seconds / 60),
                 "lifetime_hours": round(limits.lifetime_seconds / 3600),
             },
@@ -208,8 +212,8 @@ def _new_record(
         "logs": [
             _log_entry(
                 "info",
-                f"{live.owner_name or live.owner_id} opened restore point {point_id} of {vm_name}, taken "
-                f"{point.get('created_at') or 'at an unknown time'}, from repository {repository.get('name')}",
+                f"{live.owner_name or live.owner_id} opened restore point {point_id} of {vm_name}, taken {taken}, "
+                f"from repository {repository.get('name')}",
             )
         ],
     }

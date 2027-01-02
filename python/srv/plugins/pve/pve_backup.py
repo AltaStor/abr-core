@@ -1576,6 +1576,14 @@ def _left_unchecked(repository: dict[str, Any], abr_path: str, reason: str) -> s
     return f"After the server restarted, {said}"
 
 
+def _no_disks_message(vmid: str, vm_name: str, config: Mapping[str, Any]) -> str:
+    if vm_disks(vmid, config):
+        return f"VM {vm_name} ({vmid}) has no disk vzdump backs up: each is marked backup=0"
+    if config.get("lock"):
+        return f"{vm_name} ({vmid}) is locked ({config['lock']}) by PVE and has no disks while it is"
+    return f"VM {vm_name} ({vmid}) has no disks to back up"
+
+
 def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = None) -> dict[str, Any]:
     start_time = time.time()
     hypervisor = _hypervisor(task)
@@ -1678,7 +1686,7 @@ def run_pve_backup(task: dict[str, Any], progress_callback: ProgressCallback = N
                 emit("prepare", 8, continues_chain_message(parameters["parent_point_id"], parameters.get("parent_task_id")))
             disks = [disk for disk in vm_disks(vmid, config) if disk["backup"]]
             if not disks:
-                raise PveBackupError(f"VM {vm_name} ({vmid}) has no disk vzdump backs up: each is marked backup=0")
+                raise PveBackupError(_no_disks_message(vmid, str(config.get("name") or vm_resource.get("name") or vm_name), config))
             _size_unsized_disks(cluster, node, vmid, vm_name, disks)
             written = [backup_name(disk["drive"]) for disk in disks]
             firewall_digest = cluster.firewall_digest(node, vmid)

@@ -8077,6 +8077,82 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertEqual(tools.most, 1)
         self.assertFalse([event for event in progress if "at a time" in str(event.get("message"))])
 
+    def test_a_restore_keeps_the_relocation_block_in_its_task_until_it_is_lifted(self) -> None:
+        for disks in ([{}], [{}, {}]):
+            with self.subTest(disks=len(disks)):
+                FakeVCenterNode.access_lock_releases = []
+
+                result, progress = self._restore_two_disks(disks)
+
+                self.assertEqual(result["status"], "completed", result)
+                moref = FakeVCenterNode.access_lock_releases[0]["vm_moref"]
+                self.assertEqual(FakeVCenterNode.access_lock_releases, [{"vm_name": "demo-vm-restored", "vm_moref": moref}])
+                self.assertEqual(
+                    [event["access_lock"] for event in progress if "access_lock" in event],
+                    [{"vm_name": "demo-vm-restored", "vm_moref": moref, "endpoint": "vCenter"}, None],
+                )
+                self.assertEqual([event["warning"] for event in progress if event.get("warning")], [])
+
+    def test_a_restore_whose_relocation_block_cannot_be_lifted_warns_and_leaves_it_to_the_retry(self) -> None:
+        FakeVCenterNode.raise_on_release_access_lock = TimeoutError("vc.local:443 did not answer within 10s")
+        for parameters, set_for in (({}, "restore"), ({"replica_marker": "marker"}, "replication")):
+            with self.subTest(set_for=set_for):
+                result, progress = self._restore_two_disks([{}], **parameters)
+
+                self.assertEqual(result["status"], "completed", result)
+                [warning] = [event["warning"]["message"] for event in progress if event.get("warning")]
+                self.assertEqual(
+                    warning,
+                    f"Could not lift the block on relocating VM demo-vm-restored that the data mover set for this {set_for}, so "
+                    "Storage vMotion and DRS cannot move the VM yet: vCenter vc.local cannot be reached (vc.local:443 did not "
+                    "answer within 10s). The server keeps retrying.",
+                )
+                kept = [event["access_lock"] for event in progress if "access_lock" in event][-1]
+                self.assertEqual((kept["vm_name"], kept["retry_noted"]), ("demo-vm-restored", True))
+
+    def test_the_block_of_a_temporary_vm_that_cannot_be_lifted_is_no_warning(self) -> None:
+        FakeVCenterNode.raise_on_release_access_lock = TimeoutError("vc.local:443 did not answer within 10s")
+
+        result, progress = self._restore_two_disks([{}], replica_marker="marker", temporary_vm=True)
+        in_place, updates = self._run_in_place_restore("task-in-place-block")
+
+        self.assertEqual((result["status"], in_place["status"]), ("completed", "completed"), (result, in_place))
+        self.assertEqual([event["warning"] for event in [*progress, *updates] if event.get("warning")], [])
+        self.assertIsNotNone([event["access_lock"] for event in progress if "access_lock" in event][-1])
+        noted = [event["access_lock"] for event in updates if "access_lock" in event]
+        self.assertEqual([bool(lock) for lock in noted], [True, False])
+
+    def test_a_restore_over_soap_sets_no_block(self) -> None:
+        result, progress = self._restore_two_disks([{}], vsphere_transport="soap")
+
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual([event for event in progress if "access_lock" in event], [])
+
+    def test_a_restore_stopped_while_the_block_is_lifted_leaves_it_to_the_retry_without_a_warning(self) -> None:
+        FakeVCenterNode.raise_on_release_access_lock = TaskStopRequested("Session stop requested")
+
+        _, progress = self._restore_two_disks([{}])
+
+        self.assertIsNotNone([event["access_lock"] for event in progress if "access_lock" in event][-1])
+        self.assertFalse([event for event in progress if "relocating" in str(event.get("message"))])
+
+    def test_a_failed_restore_forgets_the_block_with_the_vm_it_removed_and_keeps_it_with_a_vm_it_left(self) -> None:
+        def during(command: list[str], kwargs: dict) -> None:
+            raise OSError("the disk failed")
+
+        def left(*_args, **_kwargs):
+            raise RuntimeError("vCenter is unreachable")
+
+        for destroy, kept in ((FakeVCenterNode.destroy_vm, False), (left, True)):
+            with self.subTest(kept=kept), patch.object(FakeVCenterNode, "destroy_vm", destroy):
+                FakeVCenterNode.access_lock_releases = []
+
+                result, progress = self._restore_two_disks([{}], during_tool=during)
+
+                self.assertEqual(result["status"], "failed", result)
+                self.assertEqual([event["access_lock"] for event in progress if "access_lock" in event][-1] is not None, kept)
+                self.assertEqual(FakeVCenterNode.access_lock_releases, [])
+
     def test_a_disk_that_fails_to_restore_stops_the_other_and_removes_the_vm(self) -> None:
         both = threading.Barrier(2)
 
@@ -8185,6 +8261,30 @@ class TaskExecutorTests(unittest.TestCase):
         self.assertTrue(FakeVCenterNode.created_managed_disks[0]["eager_zeroed"])
         self.assertFalse(FakeVCenterNode.attachments[0]["thin_provisioned"])
         self.assertTrue(FakeVCenterNode.attachments[0]["eager_zeroed"])
+
+    def test_a_host_whose_license_refuses_a_restore_is_named(self) -> None:
+        from pyVmomi import vim
+
+        said = "Current license or ESXi version prohibits execution of the requested operation."
+
+        def on_the_call(*_args, **_kwargs):
+            raise vim.fault.RestrictedVersion(msg=said)
+
+        def in_the_task(*_args, **_kwargs):
+            failure = RuntimeError(f"vCenter task failed: {said}")
+            failure.__cause__ = vim.fault.RestrictedVersion(msg=said)
+            raise RuntimeError("Could not create VM 'demo-vm-restored'") from failure
+
+        for refuse in (on_the_call, in_the_task):
+            with self.subTest(refuse=refuse.__name__), patch.object(FakeVCenterNode, "create_vm_shell", refuse):
+                result, _ = self._restore_two_disks([{}])
+
+                self.assertEqual(result["status"], "failed", result)
+                self.assertEqual(
+                    result["result"]["message"],
+                    "The license of ESXi host esx-01.local does not allow restores: a license that includes them is needed "
+                    "(VMware says: Current license or ESXi version prohibits execution of the requested operation)",
+                )
 
     def test_vm_restore_rejects_unsupported_disk_type_before_creating_vm(self) -> None:
         FakeVCenterNode.service_type = "HostAgent"

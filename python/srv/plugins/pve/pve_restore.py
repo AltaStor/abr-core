@@ -56,6 +56,7 @@ from ...core.storage_tool import (
 )
 from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...core.utils import utc_now
+from ...services.backup_mode import restore_point_copied_at, restore_point_taken_at
 from ...services.synthetic_full import starts_disk_chain
 from ..vcenter.vcenter_backup import VCenterBackupError, _emit_progress, _resolve_tool_timeout_seconds
 from ..vcenter.vcenter_restore import _resolve_point_chain
@@ -1215,7 +1216,8 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
 
     mode = "in_place" if str(parameters.get("restore_mode") or "") == "in_place" else "new_vm"
     mode_label = "In-place" if mode == "in_place" else "Out-of-place"
-    point_created = str(point.get("created_at") or manifest.get("created_at") or "")
+    point_created = str(restore_point_taken_at(point) or manifest.get("created_at") or "")
+    point_copied = restore_point_copied_at(point)
     source_vmid = str(manifest.get("vm_external_id") or vm_config.get("vmid") or "")
     source_name = str(manifest.get("vm_name") or parameters.get("source_vm_name") or source_vmid)
     target_name = source_name if mode == "in_place" else str(parameters.get("target_vm_name") or source_name)
@@ -1254,6 +1256,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
         "prepare",
         3,
         f"{mode_label} recovery of {source_name} ({source_vmid}) from restore point {point_id} taken {point_created}"
+        + (f" (copied {point_copied})" if point_copied else "")
         + (f" as new VM {target_name}" if mode == "new_vm" else f", replacing VM {source_vmid}"),
     )
     emit(
@@ -1316,7 +1319,14 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
                             f"would not restore over it. VM {source_vmid} is left as it is; restore the backup as a new "
                             "VM"
                         )
-                    shell_left = failed_restore_shell(current, guest_config_smbios_uuid(guest_config))
+                    unlocked = {key: value for key, value in current.items() if key != "lock"}
+                    shell_left = failed_restore_shell(unlocked, guest_config_smbios_uuid(guest_config))
+                    if shell_left and current.get("lock"):
+                        raise PveRestoreError(
+                            f"{source_name} ({source_vmid}) is locked ({current['lock']}) by PVE and has no name and no "
+                            "disks, as while an in-place restore replaces it or after one was cut short. When no PVE task "
+                            f"of VM {source_vmid} runs, run qm unlock {source_vmid} on the node, then restore it again"
+                        )
                     if shell_left:
                         original_config = earlier_saved_config(str(task.get("hypervisor_id") or ""), source_vmid)
                         emit(

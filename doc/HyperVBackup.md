@@ -316,13 +316,15 @@ repository can be reached again, waits up to `ALTASTOR_HYPERV_RECONNECT_SECONDS`
 (300 s by default) for it, removes what the failed attempt wrote and backs that
 disk up again from the start, from the same checkpoint, up to
 `ALTASTOR_HYPERV_STORAGE_ATTEMPTS` (3) times. The session log says so with a
-warning. A repository that cannot be reached again within that time, or a disk
-that fails on every attempt, fails the run, naming the host and the share or the
-S3 endpoint. An S3 storage that does not answer is reported as such, whether
-before the run or during it, and not as a missing bucket.
-**Do not move a VM's storage while its backup runs**, and start no backup during
-a move (it is refused as `is busy (StorageMigrationPhaseOne)`). Hyper-V allows
-the move, and the backup still has the right data:
+warning. A share lost just before the tool opens it is waited for the same way;
+a folder missing on a share the host does open, or an account the share refuses,
+fails the run at once. A repository that cannot be reached again within that
+time, or a disk that fails on every attempt, fails the run, naming the host and
+the share or the S3 endpoint. An S3 storage that does not answer is reported as
+such, whether before the run or during it, and not as a missing bucket. **Do not
+move a VM's storage while its backup runs**, and start no backup during a move
+(it is refused as `is busy (StorageMigrationPhaseOne)`). Hyper-V allows the
+move, and the backup still has the right data:
 
 - A disk that is being read stays readable at its old place to the end. A disk
   whose turn comes later, or that is started again, is read from where the
@@ -559,7 +561,8 @@ the unfinished disk and restores that disk again from its full backup, up to
 `ALTASTOR_HYPERV_STORAGE_ATTEMPTS` times, with a warning in the session log.
 A share that does not come back in time, or a disk that cannot be read on any
 attempt, fails the restore naming the host and the share; any other failure
-(a wrong key, a full target volume) is not retried.
+(a wrong key, a full target volume, an account the share refuses, a backup folder
+missing on a share the host does open) is not retried.
 
 A Windows guest restored out of place sees its disks as new ones: with the
 default SAN policy (`OfflineShared`) it boots from the system disk but leaves
@@ -657,11 +660,13 @@ Lock validation. Credentials and encryption keys are never written to either.
 | `cannot reach repository` | The reason that follows it: the S3 endpoint, keys and bucket the repository names, or its share, as seen from that node |
 | `can read repository ... but cannot write to it` | Give the account it names write access to the share, or set an account that has it (`abr repo edit --username ... --password`) |
 | `abr-vhdx-tool on ... ended unexpectedly (exit code ...)` | The tool stopped without reporting an error of its own: it was killed, ran out of memory or was stopped by antivirus software on that host (the host's Application event log, and the antivirus log). Its last output is quoted for context only |
-| `cannot open the repository share` | The share's account (the repository's host account, else its `--username`), and that every node reaches the share on TCP 445 |
+| `cannot open the repository share` | The Windows error that ends the line, the share's account (the repository's host account, else its `--username`), and that every node reaches the share on TCP 445 |
 | `could not be opened for the host account` | The repository account could not give the host account Modify on the new session; the reason follows (`LockedSessions.md`) |
 | `could not be locked against the hosts` | A warning: the backup is kept and the server locks the session later; the reason follows (`LockedSessions.md`) |
 | `The cause: the session folder ... is not open for the host account` | The session lost its ACL entry before the host wrote: look for another process that resets the folder's permissions |
 | `lost the repository share` | The network between that node and the file server, and the file server itself. The run waited for the share and wrote the disk again; it fails only when the share stays away longer than `ALTASTOR_HYPERV_RECONNECT_SECONDS` or the disk fails on every attempt |
+| `the backup data is damaged` | The backup's data on the repository fails its check or its file is cut short, so the restore ends at once and removes the unfinished disk. Run `abr backup verify --id <chain>`, which the message names, to mark the damaged restore points, and restore from an earlier one that is intact |
+| `the backup data could not be decrypted` | The encryption key is not the one the restore point was made with: give that one with `--encryption-key` |
 | `lost the S3 storage`, `the S3 storage ... did not answer` | The network between that node and the S3 endpoint (firewall, load balancer, proxy) and the S3 service itself. During a run the backup waited for it and wrote the disk again, the same as for a share |
 | `ran out of space` | Free space in the repository's filesystem (the share), or point the job at another repository |
 | `has only ... free: too little for what the guest writes there` | The volume that holds the VM's disks on the host is nearly full: free room there or move the disks. The backup took no checkpoint. `ALTASTOR_HYPERV_CHECKPOINT_MIN_FREE_MIB` sets the floor |

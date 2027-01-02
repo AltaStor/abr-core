@@ -172,6 +172,7 @@ class RebuildTests(_RebuildCase):
         task = self.restorer.tasks[0]
         self.assertEqual(task["parameters"]["target_vm_name"], STAGING)
         self.assertEqual(task["parameters"]["disk_name_suffix"], "-abr-replica-12345678-a")
+        self.assertTrue(task["parameters"]["temporary_vm"])
         self.assertEqual(
             self._calls("swap"),
             [("swap", [("1000:0", "[ds] r/01.vmdk", f"[ds] {STAGING}/01-abr-replica-12345678-a.vmdk"),

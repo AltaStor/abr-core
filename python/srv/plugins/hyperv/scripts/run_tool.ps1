@@ -72,7 +72,9 @@ public static class AbrSmbConnection {
     try {
         [AbrSmbConnection]::Add($share, $account, $SharePassword)
     } catch {
-        "Error: $env:COMPUTERNAME cannot open the repository share $share as ${account}: $($_.Exception.GetBaseException().Message.Trim())"
+        $problem = $_.Exception.GetBaseException()
+        $code = if ($problem.NativeErrorCode) { " (error $($problem.NativeErrorCode))" }
+        "Error: $env:COMPUTERNAME cannot open the repository share $share as ${account}: $($problem.Message.Trim() -replace '\s+', ' ')$code"
         'ABR_TOOL_EXIT=1'
         return
     }

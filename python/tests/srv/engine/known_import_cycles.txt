@@ -63,6 +63,7 @@ srv.plugins.pve.pve_restore -> srv.plugins.pve.pve
 srv.plugins.pve.pve_restore -> srv.plugins.pve.pve_backup
 srv.plugins.pve.pve_restore -> srv.plugins.vcenter.vcenter_backup
 srv.plugins.pve.pve_restore -> srv.plugins.vcenter.vcenter_restore
+srv.plugins.pve.pve_restore -> srv.services.backup_mode
 srv.plugins.pve.pve_restore -> srv.services.engine.inventory_admin
 srv.plugins.pve.pve_restore -> srv.services.session_manifests
 srv.plugins.pve.pve_restore -> srv.services.synthetic_full
