@@ -246,6 +246,8 @@ All notable changes to this project are documented in this file.
 - A command that the server refused for a value out of range said only "Request validation failed". The error line names
   the field and its limit now, as in "limit: Input should be less than or equal to 500". The help of `abr session list`
   says that `--limit` takes 1 to 500; it read as if a larger number were cut. The output of `--output json` is as before.
+- `abr job list` and `abr job info` showed a backup job whose only schedule is that of its full backups as "Manual only",
+  though it runs by itself. It is shown as "By hand, and scheduled full backups" now, as in the web console.
 
 ## v26.12 (2026-12-25)
 

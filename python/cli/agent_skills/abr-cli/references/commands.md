@@ -57,11 +57,13 @@ it on its last line. Give `--output json` and pick fields with `jq`. Times are U
 
 - `name`, `id`, `job_type` (backup, backup-copy, replication, config-backup, inventory-backup), `description`.
 - `enabled`, `status` (active, disabled), `schedule_state` (enabled, manual, disabled).
-- `schedule_summary` describes the regular schedule only, such as "Daily at 22:00 (Europe/Berlin)", or "Manual only"
-  when there is none. A job may still have full backup and verify schedules of its own (`active_full_schedule`,
-  `synthetic_full_schedule`, `verify_schedule`), so a "Manual only" job can run by itself. `next_run_at` is the
-  earliest next start of all of them; `next_incremental_run_at`, `active_full_next_run_at`,
-  `synthetic_full_next_run_at` and `verify_next_run_at` give each one.
+- `schedule_summary` describes the regular schedule, such as "Daily at 22:00 (Europe/Berlin)". Without one it is
+  "Manual only", or "By hand, and scheduled full backups" for a backup job whose active or synthetic full schedule is
+  on; `schedule_state` is then manual, or disabled for a disabled job. A "Manual only" job can still run by itself: a
+  backup copy or replication job after its source, a backup copy job for its scheduled fulls, and a job with a verify
+  schedule (`verify_schedule`) for that. `next_run_at` is the earliest next start of all of them;
+  `next_incremental_run_at`, `active_full_next_run_at`, `synthetic_full_next_run_at` and `verify_next_run_at` give
+  each one.
 - `last_result`: how the last run went over all its VMs: "Success", "Warning (1 of 3 VMs with warnings)",
   "Failed (2 of 3 VMs failed)", "Stopped ...", or "Running"; null for a job that has not run.
 - `last_run_at`, and `last_run`: `id` (the run ID for `session list --run`), `trigger` (manual, schedule, ...),
