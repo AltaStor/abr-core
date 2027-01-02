@@ -11,7 +11,7 @@ from python.srv.plugins.hyperv import vhdx_tool
 WRITE_ANCHORS = (b"failed to save data range at offset", b"Error: writing ", b"' failed when it was closed", b"Error: failed to create file '")
 READ_ANCHORS = (b"failed to load data range", b"Failed to read from data file!", b"Error: reading ")
 OPEN_ANCHORS = (b"Error: failed to initialize '", b"' backup storage at '")
-DAMAGE_ANCHORS = (b"CRC32C mismatch for restored chunk ", b"ZSTD decompression error: ", b"ecompressed size mismatch", b"the file ends there")
+DAMAGE_ANCHORS = (b"CRC32C mismatch for restored chunk ", b"ZSTD decompression error: ", b"ecompressed size mismatch", b" failed, after ")
 KEY_ANCHORS = (b"Failed to decrypt backup chunk ",)
 
 

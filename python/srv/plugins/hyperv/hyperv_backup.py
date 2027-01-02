@@ -40,6 +40,7 @@ from typing import Any, Callable, Iterable, NamedTuple
 from ...core.mongo_db_wrapper import HYPERVISORS, REPOSITORIES, RESOURCES_BY_HV
 from ...core.progress_limits import progress_timeout_seconds
 from ...core.storage_tool import (
+    FILE_ENDS_THERE,
     StorageToolError,
     condense_disk_tool_message,
     describe_bytes,
@@ -126,10 +127,11 @@ _READ_FAILED = re.compile(
     re.IGNORECASE,
 )
 _DATA_DAMAGED = re.compile(
-    r"CRC32C mismatch|ZSTD decompression error|(?:stored|decompressed) size mismatch|failed, after \d+ bytes: the file ends there",
+    r"CRC32C mismatch|ZSTD decompression error|(?:stored|decompressed) size mismatch"
+    rf"|failed, after \d+ bytes: {FILE_ENDS_THERE}",
     re.IGNORECASE,
 )
-_DATA_CUT_SHORT = re.compile(r"the file ends there|failed to read from data file", re.IGNORECASE)
+_DATA_CUT_SHORT = re.compile(rf"{FILE_ENDS_THERE}|failed to read from data file", re.IGNORECASE)
 _TARGET_UNWRITTEN = re.compile(r"failed to write \d+ bytes at offset", re.IGNORECASE)
 _KEY_REFUSED = re.compile(r"failed to decrypt backup chunk \d+", re.IGNORECASE)
 _STORAGE_UNOPENED = re.compile(r"failed to initialize 'file' backup storage", re.IGNORECASE)
@@ -254,7 +256,7 @@ def _named_in(rule: re.Pattern[str], lines: Iterable[str]) -> str:
     told = [condense_disk_tool_message(line) for line in lines]
     found = [line for line in told if rule.search(line)]
     others = [line for line in told if line not in found and not _RANGE_LOST.search(line)]
-    if any("the file ends there" in line for line in found):
+    if any(FILE_ENDS_THERE in line for line in found):
         others = [line for line in others if not _DATA_CUT_SHORT.search(line)]
     if not found or any(lost.search(line) for line in others for lost in (_READ_FAILED, _NETWORK_LOST, _S3_NETWORK)):
         return ""

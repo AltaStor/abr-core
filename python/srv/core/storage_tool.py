@@ -78,7 +78,7 @@ _DATA_READ_FAILURE = "failed to read from data file!"
 _S3_READ_ERROR = re.compile(r"^error getting object:\s*(?P<reason>.+)$", re.IGNORECASE)
 _NO_SUCH_KEY = "the specified key does not exist."
 _FILE_READ_ERROR = re.compile(r"^(?:error:\s*)?reading \d+ bytes at \d+ of '.*' failed, after \d+ bytes:\s*(?P<reason>.+)$", re.IGNORECASE)
-_FILE_ENDS_THERE = "the file ends there"
+FILE_ENDS_THERE = "the file ends there"
 _RETENTION_REFUSAL = re.compile(r"^(?:error:\s*)?putObjectRetention: '(?P<key>[^']*)': (?P<code>[A-Za-z]+):", re.IGNORECASE)
 _RETENTION_SUMMARY = re.compile(r"^(?:error:\s*)?failed to update the retention of backup ", re.IGNORECASE)
 STORAGE_LAYOUT_BY_NAME = "by_name"
@@ -1337,7 +1337,7 @@ def _failed_ranges(message: str) -> list[list[str]]:
 
 def _file_read_error(lines: list[str]) -> str | None:
     reasons = [match.group("reason").strip() for match in (_FILE_READ_ERROR.match(line.strip()) for line in lines) if match]
-    return next((reason for reason in reasons if reason.lower() != _FILE_ENDS_THERE), None)
+    return next((reason for reason in reasons if reason.lower() != FILE_ENDS_THERE), None)
 
 
 def _damage_that_was_read(
