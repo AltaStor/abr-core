@@ -1292,7 +1292,7 @@ Description: Show restore points that can be used for VM recovery.
 
 abr restore list [--vm <name-or-id>] [--backup <backup-id>] [--inventory <name-or-id>] [--job <name-or-id>] [--output json] 
 
---job lists the restore points one job wrote, a backup job or a backup copy job; with --output json a copy carries copy_source: the source job, repository and restore points it was copied from. A point's time (CREATED, taken_at in --output json) is the time of the VM state it holds: for a copy, the time of the source restore point it was copied from, so a copy made days later shows the day the VM was in that state; the time the copy was made follows in a COPIED column (copied_at, empty for a point that is not a copy). created_at in --output json stays the time the point itself was written. 
+--job lists the restore points one job wrote, a backup job or a backup copy job; with --output json a copy carries copy_source: the source job, repository and restore points it was copied from. A point's time (CREATED, taken_at in --output json) is the time of the VM state it holds: for a copy, the time of the source restore point it was copied from, so a copy made days later shows the day the VM was in that state; the time the copy was made follows in a COPIED column (copied_at, empty for a point that is not a copy). created_at in --output json stays the time the point itself was written. The log of a restore names both times of a copied point: taken, then copied. 
 
 Note: 
 This command returns stable restore-point records including point ID, backup ID, VM ID/name, inventory, repository, time, type, and status. Empty results return success with `items: []`. 

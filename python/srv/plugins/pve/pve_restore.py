@@ -56,6 +56,7 @@ from ...core.storage_tool import (
 )
 from ...core.task_executor import TaskStopRequested, cancel_requested
 from ...core.utils import utc_now
+from ...services.backup_mode import restore_point_copied_at, restore_point_taken_at
 from ...services.synthetic_full import starts_disk_chain
 from ..vcenter.vcenter_backup import VCenterBackupError, _emit_progress, _resolve_tool_timeout_seconds
 from ..vcenter.vcenter_restore import _resolve_point_chain
@@ -1215,7 +1216,8 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
 
     mode = "in_place" if str(parameters.get("restore_mode") or "") == "in_place" else "new_vm"
     mode_label = "In-place" if mode == "in_place" else "Out-of-place"
-    point_created = str(point.get("created_at") or manifest.get("created_at") or "")
+    point_created = str(restore_point_taken_at(point) or manifest.get("created_at") or "")
+    point_copied = restore_point_copied_at(point)
     source_vmid = str(manifest.get("vm_external_id") or vm_config.get("vmid") or "")
     source_name = str(manifest.get("vm_name") or parameters.get("source_vm_name") or source_vmid)
     target_name = source_name if mode == "in_place" else str(parameters.get("target_vm_name") or source_name)
@@ -1254,6 +1256,7 @@ def run_pve_restore(task: dict[str, Any], progress_callback: ProgressCallback = 
         "prepare",
         3,
         f"{mode_label} recovery of {source_name} ({source_vmid}) from restore point {point_id} taken {point_created}"
+        + (f" (copied {point_copied})" if point_copied else "")
         + (f" as new VM {target_name}" if mode == "new_vm" else f", replacing VM {source_vmid}"),
     )
     emit(

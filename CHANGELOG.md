@@ -256,6 +256,8 @@ All notable changes to this project are documented in this file.
 - Hyper-V: a backup or a restore failed at once when the host lost the repository share just before the disk tool opened
   it, or could not connect to it for a network failure. It waits for the share now and starts the disk again, as when
   the share is lost in the middle of a disk.
+- Proxmox VE: the log of a restore from a backup copy, and the session's result, gave the time of the copy as the time the
+  restore point was taken. They give the time of the backup now, and the log the time of the copy after it, as on Hyper-V.
 
 ## v26.12 (2026-12-25)
 

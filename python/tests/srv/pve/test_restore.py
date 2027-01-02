@@ -893,6 +893,23 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.rescans, ["inv-1"])
         self.assertIn("drive-scsi0: serving a chain of 3 backups at /dev/nbd0", self.messages())
 
+    def test_the_log_and_the_result_say_when_the_backup_was_taken_and_when_it_was_copied(self):
+        copied = BACKUPS["point-c"]["created_at"]
+        first, second = "2026-11-16T21:00:00Z", "2026-11-17T08:00:00Z"
+        for source, mode, taken, end in (
+            (None, "new_vm", copied, " as new VM web-restored"),
+            ({"created_at": first}, "new_vm", first, f" (copied {copied}) as new VM web-restored"),
+            ({"created_at": second, "taken_at": first}, "new_vm", first, f" (copied {copied}) as new VM web-restored"),
+            ({"created_at": first}, "in_place", first, f" (copied {copied}), replacing VM 9002"),
+        ):
+            with self.subTest(source=source, mode=mode):
+                self.progress.clear()
+                BACKUPS["point-c"]["copy_source"] = source
+                outcome = self.run_session(FakeCluster(), {"restore_mode": mode})
+                label = "In-place" if mode == "in_place" else "Out-of-place"
+                self.assertIn(f"{label} recovery of web (9002) from restore point point-c taken {taken}{end}", self.messages())
+                self.assertEqual(outcome["restore_point_created_at"], taken)
+
     def test_the_restore_reads_and_writes_what_its_backups_hold(self):
         for point_id, _task, _modes in CHAIN:
             path = Path(BACKUPS[point_id]["artifact"]["manifest_path"])
