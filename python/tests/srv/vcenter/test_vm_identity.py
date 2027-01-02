@@ -14,7 +14,7 @@ from pyVmomi import vim, vmodl
 from python.srv.core.mongo_db_wrapper import RESOURCES_BY_HV
 from python.srv.plugins.vcenter import vcenter_replica
 from python.srv.plugins.vcenter.vcenter import VCenterNode
-from python.srv.plugins.vcenter.vcenter_identity import FoundVm, inventory_ids, recorded_identity
+from python.srv.plugins.vcenter.vcenter_identity import FoundVm, inventory_ids, recorded_identity, with_recorded_uuids
 from python.srv.services.discovery import build_vcenter_resources
 from python.srv.services.engine import restore_targets
 from python.tests.srv.vcenter.test_node import _fake_healthy_vm, _FakeServiceInstance
@@ -79,6 +79,18 @@ class InventoryIdTests(unittest.TestCase):
         self.assertEqual(ids, ["bios-1-3", "bios-1", "instance-10"])
         known = {vm_id: _record(vm) for vm, vm_id in zip(copies, ids, strict=True)}
         self.assertEqual(inventory_ids(copies[::-1], known), ids[::-1])
+
+
+class RecordedUuidTests(unittest.TestCase):
+    def test_a_vm_without_uuids_gets_the_instance_uuid_of_its_record(self) -> None:
+        unread = FoundVm("vm-10", "", "", "web")
+
+        self.assertEqual(with_recorded_uuids([unread, CLONE], {"bios-1": _record(SOURCE)}), [unread._replace(instance_uuid="instance-10"), CLONE])
+
+    def test_another_vm_under_a_reused_moref_does_not_get_it(self) -> None:
+        other = FoundVm("vm-10", "", "", "db")
+
+        self.assertEqual(with_recorded_uuids([other], {"bios-1": _record(SOURCE)}), [other])
 
 
 class RecordedIdentityTests(unittest.TestCase):
@@ -264,11 +276,16 @@ class ScanTests(unittest.TestCase):
         "metadata": {"host": "vc.local", "credentials": {"username": "administrator", "password": "secret"}},
     }
 
-    def scan(self, *vms: FoundVm) -> dict[tuple[str, str], dict]:
+    def scan(self, *vms: FoundVm, inaccessible: FoundVm | None = None, config_has_uuids: bool = True) -> dict[tuple[str, str], dict]:
         fakes = []
         for vm in vms:
             fake = _fake_healthy_vm(name=vm.name, uuid=vm.bios_uuid)
             fake._moId, fake.summary.config.instanceUuid = vm.moref, vm.instance_uuid
+            if vm == inaccessible:
+                fake.summary.config.uuid = fake.summary.config.instanceUuid = None
+                fake.summary.runtime.connectionState = "inaccessible"
+                if config_has_uuids:
+                    fake.config.uuid, fake.config.instanceUuid = vm.bios_uuid, vm.instance_uuid
             fakes.append(fake)
         node = VCenterNode("vc.local", "administrator", "secret")
         node.connect = lambda: setattr(node, "si", _FakeServiceInstance(fakes))  # type: ignore[method-assign]
@@ -300,6 +317,32 @@ class ScanTests(unittest.TestCase):
         found = self.scan(CLONE)
 
         self.assertEqual([key[1] for key in found if key[0] == "virtual_machine"], ["instance-20"])
+
+    def test_an_inaccessible_vm_keeps_its_id_and_its_instance_uuid(self) -> None:
+        for config_has_uuids in (True, False):
+            with self.subTest(config_has_uuids=config_has_uuids):
+                self.scan(SOURCE, CLONE)
+
+                found = self.scan(SOURCE, CLONE, inaccessible=SOURCE, config_has_uuids=config_has_uuids)
+
+                vms = {key[1]: item for key, item in found.items() if key[0] == "virtual_machine"}
+                self.assertEqual({vm_id: item["name"] for vm_id, item in vms.items()}, {"bios-1": "web", "instance-20": "web-clone"})
+                self.assertEqual(vms["bios-1"]["payload"]["instance_uuid"], "instance-10")
+                self.assertEqual(vms["bios-1"]["payload"]["connection_state"], "inaccessible")
+
+    def test_a_vm_found_inaccessible_in_the_first_scan_has_its_bios_uuid_as_id(self) -> None:
+        found = self.scan(SOURCE, inaccessible=SOURCE)
+
+        self.assertEqual([key[1] for key in found if key[0] == "virtual_machine"], ["bios-1"])
+
+    def test_a_record_kept_under_the_moref_gets_the_bios_uuid_back(self) -> None:
+        RESOURCES_BY_HV["inv-identity"] = {
+            ("virtual_machine", "vm-vm-10"): {"name": "web", "payload": {"moref": "vm-10", "instance_uuid": None}}
+        }
+
+        found = self.scan(SOURCE, inaccessible=SOURCE)
+
+        self.assertEqual([key[1] for key in found if key[0] == "virtual_machine"], ["bios-1"])
 
     def test_a_restore_point_shows_its_own_vm_and_not_the_namesake_listed_before_it(self) -> None:
         self.scan(FoundVm("vm-5", "bios-0", "instance-5", "web"), SOURCE)

@@ -236,6 +236,9 @@ All notable changes to this project are documented in this file.
 - A backup job is not started again while it has a session queued or running (409 `job_already_running`), as was already
   so for the other kinds of jobs. The second run backed up every VM of the job once more. Two starts of any job at the
   same moment make one run.
+- vSphere: an inventory rescan while a VM was inaccessible in vCenter, as when its datastore is away, gave the VM another ID
+  and moved its backup jobs to it: the next backup was an extra full in a new chain, and the replication of the VM failed
+  until the inventory was rescanned again. The VM keeps its ID and its jobs now, and the next backup goes on with the chain.
 
 ## v26.12 (2026-12-25)
 

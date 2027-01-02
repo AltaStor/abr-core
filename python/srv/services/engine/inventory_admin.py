@@ -660,7 +660,7 @@ def _vm_reassignment_message(entry: dict[str, Any]) -> str:
     return (
         f"Inventory rescan at {entry.get('reassigned_at')} moved this job from VM {entry.get('previous_vm_id')}, "
         f"which is no longer in the inventory, to VM {entry.get('vm_id')}, which now carries its name "
-        f"'{entry.get('vm_name')}'. The job backs up that VM from now on, starting with a full backup"
+        f"'{entry.get('vm_name')}'. The job backs up that VM from now on, and its first backup of that VM is a full one"
     )
 
 

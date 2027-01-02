@@ -753,6 +753,10 @@ configuration) cannot be backed up: job create and job edit still take it, with
 a warning, and its backup fails before any snapshot, naming the state. The
 other VMs of the job are backed up as usual. Re-register such a VM in vCenter,
 or remove it from the job.
+A rescan during an outage keeps the ID, the jobs and the replication of a VM
+whose configuration vCenter still has, and the next backup after the outage goes
+on with the chain. A VM whose configuration vCenter has lost too is left out of
+the list until it has it again.
 
 With --output json a Proxmox VE VM carries proxmox: whether it is a template,
 its firmware (efi or bios) and machine type, whether its guest agent is turned
