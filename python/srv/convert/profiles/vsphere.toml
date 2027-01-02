@@ -1,0 +1,23 @@
+# What a guest needs on vSphere. The controllers and adapters have the names a restore chooses them by.
+# linux_modules are kernel modules, windows_drivers services of Windows.
+version = 1
+platform = "vsphere"
+name = "VMware"
+
+[controllers.pvscsi]
+linux_modules = ["vmw_pvscsi"]
+windows_drivers = ["pvscsi"]
+
+[controllers.lsi-sas]
+linux_modules = ["mptsas"]
+windows_drivers = ["LSI_SAS"]
+
+[controllers.nvme]
+linux_modules = ["nvme"]
+windows_drivers = ["stornvme"]
+
+[adapters.vmxnet3]
+linux_modules = ["vmxnet3"]
+
+[adapters.e1000e]
+linux_modules = ["e1000e"]

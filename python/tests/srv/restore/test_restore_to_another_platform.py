@@ -3,132 +3,26 @@
 
 from __future__ import annotations
 
-import json
-import tempfile
 from concurrent.futures import Future
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from python.srv.core.mongo_db_wrapper import BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS
+from python.srv.core.mongo_db_wrapper import TASKS
 from python.srv.core.task_pool import TaskProcessPool
-from python.srv.services import rbac
+from python.srv.services import guest_inspection, rbac
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import (
-    point_records,
-    repository_admin,
-    restore_listing,
-    restore_start,
-    session_records,
-)
-from python.tests.srv.rbac.rbac_case import RbacApiCase
+from python.srv.services.engine import restore_listing, restore_start, session_records
 
-from .test_vm_description import manifest
-
-CATALOGS = (BACKUPS, HYPERVISORS, JOBS, REPOSITORIES, RESOURCES_BY_HV, TASKS)
-TIB = 1 << 40
-HOSTS = {
-    # platform: host, datastore, networks
-    "mock": ("mock-host", "mock-store", ["Lab", "Backup"]),
-    "proxmox-ve": ("pve-1", "local-lvm", ["vmbr0", "vmbr1"]),
-    "vsphere": ("esx-1", "datastore1", ["VM Network", "internal"]),
-}
-SOURCES = {
-    # platform: recorded manifest, networks of its adapters
-    "vsphere": ("vsphere-windows", ["VM Network", "internal"]),
-    "proxmox-ve": ("pve-guest-agent", ["vmbr0"]),
-}
-
-
-class CrossPlatformCase(RbacApiCase):
-    """A catalog with one inventory of each platform and restore points made on them."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        for catalog in CATALOGS:
-            catalog.clear()
-        self.addCleanup(lambda: [catalog.clear() for catalog in CATALOGS])
-        self.folder = Path(tempfile.mkdtemp())
-        self.repository = repository_admin.create_repository_record(
-            {"name": "RepoA", "type": "local", "path": tempfile.mkdtemp()}
-        )
-        self.inventories = {platform: self.inventory(platform) for platform in HOSTS}
-
-    def inventory(self, platform: str) -> dict[str, Any]:
-        host, datastore, networks = HOSTS[platform]
-        record = {
-            "id": f"inv-{platform}",
-            "name": f"{platform}-lab",
-            "kind": "vcenter" if platform == "vsphere" else platform,
-            "host": "192.0.2.1",
-            "status": "online",
-        }
-        HYPERVISORS[record["id"]] = record
-        RESOURCES_BY_HV[record["id"]] = {
-            ("host", host): {
-                "resource_type": "host",
-                "external_id": host,
-                "name": host,
-                "payload": {
-                    "datastores": [datastore],
-                    "datastore_details": {datastore: {"free_bytes": 10 * TIB, "capacity_bytes": 20 * TIB}},
-                    "networks": networks,
-                },
-                "discovered_at": datetime.now(timezone.utc).isoformat(),
-            }
-        }
-        return record
-
-    def point(self, platform: str) -> str:
-        recorded = manifest(SOURCES[platform][0])
-        point_id = f"rp-{platform}"
-        path = self.folder / f"{point_id}.json"
-        path.write_text(json.dumps(recorded), encoding="utf-8")
-        BACKUPS[point_id] = point_records.normalize_backup_point(
-            {
-                "id": point_id,
-                "chain_id": f"chain-{platform}",
-                "vm_id": "vm-1",
-                "vm_name": "web-01",
-                "hypervisor_kind": recorded["hypervisor_kind"],
-                "inventory_id": f"inv-{platform}",
-                "inventory_name": f"{platform}-lab",
-                "repository_id": self.repository["id"],
-                "repository_name": self.repository["name"],
-                "execution_type": "ActiveFull",
-                "created_at": "2026-12-07T10:00:00+00:00",
-                "artifact": {"manifest_path": str(path), "backup_root": str(self.folder)},
-                "status": "available",
-            }
-        )
-        return point_id
-
-    def request(self, source: str, target: str, conversion: dict[str, Any] | None, **options: Any) -> dict[str, Any]:
-        """A request that maps the networks of the VM in their order, unless options say otherwise."""
-        host, datastore, networks = HOSTS[target]
-        body = {
-            "restore_point_id": self.point(source),
-            "target_inventory_id": f"inv-{target}",
-            "target_host": host,
-            "target_datastore": datastore,
-            "target_vm_name": "web-01-moved",
-            "network_map": [f"{name}={network}" for name, network in zip(SOURCES[source][1], networks)],
-            **options,
-        }
-        return body if conversion is None else {**body, "conversion": conversion}
-
-    def refusal(self, body: dict[str, Any]) -> ApiError:
-        with self.assertRaises(ApiError) as caught:
-            restore_start.plan_restore_session(body)
-        return caught.exception
+from .cross_platform_case import CrossPlatformCase
 
 
 class PlanTests(CrossPlatformCase):
     def test_the_restore_goes_to_the_other_platform_with_the_choices_it_was_given(self) -> None:
         conversion = {"network": "dhcp", "install_tools": False, "accept_warnings": True}
 
-        task, _point, summary = restore_start.plan_restore_session(self.request("vsphere", "mock", conversion))
+        task, _point, summary = restore_start.plan_restore_session(
+            self.request("vsphere", "mock", conversion), guest_inspection.complete
+        )
 
         chosen = task["parameters"]["conversion"]
         self.assertEqual((chosen["source_platform"], chosen["target_platform"]), ("vsphere", "mock"))
@@ -178,7 +72,7 @@ class PlanTests(CrossPlatformCase):
         self.assertIn("windows_activation", codes)
 
         task, _point, _summary = restore_start.plan_restore_session(
-            self.request("vsphere", "mock", {"accept_warnings": True})
+            self.request("vsphere", "mock", {"accept_warnings": True}), guest_inspection.complete
         )
         accepted = [item["code"] for item in task["parameters"]["conversion"]["accepted"]]
         self.assertEqual(accepted, codes)
@@ -193,14 +87,14 @@ class PlanTests(CrossPlatformCase):
     def test_mac_addresses_of_a_proxmox_ve_point_can_be_kept_on_another_platform(self) -> None:
         body = self.request("proxmox-ve", "mock", {"accept_warnings": True}, preserve_mac_addresses=True)
 
-        task, _point, summary = restore_start.plan_restore_session(body)
+        task, _point, summary = restore_start.plan_restore_session(body, guest_inspection.complete)
 
         self.assertTrue(task["parameters"]["preserve_mac_addresses"])
         self.assertIn("MAC addresses kept", summary)
 
     def test_the_setting_of_the_server_keeps_them_when_the_user_does_not_choose(self) -> None:
         with patch.dict("os.environ", {"ALTASTOR_CROSS_RESTORE_MAC_ADDRESSES": "keep"}):
-            report = restore_start.check_conversion(self.request("proxmox-ve", "mock", {}))
+            report = restore_start.check_conversion(self.request("proxmox-ve", "mock", {}), guest_inspection.complete)
             chosen = restore_start.check_conversion(
                 self.request("proxmox-ve", "mock", {}, preserve_mac_addresses=False)
             )
@@ -216,7 +110,7 @@ class PlanTests(CrossPlatformCase):
 
 class NetworkTests(CrossPlatformCase):
     def landed(self, source: str, target: str, **options: Any) -> list[str | None]:
-        report = restore_start.check_conversion(self.request(source, target, {}, **options))
+        report = restore_start.check_conversion(self.request(source, target, {}, **options), guest_inspection.complete)
         return [adapter["target_network"] for adapter in report["target_vm"]["adapters"]]
 
     def test_each_adapter_goes_to_the_network_its_source_network_is_mapped_to(self) -> None:
@@ -242,7 +136,9 @@ class NetworkTests(CrossPlatformCase):
 
 class VlanTests(CrossPlatformCase):
     def report(self, source: str, target: str, *vlans: str) -> dict[str, Any]:
-        return restore_start.check_conversion(self.request(source, target, {"adapter_vlans": list(vlans)}))
+        return restore_start.check_conversion(
+            self.request(source, target, {"adapter_vlans": list(vlans)}), guest_inspection.complete
+        )
 
     def vlans(self, report: dict[str, Any]) -> list[int | None]:
         return [adapter["vlan"] for adapter in report["target_vm"]["adapters"]]
@@ -286,7 +182,7 @@ class VlanTests(CrossPlatformCase):
 
     def test_the_session_keeps_the_vlans(self) -> None:
         body = self.request("vsphere", "mock", {"adapter_vlans": ["Network adapter 2=7"], "accept_warnings": True})
-        task, _point, _summary = restore_start.plan_restore_session(body)
+        task, _point, _summary = restore_start.plan_restore_session(body, guest_inspection.complete)
 
         self.assertEqual([item["vlan"] for item in task["parameters"]["conversion"]["adapter_vlans"]], [None, 7])
 
@@ -331,7 +227,7 @@ class SessionTests(CrossPlatformCase):
 
         ended: Future = Future()
         body = self.request("vsphere", "mock", {"accept_warnings": True, **conversion}, **options)
-        session_id = restore_start.restore_start(body)["restore_session_id"]
+        session_id = restore_start.restore_start(body, guest_inspection.complete)["restore_session_id"]
         pool = TaskProcessPool(worker_count=1)
         with patch("python.srv.services.mock_backup_emulator.MockBackupEmulator._pick_duration", return_value=0.01):
             ended.set_result(
@@ -450,6 +346,3 @@ class ApiTests(CrossPlatformCase):
         answer = self.post("start", rbac.ADMINISTRATOR, self.request("vsphere", "mock", {"accept_warnings": "yes"}))
 
         self.assertEqual(answer.status_code, 422, answer.text)
-
-
-del CrossPlatformCase

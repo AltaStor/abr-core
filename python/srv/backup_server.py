@@ -102,6 +102,7 @@ from .services import (
     clock_guard,
     finished_sessions,
     flr_sessions,
+    guest_inspection,
     initial_repository,
     local_console,
     notification_detectors,
@@ -354,6 +355,12 @@ async def lifespan(_: FastAPI):
         except Exception:
             logger.exception("Could not end the file-level restore sessions an earlier run left; continuing startup.")
         try:
+            ended = guest_inspection.recover_at_startup()
+            if ended:
+                logger.info("Marked %d guest inspection(s) ended: the server stopped while they ran.", ended)
+        except Exception:
+            logger.exception("Could not end the guest inspections an earlier run left; continuing startup.")
+        try:
             backup_catalog.link_recorded_points()
         except Exception:
             logger.exception("Could not link the backup sessions an earlier run left to their restore points; continuing startup.")
@@ -506,6 +513,10 @@ async def lifespan(_: FastAPI):
             flr_sessions.shutdown()
         except Exception:
             logger.exception("Could not close the open file-level restore sessions.")
+        try:
+            guest_inspection.shutdown()
+        except Exception:
+            logger.exception("Could not stop the guest inspections that ran.")
         if TASK_POOL:
             logger.debug("Stopping task pool...")
             TASK_POOL.stop_with_server(sessions_end - time.monotonic())

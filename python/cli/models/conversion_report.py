@@ -31,6 +31,14 @@ def _items(title: str, items: Any) -> list[str]:
     return ["", f"{title}:", *(f"  - {item.get('text')}" for item in items)] if items else []
 
 
+def _guest(guest: Mapping[str, Any]) -> list[str]:
+    name = guest.get("name") or "not recorded"
+    if not guest.get("inspected"):
+        return ["", "Guest, as the restore point records it:", f"  {name}"]
+    build = f", build {guest['version']}" if guest.get("family") == "windows" else ""
+    return ["", "Guest, as its disks tell:", f"  {name}{build}, {guest.get('architecture')}"]
+
+
 def _vm(vm: Mapping[str, Any]) -> list[str]:
     cpus = int(vm.get("sockets") or 0) * int(vm.get("cores_per_socket") or 0)
     features = [name for key, name in (("secure_boot", "Secure Boot"), ("tpm", "a new TPM")) if vm.get(key)]
@@ -52,6 +60,7 @@ def report_lines(report: Mapping[str, Any]) -> list[str]:
     conversion = report.get("conversion") or {}
     lines = [f"Restore from {conversion.get('source_platform')} to {conversion.get('target_platform')}"]
     lines += [f"  {name}: {_shown(conversion.get(key))}" for key, name in CHOICES]
+    lines += _guest(report.get("guest") or {})
     if report.get("target_vm"):
         lines += _vm(report["target_vm"])
     lines += _items("Refused", report.get("refusals"))

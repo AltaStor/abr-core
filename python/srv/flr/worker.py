@@ -770,21 +770,57 @@ class Running:
 # ---- the session -------------------------------------------------------------------------------------------------
 
 
-class Session:
-    """The libguestfs handle, the disks and the volumes of one FLR session, used from the engine thread only."""
+class Appliance:
+    """The libguestfs handle and the disks of a worker, with the folder that goes at the end."""
 
     def __init__(self, emit: Callable[..., None]) -> None:
         self.emit = emit
         self.g: Any = None
         self.servers: list[DiskServer] = []
-        self.volumes: list[Volume] = []
-        self.systems: list[dict] = []
         self.work = ""
         self.qemu_pid = 0
         self.kvm = True
         self.cancelled = threading.Event()
-        self.names: collections.OrderedDict[str, list[Name]] = collections.OrderedDict()
         self.running: Running | None = None
+
+    def kill(self) -> None:
+        """Stops qemu and the nbdkits at once and removes the session's folder: the way out when the handle hangs."""
+        if self.qemu_pid:
+            with contextlib.suppress(OSError):
+                os.kill(self.qemu_pid, signal.SIGKILL)
+        for server in self.servers:
+            with contextlib.suppress(OSError):
+                server.process.kill()
+        if self.work:
+            shutil.rmtree(self.work, ignore_errors=True)
+
+    def shutdown(self) -> None:
+        if self.g is not None:
+            with contextlib.suppress(Exception):
+                self.g.close()
+            self.g = None
+        for server in self.servers:
+            with contextlib.suppress(OSError):
+                server.process.terminate()
+        for server in self.servers:
+            try:
+                server.process.wait(10)
+            except subprocess.TimeoutExpired:
+                server.process.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    server.process.wait(5)
+        if self.work:
+            shutil.rmtree(self.work, ignore_errors=True)
+
+
+class Session(Appliance):
+    """The disks and the volumes of one FLR session, used from the engine thread only."""
+
+    def __init__(self, emit: Callable[..., None]) -> None:
+        super().__init__(emit)
+        self.volumes: list[Volume] = []
+        self.systems: list[dict] = []
+        self.names: collections.OrderedDict[str, list[Name]] = collections.OrderedDict()
 
     # Open
 
@@ -1560,51 +1596,25 @@ class Session:
             "seconds": round(time.monotonic() - started, 2),
         }
 
-    # The end
-
-    def kill(self) -> None:
-        """Stops qemu and the nbdkits at once and removes the session's folder: the way out when the handle hangs."""
-        if self.qemu_pid:
-            with contextlib.suppress(OSError):
-                os.kill(self.qemu_pid, signal.SIGKILL)
-        for server in self.servers:
-            with contextlib.suppress(OSError):
-                server.process.kill()
-        if self.work:
-            shutil.rmtree(self.work, ignore_errors=True)
-
-    def shutdown(self) -> None:
-        if self.g is not None:
-            with contextlib.suppress(Exception):
-                self.g.close()
-            self.g = None
-        for server in self.servers:
-            with contextlib.suppress(OSError):
-                server.process.terminate()
-        for server in self.servers:
-            try:
-                server.process.wait(10)
-            except subprocess.TimeoutExpired:
-                server.process.kill()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    server.process.wait(5)
-        if self.work:
-            shutil.rmtree(self.work, ignore_errors=True)
-
 
 # ---- the worker --------------------------------------------------------------------------------------------------
 
 
 class Worker:
     """The command loop: the main thread reads commands, an engine thread runs them on the session one at a time,
-    and a watchdog holds them to their time limits."""
+    and a watchdog holds them to their time limits.
+
+    The worker of a restore to another platform runs the same loop on a session and commands of its own."""
+
+    session_type: type[Appliance] = Session
+    commands_taken = frozenset({"open", "volumes", "list", "entry", "find", "size", "archive"})
 
     def __init__(self, channel: Channel, parent: int = 0, exit: Callable[[int], Any] = os._exit) -> None:
         self.channel = channel
         self.parent = parent
         self.exit = exit
         self.close_timer: threading.Timer | None = None
-        self.session = Session(self.event)
+        self.session = self.session_type(self.event)
         self.commands: queue.Queue = queue.Queue()
         self.opened = False
         self.closing = False
@@ -1643,17 +1653,12 @@ class Worker:
             self.request_close("closed", command_id)
             return
         fd = self.channel.take_fd() if cmd == "archive" else None
-        error = None
         if self.closing:
             error = WorkerError("closed", "The session is closing")
-        elif cmd not in ("open", "volumes", "list", "entry", "find", "size", "archive"):
+        elif cmd not in self.commands_taken:
             error = WorkerError("unknown_command", f"Unknown command {cmd!r}")
-        elif cmd == "open" and self.opened:
-            error = WorkerError("bad_request", "The session is open already")
-        elif cmd != "open" and not self.opened:
-            error = WorkerError("not_open", "The first command is open")
-        elif self.session.running is not None and self.session.running.cmd == "archive":
-            error = WorkerError("busy", "An archive is being written in this session; wait for it or cancel it")
+        else:
+            error = self.refusal(cmd)
         if error is not None:
             if fd is not None:
                 os.close(fd)
@@ -1662,6 +1667,16 @@ class Worker:
         if cmd == "open":
             self.opened = True
         self.commands.put((message, fd))
+
+    def refusal(self, cmd: str) -> WorkerError | None:
+        """Why the session cannot take a command now."""
+        if cmd == "open" and self.opened:
+            return WorkerError("bad_request", "The session is open already")
+        if cmd != "open" and not self.opened:
+            return WorkerError("not_open", "The first command is open")
+        if self.session.running is not None and self.session.running.cmd == "archive":
+            return WorkerError("busy", "An archive is being written in this session; wait for it or cancel it")
+        return None
 
     def cancel(self, reason: str) -> None:
         running = self.session.running
@@ -1794,14 +1809,14 @@ class Worker:
         self.exit(2)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="The FLR worker of abr-core; abr-core starts it, not a user.")
+def main(worker_type: type[Worker] = Worker, name: str = "FLR worker") -> None:
+    parser = argparse.ArgumentParser(description=f"The {name} of abr-core; abr-core starts it, not a user.")
     parser.add_argument("--fd", type=int, required=True, help="the worker's end of the socket pair")
     parser.add_argument("--parent", type=int, default=0, help="abr-core's process, to end when it is gone")
     args = parser.parse_args()
     os.umask(0o077)
     sock = socket.socket(fileno=args.fd)
-    worker = Worker(Channel(sock), args.parent)
+    worker = worker_type(Channel(sock), args.parent)
 
     def stop(_signum: int, _frame: Any) -> None:
         threading.Thread(target=worker.request_close, args=("signal",), daemon=True).start()

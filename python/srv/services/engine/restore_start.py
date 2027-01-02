@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from python.srv.core.mongo_db_wrapper import (
@@ -329,17 +329,19 @@ def ensure_restore_point_available(point: dict[str, Any]) -> None:
     restore_targets.ensure_own_disk_files(point)
 
 
-def plan_restore_session(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str]:
+def plan_restore_session(
+    payload: dict[str, Any], inspect: Inspect | None = None
+) -> tuple[dict[str, Any], dict[str, Any], str]:
     """The task of a restore, its restore point and a summary of it. A restore to another platform that its report
     refuses, or whose warnings nobody accepted, raises the report."""
-    task, point, summary, report = _plan(payload)
+    task, point, summary, report = _plan(payload, inspect)
     if report is not None:
         cross_restore.ensure_allowed(report, accepted=payload["conversion"].get("accept_warnings") is True)
         task["parameters"]["conversion"]["accepted"] = [*report["warnings"], *report["not_carried"]]
     return task, point, summary
 
 
-def check_conversion(payload: dict[str, Any]) -> dict[str, Any]:
+def check_conversion(payload: dict[str, Any], inspect: Inspect | None = None) -> dict[str, Any]:
     """The report of a restore to another platform, which starts nothing."""
     common._ensure(
         payload.get("conversion") is not None,
@@ -347,7 +349,7 @@ def check_conversion(payload: dict[str, Any]) -> dict[str, Any]:
         "invalid_conversion",
         "Only a restore to another platform has a report: give the choices for it in conversion",
     )
-    return _plan(payload)[3] or {}
+    return _plan(payload, inspect)[3] or {}
 
 
 def _other_platform_target(request: dict[str, Any], point: dict[str, Any], restore_mode: str) -> dict[str, Any]:
@@ -398,7 +400,14 @@ def _landing_networks(
     return {position: network for position, network in found.items() if network}
 
 
-def _plan(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str, dict[str, Any] | None]:
+# Reads the guest of a restore point for a restore to another platform. It is given by the caller, since it reads the
+# repository with a worker. It answers the assessment with what it found, and the state of the session that reads.
+Inspect = Callable[..., tuple[cross_restore.Assessment, dict[str, Any] | None]]
+
+
+def _plan(
+    payload: dict[str, Any], inspect: Inspect | None = None
+) -> tuple[dict[str, Any], dict[str, Any], str, dict[str, Any] | None]:
     point = point_records._resolve_restore_source_point(payload)
     point_id = str(point.get("id") or "")
     ensure_restore_point_available(point)
@@ -683,8 +692,14 @@ def _plan(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str,
             )
             for position, disk in enumerate(source_vm.get("disks") or [], start=1)
         }
+        inspection = None
+        if inspect is not None and assessment.needs_guest:
+            key = str(payload.get("encryption_key") or "")
+            assessment, inspection = inspect(
+                assessment, point, placement=placement, manifest_path=manifest_path, encryption_key=key
+            )
         report = cross_restore.report(
-            assessment, _landing_networks(assessment, network_map, network_adapter_map), landing_datastores
+            assessment, _landing_networks(assessment, network_map, network_adapter_map), landing_datastores, inspection
         )
 
     scenario = "backup_copy" if repo is not None and str(repo.get("id") or "") != str(point.get("repository_id") or "") else "out_of_place"
@@ -818,8 +833,8 @@ def _running_restore_onto_same_vm(task: dict[str, Any]) -> dict[str, Any] | None
     return None
 
 
-def restore_start(payload: dict[str, Any]) -> dict[str, Any]:
-    task, point, restore_summary = plan_restore_session(payload)
+def restore_start(payload: dict[str, Any], inspect: Inspect | None = None) -> dict[str, Any]:
+    task, point, restore_summary = plan_restore_session(payload, inspect)
     parameters = task["parameters"]
     session_records._append_task_log(
         task, level="info", message=f"Queued restore session for restore point {parameters['point_id']}", component="session"

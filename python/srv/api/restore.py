@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from fastapi import Body, Depends, Query, Request
 
-from python.srv.services import rbac
+from python.srv.services import guest_inspection, rbac
 from python.srv.services.engine import restore_listing, restore_start
 
 from ._routing import build_router, register
@@ -81,7 +81,7 @@ def start_restore(
     body = unset_excluded(payload)
     if body.get("conversion") is not None:
         rbac.require(session, "restore.cross_platform")
-    started = restore_start.restore_start(body)
+    started = restore_start.restore_start(body, guest_inspection.complete)
     if started.get("conversion"):
         request.state.audit.details["conversion"] = {
             key: value for key, value in started["conversion"].items() if key != "stages"
@@ -92,7 +92,7 @@ def start_restore(
 def check_restore(payload: StartRestoreRequest = Body(default_factory=StartRestoreRequest)) -> ConversionReportDTO:
     """What a restore to another platform would do, with what speaks against it. It takes the body of POST
     /restore/start and starts nothing."""
-    return restore_start.check_conversion(unset_excluded(payload))
+    return restore_start.check_conversion(unset_excluded(payload), guest_inspection.complete)
 
 
 register(router, [

@@ -28,7 +28,7 @@ import subprocess
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Self
 
 from python.srv.services.restore_chains import DiskChain, PluginArguments
 
@@ -114,8 +114,13 @@ class _Pending:
     answer: dict | None = None
 
 
-class FlrWorker:
-    """One running worker. Requests may come from several threads; the worker runs them one at a time."""
+class GuestWorker:
+    """One running worker. Requests may come from several threads; the worker runs them one at a time.
+
+    script is the file the worker runs, name what its messages and its log call it."""
+
+    script = WORKER_PATH
+    name = "FLR worker"
 
     def __init__(
         self,
@@ -149,7 +154,7 @@ class FlrWorker:
         session_id: str,
         settings: WorkerSettings | None = None,
         on_event: Callable[[dict], None] | None = None,
-    ) -> FlrWorker:
+    ) -> Self:
         """Starts the worker of a session in a new folder under the settings' base folder; open gives it the disks."""
         settings = settings or WorkerSettings.from_environment()
         if not SESSION_NAME.fullmatch(session_id):
@@ -161,7 +166,7 @@ class FlrWorker:
         log_path = base / f"{session_id}.log"
         parent_end, worker_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         command = [
-            settings.python, "-I", str(WORKER_PATH), "--fd", str(worker_end.fileno()), "--parent", str(os.getpid()),
+            settings.python, "-I", str(cls.script), "--fd", str(worker_end.fileno()), "--parent", str(os.getpid()),
         ]
         environment = {**WORKER_PATH_ENV, "HOME": str(work_dir), "TMPDIR": str(work_dir)}
         try:
@@ -182,7 +187,7 @@ class FlrWorker:
             parent_end.close()
             shutil.rmtree(work_dir, ignore_errors=True)
             raise FlrWorkerError(
-                "not_installed", f"The FLR worker did not start with {settings.python}: {exc}"
+                "not_installed", f"The {cls.name} did not start with {settings.python}: {exc}"
             ) from None
         finally:
             worker_end.close()
@@ -191,75 +196,8 @@ class FlrWorker:
 
     # Requests
 
-    def open(self, disks: list[dict], *, timeout: float | None = None) -> dict:
-        """Serves the disks and opens them: the answer holds the operating systems and the volumes found."""
-        settings = self.settings
-        return self.request(
-            "open",
-            timeout=timeout or settings.open_seconds + 60,
-            session=self.session_id,
-            work_dir=str(self.work_dir),
-            plugin=settings.plugin,
-            nbdkit=settings.nbdkit,
-            disks=disks,
-            memsize=settings.memsize_mib,
-            cache_size=settings.cache_size,
-            cache_chunks=settings.cache_chunks,
-            cache_dir=settings.cache_dir,
-            kvm=settings.kvm,
-            open_seconds=settings.open_seconds,
-        )
-
     def request(self, cmd: str, *, timeout: float | None = None, **fields: Any) -> dict:
         return self._wait(self._send(cmd, fields), cmd, timeout)
-
-    def volumes(self) -> dict:
-        return self.request("volumes")
-
-    def list(self, volume: str, path: str, *, cursor: str | None = None, limit: int = 1000) -> dict:
-        return self.request("list", volume=volume, path=path, cursor=cursor, limit=limit)
-
-    def entry(self, volume: str, path: str) -> dict:
-        return self.request("entry", volume=volume, path=path)
-
-    def find(self, volume: str, path: str, pattern: str, **limits: Any) -> dict:
-        return self.request("find", volume=volume, path=path, pattern=pattern, **limits)
-
-    def size(self, items: list[Mapping[str, str]], **limits: Any) -> dict:
-        return self.request("size", items=list(items), **limits)
-
-    def archive(
-        self,
-        items: list[Mapping[str, str]],
-        archive_format: str,
-        sink: Callable[[bytes], Any],
-        *,
-        compression: str = "deflate",
-        timeout: float | None = None,
-    ) -> dict:
-        """Streams a tar.gz or zip of the selection to sink as the worker writes it, then gives the worker's tally.
-
-        When sink raises, the pipe closes, the worker stops writing and the error goes on to the caller.
-        """
-        reader, writer = os.pipe()
-        try:
-            pending = self._send(
-                "archive", {"items": list(items), "format": archive_format, "compression": compression}, fd=writer
-            )
-        finally:
-            os.close(writer)
-        try:
-            with os.fdopen(reader, "rb", buffering=0) as pipe:
-                while True:
-                    chunk = pipe.read(1 << 20)
-                    if not chunk:
-                        break
-                    sink(chunk)
-        except BaseException:
-            with contextlib.suppress(FlrWorkerError):
-                self._wait(pending, "archive", CLOSE_SECONDS)
-            raise
-        return self._wait(pending, "archive", timeout)
 
     def cancel(self) -> dict:
         """Stops the running command: it answers cancelled, and the session stays open."""
@@ -317,7 +255,7 @@ class FlrWorker:
         except OSError as exc:
             with self.lock:
                 self.pending.pop(command_id, None)
-            raise FlrWorkerError("ended", f"The FLR worker cannot be reached: {exc}") from None
+            raise FlrWorkerError("ended", f"The {self.name} cannot be reached: {exc}") from None
         return command_id, pending
 
     def _wait(self, sent: tuple[int, _Pending], cmd: str, timeout: float | None) -> dict:
@@ -325,7 +263,7 @@ class FlrWorker:
         if not pending.done.wait(timeout or ANSWER_SECONDS):
             with self.lock:
                 self.pending.pop(command_id, None)
-            raise FlrWorkerError("timeout", f"The FLR worker did not answer {cmd} in time")
+            raise FlrWorkerError("timeout", f"The {self.name} did not answer {cmd} in time")
         answer = pending.answer
         if answer is None:
             raise FlrWorkerError("ended", self._ended_message())
@@ -347,7 +285,7 @@ class FlrWorker:
                     if line.strip():
                         self._handle(json.loads(line))
         except (OSError, ValueError) as exc:
-            logger.warning("FLR worker of session %s: the channel failed: %s", self.session_id, exc)
+            logger.warning("%s of session %s: the channel failed: %s", self.name, self.session_id, exc)
         finally:
             with self.lock:
                 self.ended.set()
@@ -363,7 +301,7 @@ class FlrWorker:
                 try:
                     self.on_event(message)
                 except Exception:  # noqa: BLE001 - a listener's failure must not stop the channel
-                    logger.exception("FLR worker of session %s: an event listener failed", self.session_id)
+                    logger.exception("%s of session %s: an event listener failed", self.name, self.session_id)
             return
         with self.lock:
             pending = self.pending.pop(message.get("id"), None)
@@ -375,12 +313,83 @@ class FlrWorker:
         if self.end_message:
             return self.end_message
         tail = self.log_tail(600)
-        return "The FLR worker ended" + (f": {tail.splitlines()[-1]}" if tail else "")
+        return f"The {self.name} ended" + (f": {tail.splitlines()[-1]}" if tail else "")
 
     def _finish(self) -> None:
         with contextlib.suppress(OSError):
             self.sock.close()
         shutil.rmtree(self.work_dir, ignore_errors=True)
+
+
+class FlrWorker(GuestWorker):
+    """The worker of one file-level restore session."""
+
+    def open(self, disks: list[dict], *, timeout: float | None = None) -> dict:
+        """Serves the disks and opens them: the answer holds the operating systems and the volumes found."""
+        settings = self.settings
+        return self.request(
+            "open",
+            timeout=timeout or settings.open_seconds + 60,
+            session=self.session_id,
+            work_dir=str(self.work_dir),
+            plugin=settings.plugin,
+            nbdkit=settings.nbdkit,
+            disks=disks,
+            memsize=settings.memsize_mib,
+            cache_size=settings.cache_size,
+            cache_chunks=settings.cache_chunks,
+            cache_dir=settings.cache_dir,
+            kvm=settings.kvm,
+            open_seconds=settings.open_seconds,
+        )
+
+    def volumes(self) -> dict:
+        return self.request("volumes")
+
+    def list(self, volume: str, path: str, *, cursor: str | None = None, limit: int = 1000) -> dict:
+        return self.request("list", volume=volume, path=path, cursor=cursor, limit=limit)
+
+    def entry(self, volume: str, path: str) -> dict:
+        return self.request("entry", volume=volume, path=path)
+
+    def find(self, volume: str, path: str, pattern: str, **limits: Any) -> dict:
+        return self.request("find", volume=volume, path=path, pattern=pattern, **limits)
+
+    def size(self, items: list[Mapping[str, str]], **limits: Any) -> dict:
+        return self.request("size", items=list(items), **limits)
+
+    def archive(
+        self,
+        items: list[Mapping[str, str]],
+        archive_format: str,
+        sink: Callable[[bytes], Any],
+        *,
+        compression: str = "deflate",
+        timeout: float | None = None,
+    ) -> dict:
+        """Streams a tar.gz or zip of the selection to sink as the worker writes it, then gives the worker's tally.
+
+        When sink raises, the pipe closes, the worker stops writing and the error goes on to the caller.
+        """
+        reader, writer = os.pipe()
+        try:
+            pending = self._send(
+                "archive", {"items": list(items), "format": archive_format, "compression": compression}, fd=writer
+            )
+        finally:
+            os.close(writer)
+        try:
+            with os.fdopen(reader, "rb", buffering=0) as pipe:
+                while True:
+                    chunk = pipe.read(1 << 20)
+                    if not chunk:
+                        break
+                    sink(chunk)
+        except BaseException:
+            with contextlib.suppress(FlrWorkerError):
+                self._wait(pending, "archive", CLOSE_SECONDS)
+            raise
+        return self._wait(pending, "archive", timeout)
 
 
 def _worker_of(folder: Path) -> int:

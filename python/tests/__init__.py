@@ -21,6 +21,7 @@ os.environ["ABR_CREDENTIAL_KEY_FILE"] = str(_SERVER_FILES / "credentials.key")
 os.environ["ABR_TLS_CERT_FILE"] = str(_SERVER_FILES / "tls" / "server.crt")
 os.environ["ABR_TLS_KEY_FILE"] = str(_SERVER_FILES / "tls" / "server.key")
 os.environ["ALTASTOR_FLR_DIR"] = str(_SERVER_FILES / "flr")
+os.environ["ALTASTOR_CONVERT_DIR"] = str(_SERVER_FILES / "convert")
 
 
 def _disk_tool_stand_in() -> Path:

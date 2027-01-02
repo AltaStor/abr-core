@@ -33,6 +33,7 @@ SESSION_TYPE_LABELS = {
     "verify": "Verify",
     "delete": "Delete",
     "file_browse": "File-level restore",
+    "guest_inspection": "Guest inspection",
 }
 RECENT_BACKUPS_WINDOW = timedelta(hours=24)
 RECENT_SESSIONS = 4

@@ -42,6 +42,7 @@ from python.srv.services.engine import (
     session_records,
 )
 from python.srv.services.engine.constants import (
+    CHAIN_READER_ENDS,
     CHAIN_READER_TYPES,
     POINT_CHAIN_BROKEN,
     POINT_DELETING,
@@ -164,7 +165,7 @@ def _ensure_chain_not_read(points: list[dict[str, Any]], backup_id: str, segment
     restoring = _sessions_reading_chain(points)
     if restoring:
         reader = restoring[0]
-        until = "that restore has finished" if reader.get("task_type") == "restore" else "that session is closed"
+        until = CHAIN_READER_ENDS[str(reader.get("task_type"))]
         raise api_error(
             409,
             "backup_chain_in_use",

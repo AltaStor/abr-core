@@ -60,8 +60,46 @@ The report comes before the restore and has three lists. Each item has a `code` 
   network, the activation of Windows, a new and empty TPM, a VLAN that is not recorded or belongs to a port group.
 - **Not carried over** is what the source VM has and the new one does not get. It has to be confirmed too.
 
-The report reads what the restore point records, not its disks. It therefore does not know yet the exact version of the
-guest, BitLocker, LUKS or a hibernated Windows; `guest.inspected` is `false`.
+## The guest on the disks
+
+Before a restore that changes the guest, the server reads the guest from the disks of the restore point. Nothing is
+written. `guest.inspected` is then `true`, and `guest` has the system, its version and its architecture.
+
+The server does this only when nothing else rules the restore out, and not for `disk-only`. It keeps what it found until
+it restarts, so the next report on the same restore point comes at once. The first one took 5 to 7 seconds for each of
+eleven test guests.
+
+These guests can be changed, all of them for x86-64:
+
+| Windows | Linux |
+|---|---|
+| Windows Server 2019, 2022 and 2025; Windows 11 | RHEL, Rocky Linux and AlmaLinux 8, 9 and 10; Debian 12 and 13; Ubuntu 22.04, 24.04 and 26.04 |
+
+What the disks can add to the report:
+
+| Code | | Meaning |
+|---|---|---|
+| `guest_version`, `guest_architecture` | refusal | Another system, version or architecture than those above |
+| `guest_not_found`, `several_guests` | refusal | No system on the disks, or more than one |
+| `guest_encrypted` | refusal | BitLocker or LUKS on the system volume |
+| `guest_hibernated` | refusal | Hibernated, or a Windows shut down with Fast Startup: start the source VM, shut it down fully (`shutdown /s /f /t 0`) and back it up again |
+| `volume_damaged` | refusal | The NTFS of the system volume is damaged: run `chkdsk /f` in the source VM and back it up again |
+| `kernel_not_found`, `kernel_driver_missing` | refusal | No kernel of the Linux can start on the target |
+| `guest_not_inspected` | refusal | The disks could not be read; the text says why |
+| `kernel_cannot_start`, `kernel_without_network` | warning | Some of its kernels lack the driver of the new disk controller or adapter |
+| `volume_encrypted` | warning | An encrypted volume of data, which the guest may ask the key for |
+
+The disks of a guest with such a refusal can still be restored alone.
+
+Reading the disks is a session of type `guest_inspection` in `abr session list`. Retention leaves the backup chain alone
+while it runs, and `abr session stop` ends it. Two run at a time, and others wait. The worker needs what
+[file-level restore](./FileLevelRestore.md) needs: nbdkit with its plugin, `python3-guestfs`, and KVM, without which it
+works several times slower.
+
+| Setting | Shipped as | |
+|---|---|---|
+| `ALTASTOR_CONVERT_DIR` | `/var/lib/altastor-backup/convert` | Folders of the workers, and the change of each guest until its new VM has it |
+| `ALTASTOR_CONVERT_MEMORY_MIB` | `1024` | Memory of the small virtual machine that opens the disks |
 
 ## VLANs
 
@@ -88,7 +126,7 @@ abr restore start --restore-point <id> --convert --new-name web-01 --target-inve
 `restore context` lists the hosts, datastores and networks of the target inventory and the models it offers. Without
 `--target-inventory` it names the inventories of other platforms. `--dry-run` shows the report and ends, with exit code
 0 when the restore is possible. Without it the command shows the report and asks before it starts a restore with
-warnings; `--yes` accepts them without asking, which a script needs.
+warnings; `--yes` accepts them without asking, which a script needs. Each of them waits until the guest has been read.
 
 ## With the API
 
@@ -101,6 +139,10 @@ warnings; `--yes` accepts them without asking, which a script needs.
 A start answers `409 conversion_refused` when the report has refusals, and `409 conversion_not_confirmed` when it has
 warnings or something is not carried over and `conversion.accept_warnings` is not `true`. Both hold the report in
 `error.details.report`. Choices that contradict each other answer `422 invalid_conversion`.
+
+Reading the guest can take longer than a request should. Both requests wait 20 seconds for it, then answer with the
+refusal `guest_inspection_running` and `guest.inspection.state` `running`. Send the request again until the state is
+`done` or `failed`. `guest.inspection.session_id` is the session.
 
 The session has the choices in `conversion`, with what was accepted and its `stages`: `restore`, `adapt` and
 `first_boot`, each `pending`, `running`, `done`, `failed` or `stopped`.

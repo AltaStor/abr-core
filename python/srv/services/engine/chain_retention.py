@@ -37,6 +37,7 @@ from python.srv.services.engine import (
 )
 from python.srv.services.engine.constants import (
     BACKUP_KEEPING_JOB_TYPES,
+    CHAIN_READER_ENDS,
     CHAIN_READER_TYPES,
     POINT_CHAIN_BROKEN,
     POINT_MISSING,
@@ -447,7 +448,7 @@ def apply_retention_to_chain(
     restoring = chain_deletion._sessions_reading_chain(points)
     if restoring:
         reader = restoring[0]
-        until = "that restore has finished" if reader.get("task_type") == "restore" else "that session is closed"
+        until = CHAIN_READER_ENDS[str(reader.get("task_type"))]
         report["skipped_reason"] = (
             f"{CHAIN_READER_TYPES[str(reader.get('task_type'))].lower()} {reader['id']} is reading this chain; its "
             f"expired restore points go once {until}"

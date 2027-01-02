@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from types import ModuleType
 from typing import Any, Mapping
 
+from python.srv.convert import profiles, support
 from python.srv.services.api_errors import api_error
 from python.srv.services.engine import (
     conversion_choices,
@@ -23,7 +24,11 @@ READY_TARGETS = frozenset({"mock"})
 
 @dataclass(frozen=True)
 class Assessment:
-    """What a restore to another platform would do. vm and plan are None when the restore point describes no VM."""
+    """What a restore to another platform would do. vm and plan are None when the restore point describes no VM.
+
+    needs_guest tells that the disks have to be read before the restore can be judged: nothing rules it out so far, and
+    it changes the guest.
+    """
 
     source: str
     target: str
@@ -33,6 +38,7 @@ class Assessment:
     refusals: tuple[target_hardware.Finding, ...]
     warnings: tuple[target_hardware.Finding, ...]
     disk_only_possible: bool
+    needs_guest: bool = False
 
 
 def describe_vm(manifest: Mapping[str, Any]) -> vm_description.VmDescription:
@@ -102,6 +108,47 @@ def assess(
     )
     if vm is None:
         return Assessment(source, target, choices, None, None, undescribed, (), False)
+    return _judged(source, target, choices, vm)
+
+
+def with_guest(assessment: Assessment, found: Mapping[str, Any]) -> Assessment:
+    """The assessment once the disks were read. found is the answer of the inspection."""
+    vm, systems = assessment.vm, found["systems"]
+    if systems:
+        system = systems[0]
+        guest = vm_description.GuestSystem(
+            family=system["family"],
+            name=system["name"],
+            version=str(system["build"] or system["version"]),
+            architecture=system["architecture"],
+        )
+        vm = replace(vm, guest=guest)
+    judged = _judged(assessment.source, assessment.target, assessment.choices, vm)
+    refused, warned = support.refusals(found), support.warnings(found)
+    profile = profiles.platform(assessment.target)
+    if not refused and profile is not None:
+        boot = profile.boot_hardware(judged.plan.controller.id, vm.firmware)
+        network = profile.network_hardware(judged.plan.adapter.id) if vm.adapters else profiles.Hardware()
+        refused, lacking = support.hardware_problems(found, boot, network, vm_platforms.label(assessment.target))
+        warned += lacking
+    return replace(
+        judged,
+        refusals=(*judged.refusals, *(target_hardware.Finding(*problem) for problem in refused)),
+        warnings=(*judged.warnings, *(target_hardware.Finding(*problem) for problem in warned)),
+        needs_guest=False,
+    )
+
+
+def without_guest(assessment: Assessment, code: str, text: str) -> Assessment:
+    """The assessment when the disks could not be read, or not yet: a guest nobody has seen is not changed."""
+    refusals = (*assessment.refusals, target_hardware.Finding(code, text))
+    return replace(assessment, refusals=refusals, needs_guest=False)
+
+
+def _judged(
+    source: str, target: str, choices: conversion_choices.Choices, vm: vm_description.VmDescription
+) -> Assessment:
+    platform = _target_platform(target)
     plan = platform.plan_target(vm, choices)
     disks_alone = replace(
         choices,
@@ -121,6 +168,7 @@ def assess(
         refusals=(*plan.refusals, *not_ready),
         warnings=plan.warnings,
         disk_only_possible=not not_ready and not platform.plan_target(vm, disks_alone).refusals,
+        needs_guest=choices.adapts and not plan.refusals and not not_ready,
     )
 
 
@@ -160,9 +208,15 @@ def summary(assessment: Assessment) -> str:
     return text + (", MAC addresses kept" if choices.keep_mac else ", new MAC addresses")
 
 
-def report(assessment: Assessment, networks: Mapping[int, str], datastores: Mapping[str, str]) -> dict[str, Any]:
+def report(
+    assessment: Assessment,
+    networks: Mapping[int, str],
+    datastores: Mapping[str, str],
+    inspection: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """The report before the restore. networks is the target network of each adapter by its position, datastores the
-    target datastore of each disk by its label."""
+    target datastore of each disk by its label. inspection is the state of the session that reads the guest, None when
+    the report needs none."""
     vm = assessment.vm
     warnings = list(assessment.warnings)
     adapters = vm.adapters if vm is not None else ()
@@ -172,23 +226,26 @@ def report(assessment: Assessment, networks: Mapping[int, str], datastores: Mapp
         warnings.append(target_hardware.Finding("adapter_without_network", text))
     not_carried = [asdict(item) for item in vm.not_carried] if vm is not None else []
     return {
-        "allowed": not assessment.refusals,
+        "allowed": not assessment.refusals and not assessment.needs_guest,
         "needs_confirmation": bool(warnings or not_carried),
         "disk_only_possible": assessment.disk_only_possible,
         "refusals": [asdict(item) for item in assessment.refusals],
         "warnings": [asdict(item) for item in warnings],
         "not_carried": not_carried,
         "conversion": task_parameters(assessment),
-        "guest": (
-            None
-            if vm is None
-            else {
-                "name": vm.guest_os,
-                "family": target_hardware.guest_family(vm) or None,
-                "inspected": vm.guest is not None,
-            }
-        ),
+        "guest": None if vm is None else {**_guest(vm), "inspection": dict(inspection) if inspection else None},
         "target_vm": None if vm is None else _target_vm(assessment, vm, networks, datastores),
+    }
+
+
+def _guest(vm: vm_description.VmDescription) -> dict[str, Any]:
+    guest = vm.guest
+    return {
+        "name": guest.name if guest else vm.guest_os,
+        "family": target_hardware.guest_family(vm) or None,
+        "inspected": guest is not None,
+        "version": guest.version if guest else None,
+        "architecture": guest.architecture if guest else None,
     }
 
 

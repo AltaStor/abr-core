@@ -83,7 +83,8 @@ it on its last line. Give `--output json` and pick fields with `jq`. Times are U
 Newest first. `total` is how many sessions match; `items[]`, one per session:
 
 - `id`, `type` (backup, backup-copy, replication, config-backup, inventory-backup, restore, verify, delete,
-  file_browse, repository-rebuild), `state` (queued, running, stopping, completed, failed, stopped, canceled).
+  file_browse, guest_inspection, repository-rebuild), `state` (queued, running, stopping, completed, failed, stopped,
+  canceled).
 - `vm_name`, `vm_id`, `source_vm_name` (for a restore, the VM the point was taken of).
 - `job`: `id` and `name`, with `deleted: true` once the job is gone; null for work without a job, such as a restore.
 - `repository`: `id`, `name` and `exists`.

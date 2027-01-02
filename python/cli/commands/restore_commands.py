@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import time
 from typing import Any
 
 from ..compact_help_formatter import CompactHelpFormatter
@@ -17,6 +18,8 @@ from ..parsing.secret_arguments import ENCRYPTION_KEY_ENV_VAR, add_secret_argume
 from ..progress_watch import session_watch_succeeded, watch_session
 from .base import CommandDependencies
 from .restore_file_commands import RestoreFileCommands
+
+REPORT_POLL_SECONDS = 2
 
 
 class RestoreCommands:
@@ -539,17 +542,31 @@ class RestoreCommands:
             print(f"  Refused: {item['text']}")
 
     @staticmethod
-    def _show_report(deps: CommandDependencies, args: argparse.Namespace, payload: dict[str, Any]) -> int:
-        report = deps.context.api_client.post("api/v1/restore/preflight", json=payload)
+    def _report(deps: CommandDependencies, payload: dict[str, Any]) -> dict[str, Any]:
+        """The report once the server has read the guest. Each request waits for that, but not longer than it may take."""
+        told = False
+        while True:
+            report = deps.context.api_client.post("api/v1/restore/preflight", json=payload)
+            inspection = (report.get("guest") or {}).get("inspection") or {}
+            if inspection.get("state") != "running":
+                return report
+            if not told:
+                print(f"Reading the guest from the restore point, session {inspection.get('session_id')}", file=sys.stderr)
+                told = True
+            time.sleep(REPORT_POLL_SECONDS)
+
+    def _show_report(self, deps: CommandDependencies, args: argparse.Namespace, payload: dict[str, Any]) -> int:
+        report = self._report(deps, payload)
         if str(getattr(args, "output", "table")) == "table":
             print("\n".join(report_lines(report)))
         else:
             deps.context.print_output(report)
         return 0 if report.get("allowed") else INVALID_STATE
 
-    @staticmethod
-    def _confirm_conversion(deps: CommandDependencies, payload: dict[str, Any]) -> None:
-        report = deps.context.api_client.post("api/v1/restore/preflight", json=payload)
+    def _confirm_conversion(self, deps: CommandDependencies, payload: dict[str, Any], *, accepted: bool) -> None:
+        report = self._report(deps, payload)
+        if accepted and report.get("allowed"):
+            return
         # The report goes beside the output, which holds the started session.
         print("\n".join(report_lines(report)), file=sys.stderr)
         if not report.get("allowed"):
@@ -579,8 +596,7 @@ class RestoreCommands:
         if "conversion" in payload:
             if getattr(args, "dry_run", False):
                 return self._show_report(deps, args, payload)
-            if not getattr(args, "yes", False):
-                self._confirm_conversion(deps, payload)
+            self._confirm_conversion(deps, payload, accepted=bool(getattr(args, "yes", False)))
             payload["conversion"]["accept_warnings"] = True
         result = deps.context.api_client.post("api/v1/restore/start", json=payload)
         session_id = result.get("restore_session_id") if isinstance(result, dict) else None

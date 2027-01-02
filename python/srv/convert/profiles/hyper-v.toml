@@ -1,0 +1,20 @@
+# What a guest needs on Hyper-V. The controllers and adapters have the names a restore chooses them by.
+# linux_modules are kernel modules, windows_drivers services of Windows.
+version = 1
+platform = "hyper-v"
+name = "Hyper-V"
+
+[controllers.scsi]
+linux_modules = ["hv_vmbus", "hv_storvsc"]
+windows_drivers = ["vmbus", "storvsc", "storflt"]
+
+# A BIOS guest starts from an IDE disk. The synthetic driver takes that disk over once it runs.
+[bios_boot]
+linux_modules = ["ata_piix"]
+windows_drivers = ["intelide", "atapi", "pciide"]
+
+[adapters.synthetic]
+linux_modules = ["hv_vmbus", "hv_netvsc"]
+
+[adapters.legacy]
+linux_modules = ["tulip"]

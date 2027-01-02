@@ -138,8 +138,8 @@ class RestoreOntoTheSameNewVmTests(unittest.TestCase):
         original = restore_start.plan_restore_session
         outcomes: list[object] = []
 
-        def plan_together(payload: dict[str, object]):
-            planned = original(payload)
+        def plan_together(*given: object):
+            planned = original(*given)
             barrier.wait(timeout=10)
             return planned
 

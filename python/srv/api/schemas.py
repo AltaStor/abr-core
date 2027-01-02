@@ -1068,7 +1068,7 @@ class CatalogManifestDTO(_LenientModel):
 class SessionDTO(_LenientModel):
     id: str
     state: str
-    type: str | None = Field(default=None, description="backup, backup-copy (a session of a backup copy job), restore, verify, delete, replication or file_browse (a file-level restore session)")
+    type: str | None = Field(default=None, description="backup, backup-copy (a session of a backup copy job), restore, verify, delete, replication, file_browse (a file-level restore session) or guest_inspection (the look at a guest before its restore to another platform)")
     transport: DocStr = Field(default=None, description="vSphere sessions: vddk or soap, the transport the session reads or writes disks over; it keeps the one it started with")
     api_source: DocStr = Field(default=None, description="vSphere sessions: where transport came from, job (set for the job), hypervisor (set for the inventory) or global (the server-wide default)")
     vddk_library: DocStr = Field(default=None, description="VDDK sessions: the VDDK library file the session uses")
@@ -1934,7 +1934,13 @@ class ConversionReportDTO(_LenientModel):
     conversion: DocObject = Field(default=None, description="The platforms and the choices, with the defaults filled in")
     guest: DocObject = Field(
         default=None,
-        description="name as the restore point records it, family (windows, linux or null) and inspected, whether its disks were read to tell",
+        description=(
+            "inspected tells whether the disks were read. Then name, family (windows, linux), version (the build of a "
+            "Windows) and architecture are what they hold, otherwise name and family are what the restore point records. "
+            "inspection is the session that reads them, or null when the report needs none: its state (running, done or "
+            "failed), session_id and message. While it is running, allowed is false with the refusal "
+            "guest_inspection_running: ask for the report again"
+        ),
     )
     target_vm: DocObject = Field(default=None, description="The VM the restore would make: firmware, CPU, memory, disks and adapters with their targets")
 

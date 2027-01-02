@@ -65,10 +65,10 @@ class NotCarried:
 
 @dataclass(frozen=True)
 class GuestSystem:
-    """What an inspection of the disks found."""
+    """What an inspection of the disks found. version is the build of a Windows."""
 
     family: str
-    distribution: str
+    name: str
     version: str
     architecture: str
 

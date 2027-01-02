@@ -28,6 +28,10 @@ All notable changes to this project are documented in this file.
   and the disks alone. New settings `ALTASTOR_CROSS_RESTORE_NETWORK` and `ALTASTOR_CROSS_RESTORE_MAC_ADDRESSES`, and
   the new right `restore.cross_platform` for the roles that restore VMs; a custom role has to be given it. This version
   does not run such a restore on any of the three platforms yet. See `doc/CrossPlatformRestore.md`.
+- The report on a restore to another platform reads the guest from the disks of the restore point, in a session of type
+  `guest_inspection`. It names the system and its version, and refuses a guest that cannot be changed: one of another
+  version, encrypted, hibernated or damaged, or a Linux without the drivers for the target. New settings
+  `ALTASTOR_CONVERT_DIR` and `ALTASTOR_CONVERT_MEMORY_MIB`.
 
 ### Changed
 

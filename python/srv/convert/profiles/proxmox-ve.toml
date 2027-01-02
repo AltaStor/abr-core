@@ -1,0 +1,19 @@
+# What a guest needs on Proxmox VE. The controllers and adapters have the names a restore chooses them by.
+# linux_modules are kernel modules, windows_drivers services of Windows.
+version = 1
+platform = "proxmox-ve"
+name = "Proxmox VE"
+
+[controllers.virtio-scsi]
+linux_modules = ["virtio_pci", "virtio_scsi"]
+windows_drivers = ["vioscsi"]
+
+[controllers.sata]
+linux_modules = ["ahci"]
+windows_drivers = ["storahci"]
+
+[adapters.virtio]
+linux_modules = ["virtio_pci", "virtio_net"]
+
+[adapters.e1000e]
+linux_modules = ["e1000e"]

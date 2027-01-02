@@ -77,6 +77,15 @@ POINT_DELETING = "deleting"
 POINT_CORRUPT = "corrupt"
 POINTS_LEAVING = frozenset({POINT_DELETING, deleted_backups.POINT_IN_BIN})
 
-# Sessions that read a restore point's chain while they are active: restores, and file-level restore sessions while
-# they are open.
-CHAIN_READER_TYPES = {"restore": "Restore session", "file_browse": "File-level restore session"}
+# Sessions that read a restore point's chain while they are active: restores, file-level restore sessions while they are
+# open, and inspections of a guest before its restore to another platform. And what ends each of them.
+CHAIN_READER_TYPES = {
+    "restore": "Restore session",
+    "file_browse": "File-level restore session",
+    "guest_inspection": "Guest inspection",
+}
+CHAIN_READER_ENDS = {
+    "restore": "that restore has finished",
+    "file_browse": "that session is closed",
+    "guest_inspection": "that inspection has finished",
+}

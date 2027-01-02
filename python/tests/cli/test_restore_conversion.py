@@ -66,13 +66,17 @@ class Server:
 
     def __init__(self, report: dict[str, Any]) -> None:
         self.report = report
+        # Answers that come before it
+        self.reports: list[dict[str, Any]] = []
         self.posted: list[tuple[str, dict[str, Any]]] = []
         self.asked: list[tuple[str, Any]] = []
         self.context: dict[str, Any] = {"targets": {}, "conversion": None}
 
     def post(self, path: str, json: Any = None, **_: Any) -> dict[str, Any]:
         self.posted.append((path.rsplit("/", 1)[-1], dict(json, conversion=dict(json.get("conversion") or {}))))
-        return self.report if path.endswith("preflight") else STARTED
+        if not path.endswith("preflight"):
+            return STARTED
+        return self.reports.pop(0) if self.reports else self.report
 
     def get(self, path: str, params: Any = None, **_: Any) -> dict[str, Any]:
         self.asked.append((path, params))
@@ -212,8 +216,29 @@ class StartTests(ConversionCase):
     def test_yes_accepts_the_warnings_without_asking(self) -> None:
         code, _, _ = self.run_command(*START, "--convert", "--yes")
 
-        self.assertEqual((code, self.steps()), (0, ["start"]))
-        self.assertIs(self.server.posted[0][1]["conversion"]["accept_warnings"], True)
+        self.assertEqual((code, self.steps()), (0, ["preflight", "start"]))
+        self.assertIs(self.server.posted[-1][1]["conversion"]["accept_warnings"], True)
+
+    def test_yes_does_not_start_a_refused_restore(self) -> None:
+        self.server.report = REFUSED
+        with self.assertRaises(CliStructuredError) as caught:
+            self.run_command(*START, "--convert", "--yes")
+
+        self.assertEqual((caught.exception.code, self.steps()), ("conversion_refused", ["preflight"]))
+
+    def test_it_waits_until_the_server_has_read_the_guest(self) -> None:
+        inspection = {"state": "running", "session_id": "i-1", "message": None}
+        refusal = {"code": "guest_inspection_running", "text": "The guest is still being read"}
+        reading = {**REPORT, "allowed": False, "refusals": [refusal], "guest": {"inspection": inspection}}
+        guest = {"name": "Windows Server 2025 Standard", "family": "windows", "inspected": True, "version": "26100"}
+        guest.update(architecture="x86_64", inspection={**inspection, "state": "done"})
+        self.server.reports = [reading, reading, {**REPORT, "guest": guest}]
+        with patch("python.cli.commands.restore_commands.time.sleep") as pause:
+            code, out, err = self.run_command(*START, "--convert", "--dry-run")
+
+        self.assertEqual((code, self.steps(), pause.call_count), (0, ["preflight"] * 3, 2))
+        self.assertEqual(err.splitlines(), ["Reading the guest from the restore point, session i-1"])
+        self.assertIn("  Windows Server 2025 Standard, build 26100, x86_64", out.splitlines())
 
     def test_a_refused_restore_is_not_offered(self) -> None:
         self.server.report = REFUSED
