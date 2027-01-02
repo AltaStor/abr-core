@@ -253,6 +253,9 @@ All notable changes to this project are documented in this file.
   and the session has a warning, as after a backup.
 - vSphere: a restore or a replication to an ESXi host whose license does not allow it failed with the raw fault object of
   the VMware library. The message names the host and its license now, as for a backup.
+- Hyper-V: a backup or a restore failed at once when the host lost the repository share just before the disk tool opened
+  it, or could not connect to it for a network failure. It waits for the share now and starts the disk again, as when
+  the share is lost in the middle of a disk.
 
 ## v26.12 (2026-12-25)
 

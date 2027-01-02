@@ -79,6 +79,7 @@ from .hyperv_backup import (
     lost_storage_reading,
     open_node,
     refused_key,
+    share_lost_unopened,
 )
 
 logger = logging.getLogger(__name__)
@@ -378,7 +379,9 @@ def _restore_disk_layers(
         if failure is None:
             break
         detail, layer, storage_args, storage_env = failure
-        storage = lost_storage_reading(repository, storage_env, detail)
+        storage = lost_storage_reading(repository, storage_env, detail) or share_lost_unopened(
+            node, node_name, repository, storage_args, storage_env, task_id, detail
+        )
         if not storage:
             raise HyperVRestoreError(f"Restoring disk {slot} from {layer['abr_backup_name']} failed: {detail}")
         lost = f"{node_name} lost {storage.what} while reading disk {slot} from {layer['abr_backup_name']}"
@@ -394,10 +397,10 @@ def _restore_disk_layers(
             lambda message: _warn(progress_callback, "transfer", meter.position, message),
             _storage_opens(node, node_name, storage_args, storage_env, task_id),
         )
-        if waited is None:
+        if isinstance(waited, str):
             raise HyperVRestoreError(
                 f"Restoring disk {slot} from {layer['abr_backup_name']} failed: {lost}, and could not "
-                f"{storage.regain} it again within {reconnect_seconds()} s. Check the network between "
+                f"{storage.regain} it again within {reconnect_seconds()} s{waited}. Check the network between "
                 f"{node_name} and {storage.peer}"
             )
         if attempt >= attempts:

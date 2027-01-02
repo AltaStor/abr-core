@@ -7,7 +7,7 @@ import functools
 import unittest
 from unittest.mock import patch
 
-from python.srv.plugins.hyperv import hyperv_restore
+from python.srv.plugins.hyperv import hyperv_backup, hyperv_restore
 from python.srv.plugins.hyperv.disk_lanes import DisksProgress
 from python.srv.plugins.hyperv.hyperv_restore import HyperVRestoreError
 
@@ -18,6 +18,10 @@ CUT_SHORT = r"reading 1052430 bytes at 4096 of '\\server\share\job\01-disk-1.vhd
 WRONG_KEY = "Failed to decrypt backup chunk 180: the key given is not the key of the backup"
 HOST_GONE = "Error: failed to write 4194304 bytes at offset 759169024: The device is not ready."
 
+UNOPENED = (
+    rf"Directory does not exist '{SHARE}\job'!; Failed to initialize backup manager!; "
+    rf"failed to initialize 'file' backup storage at '{SHARE}\job'"
+)
 
 DAMAGED = (
     "Created dynamic VHDX 'D:\\vm\\disk.vhdx' of 2147483648 bytes",
@@ -207,11 +211,11 @@ class RestoreShareLossTests(unittest.TestCase):
     def test_a_share_that_does_not_come_back_in_time_ends_the_restore_naming_the_wait(self) -> None:
         node = _Node(failed(READ_LOST))
 
-        with patch.object(hyperv_restore, "_wait_for_storage", return_value=None), self.assertRaises(HyperVRestoreError) as caught:
+        with patch.object(hyperv_restore, "_wait_for_storage", return_value=" (the host says why)"), self.assertRaises(HyperVRestoreError) as caught:
             self._restore(node)
 
         self.assertIn(f"lost the repository share {SHARE}", str(caught.exception))
-        self.assertIn("could not open it again within 300 s", str(caught.exception))
+        self.assertIn("could not open it again within 300 s (the host says why). Check the network between", str(caught.exception))
 
     def test_a_disk_that_fails_on_every_attempt_says_the_share_came_back_each_time(self) -> None:
         node = _Node(failed(READ_LOST), failed(READ_LOST), failed(READ_LOST))
@@ -222,6 +226,39 @@ class RestoreShareLossTests(unittest.TestCase):
         self.assertEqual(len(node.commands), 3)
         self.assertIn("could not be read on any of 3 attempts", str(caught.exception))
         self.assertIn("Error reading file", str(caught.exception))
+
+    def test_a_share_lost_before_the_tool_opened_it_is_waited_for(self) -> None:
+        for error in (UNOPENED, f"HV-01 cannot open the repository share {SHARE} as u: some text in the language of the host (error 1311)"):
+            with self.subTest(error=error), patch.object(hyperv_backup, "_storage_opens", return_value=""):
+                node = _Node(failed(error), ok())
+                self._restore(node)
+                self.assertEqual(len(node.commands), 2)
+        for reason in ("", f"HV-01 cannot open the repository share {SHARE} as u: The network path was not found"):
+            with self.subTest(reason=reason):
+                node = _Node(failed(UNOPENED), ok())
+
+                with patch.object(hyperv_backup, "_storage_opens", return_value=reason):
+                    self._restore(node)
+
+                self.assertEqual(len(node.commands), 2)
+                self.assertTrue(any("lost the repository share" in m and "(attempt 2 of 3)" in m for m in self._messages()))
+
+    def test_a_folder_the_host_cannot_open_on_a_share_it_opens_ends_the_restore_at_once(self) -> None:
+        node = _Node(failed(UNOPENED))
+
+        with patch.object(hyperv_backup, "_storage_opens", return_value=UNOPENED), self.assertRaises(HyperVRestoreError) as caught:
+            self._restore(node)
+
+        self.assertEqual(str(caught.exception), f"Restoring disk SCSI0:0 from 01-disk-0.vhdx failed: {UNOPENED}")
+        self.assertEqual((node.removed, self.notes), ([], []))
+
+    def test_an_s3_storage_the_tool_cannot_open_is_not_probed_as_a_share(self) -> None:
+        node = _Node(failed(UNOPENED.replace("'file'", "'s3'")))
+
+        with patch.object(hyperv_backup, "_storage_opens") as probe, self.assertRaises(HyperVRestoreError):
+            self._restore(node, repository={"type": "s3", "name": "Bucket", "bucket": "backups"})
+
+        probe.assert_not_called()
 
     def test_a_lost_network_name_is_waited_out_too(self) -> None:
         node = _Node(failed("The specified network name is no longer available."), ok())

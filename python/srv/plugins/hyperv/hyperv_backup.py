@@ -117,7 +117,8 @@ _WRITE_FAILED = re.compile(
 _NO_SPACE = re.compile(r"no space left|not enough space|disk full|ENOSPC", re.IGNORECASE)
 _NETWORK_LOST = re.compile(
     r"network name is no longer available|network path was not found|semaphore timeout|unexpected network error"
-    r"|network location cannot be reached|connection was forcibly closed|network connection was aborted",
+    r"|network location cannot be reached|connection was forcibly closed|network connection was aborted"
+    r"|cannot open the repository share .*\(error (?:51|53|54|59|64|121|1203|1222|1225|1231|1232|1236|1311)\)",
     re.IGNORECASE,
 )
 _READ_FAILED = re.compile(
@@ -131,6 +132,7 @@ _DATA_DAMAGED = re.compile(
 _DATA_CUT_SHORT = re.compile(r"the file ends there|failed to read from data file", re.IGNORECASE)
 _TARGET_UNWRITTEN = re.compile(r"failed to write \d+ bytes at offset", re.IGNORECASE)
 _KEY_REFUSED = re.compile(r"failed to decrypt backup chunk \d+", re.IGNORECASE)
+_STORAGE_UNOPENED = re.compile(r"failed to initialize 'file' backup storage", re.IGNORECASE)
 _RANGE_LOST = re.compile(r"failed to load data range", re.IGNORECASE)
 _S3_NETWORK = re.compile(
     r"network error|couldn't connect|could not connect|failed to connect|connection refused|connection reset"
@@ -221,6 +223,13 @@ def s3_unreachable(repository: dict[str, Any], tool_error: str) -> bool:
     return is_s3_repository(repository) and bool(_S3_NETWORK.search(tool_error or ""))
 
 
+def _lost_share(repository: dict[str, Any], storage_env: dict[str, str]) -> LostStorage | None:
+    share = str(storage_env.get("ABR_SMB_SHARE") or vhdx_tool.windows_share(repository) or "")
+    if not share:
+        return None
+    return LostStorage(f"the repository share {share}", "open", "open", "opened", "opens", "the file server")
+
+
 def lost_storage(repository: dict[str, Any], storage_env: dict[str, str], tool_error: str) -> LostStorage | None:
     if is_s3_repository(repository):
         if not s3_unreachable(repository, tool_error):
@@ -228,19 +237,17 @@ def lost_storage(repository: dict[str, Any], storage_env: dict[str, str], tool_e
         return LostStorage(
             f"the S3 storage {s3_endpoint(repository, tool_error)}", "reach", "answer", "answered", "answers", "the S3 storage"
         )
-    share = str(storage_env.get("ABR_SMB_SHARE") or vhdx_tool.windows_share(repository) or "")
-    if not share or not (_WRITE_FAILED.search(tool_error or "") or _NETWORK_LOST.search(tool_error or "")):
+    if not (_WRITE_FAILED.search(tool_error or "") or _NETWORK_LOST.search(tool_error or "")):
         return None
-    return LostStorage(f"the repository share {share}", "open", "open", "opened", "opens", "the file server")
+    return _lost_share(repository, storage_env)
 
 
 def lost_storage_reading(repository: dict[str, Any], storage_env: dict[str, str], tool_error: str) -> LostStorage | None:
     if is_s3_repository(repository):
         return lost_storage(repository, storage_env, tool_error)
-    share = str(storage_env.get("ABR_SMB_SHARE") or vhdx_tool.windows_share(repository) or "")
-    if not share or not (_READ_FAILED.search(tool_error or "") or _NETWORK_LOST.search(tool_error or "")):
+    if not (_READ_FAILED.search(tool_error or "") or _NETWORK_LOST.search(tool_error or "")):
         return None
-    return LostStorage(f"the repository share {share}", "open", "open", "opened", "opens", "the file server")
+    return _lost_share(repository, storage_env)
 
 
 def _named_in(rule: re.Pattern[str], lines: Iterable[str]) -> str:
@@ -1318,6 +1325,22 @@ def _storage_opens(
     return vhdx_tool.failure_message(result, run.get("lines") or [], run.get("exit_code"))
 
 
+def share_lost_unopened(
+    node: HyperVNode,
+    source_node: str,
+    repository: dict[str, Any],
+    storage_args: list[str],
+    storage_env: dict[str, str],
+    task_id: str,
+    tool_error: str,
+) -> LostStorage | None:
+    if is_s3_repository(repository) or not _STORAGE_UNOPENED.search(tool_error or ""):
+        return None
+    if _STORAGE_UNOPENED.search(_storage_opens(node, source_node, storage_args, storage_env, task_id)):
+        return None
+    return _lost_share(repository, storage_env)
+
+
 def _wait_for_storage(
     node: HyperVNode,
     source_node: str,
@@ -1328,7 +1351,7 @@ def _wait_for_storage(
     storage: LostStorage,
     notice: Callable[[str], None],
     reason: str,
-) -> int | None:
+) -> int | str:
     window = reconnect_seconds()
     started = time.monotonic()
     if not reason:
@@ -1343,7 +1366,7 @@ def _wait_for_storage(
         if not reason:
             return int(time.monotonic() - started)
     logger.warning("%s could not %s %s again within %d s: %s", source_node, storage.regain, storage.what, window, reason)
-    return None
+    return f" ({reason.rstrip('.')})" if storage.regain == "open" else ""
 
 
 def _remove_partial_disk(repository: dict[str, Any], abr_path: str, backup_name: str) -> None:
@@ -1502,7 +1525,9 @@ def _back_up_disks(
             if no_room:
                 logger.warning("Backing up disk %s of %s failed on a full repository: %s", slot, vm_name, detail)
                 raise HyperVBackupError(f"Backing up disk {slot} of {vm_name} failed: {no_room}")
-            storage = lost_storage(repository, storage_env, detail)
+            storage = lost_storage(repository, storage_env, detail) or share_lost_unopened(
+                connection, source_node, repository, storage_args, storage_env, task_id, detail
+            )
             if not storage:
                 raise HyperVBackupError(f"Backing up disk {slot} of {vm_name} failed: {without_write_count(detail)}")
             logger.warning(
@@ -1529,10 +1554,10 @@ def _back_up_disks(
                 lambda message: notice(message, "storage_lost"),
                 reason,
             )
-            if waited is None:
+            if isinstance(waited, str):
                 raise HyperVBackupError(
                     f"Backing up disk {slot} of {vm_name} failed: {lost}, and could not {storage.regain} it again "
-                    f"within {reconnect_seconds()} s. Check the network between {source_node} and {storage.peer}"
+                    f"within {reconnect_seconds()} s{waited}. Check the network between {source_node} and {storage.peer}"
                 )
             if attempt >= attempts:
                 raise HyperVBackupError(

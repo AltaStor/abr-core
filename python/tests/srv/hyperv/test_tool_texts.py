@@ -10,6 +10,7 @@ from python.srv.plugins.hyperv import vhdx_tool
 
 WRITE_ANCHORS = (b"failed to save data range at offset", b"Error: writing ", b"' failed when it was closed", b"Error: failed to create file '")
 READ_ANCHORS = (b"failed to load data range", b"Failed to read from data file!", b"Error: reading ")
+OPEN_ANCHORS = (b"Error: failed to initialize '", b"' backup storage at '")
 DAMAGE_ANCHORS = (b"CRC32C mismatch for restored chunk ", b"ZSTD decompression error: ", b"ecompressed size mismatch", b"the file ends there")
 KEY_ANCHORS = (b"Failed to decrypt backup chunk ",)
 
@@ -22,7 +23,7 @@ class ShippedToolTextTests(unittest.TestCase):
         self.binary = path.read_bytes()
 
     def test_the_tool_still_prints_the_failures_the_server_reads_as_a_lost_share(self) -> None:
-        missing = [anchor.decode() for anchor in WRITE_ANCHORS + READ_ANCHORS if anchor not in self.binary]
+        missing = [anchor.decode() for anchor in WRITE_ANCHORS + READ_ANCHORS + OPEN_ANCHORS if anchor not in self.binary]
 
         self.assertEqual(missing, [], "abr-vhdx-tool changed the texts hyperv_backup reads to tell a lost share")
 
