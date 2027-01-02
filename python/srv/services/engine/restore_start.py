@@ -673,6 +673,7 @@ def _plan(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str,
             keep_mac=None if asked_mac is None else bool(asked_mac),
             power_on=power_on,
             cluster_role=None if cluster_role is None else bool(cluster_role),
+            vlans=restore_request._resolve_adapter_vlans(source_vm, conversion),
         )
         preserve_mac_addresses = assessment.choices.keep_mac
         requested_firmware = assessment.vm.firmware if assessment.vm is not None else requested_firmware

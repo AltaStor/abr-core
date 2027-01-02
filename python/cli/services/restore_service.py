@@ -174,6 +174,7 @@ class RestoreService:
             "wait_for_first_boot": ("--wait-first-boot", True if getattr(args, "wait_first_boot", False) else None),
             "disk_controller": ("--disk-controller", getattr(args, "disk_controller", None)),
             "adapter_model": ("--adapter-model", getattr(args, "adapter_model", None)),
+            "adapter_vlans": ("--nic-vlan", list(getattr(args, "nic_vlan", None) or []) or None),
         }
         given = {name: value for name, (_, value) in choices.items() if value is not None}
         if mode is None:

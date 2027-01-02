@@ -8,7 +8,7 @@ from typing import Any
 from unittest.mock import patch
 
 from python.srv.services.api_errors import ApiError
-from python.srv.services.engine import conversion_choices, cross_restore
+from python.srv.services.engine import conversion_choices, cross_restore, restore_request
 
 from .test_vm_description import manifest
 
@@ -251,6 +251,22 @@ class WarningTests(unittest.TestCase):
 
         self.assertIn("net0 (VLAN 12)", warned(tagged, "vsphere")["vlan_in_port_group"])
         self.assertNotIn("vlan_in_port_group", warned(tagged, "hyper-v"))
+
+    def test_an_adapter_keeps_its_recorded_vlan_unless_another_is_chosen(self) -> None:
+        tagged = manifest(PVE)
+        tagged["vm_config"]["config"]["net0"] += ",tag=12"
+
+        self.assertEqual(assess(tagged, "hyper-v").plan.vlans, (12,))
+        self.assertEqual(assess(tagged, "hyper-v", vlans={0: 30}).plan.vlans, (30,))
+        self.assertEqual(assess(tagged, "hyper-v", vlans={0: None}).plan.vlans, (None,))
+        self.assertEqual(assess(tagged, "vsphere").plan.vlans, (None,))
+
+    def test_adapters_of_one_name_are_told_apart_by_their_id(self) -> None:
+        # Every adapter Hyper-V Manager adds is named "Network Adapter".
+        twins = {"nics": [{"id": "nic-1", "label": "Network Adapter"}, {"id": "nic-2", "label": "Network Adapter"}]}
+
+        chosen = restore_request._resolve_adapter_vlans(twins, {"adapter_vlans": ["nic-1=5", "nic-2=6"]})
+        self.assertEqual(chosen, {0: 5, 1: 6})
 
     def test_disk_only_says_that_the_guest_may_not_start(self) -> None:
         found = warned(WINDOWS, "proxmox-ve", {"mode": "disk_only"})

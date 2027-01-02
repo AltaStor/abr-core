@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from python.srv.core.server_defaults import shipped_default
@@ -27,7 +27,8 @@ GUEST_CHOICES = ("network", "remove_tools", "install_tools", "wait_for_first_boo
 
 @dataclass(frozen=True)
 class Choices:
-    """network is None in disk-only mode, which leaves the guest alone. A model of None is the target's default."""
+    """network is None in disk-only mode, which leaves the guest alone. A model of None is the target's default. vlans
+    holds the chosen VLANs by the position of the adapter, None for no VLAN; the others stay as recorded."""
 
     mode: str
     network: str | None
@@ -38,6 +39,7 @@ class Choices:
     disk_controller: str | None = None
     adapter_model: str | None = None
     cluster_role: bool | None = None
+    vlans: Mapping[int, int | None] = field(default_factory=dict)
 
     @property
     def adapts(self) -> bool:
@@ -80,6 +82,7 @@ def parse(
     mac_available: bool,
     power_on: bool,
     cluster_role: bool | None,
+    vlans: Mapping[int, int | None] | None = None,
 ) -> Choices:
     """The choices of a request. A MAC address default of the server that the restore point cannot follow falls back
     to new addresses; the same choice made by the user stays, for the report to refuse."""
@@ -104,6 +107,7 @@ def parse(
         disk_controller=str(block.get("disk_controller") or "").strip().lower() or None,
         adapter_model=str(block.get("adapter_model") or "").strip().lower() or None,
         cluster_role=cluster_role,
+        vlans=vlans or {},
     )
 
 

@@ -1863,6 +1863,14 @@ class RestoreConversion(_LenientModel):
     adapter_model: LaxStr | None = Field(
         default=None, description="Model of the network adapters, as GET /restore/context lists it; null or omitted: the target's default"
     )
+    adapter_vlans: DocStrArray = Field(
+        default=None,
+        description=(
+            "The VLANs of network adapters of the new VM: each adapter=VLAN, the adapter by the ID or label that GET "
+            "/restore/context lists under source_vm.nics, the VLAN 1 to 4094 or none. Without it an adapter keeps the VLAN "
+            "the restore point records, and one from vSphere has none. Refused for vSphere, whose port groups have the VLAN"
+        ),
+    )
     accept_warnings: LaxBool | None = Field(
         default=None, description="true confirms the warnings of the report, without which a restore that has some does not start"
     )
@@ -2068,7 +2076,7 @@ class RestoreContextDTO(_LenientModel):
         default=None,
         description=(
             "With a target_inventory_id of another platform: the choices of a restore to it (disk_controllers, "
-            "adapter_models), their defaults, whether the MAC addresses can be kept (preserve_mac_problem says why not), "
+            "adapter_models, supports_adapter_vlans), their defaults, whether the MAC addresses can be kept (preserve_mac_problem says why not), "
             "and what rules the restore out (refusals, disk_only_refusals) or is not carried over (not_carried)"
         ),
     )

@@ -26,6 +26,7 @@ vSphere, Hyper-V or Proxmox VE yet: each of them answers with the refusal `targe
 | Wait until the guest has started | `--wait-first-boot`, with `--power-on` | `wait_for_first_boot: true` | the session ends before |
 | Model of the disk controller | `--disk-controller` | `disk_controller` | the first one below |
 | Model of the network adapters | `--adapter-model` | `adapter_model` | the first one below |
+| The VLAN of one adapter, 1 to 4094 or `none` | `--nic-vlan "<adapter>=<VLAN>"` | `adapter_vlans: ["<adapter>=<VLAN>"]` | the recorded one |
 
 `disk-only` changes nothing in the guest and takes none of the choices for it. Use it for a guest that cannot be
 changed, and make it start by hand.
@@ -56,14 +57,24 @@ The report comes before the restore and has three lists. Each item has a `code` 
   take, a boot disk that is not in the restore point, a shielded VM. Where only the change of the guest is ruled out,
   the report says that the disks can be restored alone.
 - **Warnings** have to be confirmed: static or MAC addresses that conflict while the source VM runs on the same
-  network, the activation of Windows, a new and empty TPM, a VLAN that on vSphere belongs to the port group.
+  network, the activation of Windows, a new and empty TPM, a VLAN that is not recorded or belongs to a port group.
 - **Not carried over** is what the source VM has and the new one does not get. It has to be confirmed too.
 
 The report reads what the restore point records, not its disks. It therefore does not know yet the exact version of the
 guest, BitLocker, LUKS or a hibernated Windows; `guest.inspected` is `false`.
 
-VMware does not record the VLAN of a port group in the VM, so a restore point of a vSphere VM does not hold it. Map
-such an adapter to a network that has the VLAN already.
+## VLANs
+
+On Hyper-V and Proxmox VE an adapter has its VLAN, on vSphere its port group has it. So:
+
+- Between Hyper-V and Proxmox VE an adapter keeps its access VLAN. Trunk and private VLANs are not carried over.
+- A restore point of a vSphere VM does not hold the VLAN of the port group. Without `--nic-vlan` the adapter has none,
+  and the report says so for each of them (`vlan_not_recorded`). `--nic-vlan "Network adapter 1=none"` confirms that
+  this is right. On Proxmox VE the bridge has to be VLAN-aware for a VLAN.
+- On vSphere as the target, map the adapter to a port group with the VLAN. A VLAN for the adapter is refused.
+
+An adapter is named by the ID or label that `abr restore context` lists. Adapters of a Hyper-V VM often have the same
+name: use the ID.
 
 ## With the CLI
 

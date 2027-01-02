@@ -183,6 +183,32 @@ def _resolve_restore_nic_network_mappings(
     return mappings
 
 
+def _resolve_adapter_vlans(source_vm: dict[str, Any], conversion: Any) -> dict[int, int | None]:
+    """The VLANs a restore to another platform chooses, by the position of the adapter. None is no VLAN."""
+    requested = conversion.get("adapter_vlans") if isinstance(conversion, dict) else None
+    chosen = _parse_restore_identifier_map(requested, flag="--nic-vlan", source_key="adapter", target_key="vlan")
+    nics = [nic for nic in (source_vm.get("nics") or []) if isinstance(nic, dict)]
+    positions: dict[str, int] = {}
+    for position, nic in enumerate(nics):
+        for identifier in (str(nic.get("id") or ""), str(nic.get("label") or "")):
+            positions.setdefault(identifier.lower(), position)
+    vlans: dict[int, int | None] = {}
+    for adapter, value in chosen.items():
+        common._ensure(
+            adapter.lower() in positions,
+            422,
+            "invalid_conversion",
+            f"adapter_vlans names an adapter this restore point does not carry: {adapter} (the point carries: {_carried_items(nics)})",
+            adapter=adapter,
+        )
+        vlan = None if value.lower() == "none" else int(value) if value.isascii() and value.isdigit() else 0
+        common._ensure(
+            vlan is None or 1 <= vlan <= 4094, 422, "invalid_conversion", f"The VLAN of {adapter} must be 1 to 4094, or none", value=value
+        )
+        vlans[positions[adapter.lower()]] = vlan
+    return vlans
+
+
 def _resolve_restore_datastore_placement(
     source_vm: dict[str, Any],
     *,

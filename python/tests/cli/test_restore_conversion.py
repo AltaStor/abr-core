@@ -123,7 +123,7 @@ class OptionTests(ConversionCase):
     def test_each_option_gives_its_choice(self) -> None:
         chosen = self.payload(
             "--convert", "adapt", "--guest-network", "dhcp", "--keep-old-tools", "--no-new-tools", "--wait-first-boot",
-            "--power-on", "--disk-controller", "sata", "--adapter-model", "e1000e",
+            "--power-on", "--disk-controller", "sata", "--adapter-model", "e1000e", "--nic-vlan", "net0=12",
         )["conversion"]  # fmt: skip
 
         self.assertEqual(
@@ -136,6 +136,7 @@ class OptionTests(ConversionCase):
                 "wait_for_first_boot": True,
                 "disk_controller": "sata",
                 "adapter_model": "e1000e",
+                "adapter_vlans": ["net0=12"],
             },
         )
         self.assertEqual(self.payload("--convert", "disk-only")["conversion"], {"mode": "disk_only"})
@@ -147,7 +148,13 @@ class OptionTests(ConversionCase):
             self.parser.parse_args([*START, "--new-mac", "--preserve-mac"])
 
     def test_the_options_are_for_another_platform_alone(self) -> None:
-        for option in (["--guest-network", "dhcp"], ["--no-new-tools"], ["--dry-run"], ["--yes"]):
+        for option in (
+            ["--guest-network", "dhcp"],
+            ["--no-new-tools"],
+            ["--nic-vlan", "net0=12"],
+            ["--dry-run"],
+            ["--yes"],
+        ):
             with self.subTest(option=option[0]), self.assertRaisesRegex(ValueError, f"{option[0]}: only for a restore"):
                 self.payload(*option)
 
@@ -236,12 +243,14 @@ class ContextTests(ConversionCase):
             "target_platform": "proxmox-ve",
             "disk_controllers": [{"id": "virtio-scsi"}, {"id": "sata"}],
             "adapter_models": [{"id": "virtio"}],
+            "supports_adapter_vlans": True,
             "refusals": [{"text": "The VM is shielded"}],
         }
         self.server.context["capabilities"] = {"supports_preserve_mac": True, "preserve_mac_unavailable_reason": None}
         _, out, _ = self.run_command(*CONTEXT, "--target-inventory-id", "inv-7")
 
         self.assertIn("--disk-controller: virtio-scsi, sata", out)
+        self.assertIn("--nic-vlan: possible", out)
         self.assertIn("--preserve-mac: possible", out)
         self.assertIn("Refused: The VM is shielded", out)
 

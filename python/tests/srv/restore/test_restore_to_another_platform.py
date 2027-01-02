@@ -240,6 +240,57 @@ class NetworkTests(CrossPlatformCase):
         self.assertEqual(caught.exception.details["networks"], ["internal"])
 
 
+class VlanTests(CrossPlatformCase):
+    def report(self, source: str, target: str, *vlans: str) -> dict[str, Any]:
+        return restore_start.check_conversion(self.request(source, target, {"adapter_vlans": list(vlans)}))
+
+    def vlans(self, report: dict[str, Any]) -> list[int | None]:
+        return [adapter["vlan"] for adapter in report["target_vm"]["adapters"]]
+
+    def test_each_adapter_of_a_vsphere_vm_can_be_given_its_vlan(self) -> None:
+        report = self.report("vsphere", "proxmox-ve", "Network adapter 1=12", "network adapter 2=none")
+
+        self.assertEqual(self.vlans(report), [12, None])
+        self.assertEqual(
+            report["conversion"]["adapter_vlans"],
+            [{"adapter": "Network adapter 1", "vlan": 12}, {"adapter": "Network adapter 2", "vlan": None}],
+        )
+        self.assertNotIn("vlan_not_recorded", [item["code"] for item in report["warnings"]])
+
+    def test_a_vsphere_adapter_without_a_choice_has_no_vlan_and_the_report_says_so(self) -> None:
+        report = self.report("vsphere", "proxmox-ve", "Network adapter 1=12")
+
+        self.assertEqual(self.vlans(report), [12, None])
+        text = next(item["text"] for item in report["warnings"] if item["code"] == "vlan_not_recorded")
+        self.assertIn("does not record it: Network adapter 2 will have none", text)
+
+    def test_the_port_group_has_the_vlan_on_vmware(self) -> None:
+        self.assertEqual(self.report("proxmox-ve", "vsphere")["conversion"]["adapter_vlans"], [])
+
+        with self.assertRaises(ApiError) as caught:
+            self.report("proxmox-ve", "vsphere", "net0=12")
+        self.assertEqual(caught.exception.code, "invalid_conversion")
+        self.assertIn("map the adapter to a network with that VLAN", caught.exception.message)
+
+    def test_an_unknown_adapter_and_an_impossible_vlan_are_refused(self) -> None:
+        for choice, reason in (
+            ("Network adapter 9=12", "names an adapter this restore point does not carry: Network adapter 9"),
+            ("Network adapter 1=4095", "must be 1 to 4094, or none"),
+            ("Network adapter 1=0", "must be 1 to 4094, or none"),
+            ("Network adapter 1=office", "must be 1 to 4094, or none"),
+        ):
+            with self.subTest(choice=choice), self.assertRaises(ApiError) as caught:
+                self.report("vsphere", "proxmox-ve", choice)
+            self.assertEqual(caught.exception.status_code, 422)
+            self.assertIn(reason, caught.exception.message)
+
+    def test_the_session_keeps_the_vlans(self) -> None:
+        body = self.request("vsphere", "mock", {"adapter_vlans": ["Network adapter 2=7"], "accept_warnings": True})
+        task, _point, _summary = restore_start.plan_restore_session(body)
+
+        self.assertEqual([item["vlan"] for item in task["parameters"]["conversion"]["adapter_vlans"]], [None, 7])
+
+
 class ContextTests(CrossPlatformCase):
     def test_the_context_of_a_point_names_the_inventories_of_other_platforms(self) -> None:
         targets = restore_listing.get_restore_context(self.point("vsphere"))["targets"]
@@ -257,6 +308,7 @@ class ContextTests(CrossPlatformCase):
         self.assertEqual([item["id"] for item in conversion["disk_controllers"]], ["virtio-scsi", "sata"])
         self.assertEqual([item["id"] for item in conversion["adapter_models"]], ["virtio", "e1000e"])
         self.assertEqual((conversion["defaults"]["mode"], conversion["defaults"]["network"]), ("adapt", "keep"))
+        self.assertTrue(conversion["supports_adapter_vlans"])
         self.assertTrue(context["capabilities"]["supports_preserve_mac"])
         self.assertFalse(context["capabilities"]["supports_in_place_restore"])
 
@@ -269,6 +321,7 @@ class ContextTests(CrossPlatformCase):
         self.assertIsNone(at_home["conversion"])
         self.assertFalse(at_home["capabilities"]["supports_preserve_mac"])
         self.assertTrue(elsewhere["capabilities"]["supports_preserve_mac"])
+        self.assertFalse(elsewhere["conversion"]["supports_adapter_vlans"])
 
 
 class SessionTests(CrossPlatformCase):

@@ -83,6 +83,7 @@ def assess(
     keep_mac: bool | None = None,
     power_on: bool = False,
     cluster_role: bool | None = None,
+    vlans: Mapping[int, int | None] | None = None,
 ) -> Assessment:
     platform = _target_platform(target)
     source = vm_platforms.platform_of_kind(manifest.get("hypervisor_kind"))
@@ -97,6 +98,7 @@ def assess(
         mac_available=vm is not None and not target_hardware.mac_findings(platform.hardware_rules(vm), vm),
         power_on=power_on,
         cluster_role=cluster_role,
+        vlans=vlans,
     )
     if vm is None:
         return Assessment(source, target, choices, None, None, undescribed, (), False)
@@ -136,7 +138,16 @@ def task_parameters(assessment: Assessment) -> dict[str, Any]:
         "wait_for_first_boot": choices.wait_for_first_boot,
         "disk_controller": plan.controller.id if plan else choices.disk_controller,
         "adapter_model": plan.adapter.id if plan else choices.adapter_model,
+        "adapter_vlans": _adapter_vlans(assessment),
     }
+
+
+def _adapter_vlans(assessment: Assessment) -> list[dict[str, Any]]:
+    """The VLAN of each adapter in their order. Empty where the target's networks have them."""
+    vm, plan = assessment.vm, assessment.plan
+    if vm is None or plan is None or not _target_platform(assessment.target).hardware_rules(vm).adapter_vlans:
+        return []
+    return [{"adapter": adapter.label, "vlan": vlan} for adapter, vlan in zip(vm.adapters, plan.vlans)]
 
 
 def summary(assessment: Assessment) -> str:
@@ -207,7 +218,7 @@ def _target_vm(
                 "target_network": networks.get(position),
                 # A new address is made with the VM.
                 "mac_address": adapter.mac if assessment.choices.keep_mac else None,
-                "vlan": adapter.vlan if assessment.target != "vsphere" else None,
+                "vlan": assessment.plan.vlans[position] if assessment.plan is not None else None,
             }
             for position, adapter in enumerate(vm.adapters)
         ],
@@ -230,6 +241,7 @@ def context(manifest: Mapping[str, Any], target: str) -> dict[str, Any]:
         "not_carried": [asdict(item) for item in vm.not_carried] if vm is not None else [],
         "disk_controllers": [{"id": item.id, "name": item.name} for item in rules.controllers] if rules else [],
         "adapter_models": [{"id": item.id, "name": item.name} for item in rules.adapters] if rules else [],
+        "supports_adapter_vlans": rules is not None and rules.adapter_vlans,
         "defaults": {
             key: value
             for key, value in task_parameters(assessment).items()

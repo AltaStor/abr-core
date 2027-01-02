@@ -45,12 +45,17 @@ class TargetRules:
     largest_disk: int | None
     # Why the platform does not take a MAC address, or None
     mac_problem: Callable[[str], str | None]
+    # Whether an adapter has a VLAN of its own, and not its network
+    adapter_vlans: bool = True
 
 
 @dataclass(frozen=True)
 class TargetPlan:
+    """vlans is the VLAN of each adapter in their order, None for no VLAN."""
+
     controller: Model
     adapter: Model
+    vlans: tuple[int | None, ...]
     refusals: tuple[Finding, ...]
     warnings: tuple[Finding, ...]
 
@@ -183,6 +188,33 @@ def _common_warnings(vm: vm_description.VmDescription, choices: conversion_choic
     return found
 
 
+def _vlans(
+    rules: TargetRules, vm: vm_description.VmDescription, choices: conversion_choices.Choices
+) -> list[int | None]:
+    if rules.adapter_vlans:
+        return [choices.vlans.get(position, adapter.vlan) for position, adapter in enumerate(vm.adapters)]
+    if choices.vlans:
+        raise conversion_choices.invalid(
+            f"On {rules.label} the network has the VLAN, not the adapter: map the adapter to a network with that VLAN"
+        )
+    return [None] * len(vm.adapters)
+
+
+def _vlan_warnings(
+    rules: TargetRules, vm: vm_description.VmDescription, choices: conversion_choices.Choices
+) -> list[Finding]:
+    if not rules.adapter_vlans or vm.platform != "vsphere":
+        return []
+    open_question = [adapter.label for position, adapter in enumerate(vm.adapters) if position not in choices.vlans]
+    if not open_question:
+        return []
+    text = (
+        f"On VMware the port group has the VLAN, and the restore point does not record it: {', '.join(open_question)} "
+        "will have none. Choose one if the new network needs it"
+    )
+    return [Finding("vlan_not_recorded", text)]
+
+
 def plan(
     rules: TargetRules,
     vm: vm_description.VmDescription,
@@ -202,8 +234,14 @@ def plan(
     return TargetPlan(
         controller=controller,
         adapter=adapter,
+        vlans=tuple(_vlans(rules, vm, choices)),
         refusals=tuple(refusals),
-        warnings=(*_guest_warnings(vm, choices), *_common_warnings(vm, choices), *platform_warnings),
+        warnings=(
+            *_guest_warnings(vm, choices),
+            *_common_warnings(vm, choices),
+            *_vlan_warnings(rules, vm, choices),
+            *platform_warnings,
+        ),
     )
 
 

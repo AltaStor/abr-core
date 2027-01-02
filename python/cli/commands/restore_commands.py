@@ -288,6 +288,16 @@ class RestoreCommands:
         )
         group.add_argument("--disk-controller", help="Model of the disk controller, as restore context --target-inventory lists it")
         group.add_argument("--adapter-model", help="Model of the network adapters, as restore context --target-inventory lists it")
+        group.add_argument(
+            "--nic-vlan",
+            action="append",
+            default=[],
+            help=(
+                "The VLAN of one adapter of the new VM, adapter=VLAN, where adapter is the adapter ID or label that restore "
+                "context lists and VLAN is 1 to 4094 or none. Without it the adapter keeps the recorded VLAN, and one from "
+                "VMware has none. Not for VMware as the target, whose port groups have the VLAN. Repeat as needed"
+            ),
+        )
         group.add_argument("--dry-run", action="store_true", help="Show the report and start nothing")
         group.add_argument("--yes", action="store_true", help="Accept the warnings of the report without asking")
 
@@ -522,6 +532,7 @@ class RestoreCommands:
         print(f"\nRestore from {conversion['source_platform']} to {conversion['target_platform']}, with restore start --convert")
         for key, title in (("disk_controllers", "--disk-controller"), ("adapter_models", "--adapter-model")):
             print(f"  {title}: {', '.join(item['id'] for item in conversion.get(key) or []) or '-'}")
+        print(f"  --nic-vlan: {'possible' if conversion.get('supports_adapter_vlans') else 'no, the network has the VLAN'}")
         problem = (payload.get("capabilities") or {}).get("preserve_mac_unavailable_reason")
         print(f"  --preserve-mac: {problem or 'possible'}")
         for item in conversion.get("refusals") or []:

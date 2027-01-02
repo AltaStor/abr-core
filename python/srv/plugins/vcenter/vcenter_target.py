@@ -32,6 +32,7 @@ def hardware_rules(vm: vm_description.VmDescription) -> target_hardware.TargetRu
         sector_sizes=(512,),
         largest_disk=62 * target_hardware.TIB,
         mac_problem=_mac_problem,
+        adapter_vlans=False,
     )
 
 
